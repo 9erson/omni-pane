@@ -3,6 +3,7 @@ use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
+use omni_core::sidebar::SidebarSection;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 
@@ -323,6 +324,14 @@ impl DirSource for FsDirSource {
     }
 }
 
+/// What the sidebar tree shows besides roots and favorites. Ignored by
+/// directory tabs.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SidebarSpec {
+    /// Sections whose header is collapsed: the header renders, its rows don't.
+    pub collapsed: HashSet<SidebarSection>,
+}
+
 /// Per-directory listing cache: stores direct children for currently expanded
 /// directories (and the active directory tab) so expand, collapse, and targeted
 /// watcher invalidations avoid re-reading untouched directories.
@@ -359,7 +368,7 @@ impl ListingCache {
         pins: &[PathBuf],
         dir: Option<&Path>,
         expanded: &HashSet<PathBuf>,
-        favorites_expanded: bool,
+        sidebar: &SidebarSpec,
         hidden: bool,
         source: &dyn DirSource,
     ) -> Listing {
@@ -379,12 +388,12 @@ impl ListingCache {
                 &mut list,
             );
         } else {
-            // Keep memory proportional to expanded folders. Collapsing the
-            // Favorites group changes no expansion set entry, so cached
-            // listings survive untouched and collapse performs zero reads.
+            // Keep memory proportional to expanded folders. Collapsing a
+            // section changes no expansion set entry, so cached listings
+            // survive untouched and collapse performs zero reads.
             self.entries.retain(|k, _| expanded.contains(k));
             list.rows.push(Row::header(RowSection::FavoritesHeader));
-            if favorites_expanded {
+            if !sidebar.collapsed.contains(&SidebarSection::Favorites) {
                 for p in pins {
                     // Missing-on-disk targets render dimmed and never
                     // expand; existence is judged here, without error text.
@@ -404,8 +413,9 @@ impl ListingCache {
                 }
             }
             if !roots.is_empty() {
-                list.rows.push(Row::header(RowSection::WorkspaceDivider));
-                for p in roots {
+                list.rows.push(Row::header(RowSection::WorkspaceHeader));
+                let open = !sidebar.collapsed.contains(&SidebarSection::Workspace);
+                for p in roots.iter().filter(|_| open) {
                     let mut root = Row::folder(p.clone(), false);
                     root.favorite = favorites.matches(p, canonicalize(p).as_deref());
                     list.rows.push(root);
@@ -682,98 +692,25 @@ pub(super) struct Listing {
 }
 
 impl Listing {
+    /// Uncached fallback for a poisoned cache lock: the same section builder
+    /// over an empty cache, so both load paths emit identical sections.
     pub fn load(
         roots: Vec<PathBuf>,
         pins: Vec<PathBuf>,
         dir: Option<PathBuf>,
         expanded: HashSet<PathBuf>,
-        favorites_expanded: bool,
+        sidebar: &SidebarSpec,
         hidden: bool,
     ) -> Self {
-        let favorites = FavoritesIndex::new(&pins);
-        let mut list = Self::default();
-        if let Some(dir) = dir {
-            list.read(&dir, 0, &HashSet::new(), hidden, true, &favorites);
-        } else {
-            list.rows.push(Row::header(RowSection::FavoritesHeader));
-            if favorites_expanded {
-                for p in &pins {
-                    let missing = !p.exists();
-                    let folder = p.is_dir();
-                    list.rows
-                        .push(Row::favorite_entry(p.clone(), folder, true, missing));
-                    if folder && !missing && expanded.contains(p) {
-                        let pushed = list.read(p, 1, &expanded, hidden, false, &favorites);
-                        if pushed == 0 && list.error.is_none() {
-                            list.rows.push(Row::placeholder(p, 1));
-                        }
-                    }
-                }
-            }
-            if !roots.is_empty() {
-                list.rows.push(Row::header(RowSection::WorkspaceDivider));
-                for p in &roots {
-                    let mut root = Row::folder(p.clone(), false);
-                    root.favorite = favorites.matches(p, canonicalize(p).as_deref());
-                    list.rows.push(root);
-                    if expanded.contains(p) {
-                        let pushed = list.read(p, 1, &expanded, hidden, false, &favorites);
-                        if pushed == 0 && list.error.is_none() {
-                            list.rows.push(Row::placeholder(p, 1));
-                        }
-                    }
-                }
-            }
-        }
-        list
-    }
-    /// Returns how many entry rows this call pushed (nested descendants
-    /// included) for the #265 placeholder decision at call sites.
-    fn read(
-        &mut self,
-        path: &Path,
-        depth: usize,
-        expanded: &HashSet<PathBuf>,
-        hidden: bool,
-        details: bool,
-        favorites: &FavoritesIndex,
-    ) -> usize {
-        self.watched.insert(path.to_owned());
-        let rows = match read_entries(path, hidden, details) {
-            Ok(v) => v,
-            Err(e) => {
-                self.error = Some(e);
-                return 0;
-            }
-        };
-        // #267: the fallback reader populates the same synchronous count.
-        let visible = rows
-            .iter()
-            .filter(|(_, r)| hidden || !name(&r.path).starts_with('.'))
-            .count();
-        set_item_count(&mut self.rows, path, visible);
-        let dir_canon = DirCanon::new(path);
-        let mut pushed = 0usize;
-        for (_, mut row) in rows {
-            row.depth = depth;
-            row.favorite = favorites.matches(&row.path, dir_canon.child(&row.path).as_deref());
-            // The `is_empty` guard skips a pointless per-row hash of the
-            // path: an empty expansion set can never recurse.
-            let recurse = (!expanded.is_empty() && row.folder && expanded.contains(&row.path))
-                .then(|| row.path.clone());
-            self.rows.push(row);
-            pushed += 1;
-            if let Some(child) = recurse {
-                let nested = self.read(&child, depth + 1, expanded, hidden, false, favorites);
-                // #265: an expanded child with no visible children gets a
-                // single `Empty` placeholder; a failed read never does.
-                if nested == 0 && self.error.is_none() {
-                    self.rows.push(Row::placeholder(&child, depth + 1));
-                }
-                pushed += nested;
-            }
-        }
-        pushed
+        ListingCache::default().load(
+            &roots,
+            &pins,
+            dir.as_deref(),
+            &expanded,
+            sidebar,
+            hidden,
+            &FsDirSource,
+        )
     }
 }
 fn size(bytes: u64) -> String {
@@ -907,7 +844,7 @@ mod sniff_tests {
             vec![],
             Some(dir.clone()),
             HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             true,
         );
         let row = list.rows.iter().find(|r| !r.folder).unwrap();
@@ -950,7 +887,7 @@ mod sniff_tests {
             &[dir.clone()],
             Some(dir.as_path()),
             &HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             false,
             &FsDirSource,
         );
@@ -971,7 +908,7 @@ mod sniff_tests {
             &[dir.clone()],
             Some(dir.as_path()),
             &HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             false,
             &FsDirSource,
         );
@@ -1124,7 +1061,7 @@ mod case_sibling_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &SiblingSource,
         );
@@ -1168,7 +1105,7 @@ mod case_sibling_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &SiblingSource,
         );
@@ -1203,7 +1140,7 @@ fn directory_counts_derive_from_visible_rows_without_io() {
     // both total and hidden when hidden files are shown.
     let rows = vec![
         row("/d", RowSection::FavoritesHeader, false),
-        row("/d", RowSection::WorkspaceDivider, false),
+        row("/d", RowSection::WorkspaceHeader, false),
         row("/d/a.txt", RowSection::Entry, false),
         row("/d/sub", RowSection::Entry, false),
         row("/d/.env", RowSection::Entry, false),
@@ -1233,7 +1170,7 @@ fn lazy_tree_and_natural_sort() {
             } else {
                 HashSet::new()
             },
-            true,
+            &SidebarSpec::default(),
             hidden,
         )
     };
@@ -1285,7 +1222,7 @@ fn expand_profile_synthetic_10k_tree() {
         vec![],
         None,
         expanded.clone(),
-        true,
+        &SidebarSpec::default(),
         false,
     );
     let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1298,7 +1235,7 @@ fn expand_profile_synthetic_10k_tree() {
         vec![],
         None,
         expanded.clone(),
-        true,
+        &SidebarSpec::default(),
         false,
     );
     let full_expand_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -1312,7 +1249,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &initial_expanded,
-        true,
+        &SidebarSpec::default(),
         false,
         &FsDirSource,
     );
@@ -1322,7 +1259,7 @@ fn expand_profile_synthetic_10k_tree() {
         &[],
         None,
         &expanded,
-        true,
+        &SidebarSpec::default(),
         false,
         &FsDirSource,
     );
@@ -1424,7 +1361,7 @@ mod cache_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1439,7 +1376,7 @@ mod cache_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1455,7 +1392,7 @@ mod cache_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1471,7 +1408,7 @@ mod cache_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1482,6 +1419,12 @@ mod cache_tests {
 #[cfg(test)]
 mod favorites_listing_tests {
     use super::*;
+
+    fn collapsed(sections: &[SidebarSection]) -> SidebarSpec {
+        SidebarSpec {
+            collapsed: sections.iter().copied().collect(),
+        }
+    }
     use omni_core::favorites::{RowSection, same_target};
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -1547,7 +1490,7 @@ mod favorites_listing_tests {
             fs_favorites(&[]).as_slice(),
             None,
             &HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1556,7 +1499,7 @@ mod favorites_listing_tests {
             sections,
             vec![
                 RowSection::FavoritesHeader,
-                RowSection::WorkspaceDivider,
+                RowSection::WorkspaceHeader,
                 RowSection::Entry
             ]
         );
@@ -1568,7 +1511,7 @@ mod favorites_listing_tests {
             fs_favorites(&[]).as_slice(),
             None,
             &HashSet::new(),
-            false,
+            &collapsed(&[SidebarSection::Favorites]),
             false,
             &src,
         );
@@ -1577,7 +1520,7 @@ mod favorites_listing_tests {
             sections,
             vec![
                 RowSection::FavoritesHeader,
-                RowSection::WorkspaceDivider,
+                RowSection::WorkspaceHeader,
                 RowSection::Entry
             ]
         );
@@ -1613,7 +1556,7 @@ mod favorites_listing_tests {
             &pins,
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1632,7 +1575,7 @@ mod favorites_listing_tests {
             &pins,
             None,
             &expanded,
-            false,
+            &collapsed(&[SidebarSection::Favorites]),
             false,
             &src,
         );
@@ -1654,7 +1597,7 @@ mod favorites_listing_tests {
             &pins,
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1679,7 +1622,7 @@ mod favorites_listing_tests {
             fs_favorites(std::slice::from_ref(&shared)).as_slice(),
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1717,7 +1660,7 @@ mod favorites_listing_tests {
             &pins,
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1730,6 +1673,68 @@ mod favorites_listing_tests {
         assert!(!calls.lock().unwrap().contains(&gone));
     }
 
+    /// Every section header collapses its own rows only, keeps folder
+    /// expansion inside it and reads nothing when reopened.
+    #[test]
+    fn collapsing_a_section_hides_only_its_rows_and_reads_nothing() {
+        let root = PathBuf::from("/croot");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let src = CountingDirSource {
+            data: HashMap::from([(root.clone(), Ok(vec![folder_row(root.join("kid"))]))]),
+            calls: calls.clone(),
+        };
+        let expanded = HashSet::from([root.clone()]);
+        let pins = vec![PathBuf::from("/cfav")];
+        let mut cache = ListingCache::default();
+        let mut load = |spec: SidebarSpec| {
+            cache
+                .load(
+                    std::slice::from_ref(&root),
+                    &pins,
+                    None,
+                    &expanded,
+                    &spec,
+                    false,
+                    &src,
+                )
+                .rows
+                .iter()
+                .map(|r| r.section)
+                .collect::<Vec<_>>()
+        };
+        use RowSection::*;
+        let open = vec![FavoritesHeader, Favorite, WorkspaceHeader, Entry, Entry];
+        assert_eq!(load(SidebarSpec::default()), open);
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            load(collapsed(&[SidebarSection::Workspace])),
+            vec![FavoritesHeader, Favorite, WorkspaceHeader]
+        );
+        assert_eq!(
+            load(collapsed(&[SidebarSection::Favorites])),
+            vec![FavoritesHeader, WorkspaceHeader, Entry, Entry]
+        );
+        assert_eq!(load(SidebarSpec::default()), open);
+        assert!(calls.lock().unwrap().is_empty(), "toggling reads nothing");
+    }
+
+    #[test]
+    fn no_workspace_header_without_roots() {
+        let list = Listing::load(
+            vec![],
+            vec![],
+            None,
+            HashSet::new(),
+            &SidebarSpec::default(),
+            false,
+        );
+        assert!(
+            list.rows
+                .iter()
+                .all(|r| r.section != RowSection::WorkspaceHeader)
+        );
+    }
+
     /// The fallback (non-cached) Listing::load path emits the same sections.
     #[test]
     fn fallback_load_emits_the_same_section_order() {
@@ -1739,7 +1744,7 @@ mod favorites_listing_tests {
             vec![],
             None,
             HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             false,
         );
         let sections: Vec<RowSection> = list.rows.iter().map(|r| r.section).collect();
@@ -1747,7 +1752,7 @@ mod favorites_listing_tests {
             sections,
             vec![
                 RowSection::FavoritesHeader,
-                RowSection::WorkspaceDivider,
+                RowSection::WorkspaceHeader,
                 RowSection::Entry
             ]
         );
@@ -1776,7 +1781,7 @@ fn selectable_paths_skips_non_entry_rows_in_tree_order() {
     let rows = vec![
         row("", RowSection::FavoritesHeader),
         row("/pins/a", RowSection::Favorite),
-        row("", RowSection::WorkspaceDivider),
+        row("", RowSection::WorkspaceHeader),
         row("/ws/root", RowSection::Entry),
         row("/ws/root/child", RowSection::Entry),
     ];
@@ -1925,7 +1930,7 @@ mod item_count_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             true,
             &src,
         );
@@ -1946,7 +1951,7 @@ mod item_count_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             true,
             &src,
         );
@@ -1963,7 +1968,7 @@ mod item_count_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -1996,7 +2001,7 @@ mod item_count_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2031,7 +2036,7 @@ mod item_count_tests {
                 vec![],
                 None,
                 HashSet::from([dir.clone(), sub.clone()]),
-                true,
+                &SidebarSpec::default(),
                 hidden,
             )
         };
@@ -2125,7 +2130,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2168,7 +2173,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2184,7 +2189,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2201,7 +2206,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2232,7 +2237,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2245,7 +2250,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             true,
             &src,
         );
@@ -2258,7 +2263,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2280,7 +2285,7 @@ mod empty_placeholder_tests {
             &[],
             Some(dir.as_path()),
             &HashSet::new(),
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );
@@ -2314,7 +2319,7 @@ mod empty_placeholder_tests {
             &[],
             None,
             &expanded,
-            true,
+            &SidebarSpec::default(),
             false,
             &src,
         );

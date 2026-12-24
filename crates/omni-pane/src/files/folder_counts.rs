@@ -430,7 +430,7 @@ mod tests {
             row("/a", true, RowSection::Entry, false),  // needs count
             row("/b", false, RowSection::Entry, false), // file
             row("/c", true, RowSection::Entry, true),   // missing
-            row("/d", true, RowSection::WorkspaceDivider, false), // header
+            row("/d", true, RowSection::WorkspaceHeader, false), // header
         ];
         let placeholder = {
             let mut r = row("/e", true, RowSection::Entry, false);

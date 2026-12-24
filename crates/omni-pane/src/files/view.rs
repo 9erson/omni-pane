@@ -45,6 +45,7 @@ use omni_core::secondary_click::{
     PointerButton, PointerModifiers, SecondaryClick, SelectionTransition, classify_secondary_click,
     selection_transition as secondary_selection_transition,
 };
+use omni_core::sidebar::SidebarSection;
 
 /// An internal drag: the dragged paths (the whole ordered selection when the
 /// dragged row belongs to it, #334; a single path otherwise) plus whether
@@ -1107,13 +1108,20 @@ impl Files {
     }
 
     /// #239 fix: section header rows are display-only — no selection,
-    /// preview, context menu or drag, and no empty-path payload. The
-    /// Favorites header carries a chevron wired to the group toggle; the
-    /// workspace divider renders its label above the roots.
-    fn header_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let section = self.rows[i].section;
-        let muted = cx.theme().muted_foreground;
-        let mut line = div()
+    /// preview, context menu or drag, and no empty-path payload. Every header
+    /// carries a chevron and toggles its own section (#571).
+    fn header_row(
+        &mut self,
+        i: usize,
+        section: SidebarSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chevron = if self.collapsed.contains(&section) {
+            "›"
+        } else {
+            "⌄"
+        };
+        div()
             .id(("header", i))
             .flex()
             .items_center()
@@ -1123,41 +1131,29 @@ impl Files {
             .rounded_sm()
             .pr_2()
             .pl(px(7.))
-            .text_color(muted);
-        if section == RowSection::FavoritesHeader {
-            let chevron = if self.favorites_expanded {
-                "⌄"
-            } else {
-                "›"
-            };
-            line = line
-                .cursor_pointer()
-                .child(chevron)
-                .child(div().flex_1().min_w_0().truncate().child("Favorites"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_favorites_group(cx);
-                        cx.stop_propagation();
-                    }),
-                );
-        } else {
-            line = line
-                .mt_1()
-                .child(div().flex_1().min_w_0().truncate().child("Workspace"));
-        }
-        line.into_any_element()
+            .text_color(cx.theme().muted_foreground)
+            .when(section != SidebarSection::Favorites, |s| s.mt_1())
+            .cursor_pointer()
+            .child(chevron)
+            .child(div().flex_1().min_w_0().truncate().child(section.title()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_section(section, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
     }
-
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let tree = self.history.current().is_none();
         // #239 fix: section header rows are display-only — no selection,
-        // preview, context menu, drag or drop; the Favorites header carries
-        // the collapse/expand chevron instead.
-        if row.section.is_header() {
-            return self.header_row(i, cx);
+        // preview, context menu, drag or drop; headers only toggle their
+        // section.
+        if let Some(section) = row.section.header() {
+            return self.header_row(i, section, cx);
         }
         // #265: `Empty` placeholder rows are fully inert — no icon, star,
         // chevron, git dot, favorite star, hover/selection highlight,

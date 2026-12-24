@@ -1,10 +1,6 @@
-//! Windowed tests for Favorites group expansion persistence (#315).
-//!
-//! Seam: the real `Files` view pointed at a temporary explorer-state store
-//! (`set_test_state_file`), so startup initialization and the header toggle
-//! round-trip through the real JSON persistence without ever touching the
-//! user's actual store. Listing-level zero-read and section-order guarantees
-//! are covered by `files/listing.rs` tests.
+//! Windowed tests for sidebar section state (#571): per window, session
+//! only. Listing-level order and zero-read guarantees are covered by
+//! `files/listing.rs` tests.
 
 use std::path::PathBuf;
 
@@ -15,7 +11,7 @@ use gpui::{
 use gpui_component::Root;
 
 use crate::files;
-use omni_core::explorer_state::{ExplorerState, load_explorer_state, save_explorer_state};
+use omni_core::sidebar::SidebarSection;
 
 struct Host {
     files: Entity<files::Files>,
@@ -60,91 +56,55 @@ fn launched_files(tag: &str, cx: &mut TestAppContext) -> (PathBuf, Entity<files:
     (state_file, files)
 }
 
-fn expanded(files: &Entity<files::Files>, cx: &TestAppContext) -> bool {
-    cx.update(|cx| files.read(cx).favorites_expanded())
+fn collapsed(files: &Entity<files::Files>, cx: &TestAppContext) -> Vec<SidebarSection> {
+    cx.update(|cx| {
+        [SidebarSection::Favorites, SidebarSection::Workspace]
+            .into_iter()
+            .filter(|s| files.read(cx).section_collapsed(*s))
+            .collect()
+    })
 }
 
 #[gpui::test]
-fn first_launch_defaults_to_expanded(cx: &mut TestAppContext) {
+fn sections_start_expanded_even_with_an_old_persisted_flag(cx: &mut TestAppContext) {
     let (state_file, files) = launched_files("default", cx);
-    assert!(
-        expanded(&files, cx),
-        "with no store present, Favorites must start expanded"
-    );
+    assert!(collapsed(&files, cx).is_empty());
     assert!(
         !state_file.exists(),
         "a first launch must not create the state file"
     );
+
+    std::fs::write(&state_file, br#"{"favorites_expanded": false}"#).unwrap();
+    let relaunched = relaunch(&state_file, cx);
+    assert!(collapsed(&relaunched, cx).is_empty());
 }
 
 #[gpui::test]
-fn persisted_collapsed_flag_drives_startup(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join(format!(
-        "omni-fav-expansion-collapsed-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let state_file = dir.join("explorer-state.json");
-    save_explorer_state(
-        &state_file,
-        &ExplorerState {
-            last_folder: None,
-            favorites_expanded: false,
-        },
-    )
-    .unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        files::set_test_state_file(state_file.clone());
-    });
-    let root = dir.join("workspace");
-    std::fs::create_dir_all(&root).unwrap();
-    cx.add_window(move |window, cx| {
-        let f = cx.new(|cx| files::Files::new(vec![root], None, window, cx));
-        tx.send(f.clone()).unwrap();
-        let host = cx.new(|_| Host { files: f.clone() });
-        Root::new(host, window, cx)
-    });
-    cx.run_until_parked();
-    let files = rx.recv().unwrap();
-    assert!(
-        !expanded(&files, cx),
-        "startup must honor a persisted collapsed flag"
-    );
-}
-
-#[gpui::test]
-fn toggle_persists_and_survives_relaunch_and_window_close(cx: &mut TestAppContext) {
+fn collapsing_is_per_window_and_never_persisted(cx: &mut TestAppContext) {
     let (state_file, files) = launched_files("toggle", cx);
+    let other = relaunch(&state_file, cx);
     let roots = cx.update(|cx| files.read(cx).roots());
-    cx.update(|cx| files.update(cx, |f, cx| f.toggle_favorites_group(cx)));
-    cx.run_until_parked();
-    assert!(!expanded(&files, cx), "toggling must collapse the group");
-    let saved = load_explorer_state(&state_file);
-    assert!(
-        !saved.favorites_expanded,
-        "the toggle must persist to the store"
-    );
-    assert_eq!(
-        cx.update(|cx| files.read(cx).expanded_dirs().len()),
-        0,
-        "the header toggle must never expand a workspace root"
-    );
-    assert_eq!(
-        cx.update(|cx| files.read(cx).roots()),
-        roots,
-        "the header toggle must not change resolved roots"
-    );
+    let before = std::fs::read(&state_file).ok();
 
-    // Relaunch: a fresh Files reading the same store starts collapsed.
+    for section in [SidebarSection::Favorites, SidebarSection::Workspace] {
+        cx.update(|cx| files.update(cx, |f, cx| f.toggle_section(section, cx)));
+    }
+    cx.run_until_parked();
+
+    assert_eq!(collapsed(&files, cx).len(), 2);
+    assert!(collapsed(&other, cx).is_empty(), "other windows unaffected");
+    assert_eq!(std::fs::read(&state_file).ok(), before, "nothing persisted");
+    assert_eq!(cx.update(|cx| files.read(cx).expanded_dirs().len()), 0);
+    assert_eq!(cx.update(|cx| files.read(cx).roots()), roots);
+
+    cx.update(|cx| files.update(cx, |f, cx| f.toggle_section(SidebarSection::Favorites, cx)));
+    assert_eq!(collapsed(&files, cx), vec![SidebarSection::Workspace]);
+}
+
+fn relaunch(state_file: &std::path::Path, cx: &mut TestAppContext) -> Entity<files::Files> {
     let (tx, rx) = std::sync::mpsc::channel();
     let root = state_file.parent().unwrap().join("workspace");
-    cx.update(|_cx| files::set_test_state_file(state_file.clone()));
+    cx.update(|_| files::set_test_state_file(state_file.to_path_buf()));
     cx.add_window(move |window, cx| {
         let f = cx.new(|cx| files::Files::new(vec![root], None, window, cx));
         tx.send(f.clone()).unwrap();
@@ -152,20 +112,5 @@ fn toggle_persists_and_survives_relaunch_and_window_close(cx: &mut TestAppContex
         Root::new(host, window, cx)
     });
     cx.run_until_parked();
-    let relaunched = rx.recv().unwrap();
-    assert!(
-        !expanded(&relaunched, cx),
-        "a relaunch must restore the collapsed state"
-    );
-
-    // Toggle back and verify the flag flips in the store too.
-    cx.update(|cx| relaunched.update(cx, |f, cx| f.toggle_favorites_group(cx)));
-    assert!(expanded(&relaunched, cx));
-    assert!(
-        load_explorer_state(&state_file).favorites_expanded,
-        "re-expanding must persist"
-    );
-    // Clean-window close (the window here drops with the test) erases nothing:
-    // the store still holds the flag.
-    assert!(load_explorer_state(&state_file).favorites_expanded);
+    rx.recv().unwrap()
 }

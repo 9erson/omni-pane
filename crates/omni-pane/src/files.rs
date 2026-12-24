@@ -58,7 +58,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::PopupMenu;
 #[cfg(test)]
 use listing::ItemCount;
-use listing::{FsDirSource, Listing, ListingCache, Row};
+use listing::{FsDirSource, Listing, ListingCache, Row, SidebarSpec};
 use notify::{RecursiveMode, Watcher};
 use omni_core::add_folder::{
     ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
@@ -77,6 +77,7 @@ use omni_core::explorer_state::{
 use omni_core::favorites::{Favorites, RowSection};
 use omni_core::image_view::{FolderStep, folder_neighbor};
 use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
+use omni_core::sidebar::SidebarSection;
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -455,9 +456,9 @@ pub struct Files {
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
     favorites: Favorites,
-    /// Whether the Favorites group renders expanded; persisted beside the
-    /// favorites store. Toggling it re-renders without any directory read.
-    favorites_expanded: bool,
+    /// Collapsed sidebar sections (#571): session state of this surface
+    /// only. Toggling re-renders without any directory read.
+    collapsed: HashSet<SidebarSection>,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -647,7 +648,6 @@ impl Files {
         .detach();
         let favorites = Favorites::load(&pins_file(), &home());
         let persisted = load_explorer_state(&explorer_state_file());
-        let favorites_expanded = persisted.favorites_expanded;
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -729,7 +729,7 @@ impl Files {
             expanded: HashSet::new(),
             roots,
             favorites,
-            favorites_expanded,
+            collapsed: HashSet::new(),
             selected_section: RowSection::Entry,
             selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
@@ -784,10 +784,9 @@ impl Files {
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
-    /// Windowed-test accessors for Favorites expansion state (#315).
     #[cfg(test)]
-    pub(crate) fn favorites_expanded(&self) -> bool {
-        self.favorites_expanded
+    pub(crate) fn section_collapsed(&self, section: SidebarSection) -> bool {
+        self.collapsed.contains(&section)
     }
     /// The ordered favorite list (test and shell seam for #272).
     pub(crate) fn favorite_paths(&self) -> Vec<PathBuf> {
@@ -1361,7 +1360,9 @@ impl Files {
         use omni_core::scan_generation::{ScanDecision, ScrollIntent as Intent};
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
-        let favorites_expanded = self.favorites_expanded;
+        let sidebar = SidebarSpec {
+            collapsed: self.collapsed.clone(),
+        };
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
         let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
@@ -1385,18 +1386,11 @@ impl Files {
                     &pins,
                     dir.as_deref(),
                     &expanded,
-                    favorites_expanded,
+                    &sidebar,
                     hidden,
                     &FsDirSource,
                 ),
-                Err(_) => Listing::load(
-                    roots.clone(),
-                    pins,
-                    dir,
-                    expanded,
-                    favorites_expanded,
-                    hidden,
-                ),
+                Err(_) => Listing::load(roots.clone(), pins, dir, expanded, &sidebar, hidden),
             };
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
@@ -1621,20 +1615,11 @@ impl Files {
         Some(SelectedItemSummary { name, size, kind })
     }
 
-    /// Collapse or expand the Favorites group header. Zero directory reads:
-    /// no expansion-set or cache entry changes, only the flag and a re-render.
-    pub fn toggle_favorites_group(&mut self, cx: &mut Context<Self>) {
-        self.favorites_expanded = !self.favorites_expanded;
-        let mut state = load_explorer_state(&explorer_state_file());
-        state.favorites_expanded = self.favorites_expanded;
-        if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
-            omni_core::observability::warn(
-                "omni_pane::files",
-                "explorer_state_save_error",
-                format!("Failed to save explorer state: {e}"),
-                Some(serde_json::json!({ "error": e.to_string() })),
-            );
-            self.error = Some(e.to_string());
+    /// Collapse or expand one sidebar section. Zero directory reads: no
+    /// expansion-set or cache entry changes, only the flag and a re-render.
+    pub fn toggle_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&section) {
+            self.collapsed.insert(section);
         }
         self.refresh(cx)
     }

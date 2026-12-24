@@ -8,10 +8,10 @@
 //! directory) inside the existing Application Support favorites store.
 //!
 //! The module also carries the sidebar section model shared with the
-//! listing: section-tagged rows make the Favorites header and workspace
-//! divider non-selectable, and [`next_selectable_index`] is the pure
+//! listing: section-tagged rows make the section headers non-selectable, and [`next_selectable_index`] is the pure
 //! keyboard-navigation helper that skips them.
 
+use crate::sidebar::SidebarSection;
 use std::path::{Path, PathBuf};
 
 /// First-launch seed locations, resolved under the user's home directory.
@@ -160,15 +160,24 @@ pub enum RowSection {
     FavoritesHeader,
     /// An entry inside the Favorites group (file or folder).
     Favorite,
-    /// The divider above workspace roots; emitted only when roots exist.
-    WorkspaceDivider,
+    /// The header above workspace roots; emitted only when roots exist.
+    WorkspaceHeader,
     /// A workspace root row or a child inside an expanded tree.
     Entry,
 }
 
 impl RowSection {
     pub fn is_header(self) -> bool {
-        matches!(self, Self::FavoritesHeader | Self::WorkspaceDivider)
+        self.header().is_some()
+    }
+
+    /// The section this row is the header of, `None` for entry rows.
+    pub fn header(self) -> Option<SidebarSection> {
+        match self {
+            Self::FavoritesHeader => Some(SidebarSection::Favorites),
+            Self::WorkspaceHeader => Some(SidebarSection::Workspace),
+            Self::Favorite | Self::Entry => None,
+        }
     }
 
     /// Whether a row of this section can take part in favorites drag-to-reorder
@@ -422,7 +431,7 @@ mod tests {
     #[test]
     fn headers_are_non_selectable_and_entries_are_selectable() {
         assert!(RowSection::FavoritesHeader.is_header());
-        assert!(RowSection::WorkspaceDivider.is_header());
+        assert!(RowSection::WorkspaceHeader.is_header());
         assert!(!RowSection::Favorite.is_header());
         assert!(!RowSection::Entry.is_header());
     }
@@ -433,7 +442,7 @@ mod tests {
         assert!(RowSection::Favorite.is_favorite());
         assert!(!RowSection::Entry.is_favorite());
         assert!(!RowSection::FavoritesHeader.is_favorite());
-        assert!(!RowSection::WorkspaceDivider.is_favorite());
+        assert!(!RowSection::WorkspaceHeader.is_favorite());
     }
 
     fn selectable_rows() -> Vec<bool> {
