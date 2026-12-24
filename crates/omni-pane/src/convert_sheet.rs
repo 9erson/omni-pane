@@ -1101,6 +1101,30 @@ impl Workspace {
                     Ok(())
                 },
             ),
+            RouteProvider::Ffmpeg { target } => {
+                let engines = crate::engines::current_registry(cx);
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::HeavyExclusive,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let staged = stage.file(&crate::name(&wanted));
+                        omni_core::video_convert::ffmpeg::execute(
+                            engines,
+                            source,
+                            &staged,
+                            target,
+                            &values,
+                            &|| ctx.is_cancelled(),
+                            &|fraction| ctx.fraction(fraction),
+                        )?;
+                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
+            }
             RouteProvider::PlannedOnly => return,
         };
         self.submit_convert_job(job, window, cx);
@@ -1299,7 +1323,17 @@ pub(crate) fn render_overlay_convert(
                     .child(opt.summary),
             )
         })
-        .child(div().flex().flex_col().gap_2().children(form_rows))
+        .child(
+            // Long forms (FFmpeg video) scroll; the Run button stays put.
+            div()
+                .id("convert-form")
+                .max_h(px(300.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(form_rows),
+        )
         .when_some(fidelity_notes.filter(|n| !n.is_empty()), |el, notes| {
             el.child(
                 div()

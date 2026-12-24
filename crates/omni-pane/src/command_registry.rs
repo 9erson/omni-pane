@@ -2189,6 +2189,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Video),
     ),
     spec(
+        "Convert to MP4…",
+        video(VideoCommand::ConvertToMp4),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -2620,6 +2625,7 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     video(VideoCommand::Trim),
     video(VideoCommand::ExtractAudio),
     video(VideoCommand::CaptureFrame),
+    video(VideoCommand::ConvertToMp4),
     epub(EpubCommand::ToggleFocusedReading),
     // #396: per-book reader preferences ride the cheatsheet unbound too.
     epub(EpubCommand::IncreaseFontSize),
@@ -3794,16 +3800,23 @@ pub(crate) fn command_applies_with_facts(
             && target.applies(&ext, json);
     }
     if let Command::Viewer(viewer) = command {
-        // #627: MKV and WebM tabs have nothing native to trim or capture.
-        if matches!(viewer, ViewerCommand::Video(verb) if verb.edits_file())
-            && !matches!(
-                tab.map(|t| &t.resource),
-                Some(Resource::Media { path, .. })
-                    if omni_core::convert::FormatId::from_path(path)
-                        .is_some_and(|f| omni_core::video_convert::SOURCES.contains(&f))
-            )
+        // #627: markers and frame capture need AVFoundation, which cannot
+        // read MKV or WebM; FFmpeg (#638) converts, trims and extracts them.
+        if let ViewerCommand::Video(verb) = viewer
+            && verb.edits_file()
         {
-            return false;
+            let format = match tab.map(|t| &t.resource) {
+                Some(Resource::Media { path, .. }) => omni_core::convert::FormatId::from_path(path),
+                _ => None,
+            };
+            let supported = if verb.needs_native() {
+                format.is_some_and(|f| omni_core::video_convert::SOURCES.contains(&f))
+            } else {
+                format.is_some_and(|f| omni_core::video_convert::ffmpeg::CONTAINERS.contains(&f))
+            };
+            if !supported {
+                return false;
+            }
         }
         if !scope_applies(
             tab,
@@ -5141,7 +5154,8 @@ mod palette_parity_tests {
                 | VideoCommand::ClearTrim
                 | VideoCommand::Trim
                 | VideoCommand::ExtractAudio
-                | VideoCommand::CaptureFrame => assert!(bindings.is_empty()),
+                | VideoCommand::CaptureFrame
+                | VideoCommand::ConvertToMp4 => assert!(bindings.is_empty()),
             }
         }
     }

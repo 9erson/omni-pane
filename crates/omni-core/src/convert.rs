@@ -113,6 +113,14 @@ pub enum FormatId {
     Mp4,
     Mov,
     M4v,
+    Mkv,
+    Webm,
+    Avi,
+    Flv,
+    Wmv,
+    Mpeg,
+    ThreeGp,
+    Ts,
 }
 
 impl FormatId {
@@ -161,6 +169,14 @@ impl FormatId {
         Self::Mp4,
         Self::Mov,
         Self::M4v,
+        Self::Mkv,
+        Self::Webm,
+        Self::Avi,
+        Self::Flv,
+        Self::Wmv,
+        Self::Mpeg,
+        Self::ThreeGp,
+        Self::Ts,
     ];
 
     pub fn category(self) -> FormatCategory {
@@ -203,7 +219,17 @@ impl FormatId {
             | Self::Notebook => FormatCategory::DataText,
             Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
             Self::Epub => FormatCategory::Ebook,
-            Self::Mp4 | Self::Mov | Self::M4v => FormatCategory::Video,
+            Self::Mp4
+            | Self::Mov
+            | Self::M4v
+            | Self::Mkv
+            | Self::Webm
+            | Self::Avi
+            | Self::Flv
+            | Self::Wmv
+            | Self::Mpeg
+            | Self::ThreeGp
+            | Self::Ts => FormatCategory::Video,
         }
     }
 
@@ -253,6 +279,14 @@ impl FormatId {
             Self::Mp4 => "MP4",
             Self::Mov => "MOV",
             Self::M4v => "M4V",
+            Self::Mkv => "MKV",
+            Self::Webm => "WebM",
+            Self::Avi => "AVI",
+            Self::Flv => "FLV",
+            Self::Wmv => "WMV",
+            Self::Mpeg => "MPEG",
+            Self::ThreeGp => "3GP",
+            Self::Ts => "MPEG-TS",
         }
     }
 
@@ -306,11 +340,23 @@ impl FormatId {
             Self::Mp4 => &["mp4"],
             Self::Mov => &["mov"],
             Self::M4v => &["m4v"],
+            Self::Mkv => &["mkv"],
+            Self::Webm => &["webm"],
+            Self::Avi => &["avi"],
+            Self::Flv => &["flv"],
+            Self::Wmv => &["wmv"],
+            Self::Mpeg => &["mpg", "mpeg"],
+            Self::ThreeGp => &["3gp"],
+            Self::Ts => &["ts", "m2ts", "mts"],
         }
     }
 
     pub fn from_extension(ext: &str) -> Option<Self> {
         let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        // `.ts` is far more often TypeScript than an MPEG transport stream.
+        if lower == "ts" {
+            return None;
+        }
         Self::ALL
             .iter()
             .copied()
@@ -638,6 +684,10 @@ pub enum RouteProvider {
     Video {
         target: FormatId,
     },
+    /// Local FFmpeg video transcode, remux and audio extraction (#638).
+    Ffmpeg {
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -701,7 +751,7 @@ impl ConversionRoute {
                         || self
                             .required_encoders
                             .iter()
-                            .any(|enc| info.audio_encoders.has(enc))
+                            .any(|enc| info.audio_encoders.has(enc) || info.video_encoders.has(enc))
                     {
                         EngineAvailability::Available
                     } else {
@@ -766,7 +816,10 @@ pub fn supports_convert(source: &SourceInfo) -> bool {
         route.operation == OperationKind::Convert
             && route.supports_source(source)
             && (route.target != source.format
-                || matches!(route.provider, RouteProvider::Video { .. })
+                || matches!(
+                    route.provider,
+                    RouteProvider::Video { .. } | RouteProvider::Ffmpeg { .. }
+                )
                 || matches!(
                     route.provider,
                     RouteProvider::TextExport {
@@ -807,7 +860,10 @@ pub fn available_targets_for_source_with_platform(
         // Skip convert-to-self unless it's a container rewrite like XML->binary plist.
         if operation == OperationKind::Convert
             && route.target == source.format
-            && !matches!(route.provider, RouteProvider::Video { .. })
+            && !matches!(
+                route.provider,
+                RouteProvider::Video { .. } | RouteProvider::Ffmpeg { .. }
+            )
             && !matches!(
                 route.provider,
                 RouteProvider::TextExport {
@@ -1067,13 +1123,19 @@ pub fn fidelity_notes(
 
     // Video disclosures.
     if source.format.category() == FormatCategory::Video {
-        let copies = values.get("codec").and_then(OptionValue::as_choice) == Some("copy");
+        let codec = values.get("codec").and_then(OptionValue::as_choice);
+        let copies = codec == Some("copy");
+        let ffmpeg = matches!(route.provider, RouteProvider::Ffmpeg { .. });
         let (title, detail) = match target.category() {
             FormatCategory::Image => ("Single frame", "One still image at the chosen time."),
             FormatCategory::Audio => ("Audio only", "The audio is re-encoded as AAC."),
             _ if copies => (
                 "No re-encode",
                 "Streams are copied; cut points may land on nearby keyframes.",
+            ),
+            _ if codec == Some("auto") => (
+                "Copy where possible",
+                "Streams that already fit are copied; others are re-encoded and lose some detail.",
             ),
             _ => (
                 "Lossy re-encode",
@@ -1085,6 +1147,13 @@ pub fn fidelity_notes(
             title: title.into(),
             detail: detail.into(),
         });
+        if ffmpeg && target.category() == FormatCategory::Video {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Info,
+                title: "Subtitles".into(),
+                detail: "Subtitle tracks are not carried into the new copy.".into(),
+            });
+        }
     }
 
     // Text / config disclosures.

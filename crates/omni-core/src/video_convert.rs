@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "macos")]
 mod avfoundation;
+pub mod ffmpeg;
+pub mod probe;
 
 use std::path::Path;
 
@@ -166,6 +168,7 @@ pub fn bounds_errors(
                 message,
             })
         })
+        .chain(ffmpeg::bounds_errors(schema, values))
         .collect()
 }
 
@@ -372,6 +375,7 @@ pub(crate) fn routes() -> Vec<ConversionRoute> {
             "Capture the frame at an exact timestamp",
         ));
     }
+    routes.extend(ffmpeg::routes());
     routes
 }
 

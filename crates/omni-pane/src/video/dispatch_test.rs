@@ -36,7 +36,7 @@ fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
                 .iter()
                 .filter(|row| matches!(row.command, Command::Viewer(ViewerCommand::Video(_))))
                 .collect();
-            assert_eq!(rows.len(), 10);
+            assert_eq!(rows.len(), 11);
             for row in rows {
                 assert_eq!(row.scope, CommandScope::Viewer(ViewerKind::Video));
                 assert_eq!(
@@ -183,6 +183,7 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
         VideoCommand::Trim,
         VideoCommand::ExtractAudio,
         VideoCommand::CaptureFrame,
+        VideoCommand::ConvertToMp4,
     ]
     .map(|verb| Command::Viewer(ViewerCommand::Video(verb)));
     let menu = super::menu_rows();
@@ -306,4 +307,90 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
     }
     assert!(out.exists());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+/// #638: an MKV's card offers MP4, the sheet explains a missing FFmpeg, and
+/// the Inspector gains FFprobe's streams once a (fake) probe answers.
+#[gpui::test]
+fn mkv_card_converts_and_streams_reach_the_inspector(cx: &mut TestAppContext) {
+    use omni_core::convert::{FormatId, OperationKind};
+    use omni_core::tools::{ToolId, ToolProbe, ToolRegistry};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+
+    struct FakeFfprobe(PathBuf);
+    impl ToolProbe for FakeFfprobe {
+        fn locate(&self, binary: &str) -> Option<PathBuf> {
+            (binary == "ffprobe").then(|| self.0.clone())
+        }
+        fn query(&self, _: ToolId, _: &Path, _: &[&str]) -> Option<String> {
+            Some("ffprobe version 9.1".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("clip.mkv");
+    std::fs::write(&path, b"\x1A\x45\xDF\xA3matroska").unwrap();
+    let script = root.join("ffprobe");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho '{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\
+         \"codec_name\":\"h264\",\"width\":640,\"height\":360}]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(
+            Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        cx.set_global(crate::engines::LocalEngines::new(Box::leak(Box::new(
+            ToolRegistry::new(FakeFfprobe(script)),
+        ))));
+        crate::commands::install(cx);
+    });
+    cx.executor().allow_parking();
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], w, cx));
+        workspace = Some(ws.clone());
+        gpui_component::Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.run_until_parked();
+
+    let view = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .active_view()
+            .unwrap()
+            .as_video()
+            .unwrap()
+            .clone()
+    });
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(
+        rows.contains(&("Video 1".into(), "h264 · 640×360".into())),
+        "{rows:?}"
+    );
+
+    let mut visual = gpui::VisualTestContext::from_window(*window, cx);
+    let button = visual.debug_bounds("video-convert-to-mp4").unwrap();
+    visual.simulate_click(button.center(), Default::default());
+    visual.run_until_parked();
+    cx.update(|cx| {
+        let Some(Overlay::Convert(sheet)) = &workspace.read(cx).overlay else {
+            panic!("convert sheet")
+        };
+        assert_eq!(sheet.operation, OperationKind::Convert);
+        assert_eq!(sheet.selected_target, Some(FormatId::Mp4));
+        // Only FFprobe is "installed", so the run is explained, not offered.
+        assert!(!sheet.can_run());
+        assert_eq!(
+            sheet.selected_option().unwrap().availability.reason(),
+            Some("Requires FFmpeg (not installed)")
+        );
+    });
 }

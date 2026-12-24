@@ -944,9 +944,19 @@ pub(crate) enum VideoCommand {
     Trim,
     ExtractAudio,
     CaptureFrame,
+    /// `ConvertSheet` pre-selected to MP4, remuxing when possible (#638).
+    ConvertToMp4,
 }
 
 impl VideoCommand {
+    /// Verbs only AVFoundation can serve (MP4, MOV and M4V).
+    pub(crate) const fn needs_native(self) -> bool {
+        matches!(
+            self,
+            Self::SetTrimStart | Self::SetTrimEnd | Self::ClearTrim | Self::CaptureFrame
+        )
+    }
+
     /// Verbs that need a file AVFoundation can edit, unlike transport.
     pub(crate) const fn edits_file(self) -> bool {
         matches!(
@@ -957,6 +967,7 @@ impl VideoCommand {
                 | Self::Trim
                 | Self::ExtractAudio
                 | Self::CaptureFrame
+                | Self::ConvertToMp4
         )
     }
 }

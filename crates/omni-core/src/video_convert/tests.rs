@@ -69,8 +69,10 @@ fn routes_cover_the_native_matrix_and_say_so_off_macos() {
     let targets = |operation, native| {
         convert::available_targets_for_source_with_platform(&info, operation, &caps, native)
     };
+    // FFmpeg's containers are listed too, but unavailable without it.
     let convert_to: Vec<_> = targets(OperationKind::Convert, true)
         .iter()
+        .filter(|t| t.is_available())
         .map(|t| t.target)
         .collect();
     assert_eq!(

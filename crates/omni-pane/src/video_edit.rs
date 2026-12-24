@@ -49,6 +49,10 @@ impl Workspace {
                 self.open_convert_sheet(OperationKind::Convert, window, cx);
                 self.convert_select_target(FormatId::M4a, window, cx);
             }
+            VideoCommand::ConvertToMp4 => {
+                self.open_convert_sheet(OperationKind::Convert, window, cx);
+                self.convert_select_target(FormatId::Mp4, window, cx);
+            }
             VideoCommand::CaptureFrame => {
                 self.open_convert_sheet(OperationKind::Thumbnail, window, cx);
             }

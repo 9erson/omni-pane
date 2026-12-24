@@ -326,7 +326,9 @@ impl BatchPlan {
                 targets.insert(*target);
                 if matches!(
                     provider,
-                    RouteProvider::Audio { .. } | RouteProvider::Video { .. }
+                    RouteProvider::Audio { .. }
+                        | RouteProvider::Video { .. }
+                        | RouteProvider::Ffmpeg { .. }
                 ) {
                     class = ConcurrencyClass::HeavyExclusive;
                 }
@@ -400,6 +402,20 @@ fn run_item(
             let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
             let staged = stage.file(&name);
             crate::video_convert::execute(
+                source,
+                &staged,
+                target,
+                values,
+                &|| ctx.is_cancelled(),
+                &|fraction| ctx.fraction(fraction),
+            )?;
+            publish(&staged)?;
+        }
+        RouteProvider::Ffmpeg { target } => {
+            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+            let staged = stage.file(&name);
+            crate::video_convert::ffmpeg::execute(
+                crate::tools::registry(),
                 source,
                 &staged,
                 target,

@@ -16,9 +16,13 @@ use omni_core::{
 use crate::command_registry::KEY_CTX_VIDEO;
 use crate::commands::Command;
 use crate::file_watch;
-use crate::viewer_commands::ViewerCommand;
+use crate::viewer_commands::{VideoCommand, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, render_error_card};
-use gpui_component::menu::{ContextMenuExt, PopupMenu};
+use gpui_component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+    menu::{ContextMenuExt, PopupMenu},
+};
 
 use native::NativeVideoHost;
 
@@ -44,6 +48,8 @@ pub struct VideoView {
     container: Option<String>,
     /// Bounded quick container metadata rows (Inspector parity).
     rows: Vec<(String, String)>,
+    /// FFprobe stream details (#638); empty until they arrive, or without it.
+    streams: Vec<(String, String)>,
     file_size: u64,
     probed: bool,
     /// The native AVKit host: `AVPlayerView` + `AVPlayer`, attached only
@@ -85,6 +91,7 @@ impl VideoView {
             shell,
             container: None,
             rows: Vec::new(),
+            streams: Vec::new(),
             file_size: 0,
             probed: false,
             host: NativeVideoHost::new(),
@@ -142,6 +149,7 @@ impl VideoView {
             rows.push(("Size".into(), format!("{} bytes", self.file_size)));
         }
         rows.extend(self.rows.clone());
+        rows.extend(self.streams.clone());
         let time = |at: Option<u64>| at.map(omni_core::viewer::format_audio_time);
         if self.trim != (None, None) {
             rows.push((
@@ -282,6 +290,8 @@ impl VideoView {
         self.probed = false;
         // Markers belong to the content they were set on.
         self.trim = (None, None);
+        self.streams.clear();
+        self.probe_streams(generation, cx);
         let path = self.path.clone();
         // The probe is GPUI-free and bounded (`quick_metadata_rows` caps its
         // read at 512 KiB), so it runs on the background executor and the
@@ -313,6 +323,27 @@ impl VideoView {
                 this.rows = rows;
                 this.probed = true;
                 this.apply_policy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Ask FFprobe for the stream details on a background thread, separate
+    /// from the header probe so opening never waits for a process.
+    fn probe_streams(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let registry = crate::engines::current_registry(cx);
+        let path = self.path.clone();
+        let work = cx.background_executor().spawn(async move {
+            registry.tool(omni_core::tools::ToolId::Ffprobe)?;
+            omni_core::video_convert::probe::probe(registry, &path, &|| false).ok()
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some(info) = work.await else { return };
+            let _ = weak.update(cx, |this, cx| {
+                if this.shell.watch.fresh(generation) {
+                    this.streams = info.rows();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -357,7 +388,6 @@ impl VideoView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::viewer_commands::VideoCommand;
         match cmd {
             VideoCommand::PlayPause => self.host.toggle_play(),
             VideoCommand::SeekBackward => self.host.seek_by_seconds(-10.0),
@@ -369,7 +399,8 @@ impl VideoView {
             | VideoCommand::ClearTrim
             | VideoCommand::Trim
             | VideoCommand::ExtractAudio
-            | VideoCommand::CaptureFrame => {}
+            | VideoCommand::CaptureFrame
+            | VideoCommand::ConvertToMp4 => {}
         }
         cx.notify();
     }
@@ -547,13 +578,40 @@ impl Render for VideoView {
                  Use Open With… to hand the file to a player that can."
             )
         };
+        // Containers AVKit cannot play offer the way to one it can.
+        let convert = (self.probed
+            && self.container.is_some()
+            && !viewer::av_playable_video_container(self.container.as_deref()))
+        .then(|| {
+            let run = self.shell.workspace_run.clone();
+            div()
+                .debug_selector(|| "video-convert-to-mp4".into())
+                .flex()
+                .justify_center()
+                .child(
+                    Button::new("video-convert-to-mp4")
+                        .small()
+                        .primary()
+                        .label("Convert to MP4…")
+                        // Not a view listener: the command reads this view.
+                        .on_click(move |_, window, cx| {
+                            if let Some(run) = &run {
+                                let command = Command::Viewer(ViewerCommand::Video(
+                                    VideoCommand::ConvertToMp4,
+                                ));
+                                run(command, window, cx);
+                            }
+                        }),
+                )
+                .into_any_element()
+        });
         let surface = self
             .shell
             .surface("video-viewer-surface", KEY_CTX_VIDEO)
             .child(render_error_card(
                 &crate::name(&self.path),
                 &meta_lines,
-                None,
+                convert,
                 None,
                 &reason,
                 |this, window, cx| this.reload(window, cx),
