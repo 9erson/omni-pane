@@ -112,6 +112,9 @@ mod palette;
 mod palette_gate_test;
 mod pane_menu;
 mod pane_popover;
+mod password_sheet;
+#[cfg(test)]
+mod password_sheet_test;
 mod pdf;
 mod reading;
 #[cfg(test)]

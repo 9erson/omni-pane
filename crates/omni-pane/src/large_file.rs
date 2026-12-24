@@ -45,6 +45,13 @@ pub struct LargeFile {
     /// extends, ⌘A selects all. Keys are member names, so the set spans
     /// listing pages.
     selection: omni_core::selection_model::SelectionModel,
+    /// The verified archive password for this tab's session (#416). Memory
+    /// only: dropped with the tab, never persisted, logged or written into
+    /// a [`omni_core::pager::Request`].
+    pub(crate) password: Option<String>,
+    /// The listing auto-offered the password card once (#416); the command
+    /// stays available from the toolbar, palette and context menu.
+    pub(crate) unlock_offered: bool,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
@@ -84,6 +91,8 @@ impl LargeFile {
             cancel: Arc::default(),
             extraction: None,
             selection: omni_core::selection_model::SelectionModel::default(),
+            password: None,
+            unlock_offered: false,
             workspace_run: Some(on_command),
         };
         result.load(Request::default(), window, cx);
@@ -163,10 +172,11 @@ impl LargeFile {
         rows
     }
 
-    fn load(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         let cancelled = self.cancel.clone();
+        let session_password = self.password.clone();
         self.watch.bump();
         let generation = self.watch.generation();
         let path = self.watch.path().to_owned();
@@ -183,15 +193,16 @@ impl LargeFile {
         cx.notify();
         let work = cx.background_executor().spawn(async move {
             let stamp = Stamp::read(&path);
-            let result = pager::read(&path, &req, cancelled).map_err(|e| {
-                let location =
-                    if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_) | Mode::Video) {
-                        "offset"
-                    } else {
-                        "byte"
-                    };
-                format!("At {location} {} · {e}", req.offset)
-            });
+            let result =
+                pager::read(&path, &req, session_password.as_deref(), cancelled).map_err(|e| {
+                    let location =
+                        if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_) | Mode::Video) {
+                            "offset"
+                        } else {
+                            "byte"
+                        };
+                    format!("At {location} {} · {e}", req.offset)
+                });
             (stamp, result)
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -225,7 +236,39 @@ impl LargeFile {
                             .update(cx, |input, cx| input.set_value(text, w, cx));
                         this.preview = Some(view);
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => {
+                        this.error = Some(error);
+                        // #416: a listing that cannot open because the
+                        // archive is locked gets one password-card offer.
+                        // `archive_locked` re-recognizes the signature (a
+                        // failed read never promoted the mode) and the
+                        // verify call then reports the real reason.
+                        if this.password.is_none() && !this.unlock_offered {
+                            this.unlock_offered = true;
+                            let locked_path = this.watch.path().to_owned();
+                            let locked = cx
+                                .background_executor()
+                                .spawn(async move { pager::archive_locked(&locked_path) });
+                            cx.spawn_in(w, async move |weak, cx| {
+                                if !locked.await {
+                                    return;
+                                }
+                                let _ = weak.update_in(cx, |this, w, cx| {
+                                    if this.error.is_some() && this.password.is_none() {
+                                        if let Some(run) = this.workspace_run.clone() {
+                                            // Deferred: the command opens the
+                                            // card over this very tab, which
+                                            // is still mid-update here.
+                                            w.defer(cx, move |w, cx| {
+                                                run(crate::commands::Command::UnlockArchive, w, cx);
+                                            });
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                 }
                 cx.notify();
             });

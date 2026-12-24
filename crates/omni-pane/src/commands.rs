@@ -194,6 +194,9 @@ pub(super) enum Command {
     ExtractHere,
     ExtractSelected,
     ExtractSelectedHere,
+    /// #416: open the masked password recovery card on the active archive
+    /// listing. A verified password lives only in that tab's session.
+    UnlockArchive,
     Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
@@ -394,6 +397,9 @@ pub(super) enum Overlay {
     /// #415: the extraction collision-resolution sheet, opened before any
     /// write when the destination scan finds colliding names.
     Conflict(crate::conflict_sheet::ConflictSheet),
+    /// #416: the archive password recovery card over the active archive
+    /// listing.
+    Password(crate::password_sheet::PasswordSheet),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -1143,6 +1149,7 @@ impl Workspace {
             Command::ExtractSelected | Command::ExtractSelectedHere => {
                 self.extract_selected_archive(cmd == Command::ExtractSelectedHere, w, cx);
             }
+            Command::UnlockArchive => self.offer_password_sheet(w, cx),
             Command::CloseReading => {
                 self.readings.remove(&self.state.current());
                 cx.notify();
@@ -2586,6 +2593,7 @@ impl Workspace {
             Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
             Overlay::Conflict { .. } => "Extraction Collisions",
+            Overlay::Password { .. } => "Archive Password",
         };
         div()
             .absolute()
@@ -2630,6 +2638,11 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Password { .. }), |el| {
+                        el.child(crate::password_sheet::render_overlay_password(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -2648,6 +2661,8 @@ impl Workspace {
                                 // cancellation, so it reports like one.
                                 if matches!(this.overlay, Some(Overlay::Conflict { .. })) {
                                     this.conflict_cancelled(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Password { .. })) {
+                                    this.password_cancelled(w, cx);
                                 } else {
                                     this.dismiss_overlay();
                                     this.focus_current(w, cx);

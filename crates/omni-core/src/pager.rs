@@ -420,7 +420,15 @@ impl Preview {
 pub const AI_WITHOUT_PDF: &str =
     "No PDF data in this Illustrator file · read-only; use Open With… to view it";
 
-pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Result<Preview> {
+/// Read one bounded preview. `password` is a session secret (#416): the
+/// shell passes the password it verified for this tab and nothing else —
+/// it is never persisted, logged or written into any [`Request`].
+pub fn read(
+    path: &Path,
+    request: &Request,
+    password: Option<&str>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Preview> {
     ensure!(request.filter.len() <= 4096, "Filter exceeds 4096 bytes");
     ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
     let mut file = File::open(path)?;
@@ -503,6 +511,7 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
             file,
             &head,
             member,
+            password,
             request,
             &cancelled,
         ),
@@ -573,6 +582,22 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
         }
         Mode::Detect => unreachable!(),
     }
+}
+
+/// Verify a candidate password against the archive at `path` (#416) by
+/// decoding its encrypted content end-to-end — ZIP's CRC check, 7z's
+/// stream CRC and RAR's decoder all refuse a wrong password. `Ok(true)`
+/// accepts the password (an archive with no encrypted members accepts any),
+/// `Ok(false)` refuses it honestly; `Err` reports archive-level failures.
+pub fn verify_archive_password(path: &Path, password: &str) -> Result<bool> {
+    archive::verify_password(path, password)
+}
+
+/// Whether the archive at `path` carries encrypted content a listing cannot
+/// open without a password (#416). Header-and-header-crypt scan only; a
+/// non-archive or unreadable file is simply not locked.
+pub fn archive_locked(path: &Path) -> bool {
+    archive::is_locked(path)
 }
 
 /// Streaming literal UTF-8 byte search and LF line lookup with a bounded overlap.

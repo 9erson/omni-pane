@@ -240,12 +240,17 @@ impl ConflictDecisions {
     }
 }
 
-/// The names among `selection` (empty: every regular, safe, unencrypted
-/// member) that already exist under `destination` (#415). A header-only
-/// scan: nothing is written and the destination is never created.
-/// Encrypted members are not listed — these flows never carry a password,
-/// so they can never be written anyway.
-pub fn collisions(archive: &Path, destination: &Path, selection: &[String]) -> Result<Vec<String>> {
+/// The names among `selection` (empty: every regular, safe member) that
+/// already exist under `destination` (#415). A header-only scan: nothing is
+/// written and the destination is never created. Encrypted members are
+/// listed only when the run will carry the session password (`password`
+/// #416) — without one they can never be written anyway.
+pub fn collisions(
+    archive: &Path,
+    destination: &Path,
+    selection: &[String],
+    password: Option<&str>,
+) -> Result<Vec<String>> {
     let mut source = fs::File::open(archive)?;
     let packed = source.metadata()?.len();
     ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
@@ -264,7 +269,7 @@ pub fn collisions(archive: &Path, destination: &Path, selection: &[String]) -> R
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut consider = |name: &str, regular: bool, encrypted: bool| {
-        if !regular || encrypted || !listing::safe(name) {
+        if !regular || (encrypted && password.is_none()) || !listing::safe(name) {
             return;
         }
         if selected.as_ref().is_some_and(|set| !set.contains(name)) {
@@ -287,9 +292,9 @@ pub fn collisions(archive: &Path, destination: &Path, selection: &[String]) -> R
         }
     } else if listing::is_sevenz(&head) {
         use sevenz_rust2::{ArchiveReader, Password};
-        let mut reader =
-            ArchiveReader::new_with_memory_limit(source, Password::empty(), 128 * 1024)
-                .map_err(listing::sevenz_error)?;
+        let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+        let mut reader = ArchiveReader::new_with_memory_limit(source, pw, 128 * 1024)
+            .map_err(listing::sevenz_error)?;
         reader.set_thread_count(1);
         let archive = reader.archive();
         ensure!(
@@ -799,10 +804,13 @@ pub fn extract_with_progress(
     )
 }
 
-/// Whole-listing command. Report completed entries and keep every existing file.
+/// Whole-listing command. Report completed entries and keep every existing
+/// file. `password` is the tab's verified session secret (#416) for
+/// encrypted members; without one they are skipped as [`SkipReason::Encrypted`].
 pub fn extract_whole(
     archive: &Path,
     destination: &Path,
+    password: Option<&str>,
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
@@ -811,7 +819,7 @@ pub fn extract_whole(
         destination,
         &[],
         ConflictPolicy::Numbered,
-        None,
+        password,
         Budget::default(),
         cancelled,
         &mut |_| ConflictChoice::Skip,
@@ -823,11 +831,13 @@ pub fn extract_whole(
 /// member names under the same numbered-sibling policy and progress
 /// plumbing as [`extract_whole`] — collisions publish `name-1` siblings
 /// and existing files are never replaced (the conflict sheet is #415).
-/// Names absent from the archive surface as per-entry failures.
+/// Names absent from the archive surface as per-entry failures. `password`
+/// unlocks encrypted members when the tab verified one (#416).
 pub fn extract_selected(
     archive: &Path,
     destination: &Path,
     selection: &[String],
+    password: Option<&str>,
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
@@ -836,7 +846,7 @@ pub fn extract_selected(
         destination,
         selection,
         ConflictPolicy::Numbered,
-        None,
+        password,
         Budget::default(),
         cancelled,
         &mut |_| ConflictChoice::Skip,
@@ -1051,7 +1061,7 @@ mod tests {
         zip_fixture(&archive, &two_files());
         fs::write(dir.path().join("notes.txt"), "keep")?;
         let flag = AtomicBool::new(false);
-        let run = extract_whole(&archive, dir.path(), &flag, &mut |done| {
+        let run = extract_whole(&archive, dir.path(), None, &flag, &mut |done| {
             if done == 1 {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -1072,7 +1082,7 @@ mod tests {
         fs::create_dir(&dest)?;
         std::os::unix::fs::symlink(dir.path(), dest.join("link"))?;
         zip_fixture(&archive, &[("link/escaped", vec![1])]);
-        let run = extract_whole(&archive, &dest, &AtomicBool::new(false), &mut |_| {})?;
+        let run = extract_whole(&archive, &dest, None, &AtomicBool::new(false), &mut |_| {})?;
         assert_eq!(run.skipped(), 1);
         assert!(!dir.path().join("escaped").exists());
         Ok(())
@@ -1099,6 +1109,7 @@ mod tests {
                 "docs/deep/file.md".into(),
                 "gone.txt".into(),
             ],
+            None,
             &AtomicBool::new(false),
             &mut |_| {},
         )?;
@@ -1143,6 +1154,7 @@ mod tests {
                 "../evil.txt".into(),
                 "safe.txt".into(),
             ],
+            None,
             &AtomicBool::new(false),
             &mut |_| {},
         )?;
@@ -1170,6 +1182,7 @@ mod tests {
                 .into_iter()
                 .map(|(n, _)| n.into())
                 .collect::<Vec<_>>(),
+            None,
             &flag,
             &mut |done| {
                 if done == 1 {
@@ -1819,16 +1832,16 @@ mod tests {
         fs::write(destination.join("fresh.txt"), "old")?;
         fs::write(destination.join("unrelated.zip"), b"z")?;
 
-        let found = collisions(&archive, &destination, &[])?;
+        let found = collisions(&archive, &destination, &[], None)?;
         assert_eq!(found, ["notes.txt", "fresh.txt"]);
 
         // The sheet's scan honors the selection exactly like the run.
-        let selected = collisions(&archive, &destination, &["fresh.txt".into()])?;
+        let selected = collisions(&archive, &destination, &["fresh.txt".into()], None)?;
         assert_eq!(selected, ["fresh.txt"]);
 
         // A missing destination is scanned, never created.
         let never = dir.path().join("never");
-        assert!(collisions(&archive, &never, &[])?.is_empty());
+        assert!(collisions(&archive, &never, &[], None)?.is_empty());
         assert!(!never.exists());
         Ok(())
     }
@@ -1851,7 +1864,10 @@ mod tests {
 
         // Folder members are never written, so "docs" existing is no
         // collision; only the regular name is listed.
-        assert_eq!(collisions(&tar_path, &destination, &[])?, ["notes.txt"]);
+        assert_eq!(
+            collisions(&tar_path, &destination, &[], None)?,
+            ["notes.txt"]
+        );
 
         // TGZ: same member names behind gzip.
         let mut tar = tar::Builder::new(Vec::new());
@@ -1862,12 +1878,18 @@ mod tests {
         let tgz_path = dir.path().join("bundle.tar.gz");
         fs::write(&tgz_path, gzip_bytes(&tar.into_inner()?))?;
         fs::write(destination.join("inner.txt"), "old")?;
-        assert_eq!(collisions(&tgz_path, &destination, &[])?, ["inner.txt"]);
+        assert_eq!(
+            collisions(&tgz_path, &destination, &[], None)?,
+            ["inner.txt"]
+        );
 
         // Plain gzip: the synthetic stem name the run will write.
         let gz_path = dir.path().join("notes.txt.gz");
         fs::write(&gz_path, gzip_bytes(b"hello"))?;
-        assert_eq!(collisions(&gz_path, &destination, &[])?, ["notes.txt"]);
+        assert_eq!(
+            collisions(&gz_path, &destination, &[], None)?,
+            ["notes.txt"]
+        );
         Ok(())
     }
 
@@ -2018,6 +2040,129 @@ mod tests {
         );
         assert!(refused.is_err());
         assert!(!destination.join("plain.txt").exists());
+        Ok(())
+    }
+
+    // #416: the tab's verified session password rides the same run seam.
+
+    const SEVENZ_ENCRYPTED: &[u8] = include_bytes!("pager/testdata/encrypted.7z");
+
+    #[test]
+    fn password_runs_write_encrypted_members_and_the_scan_sees_them() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("vault.7z");
+        fs::write(&archive, SEVENZ_ENCRYPTED)?;
+        let destination = dir.path().join("out");
+
+        // Without a password the encrypted member is skipped honestly.
+        let locked = extract_whole(
+            &archive,
+            &destination,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(
+            completion_message(&locked),
+            "Extracted 0 files · 1 skipped · Encrypted"
+        );
+        assert!(!destination.join("vault.txt").exists());
+
+        // With the verified password the same run writes it.
+        let run = extract_whole(
+            &archive,
+            &destination,
+            Some("secret"),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(destination.join("vault.txt"))?, b"hush hush");
+        assert_eq!(run.extracted(), 1);
+
+        // A wrong password surfaces as a per-entry failure, never silence.
+        let wrong = extract(
+            &archive,
+            &dir.path().join("out-wrong"),
+            &[],
+            ConflictPolicy::Numbered,
+            Some("nope"),
+            Budget::default(),
+            &AtomicBool::new(false),
+            &mut no_conflicts(),
+        )?;
+        assert_eq!(wrong.failed(), 1);
+        assert!(
+            wrong
+                .outcomes
+                .iter()
+                .any(|o| matches!(o, Outcome::Failed { name, .. } if name == "vault.txt"))
+        );
+
+        // Selected extraction honors the password too.
+        let selected = extract_selected(
+            &archive,
+            &dir.path().join("out-sel"),
+            &["vault.txt".into()],
+            Some("secret"),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(
+            fs::read(dir.path().join("out-sel/vault.txt"))?,
+            b"hush hush"
+        );
+        assert_eq!(selected.extracted(), 1);
+
+        // The collision scan lists encrypted members only when the run will
+        // carry the password.
+        fs::write(destination.join("vault.txt"), b"existing")?;
+        assert!(collisions(&archive, &destination, &[], None)?.is_empty());
+        assert_eq!(
+            collisions(&archive, &destination, &[], Some("secret"))?,
+            ["vault.txt"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn password_runs_cover_zipcrypto_entries() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("vault.zip");
+        crate::pager::archive::write_zipcrypto_zip(
+            &archive,
+            "hush",
+            &[("vault.txt", b"inside".as_slice())],
+        );
+        let destination = dir.path().join("out");
+
+        let locked = extract_whole(
+            &archive,
+            &destination,
+            None,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(locked.skipped(), 1);
+        assert!(!destination.join("vault.txt").exists());
+
+        let run = extract_whole(
+            &archive,
+            &destination,
+            Some("hush"),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(fs::read(destination.join("vault.txt"))?, b"inside");
+        assert_eq!(run.extracted(), 1);
+
+        let wrong = extract_whole(
+            &archive,
+            &dir.path().join("out-wrong"),
+            Some("nope"),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )?;
+        assert_eq!(wrong.failed(), 1);
         Ok(())
     }
 }

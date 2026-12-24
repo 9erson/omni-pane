@@ -130,7 +130,17 @@ struct Member {
 }
 impl Member {
     fn enabled(&self) -> bool {
-        !self.encrypted && self.regular && !self.unsafe_path && self.size <= MEMBER
+        self.enabled_with(false)
+    }
+    /// Selectable / extractable slice. Without a password encrypted members
+    /// stay out (#412); a verified session password makes them decodable, so
+    /// they join it (#416). The status column keeps saying "Encrypted" —
+    /// unlocked content is still encrypted, just readable now.
+    fn enabled_with(&self, has_password: bool) -> bool {
+        (!self.encrypted || has_password)
+            && self.regular
+            && !self.unsafe_path
+            && self.size <= MEMBER
     }
 }
 
@@ -140,6 +150,8 @@ struct Index {
     names: HashSet<String>,
     expanded: u64,
     selected: Option<Vec<u8>>,
+    /// A session password was supplied, so encrypted members may be picked.
+    unlocked: bool,
 }
 impl Index {
     fn add(&mut self, entry: Member, selected: Option<&str>) -> Result<bool> {
@@ -158,7 +170,7 @@ impl Index {
         self.expanded += entry.size;
         let pick = selected == Some(entry.name.as_str());
         ensure!(
-            !pick || entry.enabled(),
+            !pick || entry.enabled_with(self.unlocked),
             "Member is unsafe, encrypted, non-regular or over 8 MiB"
         );
         self.entries.push(entry);
@@ -208,12 +220,16 @@ pub(crate) fn zip_count(file: &mut File) -> Result<usize> {
 fn zip_index(
     mut file: File,
     member: Option<&str>,
+    password: Option<&str>,
     cancelled: &AtomicBool,
 ) -> Result<(Index, ZipArchive<File>)> {
     let count = zip_count(&mut file)?;
     let mut zip = ZipArchive::new(file)?;
     ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
-    let mut index = Index::default();
+    let mut index = Index {
+        unlocked: password.is_some(),
+        ..Index::default()
+    };
     for i in 0..count {
         ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         let entry = zip.by_index_raw(i)?;
@@ -235,7 +251,21 @@ fn zip_index(
         )?;
         drop(entry);
         if pick {
-            index.select(zip.by_index(i)?, size)?;
+            // Encrypted picks ride the session password (#416); ZipCrypto
+            // validates through its check byte and the CRC, so a wrong
+            // password errors instead of yielding garbage.
+            let data = if password.is_some() {
+                let entry = zip.by_index_decrypt(i, password.unwrap_or_default().as_bytes())?;
+                let mut bytes = Vec::new();
+                entry.take(size + 1).read_to_end(&mut bytes)?;
+                bytes
+            } else {
+                let entry = zip.by_index(i)?;
+                let mut bytes = Vec::new();
+                entry.take(size + 1).read_to_end(&mut bytes)?;
+                bytes
+            };
+            index.select(Cursor::new(data), size)?;
         }
     }
     Ok((index, zip))
@@ -256,10 +286,209 @@ pub(crate) fn sevenz_error(error: sevenz_rust2::Error) -> anyhow::Error {
     }
 }
 
-fn sevenz_index(file: File, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
-    let mut reader = ArchiveReader::new(file, Password::empty()).map_err(sevenz_error)?;
+// Name the RAR password cases plainly for the error card, mirroring
+// [`sevenz_error`] (#416).
+fn rar_error(error: unrar::error::UnrarError) -> anyhow::Error {
+    match error.code {
+        unrar::error::Code::MissingPassword => {
+            anyhow::anyhow!("RAR archive is password protected")
+        }
+        unrar::error::Code::BadPassword => anyhow::anyhow!("Wrong RAR archive password"),
+        _ => anyhow::anyhow!(error),
+    }
+}
+
+// #416 password recovery. Verify honestly: decode one encrypted member
+// end-to-end and let the format's own integrity check (ZIP CRC, 7z stream
+// CRC, RAR decoder) refuse a wrong password — no partial reads, no
+// guessing. An archive with no encrypted members accepts any password.
+
+/// Whether `path` carries encrypted content or encrypted headers a listing
+/// cannot open without a password. Pure header scan; never decodes member
+/// data. A non-archive or unreadable file is simply not locked.
+pub(super) fn is_locked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(head) = archive_head(file) else {
+        return false;
+    };
+    if is_zip(&head) {
+        zip_locked(path)
+    } else if is_sevenz(&head) {
+        sevenz_locked(path)
+    } else if is_rar(&head) {
+        rar_locked(path)
+    } else {
+        // TAR and gzip members are never encrypted.
+        false
+    }
+}
+
+/// `Ok(true)` accepts `password` (unconditionally for an archive with no
+/// encrypted members), `Ok(false)` refuses it. `Err` is for archive-level
+/// failures the card should surface verbatim (not an archive, unsupported
+/// crypto).
+pub(super) fn verify_password(path: &Path, password: &str) -> Result<bool> {
+    let head = archive_head(File::open(path)?)?;
+    if is_zip(&head) {
+        zip_verify(path, password)
+    } else if is_sevenz(&head) {
+        sevenz_verify(path, password)
+    } else if is_rar(&head) {
+        rar_verify(path, password)
+    } else {
+        // TAR and gzip members are never encrypted.
+        Ok(true)
+    }
+}
+
+fn archive_head(file: File) -> Result<Vec<u8>> {
+    let mut file = file;
+    let mut head = vec![0u8; 512];
+    let read = file.read(&mut head)?;
+    head.truncate(read);
+    ensure!(recognized(&head), "Not a supported archive");
+    Ok(head)
+}
+
+fn zip_locked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return false;
+    };
+    (0..zip.len()).any(|i| zip.by_index_raw(i).is_ok_and(|entry| entry.encrypted()))
+}
+
+fn sevenz_locked(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    // A failed open of an already signature-checked 7z means the header is
+    // encrypted; otherwise any encrypted entry locks the listing's content.
+    match ArchiveReader::new(file, Password::empty()) {
+        Ok(reader) => reader
+            .archive()
+            .clone()
+            .files
+            .iter()
+            .enumerate()
+            .any(|(i, _)| reader.archive().is_file_encrypted(i)),
+        Err(_) => true,
+    }
+}
+
+fn rar_locked(path: &Path) -> bool {
+    match unrar::Archive::new(path).open_for_listing() {
+        Ok(mut entries) => entries.any(|entry| entry.is_ok_and(|e| e.is_encrypted())),
+        Err(error)
+            if error.code == unrar::error::Code::MissingPassword
+                || error.code == unrar::error::Code::BadPassword =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn zip_verify(path: &Path, password: &str) -> Result<bool> {
+    let file = File::open(path)?;
+    let mut zip = ZipArchive::new(file)?;
+    for index in 0..zip.len() {
+        let (encrypted, size) = {
+            let entry = zip.by_index_raw(index)?;
+            (entry.encrypted(), entry.size())
+        };
+        if !encrypted {
+            continue;
+        }
+        let mut entry = match zip.by_index_decrypt(index, password.as_bytes()) {
+            Ok(entry) => entry,
+            // The check byte refused the password.
+            Err(zip::result::ZipError::InvalidPassword) => return Ok(false),
+            Err(zip::result::ZipError::UnsupportedArchive(message)) => {
+                return Err(anyhow::anyhow!("{message}"));
+            }
+            Err(other) => return Err(anyhow::anyhow!(other)),
+        };
+        let mut bytes = Vec::new();
+        let read = (&mut entry)
+            .take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(anyhow::Error::from);
+        // The trailing CRC refuses a wrong password the check byte let
+        // through (~1/256 of them); a short read means the member never
+        // decrypted fully.
+        match read {
+            Ok(_) if bytes.len() as u64 == size => {}
+            _ => return Ok(false),
+        }
+        // Both the ZipCrypto check byte and the trailing CRC refuse a wrong
+        // password; a short read means the member never decrypted fully.
+        if bytes.len() as u64 != size {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn sevenz_verify(path: &Path, password: &str) -> Result<bool> {
+    let file = File::open(path)?;
+    let pw = Password::from(password);
+    let mut reader = ArchiveReader::new(file, pw).map_err(sevenz_error)?;
     let archive = reader.archive().clone();
-    let mut index = Index::default();
+    let Some(index) = (0..archive.files.len()).find(|&i| archive.is_file_encrypted(i)) else {
+        return Ok(true);
+    };
+    let entry = &archive.files[index];
+    match reader.read_file(entry.name()) {
+        Ok(bytes) => Ok(bytes.len() as u64 == entry.size()),
+        // The stream CRC refuses a wrong password before any use.
+        Err(_) => Ok(false),
+    }
+}
+
+fn rar_verify(path: &Path, password: &str) -> Result<bool> {
+    let mut stream = unrar::Archive::with_password(path, password)
+        .open_for_processing()
+        .map_err(rar_error)?;
+    while let Some(cursor) = stream.read_header().map_err(rar_error)? {
+        if cursor.entry().is_encrypted() {
+            // Decode the member: the RAR decoder refuses a wrong password.
+            let (bytes, rest) = match cursor.read() {
+                Ok((bytes, rest)) => (bytes, rest),
+                Err(error)
+                    if error.code == unrar::error::Code::BadPassword
+                        || error.code == unrar::error::Code::MissingPassword =>
+                {
+                    return Ok(false);
+                }
+                Err(other) => return Err(rar_error(other)),
+            };
+            drop(bytes);
+            stream = rest;
+        } else {
+            stream = cursor.skip().map_err(rar_error)?;
+        }
+    }
+    Ok(true)
+}
+
+fn sevenz_index(
+    file: File,
+    member: Option<&str>,
+    password: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Index> {
+    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+    let mut reader = ArchiveReader::new(file, pw).map_err(sevenz_error)?;
+    let archive = reader.archive().clone();
+    let mut index = Index {
+        unlocked: password.is_some(),
+        ..Index::default()
+    };
     for (i, entry) in archive.files.iter().enumerate() {
         ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         let name = entry.name().to_owned();
@@ -370,10 +599,22 @@ fn gzip_index(
 /// UnRAR library. RAR offers no random access, so the selected member is read
 /// in a second streaming pass; caps, duplicate names and expanded bytes are
 /// enforced by [`Index::add`] exactly as for ZIP/TAR/GZ.
-fn rar_index(path: &Path, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
-    let mut index = Index::default();
+fn rar_index(
+    path: &Path,
+    member: Option<&str>,
+    password: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Index> {
+    let open = || match password {
+        Some(password) => unrar::Archive::with_password(path, password),
+        None => unrar::Archive::new(path),
+    };
+    let mut index = Index {
+        unlocked: password.is_some(),
+        ..Index::default()
+    };
     {
-        let mut listing = unrar::Archive::new(path).open_for_listing()?;
+        let mut listing = open().open_for_listing().map_err(rar_error)?;
         for entry in &mut listing {
             ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
             let entry = entry?;
@@ -403,7 +644,7 @@ fn rar_index(path: &Path, member: Option<&str>, cancelled: &AtomicBool) -> Resul
         }
     }
     if let Some(name) = member {
-        let mut archive = unrar::Archive::new(path).open_for_processing()?;
+        let mut archive = open().open_for_processing().map_err(rar_error)?;
         let mut data: Option<Vec<u8>> = None;
         while data.is_none() {
             let Some(cursor) = archive.read_header()? else {
@@ -434,6 +675,7 @@ pub(super) fn browse(
     mut file: File,
     head: &[u8],
     member: Option<String>,
+    password: Option<&str>,
     req: &Request,
     cancelled: &AtomicBool,
 ) -> Result<Preview> {
@@ -441,19 +683,24 @@ pub(super) fn browse(
     ensure!(packed <= PACKED, "Archive exceeds 128 MiB on disk");
     file.rewind()?;
     let selected = member.as_deref();
+    let unlocked = password.is_some();
     let (format, index, mut zip_archive) = if is_zip(head) {
-        let (index, zip) = zip_index(file, selected, cancelled)?;
+        let (index, zip) = zip_index(file, selected, password, cancelled)?;
         ("ZIP", index, Some(zip))
     } else if is_tar(head) {
         ("TAR", tar_index(file, selected, cancelled)?, None)
     } else if is_sevenz(head) {
-        ("7Z", sevenz_index(file, selected, cancelled)?, None)
+        (
+            "7Z",
+            sevenz_index(file, selected, password, cancelled)?,
+            None,
+        )
     } else if is_rar(head) {
         ensure!(
             !rar_split(head),
             "Split or multi-volume RAR archives are not supported"
         );
-        ("RAR", rar_index(path, selected, cancelled)?, None)
+        ("RAR", rar_index(path, selected, password, cancelled)?, None)
     } else {
         ensure!(head.starts_with(&[0x1f, 0x8b]), "Archive type changed");
         let (fmt, index) = gzip_index(file, selected, cancelled)?;
@@ -470,7 +717,7 @@ pub(super) fn browse(
         let enabled: HashSet<&str> = index
             .entries
             .iter()
-            .filter(|e| e.enabled())
+            .filter(|e| e.enabled_with(unlocked))
             .map(|e| e.name.as_str())
             .collect();
         if epub::is_epub_archive(extension, zip, &enabled) {
@@ -645,7 +892,7 @@ pub(super) fn browse(
             );
             entries.push((
                 label,
-                if entry.enabled() {
+                if entry.enabled_with(unlocked) {
                     entry.name.clone()
                 } else {
                     String::new()
@@ -695,7 +942,7 @@ pub(super) fn browse(
                 );
                 (
                     label,
-                    if entry.enabled() {
+                    if entry.enabled_with(unlocked) {
                         entry.name.clone()
                     } else {
                         String::new()
@@ -967,7 +1214,7 @@ pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<ep
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let (index, mut zip) = zip_index(file, None, cancelled)?;
+    let (index, mut zip) = zip_index(file, None, None, cancelled)?;
     let enabled: HashSet<&str> = index
         .entries
         .iter()
@@ -993,6 +1240,118 @@ pub(super) fn epub_chapter_content(
     cancelled: &AtomicBool,
 ) -> Result<epub::ChapterContent> {
     let file = File::open(path)?;
-    let (index, _zip) = zip_index(file, Some(member), cancelled)?;
+    let (index, _zip) = zip_index(file, Some(member), None, cancelled)?;
     Ok(epub::chapter_content(index.selected.as_deref()))
+}
+
+/// In-test ZipCrypto fixture writer (#416): the zip crate cannot write
+/// encrypted members, so tests handcraft stored entries under the classic
+/// PKZIP stream cipher, whose decryption the reader validates through its
+/// check byte and trailing CRC.
+#[cfg(test)]
+pub(crate) fn write_zipcrypto_zip(path: &Path, password: &str, members: &[(&str, &[u8])]) {
+    use std::io::Write as _;
+
+    fn crc_table() -> [u32; 256] {
+        let mut table = [0u32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        table
+    }
+    fn crc32(table: &[u32; 256], crc: u32, byte: u8) -> u32 {
+        (crc >> 8) ^ table[(((crc & 0xff) as u8) ^ byte) as usize]
+    }
+
+    let table = crc_table();
+    let update = |table: &[u32; 256], keys: &mut [u32; 3], byte: u8| {
+        keys[0] = crc32(table, keys[0], byte);
+        keys[1] = keys[1]
+            .wrapping_add(keys[0] & 0xff)
+            .wrapping_mul(0x0808_8405)
+            .wrapping_add(1);
+        keys[2] = crc32(table, keys[2], (keys[1] >> 24) as u8);
+    };
+    let encrypt = |table: &[u32; 256], keys: &mut [u32; 3], plain: u8| {
+        let temp = ((keys[2] as u16) | 2) & 0xffff;
+        let cipher = (((temp.wrapping_mul(temp ^ 1)) >> 8) & 0xff) as u8 ^ plain;
+        update(table, keys, plain);
+        cipher
+    };
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in members {
+        // The reader re-derives its keys from the password for every member.
+        let mut keys = [0x1234_5678u32, 0x2345_6789, 0x3456_7890];
+        for byte in password.as_bytes() {
+            update(&table, &mut keys, *byte);
+        }
+        let crc = {
+            let mut crc = 0xffff_ffffu32;
+            for byte in *data {
+                crc = crc32(&table, crc, *byte);
+            }
+            !crc
+        };
+        let mut encrypted = Vec::new();
+        // 12-byte header; byte 11 carries the CRC check byte the reader
+        // validates against.
+        let mut header = [0x4bu8; 12];
+        header[11] = (crc >> 24) as u8;
+        for byte in header {
+            encrypted.push(encrypt(&table, &mut keys, byte));
+        }
+        for byte in *data {
+            encrypted.push(encrypt(&table, &mut keys, *byte));
+        }
+        let offset = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&1u16.to_le_bytes()); // encrypted flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&[0u8; 4]); // time, date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&encrypted);
+
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&1u16.to_le_bytes()); // encrypted flag
+        central.extend_from_slice(&0u16.to_le_bytes()); // stored
+        central.extend_from_slice(&[0u8; 4]); // time, date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(encrypted.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 8]); // extra, comment, disk, internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let central_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0u8; 4]); // disks
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment
+
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&out).unwrap();
 }

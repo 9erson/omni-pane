@@ -92,4 +92,4 @@ On macOS, multi-page TIFFs open with a collapsible thumbnail rail. Click a thumb
 
 ## Archive extraction
 
-From a ZIP, TAR, gzip, TGZ, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Cancel keeps completed files. The completion message reports skips and failures, including locked or unsupported entries. See [the paged viewer](paged-viewer.md) for limits and safety details.
+From a ZIP, TAR, gzip, TGZ, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Cancel keeps completed files. The completion message reports skips and failures, including locked or unsupported entries. Encrypted archives unlock through **Unlock with Password…**: a masked card verifies the password against the archive and keeps it only for that tab's session, after which listing and extraction include the encrypted members. See [the paged viewer](paged-viewer.md) for limits and safety details.

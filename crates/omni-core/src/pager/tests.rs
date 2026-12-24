@@ -3,7 +3,11 @@ use std::{fs, io::Write};
 use tempfile::tempdir;
 
 fn preview(path: &Path, req: Request) -> Result<Preview> {
-    read(path, &req, Arc::default())
+    read(path, &req, None, Arc::default())
+}
+
+fn preview_unlocked(path: &Path, req: Request, password: &str) -> Result<Preview> {
+    read(path, &req, Some(password), Arc::default())
 }
 
 #[test]
@@ -103,7 +107,7 @@ fn literal_search_line_filter_tail_and_exact_slice() -> Result<()> {
         ..Request::default()
     };
     assert_eq!(preview(&path, req.clone())?.offset, PAGE - 2);
-    assert!(read(&path, &req, Arc::new(AtomicBool::new(true))).is_err());
+    assert!(read(&path, &req, None, Arc::new(AtomicBool::new(true))).is_err());
     let req = Request {
         filter: "keep".into(),
         ..Request::jump("#2", Encoding::Auto)?
@@ -371,6 +375,100 @@ fn sevenz_lzma_preview_encrypted_listing_and_routes() -> Result<()> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+// #416 archive password recovery and unlocking.
+
+#[test]
+fn password_verify_accepts_and_refuses_honestly() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    assert_eq!(verify_archive_password(&vault, "secret")?, true);
+    assert_eq!(verify_archive_password(&vault, "wrong")?, false);
+
+    // A handcrafted ZipCrypto member verifies through its check byte and CRC.
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    assert_eq!(verify_archive_password(&zip, "hush")?, true);
+    assert_eq!(verify_archive_password(&zip, "wrong")?, false);
+
+    // An archive with no encrypted members accepts any password: nothing to
+    // unlock — and it is not locked either.
+    let plain = dir.path().join("basic.7z");
+    fs::write(&plain, SEVENZ_BASIC)?;
+    assert_eq!(verify_archive_password(&plain, "")?, true);
+    assert!(!archive_locked(&plain));
+
+    assert!(archive_locked(&vault));
+    assert!(archive_locked(&zip));
+    // A non-archive is simply not locked.
+    let plain_text = dir.path().join("plain.txt");
+    fs::write(&plain_text, b"nothing")?;
+    assert!(!archive_locked(&plain_text));
+    Ok(())
+}
+
+#[test]
+fn session_password_unlocks_listing_selection_and_member_text() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    // Without a password the encrypted member stays disabled.
+    let locked = preview(&vault, Request::default())?;
+    assert_eq!(locked.choices[0].0, "vault.txt · 9 B · Encrypted");
+    assert_eq!(locked.choices[0].1, "");
+    // With the verified password the same member joins the selectable
+    // slice — and still says Encrypted, because it is.
+    let view = preview_unlocked(&vault, Request::default(), "secret")?;
+    assert_eq!(view.choices[0].0, "vault.txt · 9 B · Encrypted");
+    assert_eq!(view.choices[0].1, "vault.txt");
+    let member = preview_unlocked(
+        &vault,
+        Request {
+            mode: Mode::Archive(Some("vault.txt".into())),
+            ..Request::default()
+        },
+        "secret",
+    )?;
+    assert_eq!(member.text, "hush hush");
+    assert_eq!(&*member.outputs[0].data, b"hush hush");
+    // A wrong password cannot pick the encrypted member.
+    assert!(
+        preview_unlocked(
+            &vault,
+            Request {
+                mode: Mode::Archive(Some("vault.txt".into())),
+                ..Request::default()
+            },
+            "nope",
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn session_password_unlocks_zipcrypto_members_too() -> Result<()> {
+    let dir = tempdir()?;
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    let locked = preview(&zip, Request::default())?;
+    assert_eq!(locked.choices[0].0, "vault.txt · 6 B · Encrypted");
+    assert_eq!(locked.choices[0].1, "");
+    let view = preview_unlocked(&zip, Request::default(), "hush")?;
+    assert_eq!(view.choices[0].1, "vault.txt");
+    let member = preview_unlocked(
+        &zip,
+        Request {
+            mode: Mode::Archive(Some("vault.txt".into())),
+            ..Request::default()
+        },
+        "hush",
+    )?;
+    assert_eq!(member.text, "inside");
+    assert_eq!(&*member.outputs[0].data, b"inside");
     Ok(())
 }
 
@@ -798,6 +896,7 @@ fn video_containers_parse_metadata_read_only_without_clobbering() -> Result<()> 
         read(
             &mp4_path,
             &Request::default(),
+            None,
             Arc::new(AtomicBool::new(true))
         )
         .is_err()

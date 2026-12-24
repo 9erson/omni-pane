@@ -120,7 +120,7 @@ impl EpubView {
         let work = cx.background_executor().spawn(async move {
             let stamp = crate::file_watch::Stamp::read(&path);
             let cancel = Arc::new(AtomicBool::new(false));
-            let preview = pager::read(&path, &Request::default(), cancel.clone()).ok();
+            let preview = pager::read(&path, &Request::default(), None, cancel.clone()).ok();
             // A book the pager refuses (its archive caps) stays refused: the
             // paged view states why instead of the reader bypassing the cap.
             let book = preview

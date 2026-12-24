@@ -402,6 +402,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExtractSelectedHere,
         CommandScope::ArchiveListing,
     ),
+    spec(
+        "Unlock with Password…",
+        Command::UnlockArchive,
+        CommandScope::ArchiveListing,
+    ),
     spec("New File…", Command::NewFile, CommandScope::FilesSurface),
     spec(
         "New Folder…",

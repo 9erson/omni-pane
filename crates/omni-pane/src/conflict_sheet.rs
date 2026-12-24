@@ -155,6 +155,8 @@ impl Workspace {
             sheet.selection,
             policy,
             decisions,
+            None,
+            w,
             cx,
         );
         self.focus_current(w, cx);

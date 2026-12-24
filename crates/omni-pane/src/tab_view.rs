@@ -688,6 +688,14 @@ impl TabView {
         }
     }
 
+    /// The large-file view, for the #416 password card's archive gate.
+    pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
+        match self {
+            Self::Large(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// The spreadsheet view, for #417 windowed tests and dispatch seams.
     pub(super) fn as_sheet(&self) -> Option<&Entity<crate::xlsx::SheetView>> {
         match self {

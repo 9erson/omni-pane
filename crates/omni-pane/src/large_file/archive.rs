@@ -17,7 +17,7 @@ pub(super) struct Progress {
 }
 
 impl LargeFile {
-    pub(super) fn archive_listing(&self) -> bool {
+    pub(crate) fn archive_listing(&self) -> bool {
         self.preview
             .as_ref()
             .is_some_and(|view| view.mode == Mode::Archive(None))
@@ -150,6 +150,8 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // #416: the tab's verified session password, if it unlocked the
+        // archive, rides the scan and the run.
         let Some(view) = self.archive_listing_active(cx) else {
             return;
         };
@@ -157,11 +159,21 @@ impl Workspace {
             self.report_toast("Another file operation is in progress", cx);
             return;
         };
+        let password = view.read(cx).password.clone();
         let path = view.read(cx).watch.path().to_owned();
         if here {
             if let Some(parent) = path.parent() {
                 // #415: the here flow scans and sheets like the picker flow.
-                self.plan_extraction(view, parent.to_owned(), guard, path, selection, cx);
+                self.plan_extraction(
+                    view,
+                    parent.to_owned(),
+                    guard,
+                    path,
+                    selection,
+                    password,
+                    w,
+                    cx,
+                );
             }
             return;
         }
@@ -174,7 +186,7 @@ impl Workspace {
         let view = view.downgrade();
         cx.spawn_in(w, async move |weak, cx| {
             let answer = answer.await;
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, w, cx| {
                 let destination = match answer {
                     Ok(Ok(Some(paths))) => paths.into_iter().next(),
                     Ok(Ok(None)) => None,
@@ -191,7 +203,17 @@ impl Workspace {
                     // #415: scan the destination before anything writes.
                     // Collisions open the sheet; a clean or unscannable
                     // destination keeps the Numbered default.
-                    this.plan_extraction(view, destination, guard, path, selection, cx);
+                    let password = view.read(cx).password.clone();
+                    this.plan_extraction(
+                        view,
+                        destination,
+                        guard,
+                        path,
+                        selection,
+                        password,
+                        w,
+                        cx,
+                    );
                 }
             });
         })
@@ -209,17 +231,27 @@ impl Workspace {
         guard: OperationGuard,
         archive: PathBuf,
         selection: Vec<String>,
+        password: Option<String>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let scan = cx.background_executor().spawn({
             let archive = archive.clone();
             let scanned_destination = destination.clone();
             let selection = selection.clone();
-            async move { archive_extract::collisions(&archive, &scanned_destination, &selection) }
+            let scanned_password = password.clone();
+            async move {
+                archive_extract::collisions(
+                    &archive,
+                    &scanned_destination,
+                    &selection,
+                    scanned_password.as_deref(),
+                )
+            }
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(w, async move |weak, cx| {
             let scanned = scan.await;
-            let _ = weak.update(cx, |this, cx| match scanned {
+            let _ = weak.update_in(cx, |this, w, cx| match scanned {
                 Ok(collisions) if !collisions.is_empty() => {
                     this.offer_conflict_sheet(
                         view,
@@ -231,13 +263,15 @@ impl Workspace {
                         cx,
                     );
                 }
-                Ok(_) => this.start_extraction(view, destination, guard, selection, cx),
+                Ok(_) => {
+                    this.start_extraction(view, destination, guard, selection, password, w, cx)
+                }
                 Err(_) => {
                     this.report_toast(
                         "Couldn't scan for collisions · existing files kept as numbered copies",
                         cx,
                     );
-                    this.start_extraction(view, destination, guard, selection, cx);
+                    this.start_extraction(view, destination, guard, selection, password, w, cx);
                 }
             });
         })
@@ -250,6 +284,8 @@ impl Workspace {
         destination: PathBuf,
         guard: OperationGuard,
         selection: Vec<String>,
+        password: Option<String>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // No sheet shown: the Numbered sibling policy stays the default.
@@ -260,6 +296,8 @@ impl Workspace {
             selection,
             ConflictPolicy::Numbered,
             ConflictDecisions::default(),
+            password,
+            w,
             cx,
         );
     }
@@ -275,9 +313,12 @@ impl Workspace {
         selection: Vec<String>,
         policy: ConflictPolicy,
         decisions: ConflictDecisions,
+        password: Option<String>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = view.read(cx).watch.path().to_owned();
+        let unlocked = password.is_some();
         let cancelled = Arc::new(AtomicBool::new(false));
         view.update(cx, |this, cx| {
             this.extraction = Some(Progress {
@@ -297,7 +338,7 @@ impl Workspace {
                 &destination,
                 &selection,
                 policy,
-                None,
+                password.as_deref(),
                 Budget::default(),
                 &cancelled,
                 &mut |name| decisions.resolve(name),
@@ -307,7 +348,7 @@ impl Workspace {
             );
             (result, guard)
         });
-        cx.spawn(async move |weak, cx| {
+        cx.spawn_in(w, async move |weak, cx| {
             while let Some(completed) = rx.next().await {
                 let _ = view.update(cx, |this, cx| {
                     if let Some(progress) = &mut this.extraction {
@@ -321,14 +362,30 @@ impl Workspace {
                 this.extraction = None;
                 cx.notify();
             });
-            let _ = weak.update(cx, |this, cx| {
-                let message = match result {
-                    Ok(run) => archive_extract::completion_message(&run),
+            let _ = weak.update_in(cx, |this, w, cx| {
+                let message = match &result {
+                    Ok(run) => archive_extract::completion_message(run),
                     Err(e) => format!("Extraction stopped · {e}"),
                 };
                 this.report_toast(message, cx);
                 for files in this.favorites_surfaces() {
                     files.update(cx, |files, cx| files.refresh(cx));
+                }
+                // #416: a run that skipped encrypted entries without a
+                // session password offers the unlock card once.
+                if let Ok(run) = &result
+                    && !unlocked
+                    && run.outcomes.iter().any(|outcome| {
+                        matches!(
+                            outcome,
+                            archive_extract::Outcome::Skipped {
+                                reason: archive_extract::SkipReason::Encrypted,
+                                ..
+                            }
+                        )
+                    })
+                {
+                    this.offer_password_sheet(w, cx);
                 }
             });
         })
