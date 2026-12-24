@@ -105,16 +105,17 @@ fn wav_workspace(
     PathBuf,
     Entity<Workspace>,
 ) {
-    wav_workspace_with(cx, tag, 4000)
+    wav_workspace_with(cx, tag, 4000, 1)
 }
 
-/// `wav_workspace` over `sample_count` samples (8 kHz mono PCM16). The Space
+/// `wav_workspace` over `sample_count` samples (8 kHz PCM16). The Space
 /// pins (#428) need a long track: playback runs on the real audio thread, so
 /// a half-second fixture would play out and end before the toggles are read.
 fn wav_workspace_with(
     cx: &mut TestAppContext,
     tag: &str,
     sample_count: usize,
+    channels: u16,
 ) -> (
     gpui::WindowHandle<gpui_component::Root>,
     PathBuf,
@@ -126,7 +127,7 @@ fn wav_workspace_with(
     let samples: Vec<f32> = (0..sample_count)
         .map(|i| ((i % 100) as f32) / 200.0)
         .collect();
-    let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
+    let bytes = omni_core::audio_edit::AudioBuffer::new(8000, channels, samples)
         .encode_wav_pcm16()
         .expect("encode wav");
     std::fs::write(&path, bytes).unwrap();
@@ -412,7 +413,7 @@ fn inline_tag_input_keeps_standard_edit_keys(cx: &mut TestAppContext) {
 fn space_toggles_playback_when_the_audio_surface_is_focused(cx: &mut TestAppContext) {
     // 60 s at 8 kHz (~0.9 MiB PCM16, still under the synchronous edit-load
     // threshold): real-time playback cannot exhaust the track mid-test.
-    let (window, _path, workspace) = wav_workspace_with(cx, "audio-space", 8000 * 60);
+    let (window, _path, workspace) = wav_workspace_with(cx, "audio-space", 8000 * 60, 1);
     focus_audio(&workspace, &window, cx);
 
     // The tooltip hint and the keymap share one source: the resolved Space
@@ -509,4 +510,43 @@ fn space_playpause_binding_is_pinned_to_the_audio_non_input_context() {
         row.2, KEY_CTX_AUDIO_NON_INPUT,
         "Space play/pause must stay scoped to the audio non-input context"
     );
+}
+
+/// A stereo WAV tab with one unsaved Normalize-class edit in its buffer.
+fn edited_stereo_workspace(
+    cx: &mut TestAppContext,
+    tag: &str,
+) -> (
+    gpui::WindowHandle<gpui_component::Root>,
+    PathBuf,
+    Entity<Workspace>,
+) {
+    let (window, path, workspace) = wav_workspace_with(cx, tag, 8000, 2);
+    for cmd in [
+        AudioCommand::ToggleEdit,
+        AudioCommand::SelectAll,
+        AudioCommand::FadeIn,
+    ] {
+        let cmd = Command::Viewer(ViewerCommand::Audio(cmd));
+        run_audio_cmd(cmd, &workspace, &window, cx);
+    }
+    assert!(audio_dirty(&workspace, cx), "the fade is unsaved");
+    (window, path, workspace)
+}
+
+fn audio_dirty(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| {
+        let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+        audio.read(cx).edit_buffer_dirty()
+    })
+}
+
+/// Switching channel re-probes playback; the re-probe must not load the
+/// disk samples over an unsaved edit.
+#[gpui::test]
+fn switching_channel_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = edited_stereo_workspace(cx, "channel-dirty");
+    let next = Command::Viewer(ViewerCommand::Audio(AudioCommand::NextChannel));
+    run_audio_cmd(next, &workspace, &window, cx);
+    assert!(audio_dirty(&workspace, cx), "the unsaved edit survives");
 }
