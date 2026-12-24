@@ -82,7 +82,6 @@ impl ViewerShell {
     /// survive external changes and a save is never raced by a reload.
     /// The per-viewer change-detected step consults this instead of an
     /// inline dirty/saving closure.
-    #[allow(dead_code)]
     pub(crate) fn skip_reload(&self, dirty: bool) -> bool {
         dirty || self.flow.is_saving()
     }
@@ -390,7 +389,6 @@ impl ViewerShell {
     /// guard's baseline; the flow owns everything else. The plan carries
     /// the viewer's busy/stale/closed wording plus any serializer-owned
     /// re-verification re-run immediately before the rename.
-    #[allow(dead_code)]
     pub(crate) fn run_save<V: 'static>(
         &mut self,
         cx: &mut Context<V>,
@@ -430,7 +428,6 @@ impl ViewerShell {
     /// the background dispatch, the completion-time generation re-check
     /// and the watch-stamp observation; the viewer's `work` closure owns
     /// only its format's bytes.
-    #[allow(dead_code)]
     pub(crate) fn run_save_with<V: 'static, T: Send + 'static>(
         &mut self,
         cx: &mut Context<V>,
