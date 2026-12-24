@@ -1166,6 +1166,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Rename Bookmark on Current Page…",
+        pdf(PdfCommand::RenameBookmark),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Use Logical Page Numbers",
+        pdf(PdfCommand::ToggleLogicalPages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Continuous Scroll Layout",
         pdf(PdfCommand::SetLayout(
             omni_core::pdf_reading::PdfLayoutMode::Continuous,

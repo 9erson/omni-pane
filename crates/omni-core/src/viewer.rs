@@ -364,6 +364,17 @@ pub enum MediaState {
         zoom: ZoomState,
         #[serde(default)]
         page: u32,
+        #[serde(default)]
+        layout: crate::pdf_reading::PdfLayoutMode,
+        /// Use Dark Appearance for PDF; display only.
+        #[serde(default)]
+        dark_appearance: bool,
+        /// Show the document's logical page labels where it defines them.
+        #[serde(default = "default_logical_pages")]
+        logical_pages: bool,
+        /// The user's personal bookmarks and their names.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bookmarks: Vec<crate::pdf_reading::PdfBookmark>,
     },
     Sheet {
         /// Active sheet index; clamped to the workbook's sheet count when used.
@@ -427,6 +438,10 @@ impl Default for MediaState {
     }
 }
 
+fn default_logical_pages() -> bool {
+    true
+}
+
 /// Serde default for `MediaState::Audio::speed` (a plain `#[serde(default)]`
 /// would deserialize a missing field as `0.0`, which is not a valid rate).
 fn default_audio_speed() -> f32 {
@@ -488,6 +503,10 @@ impl MediaState {
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),
                 page: 0,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
             ViewerKind::Sheet => Self::Sheet {
                 sheet: 0,
@@ -2820,6 +2839,10 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 0,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
 
@@ -2834,6 +2857,10 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 999999,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
 
@@ -2962,6 +2989,10 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 2,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
         assert!(legacy_pdf.is_valid());
@@ -2970,6 +3001,10 @@ mod tests {
         let fit_pdf = MediaState::Pdf {
             zoom: fit_page,
             page: 3,
+            layout: Default::default(),
+            dark_appearance: false,
+            logical_pages: true,
+            bookmarks: Vec::new(),
         };
         let restored: MediaState =
             serde_json::from_str(&serde_json::to_string(&fit_pdf).unwrap()).unwrap();

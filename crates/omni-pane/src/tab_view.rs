@@ -562,7 +562,22 @@ impl TabView {
                 page,
                 frame,
             } => Self::image(path, zoom, view, page, frame, tab, w, cx),
-            MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
+            MediaState::Pdf {
+                zoom,
+                page,
+                layout,
+                dark_appearance,
+                logical_pages,
+                bookmarks,
+            } => {
+                let view = Self::pdf(path, zoom, page, tab, w, cx);
+                if let Self::Pdf(pdf) = &view {
+                    pdf.update(cx, |pdf, _| {
+                        pdf.restore_reading_state(layout, dark_appearance, logical_pages, bookmarks)
+                    });
+                }
+                view
+            }
             MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {
                 Self::audio(path, position_ms, speed, tab, w, cx)

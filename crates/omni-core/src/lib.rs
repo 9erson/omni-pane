@@ -2001,6 +2001,10 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 page: 420,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
         };
         session.validate()?;
@@ -2016,6 +2020,10 @@ dark_theme = "one-dark-pro"
                 state: MediaState::Pdf {
                     zoom: ZoomState::default(),
                     page: 0,
+                    layout: Default::default(),
+                    dark_appearance: false,
+                    logical_pages: true,
+                    bookmarks: Vec::new(),
                 },
             }
         );
@@ -2031,6 +2039,10 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 page: 3,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
         };
         assert!(session.validate().is_err());

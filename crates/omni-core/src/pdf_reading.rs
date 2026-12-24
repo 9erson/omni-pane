@@ -107,43 +107,83 @@ impl PageLabels {
     }
 }
 
+/// One personal bookmark: a page and the user's optional name for it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PdfBookmark {
+    pub page: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// The longest personal bookmark name, in characters.
+pub const MAX_BOOKMARK_NAME: usize = 120;
+
 /// Personal bookmarks (#437): the user's own page marks, kept in insertion
 /// order and entirely separate from the document's read-only Table of
 /// Contents outline.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct PdfBookmarks {
-    pages: Vec<u32>,
+    entries: Vec<PdfBookmark>,
 }
 
 impl PdfBookmarks {
+    /// Restore persisted entries; a page listed twice keeps its first entry.
+    pub fn from_entries(entries: Vec<PdfBookmark>) -> Self {
+        let mut marks = Self::default();
+        for entry in entries {
+            if !marks.contains(entry.page) {
+                marks.entries.push(entry);
+            }
+        }
+        marks
+    }
+
     /// Add `page` if missing, remove it if present. Returns `true` when the
     /// page is now bookmarked.
     pub fn toggle(&mut self, page: u32) -> bool {
-        match self.pages.iter().position(|&p| p == page) {
-            Some(ix) => {
-                self.pages.remove(ix);
-                false
-            }
-            None => {
-                self.pages.push(page);
-                true
-            }
+        if self.remove(page) {
+            false
+        } else {
+            self.entries.push(PdfBookmark { page, name: None });
+            true
         }
     }
 
+    /// Name the bookmark on `page`. A blank name clears it, so the row
+    /// shows the page label again. Returns whether anything changed.
+    pub fn rename(&mut self, page: u32, name: &str) -> bool {
+        let name = name.trim();
+        let name: Option<String> =
+            (!name.is_empty()).then(|| name.chars().take(MAX_BOOKMARK_NAME).collect());
+        match self.entries.iter_mut().find(|entry| entry.page == page) {
+            Some(entry) if entry.name != name => {
+                entry.name = name;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn name(&self, page: u32) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.page == page)
+            .and_then(|entry| entry.name.as_deref())
+    }
+
     pub fn contains(&self, page: u32) -> bool {
-        self.pages.contains(&page)
+        self.entries.iter().any(|entry| entry.page == page)
     }
 
     pub fn remove(&mut self, page: u32) -> bool {
-        let before = self.pages.len();
-        self.pages.retain(|&p| p != page);
-        self.pages.len() != before
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.page != page);
+        self.entries.len() != before
     }
 
-    /// Bookmarked pages in insertion order (the order the user created them).
-    pub fn pages(&self) -> &[u32] {
-        &self.pages
+    /// Bookmarks in insertion order (the order the user created them).
+    pub fn entries(&self) -> &[PdfBookmark] {
+        &self.entries
     }
 }
 
@@ -400,29 +440,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bookmarks_toggle_adds_and_removes_without_duplicates() {
-        let mut marks = PdfBookmarks::default();
-        assert!(!marks.contains(3));
-        assert!(marks.toggle(3), "first toggle adds");
-        assert!(marks.contains(3));
-        assert_eq!(marks.pages(), &[3]);
-        assert!(marks.toggle(7));
-        assert_eq!(marks.pages(), &[3, 7], "insertion order");
-        assert!(!marks.toggle(3), "second toggle removes");
-        assert_eq!(marks.pages(), &[7]);
-        assert!(marks.toggle(3), "toggling a removed page re-adds it");
-        assert_eq!(marks.pages(), &[7, 3]);
+    fn pages(marks: &PdfBookmarks) -> Vec<u32> {
+        marks.entries().iter().map(|entry| entry.page).collect()
     }
 
     #[test]
-    fn bookmarks_remove_drops_matches_and_reports_change() {
+    fn bookmarks_toggle_adds_and_removes_without_duplicates() {
         let mut marks = PdfBookmarks::default();
-        marks.toggle(1);
-        marks.toggle(2);
+        assert!(marks.toggle(4));
+        assert!(marks.toggle(1));
+        assert_eq!(pages(&marks), [4, 1]);
+        assert!(!marks.toggle(4));
+        assert_eq!(pages(&marks), [1]);
+        assert!(!marks.remove(9));
         assert!(marks.remove(1));
-        assert!(!marks.remove(1), "removing an absent page reports false");
-        assert_eq!(marks.pages(), &[2]);
+        assert!(marks.entries().is_empty());
+    }
+
+    #[test]
+    fn bookmark_names_trim_clear_and_survive_serialization() {
+        let mut marks = PdfBookmarks::default();
+        marks.toggle(2);
+        assert!(!marks.rename(7, "missing page"));
+        assert!(marks.rename(2, "  Appendix  "));
+        assert!(!marks.rename(2, "Appendix"));
+        assert_eq!(marks.name(2), Some("Appendix"));
+        let json = serde_json::to_string(marks.entries()).expect("serialize");
+        let back = PdfBookmarks::from_entries(serde_json::from_str(&json).expect("parse"));
+        assert_eq!(back, marks);
+        assert!(marks.rename(2, "  "));
+        assert_eq!(marks.name(2), None);
+        marks.rename(2, &"x".repeat(500));
+        assert_eq!(marks.name(2).map(str::len), Some(MAX_BOOKMARK_NAME));
+    }
+
+    #[test]
+    fn restored_bookmarks_drop_duplicate_pages() {
+        let entry = |page| PdfBookmark { page, name: None };
+        let marks = PdfBookmarks::from_entries(vec![entry(3), entry(1), entry(3)]);
+        assert_eq!(pages(&marks), [3, 1]);
     }
 
     #[test]

@@ -2083,6 +2083,10 @@ pub struct PdfView {
     /// Logical page labels (#437) from the document's /PageLabels tree;
     /// decimal identity when the document defines none.
     page_labels: omni_core::pdf_reading::PageLabels,
+    /// Show those labels; off shows physical page numbers.
+    logical_pages: bool,
+    bookmark_input: Entity<InputState>,
+    bookmark_editing: Option<u32>,
     /// Accumulated wheel travel in Single Page mode (#437); a full step
     /// turns one page and resets.
     wheel_page_travel: f64,
@@ -2345,6 +2349,17 @@ impl PdfView {
         })
         .detach();
 
+        let bookmark_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bookmark name"));
+        cx.subscribe_in(&bookmark_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.finish_bookmark_rename(true, cx);
+                window.focus(&this.shell.focus);
+            } else if matches!(event, InputEvent::Blur) {
+                this.finish_bookmark_rename(true, cx);
+            }
+        })
+        .detach();
+
         // The form layer's shared inline text editor (#446): Enter
         // commits the value through the shared edit session, blur cancels.
         let form_input = cx.new(|cx| InputState::new(window, cx).placeholder("Fill this field…"));
@@ -2405,6 +2420,9 @@ impl PdfView {
             bookmarks: omni_core::pdf_reading::PdfBookmarks::default(),
             metrics_unit: omni_core::pdf_reading::MetricsUnit::Points,
             page_labels: omni_core::pdf_reading::PageLabels::default(),
+            logical_pages: true,
+            bookmark_input,
+            bookmark_editing: None,
             wheel_page_travel: 0.0,
             doc: None,
             worker: None,
@@ -2556,6 +2574,10 @@ impl PdfView {
             state: MediaState::Pdf {
                 zoom: self.zoom,
                 page: self.current_page,
+                layout: self.layout,
+                dark_appearance: self.dark_appearance,
+                logical_pages: self.logical_pages,
+                bookmarks: self.bookmarks.entries().to_vec(),
             },
         }
     }
@@ -2583,8 +2605,62 @@ impl PdfView {
             let clamped = self
                 .current_page
                 .min((self.page_sizes.len().max(1) - 1) as u32);
-            self.page_labels.label_for(clamped as usize)
+            self.labels().label_for(clamped as usize)
         })
+    }
+
+    /// The page labels on screen: the document's logical ones unless the
+    /// user switched to physical page numbers.
+    fn labels(&self) -> &omni_core::pdf_reading::PageLabels {
+        static PHYSICAL: std::sync::LazyLock<omni_core::pdf_reading::PageLabels> =
+            std::sync::LazyLock::new(Default::default);
+        if self.logical_pages {
+            &self.page_labels
+        } else {
+            &PHYSICAL
+        }
+    }
+
+    /// Apply the persisted reading state, before the document is probed.
+    pub(crate) fn restore_reading_state(
+        &mut self,
+        layout: omni_core::pdf_reading::PdfLayoutMode,
+        dark_appearance: bool,
+        logical_pages: bool,
+        bookmarks: Vec<omni_core::pdf_reading::PdfBookmark>,
+    ) {
+        self.layout = layout;
+        self.dark_appearance = dark_appearance;
+        self.logical_pages = logical_pages;
+        self.bookmarks = omni_core::pdf_reading::PdfBookmarks::from_entries(bookmarks);
+    }
+
+    /// Open the inline name editor on the bookmark for `page`.
+    fn begin_bookmark_rename(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.bookmarks.contains(page) {
+            self.edit_status = Some("No bookmark on this page · add one first".into());
+            cx.notify();
+            return;
+        }
+        self.rail = Some(Rail::Marks);
+        self.bookmark_editing = Some(page);
+        let name = self.bookmarks.name(page).unwrap_or_default().to_owned();
+        self.bookmark_input.update(cx, |input, cx| {
+            input.set_value(&name, w, cx);
+            input.focus(w, cx);
+        });
+        cx.notify();
+    }
+
+    fn finish_bookmark_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.bookmark_editing.take() else {
+            return;
+        };
+        if keep {
+            let name = self.bookmark_input.read(cx).value().to_string();
+            self.bookmarks.rename(page, &name);
+        }
+        cx.notify();
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
@@ -3018,7 +3094,7 @@ impl PdfView {
         self.page_input.update(cx, |input, cx| {
             // Seed with the logical label (#437): under logical numbering the
             // draft shows e.g. `iv`, matching what the HUD displays.
-            input.set_value(&self.page_labels.label_for(page_num as usize), window, cx);
+            input.set_value(&self.labels().label_for(page_num as usize), window, cx);
             input.focus(window, cx);
         });
         self.page_editing = true;
@@ -3035,7 +3111,7 @@ impl PdfView {
         let text = self.page_input.read(cx).value().to_string();
         // Go to Page accepts both plain numbers and logical labels (#437);
         // decimal input keeps the same clamping as before.
-        if let Some(page_index) = self.page_labels.parse_input(&text, self.page_sizes.len()) {
+        if let Some(page_index) = self.labels().parse_input(&text, self.page_sizes.len()) {
             let page = page_index as u32;
             if page != self.current_page {
                 self.jump(page, ScrollStrategy::Top);
@@ -4378,12 +4454,18 @@ impl PdfView {
                     self.bookmarks.toggle(self.current_page);
                     if self.rail == Some(Rail::Marks) {
                         self.rail_scroll.scroll_to_item(
-                            self.bookmarks.pages().len().saturating_sub(1),
+                            self.bookmarks.entries().len().saturating_sub(1),
                             ScrollStrategy::Bottom,
                         );
                     }
                     self.reveal_hud(window, cx);
                 }
+                cx.notify();
+            }
+            PdfCommand::RenameBookmark => self.begin_bookmark_rename(self.current_page, window, cx),
+            PdfCommand::ToggleLogicalPages => {
+                self.logical_pages = !self.logical_pages;
+                self.reveal_hud(window, cx);
                 cx.notify();
             }
             PdfCommand::CycleMetricsUnit => {
@@ -6161,11 +6243,11 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (label, page) = match rail {
-            Rail::Thumbnails => (self.page_labels.label_for(index), index as u32),
+            Rail::Thumbnails => (self.labels().label_for(index), index as u32),
             Rail::Toc => self.info.bookmarks[index].clone(),
             Rail::Marks => {
-                let page = self.bookmarks.pages()[index];
-                (self.page_labels.label_for(page as usize), page)
+                let page = self.bookmarks.entries()[index].page;
+                (self.labels().label_for(page as usize), page)
             }
             Rail::Notes => unreachable!(),
         };
@@ -6219,7 +6301,14 @@ impl PdfView {
                     cx.listener(move |this, event, w, cx| this.rail_press(index, event, w, cx)),
                 )
             })
-            .on_click(cx.listener(move |this, _, w, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                if rail == Rail::Marks && this.bookmark_editing.is_some() {
+                    return;
+                }
+                if rail == Rail::Marks && event.click_count() == 2 {
+                    this.begin_bookmark_rename(page, w, cx);
+                    return;
+                }
                 // A press that became a reorder drag must not also jump.
                 if thumbnails && std::mem::take(&mut this.rail_did_drag) {
                     return;
@@ -6247,12 +6336,47 @@ impl PdfView {
                 self.spawn_page_raster(page, 0, (88. / pw).min(108. / ph), w, cx);
             }
             row = row.h(px(THUMB_ROW_H as f32)).child(slot);
+        } else if rail == Rail::Marks {
+            let row = row.h(px(34.)).flex_row().gap_1();
+            if self.bookmark_editing == Some(page) {
+                return row
+                    .child(Input::new(&self.bookmark_input).small())
+                    .into_any_element();
+            }
+            let text = match self.bookmarks.name(page) {
+                Some(name) => format!("{label} · {name}"),
+                None => format!("Page {label}"),
+            };
+            return row
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(
+                    Button::new(("pdf-bookmark-rename", index))
+                        .xsmall()
+                        .label("✎")
+                        .tooltip("Rename Bookmark")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.begin_bookmark_rename(page, w, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("pdf-bookmark-remove", index))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Remove Bookmark")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bookmarks.remove(page);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
         } else {
             row = row
                 .h(px(34.))
                 .child(div().w_full().truncate().child(format!(
                     "{} · {label}",
-                    self.page_labels.label_for(page as usize)
+                    self.labels().label_for(page as usize)
                 )));
             return row.into_any_element();
         }
@@ -6706,7 +6830,7 @@ impl PdfView {
             let SidebarRow::Annotation(info) = row else {
                 if let SidebarRow::Signature(page, index, signature) = row {
                     let page_u32 = page as u32;
-                    let page_label = self.page_labels.label_for(page);
+                    let page_label = self.labels().label_for(page);
                     let mut signature_row = div()
                         .flex()
                         .flex_col()
@@ -6761,7 +6885,7 @@ impl PdfView {
                     // Pending redaction marks (#445): removable until the
                     // confirmed save, exactly like the other markup rows.
                     let page_u32 = page as u32;
-                    let page_label = self.page_labels.label_for(page);
+                    let page_label = self.labels().label_for(page);
                     let mut redaction_row = div()
                         .flex()
                         .flex_col()
@@ -6813,7 +6937,7 @@ impl PdfView {
                     unreachable!("sidebar row");
                 };
                 let page_u32 = page as u32;
-                let page_label = self.page_labels.label_for(page);
+                let page_label = self.labels().label_for(page);
                 let kind_label = shape.kind.label();
                 let mut shape_row = div()
                     .flex()
@@ -6887,7 +7011,7 @@ impl PdfView {
 
             let (page, index) = (info.page, info.index);
             let editing = self.note_editing == Some((page, index));
-            let page_label = self.page_labels.label_for(page as usize);
+            let page_label = self.labels().label_for(page as usize);
             let kind_label = info.kind.label();
             let preview = info.preview(80);
             let author = info.author.clone();
@@ -7000,7 +7124,7 @@ impl PdfView {
         let (heading, count) = match rail {
             Rail::Thumbnails => ("Pages", self.page_sizes.len()),
             Rail::Toc => ("Table of Contents", self.info.bookmarks.len()),
-            Rail::Marks => ("Bookmarks", self.bookmarks.pages().len()),
+            Rail::Marks => ("Bookmarks", self.bookmarks.entries().len()),
             Rail::Notes => ("Highlights & Notes", self.filtered_markup().len()),
         };
         let body = if rail == Rail::Notes {
@@ -7072,7 +7196,13 @@ impl PdfView {
         if rail == Rail::Thumbnails {
             container = container.child(self.rail_toolbar(w));
         }
-        if matches!(rail, Rail::Thumbnails | Rail::Notes) {
+        if rail == Rail::Marks {
+            container = container.on_action(cx.listener(|this, _: &Escape, w, cx| {
+                this.finish_bookmark_rename(false, cx);
+                w.focus(&this.shell.focus);
+            }));
+        }
+        if matches!(rail, Rail::Thumbnails | Rail::Notes | Rail::Marks) {
             // The honest one-line status for page edits and markup edits —
             // refusal reasons, save/revert outcomes — never a silent failure.
             if let Some(status) = self.edit_status.clone() {
@@ -7174,7 +7304,7 @@ impl PdfView {
                     .text_color(cx.theme().foreground)
                     .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
                     .child(page_indicator(
-                        &self.page_labels,
+                        self.labels(),
                         self.current_page,
                         total_pages,
                     ))
@@ -8608,6 +8738,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn bookmark_names_page_numbering_and_layout_survive_a_restore(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_reading::{PageLabels, PdfLayoutMode};
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-restore");
+        window
+            .update(cx, |this, window, cx| {
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0); 2];
+                this.page_labels = PageLabels::from_labels(vec!["i".into(), "ii".into()]);
+
+                this.apply_pdf_command(PdfCommand::RenameBookmark, window, cx);
+                assert_eq!(this.bookmark_editing, None, "no bookmark to name yet");
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
+                this.apply_pdf_command(PdfCommand::RenameBookmark, window, cx);
+                assert_eq!(this.rail, Some(Rail::Marks));
+                this.bookmark_input
+                    .update(cx, |input, cx| input.set_value("Preface", window, cx));
+                this.finish_bookmark_rename(true, cx);
+                assert_eq!(this.bookmarks.name(0), Some("Preface"));
+
+                assert_eq!(this.footer_page().as_deref(), Some("i"));
+                this.apply_pdf_command(PdfCommand::ToggleLogicalPages, window, cx);
+                assert_eq!(this.footer_page().as_deref(), Some("1"));
+                this.layout = PdfLayoutMode::TwoPages;
+                this.dark_appearance = true;
+
+                let Resource::Media { state, .. } = this.resource() else {
+                    panic!("a PDF view is a media resource");
+                };
+                let json = serde_json::to_string(&state).expect("serialize");
+                let MediaState::Pdf {
+                    layout,
+                    dark_appearance,
+                    logical_pages,
+                    bookmarks,
+                    ..
+                } = serde_json::from_str(&json).expect("parse")
+                else {
+                    panic!("PDF state expected");
+                };
+                this.layout = PdfLayoutMode::Continuous;
+                this.dark_appearance = false;
+                this.logical_pages = true;
+                this.bookmarks = Default::default();
+                this.restore_reading_state(layout, dark_appearance, logical_pages, bookmarks);
+                assert_eq!(this.layout, PdfLayoutMode::TwoPages);
+                assert!(this.dark_appearance);
+                assert!(!this.logical_pages);
+                assert_eq!(this.bookmarks.name(0), Some("Preface"));
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
     fn personal_bookmarks_toggle_rail_and_metrics_units_change_inspector_rows(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -8619,14 +8804,14 @@ mod tests {
 
                 // Personal bookmarks add, show in their own rail, and remove
                 // — independent of the read-only TOC outline.
-                assert!(this.bookmarks.pages().is_empty());
+                assert!(this.bookmarks.entries().is_empty());
                 this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
-                assert_eq!(this.bookmarks.pages(), &[0]);
+                assert_eq!(this.bookmarks.entries()[0].page, 0);
                 this.apply_pdf_command(PdfCommand::ToggleBookmarksRail, window, cx);
                 assert_eq!(this.rail, Some(Rail::Marks));
                 this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
                 assert!(
-                    this.bookmarks.pages().is_empty(),
+                    this.bookmarks.entries().is_empty(),
                     "second toggle on the page removes the bookmark"
                 );
 

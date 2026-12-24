@@ -492,6 +492,11 @@ pub(crate) enum PdfCommand {
     ToggleDarkAppearance,
     /// Add or remove the personal bookmark (#437) on the current page.
     ToggleBookmark,
+    /// Name the personal bookmark on the current page.
+    RenameBookmark,
+    /// Switch page numbers between the document's logical labels and
+    /// physical positions.
+    ToggleLogicalPages,
     /// Cycle the PDF Metrics Inspector unit (#437):
     /// points → inches → centimeters → points.
     CycleMetricsUnit,
