@@ -253,8 +253,45 @@ pub(crate) enum DocCommand {
     ToggleEdit,
     Review(crate::docx::DocPanel),
     Export(crate::docx::DocExport),
-    /// Save edit-buffer changes back to the .docx file atomically.
+    /// Save edit-buffer changes back to the document atomically.
     SaveEdits,
+    /// Undo or redo one step of the draft: typing, formatting and structure
+    /// share a history (#534).
+    Undo,
+    Redo,
+    /// Toggle inline formatting over the selection (#534).
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    /// Step the touched paragraphs through title, headings and body text.
+    CycleHeading,
+    /// Step the touched paragraphs through bulleted, numbered and no list.
+    ToggleList,
+}
+
+impl DocCommand {
+    /// Verbs that act on the draft and only exist in Edit mode.
+    pub(crate) const fn needs_edit_mode(self) -> bool {
+        match self {
+            Self::Undo
+            | Self::Redo
+            | Self::Bold
+            | Self::Italic
+            | Self::Underline
+            | Self::Strikethrough
+            | Self::CycleHeading
+            | Self::ToggleList => true,
+            Self::ZoomIn
+            | Self::ZoomOut
+            | Self::ZoomBy(_)
+            | Self::ZoomActual
+            | Self::ToggleEdit
+            | Self::Review(_)
+            | Self::Export(_)
+            | Self::SaveEdits => false,
+        }
+    }
 }
 
 /// Audio player verbs.
@@ -392,6 +429,7 @@ impl ViewerCommand {
             Self::Pdf(_) => keys::KEY_CTX_PDF,
             Self::Sheet(_) => keys::KEY_CTX_SHEET,
             Self::Audio(_) => keys::KEY_CTX_AUDIO,
+            Self::Doc(command) if command.needs_edit_mode() => keys::KEY_CTX_DOC_EDIT,
             Self::Doc(_) => keys::KEY_CTX_DOC,
             Self::Video(_) => keys::KEY_CTX_VIDEO,
             Self::Epub(_) => keys::KEY_CTX_EPUB,

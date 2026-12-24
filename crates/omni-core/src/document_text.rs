@@ -5,14 +5,45 @@
 //! sequence, list membership carried per paragraph as kind plus nesting
 //! depth so viewers keep their numbering and rendering behavior local.
 
+/// Opaque pointer to the markup a run or block was read from. It travels
+/// with content through edits so a writer can keep authored properties the
+/// model does not describe. Provenance is not content: two values always
+/// compare equal, and [`Source::same`] tells them apart where it matters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Source(Option<u32>);
+
+impl Source {
+    pub fn at(index: usize) -> Self {
+        Self(u32::try_from(index).ok())
+    }
+
+    pub fn index(self) -> Option<usize> {
+        self.0.map(|index| index as usize)
+    }
+
+    pub fn same(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Source {}
+
 /// Active inline formatting flags carried on a text run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
     /// An external http(s) link target; other schemes stay `None`.
     pub link: Option<String>,
+    pub source: Source,
 }
 
 /// Inline content of one paragraph.
@@ -34,6 +65,12 @@ impl Run {
     pub fn as_text(&self) -> &str {
         match self {
             Self::Span { text, .. } => text,
+        }
+    }
+
+    pub fn style(&self) -> &RunStyle {
+        match self {
+            Self::Span { style, .. } => style,
         }
     }
 }
@@ -62,6 +99,7 @@ pub const MAX_LIST_DEPTH: u8 = 8;
 pub struct Paragraph {
     pub runs: Vec<Run>,
     pub list: Option<ListMark>,
+    pub source: Source,
 }
 
 /// One table cell: plain paragraphs (lists never nest inside cells).
@@ -74,9 +112,42 @@ pub struct Cell {
 /// `1..=6` are heading levels 1 to 6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    Heading { level: u8, runs: Vec<Run> },
+    Heading {
+        level: u8,
+        runs: Vec<Run>,
+        source: Source,
+    },
     Paragraph(Paragraph),
-    Table { rows: Vec<Vec<Cell>> },
+    Table {
+        rows: Vec<Vec<Cell>>,
+        source: Source,
+    },
+}
+
+impl Block {
+    pub fn source(&self) -> Source {
+        match self {
+            Self::Heading { source, .. } | Self::Table { source, .. } => *source,
+            Self::Paragraph(paragraph) => paragraph.source,
+        }
+    }
+
+    /// Runs of a paragraph-like block; `None` for tables.
+    pub fn runs(&self) -> Option<&[Run]> {
+        match self {
+            Self::Heading { runs, .. } => Some(runs),
+            Self::Paragraph(paragraph) => Some(&paragraph.runs),
+            Self::Table { .. } => None,
+        }
+    }
+
+    pub fn runs_mut(&mut self) -> Option<&mut Vec<Run>> {
+        match self {
+            Self::Heading { runs, .. } => Some(runs),
+            Self::Paragraph(paragraph) => Some(&mut paragraph.runs),
+            Self::Table { .. } => None,
+        }
+    }
 }
 
 /// The document: one flat block sequence.
@@ -115,7 +186,7 @@ fn text_entries(doc: &Document) -> Vec<String> {
                 entries.push(runs.iter().map(Run::as_text).collect());
             }
             Block::Paragraph(paragraph) => entries.push(paragraph_text(paragraph)),
-            Block::Table { rows } => {
+            Block::Table { rows, .. } => {
                 for row in rows {
                     entries.push(row_text(row));
                 }
@@ -151,6 +222,26 @@ pub fn toggle_italic(doc: &mut Document, range: std::ops::Range<usize>) {
         range,
         |style| style.italic,
         |style, on| style.italic = on,
+    );
+}
+
+/// Toggles underline over a byte range; see `toggle_bold` for semantics.
+pub fn toggle_underline(doc: &mut Document, range: std::ops::Range<usize>) {
+    toggle_flag(
+        doc,
+        range,
+        |style| style.underline,
+        |style, on| style.underline = on,
+    );
+}
+
+/// Toggles strikethrough over a byte range; see `toggle_bold` for semantics.
+pub fn toggle_strikethrough(doc: &mut Document, range: std::ops::Range<usize>) {
+    toggle_flag(
+        doc,
+        range,
+        |style| style.strikethrough,
+        |style, on| style.strikethrough = on,
     );
 }
 
@@ -197,12 +288,14 @@ fn split_runs_at(runs: &mut Vec<Run>, at: usize) {
     }
 }
 
-/// Merge adjacent runs carrying identical styles.
-fn merge_runs(runs: &mut Vec<Run>) {
+/// Merge adjacent runs carrying identical styles from the same source.
+pub(crate) fn merge_runs(runs: &mut Vec<Run>) {
     let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs.drain(..) {
         let same_style = match (&merged.last(), &run) {
-            (Some(Run::Span { style: prev, .. }), Run::Span { style, .. }) => prev == style,
+            (Some(Run::Span { style: prev, .. }), Run::Span { style, .. }) => {
+                prev == style && prev.source.same(style.source)
+            }
             _ => false,
         };
         if same_style && let Some(Run::Span { text: prev, .. }) = merged.last_mut() {
@@ -245,7 +338,7 @@ fn toggle_flag(
         let runs: &[Run] = match block {
             Block::Heading { runs, .. } => runs,
             Block::Paragraph(paragraph) => &paragraph.runs,
-            Block::Table { rows } => {
+            Block::Table { rows, .. } => {
                 span_index += rows.len();
                 continue;
             }
@@ -291,7 +384,7 @@ fn toggle_flag(
         let runs: &mut Vec<Run> = match block {
             Block::Heading { runs, .. } => runs,
             Block::Paragraph(paragraph) => &mut paragraph.runs,
-            Block::Table { rows } => {
+            Block::Table { rows, .. } => {
                 span_index += rows.len();
                 continue;
             }
@@ -341,7 +434,7 @@ fn for_each_touched_block(
         let Some((entry_start, entry_end)) = spans.get(span_index).copied() else {
             break;
         };
-        if let Block::Table { rows } = block {
+        if let Block::Table { rows, .. } = block {
             span_index += rows.len();
             continue;
         }
@@ -365,19 +458,29 @@ pub fn set_heading(doc: &mut Document, range: std::ops::Range<usize>, level: Opt
     if level.is_some_and(|level| !(1..=6).contains(&level)) {
         return;
     }
+    apply_heading(doc, range, level);
+}
+
+fn apply_heading(doc: &mut Document, range: std::ops::Range<usize>, level: Option<u8>) {
     for_each_touched_block(doc, range, |block| match level {
         Some(level) => {
             if let Block::Paragraph(paragraph) = &mut *block {
-                let runs = std::mem::take(&mut paragraph.runs);
-                *block = Block::Heading { level, runs };
+                *block = Block::Heading {
+                    level,
+                    runs: std::mem::take(&mut paragraph.runs),
+                    source: paragraph.source,
+                };
             } else if let Block::Heading { level: current, .. } = block {
                 *current = level;
             }
         }
         None => {
-            if let Block::Heading { runs, .. } = &mut *block {
-                let runs = std::mem::take(runs);
-                *block = Block::Paragraph(Paragraph { runs, list: None });
+            if let Block::Heading { runs, source, .. } = &mut *block {
+                *block = Block::Paragraph(Paragraph {
+                    runs: std::mem::take(runs),
+                    list: None,
+                    source: *source,
+                });
             }
         }
     });
@@ -400,12 +503,286 @@ pub fn set_list(doc: &mut Document, range: std::ops::Range<usize>, kind: Option<
     });
 }
 
+/// First paragraph-like block a range touches.
+fn first_touched(doc: &Document, range: std::ops::Range<usize>) -> Option<Block> {
+    let mut first = None;
+    for_each_touched_block(&mut doc.clone(), range, |block| {
+        first.get_or_insert_with(|| block.clone());
+    });
+    first
+}
+
+/// Moves every touched paragraph one step through body text, title (where
+/// the format can store one), heading levels 1 to 6 and back to body text.
+/// The first touched paragraph decides the step, so a mixed selection ends
+/// up uniform. Returns the new level, or `None` when nothing was touched.
+pub fn cycle_heading(
+    doc: &mut Document,
+    range: std::ops::Range<usize>,
+    title: bool,
+) -> Option<Option<u8>> {
+    let next = match first_touched(doc, range.clone())? {
+        Block::Heading { level, .. } => (level < 6).then_some(level + 1),
+        _ => Some(if title { 0 } else { 1 }),
+    };
+    apply_heading(doc, range, next);
+    Some(next)
+}
+
+/// Moves every touched body paragraph through bulleted list, numbered list
+/// and plain text, decided by the first one. Returns the new kind, or
+/// `None` when the range holds no paragraph a list can apply to.
+pub fn toggle_list(doc: &mut Document, range: std::ops::Range<usize>) -> Option<Option<ListKind>> {
+    let mut first = None;
+    for_each_touched_block(doc, range.clone(), |block| {
+        if let Block::Paragraph(paragraph) = block {
+            first.get_or_insert(paragraph.list);
+        }
+    });
+    let next = match first?.map(|mark| mark.kind) {
+        None => Some(ListKind::Bullet),
+        Some(ListKind::Bullet) => Some(ListKind::Ordered),
+        Some(ListKind::Ordered) => None,
+    };
+    set_list(doc, range, next);
+    Some(next)
+}
+
+/// Whether text holds only characters XML documents can store.
+pub fn storable_text(text: &str) -> bool {
+    text.chars().all(|ch| {
+        matches!(ch, '\n' | '\t') || (ch >= ' ' && !matches!(ch, '\u{fffe}' | '\u{ffff}'))
+    })
+}
+
+/// Style for text typed over `range` of a paragraph's concatenated runs:
+/// the first replaced character's, else the character before the caret,
+/// else the one after it. A link only extends when typing inside it.
+fn insertion_style(runs: &[Run], range: &std::ops::Range<usize>) -> RunStyle {
+    let style_at = |offset: usize| {
+        let mut start = 0;
+        runs.iter().find_map(|run| {
+            let end = start + run.as_text().len();
+            let hit = (start..end).contains(&offset);
+            start = end;
+            hit.then(|| run.style().clone())
+        })
+    };
+    if !range.is_empty()
+        && let Some(style) = style_at(range.start)
+    {
+        return style;
+    }
+    let before = range.start.checked_sub(1).and_then(style_at);
+    let after = style_at(range.start);
+    match (before, after) {
+        (Some(before), after) => {
+            let next_link = after.as_ref().and_then(|style| style.link.clone());
+            if before.link.is_none() || before.link == next_link {
+                before
+            } else {
+                after
+                    .filter(|style| style.link.is_none())
+                    .unwrap_or(RunStyle {
+                        link: None,
+                        source: Source::default(),
+                        ..before
+                    })
+            }
+        }
+        (None, Some(after)) if after.link.is_none() => after,
+        (None, Some(after)) => RunStyle {
+            link: None,
+            source: Source::default(),
+            ..after
+        },
+        (None, None) => RunStyle::default(),
+    }
+}
+
+/// Replaces a byte range inside one paragraph's runs, keeping every other
+/// character's style.
+fn splice_runs(runs: &mut Vec<Run>, range: std::ops::Range<usize>, text: &str) {
+    let style = insertion_style(runs, &range);
+    split_runs_at(runs, range.start);
+    split_runs_at(runs, range.end);
+    let mut offset = 0;
+    let mut at = 0;
+    runs.retain(|run| {
+        let start = offset;
+        offset += run.as_text().len();
+        let keep = run.as_text().is_empty() || offset <= range.start || start >= range.end;
+        if keep && offset <= range.start {
+            at += 1;
+        }
+        keep
+    });
+    if !text.is_empty() {
+        runs.insert(
+            at,
+            Run::Span {
+                text: text.to_owned(),
+                style,
+            },
+        );
+    }
+    merge_runs(runs);
+}
+
+/// Replaces a byte range of the flattened plain text. An edit the model
+/// cannot hold is refused with a reason and changes nothing.
+pub fn replace_range(
+    doc: &mut Document,
+    range: std::ops::Range<usize>,
+    text: &str,
+) -> Result<(), String> {
+    if !storable_text(text) {
+        return Err(
+            "unsupported control characters cannot be saved. Remove them and retry.".into(),
+        );
+    }
+    let spans = entry_spans(doc);
+    let hit = |offset: usize| {
+        spans
+            .iter()
+            .position(|(start, end)| (*start..=*end).contains(&offset))
+    };
+    let (Some(entry), Some(last)) = (hit(range.start), hit(range.end)) else {
+        return Err(BOUNDARY_REFUSAL.into());
+    };
+    let (start, _) = spans[entry];
+    let mut index = 0;
+    for block in &mut doc.blocks {
+        let entries = match block {
+            Block::Table { rows, .. } => rows.len(),
+            _ => 1,
+        };
+        if (index..index + entries).contains(&entry) {
+            let Some(runs) = block.runs_mut() else {
+                return Err(TABLE_REFUSAL.into());
+            };
+            let mut edited: String = runs.iter().map(Run::as_text).collect();
+            if last == entry {
+                edited.replace_range(range.start - start..range.end - start, text);
+            }
+            // A blank line is a paragraph break in the flattened text.
+            if last != entry || (edited.contains(SEPARATOR) && !text.is_empty()) {
+                return Err(BOUNDARY_REFUSAL.into());
+            }
+            splice_runs(runs, range.start - start..range.end - start, text);
+            return Ok(());
+        }
+        index += entries;
+    }
+    Err(BOUNDARY_REFUSAL.into())
+}
+
+const BOUNDARY_REFUSAL: &str = "edits must keep the document's paragraph boundaries. Undo added or removed paragraph breaks and retry.";
+const TABLE_REFUSAL: &str =
+    "table text cannot be edited in this version. Revert changes inside tables and retry.";
+
+/// The single replacement that turns `old` into `new`: the old byte range
+/// and the text that takes its place. `caret` is the byte offset after the
+/// edit; it settles which of several equal characters was typed.
+pub fn text_change<'a>(
+    old: &str,
+    new: &'a str,
+    caret: usize,
+) -> Option<(std::ops::Range<usize>, &'a str)> {
+    if old == new {
+        return None;
+    }
+    let common = |a: &str, b: &str| {
+        a.chars()
+            .zip(b.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>()
+    };
+    let tail = new.get(caret..).filter(|tail| old.ends_with(tail));
+    let suffix = tail.map_or_else(
+        || {
+            old.chars()
+                .rev()
+                .zip(new.chars().rev())
+                .take_while(|(a, b)| a == b)
+                .map(|(ch, _)| ch.len_utf8())
+                .sum()
+        },
+        str::len,
+    );
+    let prefix = common(&old[..old.len() - suffix], &new[..new.len() - suffix]);
+    Some((prefix..old.len() - suffix, &new[prefix..new.len() - suffix]))
+}
+
+/// Whether a saved document still holds everything the draft did: the same
+/// blocks, and for every character the same text, flags and link. Run
+/// boundaries may differ, because formats split and join runs freely.
+pub fn preserves(draft: &Document, saved: &Document) -> bool {
+    draft.blocks.len() == saved.blocks.len()
+        && draft
+            .blocks
+            .iter()
+            .zip(&saved.blocks)
+            .all(|(draft, saved)| preserves_block(draft, saved))
+}
+
+fn preserves_block(draft: &Block, saved: &Block) -> bool {
+    match (draft, saved) {
+        (
+            Block::Heading { level, runs, .. },
+            Block::Heading {
+                level: saved_level,
+                runs: saved_runs,
+                ..
+            },
+        ) => level == saved_level && preserves_runs(runs, saved_runs),
+        (Block::Paragraph(draft), Block::Paragraph(saved)) => preserves_paragraph(draft, saved),
+        (Block::Table { rows, .. }, Block::Table { rows: saved, .. }) => {
+            rows.len() == saved.len()
+                && rows.iter().zip(saved).all(|(row, saved)| {
+                    row.len() == saved.len()
+                        && row.iter().zip(saved).all(|(cell, saved)| {
+                            cell.paragraphs.len() == saved.paragraphs.len()
+                                && cell
+                                    .paragraphs
+                                    .iter()
+                                    .zip(&saved.paragraphs)
+                                    .all(|(draft, saved)| preserves_paragraph(draft, saved))
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+fn preserves_paragraph(draft: &Paragraph, saved: &Paragraph) -> bool {
+    draft.list == saved.list && preserves_runs(&draft.runs, &saved.runs)
+}
+
+fn preserves_runs(draft: &[Run], saved: &[Run]) -> bool {
+    fn chars(runs: &[Run]) -> impl Iterator<Item = (char, &RunStyle)> {
+        runs.iter()
+            .flat_map(|run| run.as_text().chars().map(|ch| (ch, run.style())))
+    }
+    let mut saved = chars(saved);
+    chars(draft).all(|(ch, style)| {
+        saved
+            .next()
+            .is_some_and(|(saved_ch, saved)| ch == saved_ch && style == saved)
+    }) && saved.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn para(runs: Vec<Run>) -> Block {
-        Block::Paragraph(Paragraph { runs, list: None })
+        Block::Paragraph(Paragraph {
+            source: Default::default(),
+            runs,
+            list: None,
+        })
     }
 
     fn cell(lines: &[&str]) -> Cell {
@@ -413,6 +790,7 @@ mod tests {
             paragraphs: lines
                 .iter()
                 .map(|line| Paragraph {
+                    source: Default::default(),
                     runs: vec![Run::plain(*line)],
                     list: None,
                 })
@@ -425,15 +803,18 @@ mod tests {
         let doc = Document {
             blocks: vec![
                 Block::Heading {
+                    source: Default::default(),
                     level: 1,
                     runs: vec![Run::plain("Title")],
                 },
                 para(vec![Run::plain("first "), Run::plain("line")]),
                 Block::Table {
+                    source: Default::default(),
                     rows: vec![vec![
                         Cell {
                             paragraphs: vec![
                                 Paragraph {
+                                    source: Default::default(),
                                     runs: vec![Run::plain("a")],
                                     list: None,
                                 },
@@ -450,6 +831,7 @@ mod tests {
 
     fn cell_paragraph(text: &str) -> Paragraph {
         Paragraph {
+            source: Default::default(),
             runs: vec![Run::plain(text)],
             list: None,
         }
@@ -533,6 +915,7 @@ mod tests {
     fn toggle_bold_over_table_cells_only_is_a_no_op() {
         let doc = Document {
             blocks: vec![Block::Table {
+                source: Default::default(),
                 rows: vec![vec![cell(&["cell"])]],
             }],
         };
@@ -587,6 +970,7 @@ mod tests {
         assert_eq!(
             doc.blocks[0],
             Block::Heading {
+                source: Default::default(),
                 level: 2,
                 runs: vec![Run::plain("first")]
             }
@@ -594,6 +978,7 @@ mod tests {
         assert_eq!(
             doc.blocks[1],
             Block::Heading {
+                source: Default::default(),
                 level: 2,
                 runs: vec![Run::plain("second")]
             }
@@ -630,6 +1015,7 @@ mod tests {
             blocks: vec![
                 para(vec![Run::plain("text")]),
                 Block::Table {
+                    source: Default::default(),
                     rows: vec![vec![cell(&["cell"])]],
                 },
             ],
@@ -650,6 +1036,7 @@ mod tests {
             blocks: vec![
                 para(vec![Run::plain("item")]),
                 Block::Heading {
+                    source: Default::default(),
                     level: 1,
                     runs: vec![Run::plain("Head")],
                 },
@@ -716,6 +1103,153 @@ mod tests {
                 assert_eq!(c.runs, &[bold_span("t"), Run::plain("hree")]);
             }
             _ => panic!("expected paragraphs"),
+        }
+    }
+
+    #[test]
+    fn underline_and_strikethrough_split_and_merge_like_bold() {
+        for (toggle, on) in [
+            (
+                toggle_underline as fn(&mut Document, std::ops::Range<usize>),
+                RunStyle {
+                    underline: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                toggle_strikethrough,
+                RunStyle {
+                    strikethrough: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let original = Document {
+                blocks: vec![
+                    para(vec![Run::plain("naïve text")]),
+                    Block::Table {
+                        rows: vec![vec![cell(&["cell"])]],
+                        source: Source::default(),
+                    },
+                ],
+            };
+            let mut doc = original.clone();
+            toggle(&mut doc, 3..3);
+            assert_eq!(doc, original, "an empty selection is a no-op");
+            // Runs past the paragraph into the table, which stays untouched.
+            toggle(&mut doc, 7..40);
+            assert_eq!(
+                para_runs(&doc),
+                &[
+                    Run::plain("naïve "),
+                    Run::Span {
+                        text: "text".into(),
+                        style: on
+                    }
+                ]
+            );
+            assert_eq!(doc.blocks[1], original.blocks[1]);
+            toggle(&mut doc, 7..11);
+            assert_eq!(doc, original, "toggling back merges the runs again");
+        }
+    }
+
+    #[test]
+    fn heading_and_list_cycles_are_uniform_over_mixed_selections() {
+        let mut doc = Document {
+            blocks: vec![
+                para(vec![Run::plain("one")]),
+                Block::Heading {
+                    level: 4,
+                    runs: vec![Run::plain("two")],
+                    source: Source::default(),
+                },
+            ],
+        };
+        let level = |doc: &Document, index: usize| match &doc.blocks[index] {
+            Block::Heading { level, .. } => Some(*level),
+            _ => None,
+        };
+        assert_eq!(cycle_heading(&mut doc, 0..8, true), Some(Some(0)));
+        assert_eq!((level(&doc, 0), level(&doc, 1)), (Some(0), Some(0)));
+        for expected in [1, 2, 3, 4, 5, 6] {
+            assert_eq!(cycle_heading(&mut doc, 1..1, true), Some(Some(expected)));
+        }
+        assert_eq!(cycle_heading(&mut doc, 1..1, true), Some(None));
+        assert_eq!(cycle_heading(&mut doc, 1..1, false), Some(Some(1)));
+        assert_eq!(toggle_list(&mut doc, 1..1), None, "headings hold no list");
+        set_heading(&mut doc, 0..8, None);
+        assert_eq!(toggle_list(&mut doc, 0..8), Some(Some(ListKind::Bullet)));
+        assert_eq!(toggle_list(&mut doc, 0..8), Some(Some(ListKind::Ordered)));
+        assert_eq!(toggle_list(&mut doc, 0..8), Some(None));
+    }
+
+    #[test]
+    fn text_changes_follow_the_caret_between_equal_characters() {
+        assert_eq!(text_change("aab", "aab", 0), None);
+        // An "a" typed first, not last.
+        assert_eq!(text_change("aab", "aaab", 1), Some((0..0, "a")));
+        assert_eq!(text_change("aab", "aaab", 3), Some((2..2, "a")));
+        assert_eq!(text_change("héllo", "hllo", 1), Some((1..3, "")));
+        assert_eq!(text_change("abc", "xyz", 0), Some((0..3, "xyz")));
+    }
+
+    #[test]
+    fn replacing_text_keeps_the_surrounding_styles() {
+        let link = RunStyle {
+            link: Some("https://example.net".into()),
+            ..Default::default()
+        };
+        let mut doc = Document {
+            blocks: vec![para(vec![
+                Run::plain("a "),
+                bold_span("bold"),
+                Run::Span {
+                    text: "link".into(),
+                    style: link.clone(),
+                },
+            ])],
+        };
+        replace_range(&mut doc, 6..6, "er").unwrap();
+        replace_range(&mut doc, 12..12, "!").unwrap();
+        replace_range(&mut doc, 0..1, "the").unwrap();
+        assert_eq!(
+            para_runs(&doc),
+            &[
+                Run::plain("the "),
+                bold_span("bolder"),
+                Run::Span {
+                    text: "link".into(),
+                    style: link
+                },
+                Run::plain("!"),
+            ]
+        );
+        let before = doc.clone();
+        assert!(replace_range(&mut doc, 0..0, "bad\u{7}").is_err());
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn preservation_ignores_run_boundaries_but_no_content() {
+        let one = Document {
+            blocks: vec![para(vec![bold_span("bold"), Run::plain(" tail")])],
+        };
+        let split = Document {
+            blocks: vec![para(vec![
+                bold_span("bo"),
+                bold_span("ld"),
+                Run::plain(" tail"),
+            ])],
+        };
+        assert!(preserves(&one, &split));
+        for other in [
+            vec![para(vec![Run::plain("bold tail")])],
+            vec![para(vec![bold_span("bold"), Run::plain(" tai")])],
+            vec![para(vec![bold_span("bold"), Run::plain(" tail!")])],
+            vec![],
+        ] {
+            assert!(!preserves(&one, &Document { blocks: other }));
         }
     }
 }

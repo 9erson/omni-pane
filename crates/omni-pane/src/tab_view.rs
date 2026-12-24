@@ -756,6 +756,20 @@ impl TabView {
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }
+            ToolbarAction::WordBold => Command::Viewer(ViewerCommand::Doc(DocCommand::Bold)),
+            ToolbarAction::WordItalic => Command::Viewer(ViewerCommand::Doc(DocCommand::Italic)),
+            ToolbarAction::WordUnderline => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::Underline))
+            }
+            ToolbarAction::WordStrikethrough => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::Strikethrough))
+            }
+            ToolbarAction::WordCycleHeading => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::CycleHeading))
+            }
+            ToolbarAction::WordToggleList => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleList))
+            }
             ToolbarAction::SpreadsheetToggleEdit => {
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
             }

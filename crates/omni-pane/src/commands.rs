@@ -716,6 +716,29 @@ impl Workspace {
         Some(mapped)
     }
 
+    /// Map ⌘Z/⌘⇧Z from the menu and palette onto the document draft's own
+    /// history (#534) while its editor holds focus or nothing does.
+    fn doc_edit_verb(
+        &self,
+        cmd: Command,
+        w: &Window,
+        cx: &App,
+    ) -> Option<crate::viewer_commands::DocCommand> {
+        use crate::viewer_commands::DocCommand;
+        let mapped = match cmd {
+            Command::Undo => DocCommand::Undo,
+            Command::Redo => DocCommand::Redo,
+            _ => return None,
+        };
+        let crate::tab_view::TabView::Doc(view) = self.views.get(&self.state.current())? else {
+            return None;
+        };
+        let editor = view.read(cx).edit_focus(cx)?;
+        w.focused(cx)
+            .is_none_or(|focused| focused == editor)
+            .then_some(mapped)
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -1127,6 +1150,8 @@ impl Workspace {
                     self.run(Command::Viewer(ViewerCommand::Pdf(pdf_cmd)), w, cx);
                 } else if let Some(sheet_cmd) = self.sheet_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Sheet(sheet_cmd)), w, cx);
+                } else if let Some(doc_cmd) = self.doc_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Doc(doc_cmd)), w, cx);
                 } else {
                     match cmd {
                         Command::Undo => {
@@ -1998,6 +2023,11 @@ impl Workspace {
                 // is live on the active reading surface.
                 && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
                     || self.epub_selection_live(cx))
+                // Document draft verbs only exist in Edit mode (#534).
+                && !matches!(
+                    self.views.get(&self.state.current()),
+                    Some(crate::tab_view::TabView::Doc(view)) if !view.read(cx).row_is_live(command)
+                )
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(

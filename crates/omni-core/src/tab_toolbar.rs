@@ -33,6 +33,13 @@ pub enum ToolbarAction {
     JsonSource,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
+    /// Document formatting verbs, Edit mode only.
+    WordBold,
+    WordItalic,
+    WordUnderline,
+    WordStrikethrough,
+    WordCycleHeading,
+    WordToggleList,
     /// Toggle spreadsheet view/edit.
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
@@ -71,6 +78,8 @@ pub enum ToolbarIcon {
     Outline,
     /// Split heading-follow toggle glyph.
     Follow,
+    /// No glyph; the button shows its label alone.
+    None,
 }
 
 /// A left-aligned tool button (currently: conditional Save in edit mode).
@@ -271,7 +280,7 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             active: false,
         });
     }
-    let left = if edit_mode {
+    let mut left = if edit_mode {
         vec![ToolbarButton {
             label: "Save",
             icon: ToolbarIcon::Save,
@@ -282,11 +291,46 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
     } else {
         Vec::new()
     };
+    if edit_mode && kind == ToolbarViewKind::Word {
+        left.extend(DOCUMENT_BUTTONS);
+    }
     TabToolbar {
         left,
         views: Some(views),
     }
 }
+
+const fn document_button(
+    label: &'static str,
+    action: ToolbarAction,
+    tooltip: &'static str,
+) -> ToolbarButton {
+    ToolbarButton {
+        label,
+        icon: ToolbarIcon::None,
+        action,
+        tooltip,
+        enabled: true,
+    }
+}
+
+/// The document formatting group, in the order the registry lists it.
+const DOCUMENT_BUTTONS: [ToolbarButton; 6] = [
+    document_button("Bold", ToolbarAction::WordBold, "Bold"),
+    document_button("Italic", ToolbarAction::WordItalic, "Italic"),
+    document_button("Underline", ToolbarAction::WordUnderline, "Underline"),
+    document_button(
+        "Strikethrough",
+        ToolbarAction::WordStrikethrough,
+        "Strikethrough",
+    ),
+    document_button(
+        "Heading",
+        ToolbarAction::WordCycleHeading,
+        "Cycle Heading Level",
+    ),
+    document_button("List", ToolbarAction::WordToggleList, "Toggle List"),
+];
 
 /// The Run toolbar for a Python editor tab (issue #340): one always-enabled
 /// left-aligned Run item, no Views group.

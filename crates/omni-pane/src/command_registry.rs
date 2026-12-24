@@ -22,6 +22,11 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
+/// Wrapper of the document editor's text field (#534), so the document's
+/// other inputs keep their own keys. Bindings use the descendant form: it
+/// matches at the field's depth, where context-free globals also rank.
+pub(crate) const KEY_CTX_DOC_EDIT: &str = "DocEdit";
+pub(crate) const KEY_CTX_DOC_EDIT_INPUT: &str = "DocEdit > Input";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -871,6 +876,47 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         doc(DocCommand::SaveEdits),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
+    // #534: draft verbs, live in Edit mode only.
+    spec(
+        "Undo Document Edit",
+        doc(DocCommand::Undo),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Redo Document Edit",
+        doc(DocCommand::Redo),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Bold",
+        doc(DocCommand::Bold),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Italic",
+        doc(DocCommand::Italic),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Underline",
+        doc(DocCommand::Underline),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Strikethrough",
+        doc(DocCommand::Strikethrough),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Cycle Heading Level",
+        doc(DocCommand::CycleHeading),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    spec(
+        "Toggle List",
+        doc(DocCommand::ToggleList),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
     // #402: the review panels and Word exports are DOCX-only verbs; the
     // `DocxDocument` scope keeps them off ODT tabs while the shared rows
     // above stay format-neutral.
@@ -1353,6 +1399,10 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     epub(EpubCommand::DecreaseFontSize),
     epub(EpubCommand::CycleFontFamily),
     epub(EpubCommand::CycleAppearance),
+    // #534: the document formatting verbs without a default key.
+    doc(DocCommand::Strikethrough),
+    doc(DocCommand::CycleHeading),
+    doc(DocCommand::ToggleList),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1695,6 +1745,14 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-+", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
     ("cmd--", doc(DocCommand::ZoomOut), KEY_CTX_DOC),
     ("cmd-0", doc(DocCommand::ZoomActual), KEY_CTX_DOC),
+    // #534: the input form outranks the global ⌘B/⌘I; the wrapper form
+    // resolves the shortcut hints in menus and tooltips.
+    ("cmd-b", doc(DocCommand::Bold), KEY_CTX_DOC_EDIT),
+    ("cmd-b", doc(DocCommand::Bold), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-i", doc(DocCommand::Italic), KEY_CTX_DOC_EDIT),
+    ("cmd-i", doc(DocCommand::Italic), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT),
+    ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT_INPUT),
     // Audio viewer (5)
     (
         "space",
