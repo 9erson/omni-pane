@@ -2320,8 +2320,13 @@ impl SheetView {
                 label.push_str(" · ");
                 label.extend(sheet.value(&self.edits, self.sheet, 0, j).chars().take(48));
             }
+            // Header-click sort (#525): the direction decision is the pure
+            // `header_sort_toggle` — new column ascending, same column
+            // reversed — applied to the live sort selection.
+            let sorted = self.sort.is_some_and(|(c, _)| c == j);
             header = header.child(
                 div()
+                    .id(("sheet-header-cell", j))
                     .absolute()
                     .left(px(((GUTTER_WIDTH * self.zoom_scale())
                         + j as f64 * (COL_WIDTH * self.zoom_scale())
@@ -2332,14 +2337,23 @@ impl SheetView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(11. * self.zoom_scale() as f32))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_size(px((11. * self.zoom_scale()) as f32))
+                    .when(sorted, |el| {
+                        el.text_color(cx.theme().accent)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(!sorted, |el| el.text_color(cx.theme().muted_foreground))
                     .border_r_1()
                     .border_b_1()
                     .border_color(border)
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(label),
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sort = omni_core::sheet_edit::header_sort_toggle(this.sort, j);
+                        this.refresh_order();
+                        cx.notify();
+                    })),
             );
         }
         // Sticky corner over the scrolling labels.
@@ -3092,6 +3106,28 @@ impl SheetView {
         let y = px_f64(self.viewport_bounds.origin.y)
             + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
             - scroll_top;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+
+    /// The current visual (sorted) row order, for asserting rendered order.
+    pub(crate) fn visual_order_for_test(&self) -> Vec<usize> {
+        self.order.as_ref().clone()
+    }
+
+    /// The window point at the center of column `col`'s header cell (the
+    /// header sits directly above the list viewport), for synthesized
+    /// header-click sorts (#525).
+    pub(crate) fn header_point_for_test(&self, col: usize) -> Option<gpui::Point<gpui::Pixels>> {
+        let sheet = self.loaded.as_ref()?;
+        if col >= sheet.cols as usize {
+            return None;
+        }
+        let z = self.zoom_scale();
+        let x = px_f64(self.viewport_bounds.origin.x)
+            + GUTTER_WIDTH * z
+            + (col as f64 + 0.5) * (COL_WIDTH * z)
+            - self.scroll_left();
+        let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
         Some(point(px(x as f32), px(y as f32)))
     }
 }

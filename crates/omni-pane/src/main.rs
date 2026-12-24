@@ -97,6 +97,8 @@ mod reading;
 mod settings_panel;
 #[cfg(test)]
 mod sheet_cell_edit_test;
+#[cfg(test)]
+mod sheet_sort_click_test;
 mod shortcuts_sheet;
 #[cfg(test)]
 mod sidebar_keyboard_test;

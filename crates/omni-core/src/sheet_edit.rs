@@ -190,8 +190,111 @@ impl SheetEdits {
     }
 }
 
+/// The typed sort key a cell value classifies into (#525). Numbers order
+/// numerically, ISO-8601 dates chronologically, everything else as
+/// case-insensitive text; mixed-type columns order numbers before dates
+/// before strings.
+#[derive(Clone, Debug, PartialEq)]
+enum SortKey {
+    Number(f64),
+    /// `(year, month, day, hour, minute, second)` — tuple order is
+    /// chronological order.
+    Date((i32, u32, u32, u32, u32, u32)),
+    /// Lowercased text so `apple` and `Apple` compare equal.
+    Text(String),
+}
+
+fn kind_rank(key: &SortKey) -> u8 {
+    match key {
+        SortKey::Number(_) => 0,
+        SortKey::Date(..) => 1,
+        SortKey::Text(_) => 2,
+    }
+}
+
+fn compare_keys(a: &SortKey, b: &SortKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (SortKey::Number(x), SortKey::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (SortKey::Date(x), SortKey::Date(y)) => x.cmp(y),
+        (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
+        _ => kind_rank(a).cmp(&kind_rank(b)),
+    }
+}
+
+/// Parse an ISO-8601 timestamp into its `(y, m, d, h, min, s)` components.
+/// Accepts `YYYY-MM-DD`, optionally followed by `T` or a single space and
+/// `HH:MM` / `HH:MM:SS` (fractional seconds and a trailing `Z` are
+/// tolerated), with zero-padding optional on every field.
+fn parse_iso_date(value: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    let value = value.trim();
+    let (date_part, time_part) = match value.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (value, None),
+    };
+    let mut date_bits = date_part.split('-');
+    let year: i32 = date_bits.next()?.parse().ok()?;
+    let month: u32 = date_bits.next()?.parse().ok()?;
+    let day: u32 = date_bits.next()?.parse().ok()?;
+    if date_bits.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, minute, second) = match time_part {
+        None => (0, 0, 0),
+        Some(t) => {
+            let t = t.strip_suffix('Z').unwrap_or(t);
+            let t = t.split('.').next().unwrap_or(t);
+            let mut bits = t.split(':');
+            let hour: u32 = bits.next()?.parse().ok()?;
+            let minute: u32 = bits.next()?.parse().ok()?;
+            let second: u32 = bits.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if bits.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+                return None;
+            }
+            (hour, minute, second)
+        }
+    };
+    Some((year, month, day, hour, minute, second))
+}
+
+/// Classify a cell value for sorting: a finite number when it parses as
+/// one, an ISO-8601 timestamp when it parses as one, else text.
+fn sort_key(value: &str) -> SortKey {
+    let trimmed = value.trim();
+    if let Ok(n) = trimmed.parse::<f64>()
+        && n.is_finite()
+    {
+        return SortKey::Number(n);
+    }
+    if let Some((y, m, d, h, min, s)) = parse_iso_date(trimmed) {
+        return SortKey::Date((y, m, d, h, min, s));
+    }
+    SortKey::Text(trimmed.to_lowercase())
+}
+
+/// The typed comparison feeding the sort selection (#525): numbers order
+/// numerically, ISO-8601 dates chronologically, other text
+/// case-insensitively, and a mixed column orders numbers before dates
+/// before strings. Equal keys (case-insensitive text ties) return
+/// `Equal` so the caller's stable sort preserves row order.
+pub fn typed_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    compare_keys(&sort_key(a), &sort_key(b))
+}
+
+/// One header click's sort decision (#525): a click on a new column sorts
+/// ascending by it, a click on the already-sorted column reverses the
+/// direction, so flipping a sort is one click.
+pub fn header_sort_toggle(current: Option<(usize, bool)>, col: usize) -> Option<(usize, bool)> {
+    match current {
+        Some((c, desc)) if c == col => Some((col, !desc)),
+        _ => Some((col, false)),
+    }
+}
+
 /// Visual rows refer back to immutable source indices. Sorting is stable
-/// and lexical, preserving identifiers and the optional first header row.
+/// and typed (#525) — numbers numerically, ISO-8601 dates chronologically,
+/// other text case-insensitively — preserving identifiers and the optional
+/// first header row.
 pub fn visible_order<'a>(
     rows: usize,
     cols: usize,
@@ -211,7 +314,7 @@ pub fn visible_order<'a>(
     if let Some((c, desc)) = sort.filter(|(c, _)| *c < cols) {
         let first = usize::from(header && rows != 0);
         order[first..].sort_by(|&a, &b| {
-            let result = value(a, c).cmp(value(b, c));
+            let result = typed_compare(value(a, c), value(b, c));
             if desc { result.reverse() } else { result }
         });
     }
@@ -517,6 +620,105 @@ mod tests {
         edits.undo();
         edits.set_cell(0, 0, 0, "a", "other".into());
         assert!(edits.is_dirty());
+    }
+
+    #[test]
+    fn typed_compare_orders_numbers_numerically() {
+        let mut values = ["2", "10", "100", "1", "-5", "2.5"];
+        values.sort_by(|a, b| typed_compare(a, b));
+        assert_eq!(values, ["-5", "1", "2", "2.5", "10", "100"]);
+    }
+
+    #[test]
+    fn typed_compare_orders_iso_dates_chronologically_regardless_of_layout() {
+        let mut values = [
+            "2024-03-01",
+            "2024-1-2",
+            "2023-12-31",
+            "2024-01-02 09:30",
+            "2024-01-02T09:30:15",
+            "2024-01-02",
+        ];
+        values.sort_by(|a, b| typed_compare(a, b));
+        assert_eq!(
+            values,
+            [
+                "2023-12-31",
+                "2024-1-2",
+                "2024-01-02",
+                "2024-01-02 09:30",
+                "2024-01-02T09:30:15",
+                "2024-03-01"
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_compare_groups_text_case_insensitively() {
+        assert_eq!(typed_compare("apple", "Apple"), std::cmp::Ordering::Equal);
+        assert_eq!(typed_compare("Apple", "banana"), std::cmp::Ordering::Less);
+        assert_eq!(typed_compare("Zebra", "apple"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn typed_compare_orders_mixed_columns_numbers_before_dates_before_strings() {
+        let mut values = ["apple", "2024-01-01", "10", "2", "2023-06-15", "Banana"];
+        values.sort_by(|a, b| typed_compare(a, b));
+        assert_eq!(
+            values,
+            ["2", "10", "2023-06-15", "2024-01-01", "apple", "Banana"]
+        );
+    }
+
+    #[test]
+    fn visible_order_sort_is_typed_and_stable_across_re_sorts() {
+        // Numeric column: "10" sorts after "2", never lexically between "1" and "2".
+        let cells = [["n"], ["10"], ["2"], ["1"]];
+        assert_eq!(
+            visible_order(4, 1, false, "", Some((0, false)), |r, c| cells[r][c]),
+            [3, 2, 1, 0],
+            "numeric ascending is 1, 2, 10, then the text row"
+        );
+        // Stability: equal case-insensitive keys keep their relative order.
+        let rows = [["k"], ["Apple"], ["apple"], ["APPLE"], ["banana"]];
+        let first = visible_order(5, 1, true, "", Some((0, false)), |r, c| rows[r][c]);
+        let second = visible_order(5, 1, true, "", Some((0, false)), |r, c| rows[r][c]);
+        assert_eq!(first, second, "re-sorting is stable");
+        assert_eq!(&first[1..], &[1, 2, 3, 4], "equal keys keep row order");
+    }
+
+    #[test]
+    fn header_sort_toggle_flips_direction_and_resets_on_new_column() {
+        assert_eq!(header_sort_toggle(None, 2), Some((2, false)));
+        assert_eq!(
+            header_sort_toggle(Some((2, false)), 2),
+            Some((2, true)),
+            "second click reverses the direction"
+        );
+        assert_eq!(
+            header_sort_toggle(Some((2, true)), 2),
+            Some((2, false)),
+            "third click returns to ascending"
+        );
+        assert_eq!(
+            header_sort_toggle(Some((1, true)), 3),
+            Some((3, false)),
+            "a new column starts ascending"
+        );
+    }
+
+    #[test]
+    fn iso_date_parser_rejects_non_dates() {
+        assert!(parse_iso_date("hello").is_none());
+        assert!(parse_iso_date("2024-13-01").is_none());
+        assert!(parse_iso_date("2024-00-10").is_none());
+        assert!(parse_iso_date("12/31/2024").is_none());
+        assert!(parse_iso_date("2024-01-02T25:00").is_none());
+        assert!(parse_iso_date("2024-01-02T09:60").is_none());
+        assert_eq!(
+            parse_iso_date("2024-02-29T23:59:59Z"),
+            Some((2024, 2, 29, 23, 59, 59))
+        );
     }
 
     #[test]
