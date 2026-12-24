@@ -142,6 +142,7 @@ fn menu_matches_the_registry_then_offers_local_file_handoff() {
         .collect();
     expected.push(ViewerMenuEntry::Separator);
     for (label, command) in [
+        ("Export Metadata as JSON…", Command::ExportMetadata),
         ("Show in Finder", Command::ShowInFinder),
         ("Open With…", Command::OpenWith),
         // #464: the Share Sheet rides the shared handoff tail.

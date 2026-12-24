@@ -2296,6 +2296,21 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExplorerMenuAction::ExportMetadata => self.dispatch_explicit(
+                crate::commands::Command::ExportMetadata,
+                vec![p.to_path_buf()],
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::ExportMetadataCsv | ExplorerMenuAction::ExportMetadataJson => {
+                let json = action == ExplorerMenuAction::ExportMetadataJson;
+                self.dispatch_explicit(
+                    crate::commands::Command::ExportSelectionMetadata(json),
+                    self.menu_targets(p),
+                    w,
+                    cx,
+                )
+            }
             ExplorerMenuAction::CreateArchive => self.dispatch_explicit(
                 crate::commands::Command::CreateArchive,
                 self.menu_targets(p),

@@ -284,6 +284,10 @@ pub(super) enum Command {
     MoveTo(Id),
     FolderManifest(bool),
     TerminalExport(bool),
+    /// #644: the full report of one file.
+    ExportMetadata,
+    /// #644: a manifest of the selection; `true` for JSON, else CSV.
+    ExportSelectionMetadata(bool),
     ReadingView,
     CompareSaved,
     CloseReading,
@@ -1666,6 +1670,10 @@ impl Workspace {
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
             Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
+            Command::ExportMetadata => self.export_metadata(explicit, w, cx),
+            Command::ExportSelectionMetadata(json) => {
+                self.export_selection_metadata(json, explicit, w, cx)
+            }
             Command::RunPreset(key) => self.run_preset(key, w, cx),
             Command::RunPipeline(key) => self.run_pipeline(key, w, cx),
             Command::Zen => {
@@ -3735,6 +3743,9 @@ impl CommandGate<'_> {
                 Command::ZoomAll(_) => self.has_media_tabs,
                 Command::MergeAudio => self.workspace.merge_audio_offered(self.cx),
                 Command::EditAudioMetadata => self.workspace.audio_tags_offered(self.cx),
+                Command::ExportSelectionMetadata(_) => {
+                    self.workspace.selection_metadata_offered(self.cx)
+                }
                 Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
                 Command::ShowJobs => true,
                 Command::RetryLastFailedJob => self.has_retryable_failure,
@@ -3795,7 +3806,9 @@ impl CommandGate<'_> {
             // #643: these also follow a multi-selection, checked above.
             && (matches!(
                 command,
-                Command::GenerateThumbnail | Command::CreateContactSheet
+                Command::GenerateThumbnail
+                    | Command::CreateContactSheet
+                    | Command::ExportSelectionMetadata(_)
             ) || command_applies_with_facts(
                 self.active,
                 Some(self.sniffed_json_language.as_str()),

@@ -2710,6 +2710,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::SpeakSlower,
         CommandScope::Speakable,
     ),
+    export(
+        "Export Metadata as JSON…",
+        Command::ExportMetadata,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Selection Metadata as CSV…",
+        Command::ExportSelectionMetadata(false),
+        CommandScope::Always,
+    ),
+    export(
+        "Export Selection Metadata as JSON…",
+        Command::ExportSelectionMetadata(true),
+        CommandScope::Always,
+    ),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -2859,6 +2874,9 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::MergeAudio,
     Command::EditAudioMetadata,
     Command::CreateArchive,
+    Command::ExportMetadata,
+    Command::ExportSelectionMetadata(false),
+    Command::ExportSelectionMetadata(true),
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
@@ -3933,6 +3951,18 @@ pub(crate) fn command_applies_with_facts(
         return matches!(tab.map(|t| &t.resource), Some(Resource::Editor(_)))
             && target.applies(&ext, json);
     }
+    // #644: only a multi-selection offers a manifest, checked by the gate.
+    if matches!(command, Command::ExportSelectionMetadata(_)) {
+        return false;
+    }
+    // #644: a metadata report follows the tab's own file.
+    if matches!(command, Command::ExportMetadata) {
+        return match tab.map(|t| &t.resource) {
+            Some(Resource::Media { .. }) => true,
+            Some(Resource::Editor(_)) => active_path.is_some(),
+            _ => false,
+        };
+    }
     // #643: thumbnails follow the tab's own file.
     if matches!(
         command,
@@ -4130,7 +4160,8 @@ mod toggle_hidden_files_tests {
                     "Export…",
                     "Export as PDF…",
                     "Convert to JPEG",
-                    "Convert to WebP"
+                    "Convert to WebP",
+                    "Export Metadata as JSON…"
                 ]
             ]
             .concat()

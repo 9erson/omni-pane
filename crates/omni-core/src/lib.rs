@@ -68,6 +68,7 @@ pub mod markdown;
 pub mod marquee;
 pub mod media_transforms;
 pub mod metadata_groups;
+pub mod metadata_io;
 pub mod model3d;
 pub mod nav_gesture;
 pub mod observability;

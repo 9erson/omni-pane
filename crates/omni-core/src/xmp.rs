@@ -99,6 +99,53 @@ pub(crate) fn keywords(packet: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// The descriptive properties of a packet, labelled for display.
+pub(crate) fn fields(packet: &[u8]) -> Vec<(&'static str, String)> {
+    const XMP: &str = "http://ns.adobe.com/xap/1.0/";
+    let Some(document) = text(packet).and_then(parse) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for (label, namespace, name) in [
+        ("Title", DC, "title"),
+        ("Description", DC, "description"),
+        ("Copyright", DC, "rights"),
+        ("Creator", DC, "creator"),
+        ("Keywords", DC, "subject"),
+        ("Creator tool", XMP, "CreatorTool"),
+        ("Created", XMP, "CreateDate"),
+    ] {
+        let Some(value) = document.descendants().find_map(|node| {
+            if node.has_tag_name((namespace, name)) {
+                let mut items: Vec<&str> = node
+                    .descendants()
+                    .filter(|n| n.has_tag_name((RDF, "li")))
+                    .filter_map(|n| n.text())
+                    .collect();
+                if items.is_empty() {
+                    items.extend(node.text());
+                }
+                // Language alternatives repeat one value; lists do not.
+                if matches!(name, "title" | "description" | "rights") {
+                    items.truncate(1);
+                }
+                let value = items
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return (!value.is_empty()).then_some(value);
+            }
+            node.attribute((namespace, name)).map(str::to_owned)
+        }) else {
+            continue;
+        };
+        rows.push((label, value));
+    }
+    rows
+}
+
 fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")

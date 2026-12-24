@@ -1989,13 +1989,45 @@ impl Render for Workspace {
                                     )
                                 })
                                 // Metadata section: existing key-value rows.
-                                .child(self.inspector_section_header(
-                                    "metadata",
-                                    "Metadata",
-                                    sections.metadata,
-                                    crate::inspector::InspectorSection::Metadata,
-                                    cx,
-                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .items_end()
+                                        .child(self.inspector_section_header(
+                                            "metadata",
+                                            "Metadata",
+                                            sections.metadata,
+                                            crate::inspector::InspectorSection::Metadata,
+                                            cx,
+                                        ))
+                                        // #644: the report of the file shown.
+                                        .children(
+                                            inspected
+                                                .as_ref()
+                                                .or_else(|| self.path(current))
+                                                .filter(|p| summary.is_none() && p.is_file())
+                                                .cloned()
+                                                .map(|path| {
+                                                    div()
+                                                        .id("inspector-export-metadata")
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Export JSON…")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run_with_targets(
+                                                                    crate::commands::Command::ExportMetadata,
+                                                                    Some(vec![path.clone()]),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                }),
+                                        ),
+                                )
                                 .when(sections.metadata, |d| {
                                     let folder_card = if let Some((stats, count)) =
                                         folder_stats_card

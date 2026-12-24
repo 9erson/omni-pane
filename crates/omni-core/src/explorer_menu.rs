@@ -72,6 +72,11 @@ pub enum ExplorerMenuAction {
     /// #643: only present when an image, PDF or video is selected.
     GenerateThumbnail,
     CreateContactSheet,
+    /// #644: the metadata report of one file.
+    ExportMetadata,
+    /// #644: a manifest of two or more selected rows.
+    ExportMetadataCsv,
+    ExportMetadataJson,
     /// #640: join the selected audio files into one.
     MergeAudio,
     /// #632: tags and cover art of one or more audio files.
@@ -186,6 +191,9 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::TerminalHere => "Terminal Here",
         ExplorerMenuAction::Undo => "Undo",
         ExplorerMenuAction::CreateArchive => "Create Archive…",
+        ExplorerMenuAction::ExportMetadata => "Export Metadata as JSON…",
+        ExplorerMenuAction::ExportMetadataCsv => "Export Selection Metadata as CSV…",
+        ExplorerMenuAction::ExportMetadataJson => "Export Selection Metadata as JSON…",
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
@@ -451,6 +459,17 @@ pub fn build_explorer_menu(
         target.exists,
         None,
     );
+    // #644: a report for one file, a manifest for a selection.
+    if single && !target.folder && target.exists {
+        item(&mut entries, ExplorerMenuAction::ExportMetadata, true, None);
+    } else if !single {
+        for action in [
+            ExplorerMenuAction::ExportMetadataCsv,
+            ExplorerMenuAction::ExportMetadataJson,
+        ] {
+            item(&mut entries, action, true, None);
+        }
+    }
     // #624: conversions of the selection, hidden when nothing applies.
     if flags.batch_convert_available {
         item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);

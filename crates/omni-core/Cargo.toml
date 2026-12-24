@@ -56,6 +56,8 @@ crc32fast = "1"
 # typed signatures composite into pixels, so core needs a font rasterizer
 # that works off the main thread without GPUI. Pure Rust, no system libs.
 ab_glyph = "0.2"
+# Font name tables for metadata export (#644). MIT/Apache-2.0, pure Rust.
+ttf-parser = "0.25"
 oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
 webp = { version = "0.3.1", default-features = false }
 color_quant = "1.1"

@@ -145,6 +145,9 @@ mod menu_bar;
 #[cfg(test)]
 mod menu_dispatch_test;
 mod menu_refresh;
+mod metadata_export;
+#[cfg(test)]
+mod metadata_export_test;
 mod model3d;
 mod native_menu;
 mod open_with;

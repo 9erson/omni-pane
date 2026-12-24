@@ -152,6 +152,8 @@ Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_t
 
 ## Inspector metadata and outlines
 
+`omni_core::metadata_io` (#644) normalizes one file into a `MetadataDocument`: filesystem facts, canonical descriptive `fields`, read-only `technical` facts, per-format `groups` and `warnings`. Readers only read, and record names rather than paths. A file that opens but does not parse still reports its facts; a missing or unreadable one is an error, which a manifest records per file. `metadata_io::job` writes a JSON report or a CSV/JSON manifest through `JobManager` to a new name only. CSV cells that a spreadsheet would run as a formula are prefixed with `'`. Video streams and container tags need FFprobe.
+
 Get Info and the active file share filesystem rows. An explicit target suppresses unrelated previews, rename and transforms. Folder kind counts use the current listing. Selection summaries use known file lengths and report unreadable metadata separately. Browser origin and load events come from the WebView. The terminal exposes its local shell PID and age while running. No page scripts, terminal output or project commands are run to collect metadata.
 
 The editor reports a session-local baseline revision, advanced on reload or save. Draft sizes and final newline use the live buffer. The per-window source analysis cache compares at most the first 64 KiB on repaint. It labels partial statistics, counts Unicode scalar values, and uses Tree-sitter for Rust, Python, JavaScript, TypeScript and Bash outlines. Outlines stop at 40 items and parsing has a cooperative 20 ms timeout. Selection length uses the platform input API's UTF-16 units. The paged reader reports UTF-8 evidence and line length only for the loaded page.

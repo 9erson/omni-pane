@@ -485,7 +485,7 @@ fn groups_head_each_metadata_family() {
         .filter(|(_, v)| v.is_empty())
         .map(|(k, _)| k.as_str())
         .collect();
-    assert_eq!(headings, ["EXIF", "TIFF", "IPTC", "JFIF", "GPS"]);
+    assert_eq!(headings, ["EXIF", "TIFF", "XMP", "IPTC", "JFIF", "GPS"]);
     let has = |k: &str, v: &str| rows.iter().any(|(a, b)| a == k && b.contains(v));
     assert!(has("Make", "Canon"));
     assert!(has("ExposureTime", "1/250"));

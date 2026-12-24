@@ -5746,6 +5746,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "ttf-parser 0.25.1",
  "unrar",
  "url",
  "usvg",

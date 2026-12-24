@@ -77,6 +77,7 @@ pub fn group_rows(bytes: &[u8]) -> Rows {
     let mut out = Rows::new();
     push_group(&mut out, "EXIF", camera);
     push_group(&mut out, "TIFF", tiff);
+    push_group(&mut out, "XMP", xmp_rows(bytes));
     push_group(&mut out, "IPTC", iptc_rows(bytes));
     push_group(&mut out, "JFIF", jfif_rows(bytes));
     push_group(&mut out, "PNG", png_rows(bytes));
@@ -85,10 +86,26 @@ pub fn group_rows(bytes: &[u8]) -> Rows {
     out
 }
 
+fn xmp_rows(bytes: &[u8]) -> Rows {
+    let (packet, _) = crate::image_keywords::sources(bytes).unwrap_or_default();
+    packet
+        .map(|packet| crate::xmp::fields(&packet))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), short(&value)))
+        .collect()
+}
+
 fn iptc_rows(bytes: &[u8]) -> Rows {
     let (_, iim) = crate::image_keywords::sources(bytes).unwrap_or_default();
-    iim_datasets(&iim)
-        .unwrap_or_default()
+    let datasets = iim_datasets(&iim).unwrap_or_default();
+    let keywords = datasets
+        .iter()
+        .filter(|d| d.record == 2 && d.number == 25)
+        .map(|d| String::from_utf8_lossy(&d.value).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut rows: Rows = datasets
         .into_iter()
         .filter(|d| d.record == 2 && d.number != 0 && d.number != 25)
         .map(|d| {
@@ -113,7 +130,11 @@ fn iptc_rows(bytes: &[u8]) -> Rows {
             };
             (label, short(&String::from_utf8_lossy(&d.value)))
         })
-        .collect()
+        .collect();
+    if !keywords.is_empty() {
+        rows.push(("Keywords".into(), short(&keywords)));
+    }
+    rows
 }
 
 fn jfif_rows(bytes: &[u8]) -> Rows {

@@ -91,6 +91,9 @@ fn export_labels(
                 .export_rows(window, cx)
                 .into_iter()
                 .map(|(label, _)| label)
+                // #644: every file tab also lists its metadata report,
+                // which `metadata_export_test` covers.
+                .filter(|label| *label != "Export Metadata as JSON…")
                 .collect()
         })
         .unwrap()

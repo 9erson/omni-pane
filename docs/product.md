@@ -189,3 +189,7 @@ An optional binary runs the app's converters from Terminal or a macOS Shortcuts 
 `list-formats`, `list-engines`, `list-presets`, `convert <inputs…> --to <format> [--opt key=value]` and `run-preset <name> <inputs…>` use the same registry, local engines, `presets.toml` presets and pipelines, and job queue as the app. `--output-dir`, `--dry-run` (planned outputs and fidelity notes, nothing written) and `--json` apply to runs. Unlike the app, which numbers around a taken name, the command line refuses the whole run when a destination exists; `--number-collisions` opts into numbering. Nothing is ever overwritten. Encrypted pipelines read the password with `--password-stdin`. Ctrl+C cancels and removes the private staging folders.
 
 Exit codes: 0 success, 1 a file failed or was skipped, 2 invalid request, 3 missing local engine, 4 destination exists, 130 interrupted.
+
+## Metadata export
+
+The Inspector's image Metadata section shows XMP and IPTC fields beside EXIF. `Export Metadata as JSON…` (`⌘K`, File > Export, the Inspector Metadata header, viewer and Explorer menus) writes a report of one file without changing it. With two or more files selected, `Export Selection Metadata as CSV…` and `… as JSON…` write one manifest; a file that cannot be read gets an error entry and the rest still export. Both refuse to replace an existing file. Reports cover the file on disk, so unsaved edits are not included.
