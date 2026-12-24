@@ -274,7 +274,7 @@ fn format_shortcuts_only_fire_in_the_document_editor(cx: &mut TestAppContext) {
             Some(context),
         )]);
     }
-    for key in ["cmd-b", "cmd-i", "cmd-u"] {
+    for key in ["cmd-b", "cmd-i", "cmd-u", "cmd-f"] {
         let stroke = [gpui::Keystroke::parse(key).unwrap()];
         let hit = |names: &[&str]| {
             !keymap
@@ -284,6 +284,7 @@ fn format_shortcuts_only_fire_in_the_document_editor(cx: &mut TestAppContext) {
         };
         assert!(hit(&["DocViewer", KEY_CTX_DOC_EDIT, "Input"]), "{key}");
         assert!(!hit(&["DocViewer", "Input"]), "{key} in another input");
+        assert!(!hit(&["DocViewer", "DocFind", "Input"]), "{key} in the bar");
         assert!(!hit(&["DocViewer"]), "{key} in the reading view");
     }
 }
@@ -337,7 +338,7 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
         assert!(verbs.contains(command));
         assert_eq!(palette_label(command), Some(*tooltip));
     }
-    assert!(buttons.len() >= 7, "the formatting group is on the toolbar");
+    assert!(buttons.len() >= 8, "formatting and find are on the toolbar");
 }
 
 #[gpui::test]
@@ -579,5 +580,99 @@ fn the_outline_navigates_every_format_and_word_panels_stay_on_word(cx: &mut Test
             let open = cx.update(|cx| view.read(cx).panel_for_test());
             assert_eq!(open.is_some(), format == "docx", "{format} {panel:?}");
         }
+    }
+}
+
+impl Fixture {
+    fn selected(&self, cx: &mut TestAppContext) -> std::ops::Range<usize> {
+        let view = self.view(cx);
+        self.window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.selection_for_test(window, cx))
+            })
+            .unwrap()
+    }
+
+    fn set_find(&self, cx: &mut TestAppContext, query: &str, replacement: &str) {
+        let view = self.view(cx);
+        self.window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.set_find_for_test(query, replacement, window, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// `None` while the bar is closed, else whether its field has focus.
+    fn find_focused(&self, cx: &mut TestAppContext) -> Option<bool> {
+        let view = self.view(cx);
+        self.window
+            .update(cx, |_, window, cx| {
+                view.read(cx).find_focused_for_test(window, cx)
+            })
+            .unwrap()
+    }
+}
+
+#[gpui::test]
+fn find_steps_and_replaces_with_one_undo(cx: &mut TestAppContext) {
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("find.{format}"), |path| {
+            write_document(path, &["Cat and cat", "dog", "concat"]);
+        });
+        // Preview has no find bar, and its key does nothing.
+        f.key(cx, "cmd-f");
+        f.run(cx, DocCommand::OpenFind);
+        assert_eq!(f.find_focused(cx), None);
+
+        f.run(cx, DocCommand::ToggleEdit);
+        f.select(cx, 0..3);
+        f.key(cx, "cmd-f");
+        assert_eq!(f.find_focused(cx), Some(true), "{format}");
+        // The selection seeds the search; Enter steps while the bar keeps
+        // focus, and the last match wraps to the first.
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            f.key(cx, "enter");
+            seen.push(f.selected(cx).start);
+            assert_eq!(f.find_focused(cx), Some(true));
+        }
+        assert_eq!(seen, [8, 21, 0]);
+        f.key(cx, "shift-enter");
+        assert_eq!(f.selected(cx), 21..24);
+        assert_eq!(f.status(cx), "Match 3 of 3.");
+        // The find field keeps its own keys: ⌘B formats nothing.
+        f.key(cx, "cmd-b");
+        assert!(!f.dirty(cx));
+
+        f.set_find(cx, "cat", "mouse");
+        f.run(cx, DocCommand::ReplaceMatch);
+        assert_eq!(f.text(cx), "Cat and cat\n\ndog\n\nconmouse");
+        assert_eq!(f.selected(cx), 0..3, "the next match is up for review");
+        f.run(cx, DocCommand::ToggleMatchCase);
+        f.run(cx, DocCommand::ReplaceAll);
+        assert_eq!(f.text(cx), "Cat and mouse\n\ndog\n\nconmouse");
+        f.run(cx, DocCommand::Undo);
+        f.run(cx, DocCommand::ToggleMatchCase);
+        f.run(cx, DocCommand::ReplaceAll);
+        assert_eq!(f.text(cx), "mouse and mouse\n\ndog\n\nconmouse");
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved");
+        assert_eq!(
+            omni_core::document_text::plain_text(&f.on_disk()),
+            "mouse and mouse\n\ndog\n\nconmouse"
+        );
+
+        // Undo put focus back in the text; ⌘F returns to the bar.
+        f.key(cx, "cmd-f");
+        f.key(cx, "escape");
+        assert_eq!(f.find_focused(cx), None);
+        f.key(cx, "cmd-z");
+        assert_eq!(f.text(cx), "Cat and cat\n\ndog\n\nconmouse", "one undo");
+        f.set_find(cx, "absent", "");
+        f.run(cx, DocCommand::FindNext);
+        assert_eq!(f.status(cx), "No matches.");
     }
 }

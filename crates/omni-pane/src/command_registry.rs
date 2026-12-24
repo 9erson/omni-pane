@@ -27,6 +27,9 @@ pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
 /// matches at the field's depth, where context-free globals also rank.
 pub(crate) const KEY_CTX_DOC_EDIT: &str = "DocEdit";
 pub(crate) const KEY_CTX_DOC_EDIT_INPUT: &str = "DocEdit > Input";
+/// The document's find bar (#549), isolated from the editor's bindings.
+pub(crate) const KEY_CTX_DOC_FIND: &str = "DocFind";
+pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -921,6 +924,36 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::EditableDocument,
     ),
     spec(
+        "Find and Replace in Document…",
+        doc(DocCommand::OpenFind),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Find Next in Document",
+        doc(DocCommand::FindNext),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Find Previous in Document",
+        doc(DocCommand::FindPrevious),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Match Case in Document Find",
+        doc(DocCommand::ToggleMatchCase),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Replace Match in Document",
+        doc(DocCommand::ReplaceMatch),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Replace All in Document",
+        doc(DocCommand::ReplaceAll),
+        CommandScope::EditableDocument,
+    ),
+    spec(
         "Document Outline",
         doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         CommandScope::Viewer(ViewerKind::Doc),
@@ -1406,6 +1439,9 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     doc(DocCommand::Strikethrough),
     doc(DocCommand::CycleHeading),
     doc(DocCommand::ToggleList),
+    doc(DocCommand::ToggleMatchCase),
+    doc(DocCommand::ReplaceMatch),
+    doc(DocCommand::ReplaceAll),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.
@@ -1756,6 +1792,33 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-i", doc(DocCommand::Italic), KEY_CTX_DOC_EDIT_INPUT),
     ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT),
     ("cmd-u", doc(DocCommand::Underline), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-f", doc(DocCommand::OpenFind), KEY_CTX_DOC_EDIT),
+    ("cmd-f", doc(DocCommand::OpenFind), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_EDIT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_EDIT_INPUT),
+    ("cmd-g", doc(DocCommand::FindNext), KEY_CTX_DOC_FIND_INPUT),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_EDIT,
+    ),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_EDIT_INPUT,
+    ),
+    (
+        "cmd-shift-g",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_FIND_INPUT,
+    ),
+    ("enter", doc(DocCommand::FindNext), KEY_CTX_DOC_FIND_INPUT),
+    (
+        "shift-enter",
+        doc(DocCommand::FindPrevious),
+        KEY_CTX_DOC_FIND_INPUT,
+    ),
+    ("escape", doc(DocCommand::CloseFind), KEY_CTX_DOC_FIND_INPUT),
     // Audio viewer (5)
     (
         "space",

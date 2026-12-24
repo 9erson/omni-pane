@@ -3,7 +3,9 @@
 //! The text field a viewer shows is a projection; [`DocumentDraft::sync`]
 //! folds what was typed there back into the styled model.
 
-use crate::document_text::{Block, Document, Run, Source, plain_text, replace_range, text_change};
+use crate::document_text::{
+    Block, Document, Run, Source, plain_text, replace_all, replace_range, text_change,
+};
 use std::ops::Range;
 
 /// Undo steps kept before the oldest drops off.
@@ -178,6 +180,20 @@ impl DocumentDraft {
         Ok(())
     }
 
+    /// Replaces every given match as one undo step.
+    pub fn replace_all(
+        &mut self,
+        selection: Range<usize>,
+        matches: &[Range<usize>],
+        text: &str,
+    ) -> Result<(), String> {
+        self.edit(selection, |doc| {
+            replace_all(doc, matches, text)?;
+            let caret = matches.first().map_or(0, |range| range.start) + text.len();
+            Ok(caret..caret)
+        })
+    }
+
     fn replace_document(&mut self, doc: Document) {
         self.text = plain_text(&doc);
         self.doc = doc;
@@ -283,5 +299,25 @@ mod tests {
             })
             .unwrap();
         assert!(!draft.can_undo());
+    }
+
+    #[test]
+    fn replace_all_is_exactly_one_undo_step() {
+        use crate::document_text::find_matches;
+        let original = doc(&["a cat", "a cat and a cat"]);
+        let mut draft = DocumentDraft::new(original.clone());
+        let matches = find_matches(draft.text(), "cat", false);
+        assert_eq!(matches.len(), 3);
+        draft.replace_all(2..2, &matches, "dog").unwrap();
+        assert_eq!(draft.text(), "a dog\n\na dog and a dog");
+        assert_eq!(draft.undo(), Some(2..2));
+        assert_eq!(draft.document(), &original);
+        assert!(!draft.can_undo());
+        draft.redo();
+        assert_eq!(draft.text(), "a dog\n\na dog and a dog");
+        // A refused replacement leaves every match alone.
+        let matches = find_matches(draft.text(), "dog", false);
+        assert!(draft.replace_all(0..0, &matches, "\u{7}").is_err());
+        assert_eq!(draft.text(), "a dog\n\na dog and a dog");
     }
 }

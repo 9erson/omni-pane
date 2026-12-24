@@ -2103,6 +2103,41 @@ impl DocxDocument {
     }
 }
 
+/// The editor's find and replace bar (#549).
+struct FindBar {
+    open: bool,
+    match_case: bool,
+    query: gpui::Entity<gpui_component::input::InputState>,
+    replacement: gpui::Entity<gpui_component::input::InputState>,
+    /// Matches in the draft's text, refreshed whenever it or the query
+    /// changes.
+    matches: Vec<std::ops::Range<usize>>,
+    _query_sub: gpui::Subscription,
+}
+
+impl FindBar {
+    fn new(window: &mut Window, cx: &mut Context<DocxView>) -> Self {
+        let mut input = |placeholder: &'static str| {
+            cx.new(|cx| gpui_component::input::InputState::new(window, cx).placeholder(placeholder))
+        };
+        let (query, replacement) = (input("Find"), input("Replace with"));
+        let _query_sub = cx.subscribe(&query, |this: &mut DocxView, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                this.refresh_matches(cx);
+                cx.notify();
+            }
+        });
+        Self {
+            open: false,
+            match_case: false,
+            query,
+            replacement,
+            matches: Vec::new(),
+            _query_sub,
+        }
+    }
+}
+
 pub struct DocxView {
     path: PathBuf,
     /// Which word-processor format this tab holds (#402); decides the save
@@ -2126,6 +2161,7 @@ pub struct DocxView {
     panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
+    find: FindBar,
     /// Scrolls the reading view; its children are the document's blocks.
     scroll: gpui::ScrollHandle,
     /// The position to show once the blocks have been laid out.
@@ -2149,6 +2185,7 @@ impl DocxView {
                     this.save_status = None;
                 }
                 this.sync_draft(cx);
+                this.refresh_matches(cx);
                 cx.notify();
             }
         });
@@ -2167,6 +2204,7 @@ impl DocxView {
     ) -> Self {
         let (editor, _editor_sub) = Self::make_editor(window, cx);
         let shell = crate::viewer_shell::ViewerShell::new(&path, on_command, cx);
+        let find = FindBar::new(window, cx);
         let mut this = Self {
             format: DocFormat::from_path(&path),
             path,
@@ -2184,6 +2222,7 @@ impl DocxView {
             panel: None,
             _editor_sub,
             save_status: None,
+            find,
             scroll: Default::default(),
             restore: Some(position),
             open_url,
@@ -2355,6 +2394,17 @@ impl DocxView {
             ),
             DocCommand::CycleHeading => self.cycle_heading(window, cx),
             DocCommand::ToggleList => self.toggle_list(window, cx),
+            DocCommand::OpenFind => self.open_find(window, cx),
+            DocCommand::CloseFind => self.close_find(window, cx),
+            DocCommand::FindNext => self.step_match(true, window, cx),
+            DocCommand::FindPrevious => self.step_match(false, window, cx),
+            DocCommand::ToggleMatchCase => {
+                self.find.match_case = !self.find.match_case;
+                self.refresh_matches(cx);
+                self.report_matches(cx);
+            }
+            DocCommand::ReplaceMatch => self.replace_match(window, cx),
+            DocCommand::ReplaceAll => self.replace_every_match(window, cx),
         }
     }
 
@@ -2384,6 +2434,227 @@ impl DocxView {
             let editor = self.editor.read(cx);
             let _ = self.draft.sync(editor.value().as_ref(), editor.cursor());
         }
+    }
+
+    fn refresh_matches(&mut self, cx: &App) {
+        self.find.matches = if self.find.open {
+            document_text::find_matches(
+                self.draft.text(),
+                self.find.query.read(cx).value().as_ref(),
+                self.find.match_case,
+            )
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn report_matches(&mut self, cx: &mut Context<Self>) {
+        let count = self.find.matches.len();
+        self.status(
+            match count {
+                0 => "No matches.".to_owned(),
+                1 => "1 match.".to_owned(),
+                count => format!("{count} matches."),
+            },
+            cx,
+        );
+    }
+
+    /// Opens the bar, or returns to it, searching for the selected text.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.find.open = true;
+        let selected = &self.draft.text()[range];
+        if !selected.is_empty() && !selected.contains('\n') {
+            let selected = selected.to_owned();
+            self.find
+                .query
+                .update(cx, |input, cx| input.set_value(selected, window, cx));
+        }
+        self.refresh_matches(cx);
+        self.save_status = None;
+        window.focus(&self.find.query.read(cx).focus_handle(cx));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find.matches.clear();
+        self.save_status = None;
+        if let Some(focus) = self.edit_focus(cx) {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    /// Selects a match in the editor while focus stays in the bar.
+    fn show_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = window.focused(cx);
+        let range = self.find.matches[index].clone();
+        self.show_draft(range, window, cx);
+        if let Some(focused) = focused {
+            window.focus(&focused);
+        }
+        self.status(
+            format!("Match {} of {}.", index + 1, self.find.matches.len()),
+            cx,
+        );
+    }
+
+    /// Steps from the selection to the next or previous match, wrapping.
+    fn step_match(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        if self.find.query.read(cx).value().is_empty() {
+            self.open_find(window, cx);
+        }
+        // Stepping with the bar closed resumes the last search.
+        self.find.open = true;
+        self.refresh_matches(cx);
+        let matches = &self.find.matches;
+        if matches.is_empty() {
+            self.report_matches(cx);
+            return;
+        }
+        let on_match = matches.contains(&selection);
+        let index = if forward {
+            let from = if on_match {
+                selection.end
+            } else {
+                selection.start
+            };
+            let next = matches.partition_point(|found| found.start < from);
+            if next == matches.len() { 0 } else { next }
+        } else {
+            let before = matches.partition_point(|found| found.start < selection.start);
+            before.checked_sub(1).unwrap_or(matches.len() - 1)
+        };
+        self.show_match(index, window, cx);
+    }
+
+    fn replace_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.refresh_matches(cx);
+        if !self.find.matches.contains(&selection) {
+            // Nothing is replaced before the reader has seen it selected.
+            self.step_match(true, window, cx);
+            return;
+        }
+        let text = self.find.replacement.read(cx).value().to_string();
+        let after = selection.start + text.len();
+        match self
+            .draft
+            .replace_all(selection.clone(), &[selection], &text)
+        {
+            Ok(()) => {
+                let focused = window.focused(cx);
+                self.show_draft(after..after, window, cx);
+                if let Some(focused) = focused {
+                    window.focus(&focused);
+                }
+                self.step_match(true, window, cx);
+            }
+            Err(reason) => self.status(format!("Nothing was replaced: {reason}"), cx),
+        }
+    }
+
+    fn replace_every_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.edit_target(window, cx) else {
+            return;
+        };
+        self.refresh_matches(cx);
+        let matches = std::mem::take(&mut self.find.matches);
+        if matches.is_empty() {
+            self.report_matches(cx);
+            return;
+        }
+        let text = self.find.replacement.read(cx).value().to_string();
+        let result = self.draft.replace_all(selection, &matches, &text);
+        self.refresh_matches(cx);
+        let message = match result {
+            Ok(()) => {
+                let caret = matches[0].start + text.len();
+                let focused = window.focused(cx);
+                self.show_draft(caret..caret, window, cx);
+                if let Some(focused) = focused {
+                    window.focus(&focused);
+                }
+                match matches.len() {
+                    1 => "Replaced 1 match.".to_owned(),
+                    count => format!("Replaced {count} matches. Undo restores all of them."),
+                }
+            }
+            Err(reason) => format!("Nothing was replaced: {reason}"),
+        };
+        self.status(message, cx);
+    }
+
+    fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::commands::Command;
+        use crate::viewer_commands::ViewerCommand;
+        let button = |id: &'static str, label: &'static str, command: DocCommand| {
+            let run = self.shell.workspace_run.clone();
+            let command = Command::Viewer(ViewerCommand::Doc(command));
+            let name = crate::command_registry::palette_label(&command).unwrap_or(label);
+            Button::new(id)
+                .label(label)
+                .small()
+                .tooltip(crate::commands::tooltip_text(name, command, window))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        };
+        let field = |input: &gpui::Entity<gpui_component::input::InputState>| {
+            div()
+                .w(px(180.))
+                .child(gpui_component::input::Input::new(input).small())
+        };
+        div()
+            .id("docx-find")
+            .key_context(crate::command_registry::KEY_CTX_DOC_FIND)
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(field(&self.find.query))
+            .child(button(
+                "docx-find-previous",
+                "Previous",
+                DocCommand::FindPrevious,
+            ))
+            .child(button("docx-find-next", "Next", DocCommand::FindNext))
+            .child({
+                use gpui_component::Selectable as _;
+                button("docx-find-case", "Aa", DocCommand::ToggleMatchCase)
+                    .selected(self.find.match_case)
+            })
+            .child(field(&self.find.replacement))
+            .child(button("docx-replace", "Replace", DocCommand::ReplaceMatch))
+            .child(button(
+                "docx-replace-all",
+                "Replace All",
+                DocCommand::ReplaceAll,
+            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{} found", self.find.matches.len())),
+            )
+            .child(button("docx-find-close", "Done", DocCommand::CloseFind))
+            .into_any_element()
     }
 
     /// The selected byte range of the draft text.
@@ -2570,6 +2841,39 @@ impl DocxView {
     pub(crate) fn scroll_for_test(&mut self, position: DocPosition, cx: &mut Context<Self>) {
         self.restore = Some(position);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selection_for_test(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::ops::Range<usize> {
+        self.selection(window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_find_for_test(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, text) in [
+            (&self.find.query, query),
+            (&self.find.replacement, replacement),
+        ] {
+            let text = text.to_owned();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_focused_for_test(&self, window: &Window, cx: &App) -> Option<bool> {
+        self.find
+            .open
+            .then(|| self.find.query.read(cx).focus_handle(cx).is_focused(window))
     }
 
     #[cfg(test)]
@@ -2904,6 +3208,8 @@ impl DocxView {
         self.basis = None;
         self.draft = DocumentDraft::default();
         self.saved = SharedDocument::default();
+        self.find.open = false;
+        self.find.matches.clear();
         self.editing = false;
         self.panel = None;
         self.loaded = None;
@@ -3501,20 +3807,29 @@ impl Focusable for DocxView {
 }
 
 impl Render for DocxView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: gpui::AnyElement =
             if let (Some(panel), Some(doc)) = (self.panel, self.doc.as_ref()) {
                 self.review_view(panel, doc, cx)
             } else if self.editing {
-                div()
-                    .size_full()
+                let editor = div()
+                    .flex_1()
+                    .min_h_0()
                     .key_context(crate::command_registry::KEY_CTX_DOC_EDIT)
                     .child(
                         gpui_component::input::Input::new(&self.editor)
                             .h_full()
                             .appearance(false)
                             .bordered(false),
-                    )
+                    );
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .when(self.find.open, |frame| {
+                        frame.child(self.find_bar(window, cx))
+                    })
+                    .child(editor)
                     .into_any_element()
             } else if let Some(reason) = self.shell.load.error.clone() {
                 crate::viewer_shell::render_error_card(

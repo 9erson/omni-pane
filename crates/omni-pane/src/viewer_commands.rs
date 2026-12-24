@@ -268,6 +268,16 @@ pub(crate) enum DocCommand {
     CycleHeading,
     /// Step the touched paragraphs through bulleted, numbered and no list.
     ToggleList,
+    /// Open the find bar, seeded with the selection (#549).
+    OpenFind,
+    CloseFind,
+    FindNext,
+    FindPrevious,
+    ToggleMatchCase,
+    /// Replace the selected match and move on to the next.
+    ReplaceMatch,
+    /// Replace every match as one undo step.
+    ReplaceAll,
 }
 
 impl DocCommand {
@@ -281,7 +291,14 @@ impl DocCommand {
             | Self::Underline
             | Self::Strikethrough
             | Self::CycleHeading
-            | Self::ToggleList => true,
+            | Self::ToggleList
+            | Self::OpenFind
+            | Self::CloseFind
+            | Self::FindNext
+            | Self::FindPrevious
+            | Self::ToggleMatchCase
+            | Self::ReplaceMatch
+            | Self::ReplaceAll => true,
             Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomBy(_)

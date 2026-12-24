@@ -40,6 +40,7 @@ pub enum ToolbarAction {
     WordStrikethrough,
     WordCycleHeading,
     WordToggleList,
+    WordFind,
     /// Toggle spreadsheet view/edit.
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
@@ -315,7 +316,7 @@ const fn document_button(
 }
 
 /// The document formatting group, in the order the registry lists it.
-const DOCUMENT_BUTTONS: [ToolbarButton; 6] = [
+const DOCUMENT_BUTTONS: [ToolbarButton; 7] = [
     document_button("Bold", ToolbarAction::WordBold, "Bold"),
     document_button("Italic", ToolbarAction::WordItalic, "Italic"),
     document_button("Underline", ToolbarAction::WordUnderline, "Underline"),
@@ -330,6 +331,11 @@ const DOCUMENT_BUTTONS: [ToolbarButton; 6] = [
         "Cycle Heading Level",
     ),
     document_button("List", ToolbarAction::WordToggleList, "Toggle List"),
+    document_button(
+        "Find",
+        ToolbarAction::WordFind,
+        "Find and Replace in Document…",
+    ),
 ];
 
 /// The Run toolbar for a Python editor tab (issue #340): one always-enabled

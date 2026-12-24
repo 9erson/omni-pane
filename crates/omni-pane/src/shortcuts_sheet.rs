@@ -455,10 +455,8 @@ fn viewer_action_label(command: &Command) -> Option<String> {
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanLeft)) => "Pan Image Left",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)) => "Pan Image Right",
         Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)) => "Play/Pause Audio",
-        _ => {
-            let _ = DocCommand::ZoomIn;
-            return None;
-        }
+        Command::Viewer(ViewerCommand::Doc(DocCommand::CloseFind)) => "Close Document Find",
+        _ => return None,
     };
     Some(static_label.to_owned())
 }

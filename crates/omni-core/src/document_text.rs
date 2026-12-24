@@ -695,11 +695,60 @@ fn splice_runs(runs: &mut Vec<Run>, range: std::ops::Range<usize>, text: &str) {
     merge_runs(runs);
 }
 
+/// Every occurrence of `query` in the flattened plain text, in order and
+/// without overlaps.
+pub fn find_matches(text: &str, query: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if match_case {
+        return text
+            .match_indices(query)
+            .map(|(at, found)| at..at + found.len())
+            .collect();
+    }
+    let folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(first) = text[from..].chars().next() {
+        let mut wanted = folded.iter();
+        let mut end = from;
+        // A character may fold to several; a match covers whole characters.
+        for ch in text[from..].chars() {
+            if wanted.as_slice().is_empty() || !ch.to_lowercase().all(|c| wanted.next() == Some(&c))
+            {
+                break;
+            }
+            end += ch.len_utf8();
+            if wanted.as_slice().is_empty() {
+                out.push(from..end);
+                break;
+            }
+        }
+        from = match out.last() {
+            Some(found) if found.start == from => end,
+            _ => from + first.len_utf8(),
+        };
+    }
+    out
+}
+
 /// Replaces a byte range of the flattened plain text. An edit the model
 /// cannot hold is refused with a reason and changes nothing.
 pub fn replace_range(
     doc: &mut Document,
     range: std::ops::Range<usize>,
+    text: &str,
+) -> Result<(), String> {
+    replace_all(doc, &[range], text)
+}
+
+/// Replaces every given range (in order, without overlaps) with `text`. One
+/// refused range refuses them all; the document is then only partly edited,
+/// so callers work on a copy the way `DocumentDraft::edit` does.
+pub fn replace_all(
+    doc: &mut Document,
+    ranges: &[std::ops::Range<usize>],
     text: &str,
 ) -> Result<(), String> {
     if !storable_text(text) {
@@ -708,36 +757,45 @@ pub fn replace_range(
         );
     }
     let spans = entry_spans(doc);
-    let hit = |offset: usize| {
-        spans
-            .iter()
-            .position(|(start, end)| (*start..=*end).contains(&offset))
-    };
-    let (Some(entry), Some(last)) = (hit(range.start), hit(range.end)) else {
+    let owners: Vec<usize> = doc
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, block)| std::iter::repeat_n(index, block.entry_count()))
+        .collect();
+    // Back to front, so earlier positions stay valid.
+    for range in ranges.iter().rev() {
+        replace_entry_range(doc, &spans, &owners, range.clone(), text)?;
+    }
+    Ok(())
+}
+
+fn replace_entry_range(
+    doc: &mut Document,
+    spans: &[(usize, usize)],
+    owners: &[usize],
+    range: std::ops::Range<usize>,
+    text: &str,
+) -> Result<(), String> {
+    let entry = spans.partition_point(|(_, end)| *end < range.start);
+    let Some(&(start, end)) = spans.get(entry) else {
         return Err(BOUNDARY_REFUSAL.into());
     };
-    let (start, _) = spans[entry];
-    let mut index = 0;
-    for block in &mut doc.blocks {
-        let entries = block.entry_count();
-        if (index..index + entries).contains(&entry) {
-            let Some(runs) = block.runs_mut() else {
-                return Err(TABLE_REFUSAL.into());
-            };
-            let mut edited: String = runs.iter().map(Run::as_text).collect();
-            if last == entry {
-                edited.replace_range(range.start - start..range.end - start, text);
-            }
-            // A blank line is a paragraph break in the flattened text.
-            if last != entry || (edited.contains(SEPARATOR) && !text.is_empty()) {
-                return Err(BOUNDARY_REFUSAL.into());
-            }
-            splice_runs(runs, range.start - start..range.end - start, text);
-            return Ok(());
-        }
-        index += entries;
+    if range.start < start || range.end > end {
+        return Err(BOUNDARY_REFUSAL.into());
     }
-    Err(BOUNDARY_REFUSAL.into())
+    let Some(runs) = doc.blocks[owners[entry]].runs_mut() else {
+        return Err(TABLE_REFUSAL.into());
+    };
+    let local = range.start - start..range.end - start;
+    let mut edited: String = runs.iter().map(Run::as_text).collect();
+    edited.replace_range(local.clone(), text);
+    // A blank line is a paragraph break in the flattened text.
+    if edited.contains(SEPARATOR) && !text.is_empty() {
+        return Err(BOUNDARY_REFUSAL.into());
+    }
+    splice_runs(runs, local, text);
+    Ok(())
 }
 
 const BOUNDARY_REFUSAL: &str = "edits must keep the document's paragraph boundaries. Undo added or removed paragraph breaks and retry.";
@@ -1375,6 +1433,54 @@ mod tests {
         assert_eq!(
             entries,
             [(0, "Report!".to_owned()), (2, "Part!".to_owned())]
+        );
+    }
+
+    #[test]
+    fn matches_cover_the_whole_document_and_fold_case() {
+        let doc = Document {
+            blocks: vec![
+                para(vec![Run::plain("The "), bold_span("the"), Run::plain("me")]),
+                Block::Table {
+                    rows: vec![vec![cell(&["other"])]],
+                    source: Source::default(),
+                },
+                para(vec![Run::plain("ÉTÉ été")]),
+            ],
+        };
+        let text = plain_text(&doc);
+        let found = |query: &str, case: bool| -> Vec<&str> {
+            find_matches(&text, query, case)
+                .into_iter()
+                .map(|range| &text[range])
+                .collect()
+        };
+        assert_eq!(found("the", false), ["The", "the", "the"]);
+        assert_eq!(found("the", true), ["the", "the"]);
+        assert_eq!(found("été", false), ["ÉTÉ", "été"]);
+        // Matches cross run boundaries but never overlap.
+        assert_eq!(found("e theme", false), ["e theme"]);
+        assert_eq!(find_matches("aaaa", "aa", false), [0..2, 2..4]);
+        assert!(find_matches("İstanbul", "i", false).is_empty());
+        assert!(found("", false).is_empty());
+    }
+
+    #[test]
+    fn replacing_every_match_keeps_each_matchs_formatting() {
+        let mut doc = Document {
+            blocks: vec![
+                para(vec![Run::plain("cat "), bold_span("cat")]),
+                para(vec![Run::plain("concat")]),
+            ],
+        };
+        let matches = find_matches(&plain_text(&doc), "cat", false);
+        replace_all(&mut doc, &matches, "mouse").unwrap();
+        assert_eq!(
+            doc.blocks,
+            [
+                para(vec![Run::plain("mouse "), bold_span("mouse")]),
+                para(vec![Run::plain("conmouse")]),
+            ]
         );
     }
 }

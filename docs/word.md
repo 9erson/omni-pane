@@ -22,6 +22,8 @@ The editor starts from the loaded body flattened to plain text; blank lines sepa
 
 Edit mode adds a formatting group to the tab toolbar, mirrored in the palette and context menu: Bold (⌘B), Italic (⌘I), Underline (⌘U) and Strikethrough toggle the selection, Heading steps the current paragraphs through title (DOCX only), headings 1 to 6 and body text, and List steps them through bulleted, numbered and no list. Text typed next to formatted text continues its formatting. Undo (⌘Z) and Redo (⇧⌘Z) cover typing and formatting in one history that outlives a save.
 
+Find and Replace (⌘F while editing) searches the whole draft, including table text, and starts from the selection. Enter and ⇧Enter, or ⌘G and ⇧⌘G, select one match after another; Aa matches case. Replace changes the selected match and moves on, Replace All changes every match as one undo step, and Escape closes the bar.
+
 Font size, color and alignment show in Preview as authored, for both formats, and survive edits around and inside the text. Two display limits: justified text reads left-aligned, and a color that would vanish into the theme background, such as black on a dark theme, falls back to the theme color. The file keeps the authored values either way.
 
 Your reading position comes back when you reopen a tab or restart the app. It is stored with the session as a block and an offset into it, so it holds across window sizes and zoom, and lands on the last block when the document got shorter.

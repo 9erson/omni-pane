@@ -771,6 +771,7 @@ impl TabView {
             ToolbarAction::WordToggleList => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleList))
             }
+            ToolbarAction::WordFind => Command::Viewer(ViewerCommand::Doc(DocCommand::OpenFind)),
             ToolbarAction::SpreadsheetToggleEdit => {
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
             }
