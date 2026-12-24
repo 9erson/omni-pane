@@ -173,3 +173,34 @@ fn arrows_navigate_and_option_arrows_pan() {
     assert_eq!(bound("up"), image(ImageViewCommand::PanUp));
     assert_eq!(bound("down"), image(ImageViewCommand::PanDown));
 }
+
+#[gpui::test]
+fn checkerboard_follows_the_alpha_signal(cx: &mut TestAppContext) {
+    let h = harness(cx, "alpha", "a.png", |dir| {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 80]))
+            .save(dir.join("a.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+            .save(dir.join("b.jpg"))
+            .unwrap();
+    });
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).shows_checkerboard()));
+
+    h.run(cx, ImageViewCommand::ZoomIn);
+    h.run(cx, ImageViewCommand::PanLeft);
+    assert!(cx.update(|cx| view.read(cx).shows_checkerboard()));
+    let zoom_is_fit = cx.update(|cx| {
+        matches!(
+            view.read(cx).resource(),
+            Resource::Media {
+                state: MediaState::Image { zoom, .. },
+                ..
+            } if zoom.is_fit()
+        )
+    });
+    assert!(!zoom_is_fit, "zoom state is the user's own");
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert!(!cx.update(|cx| view.read(cx).shows_checkerboard()));
+}

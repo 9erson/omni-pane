@@ -50,6 +50,41 @@ use std::{
     time::Duration,
 };
 
+const CHECKER_PX: f32 = 10.0;
+
+/// Fill `bounds` with a checkerboard, painting only the squares inside the
+/// content mask so a deeply zoomed image costs no more than the viewport.
+fn paint_checkerboard(
+    bounds: Bounds<Pixels>,
+    light: gpui::Rgba,
+    dark: gpui::Rgba,
+    window: &mut Window,
+) {
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+        return;
+    }
+    window.paint_quad(gpui::fill(visible, light));
+    let square = px(CHECKER_PX);
+    let cell = |offset: Pixels| (f32::from(offset) / CHECKER_PX).floor() as i32;
+    let columns = cell(visible.left() - bounds.left())..=cell(visible.right() - bounds.left());
+    for row in cell(visible.top() - bounds.top())..=cell(visible.bottom() - bounds.top()) {
+        for column in columns.clone() {
+            if (row + column) % 2 == 0 {
+                continue;
+            }
+            let origin = gpui::point(
+                bounds.left() + square * column as f32,
+                bounds.top() + square * row as f32,
+            );
+            let quad = Bounds::new(origin, gpui::size(square, square)).intersect(&visible);
+            if quad.size.width > px(0.) && quad.size.height > px(0.) {
+                window.paint_quad(gpui::fill(quad, dark));
+            }
+        }
+    }
+}
+
 /// The saved Show Hidden Files preference the Explorer listing follows.
 fn show_hidden_files(cx: &App) -> bool {
     cx.try_global::<crate::Preferences>()
@@ -194,6 +229,9 @@ struct ProbeOutcome {
     representations: Vec<ImageRepresentation>,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
+    /// Whether a static raster source carries alpha; animated containers
+    /// answer through their own metadata.
+    raster_alpha: bool,
     result: Result<ProbedImage, String>,
 }
 
@@ -541,6 +579,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         representations: Vec::new(),
         svg_info: None,
         svg_text: None,
+        raster_alpha: false,
         result,
     };
     let meta = match fs::metadata(path) {
@@ -640,6 +679,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info,
             svg_text,
+            raster_alpha: false,
             result,
         };
     }
@@ -654,6 +694,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         // rest of the list feeds the representation rail.
         let representations = enumerate_representations(path, &format);
         let native_info = probe_native_image_info(path);
+        let native_alpha = native_info.as_ref().and_then(|i| i.has_alpha) == Some(true);
         let result = if representations.is_empty() {
             let is_large = native_info
                 .as_ref()
@@ -705,6 +746,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations,
             svg_info: None,
             svg_text: None,
+            raster_alpha: native_alpha,
             result,
         };
     }
@@ -715,6 +757,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         None
     };
 
+    let raster_alpha = probe_native_image_info(path).and_then(|i| i.has_alpha) == Some(true);
     let reader = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
         Ok(reader) => reader,
         Err(err) => {
@@ -728,6 +771,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
+                raster_alpha,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -749,6 +793,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
+                raster_alpha,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -767,6 +812,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result: Err("Image has zero width or height".into()),
         };
     }
@@ -796,6 +842,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result,
         }
     } else {
@@ -809,6 +856,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result: Ok(ProbedImage::Standard {
                 dimensions: Some(dimensions),
             }),
@@ -829,6 +877,7 @@ pub struct ImageView {
     exif: ExifMetadata,
     animation: Option<AnimationMetadata>,
     native_info: Option<NativeImageInfo>,
+    raster_alpha: bool,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -884,6 +933,7 @@ impl ImageView {
             },
             animation: None,
             native_info: None,
+            raster_alpha: false,
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -932,6 +982,46 @@ impl ImageView {
             self.path = path;
             self.reload(window, cx);
         }
+    }
+
+    /// Whether the canvas draws a checkerboard behind the image: the shown
+    /// source loaded and reports alpha.
+    pub(crate) fn shows_checkerboard(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            && self.dimensions.is_some()
+            && !self.svg_split
+            && self
+                .animation
+                .as_ref()
+                .and_then(|animation| animation.has_alpha)
+                .unwrap_or(self.raster_alpha)
+    }
+
+    /// The display-only checkerboard under the image's on-screen rectangle.
+    fn checkerboard(&self, cx: &App) -> Option<gpui::AnyElement> {
+        if !self.shows_checkerboard() {
+            return None;
+        }
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        let (light, dark) = if cx.theme().is_dark() {
+            (gpui::rgb(0x3a3a3a), gpui::rgb(0x2c2c2c))
+        } else {
+            (gpui::rgb(0xffffff), gpui::rgb(0xd4d4d4))
+        };
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_checkerboard(bounds, light, dark, window),
+            )
+            .absolute()
+            .left(px(x as f32))
+            .top(px(y as f32))
+            .w(px(dw as f32))
+            .h(px(dh as f32))
+            .into_any_element(),
+        )
     }
 
     /// Whether the folder offers another visible image to step to.
@@ -1563,6 +1653,7 @@ impl ImageView {
                 this.exif = outcome.exif;
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
+                this.raster_alpha = outcome.raster_alpha;
                 this.representations = outcome.representations;
                 this.selected_rep = 0;
                 this.svg_info = outcome.svg_info;
@@ -2174,6 +2265,7 @@ impl Render for ImageView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
+            .children(self.checkerboard(cx))
             .child(
                 image_cache(TabImageCacheProvider(self.cache.clone()))
                     .size_full()
