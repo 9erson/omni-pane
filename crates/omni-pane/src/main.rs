@@ -15,6 +15,9 @@ mod completions;
 mod conflict_sheet;
 mod copy_target;
 #[cfg(test)]
+mod device_dispatch_test;
+mod device_import;
+#[cfg(test)]
 mod doc_edit_test;
 mod docx;
 mod docx_edit;

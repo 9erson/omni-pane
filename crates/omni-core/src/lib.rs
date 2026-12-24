@@ -13,6 +13,7 @@ pub mod copy_name;
 pub mod copy_path;
 pub mod creation_menu;
 pub mod csv;
+pub mod device_import;
 pub mod dir_history;
 pub mod dir_history_menu;
 pub mod directory_columns;

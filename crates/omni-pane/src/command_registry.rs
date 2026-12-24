@@ -2088,6 +2088,37 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::NewFromClipboard,
         CommandScope::ClipboardMedia,
     ),
+    // Utilities — capture and device import (#461). The three Take
+    // Screenshot targets and the scanner / iPhone-iPad imports share the
+    // #460 staged-dirty-tab lifecycle. Always offered: permission and
+    // hardware honesty happen at dispatch (a denied Screen Recording
+    // permission raises a transient pill rather than hiding the row, so
+    // invoking can still prompt once).
+    spec(
+        "Take Screenshot from Selection",
+        Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Selection),
+        CommandScope::Always,
+    ),
+    spec(
+        "Take Screenshot from Window",
+        Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Window),
+        CommandScope::Always,
+    ),
+    spec(
+        "Take Screenshot from Entire Screen",
+        Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
+        CommandScope::Always,
+    ),
+    spec(
+        "Import from Scanner…",
+        Command::ImportFromScanner,
+        CommandScope::Always,
+    ),
+    spec(
+        "Import from iPhone or iPad…",
+        Command::ImportFromDevice,
+        CommandScope::Always,
+    ),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -2198,6 +2229,12 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     // #460: the ticket names ⌘N, but New Window owns that global key
     // already, so New from Clipboard ships unbound and rebindable.
     Command::NewFromClipboard,
+    // #461: capture and device imports ship unbound and rebindable.
+    Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Selection),
+    Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Window),
+    Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
+    Command::ImportFromScanner,
+    Command::ImportFromDevice,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

@@ -283,14 +283,7 @@ mod tests {
     /// two name-sensitive staging tests hold a lock against each other and
     /// clear stale "Untitled" names a crashed earlier run may have left.
     fn with_clean_staging(rule_out: &[&str], run: impl FnOnce()) {
-        static STAGING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = STAGING_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for name in rule_out {
-            let _ = std::fs::remove_file(staging_dir().join(name));
-        }
-        run();
+        crate::device_import::with_clean_staging_for_tests(rule_out, run);
     }
 
     #[test]

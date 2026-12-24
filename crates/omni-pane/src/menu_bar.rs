@@ -102,6 +102,22 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             // #460: create an untitled, unsaved tab from clipboard image or
             // PDF data; hidden live when the clipboard holds no media.
             cmd("New from Clipboard", Command::NewFromClipboard),
+            // #461: captures and scanner / device imports land in the same
+            // staged, saveable-tab lifecycle as New from Clipboard.
+            cmd(
+                "Take Screenshot from Selection",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Selection),
+            ),
+            cmd(
+                "Take Screenshot from Window",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Window),
+            ),
+            cmd(
+                "Take Screenshot from Entire Screen",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
+            ),
+            cmd("Import from Scanner…", Command::ImportFromScanner),
+            cmd("Import from iPhone or iPad…", Command::ImportFromDevice),
             SEP,
             cmd("Open File…", Command::OpenFile),
             cmd("Open Folder…", Command::OpenFolder),
@@ -246,6 +262,11 @@ mod tests {
                 "New Tab",
                 "New Window",
                 "New from Clipboard",
+                "Take Screenshot from Selection",
+                "Take Screenshot from Window",
+                "Take Screenshot from Entire Screen",
+                "Import from Scanner…",
+                "Import from iPhone or iPad…",
                 "Open File…",
                 "Open Folder…",
                 "Save",

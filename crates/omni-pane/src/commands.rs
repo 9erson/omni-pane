@@ -48,6 +48,19 @@ pub(super) enum Command {
     /// saveable tab. Palette, File menu and any Settings-bound shortcut
     /// dispatch this. Gated by `CommandScope::ClipboardMedia`.
     NewFromClipboard,
+    /// Take Screenshot (#461): capture Selection, Window or Entire Screen
+    /// via the system `screencapture` tool and open the PNG in a new
+    /// untitled, saveable tab. Screen Recording permission is requested
+    /// only on invocation; a denial raises a transient pill. No default
+    /// keybinding — Settings may bind one.
+    TakeScreenshot(omni_core::device_import::CaptureTarget),
+    /// Import from Scanner (#461): pick scanned images or PDFs and land
+    /// them in new untitled, saveable tabs like clipboard imports.
+    ImportFromScanner,
+    /// Import from iPhone or iPad (#461): pick camera-import photos or
+    /// PDFs and land them in new untitled, saveable tabs like clipboard
+    /// imports.
+    ImportFromDevice,
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -2199,6 +2212,13 @@ impl Workspace {
                 }
             }
             Command::NewFromClipboard => self.new_from_clipboard(w, cx),
+            Command::TakeScreenshot(target) => self.take_screenshot(target, w, cx),
+            Command::ImportFromScanner => {
+                self.present_device_import(crate::workspace::ImportSource::Scanner, w, cx)
+            }
+            Command::ImportFromDevice => {
+                self.present_device_import(crate::workspace::ImportSource::Device, w, cx)
+            }
             Command::Print => {
                 // #459: one unified Print for Image, PDF and Browser tabs;
                 // every other surface refuses here (the palette row, File

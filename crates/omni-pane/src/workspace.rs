@@ -11,6 +11,15 @@ use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, T
 use gpui_component::input::InputState;
 use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
+/// Which system surface a device import panel stands in for (#461): the
+/// scanner flow or the iPhone/iPad/camera import. The panel is the same
+/// either way; only its prompt names the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportSource {
+    Scanner,
+    Device,
+}
+
 /// Focus policy for a path open (#228): what happens to keyboard focus
 /// once the opened tab becomes active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2235,9 +2244,22 @@ impl Workspace {
                 return;
             }
         };
+        self.open_staged_import(staged, w, cx);
+    }
+
+    /// Open a staged import (#460/#461) as a new untitled tab. Shared by
+    /// the clipboard, screenshot, scanner and device paths: the tab is
+    /// registered against the staged path so dirty-close protection and
+    /// Save As promotion find it.
+    fn open_staged_import(
+        &mut self,
+        staged: omni_core::clipboard_import::StagedImport,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let resource = Resource::Media {
             path: staged.path.clone(),
-            state: MediaState::for_kind(flavor.viewer_kind()),
+            state: MediaState::for_kind(staged.flavor.viewer_kind()),
         };
         self.add(resource, false, w, cx);
         // `add` focuses the new tab; the staged path is registered against
@@ -2245,6 +2267,135 @@ impl Workspace {
         let id = self.state.current();
         self.clipboard_imports.insert(id, staged.path);
         self.changed(cx);
+    }
+
+    /// Take Screenshot (#461): gate honestly on Screen Recording
+    /// permission (the system request fires only on invocation), then run
+    /// `screencapture` off the main thread — the interactive Selection and
+    /// Window modes block until the user finishes or cancels — and land a
+    /// captured PNG in a staged, dirty, saveable tab like a clipboard
+    /// import. A cancellation (Esc) opens nothing and raises nothing.
+    pub(super) fn take_screenshot(
+        &mut self,
+        target: omni_core::device_import::CaptureTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::device_import::{CaptureGate, capture_gate, capture_permission_pill};
+        let gate = capture_gate(crate::device_import::preflight_screen_capture_permission());
+        if gate == CaptureGate::PermissionRequired
+            && crate::device_import::request_screen_capture_permission()
+                == omni_core::device_import::ScreenCapturePermission::Denied
+        {
+            self.report_toast(capture_permission_pill(), cx);
+            return;
+        }
+        // A unique capture output inside the staging directory; on
+        // success the bytes restage under the Untitled convention and
+        // this file never lingers.
+        let output = omni_core::clipboard_import::staging_dir().join(format!(
+            "omni-capture-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default(),
+        ));
+        let capture_output = output.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::device_import::capture_to_file(target, &capture_output) });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.finish_screenshot(output, result, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The capture outcome, back on the main thread: stage and open the
+    /// tab on success, stay silent on a cancellation, raise the honest
+    /// pill otherwise. The raw capture output never outlives this.
+    fn finish_screenshot(
+        &mut self,
+        output: PathBuf,
+        result: omni_core::device_import::CaptureResult,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            omni_core::device_import::CaptureResult::Captured => {
+                match omni_core::device_import::import_file(&output) {
+                    Ok(staged) => self.open_staged_import(staged, w, cx),
+                    Err(error) => {
+                        self.report_toast(format!("Cannot stage screenshot: {error}"), cx)
+                    }
+                }
+            }
+            // The user backed out of an interactive capture: no stray tab,
+            // no error pill.
+            omni_core::device_import::CaptureResult::Cancelled => {}
+            omni_core::device_import::CaptureResult::Failed => {
+                self.report_toast("Screenshot capture failed", cx);
+            }
+        }
+        omni_core::clipboard_import::remove_staged(&output);
+    }
+
+    /// Which system surface a device import panel stands in for (#461).
+    /// The panel itself is the honest minimum: a native open panel seeded
+    /// at the system's Pictures folder (where scanner output and phone
+    /// imports land), without ImageCaptureCore device discovery.
+    pub(super) fn present_device_import(
+        &mut self,
+        source: ImportSource,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The system's default landing folder for scanner output and
+        // camera/phone imports is Pictures; fall back to home when it is
+        // absent. Nothing about the choice persists.
+        let home = home();
+        let pictures = home.join("Pictures");
+        let directory = if pictures.is_dir() { pictures } else { home };
+        let prompt = match source {
+            ImportSource::Scanner => Some("Choose scanned documents".to_owned()),
+            ImportSource::Device => Some("Choose photos from iPhone, iPad, or camera".to_owned()),
+        };
+        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: prompt.map(Into::into),
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = answer.await {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    this.import_device_files(paths, w, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Ingest picked scanner / camera files: each importable file stages
+    /// and opens as its own saveable tab; a file that refuses (unknown
+    /// suffix, junk bytes) raises a pill and the rest still import.
+    pub(super) fn import_device_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            match omni_core::device_import::import_file(&path) {
+                Ok(staged) => self.open_staged_import(staged, w, cx),
+                Err(error) => {
+                    self.report_toast(format!("Cannot import {}: {error}", path.display()), cx)
+                }
+            }
+        }
     }
 
     /// Save As for an unsaved clipboard import (#460): the panel picks the
