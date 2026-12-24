@@ -2106,17 +2106,21 @@ impl AudioView {
         }
         // The byte-exact in-place save rides the shared save flow (spec
         // #473): the flow owns the conflict guard, the unique no-clobber
-        // temp publish, the completion-time generation re-check and the
+        // temp publish, the completion-time target re-check and the
         // watch-stamp observation. The baseline's full-content fingerprint
         // re-verification rides the flow's pre-rename hook, so an interior
         // rewrite with a stable mtime is still refused.
         let snapshot = buf.snapshot();
         let path = self.path.clone();
-        let verify = baseline_reverify(
+        let baseline = baseline_reverify(
             &path,
             expected,
             "WAV changed on disk. Export a copy to keep both versions.",
         );
+        let verify = Arc::new(move || {
+            editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
+            baseline()
+        });
         let plan = SavePlan::new(
             "WAV save already in progress".into(),
             "Audio changed during save".into(),
@@ -2149,7 +2153,7 @@ impl AudioView {
                     Ok(())
                 }
                 Err(failure) => {
-                    let reason = failure.message();
+                    let reason = save_failure_reason(failure);
                     this.edit_status = Some(format!("Save failed · {reason}"));
                     Err(reason)
                 }
@@ -2163,7 +2167,7 @@ impl AudioView {
     /// verification runs once before the encode inside the serializer and
     /// again immediately before the rename via the flow's re-verification
     /// hook, and the flow owns the conflict guard, the unique no-clobber
-    /// publish, the completion-time generation re-check and the
+    /// publish, the completion-time target re-check and the
     /// watch-stamp observation.
     fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(buf) = self.edit_buffer.as_ref() else {
@@ -2217,7 +2221,7 @@ impl AudioView {
                     Ok(())
                 }
                 Err(failure) => {
-                    let reason = failure.message();
+                    let reason = save_failure_reason(failure);
                     this.edit_status = Some(format!("Save failed · {reason}"));
                     Err(reason)
                 }
@@ -2659,13 +2663,19 @@ impl AudioView {
                 // Load (or reload) the edit buffer for every decodable source.
                 let edit_path = this.path.clone();
                 let edit_generation = this.shell.watch.generation();
+                let edit_baseline = this.edit_baseline;
                 let edit_work = cx
                     .background_executor()
                     .spawn(async move { load_edit_source(&edit_path, observed, &|| false) });
                 cx.spawn_in(window, async move |weak, cx| {
                     let load = edit_work.await;
                     let _ = weak.update_in(cx, |this, _, cx| {
-                        if !this.shell.watch.fresh(edit_generation) {
+                        // Never load disk samples over unsaved edits, a save
+                        // in flight, or a revision saved since this read.
+                        if !this.shell.watch.fresh(edit_generation)
+                            || this.shell.skip_reload(this.is_dirty())
+                            || this.edit_baseline != edit_baseline
+                        {
                             return;
                         }
                         match load {
@@ -3667,11 +3677,22 @@ fn ffmpeg_target(format: &str) -> Target {
     }
 }
 
+/// The bare reason behind a failed save. The audio status line adds its own
+/// "Save failed · ", so the flow's I/O prefix must not repeat it.
+fn save_failure_reason(failure: SaveFailure) -> String {
+    let message = failure.message();
+    match message.strip_prefix("Save failed: ") {
+        Some(reason) => reason.to_owned(),
+        None => message,
+    }
+}
+
 /// The load-baseline re-verification both in-place save paths ride the
-/// flow's pre-rename hook (spec #473): the target must still be editable,
-/// the load-time `Stamp` must hold, and the full-content fingerprint must
-/// match — so an interior rewrite with a stable mtime and size is still
-/// refused. Returns the hook the `SavePlan` carries.
+/// flow's pre-rename hook (spec #473): the load-time `Stamp` must hold and
+/// the full-content fingerprint must match — so an interior rewrite with a
+/// stable mtime and size is still refused. Format-neutral: the WAV-only
+/// `editable_info` gate belongs to the native save. Returns the hook the
+/// `SavePlan` carries.
 fn baseline_reverify(
     path: &Path,
     expected: (Stamp, u64),
@@ -3679,7 +3700,6 @@ fn baseline_reverify(
 ) -> std::sync::Arc<dyn Fn() -> Result<(), SaveFailure> + Send + Sync> {
     let path = path.to_path_buf();
     std::sync::Arc::new(move || {
-        editable_info(&path).map_err(|e| SaveFailure::failed(e.to_string()))?;
         crate::file_watch::check_save_conflict(&path, Some(expected.0))
             .map_err(SaveFailure::Conflict)?;
         if fingerprint(&read_edit_bytes(&path).map_err(|e| SaveFailure::failed(e.to_string()))?)
@@ -3756,6 +3776,31 @@ mod tests {
         ] {
             assert_eq!(ffmpeg_target(format), target);
         }
+    }
+
+    #[test]
+    fn save_failure_reasons_never_repeat_the_status_prefix() {
+        assert_eq!(
+            save_failure_reason(SaveFailure::io("disk full")),
+            "disk full"
+        );
+        assert_eq!(
+            save_failure_reason(SaveFailure::Conflict("changed on disk".into())),
+            "changed on disk"
+        );
+    }
+
+    /// The shared re-verification runs for FLAC, MP3 and the other
+    /// transcoded formats too, so it must not demand a WAV container.
+    #[test]
+    fn baseline_reverify_accepts_unchanged_non_wav_files() {
+        let dir = Stage::new(&std::env::temp_dir()).unwrap();
+        let path = dir.write("tone.flac", b"fLaC not a RIFF file").unwrap();
+        let baseline = (Stamp::read(&path), fingerprint(b"fLaC not a RIFF file"));
+        let verify = baseline_reverify(&path, baseline, "changed on disk");
+        assert!(verify().is_ok());
+        fs::write(&path, b"fLaC external change").unwrap();
+        assert!(matches!(verify(), Err(SaveFailure::Conflict(_))));
     }
 
     #[test]

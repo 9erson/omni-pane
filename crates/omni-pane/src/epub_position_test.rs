@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -110,7 +111,7 @@ fn active_reader(
             .read(cx)
             .views
             .get(&tab)
-            .and_then(|view| view.as_large())
+            .and_then(|view| view.as_epub())
             .and_then(|large| large.read(cx).reader().cloned())
     })
 }
@@ -189,7 +190,12 @@ fn chapter_navigation_persists_position_debounced(cx: &mut TestAppContext) {
     let book = make_book("nav");
     let (window, workspace) = open_workspace(cx, vec![book.clone()]);
 
-    run_in_window(&window, &workspace, cx, Command::NextChapter);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
+    );
     assert_eq!(
         active_reader(&workspace, cx).expect("live reader").current,
         1

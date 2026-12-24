@@ -23,6 +23,8 @@ Export schema SQL from the catalog or export the displayed rows as CSV or JSON L
 
 ## EPUB packages
 
+Books open in the dedicated EPUB viewer (see [architecture](architecture.md)), which reads them through the parser below. The paged surfaces described here appear for a book only through the viewer's **Hex** button, or when its package does not parse or exceeds the archive caps. **Auto** returns to the reader, as does **Refresh** once the book is readable again.
+
 EPUB archives (`.epub` or ZIP containers with `mimetype` `application/epub+zip`) parse `META-INF/container.xml`, the OPF metadata/manifest/spine, and EPUB 3 navigation (`nav`) or EPUB 2 NCX (`toc.ncx`) tables of contents under the same archive caps. Chapters list in spine reading order alongside a readable outline preview and **Export outline** (`outline.md`). Selecting a chapter extracts plain reading text (stripping `<head>`, `<script>`, `<style>` and DTD declarations) with **Export text** (`chapter.txt`) and **Export Markdown** (`chapter.md`). Every package and TOC reference is percent-decoded and normalized against zip-slip escapes before matching an enabled archive entry; unsafe links are ignored and reported.
 
 The dedicated reading surface replaces the pager preview: a themed reading column with **Previous**/**Next** (also ←/→ and PageUp/PageDown, only while the surface is focused), a chapter picker over the resolved navigation-backed chapter list in reading order, and **Auto**/**Hex**/**Refresh** for the underlying pager. A chapter whose file is missing or unextractable shows an inline notice instead of a blank surface.

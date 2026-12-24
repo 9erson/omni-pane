@@ -214,6 +214,30 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Undo one cell edit, paste or structural change (⌘Z on the grid).
+    Undo,
+    /// Redo it (⌘⇧Z on the grid).
+    Redo,
+    /// Insert a row above the selection head's row (#529). No default
+    /// keybinding.
+    InsertRow,
+    /// Delete the selection head's row and shift the rest up (#529).
+    DeleteRow,
+    /// Insert a column left of the selection head's column (#529).
+    InsertColumn,
+    /// Delete the selection head's column and shift the rest left (#529).
+    DeleteColumn,
+    /// Step to the next find match, wrapping at the end (#530).
+    FindNext,
+    /// Step to the previous find match, wrapping at the start (#530).
+    FindPrevious,
+    /// Jump toward a used-range edge (#531): `(-1|0|1, -1|0|1)` moves to
+    /// the first or last visible row or column, keeping the other axis.
+    JumpEdge(i32, i32),
+    /// Open the Tools panel with the go-to-address field focused (#531).
+    GoToCell,
+    /// Jump to the address typed into the go-to field (#531).
+    CommitGoTo,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor
@@ -299,6 +323,40 @@ pub(crate) enum VideoCommand {
     SeekTo(u64),
 }
 
+/// EPUB viewer verbs (#475).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubCommand {
+    /// Previous chapter in the picker's order, clamped at the start.
+    PreviousChapter,
+    /// Next chapter, clamped at the end.
+    NextChapter,
+    /// Copy the chapter text selection (#394) to the clipboard in reading
+    /// order. Silent no-op with no selection; read-only.
+    CopySelection,
+    /// Export the whole book as a bounded PDF (#384) to a new path.
+    ExportPdf,
+    /// Export as plain text (#398) to a new path.
+    ExportText(EpubExportScope),
+    /// Export as Markdown (#398) to a new path.
+    ExportMarkdown(EpubExportScope),
+    /// Flip between the chapter-picker surface and focused reading (#395);
+    /// runtime-only per tab.
+    ToggleFocusedReading,
+    /// Per-book reader preferences (#396), persisted in the book's sidecar.
+    IncreaseFontSize,
+    DecreaseFontSize,
+    CycleFontFamily,
+    CycleAppearance,
+}
+
+/// Scope of an EPUB text/Markdown export (#398): the whole book in reading
+/// order, or the chapter the reading surface is currently showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubExportScope {
+    Book,
+    Chapter,
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
@@ -308,6 +366,7 @@ pub(crate) enum ViewerCommand {
     Audio(AudioCommand),
     Doc(DocCommand),
     Video(VideoCommand),
+    Epub(EpubCommand),
 }
 
 impl ViewerCommand {
@@ -320,6 +379,7 @@ impl ViewerCommand {
             Self::Audio(_) => omni_core::ViewerKind::Audio,
             Self::Doc(_) => omni_core::ViewerKind::Doc,
             Self::Video(_) => omni_core::ViewerKind::Video,
+            Self::Epub(_) => omni_core::ViewerKind::Epub,
         }
     }
 }

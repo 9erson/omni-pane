@@ -304,7 +304,6 @@ impl Workspace {
             false,
             &[],
             &command,
-            false,
         ) {
             return;
         }

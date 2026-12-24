@@ -5,6 +5,8 @@
 //! serves CSV and TSV and a semicolon-delimited `.csv` still columns
 //! correctly.
 
+use crate::sheet_edit::StructureOp;
+
 /// The delimiter candidates sniffing counts, in tie-break priority order.
 const CANDIDATES: [char; 3] = [',', ';', '\t'];
 
@@ -86,6 +88,51 @@ pub struct CsvLayout {
     pub endings: [usize; 3], // LF, CRLF, CR
 }
 
+/// Which source record and field each grid row and column came from, `None`
+/// for inserted ones. Saves keep original spelling through row and column
+/// inserts and deletes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CsvShape {
+    rows: Vec<Option<usize>>,
+    cols: Vec<Option<usize>>,
+    source_cols: usize,
+}
+
+impl CsvShape {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            rows: (0..rows).map(Some).collect(),
+            cols: (0..cols).map(Some).collect(),
+            source_cols: cols,
+        }
+    }
+
+    pub fn apply(&mut self, op: StructureOp) {
+        let (axis, at, count) = match op {
+            StructureOp::InsertRows { at, count } | StructureOp::DeleteRows { at, count } => {
+                (&mut self.rows, at, count)
+            }
+            StructureOp::InsertCols { at, count } | StructureOp::DeleteCols { at, count } => {
+                (&mut self.cols, at, count)
+            }
+        };
+        let at = at.min(axis.len());
+        if op.is_deletion() {
+            axis.drain(at..(at + count).min(axis.len()));
+        } else {
+            axis.splice(at..at, std::iter::repeat_n(None, count));
+        }
+    }
+}
+
+/// The delimiter a reopened file would be read with.
+fn detected(text: &str) -> char {
+    match sniff(text) {
+        NO_DELIMITER => ',',
+        delimiter => delimiter,
+    }
+}
+
 impl CsvLayout {
     /// Preserve each untouched field's original spelling. Extend a short row
     /// only as far as an edit requires, never to the padded grid width.
@@ -94,35 +141,63 @@ impl CsvLayout {
         source: &str,
         row: usize,
         delimiter: char,
-        width: usize,
+        shape: &CsvShape,
         value: impl Fn(usize) -> (&'a str, &'a str),
     ) -> String {
-        let fields = &self.fields[row];
-        let end = (fields.len()..width)
-            .rev()
-            .find(|&c| !value(c).1.is_empty())
-            .map_or(fields.len(), |c| c + 1);
+        self.write_record(source, row, delimiter, shape, value, false)
+    }
+
+    fn write_record<'a>(
+        &self,
+        source: &str,
+        row: usize,
+        delimiter: char,
+        shape: &CsvShape,
+        value: impl Fn(usize) -> (&'a str, &'a str),
+        quote_candidates: bool,
+    ) -> String {
+        let fields = shape.rows[row].map(|r| &self.fields[r][..]);
+        let raw = |c: usize| {
+            let span = fields?.get(shape.cols[c]?)?;
+            Some(&source[span.clone()])
+        };
+        let width = shape.cols.len();
+        let short = fields.is_some_and(|f| f.len() < shape.source_cols);
+        let end = if short {
+            (0..width)
+                .rev()
+                .find(|&c| raw(c).is_some() || !value(c).1.is_empty())
+                .map_or(0, |c| c + 1)
+        } else {
+            width
+        };
         let mut out = String::new();
         for c in 0..end {
             if c != 0 {
                 out.push(delimiter);
             }
             let (before, after) = value(c);
-            let raw = fields.get(c).map_or("", |span| &source[span.clone()]);
-            if before == after {
-                out.push_str(raw);
-            } else {
+            let raw = raw(c);
+            // A lone empty field reads back as a blank line, which a source
+            // record that already was one keeps as is.
+            let lone = end == 1 && after.is_empty();
+            let respell = (lone && fields.is_none_or(|f| f.len() != 1))
+                || (quote_candidates && after.contains(CANDIDATES));
+            match raw {
+                Some(raw) if before == after && (!respell || raw.starts_with('"')) => {
+                    out.push_str(raw);
+                }
                 // Quote other sniff candidates too, so an edit cannot change
                 // the detected dialect when the file is reopened.
-                write_field(
+                _ => write_field(
                     &mut out,
                     after,
                     delimiter,
-                    raw.starts_with('"')
+                    raw.is_some_and(|raw| raw.starts_with('"'))
                         || after.contains(CANDIDATES)
                         || after.starts_with('\u{feff}')
-                        || (end == 1 && after.is_empty()),
-                );
+                        || lone,
+                ),
             }
         }
         out
@@ -132,17 +207,56 @@ impl CsvLayout {
         &self,
         source: &str,
         delimiter: char,
-        width: usize,
+        shape: &CsvShape,
         value: impl Fn(usize, usize) -> (&'a str, &'a str),
     ) -> String {
-        let mut out = String::with_capacity(source.len());
-        let mut from = 0;
-        for (r, fields) in self.fields.iter().enumerate() {
-            out.push_str(&source[from..fields[0].start]);
-            out.push_str(&self.record(source, r, delimiter, width, |c| value(r, c)));
-            from = fields.last().unwrap().end;
+        let out = self.write_all(source, delimiter, shape, &value, false);
+        // Removing columns can leave unquoted text that outvotes the
+        // delimiter on reopen; quote those fields only when it does.
+        let reshaped = *shape != CsvShape::new(self.fields.len(), shape.source_cols);
+        if reshaped && detected(source) == delimiter && detected(&out) != delimiter {
+            return self.write_all(source, delimiter, shape, &value, true);
         }
-        out.push_str(&source[from..]);
+        out
+    }
+
+    fn write_all<'a>(
+        &self,
+        source: &str,
+        delimiter: char,
+        shape: &CsvShape,
+        value: &impl Fn(usize, usize) -> (&'a str, &'a str),
+        quote_candidates: bool,
+    ) -> String {
+        let Some(first) = self.fields.first() else {
+            return source.to_owned();
+        };
+        // The bytes between a record and the next one, or the end of file.
+        let ending = |r: usize| {
+            let next = self.fields.get(r + 1).map_or(source.len(), |f| f[0].start);
+            &source[self.fields[r].last().unwrap().end..next]
+        };
+        let newline = Some(ending(0)).filter(|e| !e.is_empty()).unwrap_or("\n");
+        let terminated = !ending(self.fields.len() - 1).is_empty();
+        let mut out = String::with_capacity(source.len());
+        out.push_str(&source[..first[0].start]);
+        for (r, origin) in shape.rows.iter().enumerate() {
+            let record = self.write_record(
+                source,
+                r,
+                delimiter,
+                shape,
+                |c| value(r, c),
+                quote_candidates,
+            );
+            out.push_str(&record);
+            // Only the last record may go unterminated, and a blank one
+            // needs its ending to exist at all.
+            if r + 1 < shape.rows.len() || terminated || record.is_empty() {
+                let own = origin.map(ending).filter(|e| !e.is_empty());
+                out.push_str(own.unwrap_or(newline));
+            }
+        }
         out
     }
 }
@@ -420,17 +534,18 @@ mod fidelity_tests {
             panic!()
         };
         let save = |changes: bool| {
-            t.layout.serialize(source, t.delimiter, 3, |r, c| {
-                let before = &t.rows[r][c][..];
-                (
-                    before,
-                    match (changes, r, c) {
-                        (true, 1, 1) => "new;\"value\"",
-                        (true, 2, 2) => "end",
-                        _ => before,
-                    },
-                )
-            })
+            t.layout
+                .serialize(source, t.delimiter, &CsvShape::new(3, 3), |r, c| {
+                    let before = &t.rows[r][c][..];
+                    (
+                        before,
+                        match (changes, r, c) {
+                            (true, 1, 1) => "new;\"value\"",
+                            (true, 2, 2) => "end",
+                            _ => before,
+                        },
+                    )
+                })
         };
         assert_eq!(save(false), source);
         assert_eq!(
@@ -439,6 +554,118 @@ mod fidelity_tests {
         );
         assert_eq!(t.layout.endings, [1, 1, 0]);
         assert_eq!(t.layout.malformed, 0);
+    }
+
+    /// Apply `ops` to a parsed grid and its shape, save, and reparse.
+    fn reshape(source: &str, ops: &[StructureOp]) -> (String, Vec<Vec<String>>, Vec<Vec<String>>) {
+        let CsvParse::Table(t) = parse(source, 1000) else {
+            panic!()
+        };
+        let mut rows = t.rows.clone();
+        let mut shape = CsvShape::new(rows.len(), rows[0].len());
+        for &op in ops {
+            shape.apply(op);
+            let width = rows[0].len();
+            match op {
+                StructureOp::InsertRows { at, .. } => rows.insert(at, vec![String::new(); width]),
+                StructureOp::DeleteRows { at, .. } => {
+                    rows.remove(at);
+                }
+                StructureOp::InsertCols { at, .. } => {
+                    rows.iter_mut().for_each(|r| r.insert(at, String::new()));
+                }
+                StructureOp::DeleteCols { at, .. } => rows.iter_mut().for_each(|r| {
+                    r.remove(at);
+                }),
+            }
+        }
+        let out = t.layout.serialize(source, t.delimiter, &shape, |r, c| {
+            (&rows[r][c], &rows[r][c])
+        });
+        let CsvParse::Table(back) = parse(&out, 1000) else {
+            panic!()
+        };
+        (out, rows, back.rows)
+    }
+
+    #[test]
+    fn structural_saves_keep_untouched_spelling() {
+        use StructureOp::*;
+        let source = "\u{feff}\"id\",name,x\r\n1,\"a,b\",2\nlast";
+        let one = |op| reshape(source, &[op]).0;
+        assert_eq!(
+            one(InsertRows { at: 1, count: 1 }),
+            "\u{feff}\"id\",name,x\r\n,,\r\n1,\"a,b\",2\nlast"
+        );
+        assert_eq!(
+            one(DeleteRows { at: 0, count: 1 }),
+            "\u{feff}1,\"a,b\",2\nlast"
+        );
+        assert_eq!(
+            one(DeleteRows { at: 2, count: 1 }),
+            "\u{feff}\"id\",name,x\r\n1,\"a,b\",2"
+        );
+        assert_eq!(
+            one(InsertCols { at: 1, count: 1 }),
+            "\u{feff}\"id\",,name,x\r\n1,,\"a,b\",2\nlast"
+        );
+        assert_eq!(
+            one(DeleteCols { at: 0, count: 1 }),
+            "\u{feff}name,x\r\n\"a,b\",2\n\r\n"
+        );
+    }
+
+    #[test]
+    fn structural_saves_read_back_as_the_edited_grid() {
+        use StructureOp::*;
+        let count = 1;
+        for source in [
+            "a,b,c\n1,2,3\n4,5,6\n",
+            "a,b,c\r\n1\r\n\r\n4,5",
+            "x,y;z\n1,2;3\n",
+            "a,\n,b",
+            "one\ntwo",
+        ] {
+            let ops = [
+                InsertRows { at: 0, count },
+                DeleteRows { at: 0, count },
+                InsertCols { at: 0, count },
+                InsertCols { at: 1, count },
+                DeleteCols { at: 0, count },
+                DeleteCols { at: 1, count },
+            ];
+            for a in ops {
+                for b in ops {
+                    let width = parse_width(source);
+                    if matches!(a, DeleteCols { .. }) && matches!(b, DeleteCols { .. })
+                        || width == 1 && (a.is_deletion() || b.is_deletion())
+                    {
+                        continue;
+                    }
+                    if width == 2
+                        && matches!(a, DeleteCols { .. })
+                        && matches!(b, DeleteCols { at: 1, .. })
+                    {
+                        continue;
+                    }
+                    let (out, mut want, mut got) = reshape(source, &[a, b]);
+                    // Padding is display-only: compare without it.
+                    for row in want.iter_mut().chain(&mut got) {
+                        while row.last().is_some_and(String::is_empty) {
+                            row.pop();
+                        }
+                    }
+                    assert_eq!(got, want, "{source:?} {a:?} {b:?} -> {out:?}");
+                }
+            }
+        }
+    }
+
+    fn parse_width(source: &str) -> usize {
+        match parse(source, 1000) {
+            CsvParse::Table(t) => t.rows[0].len(),
+            _ => panic!(),
+        }
     }
 
     #[test]

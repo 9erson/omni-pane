@@ -36,6 +36,7 @@ pub enum ViewerKind {
     Markdown,
     Json,
     Video,
+    Epub,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,6 +349,11 @@ pub enum MediaState {
     /// unlike [`MediaState::Audio`], no position or speed survives close,
     /// so reopening starts clean until native playback lands.
     Video {},
+    /// First-class EPUB reading tab (#475): nothing persists in the session
+    /// record — the per-book reading preferences and position live in the
+    /// book's own sidecar (`omni_core::epub_prefs`), keyed by canonical
+    /// path, so a restored tab re-derives exactly where reading stopped.
+    Epub {},
 }
 
 impl Default for MediaState {
@@ -431,6 +437,7 @@ impl MediaState {
             ViewerKind::Markdown => Self::Markdown {},
             ViewerKind::Json => Self::Json {},
             ViewerKind::Video => Self::Video {},
+            ViewerKind::Epub => Self::Epub {},
         }
     }
 
@@ -444,6 +451,7 @@ impl MediaState {
             Self::Markdown { .. } => ViewerKind::Markdown,
             Self::Json { .. } => ViewerKind::Json,
             Self::Video { .. } => ViewerKind::Video,
+            Self::Epub { .. } => ViewerKind::Epub,
         }
     }
 
@@ -459,7 +467,9 @@ impl MediaState {
             Self::Audio { speed, .. } => {
                 speed.is_finite() && (MIN_AUDIO_SPEED..=MAX_AUDIO_SPEED).contains(speed)
             }
-            Self::Markdown { .. } | Self::Json { .. } | Self::Video { .. } => true,
+            Self::Markdown { .. } | Self::Json { .. } | Self::Video { .. } | Self::Epub { .. } => {
+                true
+            }
         }
     }
 }
@@ -1510,6 +1520,14 @@ pub fn file_route(path: &Path) -> FileRoute {
             .as_deref()
             .is_some_and(|b| crate::pager::is_container(b) || b.starts_with(b"bplist00"))
     {
+        // EPUB books are first-class viewer tabs (#475): the same content
+        // classification the pager's archive overview applies (`.epub`
+        // extension or a `mimetype` member declaring `application/epub+zip`)
+        // routes them to the dedicated reading surface, while every other
+        // zip container, tarball and binary plist keeps the paged fallback.
+        if crate::pager::is_epub_file(path) {
+            return FileRoute::Viewer(ViewerKind::Epub);
+        }
         return FileRoute::Paged;
     }
     if kind.is_none() && detect_video_format_from_bytes(path, head.as_deref()).is_some() {

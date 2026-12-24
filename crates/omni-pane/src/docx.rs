@@ -2013,7 +2013,7 @@ impl DocxView {
         // entry (spec #473): each writer stages and renames itself (the ODT
         // package's staged temp file, verify-by-reparse and atomic rename,
         // the DOCX raw-copy rewrite), while the flow owns the saving flag,
-        // the background dispatch, the completion-time generation re-check
+        // the background dispatch, the completion-time target re-check
         // and the watch-stamp observation. The ODT save-honesty refusal
         // surfaces as a typed failure the shared status path renders.
         let plan = SavePlan::new(
