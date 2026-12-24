@@ -1,7 +1,7 @@
 //! Bounded Rich Text Format reader, pure and GPUI-free. Maps body text,
 //! inline formatting, headings, lists, links and simple tables into the
-//! shared document-text model. RTF is read-only: nothing here writes it.
-//! Everything skipped is named, and every limit reports truncation.
+//! shared document-text model. A full rewrite is allowed only for complete
+//! documents and verified against the draft before publication.
 
 use crate::document_text::{
     Align, Block, Cell, Document, ListKind, ListMark, MAX_LIST_DEPTH, Paragraph, Run, RunStyle,
@@ -10,6 +10,25 @@ use crate::document_text::{
 use anyhow::{Result, ensure};
 use encoding_rs::Encoding;
 use std::collections::HashMap;
+
+pub use crate::document_text::SaveVerdict;
+
+/// An RTF rewrite keeps the shared model only. Refuse when the reader
+/// couldn't represent the entire body.
+pub fn save_verdict(doc: &RtfDocument) -> SaveVerdict {
+    let mut omissions = doc.omissions.clone();
+    if doc.truncated {
+        omissions.push("unread content".into());
+    }
+    SaveVerdict::from_omissions(&omissions)
+}
+
+mod writer;
+pub use writer::write_rtf;
+mod save;
+pub use save::{is_dirty, save_rtf, save_rtf_guarded};
+#[cfg(test)]
+mod save_tests;
 
 /// Bytes parsed; callers may stop reading a file here.
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -39,6 +58,8 @@ enum Target {
     Styles,
     /// The literal marker a list paragraph carries for older readers.
     ListText,
+    ListDefinition,
+    ListOverride,
     FieldInstruction,
 }
 
@@ -60,6 +81,7 @@ struct Properties {
     align: Option<Align>,
     heading: Option<u8>,
     list_depth: Option<u8>,
+    list_id: Option<i32>,
     in_table: bool,
 }
 
@@ -80,6 +102,9 @@ struct Parser<'a> {
     headings: HashMap<i32, u8>,
     definition_name: String,
     list_text: String,
+    levels: Vec<ListKind>,
+    lists: HashMap<i32, Vec<ListKind>>,
+    overrides: HashMap<i32, i32>,
     instruction: String,
     link: Vec<(usize, Option<String>)>,
     runs: Vec<Run>,
@@ -163,6 +188,9 @@ pub fn read_rtf(bytes: &[u8]) -> Result<RtfDocument> {
         headings: HashMap::new(),
         definition_name: String::new(),
         list_text: String::new(),
+        levels: Vec::new(),
+        lists: HashMap::new(),
+        overrides: HashMap::new(),
         instruction: String::new(),
         link: Vec::new(),
         runs: Vec::new(),
@@ -206,6 +234,9 @@ impl Parser<'_> {
                     self.skip = 0;
                     self.close_group();
                     if self.stack.is_empty() {
+                        if !self.bytes[self.at..].iter().all(u8::is_ascii_whitespace) {
+                            self.omit("content after the document");
+                        }
                         break;
                     }
                 }
@@ -235,11 +266,19 @@ impl Parser<'_> {
 
     fn close_group(&mut self) {
         let closed = self.state.target;
+        let definition = self.state.definition;
         if let Some(state) = self.stack.pop() {
             self.state = state;
         }
+        if closed == Target::ListDefinition && self.state.target != closed {
+            self.lists
+                .insert(definition, std::mem::take(&mut self.levels));
+        }
         if closed == Target::FieldInstruction && self.state.target != Target::FieldInstruction {
             let target = link_target(&self.instruction);
+            if target.is_none() {
+                self.omit("unsupported fields");
+            }
             self.instruction.clear();
             // The result group sits beside the instruction in the field.
             if let Some((_, link)) = self.link.last_mut() {
@@ -277,7 +316,10 @@ impl Parser<'_> {
     fn flush(&mut self) {
         if !self.pending.is_empty() {
             let bytes = std::mem::take(&mut self.pending);
-            let (text, _) = self.encoding().decode_without_bom_handling(&bytes);
+            let (text, errors) = self.encoding().decode_without_bom_handling(&bytes);
+            if errors && self.state.target == Target::Body {
+                self.omit("undecodable text");
+            }
             let text = text.into_owned();
             self.text(&text);
         }
@@ -285,7 +327,7 @@ impl Parser<'_> {
 
     fn text(&mut self, text: &str) {
         match self.state.target {
-            Target::Skip => {}
+            Target::Skip | Target::ListDefinition | Target::ListOverride => {}
             Target::Fonts => {}
             Target::Colors => {
                 for _ in text.matches(';') {
@@ -426,10 +468,22 @@ impl Parser<'_> {
             // An ignorable destination; known ones reclaim their group.
             b'*' => {
                 self.flush();
-                let known: [&[u8]; 2] = [b"\\fldinst", b"\\pntext"];
+                let known: &[&[u8]] = &[
+                    b"\\fldinst",
+                    b"\\pntext",
+                    b"\\pict",
+                    b"\\shppict",
+                    b"\\shp",
+                    b"\\nonshppict",
+                    b"\\object",
+                    b"\\annotation",
+                ];
                 let rest = &self.bytes[self.at..];
                 let rest = &rest[rest.iter().take_while(|b| b.is_ascii_whitespace()).count()..];
-                if !known.iter().any(|word| rest.starts_with(word)) {
+                if !known.iter().any(|word| {
+                    rest.starts_with(word)
+                        && !rest.get(word.len()).is_some_and(u8::is_ascii_alphabetic)
+                }) {
                     self.state.target = Target::Skip;
                 }
             }
@@ -460,17 +514,34 @@ impl Parser<'_> {
                 self.list_text.clear();
                 self.state.target = Target::ListText;
             }
+            "list" => self.state.target = Target::ListDefinition,
+            "listoverride" => self.state.target = Target::ListOverride,
+            "listid" => self.state.definition = number,
+            "levelnfc"
+                if self.state.target == Target::ListDefinition
+                    && self.levels.len() <= MAX_LIST_DEPTH as usize =>
+            {
+                self.levels.push(if number == 23 {
+                    ListKind::Bullet
+                } else {
+                    ListKind::Ordered
+                });
+            }
+            "ls" if self.state.target == Target::ListOverride => {
+                self.overrides.insert(number, self.state.definition);
+            }
+            "bullet" if self.state.target == Target::ListText => self.list_text.push('•'),
             "field" => self.link.push((self.stack.len(), None)),
             "fldinst" => self.state.target = Target::FieldInstruction,
-            "pict" | "shp" | "shppict" => self.leave_out("images"),
+            "pict" | "shp" | "shppict" | "nonshppict" => self.leave_out("images"),
             "object" => self.leave_out("embedded objects"),
             "footnote" => self.leave_out("footnotes"),
             "annotation" => self.leave_out("comments"),
             "header" | "headerl" | "headerr" | "headerf" => self.leave_out("headers"),
             "footer" | "footerl" | "footerr" | "footerf" => self.leave_out("footers"),
             "info" | "listtable" | "listoverridetable" | "revtbl" | "rsidtbl" | "themedata"
-            | "datastore" | "generator" | "nonshppict" | "atnid" | "atnauthor" | "xe" | "tc"
-            | "bkmkstart" | "bkmkend" | "pn" => self.state.target = Target::Skip,
+            | "datastore" | "generator" | "atnid" | "atnauthor" | "xe" | "tc" | "bkmkstart"
+            | "bkmkend" | "pn" => self.state.target = Target::Skip,
             "ansicpg" => match code_page(number) {
                 Some(page) => self.code_page = page,
                 None => self.omit("characters in an unsupported code page"),
@@ -505,7 +576,10 @@ impl Parser<'_> {
                 style.size = u32::try_from(number)
                     .ok()
                     .filter(|n| *n > 0)
-                    .map(|n| n * 50)
+                    .and_then(|n| n.checked_mul(50));
+                if style.size.is_none() {
+                    self.omit("invalid font sizes");
+                }
             }
             "cf" => {
                 style.color = usize::try_from(number)
@@ -514,6 +588,9 @@ impl Parser<'_> {
                     .flatten();
             }
             "v" => self.state.hidden = on,
+            "revised" if on => self.omit("tracked changes"),
+            "super" | "sub" if on => self.omit("superscript or subscript"),
+            "highlight" if on => self.omit("highlighting"),
             "deleted" if on => self.leave_out("deleted text"),
             "plain" => {
                 self.state.style = RunStyle::default();
@@ -529,6 +606,7 @@ impl Parser<'_> {
                 self.properties.heading.get_or_insert(number as u8 + 1);
             }
             "ls" => {
+                self.properties.list_id = Some(number);
                 self.properties.list_depth.get_or_insert(0);
             }
             "ilvl" => {
@@ -583,14 +661,19 @@ impl Parser<'_> {
             // "3." and "b)" number a list; a lone symbol is a bullet.
             let marker = marker.trim();
             let ordered = marker.ends_with(['.', ')']) && marker.len() > 1;
-            ListMark {
-                kind: if ordered {
-                    ListKind::Ordered
-                } else {
-                    ListKind::Bullet
-                },
-                depth: self.properties.list_depth.unwrap_or(0),
-            }
+            let depth = self.properties.list_depth.unwrap_or(0);
+            let defined = self
+                .properties
+                .list_id
+                .and_then(|id| self.overrides.get(&id))
+                .and_then(|id| self.lists.get(id))
+                .and_then(|levels| levels.get(depth as usize));
+            let kind = defined.copied().unwrap_or(if ordered {
+                ListKind::Ordered
+            } else {
+                ListKind::Bullet
+            });
+            ListMark { kind, depth }
         });
         Paragraph {
             runs,
@@ -601,6 +684,11 @@ impl Parser<'_> {
 
     fn end_paragraph(&mut self) {
         let paragraph = self.take_paragraph();
+        if paragraph.list.is_some()
+            && (self.properties.in_table || self.properties.heading.is_some())
+        {
+            self.omit("list formatting in headings or tables");
+        }
         if self.properties.in_table {
             self.cell.push(Paragraph {
                 list: None,
@@ -622,6 +710,9 @@ impl Parser<'_> {
 
     fn end_cell(&mut self) {
         let last = self.take_paragraph();
+        if last.list.is_some() {
+            self.omit("list formatting in tables");
+        }
         if !last.runs.is_empty() || self.cell.is_empty() {
             self.cell.push(Paragraph { list: None, ..last });
         }
