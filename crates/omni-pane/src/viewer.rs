@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use crate::viewer_commands::ImageViewCommand;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::tab_view::InspectorPreview;
@@ -9,10 +10,10 @@ use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
     AnyImageCache, App, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle, Focusable,
-    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage,
-    ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window, canvas, div, hash,
-    image_cache, img, prelude::*, px,
+    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window,
+    canvas, div, hash, image_cache, img, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -25,10 +26,11 @@ use image::{
     codecs::webp::WebPDecoder, imageops,
 };
 use omni_core::{
-    MediaState, Resource, ZoomState,
+    MediaState, Resource, ZoomState, image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
+    image_view::{FolderStep, Transport, ViewOrientation},
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -41,13 +43,60 @@ use omni_core::{
     },
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{BufReader, Cursor},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
+
+mod crop;
+mod orientation;
+mod resize;
+mod slideshow;
+
+const CHECKER_PX: f32 = 10.0;
+
+/// Fill `bounds` with a checkerboard, painting only the squares inside the
+/// content mask so a deeply zoomed image costs no more than the viewport.
+fn paint_checkerboard(
+    bounds: Bounds<Pixels>,
+    light: gpui::Rgba,
+    dark: gpui::Rgba,
+    window: &mut Window,
+) {
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
+        return;
+    }
+    window.paint_quad(gpui::fill(visible, light));
+    let square = px(CHECKER_PX);
+    let cell = |offset: Pixels| (f32::from(offset) / CHECKER_PX).floor() as i32;
+    let columns = cell(visible.left() - bounds.left())..=cell(visible.right() - bounds.left());
+    for row in cell(visible.top() - bounds.top())..=cell(visible.bottom() - bounds.top()) {
+        for column in columns.clone() {
+            if (row + column) % 2 == 0 {
+                continue;
+            }
+            let origin = gpui::point(
+                bounds.left() + square * column as f32,
+                bounds.top() + square * row as f32,
+            );
+            let quad = Bounds::new(origin, gpui::size(square, square)).intersect(&visible);
+            if quad.size.width > px(0.) && quad.size.height > px(0.) {
+                window.paint_quad(gpui::fill(quad, dark));
+            }
+        }
+    }
+}
+
+/// The saved Show Hidden Files preference the Explorer listing follows.
+fn show_hidden_files(cx: &App) -> bool {
+    cx.try_global::<crate::Preferences>()
+        .is_some_and(|preferences| preferences.0.show_hidden_files)
+}
 
 const LARGE_IMAGE_LIMIT: u32 = 8192;
 const MAX_TAB_CACHE_ENTRIES: usize = 1;
@@ -172,6 +221,8 @@ impl ImageCacheProvider for TabImageCacheProvider {
 struct ExifMetadata {
     orientation: u8,
     rows: Vec<(String, String)>,
+    /// The full EXIF dump and the strippable-metadata readout.
+    report: Vec<(String, String)>,
 }
 
 struct ProbeOutcome {
@@ -187,6 +238,9 @@ struct ProbeOutcome {
     representations: Vec<ImageRepresentation>,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
+    /// Whether a static raster source carries alpha; animated containers
+    /// answer through their own metadata.
+    raster_alpha: bool,
     result: Result<ProbedImage, String>,
 }
 
@@ -316,6 +370,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         return ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
+            report: Vec::new(),
         };
     };
     let mut reader = BufReader::new(file);
@@ -323,6 +378,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         return ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
+            report: Vec::new(),
         };
     };
     let orientation = exif
@@ -381,7 +437,11 @@ fn read_exif(path: &Path) -> ExifMetadata {
         rows.push(("Date Taken".into(), taken));
     }
 
-    ExifMetadata { orientation, rows }
+    ExifMetadata {
+        orientation,
+        rows,
+        report: Vec::new(),
+    }
 }
 
 pub(crate) fn px_f64(value: Pixels) -> f64 {
@@ -534,6 +594,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         representations: Vec::new(),
         svg_info: None,
         svg_text: None,
+        raster_alpha: false,
         result,
     };
     let meta = match fs::metadata(path) {
@@ -546,6 +607,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 ExifMetadata {
                     orientation: 1,
                     rows: Vec::new(),
+                    report: Vec::new(),
                 },
                 Err(crate::file_watch::short_error(
                     &err.to_string(),
@@ -562,6 +624,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             Err("Not a regular file".into()),
         );
@@ -576,12 +639,15 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             Err("File is empty".into()),
         );
     }
 
-    let exif = read_exif(path);
+    let mut exif = read_exif(path);
+    exif.report = image_metadata::exif_dump_rows(path);
+    exif.report.extend(image_metadata::strippable_rows(path));
     if format == "SVG" {
         // Inspect, normalize, and rasterize on this background thread (#377).
         // Oversized SVGs never read past the cap; errors land in the standard
@@ -633,6 +699,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info,
             svg_text,
+            raster_alpha: false,
             result,
         };
     }
@@ -647,6 +714,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         // rest of the list feeds the representation rail.
         let representations = enumerate_representations(path, &format);
         let native_info = probe_native_image_info(path);
+        let native_alpha = native_info.as_ref().and_then(|i| i.has_alpha) == Some(true);
         let result = if representations.is_empty() {
             let is_large = native_info
                 .as_ref()
@@ -698,6 +766,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations,
             svg_info: None,
             svg_text: None,
+            raster_alpha: native_alpha,
             result,
         };
     }
@@ -708,6 +777,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         None
     };
 
+    let raster_alpha = probe_native_image_info(path).and_then(|i| i.has_alpha) == Some(true);
     let reader = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
         Ok(reader) => reader,
         Err(err) => {
@@ -721,6 +791,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
+                raster_alpha,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -742,6 +813,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 representations: Vec::new(),
                 svg_info: None,
                 svg_text: None,
+                raster_alpha,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -760,6 +832,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result: Err("Image has zero width or height".into()),
         };
     }
@@ -789,6 +862,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result,
         }
     } else {
@@ -802,6 +876,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             representations: Vec::new(),
             svg_info: None,
             svg_text: None,
+            raster_alpha,
             result: Ok(ProbedImage::Standard {
                 dimensions: Some(dimensions),
             }),
@@ -809,9 +884,32 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
     }
 }
 
+/// The shown image's pixels, ready to decode off the main thread.
+pub(crate) struct PixelJob {
+    /// Native upright dimensions, for the pixel-cap refusal before decoding.
+    pub(crate) dimensions: (u32, u32),
+    pub(crate) decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send>,
+}
+
+/// The tab now shows another file of its folder, by hand or by slideshow.
+pub(crate) struct Stepped;
+
+impl gpui::EventEmitter<Stepped> for ImageView {}
+
+/// Whether a folder held another image, valid while its inputs are unchanged.
+struct NeighborAnswer {
+    path: PathBuf,
+    hidden: bool,
+    folder_modified: SystemTime,
+    found: bool,
+}
+
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
+    /// How the image is turned for display; persisted with the tab.
+    orientation: ViewOrientation,
+    turned: Option<orientation::Turned>,
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     cache: Entity<BoundedTabImageCache>,
     viewport_bounds: Bounds<Pixels>,
@@ -821,7 +919,23 @@ pub struct ImageView {
     dimensions: Option<(u32, u32)>,
     exif: ExifMetadata,
     animation: Option<AnimationMetadata>,
+    /// Play/pause and frame position of an animated source.
+    transport: Transport,
+    /// The animation's decoded frames, taken from the tab's image cache.
+    frames: Option<Arc<RenderImage>>,
+    /// When the current animation frame was first painted.
+    frame_shown_at: Option<Instant>,
     native_info: Option<NativeImageInfo>,
+    raster_alpha: bool,
+    resize_dialog: Option<resize::ResizeDialog>,
+    crop: Option<crop::Crop>,
+    slideshow: slideshow::Slideshow,
+    /// The running load. Replacing it cancels a superseded one, so holding an
+    /// arrow key never queues a decode for every file passed.
+    load_task: Option<Task<()>>,
+    /// The last folder-neighbor answer. The palette asks for several rows on
+    /// every keystroke, and answering can sniff every file in the folder.
+    neighbor: RefCell<Option<NeighborAnswer>>,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -844,6 +958,8 @@ pub struct ImageView {
     svg_render_task: Option<Task<()>>,
     svg_zoom_debounce: Option<Task<()>>,
     svg_status: Option<String>,
+    /// The last split draft written by Save Copy.
+    svg_saved_draft: Option<String>,
     svg_footer_notice: Option<String>,
     error: Option<String>,
 }
@@ -862,6 +978,8 @@ impl ImageView {
         let mut this = Self {
             path,
             zoom,
+            orientation: ViewOrientation::default(),
+            turned: None,
             shell,
             cache,
             viewport_bounds: Bounds::default(),
@@ -872,9 +990,19 @@ impl ImageView {
             exif: ExifMetadata {
                 orientation: 1,
                 rows: Vec::new(),
+                report: Vec::new(),
             },
             animation: None,
+            transport: Transport::default(),
+            frames: None,
+            frame_shown_at: None,
             native_info: None,
+            raster_alpha: false,
+            resize_dialog: None,
+            crop: None,
+            slideshow: Default::default(),
+            load_task: None,
+            neighbor: RefCell::default(),
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -893,6 +1021,7 @@ impl ImageView {
             svg_render_task: None,
             svg_zoom_debounce: None,
             svg_status: None,
+            svg_saved_draft: None,
             svg_footer_notice: None,
             error: None,
         };
@@ -901,6 +1030,9 @@ impl ImageView {
                 cx.drop_image(image, None);
             }
             if let Some(image) = this.svg_preview_image.take() {
+                cx.drop_image(image, None);
+            }
+            if let Some(image) = this.turned.take().and_then(|turned| turned.image) {
                 cx.drop_image(image, None);
             }
         })
@@ -924,10 +1056,277 @@ impl ImageView {
         }
     }
 
+    /// Whether this view offers `command` right now, beyond what the file's
+    /// format decides. The palette and context menu both ask here.
+    pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
+        match command {
+            ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
+                self.has_folder_neighbor(cx)
+            }
+            ImageViewCommand::PauseAnimation => self.is_animated() && self.transport.playing,
+            ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
+            ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
+            ImageViewCommand::OpenResize => self.can_resize(),
+            ImageViewCommand::Crop => self.can_crop(),
+            ImageViewCommand::StartSlideshow => {
+                !self.slideshow_running() && self.has_folder_neighbor(cx)
+            }
+            ImageViewCommand::StopSlideshow => self.slideshow_running(),
+            ImageViewCommand::CycleSlideshowInterval => self.has_folder_neighbor(cx),
+            _ => true,
+        }
+    }
+
+    fn is_animated(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            // Oversized sources show one downscaled frame.
+            && !self.is_large
+            && !self.is_native_decoded
+            && self
+                .animation
+                .as_ref()
+                .is_some_and(AnimationMetadata::is_animated)
+    }
+
+    fn step_frame(&mut self, delta: isize) {
+        let Some(count) = self.frames.as_ref().map(|frames| frames.frame_count()) else {
+            return;
+        };
+        self.transport.step(delta, count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// The pixels of the frame the transport shows.
+    #[cfg(test)]
+    pub(crate) fn shown_frame(&self) -> Option<Vec<u8>> {
+        let frames = self.frames.as_ref()?;
+        frames.as_bytes(self.transport.frame).map(<[u8]>::to_vec)
+    }
+
+    /// Paint the animation's current frame into its on-screen rectangle,
+    /// advancing by the frames' own delays while playing.
+    fn animation_surface(
+        &self,
+        frames: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Canvas<()> {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let frame = view
+                    .update(cx, |this, _| this.advance_animation(&frames, window))
+                    .unwrap_or(0);
+                if let Err(error) =
+                    window.paint_image(bounds, Default::default(), frames.clone(), frame, false)
+                {
+                    omni_core::observability::error(
+                        "omni_pane::viewer",
+                        "animation_paint_failed",
+                        format!("Could not paint an animation frame: {error}"),
+                        None,
+                    );
+                }
+            },
+        )
+    }
+
+    fn advance_animation(&mut self, frames: &RenderImage, window: &mut Window) -> usize {
+        let count = frames.frame_count();
+        let frame = self.transport.frame.min(count.saturating_sub(1));
+        if !self.transport.playing || count < 2 {
+            self.frame_shown_at = None;
+            return frame;
+        }
+        let now = Instant::now();
+        let shown_at = *self.frame_shown_at.get_or_insert(now);
+        let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
+        let mut delay = u64::from(numerator) / u64::from(denominator.max(1));
+        // Browsers treat near-zero GIF delays as 100 ms; so do we.
+        if delay < 20 {
+            delay = 100;
+        }
+        if now.duration_since(shown_at) >= Duration::from_millis(delay) {
+            self.transport.frame = (frame + 1) % count;
+            self.frame_shown_at = Some(now);
+        }
+        window.request_animation_frame();
+        self.transport.frame
+    }
+
+    /// The shown image as a decode job, or `None` while loading or failed.
+    pub(crate) fn pixel_job(&self) -> Option<PixelJob> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        let dimensions = self.dimensions?;
+        let path = self.path.clone();
+        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.format == "SVG"
+        {
+            let text = self.svg_text.clone()?;
+            Box::new(move || {
+                let raster = crate::svg_raster::rasterize_svg_for_target(&text, dimensions, false)?;
+                let size = raster.image.size(0);
+                let mut bytes = raster.image.as_bytes(0).ok_or("Empty SVG raster")?.to_vec();
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
+                    .ok_or_else(|| "Invalid SVG raster".to_owned())
+            })
+        } else if let Some(frames) = self
+            .frames
+            .clone()
+            .filter(|_| self.is_animated() && !self.transport.playing)
+        {
+            let frame = self.transport.frame;
+            Box::new(move || {
+                let size = frames.size(frame);
+                let mut bytes = frames.as_bytes(frame).ok_or("Missing frame")?.to_vec();
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
+                    .ok_or_else(|| "Invalid animation frame".to_owned())
+            })
+        } else if let Some(rep) = self.representations.get(self.selected_rep) {
+            let slot = rep.slot;
+            Box::new(move || decode_representation(&path, slot, None).map(DynamicImage::into_rgba8))
+        } else {
+            Box::new(move || omni_core::media_transforms::decode_upright(&path))
+        };
+        Some(PixelJob { dimensions, decode })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dimensions_for_test(&mut self, dimensions: (u32, u32)) {
+        self.dimensions = Some(dimensions);
+    }
+
+    /// Whether the canvas draws a checkerboard behind the image: the shown
+    /// source loaded and reports alpha.
+    pub(crate) fn shows_checkerboard(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            && self.dimensions.is_some()
+            && !self.svg_split
+            && self
+                .animation
+                .as_ref()
+                .and_then(|animation| animation.has_alpha)
+                .unwrap_or(self.raster_alpha)
+    }
+
+    /// The display-only checkerboard under the image's on-screen rectangle.
+    fn checkerboard(&self, cx: &App) -> Option<gpui::AnyElement> {
+        if !self.shows_checkerboard() {
+            return None;
+        }
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        let (light, dark) = if cx.theme().is_dark() {
+            (gpui::rgb(0x3a3a3a), gpui::rgb(0x2c2c2c))
+        } else {
+            (gpui::rgb(0xffffff), gpui::rgb(0xd4d4d4))
+        };
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| paint_checkerboard(bounds, light, dark, window),
+            )
+            .absolute()
+            .left(px(x as f32))
+            .top(px(y as f32))
+            .w(px(dw as f32))
+            .h(px(dh as f32))
+            .into_any_element(),
+        )
+    }
+
+    /// Whether the folder offers another visible image to step to.
+    pub(crate) fn has_folder_neighbor(&self, cx: &App) -> bool {
+        let hidden = show_hidden_files(cx);
+        // Adding, removing or renaming a file updates the folder's own time.
+        let modified = self
+            .path
+            .parent()
+            .and_then(|dir| fs::metadata(dir).and_then(|m| m.modified()).ok());
+        if let Some(known) = self.neighbor.borrow().as_ref()
+            && known.path == self.path
+            && known.hidden == hidden
+            && Some(known.folder_modified) == modified
+        {
+            return known.found;
+        }
+        let found = crate::files::has_image_neighbor(&self.path, hidden);
+        *self.neighbor.borrow_mut() = modified.map(|folder_modified| NeighborAnswer {
+            path: self.path.clone(),
+            hidden,
+            folder_modified,
+            found,
+        });
+        found
+    }
+
+    /// Show the neighboring image in place: same tab, zoom back to fit.
+    /// Refused while the SVG split holds source edits that exist nowhere on
+    /// disk, since loading another file would discard them.
+    pub(crate) fn step_folder(
+        &mut self,
+        step: FolderStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, &'static str> {
+        let Some(next) = crate::files::image_neighbor(&self.path, show_hidden_files(cx), step)
+        else {
+            return Ok(false);
+        };
+        if self.has_unsaved_svg_draft(cx) {
+            return Err("Unsaved SVG source edits: Save Copy or Reset first");
+        }
+        if self.svg_split {
+            self.svg_split = false;
+            window.focus(&self.shell.focus);
+        }
+        self.zoom = ZoomState::default();
+        self.orientation = ViewOrientation::default();
+        self.drag_last = None;
+        self.set_path(next, window, cx);
+        cx.emit(Stepped);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_svg_draft_for_test(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.svg_editor.clone().expect("split open");
+        let draft = draft.to_owned();
+        editor.update(cx, |state, cx| state.set_value(draft, window, cx));
+    }
+
+    fn has_unsaved_svg_draft(&self, cx: &App) -> bool {
+        self.svg_editor.as_ref().is_some_and(|editor| {
+            let draft = editor.read(cx).value().to_string();
+            Some(&draft) != self.svg_text.as_ref() && Some(&draft) != self.svg_saved_draft.as_ref()
+        })
+    }
+
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Image { zoom: self.zoom },
+            state: MediaState::Image {
+                zoom: self.zoom,
+                view: self.orientation,
+            },
         }
     }
 
@@ -1088,12 +1487,13 @@ impl ImageView {
             rows.extend(svg.inspector_rows());
         }
         rows.extend(self.exif.rows.iter().cloned());
+        rows.extend(self.exif.report.iter().cloned());
         rows
     }
 
     fn image_and_view_size(&self) -> (f64, f64, f64, f64) {
         let (iw, ih) = self
-            .dimensions
+            .display_dimensions()
             .map(|(w, h)| (w as f64, h as f64))
             .unwrap_or((1.0, 1.0));
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
@@ -1102,7 +1502,7 @@ impl ImageView {
     }
 
     fn clamp_current_pan(&mut self) {
-        let Some((iw, ih)) = self.dimensions else {
+        let Some((iw, ih)) = self.display_dimensions() else {
             return;
         };
         let vw = px_f64(self.viewport_bounds.size.width);
@@ -1168,6 +1568,39 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
+            ImageViewCommand::RotateViewCw => self.set_orientation(self.orientation.rotated_cw()),
+            ImageViewCommand::RotateViewCcw => self.set_orientation(self.orientation.rotated_ccw()),
+            ImageViewCommand::FlipViewHorizontal => {
+                self.set_orientation(self.orientation.flipped_horizontal())
+            }
+            ImageViewCommand::FlipViewVertical => {
+                self.set_orientation(self.orientation.flipped_vertical())
+            }
+            ImageViewCommand::OpenResize => {
+                self.stop_slideshow(cx);
+                self.open_resize_dialog(window, cx)
+            }
+            ImageViewCommand::Crop => {
+                self.stop_slideshow(cx);
+                self.start_crop(window, cx)
+            }
+            ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
+            ImageViewCommand::StopSlideshow => {
+                self.stop_slideshow(cx);
+            }
+            ImageViewCommand::CycleSlideshowInterval => self.cycle_slideshow_interval(window, cx),
+            ImageViewCommand::PauseAnimation => self.transport.playing = false,
+            ImageViewCommand::PlayAnimation => self.transport.playing = true,
+            ImageViewCommand::NextFrame => self.step_frame(1),
+            ImageViewCommand::PreviousFrame => self.step_frame(-1),
+            // These run in the shell: stepping updates the session record,
+            // copying reports through the toast pill.
+            ImageViewCommand::NextImage
+            | ImageViewCommand::PreviousImage
+            | ImageViewCommand::CopyImage
+            | ImageViewCommand::Export
+            | ImageViewCommand::ResizeTo { .. }
+            | ImageViewCommand::ApplyCrop { .. } => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1258,7 +1691,8 @@ impl ImageView {
     }
 
     fn toggle_svg_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format != "SVG" {
+        // While loading, the format and text still describe the previous file.
+        if self.format != "SVG" || (!self.probed && !self.svg_split) {
             return;
         }
         if self.svg_split {
@@ -1372,12 +1806,16 @@ impl ImageView {
         };
         let draft = editor.read(cx).value().to_string();
         let source = self.path.clone();
+        let saved = draft.clone();
         let work = cx
             .background_executor()
             .spawn(async move { write_svg_copy_exclusive(&source, &draft) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| {
+                if result.is_ok() {
+                    this.svg_saved_draft = Some(saved);
+                }
                 this.svg_status = Some(match result {
                     Ok(out) => format!("Saved copy: {}", name(&out)),
                     Err(err) => format!("Save copy failed: {err}"),
@@ -1461,9 +1899,19 @@ impl ImageView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
+        if self.resize_focused(window, cx) {
+            window.focus(&self.shell.focus);
+        }
+        self.resize_dialog = None;
+        self.crop = None;
+        self.drop_turned(window, cx);
         self.probed = false;
         self.error = None;
         self.dimensions = None;
+        self.animation = None;
+        self.transport = Transport::default();
+        self.frames = None;
+        self.frame_shown_at = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
         self.svg_zoom_debounce = None;
@@ -1488,7 +1936,7 @@ impl ImageView {
             .background_executor()
             .spawn(async move { probe_image_on_disk(&path, target) });
 
-        cx.spawn_in(window, async move |weak, cx| {
+        self.load_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
@@ -1509,6 +1957,7 @@ impl ImageView {
                 this.exif = outcome.exif;
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
+                this.raster_alpha = outcome.raster_alpha;
                 this.representations = outcome.representations;
                 this.selected_rep = 0;
                 this.svg_info = outcome.svg_info;
@@ -1584,8 +2033,7 @@ impl ImageView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn schedule_large_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1764,8 +2212,38 @@ impl ImageView {
         cx.notify();
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
-        if self.error.is_none() {
+    /// Esc leaves a slideshow or the resize dialog; Esc and Return drive crop
+    /// mode; otherwise keys pass through.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        if event.keystroke.key == "escape" && self.stop_slideshow(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.resize_dialog.is_some() {
+            self.close_resize_dialog(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.crop.is_none() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.cancel_crop(cx);
+            }
+            "enter" => self.apply_crop(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.crop.is_some() {
+            self.crop_drag_start(event.position, cx);
+        } else if self.error.is_none() {
             self.drag_last = Some(event.position);
         }
     }
@@ -1773,6 +2251,11 @@ impl ImageView {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !event.dragging() {
             self.drag_last = None;
+            self.crop_drag_end();
+            return;
+        }
+        if self.crop.is_some() {
+            self.crop_drag_move(event.position, cx);
             return;
         }
         let Some(last) = self.drag_last else {
@@ -1791,6 +2274,7 @@ impl ImageView {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.drag_last = None;
+        self.crop_drag_end();
     }
 }
 
@@ -1911,6 +2395,19 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         if let Some(notice) = image.footer_notice() {
             info.prepend(notice);
         }
+        if image.slideshow_running() {
+            info.prepend(&format!("Slideshow {} s", image.slideshow_seconds()));
+        }
+        if let Some(frames) = image.frames.as_ref()
+            && image.is_animated()
+            && !image.transport.playing
+        {
+            info.prepend(&format!(
+                "Paused {}/{}",
+                image.transport.frame + 1,
+                frames.frame_count()
+            ));
+        }
         image.footer_error().map(str::to_owned)
     }
 
@@ -1938,7 +2435,13 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
-        Some(gpui::Focusable::focus_handle(self, cx))
+        // An open dialog keeps the keyboard, so the shell handing focus back
+        // (as the palette does after a command) lands in its first field.
+        let view = self.read(cx);
+        Some(
+            view.resize_focus(cx)
+                .unwrap_or_else(|| view.shell.focus.clone()),
+        )
     }
 
     fn element(&self) -> gpui::AnyElement {
@@ -1977,8 +2480,32 @@ impl Focusable for ImageView {
 }
 
 impl Render for ImageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_animated() {
+            let source = gpui::Resource::Path(self.path.clone().into());
+            self.frames = self
+                .cache
+                .update(cx, |cache, cx| cache.load(&source, window, cx))
+                .and_then(Result::ok);
+        }
         self.sync_cache_result(cx);
+        let turned = if self.orientation.is_identity() {
+            None
+        } else {
+            let base = if self.svg_split {
+                self.svg_preview_image.clone()
+            } else if self.is_large || self.is_native_decoded {
+                self.large_image.clone()
+            } else if self.probed && self.error.is_none() {
+                let source = gpui::Resource::Path(self.path.clone().into());
+                self.cache
+                    .update(cx, |cache, cx| cache.load(&source, window, cx))
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            Some(base.and_then(|base| self.turned_image(base, window, cx)))
+        };
 
         let weak = cx.weak_entity();
         let bounds_probe = canvas(
@@ -2005,31 +2532,40 @@ impl Render for ImageView {
 
         let run_cb = self.shell.workspace_run.clone();
         let menu_path = self.path.clone();
+        let weak_menu = cx.weak_entity();
         let is_svg_menu = self.format == "SVG";
         // The context menu is generated once per open from the registry
         // rows the palette and shortcuts already show (ViewerShell), with
         // the same applicability truth as the palette: transform presets
         // only for sources they apply to, the SVG split only on SVG tabs,
         // plus the shared #326 tail.
-        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
-                    return false;
-                };
-                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
-                    return is_svg_menu;
-                }
-                match image_cmd.preset() {
-                    Some(preset) => {
-                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
+        let context_menu =
+            move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
+                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+                let view = weak_menu.upgrade();
+                let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                    let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
+                        return false;
+                    };
+                    if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
+                        return is_svg_menu;
                     }
-                    None => true,
-                }
-            })
-            .build();
-            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
-        };
+                    if !view
+                        .as_ref()
+                        .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
+                    {
+                        return false;
+                    }
+                    match image_cmd.preset() {
+                        Some(preset) => {
+                            omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
+                        }
+                        None => true,
+                    }
+                })
+                .build();
+                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+            };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
             crate::viewer_shell::render_error_card(
@@ -2044,6 +2580,21 @@ impl Render for ImageView {
             )
         } else if !self.probed {
             div().size_full().into_any_element()
+        } else if let Some(turned) = turned {
+            match turned {
+                Some(frames) => {
+                    let (iw, ih, vw, vh) = self.image_and_view_size();
+                    let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+                    self.animation_surface(frames, cx)
+                        .absolute()
+                        .left(px(x as f32))
+                        .top(px(y as f32))
+                        .w(px(dw as f32))
+                        .h(px(dh as f32))
+                        .into_any_element()
+                }
+                None => div().size_full().into_any_element(),
+            }
         } else if self.svg_split
             && let Some(render_img) = self.svg_preview_image.clone()
         {
@@ -2074,21 +2625,31 @@ impl Render for ImageView {
             } else {
                 div().size_full().into_any_element()
             }
-        } else if let Some((iw_u, ih_u)) = self.dimensions {
+        } else if let Some((iw_u, ih_u)) = self.display_dimensions() {
             let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
             let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
             let (x, y, dw, dh) = self.zoom.displayed_rect(iw_u as f64, ih_u as f64, vw, vh);
-            // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
-            // schedules `request_animation_frame()` for animated GIF and WebP files.
-            img(self.path.clone())
-                .id(("viewer-img", self.shell.watch.generation()))
-                .object_fit(ObjectFit::Fill)
-                .absolute()
-                .left(px(x as f32))
-                .top(px(y as f32))
-                .w(px(dw as f32))
-                .h(px(dh as f32))
-                .into_any_element()
+            if let Some(frames) = self.frames.clone() {
+                self.animation_surface(frames, cx)
+                    .absolute()
+                    .left(px(x as f32))
+                    .top(px(y as f32))
+                    .w(px(dw as f32))
+                    .h(px(dh as f32))
+                    .into_any_element()
+            } else {
+                // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
+                // schedules `request_animation_frame()` for animated GIF and WebP files.
+                img(self.path.clone())
+                    .id(("viewer-img", self.shell.watch.generation()))
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x as f32))
+                    .top(px(y as f32))
+                    .w(px(dw as f32))
+                    .h(px(dh as f32))
+                    .into_any_element()
+            }
         } else {
             // Probed but not yet displayable: nothing to draw this frame.
             div().size_full().into_any_element()
@@ -2109,12 +2670,16 @@ impl Render for ImageView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
+            .children(self.checkerboard(cx))
             .child(
                 image_cache(TabImageCacheProvider(self.cache.clone()))
                     .size_full()
                     .relative()
                     .child(content),
             )
+            .on_key_down(cx.listener(Self::on_key_down))
+            .children(self.crop_overlay(cx))
+            .children(self.resize_card(cx))
             .context_menu(context_menu);
 
         let body = if self.svg_split

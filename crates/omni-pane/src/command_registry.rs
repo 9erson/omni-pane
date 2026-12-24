@@ -522,6 +522,81 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Next Image",
+        img(ImageViewCommand::NextImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Image",
+        img(ImageViewCommand::PreviousImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Start Slideshow",
+        img(ImageViewCommand::StartSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Stop Slideshow",
+        img(ImageViewCommand::StopSlideshow),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Slideshow Interval",
+        img(ImageViewCommand::CycleSlideshowInterval),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Copy Image",
+        img(ImageViewCommand::CopyImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Pause Animation",
+        img(ImageViewCommand::PauseAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Play Animation",
+        img(ImageViewCommand::PlayAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Next Frame",
+        img(ImageViewCommand::NextFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Frame",
+        img(ImageViewCommand::PreviousFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Export…",
+        img(ImageViewCommand::Export),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate View CW",
+        img(ImageViewCommand::RotateViewCw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate View CCW",
+        img(ImageViewCommand::RotateViewCcw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Horizontal",
+        img(ImageViewCommand::FlipViewHorizontal),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Vertical",
+        img(ImageViewCommand::FlipViewVertical),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),
@@ -547,6 +622,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Resize…",
+        img(ImageViewCommand::OpenResize),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Rotate 90° CW",
         img(ImageViewCommand::Rotate90Cw),
         CommandScope::Viewer(ViewerKind::Image),
@@ -559,6 +639,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Rotate 180°",
         img(ImageViewCommand::Rotate180),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Crop",
+        img(ImageViewCommand::Crop),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -1550,7 +1635,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         find(FindVerb::Close),
         KEY_CTX_EDITOR_REPLACE_INPUT,
     ),
-    // Image viewer (10)
+    // Image viewer (13)
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("+", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
@@ -1559,8 +1644,11 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-1", img(ImageViewCommand::ZoomActual), KEY_CTX_IMAGE),
     ("up", img(ImageViewCommand::PanUp), KEY_CTX_IMAGE),
     ("down", img(ImageViewCommand::PanDown), KEY_CTX_IMAGE),
-    ("left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
-    ("right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
+    ("alt-left", img(ImageViewCommand::PanLeft), KEY_CTX_IMAGE),
+    ("alt-right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
+    ("left", img(ImageViewCommand::PreviousImage), KEY_CTX_IMAGE),
+    ("right", img(ImageViewCommand::NextImage), KEY_CTX_IMAGE),
+    ("cmd-c", img(ImageViewCommand::CopyImage), KEY_CTX_IMAGE),
     // PDF viewer (26)
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
     // PDF's internal jump history; the PDF key context keeps them from

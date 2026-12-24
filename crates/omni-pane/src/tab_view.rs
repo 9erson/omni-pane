@@ -1,9 +1,21 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::{
-    Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
-    epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
-    markdown::MarkdownView, pdf::PdfView, terminal::Terminal, video::VideoView, viewer::ImageView,
-    viewer_commands::ViewerCommand, xlsx::SheetView,
+    Workspace,
+    audio::AudioView,
+    browser::Browser,
+    commands::Command,
+    docx::DocxView,
+    epub::EpubView,
+    files::Files,
+    json_tree::JsonTreeView,
+    large_file::LargeFile,
+    markdown::MarkdownView,
+    pdf::PdfView,
+    terminal::Terminal,
+    video::VideoView,
+    viewer::{ImageView, Stepped},
+    viewer_commands::ViewerCommand,
+    xlsx::SheetView,
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, Window, div, prelude::*,
@@ -365,13 +377,23 @@ impl TabView {
     pub(super) fn image(
         path: PathBuf,
         zoom: ZoomState,
+        orientation: omni_core::image_view::ViewOrientation,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| ImageView::new(path, zoom, on_command, w, cx));
+        let view = cx
+            .new(|cx| ImageView::new(path, zoom, on_command, w, cx).with_orientation(orientation));
         observe_changed(&view, cx);
+        // A step changes which file the tab is: record it at once, so title,
+        // restore and Reopen Closed Tab never lag behind the canvas.
+        cx.subscribe(&view, move |this, view, _: &Stepped, cx| {
+            let resource = view.read(cx).resource();
+            this.state.set_tab_resource(tab, resource);
+            this.changed(cx);
+        })
+        .detach();
         Self::Image(view)
     }
 
@@ -503,7 +525,7 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         match state {
-            MediaState::Image { zoom } => Self::image(path, zoom, tab, w, cx),
+            MediaState::Image { zoom, view } => Self::image(path, zoom, view, tab, w, cx),
             MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
             MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {

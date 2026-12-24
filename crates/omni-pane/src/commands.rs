@@ -1952,6 +1952,40 @@ impl Workspace {
                 // tab's source path; every other viewer verb dispatches to
                 // its owning view. The command↔preset bijection lives in
                 // `ImageViewCommand::preset`.
+                if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command {
+                    use crate::viewer_commands::ImageViewCommand;
+                    use omni_core::image_view::FolderStep;
+                    match image_cmd {
+                        ImageViewCommand::NextImage => {
+                            return self.step_image(FolderStep::Next, w, cx);
+                        }
+                        ImageViewCommand::PreviousImage => {
+                            return self.step_image(FolderStep::Previous, w, cx);
+                        }
+                        ImageViewCommand::CopyImage => return self.copy_image(w, cx),
+                        ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::ApplyCrop {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => {
+                            let rect = omni_core::media_transforms::CropRect {
+                                x,
+                                y,
+                                width,
+                                height,
+                            };
+                            return self.crop_image(rect, w, cx);
+                        }
+                        ImageViewCommand::ResizeTo {
+                            width,
+                            height,
+                            quality,
+                        } => return self.resize_image(width, height, quality, w, cx),
+                        _ => {}
+                    }
+                }
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
                     && let Some(preset) = image_cmd.preset()
                 {
@@ -1974,9 +2008,124 @@ impl Workspace {
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
+                if viewer_command
+                    == ViewerCommand::Image(
+                        crate::viewer_commands::ImageViewCommand::CycleSlideshowInterval,
+                    )
+                    && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current)
+                {
+                    let seconds = view.read(cx).slideshow_seconds();
+                    self.report_toast(format!("Slideshow interval: {seconds} s"), cx);
+                }
             }
         }
     }
+    /// Step the active image tab through its folder.
+    fn step_image(
+        &mut self,
+        step: omni_core::image_view::FolderStep,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let view = view.clone();
+        let stepped = view.update(cx, |view, cx| {
+            // Taking over by hand ends a slideshow.
+            view.stop_slideshow(cx);
+            view.step_folder(step, w, cx)
+        });
+        if let Err(reason) = stepped {
+            self.report_toast(reason, cx);
+        }
+    }
+
+    /// Put the active image tab's pixels on the clipboard as PNG. A tab
+    /// that is still loading (or failed to) is a silent no-op.
+    fn copy_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&self.state.current())
+        else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not copied", cx);
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { (job.decode)().and_then(omni_core::media_transforms::encode_png) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(png) => cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                    &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+                )),
+                Err(error) => this.report_toast(format!("Copy failed: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Save the shown image where the save panel says. The panel only picks
+    /// a name: an occupied destination is refused, and the source is read
+    /// only.
+    fn export_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
+            return;
+        }
+        let Some(source) = self.path(id).cloned() else {
+            return;
+        };
+        let directory = source
+            .parent()
+            .unwrap_or(std::path::Path::new("/"))
+            .to_path_buf();
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = format!("{stem}-export.png");
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(w, async move |this, cx| {
+            let Ok(Ok(Some(destination))) = answer.await else {
+                return;
+            };
+            let work = cx.background_executor().spawn(async move {
+                (job.decode)()
+                    .and_then(|rgba| omni_core::media_transforms::export_rgba(rgba, &destination))
+            });
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(message) => this.report_toast(message, cx),
+                Err(error) => this.report_toast(format!("Export failed: {error}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the active image tab offers `command` right now.
+    fn image_offers(&self, command: &Command, cx: &App) -> bool {
+        let Command::Viewer(ViewerCommand::Image(command)) = command else {
+            return true;
+        };
+        match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view.read(cx).offers(*command, cx),
+            _ => true,
+        }
+    }
+
     /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then decode/encode on the
     /// background executor and report the sibling output path. The source
@@ -2008,12 +2157,68 @@ impl Workspace {
         let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
             return;
         };
-        let op_label = preset.slug();
         let source = path.clone();
-        let output_path = output.clone();
-        let work = cx.background_executor().spawn(async move {
+        let written = output.clone();
+        self.spawn_transform(preset.slug(), written, w, cx, move || {
             omni_core::media_transforms::apply_preset(&source, &output, preset)
         });
+    }
+
+    /// Write the active image at a custom size beside it.
+    fn resize_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        quality: u8,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_resize(&path, width, height, quality) {
+            Ok(plan) => {
+                let op = format!("resize:{width}x{height}");
+                self.spawn_transform(op, plan.output.clone(), w, cx, move || {
+                    omni_core::media_transforms::apply_resize(&path, &plan)
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Write `rect` of the active image to a `-cropped` sibling.
+    fn crop_image(
+        &mut self,
+        rect: omni_core::media_transforms::CropRect,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.path(self.state.current()).cloned() else {
+            return;
+        };
+        match omni_core::media_transforms::plan_crop(&path) {
+            Ok(output) => {
+                let op = format!("crop:{}x{}", rect.width, rect.height);
+                self.spawn_transform(op, output.clone(), w, cx, move || {
+                    omni_core::media_transforms::crop_image(&path, &output, rect)
+                        .map(|()| format!("Wrote {}", output.display()))
+                });
+            }
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Run a sibling-writing job off the main thread and report it in a pill.
+    fn spawn_transform(
+        &mut self,
+        op_label: String,
+        output_path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let work = cx.background_executor().spawn(async move { job() });
         cx.spawn_in(w, async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -2218,6 +2423,7 @@ impl Workspace {
                 // is live on the active reading surface.
                 && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
                     || self.epub_selection_live(cx))
+                && self.image_offers(command, cx)
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(
