@@ -718,6 +718,62 @@ pub(crate) fn render_overlay_settings(
                     })),
             )
         })
+        .when("3d camera view".contains(&query), |el| {
+            use omni_core::model3d::CameraPreset::*;
+            let (label, next) = match settings.model3d.camera {
+                Default => ("Isometric", Front),
+                Front => ("Front", Back),
+                Back => ("Back", Left),
+                Left => ("Left", Right),
+                Right => ("Right", Top),
+                Top => ("Top", Bottom),
+                Bottom => ("Bottom", Default),
+            };
+            el.child(
+                div()
+                    .id("settings-3d-camera")
+                    .child(format!("3D starting view · {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.model3d.camera = next;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        .when("3d renderer shaded wireframe".contains(&query), |el| {
+            let label = if settings.model3d.wireframe {
+                "Wireframe"
+            } else {
+                "Shaded"
+            };
+            el.child(
+                div()
+                    .id("settings-3d-renderer")
+                    .child(format!("3D default renderer · {label}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.model3d.wireframe = !settings.model3d.wireframe;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        .when("3d render double-sided".contains(&query), |el| {
+            let label = if settings.model3d.double_sided {
+                "On"
+            } else {
+                "Off"
+            };
+            el.child(
+                div()
+                    .id("settings-3d-sides")
+                    .child(format!("3D render double-sided by default · {label}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.model3d.double_sided = !settings.model3d.double_sided;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
         .when("font size".contains(&query), |el| {
             el.child(
                 div()

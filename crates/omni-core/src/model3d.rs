@@ -1,4 +1,8 @@
 //! Local 3D asset classification and bounded, read-only inspection.
+mod viewport;
+pub use viewport::Camera;
+mod mesh;
+pub use mesh::{MESH_LIMIT, Mesh};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -20,6 +24,7 @@ pub enum CameraPreset {
 pub enum Renderer {
     #[default]
     Automatic,
+    Wireframe,
     RealityKit,
     Storm,
     Raytracer,
@@ -105,6 +110,7 @@ pub struct Metadata {
     pub materials: Option<u64>,
     pub faces: Option<u64>,
     pub partial: bool,
+    pub remote_references: bool,
 }
 
 impl Metadata {
@@ -155,6 +161,17 @@ impl Metadata {
                 rows.push((key.into(), value.to_string()));
             }
         }
+        if self.remote_references {
+            rows.push((
+                "Remote references".into(),
+                "HTTP(S) resources blocked".into(),
+            ));
+        } else if matches!(
+            self.format,
+            "glTF" | "GLB" | "OBJ" | "USD" | "USDA" | "USDC" | "USDZ" | "MaterialX"
+        ) {
+            rows.push(("External resources".into(), "Not loaded".into()));
+        }
         if self.partial {
             rows.push(("Inspection".into(), "First 512 KiB only".into()));
         }
@@ -203,6 +220,15 @@ fn gltf(m: &mut Metadata, bytes: &[u8]) -> Option<()> {
     if asset["version"].as_str()? != "2.0" {
         return None;
     }
+    m.remote_references = ["buffers", "images"].iter().any(|key| {
+        doc[*key].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["uri"]
+                    .as_str()
+                    .is_some_and(|uri| has_remote_uri(uri.as_bytes()))
+            })
+        })
+    });
     m.tool = asset["generator"].as_str().map(label);
     m.author = asset["extras"]["author"].as_str().map(label);
     m.axis = Some("Y");
@@ -299,7 +325,19 @@ fn obj(m: &mut Metadata, text: &str) -> Option<()> {
     Some(())
 }
 
+fn has_remote_uri(bytes: &[u8]) -> bool {
+    memchr::memchr2_iter(b'h', b'H', bytes).any(|i| {
+        let rest = &bytes[i..];
+        rest.get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+    })
+}
+
 pub fn inspect(path: &Path, bytes: &[u8], size: u64) -> Result<Metadata, String> {
+    let references = &bytes[..bytes.len().min(MESH_LIMIT as usize)];
     let bytes = &bytes[..bytes.len().min(READ_LIMIT as usize)];
     let format = detect(path, Some(bytes)).ok_or("Unrecognized 3D file.")?;
     let mut m = Metadata {
@@ -308,6 +346,7 @@ pub fn inspect(path: &Path, bytes: &[u8], size: u64) -> Result<Metadata, String>
         ..Default::default()
     };
     parse(&mut m, bytes, size).ok_or_else(|| format!("Invalid or truncated {format} file."))?;
+    m.remote_references |= has_remote_uri(references);
     Ok(m)
 }
 
@@ -611,4 +650,11 @@ mod tests {
         assert_eq!(m.format, "USDZ");
         assert_eq!(m.axis, Some("Y"));
     }
+}
+
+#[test]
+fn remote_references_are_reported_without_resolution() {
+    let doc = br#"{"asset":{"version":"2.0"},"images":[{"uri":"https:\/\/example.org/a.png"}]}"#;
+    let metadata = inspect(Path::new("sample.gltf"), doc, doc.len() as u64).unwrap();
+    assert!(metadata.rows().iter().any(|(_, v)| v.contains("blocked")));
 }

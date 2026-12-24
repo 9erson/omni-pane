@@ -1569,6 +1569,10 @@ impl Workspace {
             use omni_core::viewer::{FileRoute, file_route};
             match file_route(&path) {
                 FileRoute::Paged => Resource::File(path),
+                FileRoute::Viewer(omni_core::ViewerKind::Model3d) => Resource::Media {
+                    path,
+                    state: self.settings.model3d.initial_state(),
+                },
                 FileRoute::Viewer(kind) => Resource::Media {
                     path,
                     state: MediaState::for_kind(kind),

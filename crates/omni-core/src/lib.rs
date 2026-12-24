@@ -1817,6 +1817,7 @@ font_size = 16
                 log_to_file: true,
                 log_to_stderr: false,
                 show_hidden_files: false,
+                model3d: Default::default(),
                 shortcuts: BTreeMap::new(),
             }
         );
@@ -1854,6 +1855,7 @@ font_size = 16
             log_to_file: true,
             log_to_stderr: false,
             show_hidden_files: true,
+            model3d: Default::default(),
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;

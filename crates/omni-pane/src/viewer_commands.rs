@@ -528,9 +528,19 @@ pub(crate) enum EpubExportScope {
     Chapter,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum Model3dCommand {
+    View(omni_core::model3d::CameraPreset),
+    ToggleDoubleSided,
+    Shaded,
+    Wireframe,
+    ZoomBy(f64),
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
+    Model3d(Model3dCommand),
     Image(ImageViewCommand),
     Pdf(PdfCommand),
     Sheet(SheetCommand),
@@ -544,6 +554,7 @@ impl ViewerCommand {
     /// Typed owning viewer kind from `omni-core`.
     pub(crate) const fn kind(&self) -> omni_core::ViewerKind {
         match self {
+            Self::Model3d(_) => omni_core::ViewerKind::Model3d,
             Self::Image(_) => omni_core::ViewerKind::Image,
             Self::Pdf(_) => omni_core::ViewerKind::Pdf,
             Self::Sheet(_) => omni_core::ViewerKind::Sheet,
@@ -559,6 +570,7 @@ impl ViewerCommand {
     pub(crate) const fn key_context(&self) -> &'static str {
         use crate::command_registry as keys;
         match self {
+            Self::Model3d(_) => keys::KEY_CTX_MODEL3D,
             Self::Image(_) => keys::KEY_CTX_IMAGE,
             Self::Pdf(_) => keys::KEY_CTX_PDF,
             Self::Sheet(_) => keys::KEY_CTX_SHEET,

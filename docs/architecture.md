@@ -110,10 +110,14 @@ HTML documents reuse the linked-preview state in `live_preview` (one `Preview` p
 
 Browser tabs accept `file:` URLs and bare local paths through `address_bar`. The navigation handler allows `file:`, relying on WebKit to stop remote pages from navigating there, while the new-window handler stays http/https so a page cannot have the app open a local file for it. `BrowserTabNav` reports failed local loads as `LocalFailure` instead of the search fallback.
 
-## 3D inspection (#455)
+## 3D inspection and viewport (#455, #456)
 
 `viewer::file_route` checks `Model3d` before archive dispatch so USDZ bypasses the ZIP browser. A generic ZIP keeps its archive route regardless of embedded models. `omni_core::model3d` classifies signatures and extensions, validates headers and reads inexpensive metadata from a prefix capped at 512 KiB. OBJ bounds and glTF position accessor dimensions are local to the geometry. A stored USDZ root layer can be inspected directly. The probe never extracts entries, loads referenced files or follows URLs. It omits incomplete counts and does not validate entire scenes.
 
-`ModelView` runs the probe on the background executor and discards superseded results through the shared file watch generation. The tab card, footer and Inspector read the same result. Only camera preset, renderer preference and double-sided rendering are serialized in `MediaState::Model3d`. The native viewport and its commands are deferred to subsequent tickets.
+`ModelView` runs the probe on the background executor and discards superseded results through the shared file watch generation. The tab card, footer and Inspector read the same result. Settings seeds new tabs. Only camera preset, renderer preference and double-sided rendering are serialized in `MediaState::Model3d`.
+
+`model3d::Mesh` consumes bytes only. The loader caps input at 16 MiB and geometry at 200,000 triangles. OBJ and PLY polygons use triangle fans. The glTF reader accepts a single embedded buffer and bounded position and index accessors. The Inspector flags detected HTTP(S) references. The core rasterizer projects into a depth buffer with flat directional lighting or wireframe, bounding both frame size and total triangle bounding-box work. Axis presets are orthographic. Orbit and the default isometric angle use perspective.
+
+GPUI displays the 640 × 640 RGBA frame as an ordinary clipped image beneath workspace overlays. There is no native child view to hide. A tab renders only on load and input, with one background frame in flight and one pending update using the latest camera. Reload rejects stale frames and drops the previous texture. Tab release drops the texture and pending results hold a weak entity. The registry, viewer menu and trackpad dispatch use `ViewerCommand::Model3d`.
 
 Multi-page TIFFs (#432) use the ImageIO frame probe in document order, outside the icon representation limit. Each page carries its ImageIO index and TIFF compression tag. The Image viewer clamps the saved zero-based `MediaState::Image.page` on reload, decodes that frame on the background executor and uses the same indexed decode for rescaling and copy. A virtualized rail keeps only nearby thumbnails. Page extraction uses the existing 50-megapixel limit per page and exclusive PNG writer, processing pages sequentially. If a later page fails, previously written copies remain.

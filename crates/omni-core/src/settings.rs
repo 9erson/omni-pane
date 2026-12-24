@@ -46,7 +46,32 @@ pub struct Settings {
     /// preference for the Explorer sidebar and every directory tab across
     /// all windows. Defaults off; legacy files omitting the key parse as off.
     pub show_hidden_files: bool,
+    pub model3d: ModelDefaults,
     pub shortcuts: BTreeMap<String, String>,
+}
+
+/// Applied on open. Restored tabs have their own saved MediaState.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelDefaults {
+    pub camera: crate::model3d::CameraPreset,
+    pub wireframe: bool,
+    pub double_sided: bool,
+}
+
+impl ModelDefaults {
+    pub fn initial_state(self) -> crate::MediaState {
+        use crate::model3d::Renderer;
+        crate::MediaState::Model3d {
+            camera: self.camera,
+            renderer: if self.wireframe {
+                Renderer::Wireframe
+            } else {
+                Renderer::Automatic
+            },
+            double_sided: self.double_sided,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -62,6 +87,7 @@ impl Default for Settings {
             log_to_file: true,
             log_to_stderr: false,
             show_hidden_files: false,
+            model3d: ModelDefaults::default(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -134,4 +160,22 @@ mod tests {
         assert!(Settings::parse("show_hidden_files = \"yes\"\n").is_err());
         assert!(Settings::parse("show_hidden_files = 1\n").is_err());
     }
+}
+
+#[test]
+fn model3d_defaults_apply_only_to_fresh_state() {
+    let settings =
+        Settings::parse("[model3d]\ncamera='top'\nwireframe=true\ndouble_sided=true").unwrap();
+    assert_eq!(
+        settings.model3d.initial_state(),
+        crate::MediaState::Model3d {
+            camera: crate::model3d::CameraPreset::Top,
+            renderer: crate::model3d::Renderer::Wireframe,
+            double_sided: true,
+        }
+    );
+    assert_eq!(
+        Settings::parse(&toml::to_string(&settings).unwrap()).unwrap(),
+        settings
+    );
 }

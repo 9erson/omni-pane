@@ -5,12 +5,14 @@
 use crate::browser::BrowserCommand;
 use crate::commands::Command;
 use crate::editor_find::FindVerb;
+use crate::viewer_commands::Model3dCommand;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
     SheetCommand, VideoCommand, ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
+use omni_core::model3d::CameraPreset;
 use omni_core::{Resource, Tab, ViewerKind};
 use std::path::Path;
 
@@ -149,6 +151,9 @@ pub(crate) struct CommandSpec {
     pub(crate) scope: CommandScope,
 }
 
+const fn model3d(c: Model3dCommand) -> Command {
+    Command::Viewer(ViewerCommand::Model3d(c))
+}
 const fn img(c: ImageViewCommand) -> Command {
     Command::Viewer(ViewerCommand::Image(c))
 }
@@ -1639,6 +1644,56 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::PythonEditor,
     ),
     spec(
+        "3D Reset View (Isometric)",
+        model3d(Model3dCommand::View(CameraPreset::Default)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Front View",
+        model3d(Model3dCommand::View(CameraPreset::Front)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Back View",
+        model3d(Model3dCommand::View(CameraPreset::Back)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Left View",
+        model3d(Model3dCommand::View(CameraPreset::Left)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Right View",
+        model3d(Model3dCommand::View(CameraPreset::Right)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Top View",
+        model3d(Model3dCommand::View(CameraPreset::Top)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Bottom View",
+        model3d(Model3dCommand::View(CameraPreset::Bottom)),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Render Double-Sided",
+        model3d(Model3dCommand::ToggleDoubleSided),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Shaded Renderer",
+        model3d(Model3dCommand::Shaded),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Wireframe Renderer",
+        model3d(Model3dCommand::Wireframe),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
         "Previous Chapter",
         epub(EpubCommand::PreviousChapter),
         CommandScope::Viewer(ViewerKind::Epub),
@@ -2282,6 +2337,48 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // #309: Get Info (⌘I) mirrors ⌘D: Files && !Input so it never shadows
     // text-editor shortcuts.
     ("cmd-i", Command::GetInfo, KEY_CTX_FILES_NON_INPUT),
+    (
+        "0",
+        model3d(Model3dCommand::View(CameraPreset::Default)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "1",
+        model3d(Model3dCommand::View(CameraPreset::Front)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "2",
+        model3d(Model3dCommand::View(CameraPreset::Back)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "3",
+        model3d(Model3dCommand::View(CameraPreset::Left)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "4",
+        model3d(Model3dCommand::View(CameraPreset::Right)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "5",
+        model3d(Model3dCommand::View(CameraPreset::Top)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "6",
+        model3d(Model3dCommand::View(CameraPreset::Bottom)),
+        KEY_CTX_MODEL3D,
+    ),
+    (
+        "d",
+        model3d(Model3dCommand::ToggleDoubleSided),
+        KEY_CTX_MODEL3D,
+    ),
+    ("s", model3d(Model3dCommand::Shaded), KEY_CTX_MODEL3D),
+    ("w", model3d(Model3dCommand::Wireframe), KEY_CTX_MODEL3D),
     // EPUB reading surface (#383): prev/next chapter under the reader's own
     // key context, so ←/→ and PageUp/PageDown never shadow the pager or
     // editor — they only bind while an EPUB reading surface is focused.

@@ -74,7 +74,11 @@ The Inspector organizes into four collapsible runtime-only sections — Preview,
 
 ## 3D files
 
-USD, USDA, USDC, USDZ, glTF, GLB, STL, OBJ, PLY, Alembic, MaterialX and OpenVDB open in a read-only 3D tab. On macOS the card identifies the asset and explains that the interactive viewport is coming in #456. The footer and Inspector show available geometry statistics and local dimensions. The Inspector also shows author and tool when available. Large files may show header information only. Unreadable or unsupported files offer Retry, Show in Finder and Open With.
+USD, USDA, USDC, USDZ, glTF, GLB, STL, OBJ, PLY, Alembic, MaterialX and OpenVDB open in a read-only 3D tab. On macOS the viewport displays geometry from OBJ, ASCII and binary STL, common ASCII and little-endian binary PLY meshes, and glTF 2.0 triangle primitives with one embedded base64 or GLB buffer. It shows the meshes in local coordinates without node transforms, textures or materials. It never loads external files or URLs. Other formats and meshes outside the viewport limits (16 MiB or 200,000 triangles) show an inspection card.
+
+Drag to orbit, Shift-drag to pan and scroll or pinch to zoom. Double-click, double-tap or press 0 to return to the isometric starting angle. Keys 1–6 select Front, Back, Left, Right, Top and Bottom in order. Press D for double-sided rendering, S for shaded or W for wireframe. The same commands are available in ⌘K and the context menu. Settings controls the starting view, renderer and double-sided default for new tabs. Each tab remembers its selected preset and rendering options. Free orbit, pan and zoom last until the tab closes.
+
+The footer and Inspector show available geometry statistics and local dimensions. The Inspector also shows author and tool when available. Large files may show header information only. Unreadable or unsupported files offer Retry, Show in Finder and Open With.
 
 On macOS, multi-page TIFFs open with a collapsible thumbnail rail. Click a thumbnail or use Page Up and Page Down to move between scans. Toggle TIFF Thumbnails (⌥⌘2) hides or shows the rail. The pane footer and Inspector report the page number, total, dimensions and compression. Reopening a tab or restoring a session resumes on the selected page. Export Current Page (⌥⌘E) and Export All Pages (⇧⌥⌘E) write numbered PNGs beside the TIFF, adding a numeric suffix when a name is taken. The source stays untouched. To crop, resize or apply a single-image transform, first export the page and open its PNG. Single-page TIFFs keep the ordinary image view.
 
