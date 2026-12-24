@@ -443,7 +443,41 @@ impl Workspace {
         let content: AnyElement = self
             .views
             .get(&pane.active)
-            .map(|view| self.with_preview(pane.active, view.render(), cx))
+            .map(|view| {
+                let source = if let Some(input) = view.as_editor() {
+                    // The component's own text size would override the
+                    // saved editor font size, so it is set on the input.
+                    let size = f32::from(self.settings.font_size);
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .key_context(crate::command_registry::KEY_CTX_EDITOR)
+                        .capture_key_down({
+                            let tab = pane.active;
+                            cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                                if this.auto_pair(tab, &event.keystroke, w, cx) {
+                                    cx.stop_propagation();
+                                }
+                            })
+                        })
+                        .children(self.find_bar(pane.active, cx))
+                        .child(
+                            div().flex_1().min_h_0().child(
+                                gpui_component::input::Input::new(input)
+                                    .h_full()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_size(px(size))
+                                    .line_height(px((size * 1.5).round())),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    view.render()
+                };
+                self.with_preview(pane.active, source, cx)
+            })
             .unwrap_or_else(|| div().into_any_element());
         let content = self.with_reading(pane.active, content, cx);
         let pane_id = pane.id;
@@ -932,7 +966,12 @@ impl Render for Workspace {
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild
         // the bar. Empty rows render the submenu disabled.
-        if crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx)) {
+        let targets_changed = crate::menu_refresh::refresh(&self.resolve_file_targets(w, cx));
+        // Only the active window feeds Open Recent, so two windows never
+        // take turns rebuilding the bar.
+        let recents_changed =
+            w.is_window_active() && crate::menu_refresh::refresh_recents(self.state.recents());
+        if targets_changed || recents_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {

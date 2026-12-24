@@ -68,10 +68,20 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const MIN_FONT_SIZE: u8 = 9;
+    pub const MAX_FONT_SIZE: u8 = 36;
+
+    /// The editor font size `steps` points away, clamped to the parse bounds.
+    pub fn zoomed_font_size(&self, steps: i8) -> u8 {
+        self.font_size
+            .saturating_add_signed(steps)
+            .clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE)
+    }
+
     pub fn parse(input: &str) -> Result<Self> {
         let value: Self = toml::from_str(input)?;
         ensure!(
-            (9..=36).contains(&value.font_size),
+            (Self::MIN_FONT_SIZE..=Self::MAX_FONT_SIZE).contains(&value.font_size),
             "Font size must be between 9 and 36"
         );
         Ok(value)
@@ -81,6 +91,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_steps_stay_inside_the_parse_bounds() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.zoomed_font_size(1), 14);
+        settings.font_size = 36;
+        assert_eq!(settings.zoomed_font_size(1), 36);
+        settings.font_size = 9;
+        assert_eq!(settings.zoomed_font_size(-1), 9);
+    }
 
     #[test]
     fn legacy_settings_omitting_show_hidden_files_parse_as_off() {

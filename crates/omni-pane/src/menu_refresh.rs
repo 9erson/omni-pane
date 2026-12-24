@@ -11,6 +11,7 @@
 //! submenu, which AppKit grays out: a clean disabled state when no
 //! applicable target resolves.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::file_target::{FileTarget, file_target_applies};
@@ -88,6 +89,70 @@ pub(crate) fn cached_rows() -> Vec<SubmenuItem> {
         .as_ref()
         .map(|state| state.rows.clone())
         .unwrap_or_default()
+}
+
+/// Most rows the File > Open Recent submenu shows (#508).
+pub(crate) const RECENT_ROWS: usize = 10;
+
+/// The Open Recent rows and the recents snapshot they were built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecentState {
+    key: Vec<PathBuf>,
+    rows: Vec<PathBuf>,
+}
+
+/// `None` while the recents list is unchanged, so no file is checked per
+/// frame; otherwise the newest entries that are still files on disk.
+pub(crate) fn plan_recents(prev: &Option<RecentState>, recents: &[PathBuf]) -> Option<RecentState> {
+    if prev.as_ref().is_some_and(|state| state.key == recents) {
+        return None;
+    }
+    Some(RecentState {
+        key: recents.to_vec(),
+        rows: recents
+            .iter()
+            .filter(|path| path.is_file())
+            .take(RECENT_ROWS)
+            .cloned()
+            .collect(),
+    })
+}
+
+static RECENT_STATE: Mutex<Option<RecentState>> = Mutex::new(None);
+
+/// Returns `true` when the native menu bar must be re-installed.
+pub(crate) fn refresh_recents(recents: &[PathBuf]) -> bool {
+    let mut guard = RECENT_STATE.lock().expect("recent state mutex");
+    let Some(next) = plan_recents(&guard, recents) else {
+        return false;
+    };
+    *guard = Some(next);
+    true
+}
+
+/// Menu rows as `(label, path)`: the file name, with its folder added when
+/// two rows share a name.
+pub(crate) fn recent_rows() -> Vec<(String, PathBuf)> {
+    let guard = RECENT_STATE.lock().expect("recent state mutex");
+    guard
+        .as_ref()
+        .map(|state| labelled(&state.rows))
+        .unwrap_or_default()
+}
+
+fn labelled(paths: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let name = |path: &Path| crate::name(path);
+    paths
+        .iter()
+        .map(|path| {
+            let shared = paths.iter().filter(|p| name(p) == name(path)).count() > 1;
+            let label = match path.parent().filter(|_| shared) {
+                Some(parent) => format!("{} — {}", name(path), parent.display()),
+                None => name(path),
+            };
+            (label, path.clone())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -238,5 +303,25 @@ mod tests {
     #[test]
     fn other_label_is_stable_for_the_menu_row() {
         assert_eq!(OTHER_LABEL, "Other…");
+    }
+
+    #[test]
+    fn recent_rows_are_newest_first_capped_and_skip_missing_files() {
+        let mut recents: Vec<_> = (0..14).map(|i| file(&format!("recent-{i}.txt"))).collect();
+        recents.insert(1, PathBuf::from("/definitely/missing"));
+        recents.insert(2, dir("recent.d"));
+        let state = plan_recents(&None, &recents).expect("first plan");
+        assert_eq!(state.rows.len(), RECENT_ROWS);
+        assert_eq!(state.rows[..2], [recents[0].clone(), recents[3].clone()]);
+        assert_eq!(plan_recents(&Some(state.clone()), &recents), None);
+        recents.swap(0, 3);
+        assert!(plan_recents(&Some(state), &recents).is_some());
+    }
+
+    #[test]
+    fn shared_file_names_carry_their_folder() {
+        let paths = ["/a/x.txt", "/b/x.txt", "/b/y.txt"].map(PathBuf::from);
+        let labels: Vec<_> = labelled(&paths).into_iter().map(|row| row.0).collect();
+        assert_eq!(labels, ["x.txt — /a", "x.txt — /b", "y.txt"]);
     }
 }
