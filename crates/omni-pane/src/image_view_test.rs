@@ -455,6 +455,9 @@ fn view_rotation_persists_per_tab_and_navigation_resets_it(cx: &mut TestAppConte
         other => panic!("unexpected resource {other:?}"),
     });
     assert_eq!(live, upright.rotated_cw());
+    h.workspace
+        .update(cx, |workspace, cx| workspace.persist(cx));
+    assert_eq!(persisted(cx), upright.rotated_cw());
 
     h.run(cx, ImageViewCommand::NextImage);
     assert_eq!(persisted(cx), upright);
@@ -598,6 +601,98 @@ fn slideshow_needs_a_second_image(cx: &mut TestAppContext) {
     h.run(cx, ImageViewCommand::StartSlideshow);
     let view = h.view(cx);
     assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+}
+
+#[gpui::test]
+fn resize_dialog_and_crop_never_share_the_keyboard(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-crop", "a.jpg", |dir| {
+        image::RgbImage::new(16, 8).save(dir.join("a.jpg")).unwrap();
+    });
+    let view = h.view(cx);
+    let open = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            (view.resize_fields(cx).is_some(), view.cropping())
+        })
+    };
+    h.run(cx, ImageViewCommand::Crop);
+    h.run(cx, ImageViewCommand::OpenResize);
+    assert_eq!(open(cx), (true, false));
+    h.run(cx, ImageViewCommand::Crop);
+    assert_eq!(open(cx), (false, true));
+    h.keys(cx, "escape");
+
+    // A reload drops the dialog but not the keyboard: Esc still reaches crop.
+    h.run(cx, ImageViewCommand::OpenResize);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(open(cx), (false, false));
+    assert!(
+        h.window
+            .update(cx, |_, window, cx| gpui::Focusable::focus_handle(
+                view.read(cx),
+                cx
+            )
+            .is_focused(window))
+            .unwrap()
+    );
+}
+
+#[gpui::test]
+fn svg_source_never_opens_with_the_previous_files_text(cx: &mut TestAppContext) {
+    let h = harness(cx, "svg-load", "a.svg", |dir| {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        png(&dir.join("b.png"), 4, 4);
+    });
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                for command in [
+                    ImageViewCommand::NextImage,
+                    ImageViewCommand::ToggleSvgSource,
+                ] {
+                    let command = Command::Viewer(ViewerCommand::Image(command));
+                    workspace.run(command, window, cx);
+                }
+            });
+            assert!(!view.read(cx).svg_split_open());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(h.record(cx).0, h.dir.join("b.png"));
+}
+
+#[gpui::test]
+fn stepping_keeps_unsaved_svg_edits(cx: &mut TestAppContext) {
+    let h = harness(cx, "svg-draft", "a.svg", |dir| {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        png(&dir.join("b.png"), 4, 4);
+    });
+    h.run(cx, ImageViewCommand::ToggleSvgSource);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_svg_draft_for_test("<svg/>", window, cx)
+            })
+        })
+        .unwrap();
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
+    assert!(h.toasts(cx).iter().any(|t| t.contains("Unsaved SVG")));
+
+    // A slideshow stops rather than discarding the draft.
+    h.run(cx, ImageViewCommand::StartSlideshow);
+    seconds(cx, 4);
+    assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
+    assert_eq!(h.record(cx).0, h.dir.join("a.svg"));
 }
 
 #[gpui::test]

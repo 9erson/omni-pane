@@ -330,7 +330,7 @@ impl Workspace {
         cx.notify()
     }
 
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn persist(&mut self, cx: &mut Context<Self>) {
         self.state.set_roots(self.explorer.read(cx).roots());
         let updates: Vec<(Id, Resource)> = self
             .views

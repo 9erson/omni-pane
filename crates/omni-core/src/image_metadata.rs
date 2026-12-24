@@ -81,12 +81,10 @@ pub fn strippable_rows(path: &Path) -> Rows {
         _ => Vec::new(),
     };
     let exif = read_exif(path);
-    let has_exif_tags = exif.as_ref().is_some_and(|exif| {
-        exif.fields()
-            .any(|f| f.tag.context() != exif::Context::Tiff || f.tag == exif::Tag::Make)
-    });
-    if format == SourceImageFormat::Tiff && has_exif_tags {
-        found.push("EXIF");
+    if format == SourceImageFormat::Tiff
+        && let Some(exif) = &exif
+    {
+        found.extend(exif.fields().filter_map(|field| tiff_kind(field.tag)));
     }
     found.sort_unstable();
     found.dedup();
@@ -135,6 +133,25 @@ fn jpeg_segments(bytes: &[u8], re_encodes: bool) -> Vec<&'static str> {
         pos += 2 + len;
     }
     found
+}
+
+/// The kind of a TIFF tag that a re-encode from bare pixels drops, or `None`
+/// for tags that describe the pixel layout itself.
+fn tiff_kind(tag: exif::Tag) -> Option<&'static str> {
+    if tag.context() != exif::Context::Tiff {
+        return Some("EXIF");
+    }
+    match tag.number() {
+        // Document and page names, description, make, model, software, date,
+        // artist, host computer and copyright.
+        269..=272 | 285 | 305 | 306 | 315 | 316 | 33432 => Some("EXIF"),
+        700 => Some("XMP"),
+        33723 => Some("IPTC"),
+        34675 => Some("ICC profile"),
+        // The private range: Photoshop blocks, GeoTIFF coordinates, etc.
+        32768.. => Some("Other tags"),
+        _ => None,
+    }
 }
 
 fn png_chunks(bytes: &[u8]) -> Vec<&'static str> {
@@ -242,6 +259,48 @@ mod tests {
         strip_metadata_image(&source, &clean).unwrap();
         assert_eq!(strippable_rows(&clean)[0].1, "No metadata found");
         assert!(exif_dump_rows(&clean).is_empty());
+    }
+
+    #[test]
+    fn tiff_strip_rows_name_descriptive_and_private_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.tiff");
+        image::RgbaImage::new(2, 2).save(&plain).unwrap();
+        assert_eq!(strippable_rows(&plain)[0].1, "No metadata found");
+
+        // Rebuild the directory at the end of the file with extra tags.
+        let mut bytes = std::fs::read(&plain).unwrap();
+        assert_eq!(&bytes[..4], b"II*\0");
+        let at = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+        let mut entries: Vec<[u8; 12]> = bytes[at + 2..at + 2 + usize::from(count) * 12]
+            .chunks_exact(12)
+            .map(|entry| entry.try_into().unwrap())
+            .collect();
+        for (tag, kind) in [(315u16, 2u16), (700, 1), (33723, 1), (33922, 1)] {
+            let mut entry = [0u8; 12];
+            entry[..2].copy_from_slice(&tag.to_le_bytes());
+            entry[2..4].copy_from_slice(&kind.to_le_bytes());
+            entry[4..8].copy_from_slice(&4u32.to_le_bytes());
+            entry[8..].copy_from_slice(b"Ann\0");
+            entries.push(entry);
+        }
+        entries.sort_by_key(|entry| u16::from_le_bytes([entry[0], entry[1]]));
+        if bytes.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        let moved = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&moved.to_le_bytes());
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        bytes.extend(entries.concat());
+        bytes.extend([0; 4]);
+        let tagged = dir.path().join("tagged.tiff");
+        std::fs::write(&tagged, bytes).unwrap();
+
+        assert_eq!(strippable_rows(&tagged)[0].1, "EXIF, IPTC, Other tags, XMP");
+        let clean = dir.path().join("clean.tiff");
+        strip_metadata_image(&tagged, &clean).unwrap();
+        assert_eq!(strippable_rows(&clean)[0].1, "No metadata found");
     }
 
     #[test]

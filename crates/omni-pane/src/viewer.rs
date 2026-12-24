@@ -43,12 +43,13 @@ use omni_core::{
     },
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{BufReader, Cursor},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 mod crop;
@@ -895,6 +896,14 @@ pub(crate) struct Stepped;
 
 impl gpui::EventEmitter<Stepped> for ImageView {}
 
+/// Whether a folder held another image, valid while its inputs are unchanged.
+struct NeighborAnswer {
+    path: PathBuf,
+    hidden: bool,
+    folder_modified: SystemTime,
+    found: bool,
+}
+
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
@@ -921,6 +930,12 @@ pub struct ImageView {
     resize_dialog: Option<resize::ResizeDialog>,
     crop: Option<crop::Crop>,
     slideshow: slideshow::Slideshow,
+    /// The running load. Replacing it cancels a superseded one, so holding an
+    /// arrow key never queues a decode for every file passed.
+    load_task: Option<Task<()>>,
+    /// The last folder-neighbor answer. The palette asks for several rows on
+    /// every keystroke, and answering can sniff every file in the folder.
+    neighbor: RefCell<Option<NeighborAnswer>>,
     /// Embedded sub-representations (#434): non-empty only for multi-image
     /// icon containers and photos carrying auxiliary ImageIO data.
     representations: Vec<ImageRepresentation>,
@@ -986,6 +1001,8 @@ impl ImageView {
             resize_dialog: None,
             crop: None,
             slideshow: Default::default(),
+            load_task: None,
+            neighbor: RefCell::default(),
             representations: Vec::new(),
             selected_rep: 0,
             svg_info: None,
@@ -1063,6 +1080,9 @@ impl ImageView {
     fn is_animated(&self) -> bool {
         self.probed
             && self.error.is_none()
+            // Oversized sources show one downscaled frame.
+            && !self.is_large
+            && !self.is_native_decoded
             && self
                 .animation
                 .as_ref()
@@ -1230,7 +1250,27 @@ impl ImageView {
 
     /// Whether the folder offers another visible image to step to.
     pub(crate) fn has_folder_neighbor(&self, cx: &App) -> bool {
-        crate::files::has_image_neighbor(&self.path, show_hidden_files(cx))
+        let hidden = show_hidden_files(cx);
+        // Adding, removing or renaming a file updates the folder's own time.
+        let modified = self
+            .path
+            .parent()
+            .and_then(|dir| fs::metadata(dir).and_then(|m| m.modified()).ok());
+        if let Some(known) = self.neighbor.borrow().as_ref()
+            && known.path == self.path
+            && known.hidden == hidden
+            && Some(known.folder_modified) == modified
+        {
+            return known.found;
+        }
+        let found = crate::files::has_image_neighbor(&self.path, hidden);
+        *self.neighbor.borrow_mut() = modified.map(|folder_modified| NeighborAnswer {
+            path: self.path.clone(),
+            hidden,
+            folder_modified,
+            found,
+        });
+        found
     }
 
     /// Show the neighboring image in place: same tab, zoom back to fit.
@@ -1259,6 +1299,18 @@ impl ImageView {
         self.set_path(next, window, cx);
         cx.emit(Stepped);
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_svg_draft_for_test(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self.svg_editor.clone().expect("split open");
+        let draft = draft.to_owned();
+        editor.update(cx, |state, cx| state.set_value(draft, window, cx));
     }
 
     fn has_unsaved_svg_draft(&self, cx: &App) -> bool {
@@ -1639,7 +1691,8 @@ impl ImageView {
     }
 
     fn toggle_svg_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format != "SVG" {
+        // While loading, the format and text still describe the previous file.
+        if self.format != "SVG" || (!self.probed && !self.svg_split) {
             return;
         }
         if self.svg_split {
@@ -1846,6 +1899,9 @@ impl ImageView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
+        if self.resize_focused(window, cx) {
+            window.focus(&self.shell.focus);
+        }
         self.resize_dialog = None;
         self.crop = None;
         self.drop_turned(window, cx);
@@ -1880,7 +1936,7 @@ impl ImageView {
             .background_executor()
             .spawn(async move { probe_image_on_disk(&path, target) });
 
-        cx.spawn_in(window, async move |weak, cx| {
+        self.load_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
@@ -1977,8 +2033,7 @@ impl ImageView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn schedule_large_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2157,13 +2212,18 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Esc leaves a slideshow; Esc and Return drive crop mode; otherwise
-    /// keys pass through.
+    /// Esc leaves a slideshow or the resize dialog; Esc and Return drive crop
+    /// mode; otherwise keys pass through.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
         if event.keystroke.key == "escape" && self.stop_slideshow(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.resize_dialog.is_some() {
+            self.close_resize_dialog(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2421,7 +2481,7 @@ impl Focusable for ImageView {
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_animated() && !self.is_large && !self.is_native_decoded {
+        if self.is_animated() {
             let source = gpui::Resource::Path(self.path.clone().into());
             self.frames = self
                 .cache

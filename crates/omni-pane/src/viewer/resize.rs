@@ -76,6 +76,18 @@ impl ImageView {
                 },
             ));
         }
+        if let Some(input) = &quality {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.apply_resize_dialog(window, cx);
+                    }
+                },
+            ));
+        }
+        self.cancel_crop(cx);
         window.focus(&width.read(cx).focus_handle(cx));
         self.resize_dialog = Some(ResizeDialog {
             width,
@@ -94,6 +106,20 @@ impl ImageView {
     pub(super) fn resize_focus(&self, cx: &App) -> Option<FocusHandle> {
         let dialog = self.resize_dialog.as_ref()?;
         Some(dialog.width.read(cx).focus_handle(cx))
+    }
+
+    /// Whether one of the dialog's fields holds the keyboard.
+    pub(super) fn resize_focused(&self, window: &Window, cx: &App) -> bool {
+        self.resize_dialog.as_ref().is_some_and(|dialog| {
+            [
+                Some(&dialog.width),
+                Some(&dialog.height),
+                dialog.quality.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        })
     }
 
     pub(super) fn close_resize_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -33,6 +33,8 @@ impl ImageView {
 
     pub(super) fn start_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_crop() {
+            // Return and Esc must have one owner.
+            self.close_resize_dialog(window, cx);
             self.crop = Some(Crop::default());
             self.drag_last = None;
             window.focus(&self.shell.focus);
