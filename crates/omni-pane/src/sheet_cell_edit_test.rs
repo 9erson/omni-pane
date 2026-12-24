@@ -540,3 +540,148 @@ async fn interior_external_edit_with_preserved_mtime_is_never_overwritten(cx: &m
         "the draft is kept"
     );
 }
+
+#[gpui::test]
+fn xlsx_double_click_preserves_sorted_value_and_enter_corrects_one_character(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, workspace) =
+        workspace_window(cx, "correct.csv", b"Name,Key\nWidget,2\nGadgat,1\n");
+    run(
+        cx,
+        &window,
+        &workspace,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+    );
+    let sheet = sheet_view(cx, &workspace);
+    cx.update(|cx| {
+        sheet.update(cx, |sheet, cx| {
+            sheet.sort_column_for_test(1, false);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let position = cx
+        .update(|cx| sheet.read(cx).cell_point_for_test(0, 0))
+        .unwrap();
+    for click_count in [1, 2] {
+        assert_eq!(edit_state(cx, &workspace), None);
+        let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+            modifiers: gpui::Modifiers::none(),
+        });
+        cx.run_until_parked();
+    }
+    // The double-click itself must leave focus on the editor so the first
+    // keystroke lands without an intervening click (#418).
+    window
+        .update(cx, |_, window, cx| {
+            let id = workspace.read(cx).state.current();
+            let sheet = workspace.read(cx).views[&id].as_sheet().unwrap().clone();
+            assert!(
+                sheet.read(cx).editor_focus_for_test(cx).is_focused(window),
+                "the editor holds focus right after the double-click"
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        edit_state(cx, &workspace),
+        Some(((0, 2, 0), "Gadgat".into()))
+    );
+    let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+    assert!(
+        visual
+            .debug_bounds("sheet-cell-editor")
+            .unwrap()
+            .contains(&position)
+    );
+    for key in ["left", "backspace", "e", "enter"] {
+        type_key(cx, &window, key);
+    }
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(2, 0)),
+        "Gadget"
+    );
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(0, 0)),
+        "Name"
+    );
+}
+
+#[gpui::test]
+fn xlsx_overlay_tracks_zoom_and_scroll_then_commits_when_hidden(cx: &mut TestAppContext) {
+    let (window, _, workspace) = workspace_window(cx, "scroll.csv", &b"one,two\n".repeat(200));
+    run(
+        cx,
+        &window,
+        &workspace,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+    );
+    let sheet = sheet_view(cx, &workspace);
+    let center = |cx: &TestAppContext| {
+        cx.update(|cx| sheet.read(cx).cell_point_for_test(4, 1))
+            .unwrap()
+    };
+    let bounds = |cx: &mut TestAppContext| {
+        gpui::VisualTestContext::from_window((*window).into(), cx).debug_bounds("sheet-cell-editor")
+    };
+    let position = center(cx);
+    let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+    visual.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+        modifiers: gpui::Modifiers::none(),
+    });
+    cx.run_until_parked();
+    let initial = bounds(cx).expect("editor hosted in the cell");
+    assert!(initial.contains(&position));
+    run(
+        cx,
+        &window,
+        &workspace,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ZoomIn)),
+    );
+    let zoomed = bounds(cx).unwrap();
+    assert!(zoomed.size.width > initial.size.width);
+    assert!(zoomed.size.height > initial.size.height);
+    assert!(zoomed.contains(&center(cx)));
+    let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+    visual.simulate_click(zoomed.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(edit_state(cx, &workspace), Some(((0, 4, 1), "two".into())));
+    type_key(cx, &window, "x");
+    type_key(cx, &window, "escape");
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(4, 1)),
+        "two"
+    );
+
+    type_key(cx, &window, "z");
+    let scroll = |cx: &mut TestAppContext, dy: f32| {
+        let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    scroll(cx, -30.);
+    let moved = bounds(cx).unwrap();
+    assert!(moved.origin.y < zoomed.origin.y);
+    assert!(moved.contains(&center(cx)));
+    scroll(cx, -500.);
+    assert_eq!(edit_state(cx, &workspace), None);
+    assert_eq!(
+        cx.update(|cx| sheet.read(cx).cell_value_for_test(4, 1)),
+        "z"
+    );
+}

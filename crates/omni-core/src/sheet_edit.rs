@@ -1100,8 +1100,7 @@ impl CellEditSession {
         }
     }
 
-    /// Preserving start — reserved for the later double-click host; the
-    /// draft begins as the existing content instead of a keystroke.
+    /// Double-click starts with the current effective value, including unsaved edits.
     pub fn preserved(sheet: usize, row: usize, col: usize, current: &str) -> Self {
         Self {
             sheet,
@@ -1202,11 +1201,19 @@ mod tests {
 
     #[test]
     fn preserved_session_starts_from_existing_content() {
-        let mut session = CellEditSession::preserved(0, 0, 0, "keep");
+        let mut edits = SheetEdits::new();
+        edits.set_cell(0, 2, 1, "old", "keep".into());
+        let current = edits.cell_value(0, 2, 1, "old");
+        let mut session = CellEditSession::preserved(0, 2, 1, current);
         assert_eq!(session.draft(), "keep");
-        assert_eq!(session.original(), "keep");
         session.set_draft("keep!".into());
-        assert_eq!(session.commit(), (0, 0, 0, "keep!".into()));
+        assert_eq!(session.clone().cancel(), (0, 2, 1, "keep".into()));
+        let (sheet, row, col, value) = session.commit();
+        assert_eq!(edits.undo_step_count(), 1);
+        assert!(edits.set_cell(sheet, row, col, "old", value));
+        assert_eq!(edits.cell_value(0, 2, 1, "old"), "keep!");
+        edits.undo();
+        assert_eq!(edits.cell_value(0, 2, 1, "old"), "keep");
     }
 
     #[test]

@@ -522,7 +522,16 @@ impl Workspace {
             .when_some(drop_overlay, |d, overlay| d.child(overlay))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, w, cx| this.activate(active_tab, w, cx)),
+                cx.listener(move |this, _, w, cx| {
+                    // A deeper view can consume the click (sheet double-click
+                    // preserve-edit, #418): its prevent_default means the
+                    // activation — and the tab refocus that rides with it —
+                    // must not steal focus back from the view's own editor.
+                    if w.default_prevented() {
+                        return;
+                    }
+                    this.activate(active_tab, w, cx)
+                }),
             );
         let body = self.pane_drop(pane_id, body, cx);
         // Contextual 28px tab toolbar (issue #254): descriptor built from the

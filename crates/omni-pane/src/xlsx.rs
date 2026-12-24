@@ -1632,8 +1632,7 @@ impl SheetView {
         self.edit_input =
             cx.new(|cx| gpui_component::input::InputState::new(window, cx).default_value(value));
         self.edit_input.update(cx, |input, cx| {
-            // Seeded edits append after the keystroke: park the cursor at
-            // the end of the seeded text (this also focuses the input).
+            // Focus without selecting the preserved text or the typed seed.
             input.set_cursor_position(
                 gpui_component::input::Position::new(0, u32::MAX),
                 window,
@@ -2328,19 +2327,40 @@ impl SheetView {
 
     fn on_list_visible_window(
         &mut self,
-        _visible_range: Range<usize>,
+        visible_range: Range<usize>,
         bounds: Bounds<Pixels>,
         scroll_offset: Point<Pixels>,
         _item_height: Pixels,
         _item_count: usize,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let x_moved = (px_f64(self.scroll_offset.x) - px_f64(scroll_offset.x)).abs() > 0.5;
         // The list reports its bounds shifted by the scroll offset; keep the
         // on-screen viewport so hit-testing counts the scroll only once.
         self.viewport_bounds = Bounds::new(bounds.origin - scroll_offset, bounds.size);
         self.scroll_offset = scroll_offset;
+        if let Some((row, col)) = self.edit_target {
+            let x = self.screen_x(col);
+            let left =
+                GUTTER_WIDTH * self.zoom_scale() + if col == 0 { 0. } else { self.pinned_w() };
+            if !self
+                .order
+                .get(visible_range)
+                .is_some_and(|rows| rows.contains(&row))
+                || x + self.col_w(col) <= left
+                || x >= px_f64(bounds.size.width)
+            {
+                // Virtualization unmounts the editor. Finish after layout,
+                // and only for the input that just left the viewport.
+                let input = self.edit_input.entity_id();
+                cx.defer_in(window, move |this, window, cx| {
+                    if this.edit_input.entity_id() == input {
+                        this.commit_cell_edit(None, window, cx);
+                    }
+                });
+            }
+        }
         // Rows re-render from the fresh offset on every list layout; the sticky
         // header lives outside the list and needs one follow-up frame.
         if x_moved {
@@ -2547,7 +2567,27 @@ impl SheetView {
         } else {
             self.selection = Some((cell, cell));
         }
-        self.drag_last = Some(cell);
+        if self.editing
+            && event.click_count == 2
+            && !event.modifiers.shift
+            && let Some((r, c)) = self.selected_source()
+            && let Some(sheet) = &self.loaded
+        {
+            let current = sheet.value(&self.edits, self.sheet, r, c);
+            let session = omni_core::sheet_edit::CellEditSession::preserved(
+                self.sheet as usize,
+                r,
+                c,
+                current,
+            );
+            self.drag_last = None;
+            // Suppress the surface's automatic mouse-down focus transfer
+            // so the input keeps the focus assigned by open_editor.
+            window.prevent_default();
+            self.open_editor(session, window, cx);
+        } else {
+            self.drag_last = Some(cell);
+        }
         cx.notify();
     }
 
@@ -2597,6 +2637,40 @@ impl SheetView {
             rel(anchor.1.min(head.1), sheet.start.1),
             rel(anchor.1.max(head.1), sheet.start.1),
         ))
+    }
+
+    fn cell_editor(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        div()
+            .id("sheet-cell-editor")
+            .debug_selector(|| "sheet-cell-editor".into())
+            .size_full()
+            .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
+            // A caret click must never bubble into commit-then-select.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_action(
+                cx.listener(|this, action: &crate::commands::Run, window, cx| {
+                    if let Command::Viewer(ViewerCommand::Sheet(
+                        cmd @ (SheetCommand::CommitCellEditDown
+                        | SheetCommand::CommitCellEditRight
+                        | SheetCommand::CancelCellEdit),
+                    )) = action.command
+                    {
+                        this.apply_sheet_command(cmd, window, cx);
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+            .child(
+                gpui_component::input::Input::new(&self.edit_input)
+                    .appearance(false)
+                    .h_full()
+                    .py_0()
+                    .px_1()
+                    .text_size(px(13. * self.zoom_scale() as f32)),
+            )
     }
 
     fn render_sheet_row(&self, rel_row: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2649,7 +2723,14 @@ impl SheetView {
             } else if hit {
                 cell_el = cell_el.bg(tint);
             }
-            if !value.is_empty() {
+            // Host the single focused input in the source cell's normal
+            // paint layer so zoom, resizing and pinned columns apply to it.
+            if self.edit_target == Some((source_row, j)) {
+                cell_el = cell_el
+                    .p_0()
+                    .bg(cx.theme().background)
+                    .child(self.cell_editor(cx));
+            } else if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
             // The selection outline paints with its own layer: scrolled
@@ -3403,67 +3484,17 @@ impl SheetView {
             }
             surface = surface.child(chips);
         }
-        if self.editing && self.edit_target.is_none() {
-            surface = surface.child(
-                bar("sheet-no-selection")
-                    .child("No visible cells")
-                    .child(button("sheet-undo", "Undo".into(), A::Undo))
-                    .child(button("sheet-redo", "Redo".into(), A::Redo)),
-            );
-        }
-        if let Some((r, c)) = self.edit_target {
-            let at = address((sheet.start.0 + r as u32, sheet.start.1 + c as u32));
-            // The cell-edit input's wrapper carries the SheetCellEdit key
-            // context: the registry's Enter/Tab/Escape rows (#417) are bound
-            // to `Input && SheetCellEdit`, which the keymap resolves ahead
-            // of the input's own newline/indent/clear actions. The wrapper's
-            // Run listener commits and stops propagation so the input never
-            // mutates the draft first.
+        if self.editing {
+            // Keep the controls the same height when the input moves into
+            // the grid. Otherwise the target jumps under the pointer.
+            let at = self
+                .edit_target
+                .or_else(|| self.selected_source())
+                .map(|(r, c)| address((sheet.start.0 + r as u32, sheet.start.1 + c as u32)))
+                .unwrap_or_else(|| "No visible cells".into());
             surface = surface.child(
                 bar("sheet-edit")
-                    .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
-                    .on_action(
-                        cx.listener(|this, action: &crate::commands::Run, window, cx| {
-                            let crate::commands::Command::Viewer(
-                                crate::viewer_commands::ViewerCommand::Sheet(sheet_cmd),
-                            ) = action.command
-                            else {
-                                return;
-                            };
-                            use crate::viewer_commands::SheetCommand;
-                            match sheet_cmd {
-                                SheetCommand::CommitCellEditDown => {
-                                    this.commit_cell_edit(
-                                        Some(omni_core::sheet_edit::CommitMove::Down),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }
-                                SheetCommand::CommitCellEditRight => {
-                                    this.commit_cell_edit(
-                                        Some(omni_core::sheet_edit::CommitMove::Right),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }
-                                SheetCommand::CancelCellEdit => {
-                                    this.cancel_cell_edit(window, cx);
-                                    cx.stop_propagation();
-                                }
-                                _ => {}
-                            }
-                        }),
-                    )
                     .child(at)
-                    .child(
-                        div()
-                            .w(px(230.))
-                            .h(px(42.))
-                            .flex_shrink_0()
-                            .child(gpui_component::input::Input::new(&self.edit_input).small()),
-                    )
                     .child(button("sheet-undo", "Undo".into(), A::Undo))
                     .child(button("sheet-redo", "Redo".into(), A::Redo))
                     .child(button("sheet-paste", "Paste TSV…".into(), A::Paste)),
