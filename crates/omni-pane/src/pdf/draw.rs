@@ -58,6 +58,11 @@ impl PdfView {
             self.cancel_draw_tool(cx);
             return;
         }
+        if let Some(reason) = self.page_edit_blocker() {
+            self.edit_status = Some(reason.to_owned());
+            cx.notify();
+            return;
+        }
         self.crop = None;
         self.clear_selection();
         self.redact_tool = false;

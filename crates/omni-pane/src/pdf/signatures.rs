@@ -18,7 +18,7 @@ use omni_core::pdf_markup::baked_object_count;
 use omni_core::pdf_signature::{
     SavedSignature, SignatureCapture, SignatureContent, SignatureFont, SignaturePlacement,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), test))]
 use omni_core::signature_store::SyntheticKeyProvider;
 use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
 use std::cell::Cell;
@@ -105,8 +105,14 @@ impl PdfView {
         #[cfg(target_os = "macos")]
         let provider: Arc<dyn SignatureKeyProvider> =
             Arc::new(omni_core::keychain::KeychainSignatureKeyProvider);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(target_os = "macos"), test))]
         let provider: Arc<dyn SignatureKeyProvider> = Arc::new(SyntheticKeyProvider([0u8; 32]));
+        #[cfg(all(not(target_os = "macos"), not(test)))]
+        {
+            let reason = "Signature storage requires a platform keychain".to_owned();
+            self.signature_error = Some(reason.clone());
+            return Err(reason);
+        }
         let _ = cx;
         let store = SignatureStore::new(&crate::files::signatures_dir(), provider);
         match store.load() {
@@ -156,6 +162,11 @@ impl PdfView {
     /// Open the capture panel (#444), loading the library first so the
     /// saved list is honest. The panel doubles as the manager.
     pub(super) fn open_signature_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.page_edit_blocker() {
+            self.edit_status = Some(reason.to_owned());
+            cx.notify();
+            return;
+        }
         if !self.probed || self.error.is_some() {
             return;
         }
@@ -578,7 +589,14 @@ impl PdfView {
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
                 let overlays = self.overlay_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 next.push(shape.clone());
@@ -597,7 +615,14 @@ impl PdfView {
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
                 let overlays = self.overlay_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
@@ -618,7 +643,14 @@ impl PdfView {
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
                 let overlays = self.overlay_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = shapes.clone();
                 if *index < next.len() {
@@ -642,7 +674,14 @@ impl PdfView {
                 let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
                 let mut next = signatures.clone();
                 next.push(placement.clone());
-                let contents = self.signature_contents_for(&next);
+                let contents = match self.signature_contents_for(&next) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let overlays = self.overlay_list(*page);
                 (
                     *page as u32,
@@ -668,7 +707,14 @@ impl PdfView {
                 if *index < next.len() {
                     next[*index] = placement.clone();
                 }
-                let contents = self.signature_contents_for(&next);
+                let contents = match self.signature_contents_for(&next) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let overlays = self.overlay_list(*page);
                 (
                     *page as u32,
@@ -690,7 +736,14 @@ impl PdfView {
                 if *index < next.len() {
                     next.remove(*index);
                 }
-                let contents = self.signature_contents_for(&next);
+                let contents = match self.signature_contents_for(&next) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let overlays = self.overlay_list(*page);
                 (
                     *page as u32,
@@ -705,7 +758,14 @@ impl PdfView {
             PdfEditOp::AddRedaction { page, marks } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let overlays = self.overlay_list(*page);
                 let tail = shapes.len()
                     + signatures.len()
@@ -731,7 +791,14 @@ impl PdfView {
             PdfEditOp::DeleteRedaction { page, index } => {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let overlays = self.overlay_list(*page);
                 let tail = shapes.len()
                     + signatures.len()
@@ -760,7 +827,14 @@ impl PdfView {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len()
                     + signatures.len()
                     + redactions.len()
@@ -785,7 +859,14 @@ impl PdfView {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len()
                     + signatures.len()
                     + redactions.len()
@@ -808,7 +889,14 @@ impl PdfView {
                 let shapes = self.shape_list(*page);
                 let signatures = self.signature_list(*page);
                 let redactions = self.redaction_list(*page);
-                let contents = self.signature_contents_for(&signatures);
+                let contents = match self.signature_contents_for(&signatures) {
+                    Ok(contents) => contents,
+                    Err(reason) => {
+                        self.edit_status = Some(reason);
+                        cx.notify();
+                        return;
+                    }
+                };
                 let tail = shapes.len()
                     + signatures.len()
                     + redactions.len()
@@ -877,18 +965,23 @@ impl PdfView {
     }
 
     /// The contents matching one page's signature list, in order. A
-    /// missing entry (a library item deleted after placement) refuses
-    /// honestly rather than baking nothing.
-    fn signature_contents_for(&self, signatures: &[SignaturePlacement]) -> Vec<SignatureContent> {
+    /// missing entry (a library item deleted after placement without a
+    /// cached copy) refuses honestly rather than baking empty ink.
+    fn signature_contents_for(
+        &self,
+        signatures: &[SignaturePlacement],
+    ) -> Result<Vec<SignatureContent>, String> {
         signatures
             .iter()
             .map(|placement| {
                 self.signature_contents
                     .get(&placement.signature_id)
                     .cloned()
-                    .unwrap_or(SignatureContent::Ink {
-                        strokes: Vec::new(),
-                        aspect: 1.0,
+                    .ok_or_else(|| {
+                        format!(
+                            "Signature \"{}\" is missing from the local cache and cannot be baked",
+                            placement.signature_id
+                        )
                     })
             })
             .collect()
@@ -1169,6 +1262,18 @@ impl PdfView {
     }
 }
 
+/// Map a normalized signature stroke point `(sx, sy)` (`y = 0` at top) into
+/// top-down GPUI canvas pixels inside `px_box = (x, y, w, h)`.
+pub(super) fn signature_stroke_point_in_canvas(
+    px_box: (f32, f32, f32, f32),
+    point: (f64, f64),
+) -> (f64, f64) {
+    (
+        f64::from(px_box.0) + point.0 * f64::from(px_box.2),
+        f64::from(px_box.1) + point.1 * f64::from(px_box.3),
+    )
+}
+
 /// Render one placed signature over a page card of `width` × `height`
 /// display pixels. Ink strokes draw through the low-level path painter;
 /// typed signatures draw as a fitted italic text label; a placement whose
@@ -1201,11 +1306,10 @@ fn signature_element(
                     let mut builder = gpui::PathBuilder::stroke(px(stroke_px));
                     for subpath in &subpaths {
                         for (i, p) in subpath.iter().enumerate() {
-                            // Stroke space maps into the rect: x spans the
-                            // rect's width, y is flipped (stroke space runs
-                            // from the top), exactly as the worker bakes.
-                            let px_x = f64::from(px_box.0) + (p.0 * f64::from(px_box.2));
-                            let px_y = f64::from(px_box.1) + ((1. - p.1) * f64::from(px_box.3));
+                            // Stroke space maps directly into the top-down GPUI
+                            // canvas rect (y = 0 at top, matching capture and
+                            // panel preview); only PDF point baking flips y.
+                            let (px_x, px_y) = signature_stroke_point_in_canvas(px_box, *p);
                             let pt = gpui::point(
                                 bounds.origin.x + px(px_x as f32),
                                 bounds.origin.y + px(px_y as f32),
@@ -1271,4 +1375,34 @@ fn signature_element(
         );
     }
     layer.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_canvas_y_matches_top_down_coordinates() {
+        let px_box = (100.0_f32, 50.0_f32, 200.0_f32, 80.0_f32);
+        let top = signature_stroke_point_in_canvas(px_box, (0.0, 0.0));
+        let mid = signature_stroke_point_in_canvas(px_box, (0.5, 0.25));
+        let bottom = signature_stroke_point_in_canvas(px_box, (1.0, 1.0));
+        assert_eq!(top, (100.0, 50.0), "y = 0 stays at top edge");
+        assert_eq!(mid, (200.0, 70.0), "y increases downward");
+        assert_eq!(bottom, (300.0, 130.0), "y = 1 lands at bottom edge");
+    }
+
+    #[gpui::test]
+    fn missing_signature_content_returns_error(cx: &mut gpui::TestAppContext) {
+        let (_path, window, _dispatched) = crate::pdf::tests::edit_test_view(cx, "missing-sig");
+        let _ = window.update(cx, |this, _, _| {
+            let placement =
+                SignaturePlacement::new("deadbeef01234567".to_owned(), (0.1, 0.2, 0.3, 0.1))
+                    .expect("valid placement");
+            let err = this
+                .signature_contents_for(&[placement])
+                .expect_err("missing signature id must return Err");
+            assert!(err.contains("deadbeef01234567"), "{err}");
+        });
+    }
 }

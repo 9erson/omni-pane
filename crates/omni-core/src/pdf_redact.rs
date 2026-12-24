@@ -317,6 +317,34 @@ fn subtype<'a>(doc: &'a Document, id: ObjectId) -> Option<&'a [u8]> {
     stream.dict.get(b"Subtype").ok()?.as_name().ok()
 }
 
+/// Decode a Form XObject stream strictly (fail closed): `lopdf` swallows
+/// zlib errors inside `decompress_zlib`, so single plain `FlateDecode`
+/// streams decode directly through `flate2` and any error returns
+/// `REFUSE_IMAGE`.
+fn decode_form_stream(stream: &Stream) -> Result<Vec<u8>, String> {
+    let refuse = || REFUSE_IMAGE.to_owned();
+    if !stream.dict.has(b"Filter") {
+        return Ok(stream.content.clone());
+    }
+    let filters = stream.filters().map_err(|_| refuse())?;
+    if !stream.dict.has(b"DecodeParms") && matches!(filters.as_slice(), [b"FlateDecode" | b"Fl"]) {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        flate2::read::ZlibDecoder::new(stream.content.as_slice())
+            .read_to_end(&mut out)
+            .map_err(|_| refuse())?;
+        return Ok(out);
+    }
+    let out = stream.decompressed_content().map_err(|_| refuse())?;
+    if out.is_empty()
+        && !stream.content.is_empty()
+        && filters.iter().any(|f| matches!(*f, b"FlateDecode" | b"Fl"))
+    {
+        return Err(refuse());
+    }
+    Ok(out)
+}
+
 /// Whether a form draws an image (directly or nested) inside `rects`.
 fn form_draws_image(
     doc: &Document,
@@ -348,9 +376,7 @@ fn form_draws_image(
         .unwrap_or(IDENTITY);
     let mut ctm = concat(placed, outer);
     let mut stack = Vec::new();
-    let body = stream
-        .decompressed_content()
-        .unwrap_or_else(|_| stream.content.clone());
+    let body = decode_form_stream(stream)?;
     for op in Content::decode(&body).map_err(|_| refuse())?.operations {
         match op.operator.as_str() {
             "q" => stack.push(ctm),
@@ -539,10 +565,23 @@ fn blacked_copy(
         fresh.set("SMask", copy);
         replaced.push(id);
     }
-    if let Ok(alternates) = dict.get(b"Alternates")
-        && let Ok(id) = alternates.as_reference()
-    {
-        replaced.push(id);
+    if let Ok(alternates) = dict.get(b"Alternates") {
+        if let Ok(id) = alternates.as_reference() {
+            replaced.push(id);
+        }
+        if let Ok((_, Object::Array(items))) = doc.dereference(alternates) {
+            for item in items {
+                if let Ok(id) = item.as_reference() {
+                    replaced.push(id);
+                }
+                if let Ok((_, Object::Dictionary(alt_dict))) = doc.dereference(item)
+                    && let Ok(img_ref) = alt_dict.get(b"Image")
+                    && let Ok(id) = img_ref.as_reference()
+                {
+                    replaced.push(id);
+                }
+            }
+        }
     }
     replaced.push(original);
     Ok(doc.add_object(flate(fresh, &pixels)?))
@@ -606,10 +645,11 @@ fn opaque_mask(
 }
 
 /// Keys that carry text about the page rather than on it.
-const DOCUMENT_TEXT_KEYS: [&[u8]; 7] = [
+const DOCUMENT_TEXT_KEYS: [&[u8]; 8] = [
     b"Metadata",
     b"ActualText",
     b"Alt",
+    b"E",
     b"PieceInfo",
     b"Thumb",
     b"StructParent",
@@ -683,9 +723,7 @@ fn strip_document_text(doc: &mut Document) -> Result<(), String> {
         let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) else {
             continue;
         };
-        let body = stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone());
+        let body = decode_form_stream(stream)?;
         if let Some(data) = stripped_content(&body)?
             && let Ok(stream) = doc.get_object_mut(id).and_then(Object::as_stream_mut)
         {
@@ -783,9 +821,7 @@ fn prune(
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form".as_slice()) {
             continue;
         }
-        let body = stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone());
+        let body = decode_form_stream(stream)?;
         let own = stream
             .dict
             .get(b"Resources")
@@ -996,5 +1032,132 @@ mod tests {
         let (x, y, w, h) = mark.rect;
         assert!(x <= 0.5 && x + w >= 0.501);
         assert!(y <= 0.999 && y + h >= 0.999);
+    }
+
+    #[test]
+    fn filtered_form_decompression_failure_fails_closed() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let bad_form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "Filter" => "FlateDecode",
+            },
+            b"not-valid-zlib-bytes".to_vec(),
+        ));
+        let content = doc.add_object(Stream::new(dictionary! {}, b"/F Do".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content,
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "F" => bad_form },
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let err =
+            finish_redaction(&bytes, &[]).expect_err("corrupt filtered form must fail closed");
+        assert_eq!(err, REFUSE_IMAGE);
+
+        let scrub = PageScrub {
+            page: 0,
+            rects: vec![(0., 0., 10., 10.)],
+            images: Vec::new(),
+        };
+        let err = finish_redaction(&bytes, &[scrub])
+            .expect_err("form_draws_image must refuse corrupt filtered form");
+        assert_eq!(err, REFUSE_IMAGE);
+    }
+
+    #[test]
+    fn strip_document_text_removes_e_key() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let content = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content,
+            "E" => Object::string_literal("expanded-secret"),
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+
+        let out = finish_redaction(&bytes, &[]).expect("redacted");
+        assert!(
+            !out.windows(b"expanded-secret".len())
+                .any(|w| w == b"expanded-secret"),
+            "E expansion text must be stripped"
+        );
+    }
+
+    #[test]
+    fn alternates_direct_array_tracks_indirect_image_refs() {
+        let mut doc = Document::with_version("1.5");
+        let alt_img = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![128],
+        ));
+        let original = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Alternates" => vec![Object::Dictionary(dictionary! {
+                    "Image" => alt_img,
+                })],
+            },
+            vec![200],
+        ));
+        let image = DecodedImage {
+            width: 1,
+            height: 1,
+            gray: true,
+            pixels: vec![200],
+        };
+        let mut replaced = Vec::new();
+        let _copy = blacked_copy(
+            &mut doc,
+            original,
+            &image,
+            [10., 0., 0., 10., 0., 0.],
+            &[(0., 0., 10., 10.)],
+            &mut replaced,
+        )
+        .expect("blacked_copy");
+        assert!(replaced.contains(&original));
+        assert!(
+            replaced.contains(&alt_img),
+            "indirect /Image inside direct /Alternates array must be tracked"
+        );
     }
 }

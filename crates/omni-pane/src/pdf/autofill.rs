@@ -32,6 +32,27 @@ pub(super) fn can_request_authorization() -> bool {
     false
 }
 
+/// Shared process-wide Contacts store: Apple documents `CNContactStore` as
+/// thread-safe, so one instance serves every async authorization request
+/// and read without leaking a store per fetch.
+#[cfg(target_os = "macos")]
+fn shared_store() -> &'static objc2_contacts::CNContactStore {
+    use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2_contacts::CNContactStore;
+    use std::sync::OnceLock;
+
+    struct SharedStore(Retained<CNContactStore>);
+    // Safety: Apple documents CNContactStore as thread-safe.
+    unsafe impl Send for SharedStore {}
+    unsafe impl Sync for SharedStore {}
+
+    static STORE: OnceLock<SharedStore> = OnceLock::new();
+    &STORE
+        .get_or_init(|| SharedStore(unsafe { CNContactStore::init(CNContactStore::alloc()) }))
+        .0
+}
+
 /// Request Contacts access (showing the system dialog when not yet
 /// granted) and read the local contacts once granted, sending the mapped
 /// suggestions through `tx`. The completion closure runs on an arbitrary
@@ -42,13 +63,9 @@ pub(super) fn fetch_suggestions(
     tx: smol::channel::Sender<Result<Vec<AutofillSuggestion>, String>>,
 ) {
     use block2::RcBlock;
-    use objc2::AnyThread;
     use objc2::runtime::Bool;
-    use objc2_contacts::{CNContactStore, CNEntityType};
+    use objc2_contacts::CNEntityType;
 
-    // The store must outlive the async request: keep one alive for the
-    // process lifetime (a few bytes; the app exits before it matters) so
-    // the completion handler never runs against a freed store.
     let completion = RcBlock::new(
         move |granted: Bool, _error: *mut objc2_foundation::NSError| {
             let outcome = if granted.as_bool() {
@@ -60,9 +77,8 @@ pub(super) fn fetch_suggestions(
         },
     );
     unsafe {
-        let store = CNContactStore::init(CNContactStore::alloc());
-        store.requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &completion);
-        std::mem::forget(store);
+        shared_store()
+            .requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &completion);
     }
 }
 
@@ -77,13 +93,12 @@ pub(super) fn fetch_suggestions(
 /// else's details are ever fetched. No card yields an empty list.
 #[cfg(target_os = "macos")]
 fn read_own_card() -> Result<Vec<AutofillSuggestion>, String> {
-    use objc2::AnyThread;
     use objc2::rc::Retained;
     use objc2::runtime::ProtocolObject;
     use objc2_contacts::{
         CNContactEmailAddressesKey, CNContactFamilyNameKey, CNContactGivenNameKey,
         CNContactOrganizationNameKey, CNContactPhoneNumbersKey, CNContactPostalAddressesKey,
-        CNContactStore, CNKeyDescriptor,
+        CNKeyDescriptor,
     };
     use objc2_foundation::{NSArray, NSCopying};
 
@@ -99,9 +114,8 @@ fn read_own_card() -> Result<Vec<AutofillSuggestion>, String> {
         ]
     }
     .map(|key| ProtocolObject::from_retained(key.copy()));
-    let store = unsafe { CNContactStore::init(CNContactStore::alloc()) };
     let me = unsafe {
-        store.unifiedMeContactWithKeysToFetch_error(&NSArray::from_retained_slice(&keys))
+        shared_store().unifiedMeContactWithKeysToFetch_error(&NSArray::from_retained_slice(&keys))
     };
     Ok(me.map(|card| map_contact(&card)).unwrap_or_default())
 }

@@ -81,15 +81,103 @@ fn geometry(document: &Document, page: ObjectId) -> ([f64; 4], u8) {
     (frame, (turn.rem_euclid(360) / 90) as u8)
 }
 
-/// FNV-1a over the decoded page content.
+/// FNV-1a over the decoded page content and effective `/Resources`.
 fn fingerprint(document: &Document, page: ObjectId) -> u64 {
-    document
+    let mut hash = document
         .get_page_content(page)
         .iter()
         .filter(|byte| !byte.is_ascii_whitespace())
-        .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+        });
+    if let Some(resources) = inherited(document, page, b"Resources") {
+        let mut visited = std::collections::HashMap::new();
+        hash_object(document, resources, &mut hash, &mut visited, 0);
+    }
+    hash
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+fn hash_object(
+    document: &Document,
+    object: &Object,
+    hash: &mut u64,
+    visited: &mut std::collections::HashMap<ObjectId, u32>,
+    depth: u8,
+) {
+    if depth > 16 {
+        hash_bytes(hash, b"D");
+        return;
+    }
+    match object {
+        Object::Null => hash_bytes(hash, b"N"),
+        Object::Boolean(b) => hash_bytes(hash, if *b { b"T" } else { b"F" }),
+        Object::Integer(i) => {
+            hash_bytes(hash, b"I");
+            hash_bytes(hash, &i.to_le_bytes());
+        }
+        Object::Real(r) => {
+            hash_bytes(hash, b"R");
+            hash_bytes(hash, &r.to_bits().to_le_bytes());
+        }
+        Object::Name(n) => {
+            hash_bytes(hash, b"/");
+            hash_bytes(hash, &(n.len() as u64).to_le_bytes());
+            hash_bytes(hash, n);
+        }
+        Object::String(s, _) => {
+            hash_bytes(hash, b"S");
+            hash_bytes(hash, &(s.len() as u64).to_le_bytes());
+            hash_bytes(hash, s);
+        }
+        Object::Array(items) => {
+            hash_bytes(hash, b"[");
+            hash_bytes(hash, &(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_object(document, item, hash, visited, depth + 1);
+            }
+            hash_bytes(hash, b"]");
+        }
+        Object::Dictionary(dict) => {
+            hash_bytes(hash, b"{");
+            let mut keys: Vec<&Vec<u8>> = dict.iter().map(|(k, _)| k).collect();
+            keys.sort();
+            hash_bytes(hash, &(keys.len() as u64).to_le_bytes());
+            for key in keys {
+                hash_bytes(hash, &(key.len() as u64).to_le_bytes());
+                hash_bytes(hash, key);
+                if let Ok(value) = dict.get(key) {
+                    hash_object(document, value, hash, visited, depth + 1);
+                }
+            }
+            hash_bytes(hash, b"}");
+        }
+        Object::Stream(stream) => {
+            hash_bytes(hash, b"M");
+            let dict_obj = Object::Dictionary(stream.dict.clone());
+            hash_object(document, &dict_obj, hash, visited, depth + 1);
+            hash_bytes(hash, &(stream.content.len() as u64).to_le_bytes());
+            hash_bytes(hash, &stream.content);
+        }
+        Object::Reference(id) => {
+            hash_bytes(hash, b"&");
+            if let Some(&seen) = visited.get(id) {
+                hash_bytes(hash, b"C");
+                hash_bytes(hash, &seen.to_le_bytes());
+            } else {
+                let tag = visited.len() as u32;
+                visited.insert(*id, tag);
+                if let Ok(target) = document.get_object(*id) {
+                    hash_object(document, target, hash, visited, depth + 1);
+                }
+            }
+        }
+    }
 }
 
 /// The page's record, when it still matches the page it sits on.
@@ -320,5 +408,37 @@ mod tests {
         let (x, y, w, h) = carried.shapes[0].bounds();
         assert!((x - 0.1).abs() < 1e-6 && (y - 0.4).abs() < 1e-6, "{x} {y}");
         assert!((w - 0.4).abs() < 1e-6 && (h - 0.4).abs() < 1e-6, "{w} {h}");
+    }
+
+    #[test]
+    fn changing_resources_invalidates_the_record() {
+        let base = edited(&one_page(), |document, id| {
+            let font = document.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            });
+            document.get_dictionary_mut(id).expect("page").set(
+                "Resources",
+                dictionary! { "Font" => dictionary! { "F1" => font } },
+            );
+        });
+        let bytes = write(&base, 0, &markup(), 2).expect("write");
+        assert_eq!(tail_objects(&bytes, 0), Some(2));
+        assert_eq!(read(&bytes), [(0, markup())]);
+
+        let changed = edited(&bytes, |document, id| {
+            let font = document.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Courier",
+            });
+            document.get_dictionary_mut(id).expect("page").set(
+                "Resources",
+                dictionary! { "Font" => dictionary! { "F1" => font } },
+            );
+        });
+        assert!(read(&changed).is_empty());
+        assert_eq!(tail_objects(&changed, 0), None);
     }
 }

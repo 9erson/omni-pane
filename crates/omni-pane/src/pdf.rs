@@ -3814,6 +3814,10 @@ impl PdfView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<(), String>> {
+        if self.form_busy() {
+            let save = self.after_form_writes(cx, |this, _, cx| this.save_edits_redacted(cx));
+            return cx.spawn(async move |_, _| save.await?.await);
+        }
         self.redaction_confirm = None;
         let edits = self.pending_redactions();
         self.save_edits_inner(edits, "Redacted PDF saved", cx)
@@ -7997,6 +8001,7 @@ impl Render for PdfView {
         // disables with the same honest reason, and the commands refuse
         // through `page_edit_blocker` when reached by shortcut or palette.
         let page_editable = self.page_edit_blocker().is_none();
+        let form_editable = self.form_fill_blocker().is_none();
         // The context menu is generated once per open (ViewerShell): the
         // palette's PDF rows in registry order, the zoom verbs that live
         // only in the key bindings ahead of them, then the shared #326
@@ -8013,9 +8018,20 @@ impl Render for PdfView {
                 }
                 if matches!(
                     c,
-                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::RedactSelection))
+                    Command::Viewer(ViewerCommand::Pdf(
+                        PdfCommand::HighlightSelection
+                            | PdfCommand::UnderlineSelection
+                            | PdfCommand::StrikeoutSelection
+                            | PdfCommand::RedactSelection
+                    ))
                 ) {
                     return has_selection && page_editable;
+                }
+                if matches!(
+                    c,
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::DetectFormFields))
+                ) {
+                    return form_editable;
                 }
                 if matches!(
                     c,
@@ -8035,6 +8051,21 @@ impl Render for PdfView {
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved
                             | PdfCommand::SaveCopy
+                            | PdfCommand::SaveFlattenedCopy
+                            | PdfCommand::AddStickyNote
+                            | PdfCommand::DrawRectangle
+                            | PdfCommand::DrawSquare
+                            | PdfCommand::DrawOval
+                            | PdfCommand::DrawCircle
+                            | PdfCommand::DrawLine
+                            | PdfCommand::DrawArrow
+                            | PdfCommand::DrawInk
+                            | PdfCommand::DrawPolygon
+                            | PdfCommand::DrawStar
+                            | PdfCommand::DrawBubble
+                            | PdfCommand::DrawText
+                            | PdfCommand::DrawLoupe
+                            | PdfCommand::CaptureSignature
                             | PdfCommand::RedactRegion
                             | PdfCommand::ApplyRedactions
                             | PdfCommand::SaveRedactedCopy
@@ -11853,7 +11884,7 @@ mod tests {
     /// channel: mutation requests send fine but their completions stay
     /// parked (never drained), so the optimistic session state under test
     /// is exactly what the assertions observe.
-    fn edit_test_view(
+    pub(super) fn edit_test_view(
         cx: &mut gpui::TestAppContext,
         tag: &str,
     ) -> (

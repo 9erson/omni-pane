@@ -289,6 +289,11 @@ impl PdfView {
             self.cancel_redact_tool(cx);
             return;
         }
+        if let Some(reason) = self.page_edit_blocker() {
+            self.edit_status = Some(reason.to_owned());
+            cx.notify();
+            return;
+        }
         self.crop = None;
         self.clear_selection();
         self.draw_tool = None;
@@ -407,6 +412,18 @@ impl PdfView {
         self.active_match = None;
         self.markup.clear();
         self.note_editing = None;
+        self.pending_note_page = None;
+        self.shape_text_editing = None;
+        self.shape_text_draft = false;
+        self.form_fields.clear();
+        self.form_editing = None;
+        self.form_overlay_editing = None;
+        self.form_choice = None;
+        self.form_queue.clear();
+        self.form_writing = false;
+        self.form_draft = false;
+        self.form_last_overlay = None;
+        self.form_focus.clear();
         // The saved file has no bookmarks or document properties left.
         self.info.bookmarks.clear();
         self.info.fields.retain(|(label, _)| {
@@ -418,6 +435,18 @@ impl PdfView {
                 && !label.contains("Created")
                 && !label.contains("Modified")
         });
+        if self.doc.is_some() {
+            let handle = self.window_handle;
+            cx.spawn(async move |weak, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.refresh_markup(window, cx);
+                        this.refresh_form_fields(window, cx);
+                    });
+                });
+            })
+            .detach();
+        }
     }
 
     /// Mark the selected text (#445): one region per selected line, from

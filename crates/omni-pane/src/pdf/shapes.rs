@@ -29,9 +29,7 @@ use omni_core::pdf_markup::{
     TEXT_PADDING, baked_object_count, point_in_box, shape_paths_in_points, wrap_text,
 };
 use omni_core::pdf_redact::RedactionMark;
-use omni_core::pdf_signature::{
-    SignatureContent, SignaturePlacement, signature_strokes_in_points, typed_rect_in_points,
-};
+use omni_core::pdf_signature::{SignatureContent, SignaturePlacement};
 
 /// Replace a page's baked markup region (#443/#444) with `shapes`,
 /// `signatures` and the pending redaction `marks`: drop the previous
@@ -116,27 +114,34 @@ pub(super) fn apply_shape_mutation(
             &mut shape_objects,
         )?;
     }
-    // Signature ink pre-builds the same way; typed signatures become text
-    // objects sized to the placement rect (created, measured, then scaled
-    // into it with one matrix). All pre-build against the document before
-    // the page borrow below.
+    // Signature ink pre-builds in the rendered page's rotated basis; typed
+    // signatures become text objects mapped onto the same rotated box
+    // (created, measured, then transformed with one matrix). All pre-build
+    // against the document before the page borrow below.
+    let at = |x: f64, y: f64| point_in_box(x, y, visible, quarters);
+    let unit = |from: (f64, f64), to: (f64, f64)| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = dx.hypot(dy).max(1e-6);
+        ((dx / length) as f32, (dy / length) as f32)
+    };
     let mut signature_objects: Vec<PdfPageObject<'_>> = Vec::new();
     for (placement, content) in signatures.iter().zip(contents.iter()) {
-        let rect = omni_core::pdf_markup::markup_bounds_in_points(
-            (
-                placement.rect.0 as f32,
-                placement.rect.1 as f32,
-                placement.rect.2 as f32,
-                placement.rect.3 as f32,
-            ),
-            visible,
-            quarters,
-        )
-        .ok_or("Cannot read the page boxes")?;
+        let (x, y, w, h) = placement.rect;
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || w <= 0. || h <= 0.
+        {
+            return Err("Cannot draw the signature".to_owned());
+        }
         match content {
-            SignatureContent::Ink { .. } => {
-                let subpaths = signature_strokes_in_points(content, rect)
-                    .ok_or("Cannot draw the signature")?;
+            SignatureContent::Ink { strokes, .. } => {
+                let subpaths: Vec<Vec<(f64, f64)>> = strokes
+                    .iter()
+                    .map(|stroke| {
+                        stroke
+                            .iter()
+                            .map(|&(sx, sy)| at(x + sx * w, y + sy * h))
+                            .collect()
+                    })
+                    .collect();
                 // Ink strokes are black, like a pen signature, at the
                 // shape stroke width.
                 let stroke = PdfColor::new(0, 0, 0, 255);
@@ -144,14 +149,16 @@ pub(super) fn apply_shape_mutation(
                 let object = stroke_path_object(doc, &subpaths, stroke, width)?;
                 signature_objects.push(PdfPageObject::Path(object));
             }
-            SignatureContent::Typed { .. } => {
-                let (font_name, text, rect) =
-                    typed_rect_in_points(content, rect).ok_or("Cannot draw the signature")?;
-                let _ = font_name;
-                let (l, b, r, t) = rect;
-                let height = (t - b).max(1.);
+            SignatureContent::Typed { text, .. } => {
+                let origin = at(x, y + h);
+                let right = at(x + w, y + h);
+                let top_left = at(x, y);
+                let along_vec = (right.0 - origin.0, right.1 - origin.1);
+                let up_vec = (top_left.0 - origin.0, top_left.1 - origin.1);
+                let height = up_vec.0.hypot(up_vec.1).max(1.);
                 // Load the slanted built-in font, then create the text
-                // object at the rect's size and scale it to fit exactly.
+                // object at the rect's height and map its bounds onto the
+                // rotated placement box.
                 let token = {
                     let fonts = doc.fonts_mut();
                     fonts.new_built_in(signature_builtin_font(content))
@@ -160,7 +167,7 @@ pub(super) fn apply_shape_mutation(
                     PdfPageTextObject::new(doc, text, token, PdfPoints::new(height as f32))
                         .map_err(|_| "Cannot draw the signature".to_owned())?;
                 // Measure the fresh object's bounds and build one matrix
-                // mapping them exactly onto the placement rect.
+                // mapping them exactly onto the rendered placement box.
                 let quad = text_object
                     .bounds()
                     .map_err(|_| "Cannot measure the signature".to_owned())?;
@@ -171,14 +178,15 @@ pub(super) fn apply_shape_mutation(
                     f64::from(quad.top().value),
                 );
                 let (tw, th) = ((tr_x - bl_x).max(1e-3), (tr_y - bl_y).max(1e-3));
-                let (rw, rh) = (r - l, height);
+                let (a, b) = (along_vec.0 / tw, along_vec.1 / tw);
+                let (c, d) = (up_vec.0 / th, up_vec.1 / th);
                 let matrix = PdfMatrix::new(
-                    (rw / tw) as f32,
-                    0.,
-                    0.,
-                    (rh / th) as f32,
-                    (l - (rw / tw) * bl_x) as f32,
-                    (b - (rh / th) * bl_y) as f32,
+                    a as f32,
+                    b as f32,
+                    c as f32,
+                    d as f32,
+                    (origin.0 - a * bl_x - c * bl_y) as f32,
+                    (origin.1 - b * bl_x - d * bl_y) as f32,
                 );
                 text_object
                     .apply_matrix(matrix)
@@ -204,13 +212,12 @@ pub(super) fn apply_shape_mutation(
     //     owns one (blank) object so removal arithmetic stays exact.
     for overlay in overlays {
         let (x, y, w, h) = overlay.rect;
-        let (l, b, _, t) = omni_core::pdf_forms::form_rect_in_points(
-            (x as f32, y as f32, w as f32, h as f32),
-            visible,
-            quarters,
-        )
-        .ok_or("Cannot read the page boxes")?;
-        let height = (t - b).max(1.);
+        let origin = at(x, y + h);
+        let right = at(x + w, y + h);
+        let top_left = at(x, y);
+        let along = unit(origin, right);
+        let up = unit(origin, top_left);
+        let height = (top_left.0 - origin.0).hypot(top_left.1 - origin.1).max(1.);
         let token = {
             let fonts = doc.fonts_mut();
             fonts.new_built_in(PdfFontBuiltin::Helvetica)
@@ -228,20 +235,20 @@ pub(super) fn apply_shape_mutation(
             PdfPoints::new((height * 0.85) as f32),
         )
         .map_err(|_| "Cannot draw the form field".to_owned())?;
-        // Fresh text objects sit at the origin: one translation matrix
-        // walks them onto the overlay rect's bottom-left corner.
+        // Fresh text objects sit at the origin: rotate and translate them
+        // onto the rendered overlay box's bottom-left corner.
         let quad = text_object
             .bounds()
             .map_err(|_| "Cannot measure the form field".to_owned())?;
         let (bl_x, bl_y) = (f64::from(quad.left().value), f64::from(quad.bottom().value));
         text_object
             .apply_matrix(PdfMatrix::new(
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                (l - bl_x) as f32,
-                (b - bl_y) as f32,
+                along.0,
+                along.1,
+                up.0,
+                up.1,
+                (origin.0 - f64::from(along.0) * bl_x - f64::from(up.0) * bl_y) as f32,
+                (origin.1 - f64::from(along.1) * bl_x - f64::from(up.1) * bl_y) as f32,
             ))
             .map_err(|_| "Cannot place the form field".to_owned())?;
         text_object
@@ -479,26 +486,32 @@ fn build_shape<'a>(
     Ok(())
 }
 
-/// Build one stroked polyline path object from sub-paths, skipping
-/// degenerate one-point sub-paths and consecutive duplicates. The arrow
-/// head's strokes start where the shaft ends, so a single contiguous
-/// polyline draws the whole shape identically.
+/// Build one stroked path object containing each subpath separately (no
+/// stray connecting lines across pen lifts). One-point strokes render as a
+/// round dot via a tiny segment with round line caps.
 fn stroke_path_object<'a>(
     doc: &PdfDocument<'a>,
     subpaths: &[Vec<(f64, f64)>],
     stroke: PdfColor,
     width: PdfPoints,
 ) -> Result<PdfPagePathObject<'a>, String> {
-    let mut points: Vec<(f64, f64)> = subpaths
+    let cleaned: Vec<Vec<(f64, f64)>> = subpaths
         .iter()
-        .flatten()
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .copied()
+        .map(|subpath| {
+            let mut pts: Vec<(f64, f64)> = subpath
+                .iter()
+                .filter(|p| p.0.is_finite() && p.1.is_finite())
+                .copied()
+                .collect();
+            pts.dedup();
+            pts
+        })
+        .filter(|pts| !pts.is_empty())
         .collect();
-    points.dedup();
-    let Some(&(start_x, start_y)) = points.first() else {
+    let Some(first_subpath) = cleaned.first() else {
         return Err("The shape has no drawable stroke".to_owned());
     };
+    let (start_x, start_y) = first_subpath[0];
     let mut object = PdfPagePathObject::new(
         doc,
         PdfPoints::new(start_x as f32),
@@ -508,10 +521,184 @@ fn stroke_path_object<'a>(
         None,
     )
     .map_err(|_| "Cannot draw the shape".to_owned())?;
-    for &(x, y) in points.iter().skip(1) {
-        object
-            .line_to(PdfPoints::new(x as f32), PdfPoints::new(y as f32))
-            .map_err(|_| "Cannot draw the shape".to_owned())?;
+    let _ = object.set_line_cap(PdfPageObjectLineCap::Round);
+    for (sub_idx, pts) in cleaned.iter().enumerate() {
+        let (x0, y0) = pts[0];
+        if sub_idx > 0 {
+            object
+                .move_to(PdfPoints::new(x0 as f32), PdfPoints::new(y0 as f32))
+                .map_err(|_| "Cannot draw the shape".to_owned())?;
+        }
+        if pts.len() == 1 {
+            // A tiny segment with a round cap renders a visible dot of
+            // diameter `width`.
+            object
+                .line_to(PdfPoints::new(x0 as f32 + 0.01), PdfPoints::new(y0 as f32))
+                .map_err(|_| "Cannot draw the shape".to_owned())?;
+        } else {
+            for &(x, y) in pts.iter().skip(1) {
+                object
+                    .line_to(PdfPoints::new(x as f32), PdfPoints::new(y as f32))
+                    .map_err(|_| "Cannot draw the shape".to_owned())?;
+            }
+        }
     }
     Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+    fn blank_pdf_with_rotation(rotate: i64) -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let content = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages,
+            "Contents" => content,
+            "Rotate" => rotate,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page.into()],
+                "Count" => 1,
+            }),
+        );
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save");
+        bytes
+    }
+
+    fn on_engine_thread(body: fn(&Pdfium)) {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        worker
+            .tx
+            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
+                let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || body(pdfium),
+                )));
+            })))
+            .expect("PDF worker is running");
+        if let Err(panic) = rx.recv().expect("PDF worker answered") {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn stroke_path_object_separates_subpaths_and_renders_dots() {
+        on_engine_thread(|pdfium| {
+            let mut doc = pdfium.create_new_pdf().expect("new doc");
+            let subpaths = vec![
+                vec![(10.0, 20.0), (40.0, 20.0)],
+                vec![(80.0, 90.0), (110.0, 95.0)],
+                vec![(150.0, 120.0)],
+            ];
+            let obj = stroke_path_object(
+                &doc,
+                &subpaths,
+                PdfColor::new(0, 0, 0, 255),
+                PdfPoints::new(2.0),
+            )
+            .expect("path");
+            // Note: pdfium-render's `PdfPagePathObject::new` emits an extra
+            // duplicate MoveTo at the initial point, so deduplicate
+            // consecutive identical MoveTo segments before asserting.
+            let mut moves = Vec::new();
+            let mut lines = Vec::new();
+            for seg in obj.segments().iter() {
+                match seg.segment_type() {
+                    PdfPathSegmentType::MoveTo => {
+                        let pt = (seg.x().value, seg.y().value);
+                        if moves.last() != Some(&pt) {
+                            moves.push(pt);
+                        }
+                    }
+                    PdfPathSegmentType::LineTo => {
+                        lines.push((seg.x().value, seg.y().value));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(moves.len(), 3, "each stroke starts with MoveTo: {moves:?}");
+            assert_eq!(lines.len(), 3, "two strokes + one dot segment: {lines:?}");
+            assert!((moves[1].0 - 80.0).abs() < 0.01 && (moves[1].1 - 90.0).abs() < 0.01);
+            assert!((moves[2].0 - 150.0).abs() < 0.01 && (moves[2].1 - 120.0).abs() < 0.01);
+            assert!(lines[2].0 > 150.0, "1-point dot emits a visible segment");
+            let _ = doc.pages_mut().create_page_at_end(PdfPagePaperSize::a4());
+        });
+    }
+
+    #[test]
+    fn apply_shape_mutation_rotates_signatures_and_overlays() {
+        on_engine_thread(|pdfium| {
+            let bytes = blank_pdf_with_rotation(90);
+            let mut doc = pdfium.load_pdf_from_byte_slice(&bytes, None).expect("load");
+            let placement =
+                SignaturePlacement::new("sig1".to_owned(), (0.1, 0.2, 0.4, 0.1)).unwrap();
+            let ink = SignatureContent::Ink {
+                strokes: vec![vec![(0.0, 0.0), (1.0, 0.0)]],
+                aspect: 4.0,
+            };
+            let typed = SignatureContent::Typed {
+                text: "Ada".to_owned(),
+                font: omni_core::pdf_signature::SignatureFont::TimesItalic,
+            };
+            let typed_placement =
+                SignaturePlacement::new("sig2".to_owned(), (0.1, 0.4, 0.4, 0.1)).unwrap();
+            let mut overlay = omni_core::pdf_forms::FormFieldOverlay::new((0.1, 0.6, 0.4, 0.05))
+                .expect("overlay");
+            overlay.text = "Note".to_owned();
+            apply_shape_mutation(
+                &mut doc,
+                0,
+                0,
+                &[],
+                &[placement, typed_placement],
+                &[ink, typed],
+                &[],
+                &[overlay],
+            )
+            .expect("bake");
+            let page = doc.pages().get(0).expect("page");
+            let objs: Vec<_> = page.objects().iter().collect();
+            assert_eq!(objs.len(), 3, "overlay + ink + typed");
+
+            // On a 90° CW rotated page, rendered +x (left-to-right) maps to
+            // unrotated +y (vertical), so the horizontal ink stroke has dx ~ 0
+            // and dy > 0.
+            let ink_obj = objs[1].as_path_object().expect("ink path");
+            let ink_segs = ink_obj.segments();
+            let segs: Vec<_> = ink_segs.iter().collect();
+            let (x0, y0) = (segs[0].x().value, segs[0].y().value);
+            let (x1, y1) = (segs[1].x().value, segs[1].y().value);
+            assert!(
+                (x1 - x0).abs() < 0.5 && (y1 - y0) > 100.0,
+                "horizontal rendered stroke must point along unrotated +y: ({x0},{y0}) -> ({x1},{y1})"
+            );
+
+            // Both the typed signature and the flat-form overlay text must be
+            // rotated 90° CCW in unrotated coordinates (matrix.a ~ 0, matrix.b > 0).
+            let overlay_matrix = objs[0].matrix().expect("overlay matrix");
+            assert!(
+                overlay_matrix.a().abs() < 0.01 && overlay_matrix.b() > 0.5,
+                "overlay matrix should follow 90° rotation: {overlay_matrix:?}"
+            );
+            let typed_matrix = objs[2].matrix().expect("typed matrix");
+            assert!(
+                typed_matrix.a().abs() < 0.01 && typed_matrix.b() > 0.01,
+                "typed signature matrix should follow 90° rotation: {typed_matrix:?}"
+            );
+        });
+    }
 }
