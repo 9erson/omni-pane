@@ -21,6 +21,13 @@ enum Mode {
     Split,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Markdown,
+    Json,
+    Html,
+}
+
 pub(super) enum Model {
     Markdown(MarkdownIndex, markdown::Document),
     Json(Arc<JsonIndex>),
@@ -29,7 +36,7 @@ pub(super) enum Model {
 pub(super) struct Preview {
     doc: Id,
     mode: Mode,
-    json: bool,
+    kind: Kind,
     requested: Option<u64>,
     pub revision: Option<u64>,
     pub model: Option<Model>,
@@ -47,7 +54,7 @@ pub(super) struct Preview {
 
 impl Preview {
     pub(super) fn open_rendered(&mut self) {
-        self.mode = if self.json {
+        self.mode = if self.kind == Kind::Json {
             Mode::Split
         } else {
             Mode::Preview
@@ -93,7 +100,15 @@ impl Preview {
         }
     }
 
-    pub fn footer(&self, dirty: bool) -> TabFooterInfo {
+    /// `None` leaves the editor's own footer in place.
+    pub fn footer(&self, dirty: bool) -> Option<TabFooterInfo> {
+        if self.kind == Kind::Html {
+            return None;
+        }
+        Some(self.status_footer(dirty))
+    }
+
+    fn status_footer(&self, dirty: bool) -> TabFooterInfo {
         let status = if dirty { "Draft · " } else { "" };
         if let Some(reason) = &self.error {
             return TabFooterInfo::new(
@@ -136,6 +151,9 @@ impl Preview {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
+        if self.kind == Kind::Html {
+            return Vec::new();
+        }
         let mut rows = vec![(
             "View".into(),
             if self.fresh() {
@@ -219,12 +237,17 @@ impl Workspace {
     pub(super) fn json_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
-            .is_some_and(|p| p.json && p.mode == Mode::Split)
+            .is_some_and(|p| p.kind == Kind::Json && p.mode == Mode::Split)
     }
     pub(super) fn markdown_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
-            .is_some_and(|p| !p.json && p.mode == Mode::Split)
+            .is_some_and(|p| p.kind == Kind::Markdown && p.mode == Mode::Split)
+    }
+    pub(super) fn html_split(&self, tab: Id) -> bool {
+        self.previews
+            .get(&tab)
+            .is_some_and(|p| p.kind == Kind::Html && p.mode == Mode::Split)
     }
 
     /// State controlling the contextual Markdown toolbar's navigation controls.
@@ -236,7 +259,7 @@ impl Workspace {
         let Some(p) = self
             .previews
             .get(&tab)
-            .filter(|p| !p.json && p.mode != Mode::Source)
+            .filter(|p| p.kind == Kind::Markdown && p.mode != Mode::Source)
         else {
             return omni_core::tab_toolbar::MarkdownToolbarState::default();
         };
@@ -258,7 +281,7 @@ impl Workspace {
         if let Some(p) = self
             .previews
             .get_mut(&tab)
-            .filter(|p| !p.json && p.mode != Mode::Source)
+            .filter(|p| p.kind == Kind::Markdown && p.mode != Mode::Source)
         {
             p.outline = !p.outline;
             cx.notify();
@@ -270,7 +293,7 @@ impl Workspace {
         if let Some(p) = self
             .previews
             .get_mut(&tab)
-            .filter(|p| !p.json && p.mode == Mode::Split)
+            .filter(|p| p.kind == Kind::Markdown && p.mode == Mode::Split)
         {
             p.follow = !p.follow;
             if p.follow
@@ -290,7 +313,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tab = self.state.current();
-        let json = matches!(command, Command::ShowJsonTree | Command::EditJsonSource);
+        let kind = match command {
+            Command::ShowJsonTree | Command::EditJsonSource => Kind::Json,
+            Command::PreviewHtml | Command::EditHtmlSource | Command::SplitHtml => Kind::Html,
+            _ => Kind::Markdown,
+        };
         let active = self.state.tab(tab);
         let languages = active.and_then(|t| match t.resource {
             Resource::Editor(d) => Some(self.json_gate_languages(d)),
@@ -307,7 +334,7 @@ impl Workspace {
         ) {
             return;
         }
-        if !json && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
+        if kind == Kind::Markdown && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
             if self.state.swap_markdown_tab(tab, false).is_none() {
                 return;
             }
@@ -316,12 +343,12 @@ impl Workspace {
             self.changed(cx);
         }
         self.refresh_previews(cx);
-        let Some(preview) = self.previews.get_mut(&tab).filter(|p| p.json == json) else {
+        let Some(preview) = self.previews.get_mut(&tab).filter(|p| p.kind == kind) else {
             return;
         };
         preview.mode = match command {
-            Command::ShowJsonTree | Command::SplitMarkdown => Mode::Split,
-            Command::PreviewMarkdown => Mode::Preview,
+            Command::ShowJsonTree | Command::SplitMarkdown | Command::SplitHtml => Mode::Split,
+            Command::PreviewMarkdown | Command::PreviewHtml => Mode::Preview,
             _ => Mode::Source,
         };
         preview.track_cursor(preview.cursor, true);
@@ -359,23 +386,28 @@ impl Workspace {
             } else {
                 self.editor_language(doc) == "json"
             };
-            if !json
-                && !path
-                    .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+            let kind = if json {
+                Kind::Json
+            } else if path
+                .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
             {
+                Kind::Markdown
+            } else if path.is_some_and(|p| omni_core::viewer::is_html_path(p)) {
+                Kind::Html
+            } else {
                 self.previews.remove(&tab);
                 continue;
-            }
+            };
             if self
                 .previews
                 .get(&tab)
-                .is_some_and(|p| p.doc != doc || p.json != json)
+                .is_some_and(|p| p.doc != doc || p.kind != kind)
             {
                 self.previews.remove(&tab);
             }
             let preview = self.previews.entry(tab).or_insert_with(|| Preview {
                 doc,
-                json,
+                kind,
                 mode: Mode::Source,
                 requested: None,
                 revision: None,
@@ -399,6 +431,10 @@ impl Workspace {
                     }
                 }),
             });
+            // HTML renders in the WebKit surface, not from a parsed model.
+            if kind == Kind::Html {
+                continue;
+            }
             let revision = buffer.revision();
             if preview.requested == Some(revision) {
                 continue;
@@ -428,7 +464,7 @@ impl Workspace {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        if json {
+                        if kind == Kind::Json {
                             JsonIndex::new(&text).map(|j| Model::Json(Arc::new(j)))
                         } else {
                             Ok(Model::Markdown(
@@ -447,7 +483,7 @@ impl Workspace {
                         return;
                     }
                     let Some(p) = this.previews.get_mut(&tab).filter(|p| {
-                        p.doc == doc && p.json == json && p.requested == Some(revision)
+                        p.doc == doc && p.kind == kind && p.requested == Some(revision)
                     }) else {
                         return;
                     };
@@ -507,7 +543,11 @@ impl Workspace {
         source: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(p) = self.previews.get(&tab).filter(|p| p.mode != Mode::Source) else {
+        let Some(p) = self
+            .previews
+            .get(&tab)
+            .filter(|p| p.mode != Mode::Source && p.kind != Kind::Html)
+        else {
             return source;
         };
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();

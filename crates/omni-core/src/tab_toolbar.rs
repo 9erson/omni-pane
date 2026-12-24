@@ -5,12 +5,13 @@
 //! descriptor's typed icons and actions into their own widget/command
 //! vocabulary; the descriptor itself never touches GPUI.
 
-/// The four multi-view file formats that own a contextual toolbar.
+/// The multi-view file formats that own a contextual toolbar.
 /// Single-view tabs (images, PDFs, plain editors, directories, terminals,
 /// browsers, large files, JSON tree) have no descriptor at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarViewKind {
     Markdown,
+    Html,
     Word,
     Spreadsheet,
     Audio,
@@ -31,6 +32,11 @@ pub enum ToolbarAction {
     /// Toggle Split-mode heading tracking between source and preview.
     MarkdownToggleFollow,
     JsonSource,
+    /// Show the rendered HTML page.
+    HtmlPreview,
+    /// Edit HTML source in place (same tab/buffer identity).
+    HtmlEdit,
+    HtmlSplit,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
     /// Toggle spreadsheet view/edit.
@@ -116,12 +122,14 @@ pub struct MarkdownToolbarState {
 }
 
 impl TabToolbar {
-    pub fn markdown_mode(mut self, preview: bool, split: bool) -> Self {
-        if let Some(views) = self
-            .views
-            .as_mut()
-            .filter(|v| v.len() == 3 && v[2].action == ToolbarAction::MarkdownSplit)
-        {
+    pub fn view_mode(mut self, preview: bool, split: bool) -> Self {
+        if let Some(views) = self.views.as_mut().filter(|v| {
+            v.len() == 3
+                && matches!(
+                    v[2].action,
+                    ToolbarAction::MarkdownSplit | ToolbarAction::HtmlSplit
+                )
+        }) {
             views[0].active = preview;
             views[1].active = !preview && !split;
             views[2].active = split;
@@ -221,6 +229,13 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             ToolbarIcon::Pencil,
             ToolbarAction::MarkdownEdit,
         ),
+        ToolbarViewKind::Html => (
+            "Preview",
+            ToolbarIcon::Eye,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::HtmlEdit,
+        ),
         ToolbarViewKind::Word => (
             "Preview",
             ToolbarIcon::Eye,
@@ -243,11 +258,15 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             ToolbarAction::AudioToggleEdit,
         ),
     };
-    // Markdown's preview side is its own workspace command, not a toggle.
-    let view_action = if kind == ToolbarViewKind::Markdown {
-        ToolbarAction::MarkdownPreview
-    } else {
-        toggle
+    // Markdown's and HTML's preview side is its own workspace command, not a
+    // toggle; both also offer a Split segment.
+    let (view_action, split) = match kind {
+        ToolbarViewKind::Markdown => (
+            ToolbarAction::MarkdownPreview,
+            Some(ToolbarAction::MarkdownSplit),
+        ),
+        ToolbarViewKind::Html => (ToolbarAction::HtmlPreview, Some(ToolbarAction::HtmlSplit)),
+        _ => (toggle, None),
     };
     let mut views = vec![
         ViewOption {
@@ -263,11 +282,11 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             active: edit_mode,
         },
     ];
-    if kind == ToolbarViewKind::Markdown {
+    if let Some(action) = split {
         views.push(ViewOption {
             label: "Split",
             icon: ToolbarIcon::FileText,
-            action: ToolbarAction::MarkdownSplit,
+            action,
             active: false,
         });
     }
@@ -397,7 +416,7 @@ mod tests {
     #[test]
     fn markdown_controls_add_outline_and_split_follow_to_toolbar() {
         let bare = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
-            .markdown_mode(true, false)
+            .view_mode(true, false)
             .markdown_controls(MarkdownToolbarState {
                 has_outline: false,
                 outline_open: false,
@@ -407,7 +426,7 @@ mod tests {
         assert!(bare.left_buttons().is_empty());
 
         let preview = build_tab_toolbar(ToolbarViewKind::Markdown, false, false)
-            .markdown_mode(true, false)
+            .view_mode(true, false)
             .markdown_controls(MarkdownToolbarState {
                 has_outline: true,
                 outline_open: false,
@@ -422,7 +441,7 @@ mod tests {
         assert_eq!(preview.left_buttons()[0].label, "Outline");
 
         let split = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
-            .markdown_mode(false, true)
+            .view_mode(false, true)
             .markdown_controls(MarkdownToolbarState {
                 has_outline: true,
                 outline_open: true,
@@ -435,7 +454,7 @@ mod tests {
         assert_eq!(split.left_buttons()[2].label, "Unlink");
 
         let unlinked = build_tab_toolbar(ToolbarViewKind::Markdown, true, false)
-            .markdown_mode(false, true)
+            .view_mode(false, true)
             .markdown_controls(MarkdownToolbarState {
                 has_outline: false,
                 outline_open: false,

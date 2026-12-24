@@ -80,6 +80,9 @@ pub(crate) enum CommandScope {
     PythonEditor,
     Markdown,
     MarkdownSource,
+    /// HTML mode and source verbs: editor documents whose path-derived
+    /// language is HTML.
+    HtmlEditor,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
     /// Creation and Paste verbs (#494): a Files surface is present (visible
@@ -1323,6 +1326,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::MarkdownSource,
     ),
     spec(
+        "Preview HTML",
+        Command::PreviewHtml,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Edit HTML Source",
+        Command::EditHtmlSource,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
+        "Split HTML Source and Preview",
+        Command::SplitHtml,
+        CommandScope::HtmlEditor,
+    ),
+    spec(
         "Run Python Script",
         Command::RunPythonScript,
         CommandScope::PythonEditor,
@@ -1932,6 +1950,7 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                     | CommandScope::PythonEditor
                     | CommandScope::MarkdownSource
                     | CommandScope::Markdown
+                    | CommandScope::HtmlEditor
                     | CommandScope::Viewer(_)
             )
     })
@@ -2004,6 +2023,9 @@ pub(crate) fn scope_applies(
             is_editor
                 && active_path
                     .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
+        }
+        CommandScope::HtmlEditor => {
+            is_editor && active_path.is_some_and(omni_core::viewer::is_html_path)
         }
         CommandScope::PythonEditor => {
             is_editor

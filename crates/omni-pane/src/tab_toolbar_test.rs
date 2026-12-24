@@ -688,3 +688,74 @@ fn json_rewrite_protects_duplicate_keys(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui::test]
+fn html_opens_as_an_editor_document_in_preview_with_views(cx: &mut TestAppContext) {
+    let (window, path, workspace) = workspace_window(cx, "page.html", |p| {
+        std::fs::write(p, "<h1>Saved</h1>").unwrap()
+    });
+    let (tab, doc, input) = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let tab = ws.state.current();
+                let omni_core::Resource::Editor(doc) = ws.state.tabs()[&tab].resource else {
+                    panic!("HTML materializes as an editor document")
+                };
+                assert!(ws.preview_only(tab), "opens rendered");
+                assert!(ws.rewrite_editor_buffer(doc, "<h1>Draft</h1>".to_owned(), w, cx));
+                (tab, doc, ws.views[&tab].as_editor().unwrap().entity_id())
+            })
+        })
+        .unwrap();
+    for (command, segment) in [
+        (Command::PreviewHtml, 0),
+        (Command::SplitHtml, 2),
+        (Command::EditHtmlSource, 1),
+    ] {
+        run(cx, &window, &workspace, command);
+        cx.update(|cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.state.current(), tab);
+            assert_eq!(ws.views[&tab].as_editor().unwrap().entity_id(), input);
+            let toolbar = ws.tab_toolbar_descriptor(tab, cx).unwrap();
+            let views = toolbar.views().unwrap();
+            assert_eq!(
+                views.iter().map(|v| v.label).collect::<Vec<_>>(),
+                ["Preview", "Edit", "Split"]
+            );
+            assert!(views[segment].active, "{command:?}");
+        });
+    }
+    run(cx, &window, &workspace, Command::Save);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "<h1>Draft</h1>");
+    assert!(!cx.update(|cx| workspace.read(cx).dirty(tab, cx)));
+    assert_eq!(
+        cx.update(|cx| workspace.read(cx).state.tabs()[&tab].resource.clone()),
+        omni_core::Resource::Editor(doc)
+    );
+}
+
+#[gpui::test]
+fn html_commands_follow_the_path_derived_language(cx: &mut TestAppContext) {
+    let (_window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
+        std::fs::write(p, "<h1>x</h1>").unwrap()
+    });
+    cx.update(|cx| {
+        let ws = workspace.read(cx);
+        let tab = ws.state.tab(ws.state.current());
+        let applies = |path: &str| {
+            crate::command_registry::command_applies(
+                tab,
+                None,
+                None,
+                Some(std::path::Path::new(path)),
+                false,
+                &[],
+                &Command::PreviewHtml,
+            )
+        };
+        assert!(applies("a.html") && applies("a.HTM") && applies("a.xhtml"));
+        assert!(!applies("plain.txt") && !applies("a.md"));
+        assert!(ws.tab_toolbar_descriptor(ws.state.current(), cx).is_none());
+    });
+}

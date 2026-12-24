@@ -2652,6 +2652,7 @@ mod pin_promote_tests {
             ViewerKind::Audio,
             ViewerKind::Doc,
             ViewerKind::Markdown,
+            ViewerKind::Html,
             ViewerKind::Json,
             ViewerKind::Epub,
         ] {

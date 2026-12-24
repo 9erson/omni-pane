@@ -52,6 +52,12 @@ pub const LANGUAGES: &[Language] = &[
         enter_intercepted: false,
     },
     Language {
+        id: "html",
+        extensions: &["html", "htm", "xhtml"],
+        completions: false,
+        enter_intercepted: false,
+    },
+    Language {
         id: "bash",
         extensions: &["sh"],
         completions: false,
@@ -125,6 +131,19 @@ mod tests {
         assert_eq!(extension_language("MD"), "markdown");
         assert_eq!(extension_language("Markdown"), "markdown");
         assert_eq!(extension_language("sh"), "bash");
+        for ext in ["html", "htm", "xhtml", "HTML", "Htm", "XHtml"] {
+            assert_eq!(extension_language(ext), "html", "{ext}");
+        }
+    }
+
+    #[test]
+    fn html_derives_from_the_path_case_insensitively() {
+        for path in ["a.html", "a.HTM", "/x/y.XHTML"] {
+            assert_eq!(current_language(Some(Path::new(path))), "html", "{path}");
+        }
+        assert_eq!(current_language(Some(Path::new("a.html.txt"))), "txt");
+        let html = language_by_id("html").unwrap();
+        assert!(!html.completions && !html.enter_intercepted);
     }
 
     #[test]

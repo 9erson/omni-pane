@@ -198,6 +198,9 @@ pub(super) enum Command {
     EditMarkdownSource,
     PreviewMarkdown,
     SplitMarkdown,
+    PreviewHtml,
+    EditHtmlSource,
+    SplitHtml,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -1658,6 +1661,9 @@ impl Workspace {
             Command::EditMarkdownSource
             | Command::PreviewMarkdown
             | Command::SplitMarkdown
+            | Command::PreviewHtml
+            | Command::EditHtmlSource
+            | Command::SplitHtml
             | Command::EditJsonSource
             | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
