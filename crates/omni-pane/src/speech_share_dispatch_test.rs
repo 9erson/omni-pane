@@ -497,6 +497,80 @@ fn share_is_a_quiet_no_op_on_a_pathless_unsaved_tab(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn share_excludes_unsaved_clipboard_import_tabs(cx: &mut TestAppContext) {
+    share_fixture::reset();
+    let dir = std::env::temp_dir().join(format!("omni-464-import-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = dir.join("seed.txt");
+    std::fs::write(&open, "seed").unwrap();
+    let harness = harness(cx, open.as_path());
+
+    crate::clipboard_import::pasteboard_fixture(vec![(
+        "public.png".to_owned(),
+        b"\x89PNG\r\n\x1a\npixels".to_vec(),
+    )]);
+    dispatch(&harness, cx, Command::NewFromClipboard);
+    let staged = harness.workspace.read_with(cx, |ws, _| {
+        let id = ws.state.current();
+        assert!(ws.is_import(id), "clipboard tab is an unsaved import");
+        assert!(
+            ws.copyable_active_path(id).is_none(),
+            "unsaved import has no shareable path"
+        );
+        ws.path(id).cloned().expect("staged path")
+    });
+
+    dispatch(&harness, cx, Command::Share);
+
+    assert!(
+        share_fixture::shared().is_empty(),
+        "Share must not hand a staged clipboard import to the system picker"
+    );
+    omni_core::clipboard_import::remove_staged(&staged);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn speaking_a_pdf_tab_prefers_the_active_selection(cx: &mut TestAppContext) {
+    speech_fixture::reset();
+    crate::speech::pdf_fixture::reset();
+    crate::speech::pdf_fixture::respond(0, "whole page text");
+    let dir = std::env::temp_dir().join(format!("omni-464-pdf-sel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = dir.join("book.pdf");
+    std::fs::write(&open, build_searchable_test_pdf(&["whole page text"])).unwrap();
+    let harness = harness(cx, open.as_path());
+
+    harness
+        .window
+        .update(cx, |_, _, cx| {
+            harness.workspace.update(cx, |ws, cx| {
+                let id = ws.state.current();
+                let Some(crate::tab_view::TabView::Pdf(pdf)) = ws.views.get(&id) else {
+                    panic!("expected pdf view");
+                };
+                pdf.update(cx, |pdf, _| {
+                    pdf.seed_selection_for_test(0, "Hello world", 0.05, 0.45);
+                });
+            });
+        })
+        .unwrap();
+
+    dispatch(&harness, cx, Command::Speak);
+
+    assert!(
+        crate::speech::pdf_fixture::calls().is_empty(),
+        "active selection speaks directly without extracting the whole page"
+    );
+    let utterances = speech_fixture::utterances();
+    assert_eq!(utterances.len(), 1);
+    assert_eq!(utterances[0].text, "Hello");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Minimal well-formed PDF with one text run per page (the pdf.rs fixture
 /// shape), parsed by PDFKit in the deferred extraction path.
 fn build_searchable_test_pdf(page_texts: &[&str]) -> Vec<u8> {

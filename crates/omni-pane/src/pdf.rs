@@ -5903,6 +5903,43 @@ impl PdfView {
         self.text_cache.get((page, 0))
     }
 
+    /// The active drag text selection in reading order, if any (#464).
+    /// Protected PDFs expose no selectable text.
+    pub(crate) fn selection_text(&mut self) -> Option<String> {
+        if self.info.protected {
+            return None;
+        }
+        let page = self.selection_page?;
+        let selection = self.selection_model.selection()?;
+        let layout = self.selection_layout(page)?;
+        let text = omni_core::pdf_selection::selection_text(layout, selection);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_selection_for_test(
+        &mut self,
+        page: u32,
+        text: &str,
+        start_x: f32,
+        end_x: f32,
+    ) {
+        use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+        let mut layout = PageTextLayout::default();
+        for (i, ch) in text.chars().enumerate() {
+            layout.text.push(ch);
+            layout.chars.push(CharBox {
+                index: i,
+                rect: SelectionRect::new(i as f32 * 0.1, 0.5, 0.1, 0.05),
+                line: 0,
+            });
+        }
+        self.text_cache.insert((page, 0), 100, 10, layout.clone());
+        self.selection_page = Some(page);
+        self.selection_model.begin(&layout, start_x, 0.5);
+        self.selection_model.extend(&layout, end_x, 0.5);
+    }
+
     /// Copy the drag text selection to the clipboard in reading order
     /// (issue #350). A missing selection, missing text layout, or empty
     /// selection string is a silent no-op; a successful copy shows no toast
@@ -5913,19 +5950,9 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(page) = self.selection_page else {
+        let Some(text) = self.selection_text() else {
             return;
         };
-        let Some(selection) = self.selection_model.selection() else {
-            return;
-        };
-        let Some(layout) = self.selection_layout(page) else {
-            return;
-        };
-        let text = omni_core::pdf_selection::selection_text(layout, selection);
-        if text.is_empty() {
-            return;
-        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 

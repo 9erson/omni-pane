@@ -2430,9 +2430,15 @@ impl Workspace {
             }
             Resource::Media { path, state } => {
                 if let MediaState::Pdf { page, .. } = state {
-                    // PDFKit extraction runs deferred on the main thread
-                    // (the print bridge's loader); the session records the
-                    // speaking tab so a close in the interim stops cleanly.
+                    if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current)
+                        && let Some(selected) = view.update(cx, |view, _| view.selection_text())
+                        && let Some(text) = omni_core::speech::speech_text(Some(&selected), "")
+                    {
+                        crate::speech::start_speaking(current, &text);
+                        return;
+                    }
+                    // No active selection: fall back to the active page via
+                    // PDFKit extraction deferred on the main thread.
                     let path = path.clone();
                     let page = *page;
                     cx.spawn_in(w, async move |weak, cx| {

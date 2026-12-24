@@ -73,11 +73,37 @@ pub(crate) fn clipboard_media() -> Option<(MediaFlavor, Vec<u8>)> {
     None
 }
 
-/// Whether the clipboard offers importable media: the palette gate and the
-/// File menu read this so the command is honestly absent when the
-/// clipboard holds no compatible image or PDF.
+/// Read only the pasteboard's advertised flavor names without copying any
+/// payload bytes (palette opening and menu refresh call this frequently).
+fn pasteboard_types() -> Vec<String> {
+    #[cfg(test)]
+    {
+        return FIXTURE.with_borrow(|slot| {
+            slot.as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|(flavor, _)| flavor.clone())
+                .collect()
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+        pasteboard
+            .types()
+            .map(|types| types.to_vec().into_iter().map(|t| t.to_string()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Whether the clipboard advertises importable media: the palette gate and
+/// the File menu read `types()` only so they never trigger a full pasteboard
+/// payload copy. Payload validation still runs inside [`clipboard_media`] when
+/// the command executes.
 pub(crate) fn clipboard_has_media() -> bool {
-    clipboard_media().is_some()
+    let types = pasteboard_types();
+    let flavors: Vec<&str> = types.iter().map(String::as_str).collect();
+    !clipboard_import::offered(&flavors).is_empty()
 }
 
 #[cfg(test)]
@@ -152,12 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn all_flavors_advertised_but_all_payloads_corrupted_is_no_media() {
+    fn gate_checks_advertised_types_without_reading_payloads() {
         clear_fixture();
         pasteboard_fixture(vec![
             ("public.png".to_owned(), b"junk".to_vec()),
             ("com.adobe.pdf".to_owned(), b"junk".to_vec()),
         ]);
-        assert!(!clipboard_has_media());
+        assert!(clipboard_has_media());
+        assert!(clipboard_media().is_none());
     }
 }

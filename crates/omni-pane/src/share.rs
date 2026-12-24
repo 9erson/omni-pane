@@ -68,6 +68,43 @@ fn share_files_deferred<E: 'static>(
     .detach();
 }
 
+/// Build an `NSSharingServicePicker` over `files` using `alloc` +
+/// `initWithItems:` (AppKit has no `pickerWithItems:` class factory method).
+/// Returns `None` if any path cannot form a file URL or initialization fails.
+#[cfg(target_os = "macos")]
+fn build_picker(files: &[PathBuf]) -> Option<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSArray, NSURL};
+
+    let urls = files
+        .iter()
+        .map(NSURL::from_file_path)
+        .collect::<Option<Vec<_>>>()?;
+    let items = NSArray::from_retained_slice(&urls);
+    // SAFETY: `alloc` returns a `+1` uninitialized instance and
+    // `initWithItems:` consumes it and returns a `+1` initialized picker (or
+    // nil on failure).
+    unsafe {
+        let allocated: *mut AnyObject = msg_send![class!(NSSharingServicePicker), alloc];
+        if allocated.is_null() {
+            return None;
+        }
+        let initialized: *mut AnyObject = msg_send![allocated, initWithItems: &*items];
+        Retained::from_raw(initialized)
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+thread_local! {
+    // AppKit does not retain the picker while its popover tracks, so keep the
+    // most recently presented picker alive until the next share replaces it.
+    static ACTIVE_PICKER: std::cell::RefCell<
+        Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 /// Build and present the picker over the file URLs. A missing class or
 /// non-representable path is a quiet no-op (the system picker owns any
 /// user-visible failure from there on).
@@ -76,31 +113,18 @@ unsafe fn present_picker_main_thread(
     files: &[PathBuf],
     window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
 ) {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSArray, NSURL};
+    use objc2::msg_send;
 
-    // SAFETY: `pickerWithItems:` is a plain factory selector with a `+0`
-    // autoreleased return; the items are local file URLs.
-    let Some(urls) = files
-        .iter()
-        .map(NSURL::from_file_path)
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(picker) = build_picker(files) else {
         return;
     };
-    let items = NSArray::from_retained_slice(&urls);
-    let picker_ptr: *mut AnyObject =
-        unsafe { msg_send![class!(NSSharingServicePicker), pickerWithItems: &*items] };
-    // SAFETY: caller guarantees a `+0` autoreleased return.
-    let Some(picker) = (unsafe { Retained::retain_autoreleased(picker_ptr) }) else {
-        return;
-    };
-
     let Some(content) = window.contentView() else {
         return;
     };
+    // Retain before presenting so the picker cannot be deallocated mid-show.
+    ACTIVE_PICKER.with_borrow_mut(|slot| {
+        *slot = Some(picker.clone());
+    });
     // Anchor over the whole content view: the picker popover clamps itself
     // on screen and follows the window, and no trigger geometry is needed.
     unsafe {
@@ -136,8 +160,15 @@ pub(crate) mod fixture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn picker_init(_mtm: objc2::MainThreadMarker) {
+        let picker = build_picker(&[PathBuf::from("/tmp/omni-share-init.txt")])
+            .expect("NSSharingServicePicker initializes via alloc + initWithItems:");
+        let _ = picker;
+    }
 
     #[test]
     fn the_fixture_records_each_dispatch_handoff() {
@@ -147,5 +178,11 @@ mod tests {
         let shared = fixture::shared();
         assert_eq!(shared.len(), 2);
         assert_eq!(shared[1].len(), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sharing_service_picker_initializes_on_main_thread() {
+        crate::main_thread_test::on_main_thread("share_picker_init");
     }
 }

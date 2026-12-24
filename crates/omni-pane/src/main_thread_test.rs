@@ -16,6 +16,7 @@ const BODIES: &[(&str, Body)] = &[
     ("print_paper", crate::print::tests::print_paper),
     ("print_accessory", crate::print::tests::print_accessory),
     ("print_unreadable", crate::print::tests::print_unreadable),
+    ("share_picker_init", crate::share::tests::picker_init),
 ];
 
 /// Run the body listed as `name` in a child process and pass its verdict on.
