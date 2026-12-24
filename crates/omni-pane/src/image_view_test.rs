@@ -2093,3 +2093,104 @@ fn a_save_of_an_assigned_fixture_embeds_the_profile(cx: &mut TestAppContext) {
     let (name, _) = omni_core::image_color::png_extract_icc(&retagged).unwrap();
     assert_eq!(name, "sRGB");
 }
+
+// --- #422 review defects: orientation bookkeeping and multi-page TIFF saves ---
+
+/// A JPEG carrying EXIF Orientation 6 (pixels must rotate 90° CW to show
+/// upright), built by splicing a minimal APP1 EXIF segment after the SOI.
+/// Named `.jpe` so the file routes through the ImageIO decode seam, whose
+/// probe reports stored dimensions while its decode bakes orientation in.
+fn oriented_jpe(path: &Path, width: u32, height: u32) {
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        width,
+        height,
+        image::Rgba([10, 60, 130, 255]),
+    ))
+    .to_rgb8()
+    .write_to(
+        &mut std::io::Cursor::new(&mut jpeg),
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"MM\x00\x2a"); // big-endian TIFF header
+    tiff.extend_from_slice(&8u32.to_be_bytes()); // IFD0 offset
+    tiff.extend_from_slice(&1u16.to_be_bytes()); // one entry
+    tiff.extend_from_slice(&0x0112u16.to_be_bytes()); // Orientation tag
+    tiff.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+    tiff.extend_from_slice(&1u32.to_be_bytes()); // count
+    tiff.extend_from_slice(&[0, 6, 0, 0]); // value 6
+    tiff.extend_from_slice(&0u32.to_be_bytes()); // next IFD
+    let mut app1 = b"Exif\x00\x00".to_vec();
+    app1.extend_from_slice(&tiff);
+    let mut spliced = jpeg[..2].to_vec(); // SOI
+    spliced.extend_from_slice(&[0xFF, 0xE1]);
+    spliced.extend_from_slice(&((app1.len() as u16 + 2).to_be_bytes()));
+    spliced.extend_from_slice(&app1);
+    spliced.extend_from_slice(&jpeg[2..]);
+    std::fs::write(path, spliced).unwrap();
+}
+
+#[gpui::test]
+fn large_oriented_image_reports_upright_dimensions(cx: &mut TestAppContext) {
+    let h = harness(cx, "oriented-large", "photo.jpe", |dir| {
+        // One side exceeds the 8192-px large-file threshold.
+        oriented_jpe(&dir.join("photo.jpe"), 8200, 40);
+    });
+    let view = h.view(cx);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shown_size()),
+        Some((40, 8200)),
+        "an orientation-6 source reports upright dimensions at any size"
+    );
+}
+
+#[gpui::test]
+fn multipage_tiff_save_copy_exports_the_view_and_save_still_refuses(cx: &mut TestAppContext) {
+    use ImageViewCommand::*;
+    let h = harness(cx, "tiff-copy", "scan.tiff", |dir| {
+        std::fs::write(
+            dir.join("scan.tiff"),
+            include_bytes!("../../omni-core/tests/fixtures/pages.tiff"),
+        )
+        .unwrap();
+    });
+    let original = std::fs::read(h.dir.join("scan.tiff")).unwrap();
+    assert!(
+        h.palette(cx).iter().any(|row| row == "Save Image Copy"),
+        "Save Image Copy is offered on a multi-page TIFF"
+    );
+
+    // Rotate page 2 of 2 and write the edited current view as a sibling.
+    h.run(cx, SelectRepresentation(1));
+    h.run(cx, RotateViewCw);
+    h.run(cx, SaveCopy);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("scan-edited.tiff")).unwrap(),
+        (30, 12),
+        "the sibling carries the rotated current page"
+    );
+    assert_eq!(
+        std::fs::read(h.dir.join("scan.tiff")).unwrap(),
+        original,
+        "the source stays byte-identical"
+    );
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+
+    // Page export folds the view's edits in, matching frame export.
+    h.run(cx, ExportCurrentPage);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("scan-page-2.png")).unwrap(),
+        (30, 12),
+        "the exported page reflects the rotation"
+    );
+
+    // In-place Save still refuses, and the pointer is now honest.
+    h.run(cx, SaveEdits);
+    assert_eq!(std::fs::read(h.dir.join("scan.tiff")).unwrap(), original);
+    let notice = cx.update(|cx| view.read(cx).edit_notice_text().unwrap());
+    assert!(notice.contains("Save Image Copy"), "{}", notice);
+}

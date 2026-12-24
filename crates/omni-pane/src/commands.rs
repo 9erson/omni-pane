@@ -2369,6 +2369,9 @@ impl Workspace {
                             let Some((path, page)) = view.read(cx).tiff_selection() else {
                                 return;
                             };
+                            // The page export shows the view's edits, matching
+                            // the animation frame export.
+                            let edits = view.read(cx).session_edits();
                             let current =
                                 (image_cmd == ImageViewCommand::ExportCurrentPage).then_some(page);
                             let directory = path
@@ -2382,7 +2385,7 @@ impl Workspace {
                                 cx,
                                 move || {
                                     let paths = omni_core::media_transforms::export_tiff_pages(
-                                        &path, current,
+                                        &path, current, &edits,
                                     )?;
                                     Ok(if paths.len() == 1 {
                                         format!("Wrote {}", paths[0].display())

@@ -910,6 +910,17 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             probe_native_image_info(path)
         };
         let native_alpha = native_info.as_ref().and_then(|i| i.has_alpha) == Some(true);
+        // The seam's probe reports the stored container dimensions, while
+        // its decode bakes EXIF orientation into upright pixels — so the
+        // reported canvas must swap for sideways orientations at every size,
+        // or the raster paints stretched into a wrongly-shaped rect.
+        let upright = |dimensions: (u32, u32)| {
+            if exif.orientation >= 5 {
+                (dimensions.1, dimensions.0)
+            } else {
+                dimensions
+            }
+        };
         let result = if representations.is_empty() {
             let is_large = native_info
                 .as_ref()
@@ -919,7 +930,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 let rgba = decoded.into_rgba8();
                 let dimensions = native_info
                     .as_ref()
-                    .map(|i| (i.width, i.height))
+                    .map(|i| upright((i.width, i.height)))
                     .unwrap_or_else(|| rgba.dimensions());
                 ProbedImage::NativeDecoded {
                     dimensions,
@@ -939,7 +950,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 // keep the bounded raster; everything else reports the
                 // decoded pixels, which are the truth for that slot.
                 let dimensions = if is_large {
-                    (rep.width, rep.height)
+                    upright((rep.width, rep.height))
                 } else {
                     rgba.dimensions()
                 };
@@ -2580,7 +2591,9 @@ impl ImageView {
 
     /// Save Copy (#447): the session's pixels into a never-overwriting
     /// `-edited` sibling in the source's own format. The original file and
-    /// the session's dirty state stay untouched.
+    /// the session's dirty state stay untouched. A multi-page TIFF copies
+    /// the edited current page as a single-image sibling — the honest
+    /// escape hatch its in-place save points at.
     pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         if !self.edits.is_dirty() && self.keywords.draft.is_dirty() {
             return self.save_keywords_copy(cx);
@@ -2614,8 +2627,19 @@ impl ImageView {
         cx.notify();
         let path = self.path.clone();
         let edits = self.edits.clone();
+        // A multi-page TIFF's session edits belong to the page on screen, so
+        // the copy carries that one page's edited pixels — the same "shown
+        // view, source untouched" semantics as an animation frame copy.
+        let page_slot = self
+            .is_multipage_tiff()
+            .then(|| self.representations[self.selected_rep].slot);
         let work = cx.background_executor().spawn(async move {
-            let source = omni_core::media_transforms::decode_upright(&path)?;
+            let source = match page_slot {
+                Some(slot) => {
+                    decode_representation(&path, slot, None).map(DynamicImage::into_rgba8)?
+                }
+                None => omni_core::media_transforms::decode_upright(&path)?,
+            };
             let edited = edits.apply_to_pixels(source, 1.0);
             omni_core::media_transforms::export_rgba(edited, &destination)?;
             if !words.is_empty() {
@@ -2858,6 +2882,15 @@ impl ImageView {
             self.representations[selected].width,
             self.representations[selected].height,
         );
+        // The seam decodes upright pixels, so oversized representations
+        // report their dimensions swapped for sideways orientations, like
+        // the probe (TIFF documents carry no orientation and swap nothing).
+        let sideways = !self.is_multipage_tiff() && self.exif.orientation >= 5;
+        let rep_dims = if sideways {
+            (rep_dims.1, rep_dims.0)
+        } else {
+            rep_dims
+        };
         self.selected_rep = selected;
         if self.is_multipage_tiff() {
             self.resize_debounce = None;

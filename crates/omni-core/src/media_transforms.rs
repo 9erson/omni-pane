@@ -298,8 +298,13 @@ pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf>
 }
 
 /// Extract one zero-based TIFF page or the whole document, one full-size
-/// raster at a time. Re-probe before writing in case the file changed.
-pub fn export_tiff_pages(path: &Path, current: Option<usize>) -> Result<Vec<PathBuf>, String> {
+/// raster at a time, as shown through the view's `edits` (matching the
+/// animation frame export). Re-probe before writing in case the file changed.
+pub fn export_tiff_pages(
+    path: &Path,
+    current: Option<usize>,
+    edits: &crate::image_edit::ImageEdits,
+) -> Result<Vec<PathBuf>, String> {
     if crate::viewer::detect_image_format(path) != Some("TIFF") {
         return Err("Expected a TIFF document".into());
     }
@@ -323,8 +328,9 @@ pub fn export_tiff_pages(path: &Path, current: Option<usize>) -> Result<Vec<Path
             ));
         }
         let pixels = decode_native_image_frame(path, index, None)?;
+        let pixels = edits.apply_to_pixels(pixels.into_rgba8(), 1.0);
         let output = avoid_collision(parent, format!("{stem}-page-{}.png", index + 1), path);
-        write_png_exclusive(pixels.into_rgba8(), &output)?;
+        write_png_exclusive(pixels, &output)?;
         outputs.push(output);
     }
     Ok(outputs)
@@ -2482,7 +2488,7 @@ fn tiff_extraction_keeps_source_and_existing_siblings() {
     std::fs::write(&path, source).unwrap();
     let existing = dir.path().join("scan-page-2.png");
     std::fs::write(&existing, b"keep").unwrap();
-    let current = export_tiff_pages(&path, Some(1)).unwrap();
+    let current = export_tiff_pages(&path, Some(1), &Default::default()).unwrap();
     assert_eq!(current, [dir.path().join("scan-page-2-1.png")]);
     assert_eq!(
         image::open(&current[0])
@@ -2492,7 +2498,7 @@ fn tiff_extraction_keeps_source_and_existing_siblings() {
             .0,
         [0, 0, 255]
     );
-    let all = export_tiff_pages(&path, None).unwrap();
+    let all = export_tiff_pages(&path, None, &Default::default()).unwrap();
     assert_eq!(
         all,
         [
@@ -2502,7 +2508,7 @@ fn tiff_extraction_keeps_source_and_existing_siblings() {
     );
     assert_eq!(image::image_dimensions(&all[0]).unwrap(), (36, 24));
     assert_eq!(image::image_dimensions(&all[1]).unwrap(), (12, 30));
-    assert!(export_tiff_pages(&path, Some(2)).is_err());
+    assert!(export_tiff_pages(&path, Some(2), &Default::default()).is_err());
     assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
     assert_eq!(std::fs::read(&path).unwrap(), source);
 }

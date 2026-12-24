@@ -240,9 +240,6 @@ impl ImageViewCommand {
                     | Self::SoftProofProfile
                     | Self::ToggleSoftProof
                     | Self::CommitProfile { .. }
-                    // Save Copy decodes upright pixels and writes one frame;
-                    // a multi-page container would silently flatten.
-                    | Self::SaveCopy
             )
     }
 
