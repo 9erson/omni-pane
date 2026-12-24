@@ -130,6 +130,9 @@ mod sidebar_open_test;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;
+mod tab_capabilities;
+#[cfg(test)]
+mod tab_capabilities_test;
 #[cfg(test)]
 mod tab_dispatch_test;
 #[cfg(test)]
@@ -230,6 +233,9 @@ struct Workspace {
     /// resolves the Explorer-focused selection after focus moves to the
     /// palette input. Cleared whenever the overlay dismisses.
     palette_files_focus: Option<Entity<Files>>,
+    /// What held keyboard focus when the palette opened, so palette Undo /
+    /// Redo forward to it like ⌘Z / ⌘⇧Z would (#500).
+    palette_prior_focus: Option<gpui::FocusHandle>,
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,

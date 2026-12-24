@@ -1,3 +1,4 @@
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::{
     Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
     epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
@@ -5,13 +6,10 @@ use crate::{
     viewer_commands::ViewerCommand, xlsx::SheetView,
 };
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Window, div,
-    prelude::*,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, Window, div, prelude::*,
 };
-use gpui_component::{
-    IconName,
-    input::{Input, InputState},
-};
+use gpui_component::{IconName, input::InputState};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use std::{path::PathBuf, sync::Arc};
 
@@ -233,9 +231,72 @@ impl InspectorPreview {
     }
 }
 
-/// Exhaustive closed enum owning every tab view kind, its construction helpers,
-/// live-resource projection, metadata, rendering, rename propagation, and
-/// viewer command dispatch.
+/// A tab whose content could not be loaded; carries the message it shows.
+pub(super) struct ErrorTab(pub(super) String);
+
+impl TabCapabilities for ErrorTab {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, _: &gpui::App) -> TabSummary {
+        TabSummary::Error
+    }
+
+    fn inspector_metadata(&self, _: &gpui::App) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        Some(self.0.clone())
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, _: &gpui::App) -> Option<omni_core::Resource> {
+        None
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, _: &gpui::App) -> Option<gpui::FocusHandle> {
+        None
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        div().p_4().child(self.0.clone()).into_any_element()
+    }
+}
+
+/// Exhaustive closed enum owning every tab view kind and its construction
+/// helpers. Questions about a tab delegate through [`TabView::capabilities`]
+/// to the view that owns the answer.
 pub(super) enum TabView {
     Large(Entity<LargeFile>),
     Image(Entity<ImageView>),
@@ -251,7 +312,7 @@ pub(super) enum TabView {
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
     Browser(Entity<Browser>),
-    Error(String),
+    Error(ErrorTab),
 }
 
 /// The command dispatcher every viewer surface holds (context menus, HUD
@@ -456,203 +517,114 @@ impl TabView {
         }
     }
 
-    // --- Exhaustive operations across all 13 variants ---
+    // --- Capability queries, answered by the active view ---
 
-    /// Project the live view's current resource (unflushed terminal cwd,
-    /// browser url, directory path, or viewer zoom/page/sheet/audio state).
-    pub(super) fn live_resource(&self, cx: &App) -> Option<Resource> {
+    /// The one variant-to-view delegation point: every capability query goes
+    /// through here, so a new kind adds a single arm.
+    pub(super) fn capabilities(&self) -> &dyn TabCapabilities {
         match self {
-            Self::Terminal(t) => Some(Resource::Terminal(t.read(cx).cwd())),
-            Self::Browser(b) => Some(Resource::Browser(b.read(cx).url())),
-            Self::Directory(f) => f.read(cx).directory().map(Resource::Directory),
-            Self::Image(v) => Some(v.read(cx).resource()),
-            Self::Pdf(v) => Some(v.read(cx).resource()),
-            Self::Sheet(v) => Some(v.read(cx).resource()),
-            Self::Audio(v) => Some(v.read(cx).resource()),
-            Self::Doc(v) => Some(v.read(cx).resource()),
-            Self::Markdown(v) => Some(v.read(cx).resource()),
-            Self::JsonTree(v) => Some(v.read(cx).resource()),
-            Self::Video(v) => Some(v.read(cx).resource()),
-            Self::Epub(v) => Some(v.read(cx).resource()),
-            Self::Large(_) | Self::Editor(_) | Self::Error(_) => None,
-        }
-    }
-
-    /// Update the watched path after a rename inside the explorer.
-    pub(super) fn set_path(&self, updated: PathBuf, w: &mut Window, cx: &mut App) {
-        match self {
-            Self::Image(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Pdf(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Sheet(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Audio(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Doc(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Markdown(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::JsonTree(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Video(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Large(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Epub(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.set_path(updated, w, cx));
-            }
-            Self::Directory(view) => {
-                let view = view.clone();
-                view.update(cx, |v, cx| v.navigate(updated, cx));
-            }
-            Self::Editor(_) | Self::Terminal(_) | Self::Browser(_) | Self::Error(_) => {}
-        }
-    }
-
-    pub(super) fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
-        match self {
-            Self::Large(v) => Some(v.focus_handle(cx)),
-            Self::Image(v) => Some(v.focus_handle(cx)),
-            Self::Pdf(v) => Some(v.focus_handle(cx)),
-            Self::Sheet(v) => Some(v.focus_handle(cx)),
-            Self::Audio(v) => Some(v.focus_handle(cx)),
-            Self::Doc(v) => Some(v.focus_handle(cx)),
-            Self::Markdown(v) => Some(v.focus_handle(cx)),
-            Self::JsonTree(v) => Some(v.focus_handle(cx)),
-            Self::Video(v) => Some(v.focus_handle(cx)),
-            Self::Epub(v) => Some(v.focus_handle(cx)),
-            Self::Editor(v) => Some(v.focus_handle(cx)),
-            Self::Directory(v) => Some(v.focus_handle(cx)),
-            Self::Terminal(v) => Some(v.focus_handle(cx)),
-            Self::Browser(v) => Some(v.focus_handle(cx)),
-            Self::Error(_) => None,
-        }
-    }
-
-    pub(super) fn live_title(&self, cx: &App) -> Option<String> {
-        match self {
-            Self::Terminal(t) => Some(t.read(cx).title()),
-            Self::Browser(b) => Some(b.read(cx).title()),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Error(_) => None,
+            Self::Large(view) => view,
+            Self::Image(view) => view,
+            Self::Pdf(view) => view,
+            Self::Sheet(view) => view,
+            Self::Audio(view) => view,
+            Self::Doc(view) => view,
+            Self::Markdown(view) => view,
+            Self::JsonTree(view) => view,
+            Self::Video(view) => view,
+            Self::Epub(view) => view,
+            Self::Editor(view) => view,
+            Self::Directory(view) => view,
+            Self::Terminal(view) => view,
+            Self::Browser(view) => view,
+            Self::Error(view) => view,
         }
     }
 
     pub(super) fn is_dirty(&self, cx: &App) -> bool {
-        match self {
-            Self::Doc(view) => view.read(cx).is_dirty(cx),
-            Self::Sheet(view) => view.read(cx).is_dirty(),
-            Self::Audio(view) => view.read(cx).is_dirty(),
-            // #438: an edited PDF participates in every dirty path —
-            // tab-strip dot, close prompts, preview replacement.
-            Self::Pdf(view) => view.read(cx).is_dirty(),
-            Self::Editor(_)
-            | Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
+        self.capabilities()
+            .edits()
+            .is_some_and(|edits| edits.is_dirty(cx))
     }
 
+    /// Save the view's own edits; `None` when the view never owns any.
     pub(super) fn save_edits(&self, cx: &mut App) -> Option<gpui::Task<Result<(), String>>> {
-        match self {
-            Self::Doc(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Sheet(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Audio(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            // #438: ⌘S and the close prompt's Save route through the same
-            // atomic in-place save the palette command uses.
-            Self::Pdf(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Editor(_)
-            | Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
-        }
+        self.capabilities()
+            .edits()
+            .map(|edits| edits.save_edits(cx))
     }
 
     pub(super) fn is_busy(&self, cx: &App) -> bool {
-        match self {
-            Self::Terminal(t) => t.read(cx).busy(),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
+        self.capabilities().activity(cx) == Activity::Busy
     }
 
     pub(super) fn is_playing(&self, cx: &App) -> bool {
-        match self {
-            Self::Audio(v) => v.read(cx).is_playing(),
-            // #408: the native player is the transport, so liveness is
-            // queried from it directly (rate > 0), audio-viewer parity.
-            Self::Video(v) => v.read(cx).is_playing(),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
+        self.capabilities().activity(cx) == Activity::Playing
+    }
+
+    pub(super) fn is_large(&self) -> bool {
+        self.capabilities().is_oversized()
+    }
+
+    pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
+        self.capabilities().inspector_metadata(cx)
+    }
+
+    pub(super) fn summary(&self, path: Option<&std::path::Path>, cx: &App) -> TabSummary {
+        self.capabilities().summary(path, cx)
+    }
+
+    pub(super) fn inspector_preview(
+        &self,
+        path: Option<&std::path::Path>,
+        cx: &App,
+    ) -> InspectorPreview {
+        self.capabilities().inspector_preview(path, cx)
+    }
+
+    /// The active viewer's zoom verb for a trackpad gesture.
+    pub(super) fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand> {
+        self.capabilities().viewer()?.zoom_command(gesture)
+    }
+
+    pub(super) fn live_resource(&self, cx: &App) -> Option<Resource> {
+        self.capabilities().live_resource(cx)
+    }
+
+    pub(super) fn set_path(&self, updated: PathBuf, w: &mut Window, cx: &mut App) {
+        self.capabilities().set_path(updated, w, cx);
+    }
+
+    pub(super) fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        self.capabilities().focus_target(cx)
+    }
+
+    pub(super) fn live_title(&self, cx: &App) -> Option<String> {
+        self.capabilities().live_title(cx)
+    }
+
+    pub(super) fn toolbar_state(
+        &self,
+        cx: &App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        self.capabilities().toolbar_state(cx)
+    }
+
+    pub(super) fn render(&self) -> AnyElement {
+        self.capabilities().element()
+    }
+
+    /// Dispatch a viewer verb to the active view; `false` when the view does
+    /// not own that verb.
+    pub(super) fn dispatch_viewer_command(
+        &self,
+        cmd: ViewerCommand,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.capabilities()
+            .viewer()
+            .is_some_and(|viewer| viewer.dispatch(cmd, w, cx))
     }
 
     /// The EPUB view, for the live-selection palette gate and tests.
@@ -671,115 +643,8 @@ impl TabView {
         }
     }
 
-    pub(super) fn is_large(&self) -> bool {
-        match self {
-            Self::Large(_) => true,
-            Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
-    }
-
     pub(super) fn tab_icon_override(&self) -> Option<IconName> {
         self.is_large().then_some(IconName::Frame)
-    }
-
-    pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
-        match self {
-            Self::Browser(view) => view.read(cx).metadata(),
-            Self::Terminal(view) => view.read(cx).metadata(),
-            Self::Image(view) => view.read(cx).metadata(),
-            Self::Pdf(view) => view.read(cx).metadata(),
-            Self::Sheet(view) => view.read(cx).metadata(),
-            Self::Audio(view) => view.read(cx).metadata(),
-            Self::Doc(view) => view.read(cx).metadata(),
-            Self::Markdown(view) => view.read(cx).metadata(),
-            Self::JsonTree(view) => view.read(cx).metadata(),
-            Self::Video(view) => view.read(cx).metadata(),
-            Self::Large(view) => view.read(cx).metadata(),
-            Self::Epub(view) => view.read(cx).metadata(cx),
-            Self::Editor(_) | Self::Directory(_) | Self::Error(_) => Vec::new(),
-        }
-    }
-
-    pub(super) fn summary(
-        &self,
-        path: Option<&std::path::Path>,
-        cx: &App,
-    ) -> omni_core::tab_footer::TabSummary {
-        use omni_core::tab_footer::{TabSummary, TextMetrics};
-        match self {
-            Self::Editor(input) => {
-                let text = input.read(cx).value();
-                TabSummary::Editor {
-                    language: crate::editor::language_for_path(path).into_owned(),
-                    metrics: TextMetrics::from_text(text.as_ref()),
-                }
-            }
-            Self::Image(view) => view.read(cx).summary(),
-            Self::Pdf(view) => view.read(cx).summary(),
-            Self::Sheet(view) => view.read(cx).summary(),
-            Self::Audio(view) => view.read(cx).summary(),
-            Self::Doc(view) => view.read(cx).summary(),
-            Self::Markdown(view) => view.read(cx).summary(),
-            Self::JsonTree(view) => view.read(cx).summary(),
-            Self::Video(view) => view.read(cx).summary(),
-            Self::Large(view) => view.read(cx).summary(),
-            Self::Epub(view) => view.read(cx).summary(cx),
-            Self::Directory(view) => {
-                let files = view.read(cx);
-                let dir = files.directory();
-                let name = path
-                    .or(dir.as_deref())
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let (items, hidden) = files.directory_counts();
-                let selected = files.selected_paths();
-                let (selected_count, selected_item) = files.selection_footer(&selected);
-                TabSummary::Directory {
-                    path: dir.map(|p| p.display().to_string()),
-                    name,
-                    items,
-                    hidden,
-                    show_hidden: files.shows_hidden(),
-                    selected_count,
-                    selected_item,
-                }
-            }
-            Self::Terminal(view) => TabSummary::Terminal {
-                cwd: view.read(cx).cwd().display().to_string(),
-            },
-            Self::Browser(view) => TabSummary::Browser {
-                url: view.read(cx).url(),
-            },
-            Self::Error(_) => TabSummary::Error,
-        }
-    }
-
-    pub(super) fn inspector_preview(
-        &self,
-        path: Option<&std::path::Path>,
-        cx: &App,
-    ) -> InspectorPreview {
-        // Image tabs own the safe-vs-unguarded preview decision: a loaded SVG
-        // passes its rasterized image through, anything else falls back to the
-        // path thumbnail or a Card (#378).
-        if let Self::Image(view) = self {
-            return view.read(cx).inspector_preview(path);
-        }
-        InspectorPreview::from_summary(path, &self.summary(path, cx))
     }
 
     pub(super) fn footer_info(
@@ -790,7 +655,6 @@ impl TabView {
         cx: &mut App,
     ) -> omni_core::tab_footer::TabFooterInfo {
         use gpui::EntityInputHandler;
-        use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
         if let (Self::Editor(input), Some(buffer)) = (self, buffer) {
             let (position, selected) = input.update(cx, |input, cx| {
@@ -825,232 +689,11 @@ impl TabView {
 
         let summary = self.summary(path, cx);
         let mut info = TabFooterInfo::from_summary(&summary);
-        let error = match self {
-            Self::Pdf(view) => {
-                let pdf = view.read(cx);
-                if let (
-                    Some(page),
-                    TabSummary::Pdf {
-                        pages: Some(total),
-                        zoom_label,
-                        ..
-                    },
-                ) = (pdf.footer_page(), &summary)
-                {
-                    // #437: the page slot carries the logical label (e.g.
-                    // `iv`) when the document defines /PageLabels.
-                    info.left = format!("Page {page}/{total} · {zoom_label}");
-                }
-                pdf.footer_error()
-            }
-            Self::Sheet(view) => {
-                let sheet = view.read(cx);
-                if let Some(delimiter) = sheet.delimiter_label() {
-                    info.prepend(delimiter);
-                }
-                if let TabSummary::Sheet {
-                    rows: Some(rows), ..
-                } = &summary
-                    && sheet.visible_rows() != *rows as usize
-                {
-                    info.prepend(&format!("{} visible", sheet.visible_rows()));
-                }
-                if let Some(address) = sheet.selection_label() {
-                    info.prepend(&address);
-                }
-                sheet.footer_error()
-            }
-            Self::Audio(view) => {
-                let audio = view.read(cx);
-                if let Some(range) = audio.footer_edit_range() {
-                    info.left = range;
-                } else if let TabSummary::Audio {
-                    duration,
-                    speed_label,
-                    ..
-                } = &summary
-                {
-                    let time = audio.footer_time();
-                    info.left = match duration {
-                        Some(total) => format!("{time} / {total} · {speed_label}"),
-                        None => format!("{time} · {speed_label}"),
-                    };
-                }
-                audio.footer_error()
-            }
-            Self::Large(_) | Self::Epub(_) => {
-                if let TabSummary::LargeFile {
-                    file_type,
-                    file_size,
-                } = &summary
-                {
-                    info.left = file_type.clone();
-                    info.right = format!(
-                        "Read-only · {}",
-                        omni_core::tab_footer::format_bytes(*file_size)
-                    );
-                }
-                None
-            }
-            Self::JsonTree(view) => {
-                let tree = view.read(cx);
-                if let Some(label) = tree.footer_selection(cx) {
-                    info.left = if matches!(
-                        summary,
-                        TabSummary::JsonTree {
-                            truncated: Some(true),
-                            ..
-                        }
-                    ) {
-                        format!("Truncated · {label}")
-                    } else {
-                        label
-                    };
-                }
-                tree.footer_error()
-            }
-            Self::Doc(view) => {
-                let doc = view.read(cx);
-                info.prepend(if doc.is_editing() { "Edit" } else { "View" });
-                doc.footer_error()
-            }
-            Self::Image(view) => {
-                let image = view.read(cx);
-                if let Some(notice) = image.footer_notice() {
-                    info.prepend(notice);
-                }
-                image.footer_error()
-            }
-            Self::Terminal(view) => {
-                if let Some(status) = view.read(cx).footer_status() {
-                    info.prepend(status);
-                }
-                None
-            }
-            Self::Browser(_) => {
-                if let Ok(url) = url::Url::parse(&info.left)
-                    && let Some(host) = url.host_str()
-                {
-                    info.left = host.to_owned();
-                }
-                None
-            }
-            Self::Error(message) => Some(message.as_str()),
-            Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) | Self::Video(_) => None,
-        };
+        let error = self.capabilities().footer_detail(&summary, &mut info, cx);
         if let Some(message) = error {
             info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
         }
         info
-    }
-
-    pub(super) fn render(&self) -> AnyElement {
-        match self {
-            Self::Editor(input) => Input::new(input)
-                .h_full()
-                .appearance(false)
-                .bordered(false)
-                .into_any_element(),
-            Self::Directory(view) => view.clone().into_any_element(),
-            Self::Terminal(view) => view.clone().into_any_element(),
-            Self::Browser(view) => view.clone().into_any_element(),
-            Self::Image(view) => view.clone().into_any_element(),
-            Self::Pdf(view) => view.clone().into_any_element(),
-            Self::Sheet(view) => view.clone().into_any_element(),
-            Self::Audio(view) => view.clone().into_any_element(),
-            Self::Doc(view) => view.clone().into_any_element(),
-            Self::Markdown(view) => view.clone().into_any_element(),
-            Self::JsonTree(view) => view.clone().into_any_element(),
-            Self::Video(view) => view.clone().into_any_element(),
-            Self::Large(view) => view.clone().into_any_element(),
-            Self::Epub(view) => view.clone().into_any_element(),
-            Self::Error(error) => div().p_4().child(error.clone()).into_any_element(),
-        }
-    }
-
-    /// Dispatch a viewer verb directly to the owning view entity.
-    pub(super) fn dispatch_viewer_command(
-        &self,
-        cmd: ViewerCommand,
-        w: &mut Window,
-        cx: &mut App,
-    ) -> bool {
-        match self {
-            Self::Image(view) => {
-                if let ViewerCommand::Image(image) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_image_command(image, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Pdf(view) => {
-                if let ViewerCommand::Pdf(pdf) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_pdf_command(pdf, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Sheet(view) => {
-                if let ViewerCommand::Sheet(sheet) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_sheet_command(sheet, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Audio(view) => {
-                if let ViewerCommand::Audio(audio) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_audio_command(audio, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Doc(view) => {
-                if let ViewerCommand::Doc(doc) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_doc_command(doc, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Video(view) => {
-                // #407 routing slice: accept the video verbs but dispatch is
-                // an explicit no-op stub — native playback lands with the
-                // host ticket.
-                if let ViewerCommand::Video(video) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_video_command(video, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Epub(view) => {
-                if let ViewerCommand::Epub(epub) = cmd {
-                    let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_epub_command(epub, w, cx));
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Large(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
     }
 
     // --- Minimal typed accessors for callers that legitimately need the entity ---
@@ -1058,80 +701,28 @@ impl TabView {
     pub(super) fn as_editor(&self) -> Option<&Entity<InputState>> {
         match self {
             Self::Editor(input) => Some(input),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn as_directory(&self) -> Option<&Entity<Files>> {
         match self {
             Self::Directory(files) => Some(files),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn as_terminal(&self) -> Option<&Entity<Terminal>> {
         match self {
             Self::Terminal(terminal) => Some(terminal),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn as_browser(&self) -> Option<&Entity<Browser>> {
         match self {
             Self::Browser(browser) => Some(browser),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Error(_) => None,
+            _ => None,
         }
     }
 
@@ -1140,67 +731,12 @@ impl TabView {
     pub(super) fn as_video(&self) -> Option<&Entity<VideoView>> {
         match self {
             Self::Video(view) => Some(view),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
+            _ => None,
         }
     }
 
     pub(super) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
-    }
-
-    /// Contextual tab-toolbar inputs for a multi-view tab (issue #254):
-    /// `(kind, edit_mode, dirty)`. `None` for single-view/plain tabs — the
-    /// pane renders no toolbar for them. Markdown preview reports
-    /// `(Markdown, false, false)`; the markdown source mode is an Editor tab
-    /// and is classified by the pane layer, which owns the tab path.
-    pub(super) fn toolbar_state(
-        &self,
-        cx: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        use omni_core::tab_toolbar::ToolbarViewKind;
-        match self {
-            Self::Markdown(_) => Some((ToolbarViewKind::Markdown, false, false)),
-            Self::Doc(view) => {
-                let view = view.read(cx);
-                Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
-            }
-            Self::Sheet(view) => {
-                let view = view.read(cx);
-                Some((
-                    ToolbarViewKind::Spreadsheet,
-                    view.is_editing(),
-                    view.is_dirty(),
-                ))
-            }
-            Self::Audio(view) => {
-                let view = view.read(cx);
-                Some((ToolbarViewKind::Audio, view.is_editing(), view.is_dirty()))
-            }
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => None,
-        }
     }
 
     /// The command a descriptor action resolves to for the unified runner.

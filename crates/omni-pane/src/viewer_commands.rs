@@ -382,6 +382,21 @@ impl ViewerCommand {
             Self::Epub(_) => omni_core::ViewerKind::Epub,
         }
     }
+
+    /// The key context the owning viewer's surface carries, used to resolve
+    /// this command's shortcut label.
+    pub(crate) const fn key_context(&self) -> &'static str {
+        use crate::command_registry as keys;
+        match self {
+            Self::Image(_) => keys::KEY_CTX_IMAGE,
+            Self::Pdf(_) => keys::KEY_CTX_PDF,
+            Self::Sheet(_) => keys::KEY_CTX_SHEET,
+            Self::Audio(_) => keys::KEY_CTX_AUDIO,
+            Self::Doc(_) => keys::KEY_CTX_DOC,
+            Self::Video(_) => keys::KEY_CTX_VIDEO,
+            Self::Epub(_) => keys::KEY_CTX_EPUB,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,6 +46,8 @@ pub struct VideoView {
     /// Host-policy inputs delivered by the workspace sync.
     tab_active: bool,
     pane_visible: bool,
+    /// A palette, dialog or popover needs the space the native view covers.
+    obscured: bool,
     /// Set when AVFoundation reports the player item failed (corrupt or
     /// truncated file): the surface swaps to the shared playback-failure
     /// card and the native view is torn down.
@@ -77,6 +81,7 @@ impl VideoView {
             host: NativeVideoHost::new(),
             tab_active: true,
             pane_visible: true,
+            obscured: false,
             playback_failed: None,
             last_bounds: None,
             _activation: Some(activation),
@@ -155,6 +160,15 @@ impl VideoView {
         }
     }
 
+    /// Hide the native surface while a GPUI overlay is open: AppKit layers
+    /// it above everything GPUI draws. Playback is left alone.
+    pub fn set_obscured(&mut self, obscured: bool) {
+        if self.obscured != obscured {
+            self.obscured = obscured;
+            self.host.set_hidden(obscured);
+        }
+    }
+
     /// Execute the omni-core host policy against the native host. Attach
     /// never resumes playback — resuming is a user action on the native
     /// controls — and Pause/Detach are idempotent.
@@ -187,7 +201,10 @@ impl VideoView {
             return;
         };
         match self.host.attach(&self.path, content) {
-            Ok(()) => self.schedule_failure_poll(cx),
+            Ok(()) => {
+                self.host.set_hidden(self.obscured);
+                self.schedule_failure_poll(cx)
+            }
             Err(reason) => self.playback_failed = Some(reason),
         }
     }
@@ -286,6 +303,94 @@ impl VideoView {
             VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
         }
         cx.notify();
+    }
+}
+
+impl TabCapabilities for gpui::Entity<VideoView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        // #408: the native player is the transport, so liveness is queried
+        // from it directly (rate > 0), audio-viewer parity.
+        if self.read(cx).is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        _: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<VideoView> {
+    fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        None
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Video(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_video_command(command, window, cx));
+        true
     }
 }
 
@@ -545,6 +650,12 @@ mod native {
             }
         }
 
+        pub(super) fn set_hidden(&self, hidden: bool) {
+            if let Some(view) = &self.view {
+                view.setHidden(hidden);
+            }
+        }
+
         pub(super) fn is_playing(&self) -> bool {
             let Some(player) = &self.player else {
                 return false;
@@ -584,7 +695,7 @@ mod native {
         fn seek_to_seconds(&self, player: &AnyObject, seconds: f64) {
             unsafe {
                 let time = CMTimeMake((seconds * 1000.0) as i64, 1000);
-                let _: () = msg_send![player, seekTo: time];
+                let _: () = msg_send![player, seekToTime: time];
             }
         }
 
@@ -654,7 +765,28 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use super::frame_in_content;
+        use super::*;
+
+        /// Every verb the palette dispatches must be a selector AVPlayer
+        /// answers: an unknown one raises and aborts the app.
+        #[test]
+        fn transport_verbs_reach_a_real_player() {
+            let url = objc2_foundation::NSURL::fileURLWithPath(
+                &objc2_foundation::NSString::from_str("/nonexistent/clip.mp4"),
+            );
+            // SAFETY: plain factory selector, `+0` autoreleased return.
+            let player = unsafe {
+                let ptr: *mut AnyObject = msg_send![class!(AVPlayer), playerWithURL: &*url];
+                retained_autoreleased(ptr)
+            };
+            assert!(player.is_some());
+            let host = NativeVideoHost { view: None, player };
+            host.toggle_play();
+            host.seek_by_seconds(10.0);
+            host.seek_by_seconds(-10.0);
+            host.seek_to_millis(1_000);
+            host.pause();
+        }
 
         #[test]
         fn frame_conversion_tracks_flippedness_and_content_origin() {
@@ -702,6 +834,7 @@ mod native {
             Err("Native playback is only available on macOS.".into())
         }
         pub(super) fn pause(&self) {}
+        pub(super) fn set_hidden(&self, _: bool) {}
         pub(super) fn is_playing(&self) -> bool {
             false
         }

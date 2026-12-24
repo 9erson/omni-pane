@@ -1,4 +1,6 @@
 use super::{Command, name};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -2856,6 +2858,122 @@ impl SheetView {
             );
         }
         strip.into_any_element()
+    }
+}
+
+impl TabCapabilities for gpui::Entity<SheetView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        self.read(cx).summary()
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        summary: &TabSummary,
+        info: &mut TabFooterInfo,
+        cx: &gpui::App,
+    ) -> Option<String> {
+        let sheet = self.read(cx);
+        if let Some(delimiter) = sheet.delimiter_label() {
+            info.prepend(delimiter);
+        }
+        if let TabSummary::Sheet {
+            rows: Some(rows), ..
+        } = summary
+            && sheet.visible_rows() != *rows as usize
+        {
+            info.prepend(&format!("{} visible", sheet.visible_rows()));
+        }
+        if let Some(address) = sheet.selection_label() {
+            info.prepend(&address);
+        }
+        sheet.footer_error().map(str::to_owned)
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        Some(self)
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(self.read(cx).resource())
+    }
+
+    fn live_title(&self, _: &gpui::App) -> Option<String> {
+        None
+    }
+
+    fn set_path(&self, path: std::path::PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+        self.update(cx, |view, cx| view.set_path(path, window, cx));
+    }
+
+    fn toolbar_state(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        use omni_core::tab_toolbar::ToolbarViewKind;
+        let view = self.read(cx);
+        Some((
+            ToolbarViewKind::Spreadsheet,
+            view.is_editing(),
+            view.is_dirty(),
+        ))
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
+impl ViewerVerbs for gpui::Entity<SheetView> {
+    fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        Some(ViewerCommand::Sheet(match gesture {
+            ZoomGesture::Magnify(factor) => SheetCommand::ZoomBy(factor),
+            ZoomGesture::SmartMagnify => SheetCommand::ZoomActual,
+        }))
+    }
+
+    fn dispatch(
+        &self,
+        command: crate::viewer_commands::ViewerCommand,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        let crate::viewer_commands::ViewerCommand::Sheet(command) = command else {
+            return false;
+        };
+        self.update(cx, |view, cx| view.apply_sheet_command(command, window, cx));
+        true
+    }
+}
+
+impl TabEdits for gpui::Entity<SheetView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
     }
 }
 

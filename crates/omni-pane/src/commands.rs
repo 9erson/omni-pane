@@ -91,11 +91,32 @@ pub(super) enum Command {
     /// and every directory tab across all open windows via the shared
     /// preferences observer. Bound globally to ⌘., always applicable.
     ToggleHiddenFiles,
+    /// Flips the saved editor `wrap` preference (#501), the same one the
+    /// Settings row writes. No default binding.
+    ToggleWordWrap,
     Explorer,
     /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
     /// Always applicable; no default keybinding.
     FocusExplorer,
     DeleteFile,
+    /// Promoted Explorer verbs (#494): run on the focused Files surface,
+    /// else the visible sidebar, else the active directory tab.
+    NewFile,
+    NewFolder,
+    PasteFiles,
+    QuickLook,
+    RenameFile,
+    MoveToFolder,
+    CopyFiles,
+    CutFiles,
+    TerminalHere,
+    /// Directory-tab history steps (#497): toolbar arrows and ⌘[ / ⌘] / ⌘↑.
+    DirectoryBack,
+    DirectoryForward,
+    DirectoryUp,
+    /// Active-tab forms of the per-tab context menu's batch closes (#498).
+    CloseOtherTabs,
+    CloseTabsRight,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -709,11 +730,32 @@ pub(super) fn valid_shortcut(key: &str) -> bool {
             .all(|part| Keystroke::parse(part).is_ok())
 }
 
+/// The shared Explorer shortcut-table row that carries a promoted command's
+/// binding.
+fn explorer_table_action(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::NewFolder => Some("New Folder"),
+        Command::PasteFiles => Some("Paste"),
+        Command::QuickLook => Some("Quick Look"),
+        Command::RenameFile => Some("Rename"),
+        Command::CopyFiles => Some("Copy"),
+        Command::CutFiles => Some("Cut"),
+        Command::DirectoryBack => Some("Go Back"),
+        Command::DirectoryForward => Some("Go Forward"),
+        Command::DirectoryUp => Some("Open Enclosing Folder"),
+        _ => None,
+    }
+}
+
 /// Resolve the command's live shortcut against the window's keymap (custom
 /// Settings overrides included), formatted for display. Returns `None` when
 /// the command has no binding.
 pub(super) fn resolved_shortcut(command: Command, w: &Window) -> Option<String> {
     let action = Run { command };
+    // Explorer-surface keys live in the shared table, not the keymap.
+    if let Some(action) = explorer_table_action(&command) {
+        return crate::shortcuts_sheet::explorer_shortcut_glyph(action);
+    }
     let context = label_context(&command)
         .and_then(|name| KeyContext::parse(name).ok())
         .map(|ctx| w.highest_precedence_binding_for_action_in_context(&action, ctx));
@@ -1197,6 +1239,10 @@ impl Workspace {
                 }
             }
             Command::CloseTab(id) => self.close(id, w, cx),
+            Command::CloseOtherTabs => self.run(Command::CloseOthers(self.state.current()), w, cx),
+            Command::CloseTabsRight => {
+                self.run(Command::CloseTabsToRight(self.state.current()), w, cx)
+            }
             // #215: promote a preview tab to permanent in place. The
             // GPUI-free `promote_preview` seam no-ops on permanent and
             // pinned tabs, so only a real promotion marks the session
@@ -1295,6 +1341,13 @@ impl Workspace {
                 settings.show_hidden_files = !settings.show_hidden_files;
                 self.update_preferences(settings, cx);
             }
+            Command::ToggleWordWrap => {
+                // Write-before-publish, as for Toggle Hidden Files: the
+                // preferences observers re-wrap editors in every window.
+                let mut settings = cx.global::<Preferences>().0.clone();
+                settings.wrap = !settings.wrap;
+                self.update_preferences(settings, cx);
+            }
             Command::Explorer => {
                 // #227: toggling is a focus hand-off, from every entry point
                 // (shortcut, title-strip button, palette, pane context menu).
@@ -1321,7 +1374,7 @@ impl Workspace {
             }
             Command::CloseFindRoots => {
                 if matches!(self.overlay, Some(Overlay::FindRoots { .. })) {
-                    self.overlay = None;
+                    self.dismiss_overlay();
                     self.focus_current(w, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -1365,6 +1418,48 @@ impl Workspace {
                     w,
                     cx,
                 );
+            }
+            Command::NewFile | Command::NewFolder | Command::PasteFiles => {
+                let Some(files) = self.files_surface(w, cx) else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    let folder = files.current_folder();
+                    files.run_verb(cmd, folder, w, cx)
+                });
+            }
+            Command::QuickLook
+            | Command::RenameFile
+            | Command::MoveToFolder
+            | Command::CopyFiles
+            | Command::CutFiles
+            | Command::TerminalHere => {
+                let Some(files) = self.selection_files(w, cx) else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    let Some(path) = files.selected_paths().first().cloned() else {
+                        return;
+                    };
+                    if files.selection_allows(&cmd) {
+                        files.run_verb(cmd, path, w, cx)
+                    }
+                });
+            }
+            Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp => {
+                let Some(files) = self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .cloned()
+                else {
+                    return;
+                };
+                files.update(cx, |files, cx| {
+                    if let Some((step, folder)) = files.history_step(&cmd).zip(files.directory()) {
+                        files.command(step, folder, w, cx)
+                    }
+                });
             }
             Command::Duplicate => {
                 // Mirrors DeleteFile: a focused directory tab's Files view
@@ -1578,9 +1673,12 @@ impl Workspace {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
                 // focus to the palette input, and Copy Path must still
-                // resolve the Explorer-focused selection.
-                if matches!(cmd, Command::Palette | Command::FindFile) {
+                // resolve the Explorer-focused selection. Reopening over
+                // another overlay keeps the surface remembered first: focus
+                // sits in that overlay's own input by then.
+                if self.overlay.is_none() && matches!(cmd, Command::Palette | Command::FindFile) {
                     self.palette_files_focus = self.focused_files(w, cx);
+                    self.palette_prior_focus = w.focused(cx);
                 }
                 self.overlay = Some(if matches!(cmd, Command::Palette | Command::FindFile) {
                     let input = cx.new(|cx| {
@@ -1947,11 +2045,28 @@ impl Workspace {
             self.overlay = None;
         } else {
             self.overlay = None;
-            self.run(cmd, w, cx);
+            // The row is gated on the Explorer selection, so it names that
+            // selection rather than the active tab's file.
+            let targets = (cmd == Command::CopyName)
+                .then(|| self.selection_files(w, cx))
+                .flatten()
+                .map(|files| files.read(cx).selected_paths());
+            // Edit verbs forward to the focused element, which must be the
+            // one focused before the palette took over.
+            if matches!(cmd, Command::Undo | Command::Redo) {
+                match self.palette_prior_focus.take() {
+                    Some(focus) => w.focus(&focus),
+                    None => self.focus_current(w, cx),
+                }
+            }
+            self.run_with_targets(cmd, targets, w, cx);
         }
         if self.overlay.is_none() {
             self.palette_files_focus = None;
-            if !matches!(cmd, Command::Quit) {
+            self.palette_prior_focus = None;
+            // An inline create/rename input opened by the command keeps
+            // keyboard focus.
+            if !matches!(cmd, Command::Quit) && !self.inline_edit_focused(w, cx) {
                 self.focus_current(w, cx);
             }
         }
@@ -2028,8 +2143,7 @@ impl Workspace {
                             .id("dismiss-overlay")
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
-                                this.overlay = None;
-                                this.palette_files_focus = None;
+                                this.dismiss_overlay();
                                 this.focus_current(w, cx);
                             })),
                     ),
@@ -2062,9 +2176,14 @@ impl Workspace {
         // Duplicate / GetInfo dispatch arms act on — a focused directory
         // tab's selection first, else the visible sidebar's — so palette
         // rows and dispatch can never disagree about applicability (#306).
-        let explorer_selection = self
-            .selection_files(w, cx)
+        let selection_files = self.selection_files(w, cx);
+        let explorer_selection = selection_files
+            .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
+        let files_gate = crate::command_registry::FilesGate {
+            selection: explorer_selection,
+            surface: self.files_surface(w, cx).is_some(),
+        };
         let file_targets = self.resolve_file_targets(w, cx);
         let paged = self
             .views
@@ -2079,14 +2198,27 @@ impl Workspace {
                     || self.epub_selection_live(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
-                && !(paged && crate::command_registry::requires_loaded_view(command))
+                && (!matches!(
+                    command,
+                    Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
+                ) || self
+                    .views
+                    .get(&self.state.current())
+                    .and_then(|v| v.as_directory())
+                    .is_some_and(|dir| dir.read(cx).history_step(command).is_some()))
+                && selection_files
+                    .as_ref()
+                    .is_none_or(|files| files.read(cx).selection_allows(command))
+                && !(paged
+                    && (crate::command_registry::requires_loaded_view(command)
+                        || matches!(command, Command::Undo | Command::Redo)))
                 && command_applies(
                     active,
                     Some(sniffed_json_language.as_str()),
                     Some(pathed_json_language.as_str()),
                     self.copyable_active_path(self.state.current())
                         .map(|p| p.as_path()),
-                    explorer_selection,
+                    files_gate,
                     &file_targets,
                     command)
         };

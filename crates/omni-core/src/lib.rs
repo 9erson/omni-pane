@@ -129,6 +129,18 @@ pub struct Tab {
     pub preview: bool,
 }
 
+impl Tab {
+    /// The viewer this tab's content belongs to and the file it shows;
+    /// `None` for tabs that are not rich viewers. Command applicability
+    /// derives from this answer.
+    pub fn viewer(&self) -> Option<(ViewerKind, &std::path::Path)> {
+        match &self.resource {
+            Resource::Media { path, state } => Some((state.kind(), path)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub path: Option<PathBuf>,

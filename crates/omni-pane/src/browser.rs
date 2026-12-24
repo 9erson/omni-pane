@@ -1,3 +1,4 @@
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
     prelude::*,
@@ -9,6 +10,7 @@ use gpui_component::{
     webview::WebView,
 };
 use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
+use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
@@ -368,6 +370,74 @@ impl Browser {
         }
     }
 }
+impl TabCapabilities for gpui::Entity<Browser> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
+    }
+
+    fn summary(&self, _: Option<&std::path::Path>, cx: &gpui::App) -> TabSummary {
+        TabSummary::Browser {
+            url: self.read(cx).url(),
+        }
+    }
+
+    fn inspector_metadata(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.read(cx).metadata()
+    }
+
+    fn footer_detail(
+        &self,
+        _: &TabSummary,
+        info: &mut TabFooterInfo,
+        _: &gpui::App,
+    ) -> Option<String> {
+        if let Ok(url) = url::Url::parse(&info.left)
+            && let Some(host) = url.host_str()
+        {
+            info.left = host.to_owned();
+        }
+        None
+    }
+
+    fn viewer(&self) -> Option<&dyn ViewerVerbs> {
+        None
+    }
+
+    fn live_resource(&self, cx: &gpui::App) -> Option<omni_core::Resource> {
+        Some(omni_core::Resource::Browser(self.read(cx).url()))
+    }
+
+    fn live_title(&self, cx: &gpui::App) -> Option<String> {
+        Some(self.read(cx).title())
+    }
+
+    fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+    fn toolbar_state(
+        &self,
+        _: &gpui::App,
+    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+        None
+    }
+
+    fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+        Some(gpui::Focusable::focus_handle(self, cx))
+    }
+
+    fn element(&self) -> gpui::AnyElement {
+        use gpui::IntoElement as _;
+        self.clone().into_any_element()
+    }
+}
+
 impl Focusable for Browser {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.address.read(cx).focus_handle(cx)

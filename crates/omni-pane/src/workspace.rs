@@ -125,6 +125,7 @@ impl Workspace {
             buffers: omni_core::buffers::DocumentBuffers::new(),
             explorer,
             palette_files_focus: None,
+            palette_prior_focus: None,
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,
@@ -182,7 +183,7 @@ impl Workspace {
         this
     }
 
-    fn files(
+    pub(super) fn files(
         roots: Vec<PathBuf>,
         directory: Option<PathBuf>,
         w: &mut Window,
@@ -444,15 +445,12 @@ impl Workspace {
                 }
             }
         }
-        let visible = if omni_core::browser_visibility::browser_visible(
+        let unobscured = omni_core::browser_visibility::browser_visible(
             self.overlay.is_some(),
             self.drag_target.is_some(),
             self.open_popovers.open_count(),
-        ) {
-            active
-        } else {
-            vec![]
-        };
+        );
+        let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
                 let show = visible.contains(&id);
@@ -481,6 +479,7 @@ impl Workspace {
                 let tab_active = pane.active == id;
                 let pane_visible = !self.zen.is_on() || pane.id == self.state.active();
                 v.update(cx, |v, cx| {
+                    v.set_obscured(!unobscured);
                     v.set_host_inputs(tab_active, pane_visible, w, cx)
                 });
             }
@@ -831,6 +830,7 @@ impl Workspace {
         self.teardown_pane_menu_popover_plain();
         self.overlay = None;
         self.palette_files_focus = None;
+        self.palette_prior_focus = None;
     }
 
     pub(super) fn overlay(&self) -> Option<&crate::Overlay> {
@@ -1367,9 +1367,38 @@ impl Workspace {
         self.views
             .get(&self.state.current())
             .and_then(|v| v.as_directory())
-            .filter(|dir| gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w))
+            .filter(|dir| {
+                // While the palette holds focus, the surface remembered at
+                // open time still counts as focused (#494).
+                gpui::Focusable::focus_handle(dir.read(cx), cx).is_focused(w)
+                    || self.palette_files_focus.as_ref() == Some(*dir)
+            })
             .cloned()
             .or_else(|| self.state.explorer().then(|| self.explorer.clone()))
+    }
+
+    /// The Files surface creation and Paste act on, with no selection
+    /// required: [`Self::selection_files`], else the active directory tab.
+    /// Shared by dispatch and the palette's `FilesSurface` gate.
+    pub(super) fn files_surface(&self, w: &Window, cx: &App) -> Option<Entity<Files>> {
+        self.selection_files(w, cx).or_else(|| {
+            self.views
+                .get(&self.state.current())
+                .and_then(|v| v.as_directory())
+                .cloned()
+        })
+    }
+
+    /// Whether an inline create/rename/move input holds keyboard focus.
+    pub(super) fn inline_edit_focused(&self, w: &Window, cx: &App) -> bool {
+        let directory = self
+            .views
+            .get(&self.state.current())
+            .and_then(|v| v.as_directory());
+        directory
+            .into_iter()
+            .chain(std::iter::once(&self.explorer))
+            .any(|files| files.read(cx).inline_edit_focused(w, cx))
     }
 
     /// Gather the live copy-path inputs and run the GPUI-free resolver.
