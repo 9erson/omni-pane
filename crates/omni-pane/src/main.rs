@@ -2,6 +2,9 @@
 mod archive_dispatch_test;
 #[cfg(test)]
 mod archive_selection_test;
+mod archive_sheet;
+#[cfg(test)]
+mod archive_sheet_test;
 mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;

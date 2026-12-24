@@ -2,13 +2,10 @@
 //! stage, and only final outputs are published.
 
 use std::fs::File;
-use std::io;
 use std::path::{Path, PathBuf};
 
-use zip::write::SimpleFileOptions;
-use zip::{AesMode, CompressionMethod, ZipWriter};
-
 use super::{Action, Corner, FanIn, PipelinePlan, PlannedItem, PlannedStep, pdf};
+use crate::archive_create::{self, Entry};
 use crate::convert::{FormatId, OptionValues, RouteProvider, Secret, batch, exec};
 use crate::jobs::{ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage};
 use crate::media_transforms::strip_metadata_image;
@@ -255,41 +252,14 @@ fn write_zip(
     staged: &Path,
     password: Option<&str>,
 ) -> Result<(), String> {
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let file = File::create_new(staged).map_err(|e| text(&e))?;
-    let mut zip = ZipWriter::new(file);
     let mut taken = std::collections::HashSet::new();
-    for (_, artifact, name) in entries {
-        ctx.check()?;
-        let path = Path::new(name);
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let mut unique = name.clone();
-        let mut serial = 1;
-        while !taken.insert(unique.to_lowercase()) {
-            unique = format!("{stem}-{serial}{ext}");
-            serial += 1;
-        }
-        let mut input = File::open(artifact).map_err(|e| text(&e))?;
-        let large = input.metadata().map_err(|e| text(&e))?.len() >= u64::from(u32::MAX);
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .large_file(large);
-        match password {
-            Some(password) => zip.start_file(
-                unique,
-                options.with_aes_encryption(AesMode::Aes256, password),
-            ),
-            None => zip.start_file(unique, options),
-        }
-        .map_err(|e| text(&e))?;
-        io::copy(&mut input, &mut zip).map_err(|e| text(&e))?;
-    }
-    zip.finish().map_err(|e| text(&e))?;
-    Ok(())
+    let entries = entries
+        .iter()
+        .map(|(_, artifact, name)| {
+            Entry::file(artifact, archive_create::unique_name(name, &mut taken))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    archive_create::pack_zip(ctx, &entries, staged, password.map(Secret::from))
 }
 
 /// Write `source`'s pixels with `text` in `corner` to the PNG `pixels`.

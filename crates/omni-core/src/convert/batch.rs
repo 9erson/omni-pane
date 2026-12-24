@@ -11,7 +11,10 @@ use super::{
     RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
     base_output_name, exec, fidelity_notes, registry_routes, resolve_route, schema,
 };
-use crate::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
+use crate::archive_create::Entry;
+use crate::jobs::{
+    Collision, ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage,
+};
 use crate::media_transforms::size_delta_summary;
 use crate::tools::ToolCapabilities;
 
@@ -338,27 +341,60 @@ impl BatchPlan {
             .collect()
     }
 
+    /// Where [`Self::into_packed_job`] writes: in the chosen folder, or
+    /// beside the first file that can run.
+    pub fn packed_output(&self) -> Option<PathBuf> {
+        self.items.iter().find_map(|item| match &item.plan {
+            ItemPlan::Run { wanted, .. } => Some(wanted.with_file_name("Converted.zip")),
+            ItemPlan::Skip(_) => None,
+        })
+    }
+
+    /// Like [`Self::into_job`], but every output lands in one ZIP and nothing
+    /// else is written.
+    pub fn into_packed_job(self) -> Result<Job, String> {
+        let wanted = self.packed_output().ok_or("No file can be converted")?;
+        let collision = self.collision;
+        let class = self.concurrency_class();
+        let first = self.items.first().map(|i| i.source.clone());
+        Ok(Job::new(
+            JobKind::BatchConvert,
+            class,
+            "Batch into ZIP",
+            first.into_iter().collect(),
+            move |ctx, _| run_packed(ctx, &self.items, &wanted, collision),
+        ))
+    }
+
+    fn concurrency_class(&self) -> ConcurrencyClass {
+        let heavy = self.items.iter().any(|item| {
+            matches!(
+                item.plan,
+                ItemPlan::Run {
+                    provider: RouteProvider::Audio { .. }
+                        | RouteProvider::Video { .. }
+                        | RouteProvider::Ffmpeg { .. },
+                    ..
+                }
+            )
+        });
+        if heavy {
+            ConcurrencyClass::HeavyExclusive
+        } else {
+            ConcurrencyClass::CpuBounded
+        }
+    }
+
     /// One managed job over every member: runnable items convert, the rest are
     /// recorded as skipped, and failures stay isolated and retryable.
     pub fn into_job(self) -> Job {
         let operation = self.operation;
         let collision = self.collision;
+        let class = self.concurrency_class();
         let mut targets = BTreeSet::new();
-        let mut class = ConcurrencyClass::CpuBounded;
         for item in &self.items {
-            if let ItemPlan::Run {
-                target, provider, ..
-            } = &item.plan
-            {
+            if let ItemPlan::Run { target, .. } = &item.plan {
                 targets.insert(*target);
-                if matches!(
-                    provider,
-                    RouteProvider::Audio { .. }
-                        | RouteProvider::Video { .. }
-                        | RouteProvider::Ffmpeg { .. }
-                ) {
-                    class = ConcurrencyClass::HeavyExclusive;
-                }
             }
         }
         let title = match (operation, targets.first()) {
@@ -410,6 +446,129 @@ impl BatchPlan {
             },
         )
     }
+}
+
+/// Convert every runnable item inside one private stage, then publish the ZIP.
+/// A failing file is reported and left out.
+fn run_packed(
+    ctx: &JobContext,
+    items: &[BatchItem],
+    wanted: &Path,
+    collision: Collision,
+) -> Result<(), String> {
+    let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+    let mut taken = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    let mut converted = 0;
+    for (index, item) in items.iter().enumerate() {
+        ctx.check()?;
+        ctx.fraction(index as f32 / (items.len() + 1) as f32);
+        let source = item.source.clone();
+        let ItemPlan::Run {
+            target,
+            provider,
+            wanted,
+            values,
+        } = &item.plan
+        else {
+            if let ItemPlan::Skip(reason) = &item.plan {
+                ctx.record(JobItemOutcome::Skipped {
+                    source,
+                    reason: reason.clone(),
+                });
+            }
+            continue;
+        };
+        ctx.step(format!("Converting {}/{}", index + 1, items.len()));
+        match stage_outputs(
+            ctx,
+            &stage,
+            index,
+            item,
+            (*target, *provider),
+            wanted,
+            values,
+        ) {
+            Ok(files) => {
+                converted += 1;
+                for (file, name) in files {
+                    let name = crate::archive_create::unique_name(&name, &mut taken);
+                    entries.push(Entry::file(&file, name)?);
+                }
+            }
+            // Cancellation is not a failure of this file.
+            Err(message) if ctx.is_cancelled() => return Err(message),
+            Err(message) => ctx.record(JobItemOutcome::Failed { source, message }),
+        }
+    }
+    if entries.is_empty() {
+        return Err("No file could be converted; nothing was written".into());
+    }
+    ctx.check()?;
+    ctx.step("Creating ZIP");
+    let name = wanted.file_name().ok_or("Missing file name")?;
+    let staged = stage.file(&name.to_string_lossy());
+    crate::archive_create::pack_zip(ctx, &entries, &staged, None)?;
+    let output = ctx.publish(&staged, wanted, collision)?;
+    ctx.completion_message(format!(
+        "Created {} from {converted} of {} files",
+        output.file_name().unwrap_or_default().to_string_lossy(),
+        items.len()
+    ));
+    Ok(())
+}
+
+/// One item's outputs inside `stage`, each with the name it takes in the ZIP.
+fn stage_outputs(
+    ctx: &JobContext,
+    stage: &JobStage,
+    index: usize,
+    item: &BatchItem,
+    (target, provider): (FormatId, RouteProvider),
+    wanted: &Path,
+    values: &OptionValues,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let name_of = |path: &Path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| "Missing file name".to_owned())
+    };
+    // Equal names from different folders must not collide on disk.
+    let folder = stage.path().join(format!("item{index}"));
+    std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
+    let tools = crate::tools::registry();
+    if let RouteProvider::Vector { op, target } = provider {
+        // A vector source may yield several pages.
+        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
+        let made = crate::vector_convert::execute(
+            op,
+            target,
+            &item.source,
+            &pages,
+            values,
+            tools,
+            &|| ctx.is_cancelled(),
+        )?;
+        return made
+            .files
+            .iter()
+            .map(|file| {
+                // Out of the page stage before it removes itself.
+                let kept = folder.join(name_of(file)?);
+                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
+                let name = if made.files.len() == 1 {
+                    name_of(wanted)?
+                } else {
+                    name_of(&kept)?
+                };
+                Ok((kept, name))
+            })
+            .collect();
+    }
+    let name = name_of(wanted)?;
+    let staged = folder.join(&name);
+    produce(ctx, tools, &item.source, target, provider, values, &staged)?;
+    Ok(vec![(staged, name)])
 }
 
 fn run_item(

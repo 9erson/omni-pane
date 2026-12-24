@@ -2277,6 +2277,12 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExplorerMenuAction::CreateArchive => self.dispatch_explicit(
+                crate::commands::Command::CreateArchive,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
             ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
                 crate::commands::Command::BatchConvert,
                 self.menu_targets(p),

@@ -65,6 +65,7 @@ pub enum ExplorerMenuAction {
     TerminalHere,
     Undo,
     /// #624: convert the selected files; only present when one applies.
+    CreateArchive,
     BatchConvert,
     BatchOptimize,
     Watermark,
@@ -179,6 +180,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::Paste => "Paste",
         ExplorerMenuAction::TerminalHere => "Terminal Here",
         ExplorerMenuAction::Undo => "Undo",
+        ExplorerMenuAction::CreateArchive => "Create Archive…",
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
@@ -435,6 +437,13 @@ pub fn build_explorer_menu(
             None,
         );
     }
+    // #641: any existing selection can be packed.
+    item(
+        &mut entries,
+        ExplorerMenuAction::CreateArchive,
+        target.exists,
+        None,
+    );
     // #624: conversions of the selection, hidden when nothing applies.
     if flags.batch_convert_available {
         item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);

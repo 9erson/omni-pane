@@ -3,6 +3,7 @@ pub mod add_folder;
 pub mod address_bar;
 pub mod animation;
 pub mod animation_convert;
+pub mod archive_create;
 pub mod archive_extract;
 pub mod audio_edit;
 pub mod audio_tags;

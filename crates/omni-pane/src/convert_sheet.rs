@@ -65,6 +65,8 @@ pub(crate) struct BatchState {
     pub(crate) plan: BatchPlan,
     /// `source → output` lines for the first runnable members.
     pub(crate) previews: Vec<String>,
+    /// #641: every output goes into one ZIP instead.
+    pub(crate) pack: bool,
     caps: ToolCapabilities,
     /// Holds keyboard focus when there is no target filter (`Optimize`).
     focus: gpui::FocusHandle,
@@ -813,6 +815,7 @@ impl Workspace {
                 &crate::engines::capabilities(cx),
             ),
             previews: Vec::new(),
+            pack: false,
             caps: crate::engines::capabilities(cx),
             focus: cx.focus_handle(),
         };
@@ -1241,11 +1244,19 @@ impl Workspace {
         .into_iter()
         .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
         .map(|(label, command, _)| (label, command))
+        .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
             (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
                 .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
         )
         .collect()
+    }
+
+    pub(crate) fn convert_set_pack(&mut self, pack: bool, cx: &mut Context<Self>) {
+        if let Some(batch) = self.convert_sheet_mut().and_then(|s| s.batch.as_mut()) {
+            batch.pack = pack;
+            cx.notify();
+        }
     }
 
     pub(crate) fn convert_sheet_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1271,8 +1282,15 @@ impl Workspace {
             return;
         }
         if let Some(batch) = &sheet.batch {
-            let job = batch.plan.clone().into_job();
-            self.submit_convert_job(job, window, cx);
+            let job = if batch.pack {
+                batch.plan.clone().into_packed_job()
+            } else {
+                Ok(batch.plan.clone().into_job())
+            };
+            match job {
+                Ok(job) => self.submit_convert_job(job, window, cx),
+                Err(message) => self.report_toast(&message, cx),
+            }
             return;
         }
         let Some(opt) = sheet.selected_option().cloned() else {
@@ -1829,6 +1847,14 @@ fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyE
                                 })),
                         ),
                 ),
+        )
+        .child(
+            Checkbox::new("convert-pack-zip")
+                .label("Pack outputs into ZIP archive")
+                .checked(batch.pack)
+                .on_click(cx.listener(|this, next: &bool, _, cx| {
+                    this.convert_set_pack(*next, cx);
+                })),
         )
         .children(batch.previews.iter().cloned().map(line))
         .when(runnable > batch.previews.len(), |el| {

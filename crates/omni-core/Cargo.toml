@@ -39,12 +39,15 @@ sha2 = "0.10"
 encoding_rs = "0.8"
 flate2 = "1"
 bzip2 = "0.6"
-lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 memchr = "2"
 tar = { version = "0.4", default-features = false }
-zip = { version = "4.2", default-features = false, features = ["aes-crypto", "deflate"] }
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "bzip2", "ppmd"] }
+zip = { version = "4.2", default-features = false, features = ["aes-crypto", "deflate", "zstd"] }
+# Archive creation (#641): ruzstd only encodes at its fastest level. Builds
+# the BSD-licensed C library statically, as zip's "zstd" feature already does.
+zstd = "0.13"
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "bzip2", "compress", "ppmd"] }
 unrar = "0.5"
 tempfile = "3"
 jsonschema = { version = "0.37", default-features = false }
@@ -71,9 +74,6 @@ svg2pdf = "0.13"
 [target.'cfg(unix)'.dependencies]
 # Kill an engine's whole process group on cancellation (#619).
 libc = "0.2"
-
-[dev-dependencies]
-lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is

@@ -123,7 +123,12 @@ fn palette_and_inspector_offer_batch_verbs_only_for_convertible_multi_selections
     assert!(h.offers(cx, "Batch Optimize…"));
     assert_eq!(
         h.inspector_rows(cx),
-        ["Batch Convert…", "Batch Optimize…", "Watermark Image…"]
+        [
+            "Batch Convert…",
+            "Batch Optimize…",
+            "Watermark Image…",
+            "Create Archive…"
+        ]
     );
 }
 
@@ -236,7 +241,12 @@ fn sidebar_multi_selection_offers_the_same_batch_verbs(cx: &mut TestAppContext) 
     });
     assert_eq!(
         h.inspector_rows(cx),
-        ["Batch Convert…", "Batch Optimize…", "Watermark Image…"]
+        [
+            "Batch Convert…",
+            "Batch Optimize…",
+            "Watermark Image…",
+            "Create Archive…"
+        ]
     );
     assert!(h.offers(cx, "Batch Convert…"));
 }

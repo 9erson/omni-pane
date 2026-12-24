@@ -511,6 +511,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::EditAudioMetadata,
         CommandScope::Always,
     ),
+    // #641: the selection, or the active tab's file.
+    spec(
+        "Create Archive…",
+        Command::CreateArchive,
+        CommandScope::CopyPathTarget,
+    ),
     spec(
         "Batch Optimize…",
         Command::BatchOptimize,
@@ -2828,6 +2834,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::WatermarkImage,
     Command::MergeAudio,
     Command::EditAudioMetadata,
+    Command::CreateArchive,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

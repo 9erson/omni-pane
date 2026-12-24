@@ -164,6 +164,14 @@ The selected icon size or auxiliary representation is restored with the tab, cla
 
 From a ZIP, TAR, gzip/TGZ, bzip2/TBZ2, XZ/TXZ, Zstd/TZST, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Extractions run on the background job manager with live progress and cancellation (keeping completed files). The completion message reports skips and failures, including locked or unsupported entries. Encrypted archives unlock through **Unlock with Password…**: a masked card verifies the password against the archive and keeps it only for that tab's session, after which listing and extraction include the encrypted members. See [the paged viewer](paged-viewer.md) for limits and safety details.
 
+## Archive creation
+
+**Create Archive…** packs the selected files and folders, or the open file, into ZIP (Deflate, Zstd or Store), 7Z, TAR, TAR.GZ, TAR.BZ2, TAR.XZ or TAR.ZST. It is in the Explorer and directory-tab context menus, `⌘K` and the Inspector `Transforms` section. Fast, Balanced and Maximum set the compression level. ZIP and 7Z take an optional AES-256 password, held only for that job and never saved. `.DS_Store` and `._*` files are left out unless you keep them, other hidden files can be left out too, and symbolic links are skipped unless **Follow Symbolic Links** is on. Files that cannot be read or stored are skipped and counted in the completion message.
+
+The archive is saved beside the selection, named after a single item or `Archive`, with a number added when the name is taken. Sources are not changed, and cancelling leaves nothing behind. One archive holds at most 2,048 entries and 2 GiB of input, the same as one extraction. Archives over 128 MiB, or 64 MiB expanded, can be created but not browsed.
+
+A batch conversion can **Pack outputs into ZIP archive**: the converted files go into one `Converted.zip` instead of loose files.
+
 ## Command line (`omni-convert`)
 
 An optional binary runs the app's converters from Terminal or a macOS Shortcuts "Run Shell Script" action. It is not part of the app bundle; build it with `cargo build --release -p omni-core --bin omni-convert`.

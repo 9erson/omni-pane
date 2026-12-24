@@ -4,7 +4,7 @@
 //! its final name, through [`publish_no_clobber`].
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{fs, io};
@@ -149,9 +149,22 @@ pub fn publish_no_clobber(
 }
 
 fn numbered(path: &Path, n: u32) -> OsString {
-    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    let mut stem = path.file_stem().unwrap_or_default();
+    let mut extension = path.extension().map(OsStr::to_os_string);
+    // `.tar.gz` and friends stay whole: `name-1.tar.gz`.
+    if let Some(inner) = extension.as_ref()
+        && Path::new(stem)
+            .extension()
+            .is_some_and(|tar| tar.eq_ignore_ascii_case("tar"))
+    {
+        let mut compound = OsString::from("tar.");
+        compound.push(inner);
+        extension = Some(compound);
+        stem = Path::new(stem).file_stem().unwrap_or_default();
+    }
+    let mut name = stem.to_os_string();
     name.push(format!("-{n}"));
-    if let Some(extension) = path.extension() {
+    if let Some(extension) = extension {
         name.push(".");
         name.push(extension);
     }

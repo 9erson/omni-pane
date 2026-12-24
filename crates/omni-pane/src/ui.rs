@@ -1518,7 +1518,21 @@ impl Render for Workspace {
                         // transforms with the batch verbs that apply to it.
                         let transforms = match &summary {
                             Some(_) => self.batch_transforms(cx),
-                            None => transforms,
+                            None => {
+                                // #641: a row picked in a directory tab.
+                                let picked = inspected.is_none()
+                                    && self
+                                        .views
+                                        .get(&current)
+                                        .and_then(|v| v.as_directory())
+                                        .is_some_and(|f| !f.read(cx).selected_paths().is_empty());
+                                let mut rows = transforms;
+                                rows.extend(picked.then_some((
+                                    "Create Archive…",
+                                    crate::commands::Command::CreateArchive,
+                                )));
+                                rows
+                            }
                         };
                         // #626: presets follow their own subject, hidden
                         // while Get Info binds the card to another file.

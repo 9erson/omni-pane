@@ -168,6 +168,8 @@ pub(super) enum Command {
     MergeAudio,
     /// #632: tags and cover art of the selection or the active audio file.
     EditAudioMetadata,
+    /// #641: pack the selection into a new archive.
+    CreateArchive,
     BatchOptimize,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
@@ -494,6 +496,7 @@ pub(super) enum Overlay {
     /// #640: split by markers or merge audio files.
     AudioJoin(crate::audio_join::AudioJoinSheet),
     AudioTags(crate::audio_tag_sheet::AudioTagSheet),
+    Archive(crate::archive_sheet::ArchiveSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
 }
@@ -1642,6 +1645,7 @@ impl Workspace {
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
+            Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
             Command::RunPreset(key) => self.run_preset(key, w, cx),
             Command::RunPipeline(key) => self.run_pipeline(key, w, cx),
             Command::Zen => {
@@ -3386,6 +3390,7 @@ impl Workspace {
             Overlay::AudioJoin(sheet) => sheet.label(),
             Overlay::Jobs(_) => "Background Jobs",
             Overlay::AudioTags(_) => "Edit Audio Metadata",
+            Overlay::Archive(_) => "Create Archive",
         };
         div()
             .absolute()
@@ -3448,6 +3453,9 @@ impl Workspace {
                             overlay, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Archive(_)), |el| {
+                        el.child(crate::archive_sheet::render_overlay_archive(overlay, cx))
+                    })
                     .when(matches!(overlay, Overlay::Jobs(_)), |el| {
                         el.child(crate::jobs_popover::render_overlay_jobs(
                             self, overlay, w, cx,
@@ -3475,6 +3483,8 @@ impl Workspace {
                                     this.password_cancelled(w, cx);
                                 } else if matches!(this.overlay, Some(Overlay::Convert { .. })) {
                                     this.convert_sheet_cancel(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Archive(_))) {
+                                    this.archive_sheet_cancel(w, cx);
                                 } else if matches!(this.overlay, Some(Overlay::Jobs(_))) {
                                     this.close_jobs_popover(w, cx);
                                 } else {
