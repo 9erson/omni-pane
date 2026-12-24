@@ -1032,6 +1032,8 @@ pub struct SheetView {
     header: bool,
     formulas: bool,
     delimiter: Option<char>,
+    /// The go-to-address draft (#531); runtime-only.
+    go_to_input: gpui::Entity<gpui_component::input::InputState>,
     query: gpui::Entity<gpui_component::input::InputState>,
     /// The filter composer's operand input (Tools panel, #526).
     filter_input: gpui::Entity<gpui_component::input::InputState>,
@@ -1099,6 +1101,9 @@ impl SheetView {
             formulas: false,
             delimiter: None,
             query,
+            go_to_input: cx.new(|cx| {
+                gpui_component::input::InputState::new(window, cx).placeholder("Go to · B412")
+            }),
             filter_input: cx.new(|cx| {
                 gpui_component::input::InputState::new(window, cx)
                     .placeholder("Operand · 100 or 2024-01-01")
@@ -1450,7 +1455,74 @@ impl SheetView {
             SheetCommand::DeleteColumn => self.structural_from_selection(false, false, cx),
             SheetCommand::FindNext => self.step_find(true, cx),
             SheetCommand::FindPrevious => self.step_find(false, cx),
+            SheetCommand::JumpEdge(dr, dc) => self.jump_edge(dr, dc, cx),
+            SheetCommand::GoToCell => self.open_go_to(window, cx),
+            SheetCommand::CommitGoTo => self.commit_go_to(window, cx),
         }
+    }
+
+    /// Home/End and ⌘+arrows (#531) over the visible grid.
+    fn jump_edge(&mut self, dr: i32, dc: i32, cx: &mut Context<Self>) {
+        let head = self
+            .selection
+            .map(|(_, head)| head)
+            .or_else(|| self.first_cell());
+        // A step far past either end clamps onto the edge.
+        let far = |d: i32| d.signum() * i32::MAX;
+        let Some(next) = self.step_cell(head, far(dr), far(dc)) else {
+            return;
+        };
+        self.selection = Some((next, next));
+        self.reveal_cell(next);
+        cx.notify();
+    }
+
+    fn open_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loaded.is_none() {
+            return;
+        }
+        if self.cell_edit.is_some() {
+            self.commit_cell_edit(None, window, cx);
+        }
+        self.panel = Panel::Tools;
+        self.go_to_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        // Deferred: the palette refocuses the tab after running a command,
+        // and the field must win that.
+        cx.defer_in(window, |this, window, cx| {
+            this.go_to_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    fn commit_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let text = self.go_to_input.read(cx).value().to_string();
+        let Some(target) = omni_core::sheet_edit::parse_cell_address(&text) else {
+            self.save_status = Some("Type a cell address such as B412".into());
+            cx.notify();
+            return;
+        };
+        let Some((row, col)) = omni_core::sheet_edit::go_to_target(
+            &self.order,
+            sheet.start,
+            sheet.rows as usize,
+            sheet.cols as usize,
+            target,
+        ) else {
+            self.save_status = Some("No visible cells".into());
+            cx.notify();
+            return;
+        };
+        let cell = (sheet.start.0 + row as u32, sheet.start.1 + col as u32);
+        self.selection = Some((cell, cell));
+        self.reveal_cell(cell);
+        self.save_status = None;
+        window.focus(&self.shell.focus);
+        cx.notify();
     }
 
     fn selected_source(&self) -> Option<(usize, usize)> {
@@ -3135,6 +3207,13 @@ impl SheetView {
                     .child(button("sheet-find-prev", "Prev".into(), A::FindPrev))
                     .child(button("sheet-find-next", "Next".into(), A::Find))
                     .children(self.find_count_label(cx))
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .key_context(crate::command_registry::KEY_CTX_SHEET_GOTO)
+                            .child(gpui_component::input::Input::new(&self.go_to_input).small()),
+                    )
                     .child(button("sheet-reset", "Reset".into(), A::Reset))
                     .child(button(
                         "sheet-header",

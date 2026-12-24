@@ -227,6 +227,13 @@ pub(crate) enum SheetCommand {
     FindNext,
     /// Step to the previous find match, wrapping at the start (#530).
     FindPrevious,
+    /// Jump toward a used-range edge (#531): `(-1|0|1, -1|0|1)` moves to
+    /// the first or last visible row or column, keeping the other axis.
+    JumpEdge(i32, i32),
+    /// Open the Tools panel with the go-to-address field focused (#531).
+    GoToCell,
+    /// Jump to the address typed into the go-to field (#531).
+    CommitGoTo,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor

@@ -1022,6 +1022,46 @@ pub fn step_match(matches: &[usize], current: Option<usize>, forward: bool) -> O
     })
 }
 
+/// Parse a `B412`-style address into absolute zero-based `(row, col)`
+/// (#531). Case-insensitive; `None` for anything else.
+pub fn parse_cell_address(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (letters, digits) = text.split_at(split);
+    if letters.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let col = letters.bytes().try_fold(0u32, |acc, b| {
+        acc.checked_mul(26)?
+            .checked_add(u32::from(b.to_ascii_uppercase() - b'A') + 1)
+    })?;
+    let row: u32 = digits.parse().ok()?;
+    Some((row.checked_sub(1)?, col - 1))
+}
+
+/// Where a go-to lands (#531): the absolute `address` clamped into the used
+/// range starting at `start`, as `(visual_row, col)` in used-range terms.
+/// Rows are addressed by their source number, matching the gutter; a row
+/// hidden by filters resolves to the nearest visible source row.
+pub fn go_to_target(
+    order: &[usize],
+    start: (u32, u32),
+    rows: usize,
+    cols: usize,
+    address: (u32, u32),
+) -> Option<(usize, usize)> {
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let row = (address.0.saturating_sub(start.0) as usize).min(rows - 1);
+    let col = (address.1.saturating_sub(start.1) as usize).min(cols - 1);
+    let (visual, _) = order
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, source)| source.abs_diff(row))?;
+    Some((visual, col))
+}
+
 /// One in-flight inline cell edit (#417). The GPUI host owns the focused
 /// input; this session owns the decision: what the keystroke seeded, what
 /// commit writes back through `SheetEdits::set_cell` (the only write path),
@@ -1807,6 +1847,28 @@ mod tests {
             }
         };
         assert_eq!(find_matches(&order, 2, "alpha", edited), [0, 3, 4]);
+    }
+
+    #[test]
+    fn cell_addresses_parse_case_insensitively() {
+        assert_eq!(parse_cell_address("B412"), Some((411, 1)));
+        assert_eq!(parse_cell_address(" aa1 "), Some((0, 26)));
+        for bad in ["", "B", "412", "B0", "B4C", "4B", "B-1", "ZZZZZZZZZZ1"] {
+            assert_eq!(parse_cell_address(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn go_to_clamps_to_used_range_and_follows_visual_order() {
+        let order = [2, 0, 1];
+        // Used range B5:D7.
+        let target = |address| go_to_target(&order, (4, 1), 3, 3, address);
+        assert_eq!(target((4, 1)), Some((1, 0)), "source row 0 is visual row 1");
+        assert_eq!(target((999, 99)), Some((0, 2)), "clamps to the last cell");
+        assert_eq!(target((0, 0)), Some((1, 0)), "clamps to the first cell");
+        // A filtered-out row lands on the nearest visible one.
+        assert_eq!(go_to_target(&[0, 3], (0, 0), 4, 1, (2, 0)), Some((1, 0)));
+        assert_eq!(go_to_target(&[], (0, 0), 4, 1, (2, 0)), None);
     }
 
     #[test]

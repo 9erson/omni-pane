@@ -39,6 +39,9 @@ pub(crate) const KEY_CTX_SHEET_NON_INPUT: &str = "SheetViewer && !Input";
 /// [`KEY_CTX_SHEET_FIND_INPUT`] to outrank the input's own Enter.
 pub(crate) const KEY_CTX_SHEET_FIND: &str = "SheetFind";
 pub(crate) const KEY_CTX_SHEET_FIND_INPUT: &str = "SheetFind > Input";
+/// The go-to-address field, isolated the same way (#531).
+pub(crate) const KEY_CTX_SHEET_GOTO: &str = "SheetGoTo";
+pub(crate) const KEY_CTX_SHEET_GOTO_INPUT: &str = "SheetGoTo > Input";
 /// The inline cell-edit input wrapper inside the sheet viewer (#417). The
 /// descendant form matches at the input node's depth, equal to the input's
 /// own bindings, so the later-registered commit/cancel rows win the
@@ -704,6 +707,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Find Previous Match",
         sheet(SheetCommand::FindPrevious),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Go to Cell…",
+        sheet(SheetCommand::GoToCell),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Jump to First Row",
+        sheet(SheetCommand::JumpEdge(-1, 0)),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Jump to Last Row",
+        sheet(SheetCommand::JumpEdge(1, 0)),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Jump to First Column",
+        sheet(SheetCommand::JumpEdge(0, -1)),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Jump to Last Column",
+        sheet(SheetCommand::JumpEdge(0, 1)),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
     spec(
@@ -1489,6 +1517,42 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "shift-enter",
         sheet(SheetCommand::FindPrevious),
         KEY_CTX_SHEET_FIND_INPUT,
+    ),
+    (
+        "home",
+        sheet(SheetCommand::JumpEdge(0, -1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "end",
+        sheet(SheetCommand::JumpEdge(0, 1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "cmd-up",
+        sheet(SheetCommand::JumpEdge(-1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "cmd-down",
+        sheet(SheetCommand::JumpEdge(1, 0)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "cmd-left",
+        sheet(SheetCommand::JumpEdge(0, -1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    (
+        "cmd-right",
+        sheet(SheetCommand::JumpEdge(0, 1)),
+        KEY_CTX_SHEET_NON_INPUT,
+    ),
+    ("cmd-g", sheet(SheetCommand::GoToCell), KEY_CTX_SHEET),
+    (
+        "enter",
+        sheet(SheetCommand::CommitGoTo),
+        KEY_CTX_SHEET_GOTO_INPUT,
     ),
     ("cmd-shift-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),
     ("cmd-=", sheet(SheetCommand::ZoomIn), KEY_CTX_SHEET),

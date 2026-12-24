@@ -106,6 +106,8 @@ mod sheet_filter_chips_test;
 #[cfg(test)]
 mod sheet_find_test;
 #[cfg(test)]
+mod sheet_go_to_test;
+#[cfg(test)]
 mod sheet_sort_click_test;
 #[cfg(test)]
 mod sheet_structure_test;
