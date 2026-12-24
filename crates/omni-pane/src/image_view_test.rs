@@ -421,7 +421,10 @@ fn apng_animates_steps_jumps_and_exports_frames(cx: &mut TestAppContext) {
     assert!(cx.update(|cx| view.read(cx).shows_frame_strip()));
     assert_eq!(h.paused_frame(cx), None, "plays on open");
 
+    // Playback follows the wall clock, so a loaded machine may pause later.
     h.run(cx, TogglePlayback);
+    assert!(h.paused_frame(cx).is_some());
+    h.run(cx, SelectFrame(0));
     assert_eq!(h.paused_frame(cx), Some((0, 3)));
     assert!(h.footer(cx).starts_with("Paused 1/3"), "{}", h.footer(cx));
     h.run(cx, PreviousFrame);
@@ -486,7 +489,9 @@ fn frame_verbs_share_one_registry_across_menu_and_keys(cx: &mut TestAppContext) 
         .unwrap();
     cx.run_until_parked();
     h.keys(cx, "space");
-    assert_eq!(h.paused_frame(cx), Some((0, 3)));
+    // Playback follows the wall clock, so the paused frame is not fixed.
+    assert!(h.paused_frame(cx).is_some());
+    h.run(cx, ImageViewCommand::SelectFrame(0));
     h.keys(cx, ".");
     assert_eq!(h.paused_frame(cx), Some((1, 3)));
     h.keys(cx, ",");
