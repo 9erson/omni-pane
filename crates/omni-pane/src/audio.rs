@@ -34,7 +34,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use std::{
     cell::Cell,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -2164,10 +2164,13 @@ impl AudioView {
     }
 
     /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
-    /// (#370): the edited samples re-encode through the local FFmpeg into the
-    /// same container, and the disk `Stamp` plus full-content fingerprint are
-    /// re-verified before the unique-temp rename so concurrent external edits
-    /// are never overwritten.
+    /// (#370), expressed as the shared save flow's serializer (spec #473)
+    /// rather than a second skeleton: the double stamp-and-fingerprint
+    /// verification runs once before the encode inside the serializer and
+    /// again immediately before the rename via the flow's re-verification
+    /// hook, and the flow owns the conflict guard, the unique no-clobber
+    /// publish, the completion-time generation re-check and the
+    /// watch-stamp observation.
     fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
         let Some(buf) = self.edit_buffer.as_ref() else {
             let reason = "Open the file in Edit before saving".to_owned();
@@ -2182,44 +2185,50 @@ impl AudioView {
         if self.shell.flow.is_saving() {
             return Task::ready(Err("Save already in progress".into()));
         }
-        self.shell.flow.try_begin("Save already in progress").ok();
         let snapshot = buf.snapshot();
         let format = self.format.clone();
         let path = self.path.clone();
-        let work_format = format.clone();
-        let work_path = path.clone();
-        let work = cx.background_executor().spawn(async move {
-            let edited_wav = snapshot.encode_wav_pcm16().map_err(|e| e.to_string())?;
-            ffmpeg_inplace_save(&work_path, &work_format, &edited_wav, expected)
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.shell.flow.finish();
-                cx.notify();
-                match result {
-                    Ok(revision) if this.path == path && this.edit_baseline == Some(expected) => {
-                        this.shell.watch.observe(revision.0);
-                        this.file_size = revision.0.len;
-                        this.edit_baseline = Some(revision);
-                        if let Some(buf) = this.edit_buffer.as_mut() {
-                            buf.clear_dirty();
-                        }
-                        this.refresh_after_save = !this.editing;
-                        this.edit_status = Some(format!("Saved {format} in place"));
-                        Ok(())
+        let saved_format = format.clone();
+        let verify = baseline_reverify(
+            &path,
+            expected,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
+        let plan = SavePlan::new(
+            "Save already in progress".into(),
+            "Audio changed during save".into(),
+            "Audio viewer closed during save".into(),
+        )
+        .with_reverify(verify.clone());
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected.0),
+            plan,
+            move || {
+                let edited_wav = snapshot
+                    .encode_wav_pcm16()
+                    .map_err(|e| SaveFailure::failed(e.to_string()))?;
+                ffmpeg_transcode(&format, &edited_wav, verify.as_ref())
+            },
+            move |this, _cx, result| match result {
+                Ok(outcome) => {
+                    this.file_size = outcome.stamp.len;
+                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
+                    if let Some(buf) = this.edit_buffer.as_mut() {
+                        buf.clear_dirty();
                     }
-                    other => {
-                        let reason = other
-                            .err()
-                            .unwrap_or_else(|| "Audio changed during save".into());
-                        this.edit_status = Some(format!("Save failed · {reason}"));
-                        Err(reason)
-                    }
+                    this.refresh_after_save = !this.editing;
+                    this.edit_status = Some(format!("Saved {saved_format} in place"));
+                    Ok(())
                 }
-            })
-            .map_err(|e| e.to_string())?
-        })
+                Err(failure) => {
+                    let reason = failure.message();
+                    this.edit_status = Some(format!("Save failed · {reason}"));
+                    Err(reason)
+                }
+            },
+        )
     }
 
     fn command_button(&self, id: &'static str, label: &'static str, cmd: AudioCommand) -> Button {
@@ -3611,29 +3620,24 @@ fn build_buffer_player(
     Ok((Arc::new(player), output))
 }
 
-/// Background body of an `InPlaceFfmpeg` save (#370): verify the load-time
-/// `Stamp` and full-content fingerprint, transcode the *edited* samples
-/// (serialized as `edited_wav`) through the local FFmpeg into the same
-/// container, re-verify immediately before the rename, then publish atomically
-/// over `path`. Returns the new baseline.
-fn ffmpeg_inplace_save(
-    path: &Path,
+/// Background body of an `InPlaceFfmpeg` save (#370), now the shared save
+/// flow's serializer (spec #473): the caller runs the load-baseline
+/// stamp-and-fingerprint verification *before* the encode and hands the
+/// same hook to the flow, which re-runs it immediately before the rename;
+/// the transcode itself stages the edited samples as a private WAV,
+/// transcodes through the whitelisted local FFmpeg into the same container,
+/// and returns the encoded bytes for the flow's atomic publish.
+fn ffmpeg_transcode(
     format: &str,
     edited_wav: &[u8],
-    expected: (Stamp, u64),
-) -> Result<(Stamp, u64), String> {
-    let verify = || -> Result<(), String> {
-        crate::file_watch::check_save_conflict(path, Some(expected.0))?;
-        if fingerprint(&read_edit_bytes(path).map_err(|e| e.to_string())?) != expected.1 {
-            return Err("File changed on disk. Export a copy to keep both versions.".into());
-        }
-        Ok(())
-    };
+    verify: &(impl Fn() -> Result<(), SaveFailure> + ?Sized),
+) -> Result<Vec<u8>, SaveFailure> {
     verify()?;
-    let stage = Stage::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let stage =
+        Stage::new(&std::env::temp_dir()).map_err(|e| SaveFailure::failed(e.to_string()))?;
     let input = stage
         .write("edited.wav", edited_wav)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| SaveFailure::failed(e.to_string()))?;
     let job = Conversion {
         target: ffmpeg_target(format),
         stream: 0,
@@ -3643,16 +3647,15 @@ fn ffmpeg_inplace_save(
     };
     let staged = job
         .execute(&input, &stage, &|| false)
-        .map_err(|e| e.to_string())?;
-    let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
+        .map_err(|e| SaveFailure::failed(e.to_string()))?;
+    let bytes = fs::read(&staged).map_err(|e| SaveFailure::failed(e.to_string()))?;
     drop(stage);
     if bytes.len() as u64 > MAX_EDIT_BYTES {
-        return Err("Encoded output exceeds the 128 MiB limit".into());
+        return Err(SaveFailure::failed(
+            "Encoded output exceeds the 128 MiB limit",
+        ));
     }
-    // Re-verify after the encode and immediately before the rename.
-    verify()?;
-    save_bytes_atomic(path, &bytes).map_err(|err| err.to_string())?;
-    Ok((Stamp::read(path), fingerprint(&bytes)))
+    Ok(bytes)
 }
 
 /// The FFmpeg container each in-place format saves into (#370). Only formats
@@ -3668,38 +3671,6 @@ fn ffmpeg_target(format: &str) -> Target {
         "CAF" => Target::Caf,
         _ => Target::Flac,
     }
-}
-
-/// Write `bytes` over `path` via a unique no-clobber temp file and rename.
-/// Conflict verification is the caller's job and happens before this runs.
-fn save_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let tmp = unique_temp_path(path, "ffmpeg");
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// Unique temp path beside `path` for an atomic save: pid plus an invocation
-/// counter, mirroring `omni_core::store::save_text`, so overlapping saves
-/// never share (and truncate) one deterministic temp file.
-fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "{label}-{}-{}.omni-tmp",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 /// The load-baseline re-verification both in-place save paths ride the
@@ -3794,21 +3765,8 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_byte_saves_are_atomic_and_leave_no_debris() {
-        let dir =
-            std::env::temp_dir().join(format!("omni-audio-ffmpeg-save-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("song.flac");
-        save_bytes_atomic(&path, b"first").unwrap();
-        save_bytes_atomic(&path, b"second").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"second");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temp debris");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     #[ignore = "requires FFmpeg with the FLAC encoder"]
-    fn ffmpeg_inplace_save_round_trips_edits_and_rejects_external_changes() {
+    fn ffmpeg_transcode_serializer_round_trips_edits_and_rejects_external_changes() {
         let dir = Stage::new(&std::env::temp_dir()).unwrap();
         let wav = dir.write("tone.wav", &rising_sine_wav_bytes()).unwrap();
         let flac = dir.write("tone.flac", &[]).unwrap();
@@ -3827,26 +3785,43 @@ mod tests {
             buf.encode_wav_pcm16().unwrap()
         };
 
-        // A concurrent external change after load is rejected, never overwritten.
+        // A concurrent external change after load is rejected by the
+        // serializer's pre-encode verification, never overwritten.
         fs::write(&flac, b"external edit").unwrap();
-        let err = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, baseline).unwrap_err();
-        assert!(err.contains("changed on disk"), "{err}");
+        let verify = baseline_reverify(
+            &flac,
+            baseline,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
+        let err = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap_err();
+        let message = err.message();
+        assert!(message.contains("changed on disk"), "{message}");
         assert_eq!(fs::read(&flac).unwrap(), b"external edit");
         fs::write(&flac, &original).unwrap();
         // Restoring the bytes still moves the Stamp's mtime; the view would
         // have reloaded a fresh baseline in this situation.
         let restored = (Stamp::read(&flac), fingerprint(&original));
+        let verify = baseline_reverify(
+            &flac,
+            restored,
+            "File changed on disk. Export a copy to keep both versions.",
+        );
 
-        // A clean save publishes the edited, FLAC-encoded samples atomically.
-        let saved = ffmpeg_inplace_save(&flac, "FLAC", &edited_wav, restored).unwrap();
+        // A clean save publishes the edited, FLAC-encoded samples atomically
+        // through the flow: the serializer transcodes, the flow re-runs the
+        // verification immediately before the rename.
+        let bytes = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap();
+        let (stamp, published) =
+            crate::save_flow::publish_bytes(&flac, bytes, Some(restored.0), Some(&*verify))
+                .unwrap();
         let written = fs::read(&flac).unwrap();
         assert_ne!(written, original, "the edited samples were saved");
         assert!(
             written.starts_with(b"fLaC"),
             "output stays in the container"
         );
-        assert_eq!(saved.1, fingerprint(&written));
-        assert_eq!(saved.0.len, written.len() as u64);
+        assert_eq!(&*published, &written[..]);
+        assert_eq!(stamp.len, written.len() as u64);
         drop(dir);
     }
 

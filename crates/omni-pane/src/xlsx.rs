@@ -1743,13 +1743,13 @@ fn serialize_save(
     sheet: u32,
 ) -> Result<Vec<u8>, SaveFailure> {
     if let Some(reason) = loaded.refusal(path) {
-        return Err(SaveFailure::Refused(reason));
+        return Err(SaveFailure::refused(reason));
     }
     let data = loaded
         .delimited
         .as_ref()
         .filter(|_| sheet == 0)
-        .ok_or_else(|| SaveFailure::Refused("Missing source for this sheet".into()))?;
+        .ok_or_else(|| SaveFailure::refused("Missing source for this sheet"))?;
     let output = data.layout.serialize(
         &data.source,
         data.delimiter,
