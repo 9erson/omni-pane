@@ -213,6 +213,7 @@ mod title_strip_test;
 mod tooltip;
 mod ui;
 mod video;
+mod video_edit;
 mod viewer;
 mod viewer_commands;
 #[cfg(test)]

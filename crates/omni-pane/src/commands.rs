@@ -2594,6 +2594,11 @@ impl Workspace {
                 ) {
                     return;
                 }
+                if let crate::viewer_commands::ViewerCommand::Video(verb) = viewer_command
+                    && self.run_video_edit(verb, w, cx)
+                {
+                    return;
+                }
                 // #457 Model3d shell-level verbs: snapshot export runs
                 // against the view's on-screen frame through the shared
                 // never-overwrite PNG writer; the Vision Pro handoff opens

@@ -64,6 +64,9 @@ pub struct VideoView {
     /// Window activation/deactivation edges re-run the policy even though
     /// the workspace sync never fires for them.
     _activation: Option<Subscription>,
+    /// #627 In/Out markers in milliseconds. Runtime-only: never part of
+    /// `Resource`, so session restore cannot bring them back.
+    trim: (Option<u64>, Option<u64>),
 }
 
 impl VideoView {
@@ -91,6 +94,7 @@ impl VideoView {
             playback_failed: None,
             last_bounds: None,
             _activation: Some(activation),
+            trim: (None, None),
         };
         this.reload(window, cx);
         file_watch::poll_loop(
@@ -138,6 +142,17 @@ impl VideoView {
             rows.push(("Size".into(), format!("{} bytes", self.file_size)));
         }
         rows.extend(self.rows.clone());
+        let time = |at: Option<u64>| at.map(omni_core::viewer::format_audio_time);
+        if self.trim != (None, None) {
+            rows.push((
+                "Trim range".into(),
+                format!(
+                    "{} – {}",
+                    time(self.trim.0).unwrap_or_else(|| "start".into()),
+                    time(self.trim.1).unwrap_or_else(|| "end".into())
+                ),
+            ));
+        }
         rows
     }
 
@@ -147,6 +162,32 @@ impl VideoView {
     /// a GPUI-drawn transport we do not draw.
     pub fn is_playing(&self) -> bool {
         self.host.is_playing()
+    }
+
+    /// The playhead, or 0 before the player exists.
+    pub fn position_ms(&self) -> u64 {
+        self.host.position_ms()
+    }
+
+    pub fn trim_markers(&self) -> (Option<u64>, Option<u64>) {
+        self.trim
+    }
+
+    /// Pin the start or end marker at the playhead and return it.
+    pub fn mark_trim(&mut self, start: bool, cx: &mut Context<Self>) -> u64 {
+        let at = self.position_ms();
+        if start {
+            self.trim.0 = Some(at);
+        } else {
+            self.trim.1 = Some(at);
+        }
+        cx.notify();
+        at
+    }
+
+    pub fn clear_trim(&mut self, cx: &mut Context<Self>) {
+        self.trim = (None, None);
+        cx.notify();
     }
 
     /// Receive the workspace-synced host-policy inputs and re-run the
@@ -239,6 +280,8 @@ impl VideoView {
         self.playback_failed = None;
         self.last_bounds = None;
         self.probed = false;
+        // Markers belong to the content they were set on.
+        self.trim = (None, None);
         let path = self.path.clone();
         // The probe is GPUI-free and bounded (`quick_metadata_rows` caps its
         // read at 512 KiB), so it runs on the background executor and the
@@ -320,6 +363,13 @@ impl VideoView {
             VideoCommand::SeekBackward => self.host.seek_by_seconds(-10.0),
             VideoCommand::SeekForward => self.host.seek_by_seconds(10.0),
             VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
+            // Handled by `Workspace::run_video_edit`.
+            VideoCommand::SetTrimStart
+            | VideoCommand::SetTrimEnd
+            | VideoCommand::ClearTrim
+            | VideoCommand::Trim
+            | VideoCommand::ExtractAudio
+            | VideoCommand::CaptureFrame => {}
         }
         cx.notify();
     }
@@ -420,9 +470,13 @@ impl Focusable for VideoView {
 }
 
 fn menu_rows() -> Vec<ViewerMenuEntry> {
-    let mut rows =
-        ViewerMenuBuilder::registry(|cmd| matches!(cmd, Command::Viewer(ViewerCommand::Video(_))))
-            .build();
+    let mut rows = ViewerMenuBuilder::registry(|cmd| {
+        matches!(
+            cmd,
+            Command::Viewer(ViewerCommand::Video(_)) | Command::Convert | Command::Optimize
+        )
+    })
+    .build();
     // Local video files only offer Finder and Open With.
     rows.retain(|entry| !matches!(entry, ViewerMenuEntry::Row(row) if row.command == Command::OpenInDefaultBrowser));
     rows
@@ -784,6 +838,17 @@ mod native {
             rate > 0.0
         }
 
+        pub(super) fn position_ms(&self) -> u64 {
+            let Some(player) = &self.player else {
+                return 0;
+            };
+            let now: CMTime = unsafe { msg_send![&**player, currentTime] };
+            if now.timescale <= 0 {
+                return 0;
+            }
+            (now.value as f64 * 1000.0 / f64::from(now.timescale)).max(0.0) as u64
+        }
+
         pub(super) fn toggle_play(&self) {
             if let Some(player) = &self.player {
                 unsafe {
@@ -961,6 +1026,9 @@ mod native {
         pub(super) fn set_hidden(&self, _: bool) {}
         pub(super) fn is_playing(&self) -> bool {
             false
+        }
+        pub(super) fn position_ms(&self) -> u64 {
+            0
         }
         pub(super) fn toggle_play(&self) {}
         pub(super) fn seek_by_seconds(&self, _: f64) {}

@@ -778,6 +778,9 @@ pub(crate) fn inspector_transforms(
                     | Command::CheckSchema
                     | Command::ValidateJson
             ) || matches!(spec.command,
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
+                    if verb.edits_file()
+            ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
                     if image_cmd.preset().is_some()
             ) || matches!(

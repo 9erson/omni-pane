@@ -64,6 +64,8 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "x
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is
 # only reachable through the ObjC runtime; production code uses its C API.
+# AVFoundation export completion handler (#627).
+block2 = "0.6"
 objc2 = "0.6"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"

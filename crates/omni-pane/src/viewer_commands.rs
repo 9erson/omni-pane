@@ -934,6 +934,29 @@ pub(crate) enum VideoCommand {
     SeekForward,
     /// Absolute seek to a millisecond position from the start.
     SeekTo(u64),
+    /// Runtime-only In/Out markers at the playhead (#627).
+    SetTrimStart,
+    SetTrimEnd,
+    ClearTrim,
+    /// Open `ConvertSheet` for a trimmed copy, the audio track or one frame.
+    Trim,
+    ExtractAudio,
+    CaptureFrame,
+}
+
+impl VideoCommand {
+    /// Verbs that need a file AVFoundation can edit, unlike transport.
+    pub(crate) const fn edits_file(self) -> bool {
+        matches!(
+            self,
+            Self::SetTrimStart
+                | Self::SetTrimEnd
+                | Self::ClearTrim
+                | Self::Trim
+                | Self::ExtractAudio
+                | Self::CaptureFrame
+        )
+    }
 }
 
 /// EPUB viewer verbs (#475).

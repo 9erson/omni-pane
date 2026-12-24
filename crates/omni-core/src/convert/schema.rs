@@ -191,7 +191,11 @@ impl OptionKind {
                 default_end_ms,
             } => OptionValue::TimeRange {
                 start_ms: default_start_ms,
-                end_ms: default_end_ms,
+                // 0 stands for "the end of the source".
+                end_ms: match default_end_ms {
+                    0 => source.duration_ms.unwrap_or(0),
+                    end => end,
+                },
             },
             Self::Dimensions {
                 default_width,
@@ -289,6 +293,11 @@ pub fn validate_options_for(
     let mut errors = Vec::new();
     for field in schema.visible_fields(source, values) {
         validate_field(field, values.get(field.key), &mut errors);
+    }
+    for error in crate::video_convert::bounds_errors(schema, source, values) {
+        if !errors.iter().any(|e| e.key == error.key) {
+            errors.push(error);
+        }
     }
     if errors.is_empty() {
         Ok(())

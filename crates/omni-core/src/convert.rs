@@ -108,6 +108,10 @@ pub enum FormatId {
     Odt,
     Rtf,
     Epub,
+    // Video
+    Mp4,
+    Mov,
+    M4v,
 }
 
 impl FormatId {
@@ -152,6 +156,9 @@ impl FormatId {
         Self::Odt,
         Self::Rtf,
         Self::Epub,
+        Self::Mp4,
+        Self::Mov,
+        Self::M4v,
     ];
 
     pub fn category(self) -> FormatCategory {
@@ -193,6 +200,7 @@ impl FormatId {
             | Self::Notebook => FormatCategory::DataText,
             Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
             Self::Epub => FormatCategory::Ebook,
+            Self::Mp4 | Self::Mov | Self::M4v => FormatCategory::Video,
         }
     }
 
@@ -238,6 +246,9 @@ impl FormatId {
             Self::Odt => "ODT",
             Self::Rtf => "RTF",
             Self::Epub => "EPUB",
+            Self::Mp4 => "MP4",
+            Self::Mov => "MOV",
+            Self::M4v => "M4V",
         }
     }
 
@@ -287,6 +298,9 @@ impl FormatId {
             Self::Odt => &["odt"],
             Self::Rtf => &["rtf"],
             Self::Epub => &["epub"],
+            Self::Mp4 => &["mp4"],
+            Self::Mov => &["mov"],
+            Self::M4v => &["m4v"],
         }
     }
 
@@ -374,6 +388,7 @@ pub enum OperationKind {
     Thumbnail,
     MetadataRead,
     MetadataWrite,
+    Trim,
 }
 
 impl OperationKind {
@@ -390,6 +405,7 @@ impl OperationKind {
             Self::Thumbnail => "Thumbnail",
             Self::MetadataRead => "Read Metadata",
             Self::MetadataWrite => "Write Metadata",
+            Self::Trim => "Trim",
         }
     }
 }
@@ -469,6 +485,8 @@ pub struct SourceInfo {
     pub page_count: Option<usize>,
     pub dimensions: Option<(u32, u32)>,
     pub is_json_text: bool,
+    /// Video length from the container header, when known.
+    pub duration_ms: Option<u64>,
 }
 
 impl SourceInfo {
@@ -481,6 +499,7 @@ impl SourceInfo {
             page_count: None,
             dimensions: None,
             is_json_text: format == FormatId::Json,
+            duration_ms: None,
         }
     }
 
@@ -513,6 +532,9 @@ impl SourceInfo {
     pub fn from_path(path: &Path) -> Option<Self> {
         let format = FormatId::from_path(path)?;
         let mut info = Self::new(format).with_path(path);
+        if format.category() == FormatCategory::Video {
+            info.duration_ms = crate::video_convert::duration_ms(path);
+        }
         if format.category() == FormatCategory::Image {
             if path.is_file() {
                 info.is_animated =
@@ -602,6 +624,10 @@ pub enum RouteProvider {
     Audio {
         target: AudioTarget,
     },
+    /// Native AVFoundation video operations (#627).
+    Video {
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -638,7 +664,11 @@ impl ConversionRoute {
                     EngineAvailability::Available
                 } else {
                     EngineAvailability::PlatformUnavailable {
-                        reason: "Requires macOS ImageIO (unavailable on this platform)".into(),
+                        reason: match self.provider {
+                            RouteProvider::Video { .. } => crate::video_convert::UNAVAILABLE,
+                            _ => "Requires macOS ImageIO (unavailable on this platform)",
+                        }
+                        .into(),
                     }
                 }
             }
@@ -726,6 +756,7 @@ pub fn supports_convert(source: &SourceInfo) -> bool {
         route.operation == OperationKind::Convert
             && route.supports_source(source)
             && (route.target != source.format
+                || matches!(route.provider, RouteProvider::Video { .. })
                 || matches!(
                     route.provider,
                     RouteProvider::TextExport {
@@ -766,6 +797,7 @@ pub fn available_targets_for_source_with_platform(
         // Skip convert-to-self unless it's a container rewrite like XML->binary plist.
         if operation == OperationKind::Convert
             && route.target == source.format
+            && !matches!(route.provider, RouteProvider::Video { .. })
             && !matches!(
                 route.provider,
                 RouteProvider::TextExport {
@@ -1006,6 +1038,28 @@ pub fn fidelity_notes(
                 ),
             });
         }
+    }
+
+    // Video disclosures.
+    if source.format.category() == FormatCategory::Video {
+        let copies = values.get("codec").and_then(OptionValue::as_choice) == Some("copy");
+        let (title, detail) = match target.category() {
+            FormatCategory::Image => ("Single frame", "One still image at the chosen time."),
+            FormatCategory::Audio => ("Audio only", "The audio is re-encoded as AAC."),
+            _ if copies => (
+                "No re-encode",
+                "Streams are copied; cut points may land on nearby keyframes.",
+            ),
+            _ => (
+                "Lossy re-encode",
+                "Video and audio are compressed again and lose some detail.",
+            ),
+        };
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: title.into(),
+            detail: detail.into(),
+        });
     }
 
     // Text / config disclosures.

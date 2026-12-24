@@ -753,5 +753,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
+    routes.extend(crate::video_convert::routes());
+
     routes
 }

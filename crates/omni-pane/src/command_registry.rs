@@ -2154,6 +2154,36 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Video),
     ),
     spec(
+        "Set Trim Start",
+        video(VideoCommand::SetTrimStart),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Set Trim End",
+        video(VideoCommand::SetTrimEnd),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Clear Trim Range",
+        video(VideoCommand::ClearTrim),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Trim Video…",
+        video(VideoCommand::Trim),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Extract Audio from Video…",
+        video(VideoCommand::ExtractAudio),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Capture Video Frame…",
+        video(VideoCommand::CaptureFrame),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -2579,6 +2609,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
 /// no default keybinding. They render under Viewers with an empty shortcut
 /// column; Settings overrides do not apply (there is nothing to override).
 pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
+    video(VideoCommand::SetTrimStart),
+    video(VideoCommand::SetTrimEnd),
+    video(VideoCommand::ClearTrim),
+    video(VideoCommand::Trim),
+    video(VideoCommand::ExtractAudio),
+    video(VideoCommand::CaptureFrame),
     epub(EpubCommand::ToggleFocusedReading),
     // #396: per-book reader preferences ride the cheatsheet unbound too.
     epub(EpubCommand::IncreaseFontSize),
@@ -3753,6 +3789,17 @@ pub(crate) fn command_applies_with_facts(
             && target.applies(&ext, json);
     }
     if let Command::Viewer(viewer) = command {
+        // #627: MKV and WebM tabs have nothing native to trim or capture.
+        if matches!(viewer, ViewerCommand::Video(verb) if verb.edits_file())
+            && !matches!(
+                tab.map(|t| &t.resource),
+                Some(Resource::Media { path, .. })
+                    if omni_core::convert::FormatId::from_path(path)
+                        .is_some_and(|f| omni_core::video_convert::SOURCES.contains(&f))
+            )
+        {
+            return false;
+        }
         if !scope_applies(
             tab,
             CommandScope::Viewer(viewer.kind()),
@@ -5095,7 +5142,13 @@ mod palette_parity_tests {
                 }
                 VideoCommand::SeekBackward
                 | VideoCommand::SeekForward
-                | VideoCommand::SeekTo(_) => assert!(bindings.is_empty()),
+                | VideoCommand::SeekTo(_)
+                | VideoCommand::SetTrimStart
+                | VideoCommand::SetTrimEnd
+                | VideoCommand::ClearTrim
+                | VideoCommand::Trim
+                | VideoCommand::ExtractAudio
+                | VideoCommand::CaptureFrame => assert!(bindings.is_empty()),
             }
         }
     }

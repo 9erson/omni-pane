@@ -38,6 +38,9 @@ pub(crate) struct ConvertSource {
     /// Live editor text snapshot for editor tabs so unsaved drafts convert
     /// without touching the file on disk.
     pub(crate) editor_snapshot: Option<(String, String)>,
+    /// Values from the source tab (video trim markers and playhead) that
+    /// override a route's defaults.
+    pub(crate) prefill: OptionValues,
 }
 
 /// Live `InputState` handles backing text/numeric option fields for the
@@ -212,6 +215,11 @@ impl ConvertSheet {
             self.schema = batch.plan.schema.clone();
         }
         self.values = self.schema.defaults(&self.source.info);
+        for (key, value) in &self.source.prefill {
+            if let Some(slot) = self.values.get_mut(key) {
+                *slot = value.clone();
+            }
+        }
         self.field_inputs = build_field_inputs(&self.schema, &self.values, window, cx);
         self.parse_errors.clear();
         self.revalidate();
@@ -473,12 +481,14 @@ impl Workspace {
                     display_name,
                     base_path,
                     editor_snapshot: Some((ext, snapshot)),
+                    prefill: OptionValues::new(),
                 })
             }
             omni_core::Resource::Media { path, .. } => {
                 let info = SourceInfo::from_path(path)?;
                 let display_name = crate::name(path);
                 Some(ConvertSource {
+                    prefill: self.video_prefill(info.duration_ms, _cx),
                     info,
                     display_name,
                     base_path: path.clone(),
@@ -537,6 +547,8 @@ impl Workspace {
         };
         info.has_alpha = infos().any(|i| i.has_alpha);
         info.is_animated = infos().any(|i| i.is_animated);
+        // One trim range cannot default to every file's own length.
+        info.duration_ms = None;
         let source = ConvertSource {
             info,
             display_name: match paths.as_slice() {
@@ -545,6 +557,7 @@ impl Workspace {
             },
             base_path: paths[0].clone(),
             editor_snapshot: None,
+            prefill: OptionValues::new(),
         };
         let batch = BatchState {
             sources,
@@ -1063,6 +1076,26 @@ impl Workspace {
                         convert::exec::execute_audio(source, parent, target, &values, &|| {
                             ctx.is_cancelled()
                         })?;
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    Ok(())
+                },
+            ),
+            RouteProvider::Video { target } => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::HeavyExclusive,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                    let staged = stage.file(&crate::name(&wanted));
+                    omni_core::video_convert::execute(
+                        source,
+                        &staged,
+                        target,
+                        &values,
+                        &|| ctx.is_cancelled(),
+                        &|fraction| ctx.fraction(fraction),
+                    )?;
                     ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
                     Ok(())
                 },

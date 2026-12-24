@@ -7,9 +7,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::{
-    FidelityNote, FormatId, OperationKind, OptionSchema, OptionValues, RouteProvider, SourceInfo,
-    TargetOption, ValidationError, available_targets_for_source, base_output_name, exec,
-    fidelity_notes, registry_routes, resolve_route, schema,
+    FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
+    RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
+    base_output_name, exec, fidelity_notes, registry_routes, resolve_route, schema,
 };
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
 use crate::tools::ToolCapabilities;
@@ -66,7 +66,9 @@ pub fn batch_applicable(paths: &[PathBuf], operation: OperationKind) -> bool {
 
 /// Converting to the source's own format only makes sense for plist rewrites.
 fn converts(info: &SourceInfo, target: FormatId) -> bool {
-    target != info.format || info.format == FormatId::Plist
+    target != info.format
+        || info.format == FormatId::Plist
+        || info.format.category() == FormatCategory::Video
 }
 
 /// Targets at least one source can be converted to, most widely applicable
@@ -171,6 +173,18 @@ pub fn plan_batch(
                     }
                     let mut values = route.schema.defaults(&info);
                     values.extend(request.values.clone());
+                    let invalid = match route.provider {
+                        RouteProvider::Video { target } => {
+                            crate::video_convert::plan(target, &values, info.duration_ms).err()
+                        }
+                        _ => None,
+                    };
+                    if let Some(reason) = invalid {
+                        return BatchItem {
+                            source: source.path.clone(),
+                            plan: ItemPlan::Skip(reason),
+                        };
+                    }
                     for note in fidelity_notes(&route, &info, &values) {
                         if !notes.contains(&note) {
                             notes.push(note);
@@ -310,7 +324,10 @@ impl BatchPlan {
             } = &item.plan
             {
                 targets.insert(*target);
-                if matches!(provider, RouteProvider::Audio { .. }) {
+                if matches!(
+                    provider,
+                    RouteProvider::Audio { .. } | RouteProvider::Video { .. }
+                ) {
                     class = ConcurrencyClass::HeavyExclusive;
                 }
             }
@@ -377,6 +394,19 @@ fn run_item(
         RouteProvider::Audio { target } => {
             let (_stage, staged) =
                 exec::execute_audio(source, parent, target, values, &|| ctx.is_cancelled())?;
+            publish(&staged)?;
+        }
+        RouteProvider::Video { target } => {
+            let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
+            let staged = stage.file(&name);
+            crate::video_convert::execute(
+                source,
+                &staged,
+                target,
+                values,
+                &|| ctx.is_cancelled(),
+                &|fraction| ctx.fraction(fraction),
+            )?;
             publish(&staged)?;
         }
         RouteProvider::PlannedOnly => {
