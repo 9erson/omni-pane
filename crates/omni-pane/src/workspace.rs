@@ -416,6 +416,7 @@ impl Workspace {
             inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
+            clipboard_imports: HashMap::new(),
         };
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
@@ -2195,11 +2196,151 @@ impl Workspace {
         .detach();
     }
 
+    /// #460: the staged paths backing unsaved clipboard imports, for tests.
+    #[cfg(test)]
+    pub(super) fn clipboard_import_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.clipboard_imports.values().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        // #460: an unsaved clipboard import's staged file never outlives
+        // its tab. A promoted import dropped its marker at save time, so
+        // this only fires for a tab still backed by staging.
+        if let Some(staged) = self.clipboard_imports.remove(&id) {
+            omni_core::clipboard_import::remove_staged(&staged);
+        }
         self.capture_closed(id, cx);
         self.remove(id);
         self.focus_current(w, cx);
         self.persist(cx);
+    }
+
+    /// New from Clipboard (#460): read the clipboard's image or PDF data,
+    /// stage it, and open a new untitled tab over the staged file. The tab
+    /// is registered as an unsaved import — dirty from birth, close-protected,
+    /// promoted by Save As — until the user saves or discards it. An empty
+    /// or incompatible clipboard leaves the workspace untouched with a
+    /// transient pill.
+    pub(super) fn new_from_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((flavor, bytes)) = crate::clipboard_import::clipboard_media() else {
+            self.report_toast("Clipboard holds no image or PDF", cx);
+            return;
+        };
+        let staged = match omni_core::clipboard_import::stage(flavor, &bytes) {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.report_toast(format!("Cannot stage clipboard content: {error}"), cx);
+                return;
+            }
+        };
+        let resource = Resource::Media {
+            path: staged.path.clone(),
+            state: MediaState::for_kind(flavor.viewer_kind()),
+        };
+        self.add(resource, false, w, cx);
+        // `add` focuses the new tab; the staged path is registered against
+        // its id so dirty-close protection and Save As promotion find it.
+        let id = self.state.current();
+        self.clipboard_imports.insert(id, staged.path);
+        self.changed(cx);
+    }
+
+    /// Save As for an unsaved clipboard import (#460): the panel picks the
+    /// destination (no path exists to save over), the staged bytes become
+    /// the destination file, and the tab is promoted in place to a normal
+    /// file-backed viewer tab. A close-prompt Save passes `close`, so the
+    /// tab closes after the promoted tab's ordinary save completes.
+    pub(super) fn save_import_as(
+        &mut self,
+        tab: Id,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.state.tab(tab) else {
+            return;
+        };
+        let Resource::Media { path, state } = entry.resource.clone() else {
+            return;
+        };
+        let directory = home();
+        let suggested = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let answer = cx.prompt_for_new_path(&directory, suggested.as_deref());
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(Ok(Some(destination))) = answer.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.promote_import(tab, destination, state, close, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The Save As promotion itself: copy the staged bytes to the chosen
+    /// destination, re-point the live view (watch and decode) at it, drop
+    /// the import marker, and delete the staging file. Any recorded edits
+    /// survive the promotion — the ordinary in-place save that follows (on
+    /// ⌘S, or a close-prompt Save with `close`) folds them into the
+    /// destination through the shared save flow.
+    fn promote_import(
+        &mut self,
+        tab: Id,
+        destination: PathBuf,
+        state: MediaState,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(staged) = self.clipboard_imports.get(&tab).cloned() else {
+            return;
+        };
+        if let Err(error) = std::fs::copy(&staged, &destination) {
+            self.report_toast(
+                format!("Cannot save {}: {error}", destination.display()),
+                cx,
+            );
+            return;
+        }
+        self.clipboard_imports.remove(&tab);
+        self.state.set_tab_resource(
+            tab,
+            Resource::Media {
+                path: destination.clone(),
+                state,
+            },
+        );
+        // A user-initiated save to a new path records, like an editor's
+        // Save As (canonicalized so the entry matches walked paths).
+        self.state.record_recent(
+            &destination
+                .canonicalize()
+                .unwrap_or_else(|_| destination.clone()),
+        );
+        match self.views.get(&tab) {
+            Some(crate::tab_view::TabView::Image(view)) => {
+                view.update(cx, |view, cx| view.set_path(destination.clone(), w, cx));
+            }
+            Some(crate::tab_view::TabView::Pdf(view)) => {
+                view.update(cx, |view, cx| view.set_path(destination.clone(), w, cx));
+            }
+            _ => {}
+        }
+        omni_core::clipboard_import::remove_staged(&staged);
+        self.persist(cx);
+        if close || self.dirty(tab, cx) {
+            // The promoted tab's ordinary save: folds any recorded edits
+            // into the destination (a no-op when the session is clean) and
+            // finishes a close-prompt Save.
+            self.save(tab, false, close, w, cx);
+        } else {
+            self.changed(cx);
+        }
     }
 
     /// Build the closed-stack entry for a tab about to be removed by a

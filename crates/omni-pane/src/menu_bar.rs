@@ -99,6 +99,9 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
         items: &[
             cmd("New Tab", Command::NewTab),
             cmd("New Window", Command::NewWindow),
+            // #460: create an untitled, unsaved tab from clipboard image or
+            // PDF data; hidden live when the clipboard holds no media.
+            cmd("New from Clipboard", Command::NewFromClipboard),
             SEP,
             cmd("Open File…", Command::OpenFile),
             cmd("Open Folder…", Command::OpenFolder),
@@ -242,6 +245,7 @@ mod tests {
             vec![
                 "New Tab",
                 "New Window",
+                "New from Clipboard",
                 "Open File…",
                 "Open Folder…",
                 "Save",
@@ -255,7 +259,8 @@ mod tests {
         );
         assert!(file.items.contains(&MenuEntry::OpenWithMenu));
         // Separators group the flat entries, including the Print and
-        // Open With / Show in Finder sections (#459).
+        // Open With / Show in Finder sections (#459); New from Clipboard
+        // joins the creation group at the top (#460) without a new one.
         assert_eq!(
             file.items
                 .iter()

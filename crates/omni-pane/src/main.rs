@@ -6,6 +6,9 @@ mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;
 mod browser;
+#[cfg(test)]
+mod clipboard_dispatch_test;
+mod clipboard_import;
 mod command_registry;
 mod commands;
 mod completions;
@@ -306,6 +309,12 @@ struct Workspace {
     /// fallback for the native AppKit popup). Runtime-only, never persisted;
     /// its lifecycle drives [`Self::open_popovers`].
     pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
+    /// New from Clipboard imports (#460): tab id → the staged file backing
+    /// it. An import tab is dirty from birth (Save As promotes it to a
+    /// normal file-backed tab; close prompts Save/Cancel/Discard), so this
+    /// state is runtime-only, never persisted. The staged file is deleted
+    /// when the tab closes unsaved.
+    clipboard_imports: HashMap<Id, std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

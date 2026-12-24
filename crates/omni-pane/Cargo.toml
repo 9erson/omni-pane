@@ -34,7 +34,9 @@ notify = "8"
 objc2 = "0.6"
 # "objc2-uniform-type-identifiers" feature gates NSWorkspace
 # iconForContentType, used by the native icon source (#263).
-objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "objc2-uniform-type-identifiers"] }
+# NSPasteboard backs New from Clipboard (#460); the NSWorkspace and
+# uniform-type-identifiers features are the existing Open With pipeline.
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSPasteboard", "objc2-uniform-type-identifiers"] }
 # PDF document loading and page drawing for native printing (#459).
 objc2-pdf-kit = "0.3"
 objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSGeometry", "NSAffineTransform"] }

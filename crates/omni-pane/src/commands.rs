@@ -43,6 +43,11 @@ pub(super) enum Command {
     /// Browser tabs — ⌘P, the File menu, the palette and the generated
     /// context menus all dispatch this. Gated by `CommandScope::Printable`.
     Print,
+    /// New from Clipboard (#460): read image (PNG, TIFF, JPEG) or PDF data
+    /// off the macOS pasteboard and open it in a new untitled, unsaved,
+    /// saveable tab. Palette, File menu and any Settings-bound shortcut
+    /// dispatch this. Gated by `CommandScope::ClipboardMedia`.
+    NewFromClipboard,
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -2193,6 +2198,7 @@ impl Workspace {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
                 }
             }
+            Command::NewFromClipboard => self.new_from_clipboard(w, cx),
             Command::Print => {
                 // #459: one unified Print for Image, PDF and Browser tabs;
                 // every other surface refuses here (the palette row, File
@@ -2387,6 +2393,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = self.state.current();
+        // #460: an unsaved clipboard import has no folder to step through —
+        // its staged file's directory is internal staging, not a source
+        // folder, and the ordinary file-backed semantics do not apply.
+        if self.clipboard_imports.contains_key(&id) {
+            return;
+        }
         let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
             return;
         };

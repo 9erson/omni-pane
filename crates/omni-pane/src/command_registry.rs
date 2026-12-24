@@ -118,6 +118,12 @@ pub(crate) enum CommandScope {
     /// or a media viewer of the Image or Pdf kind. Terminal, Directory and
     /// the other viewer kinds never show the row.
     Printable,
+    /// New from Clipboard (#460): the macOS pasteboard offers importable
+    /// image or PDF data (a PNG, TIFF, JPEG or PDF flavor whose bytes pass
+    /// the magic-number probe), so the command is honestly absent — not
+    /// merely failing at dispatch — on any other clipboard. Independent of
+    /// the active tab: the command creates a tab, it does not act on one.
+    ClipboardMedia,
     Viewer(ViewerKind),
     /// DOCX-only viewer verbs (#402): the active tab is a doc tab whose file
     /// carries the `.docx` extension, so review panels and Word exports stay
@@ -2016,6 +2022,14 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     // generated context menus share it. Deliberately away from the
     // viewer-specific sections above.
     spec("Print…", Command::Print, CommandScope::Printable),
+    // Utilities — New from Clipboard (#460). One row for the pasteboard
+    // import, shared by palette and File menu; `ClipboardMedia` hides it
+    // entirely when the clipboard holds no compatible image or PDF.
+    spec(
+        "New from Clipboard",
+        Command::NewFromClipboard,
+        CommandScope::ClipboardMedia,
+    ),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -2121,7 +2135,12 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 ];
 
 /// Global commands with no default binding that Settings can still bind.
-pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[Command::DuplicateTab];
+pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
+    Command::DuplicateTab,
+    // #460: the ticket names ⌘N, but New Window owns that global key
+    // already, so New from Clipboard ships unbound and rebindable.
+    Command::NewFromClipboard,
+];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
 /// global shortcuts, but live only while an editor or its find bar holds
@@ -2810,6 +2829,9 @@ pub(crate) fn scope_applies(
         // #459: one Print row across the printable surfaces — browser tabs
         // (WebKit's own pipeline) and the Image/PDF media viewers (native
         // NSPrintOperation bridges).
+        // #460: New from Clipboard applies wherever the pasteboard offers
+        // importable media, whatever tab (or none) is active.
+        CommandScope::ClipboardMedia => crate::clipboard_import::clipboard_has_media(),
         CommandScope::Printable => match tab {
             Some(Tab {
                 resource: Resource::Browser(_),
