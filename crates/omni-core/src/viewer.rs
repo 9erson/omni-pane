@@ -327,6 +327,8 @@ pub enum MediaState {
         zoom: ZoomState,
         #[serde(default)]
         view: crate::image_view::ViewOrientation,
+        #[serde(default)]
+        page: usize,
     },
     Pdf {
         #[serde(default)]
@@ -390,6 +392,7 @@ impl Default for MediaState {
         Self::Image {
             zoom: ZoomState::default(),
             view: Default::default(),
+            page: 0,
         }
     }
 }
@@ -449,6 +452,7 @@ impl MediaState {
             ViewerKind::Image => Self::Image {
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                page: 0,
             },
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),

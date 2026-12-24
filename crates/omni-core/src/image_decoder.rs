@@ -372,7 +372,12 @@ mod imageio {
             // and bit depth from the header-only per-frame properties.
             let count = unsafe { source.count() };
             if count > 1 {
-                for index in 0..count.min(crate::image_reps::MAX_IMAGE_REPRESENTATIONS) {
+                let limit = if format == "TIFF" {
+                    count
+                } else {
+                    count.min(crate::image_reps::MAX_IMAGE_REPRESENTATIONS)
+                };
+                for index in 0..limit {
                     let Some(props) = (unsafe { source.properties_at_index(index, None) }) else {
                         continue;
                     };
@@ -384,7 +389,19 @@ mod imageio {
                         continue;
                     };
                     reps.push(ImageRepresentation {
-                        slot: crate::image_reps::ImageRepSlot::Frame(index),
+                        slot: if format == "TIFF" {
+                            let compression = dict_dict(&props, unsafe {
+                                objc2_image_io::kCGImagePropertyTIFFDictionary
+                            })
+                            .and_then(|dict| {
+                                dict_u32(dict, unsafe {
+                                    objc2_image_io::kCGImagePropertyTIFFCompression
+                                })
+                            });
+                            crate::image_reps::ImageRepSlot::TiffPage { index, compression }
+                        } else {
+                            crate::image_reps::ImageRepSlot::Frame(index)
+                        },
                         width,
                         height,
                         bit_depth: dict_u32(&props, depth_key()).filter(|&d| d > 0),
@@ -1038,4 +1055,21 @@ mod tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn tiff_pages_preserve_document_order_and_compression() {
+    let pages = ImageIODecoder.frame_representations(
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pages.tiff"
+        )),
+        "TIFF",
+    );
+    assert_eq!(pages.len(), 2);
+    assert_eq!((pages[0].width, pages[0].height), (36, 24));
+    assert_eq!((pages[1].width, pages[1].height), (12, 30));
+    assert_eq!(pages[0].label(), "Page 1 · PackBits");
+    assert_eq!(pages[1].label(), "Page 2 · LZW");
 }

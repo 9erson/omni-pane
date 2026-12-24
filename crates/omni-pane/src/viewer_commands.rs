@@ -25,6 +25,11 @@ pub(crate) enum ImageViewCommand {
     PlayAnimation,
     NextFrame,
     PreviousFrame,
+    NextPage,
+    PreviousPage,
+    ToggleTiffThumbnails,
+    ExportCurrentPage,
+    ExportAllPages,
     /// Turn or mirror the displayed image; the file is never touched.
     RotateViewCw,
     RotateViewCcw,
@@ -88,6 +93,26 @@ pub(crate) enum ImageViewCommand {
 }
 
 impl ImageViewCommand {
+    // These operations reopen the source as a single raster (page zero).
+    pub(crate) fn requires_single_raster(self) -> bool {
+        self.preset().is_some()
+            || matches!(
+                self,
+                Self::Crop | Self::OpenResize | Self::ApplyCrop { .. } | Self::ResizeTo { .. }
+            )
+    }
+
+    pub(crate) fn is_tiff_command(self) -> bool {
+        matches!(
+            self,
+            Self::NextPage
+                | Self::PreviousPage
+                | Self::ToggleTiffThumbnails
+                | Self::ExportCurrentPage
+                | Self::ExportAllPages
+        )
+    }
+
     /// The media transform preset this verb executes, or `None` for the
     /// plain view verbs (zoom, pan, SVG toggle). The one home of the
     /// command↔preset bijection: applicability, dispatch routing, the
@@ -123,6 +148,11 @@ impl ImageViewCommand {
             | Self::PlayAnimation
             | Self::NextFrame
             | Self::PreviousFrame
+            | Self::NextPage
+            | Self::PreviousPage
+            | Self::ToggleTiffThumbnails
+            | Self::ExportCurrentPage
+            | Self::ExportAllPages
             | Self::RotateViewCw
             | Self::RotateViewCcw
             | Self::FlipViewHorizontal

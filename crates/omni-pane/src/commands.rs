@@ -2099,6 +2099,13 @@ impl Workspace {
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command {
                     use crate::viewer_commands::ImageViewCommand;
                     use omni_core::image_view::FolderStep;
+                    if let Some(crate::tab_view::TabView::Image(view)) =
+                        self.views.get(&self.state.current())
+                        && view.read(cx).is_multipage_tiff()
+                        && image_cmd.requires_single_raster()
+                    {
+                        return;
+                    }
                     match image_cmd {
                         ImageViewCommand::NextImage => {
                             return self.step_image(FolderStep::Next, w, cx);
@@ -2108,6 +2115,38 @@ impl Workspace {
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
                         ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::ExportCurrentPage | ImageViewCommand::ExportAllPages => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, page)) = view.read(cx).tiff_selection() else {
+                                return;
+                            };
+                            let current =
+                                (image_cmd == ImageViewCommand::ExportCurrentPage).then_some(page);
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export TIFF pages".into(),
+                                directory,
+                                w,
+                                cx,
+                                move || {
+                                    let paths = omni_core::media_transforms::export_tiff_pages(
+                                        &path, current,
+                                    )?;
+                                    Ok(if paths.len() == 1 {
+                                        format!("Wrote {}", paths[0].display())
+                                    } else {
+                                        format!("Exported {} TIFF pages as PNG", paths.len())
+                                    })
+                                },
+                            );
+                        }
                         ImageViewCommand::ApplyCrop {
                             x,
                             y,

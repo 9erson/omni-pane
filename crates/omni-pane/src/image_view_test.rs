@@ -718,3 +718,122 @@ fn resize_dialog_opened_from_the_palette_takes_typing(cx: &mut TestAppContext) {
         (20, 15)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn tiff_pages_follow_commands_reopen_and_reload(cx: &mut TestAppContext) {
+    use ImageViewCommand::*;
+    let h = harness(cx, "pages", "scan.tiff", |dir| {
+        std::fs::write(
+            dir.join("scan.tiff"),
+            include_bytes!("../../omni-core/tests/fixtures/pages.tiff"),
+        )
+        .unwrap();
+    });
+    let labels = [
+        "Next Page",
+        "Previous Page",
+        "Toggle TIFF Thumbnails",
+        "Export Current Page",
+        "Export All Pages",
+    ];
+    let palette = h.palette(cx);
+    for label in labels {
+        assert!(palette.iter().any(|row| row == label), "{label}");
+    }
+    let view = h.view(cx);
+    cx.update(|cx| {
+        use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_IMAGE};
+        use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry};
+        let image = view.read(cx);
+        assert!(image.shows_tiff_rail());
+        assert!(
+            image
+                .metadata()
+                .contains(&("Compression".into(), "PackBits".into()))
+        );
+        let inspector = image.tiff_commands();
+        assert_eq!(
+            inspector.iter().map(|row| row.0).collect::<Vec<_>>(),
+            labels
+        );
+        let menu = ViewerMenuBuilder::registry(|cmd| {
+            matches!(cmd,
+                Command::Viewer(ViewerCommand::Image(c)) if image.offers(*c, cx)
+            )
+        })
+        .build();
+        for (label, command) in inspector {
+            assert!(
+                menu.iter()
+                    .any(|row| matches!(row, ViewerMenuEntry::Row(item)
+                if item.command == command && item.label == label))
+            );
+            assert!(
+                CONTEXT_BINDINGS
+                    .iter()
+                    .any(|&(_, bound, context)| context == KEY_CTX_IMAGE && bound == command)
+            );
+        }
+    });
+    h.run(cx, ToggleTiffThumbnails);
+    assert!(!cx.update(|cx| view.read(cx).shows_tiff_rail()));
+    h.run(cx, ToggleTiffThumbnails);
+    h.run(cx, SelectRepresentation(1));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((12, 30)));
+    h.run(cx, PreviousPage);
+    h.run(cx, PreviousPage);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((36, 24)));
+    h.run(cx, NextPage);
+    h.run(cx, NextPage);
+    cx.update(|cx| {
+        let v = view.read(cx);
+        let footer = omni_core::tab_footer::TabFooterInfo::from_summary(&v.summary());
+        assert!(
+            footer.left.contains("12 × 30 px · Page 2/2 · LZW"),
+            "{}",
+            footer.left
+        );
+        let metadata = v.metadata();
+        assert!(metadata.contains(&("Page".into(), "2/2".into())));
+        assert!(metadata.contains(&("Compression".into(), "LZW".into())));
+    });
+    h.window
+        .update(cx, |_, w, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.run(Command::Close, w, cx);
+                ws.run(Command::ReopenClosedTab, w, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let reopened = h.view(cx);
+    assert_eq!(
+        cx.update(|cx| reopened.read(cx).shown_size()),
+        Some((12, 30))
+    );
+    h.run(cx, ExportCurrentPage);
+    assert!(h.dir.join("scan-page-2.png").exists());
+    assert!(!h.dir.join("scan-page-1.png").exists());
+    h.run(cx, ExportAllPages);
+    assert!(h.dir.join("scan-page-1.png").exists());
+    assert!(h.dir.join("scan-page-2-1.png").exists());
+    png(&h.dir.join("scan.tiff"), 9, 8);
+    h.window
+        .update(cx, |_, w, cx| reopened.update(cx, |v, cx| v.reload(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let v = reopened.read(cx);
+        assert!(!v.shows_tiff_rail());
+        assert!(matches!(
+            v.resource(),
+            Resource::Media {
+                state: MediaState::Image { page: 0, .. },
+                ..
+            }
+        ));
+    });
+    let palette = h.palette(cx);
+    assert!(!palette.iter().any(|row| labels.contains(&row.as_str())));
+}

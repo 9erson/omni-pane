@@ -56,6 +56,7 @@ mod crop;
 mod orientation;
 mod resize;
 mod slideshow;
+mod tiff;
 
 const CHECKER_PX: f32 = 10.0;
 
@@ -548,6 +549,7 @@ fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentati
         reps.extend(parsed);
     }
     match format {
+        "TIFF" => reps,
         "ICNS" | "ICO" => image_reps_model::icon_representations(reps),
         "HEIC" | "HEIF" | "AVIF" => {
             // Multi-frame HEIC/AVIF (animation/burst): the frames themselves
@@ -577,12 +579,19 @@ fn decode_representation(
 ) -> Result<DynamicImage, String> {
     match slot {
         ImageRepSlot::Primary => decode_native_image_frame(path, 0, max_dim),
-        ImageRepSlot::Frame(index) => decode_native_image_frame(path, index, max_dim),
+        ImageRepSlot::Frame(index) | ImageRepSlot::TiffPage { index, .. } => {
+            decode_native_image_frame(path, index, max_dim)
+        }
         ImageRepSlot::Auxiliary(kind) => decode_native_image_auxiliary(path, kind, max_dim),
     }
 }
 
+#[cfg(test)]
 fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
+    probe_image_page(path, target, 0)
+}
+
+fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcome {
     let format = detect_image_format(path).unwrap_or("Image").to_owned();
     let empty_outcome = |stamp: Stamp, file_size, format, exif, result| ProbeOutcome {
         stamp,
@@ -645,9 +654,24 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         );
     }
 
-    let mut exif = read_exif(path);
-    exif.report = image_metadata::exif_dump_rows(path);
-    exif.report.extend(image_metadata::strippable_rows(path));
+    let representations = if format == "TIFF" || is_imageio_decode_format(&format) {
+        enumerate_representations(path, &format)
+    } else {
+        Vec::new()
+    };
+    let exif = if format == "TIFF" && representations.len() > 1 {
+        // The generic EXIF reader treats IFD 1 as a thumbnail and reports
+        // page zero's orientation for the whole document. Use page tags instead.
+        ExifMetadata {
+            orientation: 1,
+            ..Default::default()
+        }
+    } else {
+        let mut exif = read_exif(path);
+        exif.report = image_metadata::exif_dump_rows(path);
+        exif.report.extend(image_metadata::strippable_rows(path));
+        exif
+    };
     if format == "SVG" {
         // Inspect, normalize, and rasterize on this background thread (#377).
         // Oversized SVGs never read past the cap; errors land in the standard
@@ -704,7 +728,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         };
     }
 
-    if is_imageio_decode_format(&format) {
+    if is_imageio_decode_format(&format) || representations.len() > 1 {
         // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
         // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
         // the injectable ImageIO seam (#430) — no sips subprocess and no
@@ -712,8 +736,11 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         // (#434: ICNS/ICO icon sizes, HEIC/AVIF auxiliary members) decode
         // the selected representation — initially the primary — while the
         // rest of the list feeds the representation rail.
-        let representations = enumerate_representations(path, &format);
-        let native_info = probe_native_image_info(path);
+        let native_info = if format == "TIFF" {
+            None
+        } else {
+            probe_native_image_info(path)
+        };
         let native_alpha = native_info.as_ref().and_then(|i| i.has_alpha) == Some(true);
         let result = if representations.is_empty() {
             let is_large = native_info
@@ -734,7 +761,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 }
             })
         } else {
-            let selected = image_reps_model::resolve_representation(&representations, 0);
+            let selected = image_reps_model::resolve_representation(
+                &representations,
+                if format == "TIFF" { page } else { 0 },
+            );
             let rep = &representations[selected];
             let is_large = rep.width > LARGE_IMAGE_LIMIT || rep.height > LARGE_IMAGE_LIMIT;
             let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
@@ -942,6 +972,7 @@ pub struct ImageView {
     /// Position in [`Self::representations`] currently rendered; 0 is the
     /// primary frame.
     selected_rep: usize,
+    tiff: tiff::Rail,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
     probed: bool,
@@ -968,6 +999,7 @@ impl ImageView {
     pub fn new(
         path: PathBuf,
         zoom: ZoomState,
+        page: usize,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1004,7 +1036,8 @@ impl ImageView {
             load_task: None,
             neighbor: RefCell::default(),
             representations: Vec::new(),
-            selected_rep: 0,
+            selected_rep: page,
+            tiff: Default::default(),
             svg_info: None,
             svg_text: None,
             probed: false,
@@ -1026,6 +1059,7 @@ impl ImageView {
             error: None,
         };
         cx.on_release(|this, cx| {
+            this.tiff.clear(cx);
             if let Some(image) = this.large_image.take() {
                 cx.drop_image(image, None);
             }
@@ -1060,6 +1094,8 @@ impl ImageView {
     /// format decides. The palette and context menu both ask here.
     pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
         match command {
+            cmd if self.is_multipage_tiff() && cmd.requires_single_raster() => false,
+            cmd if cmd.is_tiff_command() => self.is_multipage_tiff(),
             ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
                 self.has_folder_neighbor(cx)
             }
@@ -1296,6 +1332,8 @@ impl ImageView {
         self.zoom = ZoomState::default();
         self.orientation = ViewOrientation::default();
         self.drag_last = None;
+        self.selected_rep = 0;
+        self.tiff.collapsed = false;
         self.set_path(next, window, cx);
         cx.emit(Stepped);
         Ok(true)
@@ -1326,6 +1364,11 @@ impl ImageView {
             state: MediaState::Image {
                 zoom: self.zoom,
                 view: self.orientation,
+                page: if self.format == "TIFF" {
+                    self.selected_rep
+                } else {
+                    0
+                },
             },
         }
     }
@@ -1384,6 +1427,14 @@ impl ImageView {
         }
         let selected =
             image_reps_model::resolve_representation(&self.representations, self.selected_rep);
+        if let ImageRepSlot::TiffPage { compression, .. } = self.representations[selected].slot {
+            return Some(format!(
+                "Page {}/{} · {}",
+                selected + 1,
+                self.representations.len(),
+                image_reps_model::tiff_compression(compression)
+            ));
+        }
         Some(self.representations[selected].label())
     }
 
@@ -1433,11 +1484,11 @@ impl ImageView {
     /// error state (including after a reload into an invalid file) it falls
     /// back to the standard `Card` preview.
     pub fn inspector_preview(&self, path: Option<&Path>) -> InspectorPreview {
-        if self.format == "SVG" {
+        if self.format == "SVG" || self.is_multipage_tiff() {
             let subtitle = self
                 .dimensions
                 .map(|(w, h)| format!("{w} × {h} px"))
-                .unwrap_or_else(|| "SVG".into());
+                .unwrap_or_else(|| self.format.clone());
             if self.probed
                 && self.error.is_none()
                 && let Some(image) = self.large_image.clone()
@@ -1446,7 +1497,7 @@ impl ImageView {
             }
             return InspectorPreview::Card {
                 icon: gpui_component::IconName::Frame,
-                badge: "SVG".into(),
+                badge: self.format.clone(),
                 subtitle,
             };
         }
@@ -1461,7 +1512,21 @@ impl ImageView {
         if let Some((w, h)) = self.dimensions {
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
         }
-        if let Some(label) = self.representation_label() {
+        if let Some(page) = self.representations.get(self.selected_rep)
+            && let ImageRepSlot::TiffPage { compression, .. } = page.slot
+        {
+            rows.push((
+                "Page".into(),
+                format!("{}/{}", self.selected_rep + 1, self.representations.len()),
+            ));
+            rows.push((
+                "Compression".into(),
+                image_reps_model::tiff_compression(compression),
+            ));
+            if let Some(depth) = page.bit_depth {
+                rows.push(("Bits per sample".into(), depth.to_string()));
+            }
+        } else if let Some(label) = self.representation_label() {
             rows.push(("Representation".into(), label));
         }
         if self.file_size > 0 || self.error.is_none() {
@@ -1564,6 +1629,31 @@ impl ImageView {
                 self.toggle_svg_split(window, cx);
                 return;
             }
+            ImageViewCommand::NextPage | ImageViewCommand::PreviousPage => {
+                if self.is_multipage_tiff() {
+                    let delta = if cmd == ImageViewCommand::NextPage {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.select_representation(
+                        image_reps_model::step_page(
+                            self.selected_rep,
+                            delta,
+                            self.representations.len(),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            ImageViewCommand::ToggleTiffThumbnails => {
+                if self.is_multipage_tiff() {
+                    self.tiff.collapsed = !self.tiff.collapsed;
+                    self.tiff.reveal(self.selected_rep);
+                }
+            }
             ImageViewCommand::SelectRepresentation(index) => {
                 self.select_representation(index, window, cx);
                 return;
@@ -1598,6 +1688,8 @@ impl ImageView {
             ImageViewCommand::NextImage
             | ImageViewCommand::PreviousImage
             | ImageViewCommand::CopyImage
+            | ImageViewCommand::ExportCurrentPage
+            | ImageViewCommand::ExportAllPages
             | ImageViewCommand::Export
             | ImageViewCommand::ResizeTo { .. }
             | ImageViewCommand::ApplyCrop { .. } => return,
@@ -1644,6 +1736,18 @@ impl ImageView {
             self.representations[selected].height,
         );
         self.selected_rep = selected;
+        if self.is_multipage_tiff() {
+            self.resize_debounce = None;
+            self.drop_turned(window, cx);
+            if let Some(old) = self.large_image.take() {
+                cx.drop_image(old, Some(window));
+            }
+            self.dimensions = Some(rep_dims);
+            self.error = None;
+            self.tiff.reveal(selected);
+            cx.emit(Stepped);
+            cx.notify();
+        }
         let generation = self.shell.watch.generation();
         let path = self.path.clone();
         let rep_is_large = rep_dims.0 > LARGE_IMAGE_LIMIT || rep_dims.1 > LARGE_IMAGE_LIMIT;
@@ -1653,9 +1757,17 @@ impl ImageView {
                 .max(self.downscale_target.1)
                 .max(2048)
         });
-        let work = cx
-            .background_executor()
-            .spawn(async move { decode_representation(&path, rep_slot, max_dim) });
+        let work = cx.background_executor().spawn(async move {
+            decode_representation(&path, rep_slot, max_dim).map(|decoded| {
+                let rgba = decoded.into_rgba8();
+                let dims = if rep_is_large {
+                    rep_dims
+                } else {
+                    rgba.dimensions()
+                };
+                (dims, rgba_to_render_image(rgba))
+            })
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let decoded = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -1665,17 +1777,12 @@ impl ImageView {
                     return;
                 }
                 match decoded {
-                    Ok(image) => {
-                        let rgba = image.into_rgba8();
-                        this.dimensions = if rep_is_large {
-                            Some(rep_dims)
-                        } else {
-                            Some(rgba.dimensions())
-                        };
+                    Ok((dimensions, image)) => {
+                        this.dimensions = Some(dimensions);
                         this.is_large = rep_is_large;
                         this.is_native_decoded = true;
                         this.clamp_current_pan();
-                        if let Some(old) = this.large_image.replace(rgba_to_render_image(rgba)) {
+                        if let Some(old) = this.large_image.replace(image) {
                             cx.drop_image(old, Some(window));
                         }
                         this.error = None;
@@ -1906,6 +2013,8 @@ impl ImageView {
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
+        self.tiff.clear(cx);
+        self.representations.clear();
         self.error = None;
         self.dimensions = None;
         self.animation = None;
@@ -1932,9 +2041,14 @@ impl ImageView {
 
         let path = self.path.clone();
         let target = downscale_target_for_bounds(self.viewport_bounds);
+        let page = if self.format == "TIFF" {
+            self.selected_rep
+        } else {
+            0
+        };
         let work = cx
             .background_executor()
-            .spawn(async move { probe_image_on_disk(&path, target) });
+            .spawn(async move { probe_image_page(&path, target, page) });
 
         self.load_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = work.await;
@@ -1959,7 +2073,13 @@ impl ImageView {
                 this.native_info = outcome.native_info;
                 this.raster_alpha = outcome.raster_alpha;
                 this.representations = outcome.representations;
-                this.selected_rep = 0;
+                this.selected_rep = image_reps_model::resolve_representation(
+                    &this.representations,
+                    if this.format == "TIFF" { page } else { 0 },
+                );
+                if this.format == "TIFF" {
+                    this.tiff.reveal(this.selected_rep);
+                }
                 this.svg_info = outcome.svg_info;
                 this.svg_text = outcome.svg_text;
                 this.cache
@@ -2050,10 +2170,17 @@ impl ImageView {
         let path = self.path.clone();
         let orientation = self.exif.orientation;
         let native_decoded = self.is_native_decoded;
+        let slot = self
+            .representations
+            .get(self.selected_rep)
+            .map(|rep| rep.slot);
         self.resize_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(400)).await;
             let work = cx.background_executor().spawn(async move {
-                if native_decoded {
+                if let Some(slot) = slot {
+                    decode_representation(&path, slot, Some(target.0.max(target.1).max(2048)))
+                        .map(|d| rgba_to_render_image(d.into_rgba8()))
+                } else if native_decoded {
                     decode_native_image(&path, Some(target.0.max(target.1).max(2048)))
                         .map(|d| rgba_to_render_image(d.into_rgba8()))
                 } else {
@@ -2778,6 +2905,13 @@ impl Render for ImageView {
                         ),
                 )
                 .child(right_col)
+                .into_any_element()
+        } else if self.is_multipage_tiff() {
+            div()
+                .size_full()
+                .flex()
+                .when(self.shows_tiff_rail(), |d| d.child(self.tiff_rail(cx)))
+                .child(div().flex_1().h_full().min_w_0().child(preview_surface))
                 .into_any_element()
         } else if let Some(rail) = self.representation_rail(cx) {
             // Multi-representation containers (#434): a slim rail above the

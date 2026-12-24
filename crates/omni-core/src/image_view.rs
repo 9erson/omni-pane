@@ -338,6 +338,7 @@ mod tests {
         assert_eq!(
             state,
             crate::MediaState::Image {
+                page: 0,
                 zoom: Default::default(),
                 view: Default::default(),
             }

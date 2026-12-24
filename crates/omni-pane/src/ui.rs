@@ -1489,12 +1489,19 @@ impl Render for Workspace {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
                                 _ => (String::new(), String::new()),
                             };
-                        let transforms = crate::inspector::inspector_transforms(
-                            transforms_tab,
-                            Some(sniffed_json_language.as_str()),
-                            Some(pathed_json_language.as_str()),
-                            active_path,
-                        );
+                        let transforms = if transforms_tab.is_some()
+                            && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current_id)
+                            && view.read(cx).is_multipage_tiff()
+                        {
+                            view.read(cx).tiff_commands()
+                        } else {
+                            crate::inspector::inspector_transforms(
+                                transforms_tab,
+                                Some(sniffed_json_language.as_str()),
+                                Some(pathed_json_language.as_str()),
+                                active_path,
+                            )
+                        };
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
                             // #331: the dedicated summary card replaces the

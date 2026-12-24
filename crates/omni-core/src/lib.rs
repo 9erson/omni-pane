@@ -1490,6 +1490,7 @@ mod tests {
         a.push_closed(entry(ClosedTabDescriptor::Media {
             path: PathBuf::from("/a/pic.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
             },
@@ -1889,8 +1890,9 @@ dark_theme = "one-dark-pro"
             tab_id,
             Tab {
                 resource: Resource::Media {
-                    path: PathBuf::from("/nonexistent/stale/photo.png"),
+                    path: PathBuf::from("/nonexistent/stale/photo.tiff"),
                     state: MediaState::Image {
+                        page: 7,
                         zoom: ZoomState {
                             scale: Some(2.5),
                             fit_page: false,
@@ -1930,6 +1932,7 @@ dark_theme = "one-dark-pro"
         session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
             path: PathBuf::from("/tmp/bad-zoom.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState {
                     scale: Some(99.0),
                     fit_page: false,

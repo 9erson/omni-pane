@@ -392,13 +392,15 @@ impl TabView {
         path: PathBuf,
         zoom: ZoomState,
         orientation: omni_core::image_view::ViewOrientation,
+        page: usize,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx
-            .new(|cx| ImageView::new(path, zoom, on_command, w, cx).with_orientation(orientation));
+        let view = cx.new(|cx| {
+            ImageView::new(path, zoom, page, on_command, w, cx).with_orientation(orientation)
+        });
         observe_changed(&view, cx);
         // A step changes which file the tab is: record it at once, so title,
         // restore and Reopen Closed Tab never lag behind the canvas.
@@ -540,7 +542,9 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         match state {
-            MediaState::Image { zoom, view } => Self::image(path, zoom, view, tab, w, cx),
+            MediaState::Image { zoom, view, page } => {
+                Self::image(path, zoom, view, page, tab, w, cx)
+            }
             MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
             MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {

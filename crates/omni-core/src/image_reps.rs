@@ -91,7 +91,29 @@ impl ImageAuxKind {
 pub enum ImageRepSlot {
     Primary,
     Frame(usize),
+    TiffPage {
+        index: usize,
+        compression: Option<u32>,
+    },
     Auxiliary(ImageAuxKind),
+}
+
+/// TIFF Compression tag (259). Preserve unfamiliar vendor codes.
+pub fn tiff_compression(code: Option<u32>) -> String {
+    match code {
+        Some(1) => "Uncompressed",
+        Some(2) => "CCITT RLE",
+        Some(3) => "CCITT Group 3",
+        Some(4) => "CCITT Group 4",
+        Some(5) => "LZW",
+        Some(6 | 7) => "JPEG",
+        Some(8 | 32946) => "Deflate",
+        Some(32773) => "PackBits",
+        Some(34712) => "JPEG 2000",
+        Some(other) => return format!("Compression {other}"),
+        None => "Unknown compression",
+    }
+    .into()
 }
 
 /// One selectable embedded representation.
@@ -139,6 +161,9 @@ impl ImageRepresentation {
     /// aux label plus dimensions.
     pub fn label(&self) -> String {
         match self.slot {
+            ImageRepSlot::TiffPage { index, compression } => {
+                format!("Page {} · {}", index + 1, tiff_compression(compression))
+            }
             ImageRepSlot::Primary => "Primary".to_owned(),
             ImageRepSlot::Frame(_) => match self.bit_depth {
                 Some(depth) if depth > 0 => {
@@ -162,10 +187,15 @@ pub fn needs_representation_switcher(reps: &[ImageRepresentation]) -> bool {
 /// Clamp a requested representation selection onto the list: out-of-range
 /// requests clamp onto the last entry, an empty list always resolves to 0.
 pub fn resolve_representation(reps: &[ImageRepresentation], wanted: usize) -> usize {
-    if reps.is_empty() || wanted == 0 {
-        return 0;
-    }
-    wanted.min(reps.len() - 1)
+    step_page(wanted, 0, reps.len())
+}
+
+/// Pages stop at the document boundaries. A zero delta restores a saved
+/// index against the current page count.
+pub fn step_page(current: usize, delta: isize, count: usize) -> usize {
+    current
+        .saturating_add_signed(delta)
+        .min(count.saturating_sub(1))
 }
 
 /// The photo representation list (#434): primary frame first, then each
@@ -651,4 +681,13 @@ mod tests {
             assert_eq!(rep.slot, ImageRepSlot::Auxiliary(*kind));
         }
     }
+}
+
+#[test]
+fn tiff_navigation_clamps_at_both_ends_and_after_reload() {
+    assert_eq!(step_page(0, -1, 2), 0);
+    assert_eq!(step_page(0, 1, 2), 1);
+    assert_eq!(step_page(1, 1, 2), 1);
+    assert_eq!(step_page(usize::MAX, 0, 2), 1);
+    assert_eq!(step_page(4, 0, 0), 0);
 }

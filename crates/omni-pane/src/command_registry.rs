@@ -582,6 +582,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Next Page",
+        img(ImageViewCommand::NextPage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Page",
+        img(ImageViewCommand::PreviousPage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Toggle TIFF Thumbnails",
+        img(ImageViewCommand::ToggleTiffThumbnails),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Export Current Page",
+        img(ImageViewCommand::ExportCurrentPage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Export All Pages",
+        img(ImageViewCommand::ExportAllPages),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Next Frame",
         img(ImageViewCommand::NextFrame),
         CommandScope::Viewer(ViewerKind::Image),
@@ -1817,6 +1842,23 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("alt-right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PreviousImage), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::NextImage), KEY_CTX_IMAGE),
+    ("pagedown", img(ImageViewCommand::NextPage), KEY_CTX_IMAGE),
+    ("pageup", img(ImageViewCommand::PreviousPage), KEY_CTX_IMAGE),
+    (
+        "cmd-alt-2",
+        img(ImageViewCommand::ToggleTiffThumbnails),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "cmd-alt-e",
+        img(ImageViewCommand::ExportCurrentPage),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "cmd-alt-shift-e",
+        img(ImageViewCommand::ExportAllPages),
+        KEY_CTX_IMAGE,
+    ),
     ("cmd-c", img(ImageViewCommand::CopyImage), KEY_CTX_IMAGE),
     // PDF viewer (26)
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the

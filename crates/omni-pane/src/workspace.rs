@@ -2434,6 +2434,7 @@ mod closed_entry_tests {
         let media = Resource::Media {
             path: PathBuf::from("/tmp/pic.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
             },
@@ -2444,6 +2445,7 @@ mod closed_entry_tests {
             ClosedTabDescriptor::Media {
                 path: PathBuf::from("/tmp/pic.png"),
                 state: MediaState::Image {
+                    page: 0,
                     zoom: ZoomState::default(),
                     view: Default::default(),
                 }

@@ -163,6 +163,7 @@ fn other_kinds_clone_their_live_resource(cx: &mut TestAppContext) {
         Resource::Media {
             path: image,
             state: MediaState::Image {
+                page: 0,
                 view: Default::default(),
                 zoom: ZoomState::default(),
             },

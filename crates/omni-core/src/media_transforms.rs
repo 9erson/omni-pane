@@ -297,6 +297,39 @@ pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf>
         .collect()
 }
 
+/// Extract one zero-based TIFF page or the whole document, one full-size
+/// raster at a time. Re-probe before writing in case the file changed.
+pub fn export_tiff_pages(path: &Path, current: Option<usize>) -> Result<Vec<PathBuf>, String> {
+    if crate::viewer::detect_image_format(path) != Some("TIFF") {
+        return Err("Expected a TIFF document".into());
+    }
+    let pages = frame_representations(path, "TIFF");
+    if pages.len() < 2 || current.is_some_and(|index| index >= pages.len()) {
+        return Err("TIFF pages unavailable. Reload the image and try again.".into());
+    }
+    let range = current.map_or(0..pages.len(), |index| index..index + 1);
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut outputs = Vec::new();
+    for i in range {
+        let page = &pages[i];
+        let crate::image_reps::ImageRepSlot::TiffPage { index, .. } = page.slot else {
+            return Err("Expected a TIFF page".into());
+        };
+        if exceeds_pixel_cap(page.width.into(), page.height.into()) {
+            return Err(format!(
+                "Page {} exceeds the 50-megapixel export limit",
+                index + 1
+            ));
+        }
+        let pixels = decode_native_image_frame(path, index, None)?;
+        let output = avoid_collision(parent, format!("{stem}-page-{}.png", index + 1), path);
+        write_png_exclusive(pixels.into_rgba8(), &output)?;
+        outputs.push(output);
+    }
+    Ok(outputs)
+}
+
 /// Maximum number of pages one all-pages PDF export writes.
 pub const PDF_EXPORT_PAGE_CAP: usize = 100;
 
@@ -2358,4 +2391,38 @@ mod export_tests {
         export_rgba(rgba, &at("new.png")).unwrap();
         assert_eq!(source_dimensions(&at("new.png")), Some((2, 2)));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn tiff_extraction_keeps_source_and_existing_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.tif");
+    let source = include_bytes!("../tests/fixtures/pages.tiff");
+    std::fs::write(&path, source).unwrap();
+    let existing = dir.path().join("scan-page-2.png");
+    std::fs::write(&existing, b"keep").unwrap();
+    let current = export_tiff_pages(&path, Some(1)).unwrap();
+    assert_eq!(current, [dir.path().join("scan-page-2-1.png")]);
+    assert_eq!(
+        image::open(&current[0])
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [0, 0, 255]
+    );
+    let all = export_tiff_pages(&path, None).unwrap();
+    assert_eq!(
+        all,
+        [
+            dir.path().join("scan-page-1.png"),
+            dir.path().join("scan-page-2-2.png")
+        ]
+    );
+    assert_eq!(image::image_dimensions(&all[0]).unwrap(), (36, 24));
+    assert_eq!(image::image_dimensions(&all[1]).unwrap(), (12, 30));
+    assert!(export_tiff_pages(&path, Some(2)).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&path).unwrap(), source);
 }
