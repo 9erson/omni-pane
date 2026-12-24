@@ -390,7 +390,7 @@ mod imageio {
                         bit_depth: dict_u32(&props, depth_key()).filter(|&d| d > 0),
                     });
                 }
-                if !reps.is_empty() {
+                if !reps.is_empty() && !matches!(format, "HEIC" | "HEIF" | "AVIF") {
                     return reps;
                 }
             }

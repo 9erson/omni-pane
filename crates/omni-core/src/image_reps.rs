@@ -160,8 +160,7 @@ pub fn needs_representation_switcher(reps: &[ImageRepresentation]) -> bool {
 }
 
 /// Clamp a requested representation selection onto the list: out-of-range
-/// requests fall back to the primary slot (index 0), an empty list always
-/// resolves to 0.
+/// requests clamp onto the last entry, an empty list always resolves to 0.
 pub fn resolve_representation(reps: &[ImageRepresentation], wanted: usize) -> usize {
     if reps.is_empty() || wanted == 0 {
         return 0;
@@ -266,9 +265,12 @@ pub fn parse_ico_representations(bytes: &[u8]) -> Vec<ImageRepresentation> {
         return reps;
     }
     let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    if count == 0 || count > MAX_IMAGE_REPRESENTATIONS {
+    if count == 0 {
         return reps;
     }
+    // Hostile oversized directories still get a rail: truncate at the cap
+    // (matching the ICNS parser) instead of refusing the whole container.
+    let count = count.min(MAX_IMAGE_REPRESENTATIONS);
     for entry in 0..count {
         let base = 6 + entry * 16;
         if base + 16 > bytes.len() {
@@ -280,7 +282,10 @@ pub fn parse_ico_representations(bytes: &[u8]) -> Vec<ImageRepresentation> {
         // ICONDIRENTRY: width, height, palette count, reserved, planes
         // (4..6), bit count (6..8). PNG-compressed entries declare a zero
         // bit count; the depth then lives in the embedded PNG, not the
-        // directory.
+        // directory. Note: this header bit count is bits per *pixel*,
+        // whereas ImageIO's per-frame `Depth` (the seam path shared with
+        // ICNS) is bits per *channel* — the suffix is only comparable
+        // within one source.
         let bit_count = u16::from_le_bytes([dir[6], dir[7]]) as u32;
         reps.push(ImageRepresentation {
             slot: ImageRepSlot::Frame(entry),
@@ -295,8 +300,8 @@ pub fn parse_ico_representations(bytes: &[u8]) -> Vec<ImageRepresentation> {
 /// Convert a raw auxiliary pixel buffer (depth/disparity/matte/gain map) into
 /// a displayable grayscale image. The buffer layout follows the declared
 /// pixel-buffer format when it is one of the known single-channel constant
-/// values (`8` = OneComponent8, `'hdep'` = Float16, `'disp'`/`'fdep'` =
-/// Float32); otherwise the byte length decides. Float buffers are normalized
+/// values (`8` = OneComponent8, `'hdep'`/`'hdis'` = Float16,
+/// `'disp'`/`'fdep'` = Float32); otherwise the byte length decides. Float buffers are normalized
 /// by their maximum so disparity and depth render with visible contrast;
 /// byte buffers map 0..255 directly. Returns `None` for lengths that do not
 /// match `width × height` at any supported width.
@@ -312,33 +317,32 @@ pub fn auxiliary_grayscale(
         return None;
     }
     let samples = w.checked_mul(h)?;
-    const DISPARITY_FLOAT16: u32 = 1_751_410_032; // 'hdep'
+    const DEPTH_FLOAT16: u32 = 1_751_410_032; // 'hdep' — Apple's default
+    const DISPARITY_FLOAT16: u32 = 1_751_414_131; // 'hdis'
     const DISPARITY_FLOAT32: u32 = 1_684_632_432; // 'disp'
     const DEPTH_FLOAT32: u32 = 1_717_855_600; // 'fdep'
 
     if samples == 0 {
         return None;
     }
-    let is_float = matches!(
-        pixel_format,
-        Some(DISPARITY_FLOAT16) | Some(DISPARITY_FLOAT32) | Some(DEPTH_FLOAT32)
-    );
+    let is_float16 = matches!(pixel_format, Some(DEPTH_FLOAT16) | Some(DISPARITY_FLOAT16));
+    let is_float32 = matches!(pixel_format, Some(DISPARITY_FLOAT32) | Some(DEPTH_FLOAT32));
     let mut gray = image::GrayImage::new(width, height);
-    if is_float || data.len() == samples * 4 {
+    if is_float16 || (!is_float32 && data.len() == samples * 2) {
+        // IEEE half floats (depth/disparity are the usual carriers), decoded
+        // by bit manipulation so no unstable `f16` type is involved.
         let mut floats = Vec::with_capacity(samples);
-        for chunk in data.chunks_exact(4).take(samples) {
-            floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in data.chunks_exact(2).take(samples) {
+            floats.push(half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
         }
         if floats.len() != samples {
             return None;
         }
         normalize_floats(&mut gray, &floats, w);
-    } else if data.len() == samples * 2 {
-        // IEEE half floats (disparity/depth are the usual carriers), decoded
-        // by bit manipulation so no unstable `f16` type is involved.
+    } else if is_float32 || data.len() == samples * 4 {
         let mut floats = Vec::with_capacity(samples);
-        for chunk in data.chunks_exact(2).take(samples) {
-            floats.push(half_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+        for chunk in data.chunks_exact(4).take(samples) {
+            floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         if floats.len() != samples {
             return None;
@@ -619,6 +623,15 @@ mod tests {
         .flat_map(|bits| bits.to_le_bytes())
         .collect();
         let img = auxiliary_grayscale(&f16s, 4, 2, None).expect("f16 layout");
+        assert_eq!(img.get_pixel(1, 0).0[0], 255);
+
+        // The real-world iPhone depth case (#434 review): 'hdep' declares
+        // Float16, so the same 2-byte payload must route to the f16 branch —
+        // reading it as f32 halves the sample count and must not.
+        let img = auxiliary_grayscale(&f16s, 4, 2, Some(1_751_410_032)).expect("'hdep' is f16");
+        assert_eq!(img.get_pixel(1, 0).0[0], 255);
+        // Sibling 'hdis' disparity is Float16 too.
+        let img = auxiliary_grayscale(&f16s, 4, 2, Some(1_751_414_131)).expect("'hdis' is f16");
         assert_eq!(img.get_pixel(1, 0).0[0], 255);
 
         // Undeclared byte lengths and zero dimensions refuse cleanly; an

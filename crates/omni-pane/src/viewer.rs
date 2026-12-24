@@ -488,8 +488,19 @@ fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentati
     match format {
         "ICNS" | "ICO" => image_reps_model::icon_representations(reps),
         "HEIC" | "HEIF" | "AVIF" => {
-            let primary = probe_native_image_info(path).map(|i| (i.width, i.height));
-            image_reps_model::photo_representations(primary, reps)
+            // Multi-frame HEIC/AVIF (animation/burst): the frames themselves
+            // are the representation list (frame 0 is the primary), with any
+            // auxiliary members appended by the seam. A single-frame photo
+            // gets the primary + auxiliary photo list instead.
+            if reps
+                .iter()
+                .any(|r| matches!(r.slot, ImageRepSlot::Frame(_)))
+            {
+                image_reps_model::icon_representations(reps)
+            } else {
+                let primary = probe_native_image_info(path).map(|i| (i.width, i.height));
+                image_reps_model::photo_representations(primary, reps)
+            }
         }
         _ => Vec::new(),
     }
@@ -1185,7 +1196,7 @@ impl ImageView {
     /// guard drops stale decodes across reloads; the source file is never
     /// modified.
     fn select_representation(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.error.is_some() || self.representations.is_empty() {
+        if self.representations.is_empty() {
             return;
         }
         let selected = image_reps_model::resolve_representation(&self.representations, index);
@@ -1789,9 +1800,7 @@ impl ImageView {
     /// dispatches `SelectRepresentation` through the owning tab's
     /// activation-before-dispatch command path.
     fn representation_rail(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
-        if self.error.is_some()
-            || !image_reps_model::needs_representation_switcher(&self.representations)
-        {
+        if !image_reps_model::needs_representation_switcher(&self.representations) {
             return None;
         }
         let run = self.shell.workspace_run.clone();
