@@ -1525,6 +1525,17 @@ impl SheetView {
         cx.notify();
     }
 
+    /// Address and full effective value of the selection head (#532).
+    fn active_cell_detail(&self) -> Option<(String, String)> {
+        let sheet = self.loaded.as_ref()?;
+        self.selection?;
+        let (r, c) = self.selected_source()?;
+        Some((
+            address((sheet.start.0 + r as u32, sheet.start.1 + c as u32)),
+            self.display_value(sheet, r, c).to_owned(),
+        ))
+    }
+
     fn selected_source(&self) -> Option<(usize, usize)> {
         let sheet = self.loaded.as_ref()?;
         let head = self
@@ -3270,6 +3281,31 @@ impl SheetView {
                     ));
                 }
                 surface = surface.child(compose);
+                // The active cell's full content, wrapped (#532). The grid's
+                // rows stay fixed-height; this strip is where multiline
+                // values are read.
+                if let Some((at, value)) = self.active_cell_detail() {
+                    surface = surface.child(
+                        div()
+                            .id("sheet-cell-detail")
+                            .flex()
+                            .gap_2()
+                            .px_1()
+                            .py_1()
+                            .w_full()
+                            .flex_shrink_0()
+                            .max_h(px(96.))
+                            .overflow_y_scroll()
+                            .text_size(px(12.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(at),
+                            )
+                            .child(div().flex_1().min_w_0().child(value)),
+                    );
+                }
             }
             Panel::Record | Panel::Source => {
                 if let Some((r, _)) = self.selected_source() {
@@ -3529,6 +3565,10 @@ impl SheetView {
             input.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub(crate) fn active_cell_detail_for_test(&self) -> Option<(String, String)> {
+        self.active_cell_detail()
     }
 
     pub(crate) fn find_count_for_test(&self, cx: &App) -> Option<String> {

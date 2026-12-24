@@ -156,3 +156,23 @@ fn edge_jumps_and_go_to_navigate_the_grid(cx: &mut TestAppContext) {
     type_key(cx, &window, "enter");
     assert_eq!(at(cx), Some((3, 2)));
 }
+
+#[gpui::test]
+fn detail_strip_follows_the_selection_with_full_content(cx: &mut TestAppContext) {
+    let (window, _path, workspace) =
+        workspace_window(cx, "detail.csv", b"A,B\n\"line one\nline two\",x\n");
+    let sheet = sheet_view(cx, &workspace);
+    window
+        .update(cx, |_, window, cx| {
+            window.focus(&sheet.read(cx).grid_focus_for_test());
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let detail =
+        |cx: &mut TestAppContext| cx.update(|cx| sheet.read(cx).active_cell_detail_for_test());
+    type_key(cx, &window, "down");
+    type_key(cx, &window, "down");
+    assert_eq!(detail(cx), Some(("A2".into(), "line one\nline two".into())));
+    type_key(cx, &window, "right");
+    assert_eq!(detail(cx), Some(("B2".into(), "x".into())));
+}
