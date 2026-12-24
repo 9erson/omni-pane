@@ -753,6 +753,23 @@ pub(crate) enum Model3dCommand {
     /// macOS environment reports Vision Pro availability (gated in
     /// `command_applies`).
     PreviewOnVisionPro,
+    /// #458: arm or disarm click-to-annotate. While armed, a click that
+    /// probes the surface pins an annotation at the hit.
+    ToggleAnnotationTool,
+    /// #458: toggle orbiting around the picked surface point instead of the
+    /// pivot. While armed, a surface click re-aims the orbit target.
+    ToggleOrbitTarget,
+    /// #458: delete the annotation currently selected in the side list.
+    DeleteSelectedAnnotation,
+    /// #458: write the session annotations to a never-overwrite JSON
+    /// sidecar beside the asset; reloads read it back.
+    SaveAnnotationsCopy,
+    /// #458: add a second local 3D file read-only into the viewport for
+    /// scale/alignment comparison. Shell-level (file prompt + background
+    /// load) in `Workspace::run`, like ExportSnapshotPng.
+    CompareWithFile,
+    /// #458: remove the comparison model from the viewport.
+    ClearComparison,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.

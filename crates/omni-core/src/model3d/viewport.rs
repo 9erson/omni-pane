@@ -1,5 +1,4 @@
-use super::CameraPreset;
-use super::Mesh;
+use super::{CameraPreset, Mesh};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9,6 +8,11 @@ pub struct Camera {
     offset: [f32; 2],
     scale: f32,
     perspective: bool,
+    /// #458 orbit target: the orbit pivot's offset from the scene center,
+    /// in bounding-radius units. Zero orbits the pivot itself (the
+    /// bounding-box center); a probe pick re-aims orbiting at the picked
+    /// surface point.
+    target: [f32; 3],
 }
 
 impl Camera {
@@ -29,6 +33,7 @@ impl Camera {
             offset: [0.; 2],
             scale: 1.,
             perspective: matches!(preset, Default),
+            target: [0.; 3],
         }
     }
     pub fn reset(&mut self, preset: CameraPreset) {
@@ -49,6 +54,24 @@ impl Camera {
             self.scale = (self.scale * factor).clamp(0.05, 20.);
         }
     }
+    /// The current orbit pivot in normalized units (zero is the scene
+    /// center). Callers scale by the mesh radius to get world coordinates.
+    pub fn target(&self) -> [f32; 3] {
+        self.target
+    }
+    /// #458: orbit about a picked world point instead of the pivot.
+    pub fn set_target(&mut self, world: [f32; 3], center: [f32; 3], radius: f32) {
+        if !radius.is_normal() {
+            return;
+        }
+        self.target = std::array::from_fn(|i| ((world[i] - center[i]) / radius).clamp(-8., 8.));
+    }
+    /// #458: frame a world point — the orbit pivot moves to it and any pan
+    /// offset clears, so the point lands at the viewport center.
+    pub fn focus(&mut self, world: [f32; 3], center: [f32; 3], radius: f32) {
+        self.set_target(world, center, radius);
+        self.offset = [0.; 2];
+    }
     fn rotation(self) -> impl Fn(Point) -> Point {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -57,32 +80,136 @@ impl Camera {
             [x, cp * y - sp * z, sp * y + cp * z]
         }
     }
+    /// Inverse of [`Camera::rotation`]: view space back to scene space.
+    fn unrotation(self) -> impl Fn(Point) -> Point {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        move |[x, y, z]| {
+            let y2 = cp * y + sp * z;
+            let z1 = -sp * y + cp * z;
+            let x2 = cy * x + sy * z1;
+            let z2 = -sy * x + cy * z1;
+            [x2, y2, z2]
+        }
+    }
+    /// #458 surface probe: the ray through a frame pixel, exactly inverting
+    /// the projection in [`render_scene`] (pan, zoom and the orbit-target
+    /// translation included). Coordinates are in the orbit-target's
+    /// translated view space — the same space the triangles transform into
+    /// — and the eye is the projection center used for hit distances.
+    fn view_ray(self, px: f32, py: f32, size: f32) -> (Point, Point, Point) {
+        let u = px / size - 0.5 - self.offset[0];
+        let v = 0.5 + self.offset[1] - py / size;
+        let a = u / (0.45 * self.scale);
+        let b = v / (0.45 * self.scale);
+        // Ray parametrized so s > 0 covers the whole visible depth range:
+        // ortho keeps (x, y) constant along z; the perspective frustum fans
+        // toward the z=3 eye plane with P(t) = [f·a(3-t), f·b(3-t), t],
+        // where the depth factor 3/(3-t) divides the slope by 3.
+        if self.perspective {
+            ([2. * a, 2. * b, -3.], [-a / 3., -b / 3., 1.], [0., 0., 3.])
+        } else {
+            ([a, b, -3.], [0., 0., 1.], [a, b, 3.])
+        }
+    }
 }
 type Point = [f32; 3];
+fn sub(a: Point, b: Point) -> Point {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+fn dot(a: Point, b: Point) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: Point, b: Point) -> Point {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn length(a: Point) -> f32 {
+    a[0].hypot(a[1]).hypot(a[2])
+}
+fn normalized(a: Point) -> Point {
+    let l = length(a);
+    if l > 0. {
+        std::array::from_fn(|i| a[i] / l)
+    } else {
+        a
+    }
+}
 fn edge(a: Point, b: Point, x: f32, y: f32) -> f32 {
     (x - a[0]) * (b[1] - a[1]) - (y - a[1]) * (b[0] - a[0])
 }
 
-impl Mesh {
-    /// Transparent RGBA. Use reciprocal distance for depth in perspective.
-    pub fn render(
-        &self,
-        camera: Camera,
-        double_sided: bool,
-        wire: bool,
-        size: usize,
-    ) -> Result<Vec<u8>, &'static str> {
-        if !(1..=1024).contains(&size) {
-            return Err("Unsupported viewport size.");
+/// One mesh in a #458 scene render, with an optional tint. Comparison draws
+/// the added model tinted so the two read apart in the shared camera.
+pub struct SceneMesh<'a> {
+    pub mesh: &'a Mesh,
+    pub tint: Option<[u8; 4]>,
+}
+
+/// A projected annotation pin: world point plus pin color.
+pub struct Pin {
+    pub point: [f32; 3],
+    pub color: [u8; 4],
+}
+
+/// One frame from a shared camera over several meshes and pins. Bounds are
+/// normalized jointly, so a comparison overlay keeps the relative scale of
+/// the two assets instead of refitting each in turn.
+pub fn render_scene(
+    meshes: &[SceneMesh<'_>],
+    pins: &[Pin],
+    camera: Camera,
+    double_sided: bool,
+    wire: bool,
+    size: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if !(1..=1024).contains(&size) {
+        return Err("Unsupported viewport size.");
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for item in meshes {
+        let (lo, hi) = item.mesh.bounds();
+        for i in 0..3 {
+            min[i] = min[i].min(lo[i]);
+            max[i] = max[i].max(hi[i]);
         }
-        let mut frame = vec![0; size * size * 4];
-        let mut depths = vec![f32::NEG_INFINITY; size * size];
-        let mut budget = 32_000_000usize;
-        let rotate = camera.rotation();
-        for triangle in &self.triangles {
+    }
+    let center: Point = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
+    let [x, y, z] = std::array::from_fn(|i| max[i] - center[i]);
+    let radius = x.hypot(y).hypot(z);
+    if !radius.is_normal() {
+        return Err("Invalid geometry bounds.");
+    }
+    let mut frame = vec![0; size * size * 4];
+    let mut depths = vec![f32::NEG_INFINITY; size * size];
+    let mut budget = 32_000_000usize;
+    let rotate = camera.rotation();
+    // Screen mapping shared by triangles and pins.
+    let project = |p: Point| -> (f32, f32, f32) {
+        let v = rotate(std::array::from_fn(|i| {
+            (p[i] - center[i]) / radius - camera.target[i]
+        }));
+        let depth = if camera.perspective {
+            3. / (3. - v[2])
+        } else {
+            v[2]
+        };
+        let scale = camera.scale * 0.45 * if camera.perspective { depth } else { 1. };
+        (
+            (0.5 + camera.offset[0] + scale * v[0]) * size as f32,
+            (0.5 + camera.offset[1] - scale * v[1]) * size as f32,
+            depth,
+        )
+    };
+    for item in meshes {
+        for triangle in &item.mesh.triangles {
             let view = triangle.map(|p| {
                 rotate(std::array::from_fn(|i| {
-                    (p[i] - self.center[i]) / self.radius
+                    (p[i] - center[i]) / radius - camera.target[i]
                 }))
             });
             let [a, b, c] = view.map(|[x, y, z]| {
@@ -111,7 +238,7 @@ impl Mesh {
             if xs.is_empty() || ys.is_empty() {
                 continue;
             }
-            let light = lighting(view, area.signum());
+            let light = lighting(view, area.signum(), item.tint);
             let width = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]) * 0.95;
             let widths = if wire {
                 [width(b, c), width(c, a), width(a, b)]
@@ -139,17 +266,137 @@ impl Mesh {
                 }
             }
         }
-        Ok(frame)
+    }
+    // Pins draw after geometry, depth-tested so hidden pins stay hidden.
+    for pin in pins {
+        let (sx, sy, depth) = project(pin.point);
+        let cx0 = sx.round() as isize;
+        let cy0 = sy.round() as isize;
+        const RADIUS: isize = 3;
+        for dy in -RADIUS..=RADIUS {
+            for dx in -RADIUS..=RADIUS {
+                if dx * dx + dy * dy > RADIUS * RADIUS {
+                    continue;
+                }
+                let (x, y) = (cx0 + dx, cy0 + dy);
+                if x < 0 || y < 0 || x >= size as isize || y >= size as isize {
+                    continue;
+                }
+                let index = y as usize * size + x as usize;
+                if depth + 0.05 >= depths[index] {
+                    depths[index] = depth;
+                    frame[index * 4..index * 4 + 4].copy_from_slice(&pin.color);
+                }
+            }
+        }
+    }
+    Ok(frame)
+}
+
+impl Mesh {
+    /// Transparent RGBA. Use reciprocal distance for depth in perspective.
+    pub fn render(
+        &self,
+        camera: Camera,
+        double_sided: bool,
+        wire: bool,
+        size: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        render_scene(
+            &[SceneMesh {
+                mesh: self,
+                tint: None,
+            }],
+            &[],
+            camera,
+            double_sided,
+            wire,
+            size,
+        )
+    }
+
+    /// #458 surface probe: intersect the ray under a frame pixel with the
+    /// loaded triangles, nearest hit wins. Bounded by the mesh's own
+    /// triangle cap; doubles as the annotation anchor and orbit pick.
+    pub fn probe(&self, camera: Camera, px: f32, py: f32, size: f32) -> Option<Hit> {
+        if !size.is_finite() || size <= 0. {
+            return None;
+        }
+        let (origin, dir, eye) = camera.view_ray(px, py, size);
+        let rotate = camera.rotation();
+        let mut best: Option<(f32, [Point; 3])> = None;
+        for triangle in &self.triangles {
+            let view = triangle.map(|p| {
+                rotate(std::array::from_fn(|i| {
+                    (p[i] - self.center[i]) / self.radius - camera.target[i]
+                }))
+            });
+            let e1 = sub(view[1], view[0]);
+            let e2 = sub(view[2], view[0]);
+            let pv = cross(dir, e2);
+            let det = dot(e1, pv);
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv = 1. / det;
+            let tv = sub(origin, view[0]);
+            let u = dot(tv, pv) * inv;
+            if !(0. ..=1.).contains(&u) {
+                continue;
+            }
+            let qv = cross(tv, e1);
+            let v = dot(dir, qv) * inv;
+            if v < 0. || u + v > 1. {
+                continue;
+            }
+            let s = dot(e2, qv) * inv;
+            if s > 1e-4 && best.as_ref().is_none_or(|(near, _)| s < *near) {
+                best = Some((s, view));
+            }
+        }
+        let (s, view) = best?;
+        let hit: Point = std::array::from_fn(|i| origin[i] + s * dir[i]);
+        let n = normalized(cross(sub(view[1], view[0]), sub(view[2], view[0])));
+        let n = if dot(n, dir) > 0. {
+            std::array::from_fn(|i| -n[i])
+        } else {
+            n
+        };
+        let unrotate = camera.unrotation();
+        Some(Hit {
+            point: std::array::from_fn(|i| {
+                self.center[i] + self.radius * (unrotate(hit)[i] + camera.target[i])
+            }),
+            normal: unrotate(n),
+            distance: self.radius * length(sub(hit, eye)),
+        })
     }
 }
 
-fn lighting([a, b, c]: [Point; 3], sign: f32) -> [u8; 4] {
+/// A probe result: anchored world point, camera-facing face normal, and the
+/// hit's distance from the camera's eye plane in world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub distance: f32,
+}
+
+fn lighting([a, b, c]: [Point; 3], sign: f32, tint: Option<[u8; 4]>) -> [u8; 4] {
     let [x, y, z] = std::array::from_fn(|i| b[i] - a[i]);
     let [u, v, w] = std::array::from_fn(|i| c[i] - a[i]);
     let (nx, ny, nz) = (y * w - z * v, z * u - x * w, x * v - y * u);
     let diffuse = (sign * (-0.4 * nx + 0.6 * ny + 0.69 * nz) / nx.hypot(ny).hypot(nz)).max(0.);
     let l = 0.35 + 0.65 * diffuse;
-    [(155. * l) as u8, (200. * l) as u8, (248. * l) as u8, 255]
+    let (r, g, b) = tint.map_or((155., 200., 248.), |t| {
+        (f32::from(t[0]), f32::from(t[1]), f32::from(t[2]))
+    });
+    [
+        (r * l) as u8,
+        (g * l) as u8,
+        (b * l) as u8,
+        tint.map_or(255, |t| t[3]),
+    ]
 }
 
 #[cfg(test)]
@@ -195,5 +442,138 @@ mod tests {
         assert_ne!(center("f 1 2 3"), center("f 4 5 6"));
         assert_eq!(center("f 1 2 3\nf 4 5 6"), center("f 1 2 3"));
         assert_eq!(center("f 4 5 6\nf 1 2 3"), center("f 1 2 3"));
+    }
+
+    #[test]
+    fn probe_resolves_the_surface_under_a_rendered_pixel() {
+        let mesh = Mesh::load("OBJ", b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3").unwrap();
+        let camera = Camera::new(CameraPreset::Front);
+        let frame = mesh.render(camera, false, false, 64).unwrap();
+        assert_eq!(
+            frame[(32 * 64 + 32) * 4 + 3],
+            255,
+            "the probed pixel is covered"
+        );
+        let hit = mesh.probe(camera, 32., 32., 64.).expect("center hit");
+        assert!(
+            hit.point[2].abs() < 1e-4,
+            "hit lies on the z=0 plane: {:?}",
+            hit.point
+        );
+        assert!(hit.point[0] > -1.01 && hit.point[0] < 1.01);
+        assert!(hit.point[1] > -1.01 && hit.point[1] < 1.01);
+        assert!((hit.normal[2].abs() - 1.).abs() < 1e-4, "{:?}", hit.normal);
+        assert!(hit.distance > 0.);
+        // A corner pixel outside the silhouette reports nothing.
+        assert!(mesh.probe(camera, 2., 2., 64.).is_none());
+        // A pixel above the centroid resolves off-center, so focusing it
+        // really moves the orbit pivot.
+        let off = mesh.probe(camera, 32., 20., 64.).expect("upper hit");
+        assert!(off.point[1] > 0.05, "{:?}", off.point);
+        // Focusing moves the orbit pivot to that hit and re-aims the ray
+        // through the viewport center at the same world point.
+        let mut focused = camera;
+        focused.focus(off.point, mesh.center(), mesh.radius());
+        assert_ne!(focused.target(), [0.; 3]);
+        let reframed = mesh.probe(focused, 32., 32., 64.).expect("focused hit");
+        for i in 0..3 {
+            assert!(
+                (reframed.point[i] - off.point[i]).abs() < 1e-3,
+                "{:?} vs {:?}",
+                reframed.point,
+                off.point
+            );
+        }
+        // Reset returns the orbit pivot to the bounding-box center.
+        let mut cleared = focused;
+        cleared.reset(CameraPreset::Front);
+        assert_eq!(cleared.target(), [0.; 3]);
+        // Orbiting about the focused pivot keeps the pivot pixel pinned:
+        // the same world point still probes back through the center.
+        focused.orbit(0.3, 0.2);
+        let orbited = mesh
+            .probe(focused, 32., 32., 64.)
+            .expect("orbit keeps the pivot under the cursor");
+        for i in 0..3 {
+            assert!((orbited.point[i] - off.point[i]).abs() < 5e-3);
+        }
+    }
+
+    #[test]
+    fn probe_round_trips_pan_and_zoom() {
+        let mesh = Mesh::load("OBJ", b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3").unwrap();
+        for preset in [CameraPreset::Default, CameraPreset::Front] {
+            let mut moved = Camera::new(preset);
+            moved.pan(0.1, -0.15);
+            moved.zoom(1.7);
+            let mut found = None;
+            'search: for y in 0..64 {
+                for x in 0..64 {
+                    if let Some(h) = mesh.probe(moved, x as f32 + 0.5, y as f32 + 0.5, 64.) {
+                        found = Some((x, y, h));
+                        break 'search;
+                    }
+                }
+            }
+            let (x, y, h) = found.expect("some pixel resolves after pan and zoom");
+            assert!(h.normal.iter().all(|n| n.is_finite()));
+            // The frame pixel at that coordinate is actually covered.
+            let frame = mesh.render(moved, false, false, 64).unwrap();
+            assert_eq!(frame[(y * 64 + x) * 4 + 3], 255, "probe matches render");
+        }
+    }
+
+    #[test]
+    fn scene_render_tints_the_second_mesh_and_draws_pins() {
+        let a = Mesh::load("OBJ", b"v -1 -1 1\nv 1 -1 1\nv 0 1 1\nf 1 2 3").unwrap();
+        // The second mesh sits higher and farther, so both are partly
+        // visible in the shared camera instead of one hiding the other.
+        let b = Mesh::load("OBJ", b"v -1 0 -1\nv 1 0 -1\nv 0 2 -1\nf 1 2 3").unwrap();
+        let pins = [
+            Pin {
+                point: [0., -0.3, 1.],
+                color: [255, 0, 0, 255],
+            },
+            Pin {
+                point: [0., -0.3, -1.],
+                color: [0, 255, 0, 255],
+            },
+        ];
+        let frame = render_scene(
+            &[
+                SceneMesh {
+                    mesh: &a,
+                    tint: None,
+                },
+                SceneMesh {
+                    mesh: &b,
+                    tint: Some([255, 140, 0, 255]),
+                },
+            ],
+            &pins,
+            Camera::new(CameraPreset::Front),
+            false,
+            false,
+            64,
+        )
+        .unwrap();
+        let has = |color: [u8; 4]| {
+            frame.chunks_exact(4).any(|px| {
+                px[0] == color[0] && px[1] == color[1] && px[2] == color[2] && px[3] == color[3]
+            })
+        };
+        assert!(has([255, 0, 0, 255]), "front pin is visible");
+        assert!(
+            !has([0, 255, 0, 255]),
+            "the pin behind the front triangle stays occluded"
+        );
+        // Joint normalization keeps both meshes in frame: the tinted back
+        // triangle contributes lit pixels of its hue.
+        assert!(
+            frame
+                .chunks_exact(4)
+                .any(|px| px[3] == 255 && px[0] > 80 && px[1] > 40 && px[2] < 40),
+            "an orange-tinted pixel from the second mesh is drawn"
+        );
     }
 }

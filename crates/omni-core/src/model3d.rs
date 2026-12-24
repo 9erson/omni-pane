@@ -1,11 +1,18 @@
 //! Local 3D asset classification and bounded, read-only inspection.
-mod viewport;
-pub use viewport::Camera;
+mod annotations;
+mod compare;
 mod mesh;
+mod viewport;
+pub use annotations::{
+    ANNOTATION_COLORS, ANNOTATION_LIMIT, Annotation, LABEL_MAX, annotations_export_path,
+    annotations_json, annotations_sidecar_path, parse_annotations,
+};
+pub use compare::{SceneComparison, compare_scenes};
 pub use mesh::{MESH_LIMIT, Mesh};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+pub use viewport::{Camera, Hit, Pin, SceneMesh, render_scene};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -272,6 +279,19 @@ fn label(value: &str) -> String {
         .filter(|c| !c.is_control())
         .take(120)
         .collect()
+}
+
+/// Compact `(x, y, z)` readout for #458 footer pivot, orbit-target and
+/// probe values. Non-finite components print as `?`.
+pub fn format_point(p: [f32; 3]) -> String {
+    let parts = p.map(|v| {
+        if v.is_finite() {
+            format!("{v:.3}")
+        } else {
+            "?".to_string()
+        }
+    });
+    format!("({})", parts.join(", "))
 }
 
 fn dimensions(min: [f64; 3], max: [f64; 3]) -> Option<String> {

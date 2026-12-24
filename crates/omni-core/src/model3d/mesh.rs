@@ -11,6 +11,8 @@ type Point = [f32; 3];
 pub struct Mesh {
     pub(super) center: Point,
     pub(super) radius: f32,
+    pub(super) min: Point,
+    pub(super) max: Point,
     pub(super) triangles: Vec<[Point; 3]>,
 }
 
@@ -41,12 +43,30 @@ impl Mesh {
             }
         }
         mesh.center = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
+        mesh.min = min;
+        mesh.max = max;
         let [x, y, z] = std::array::from_fn(|i| max[i] - mesh.center[i]);
         mesh.radius = x.hypot(y).hypot(z);
         if !mesh.radius.is_normal() {
             return Err("Invalid geometry bounds.");
         }
         Ok(mesh)
+    }
+
+    /// Bounding-box center: the pivot the #458 footer reports.
+    pub fn center(&self) -> Point {
+        self.center
+    }
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+    /// Axis-aligned bounds `(min, max)` in world units, for the #458
+    /// comparison deltas.
+    pub fn bounds(&self) -> (Point, Point) {
+        (self.min, self.max)
+    }
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
     }
 
     fn push(&mut self, triangle: [Point; 3]) -> Option<()> {

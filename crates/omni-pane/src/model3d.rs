@@ -8,8 +8,8 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window, div,
-    prelude::*, px,
+    MouseUpEvent, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window,
+    div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -19,7 +19,11 @@ use gpui_component::{
 };
 use omni_core::{
     MediaState, Resource, ViewerKind,
-    model3d::{self, Camera, CameraPreset, Mesh, Metadata, Renderer},
+    model3d::{
+        self, Annotation, Camera, CameraPreset, Mesh, Metadata, Pin, Renderer, SceneComparison,
+        SceneMesh, annotations_export_path, annotations_json, compare_scenes, format_point,
+        parse_annotations, render_scene,
+    },
     tab_footer::{TabFooterInfo, TabSummary},
 };
 use std::{
@@ -93,10 +97,31 @@ pub(super) struct ModelView {
     snapshot_rgba: Option<Arc<image::RgbaImage>>,
     camera: Camera,
     drag: Option<gpui::Point<gpui::Pixels>>,
+    /// Left-press position, kept apart from `drag` so a click that barely
+    /// moves can probe the surface instead of orbiting.
+    press: Option<gpui::Point<gpui::Pixels>>,
+    /// Viewport element size in px; click positions map into the square
+    /// render frame through it.
+    viewport_size: [f32; 2],
     side: f32,
     notice: Option<&'static str>,
     rendering: bool,
     pending: bool,
+    // #458 surface annotations: session state, persisted only through the
+    // explicit JSON sidecar copy (`Save Annotations Copy`; reload reads it).
+    annotations: Vec<Annotation>,
+    annotation_tool: bool,
+    pick_target: bool,
+    selected: Option<u64>,
+    next_annotation_id: u64,
+    annotation_status: Option<String>,
+    annotation_editor: Option<Entity<InputState>>,
+    annotation_editor_sub: Option<Subscription>,
+    /// Last probe readout (orbit pick or annotation placement).
+    pick: Option<model3d::Hit>,
+    /// #458 comparison: a second local 3D model drawn read-only in the
+    /// shared camera for scale/alignment, plus its bounds deltas.
+    compare: Option<CompareState>,
     // #457 source split: bounded text view beside the live render.
     source_split: bool,
     source_editor: Option<Entity<InputState>>,
@@ -107,6 +132,38 @@ pub(super) struct ModelView {
     source_status: Option<String>,
     source_notice: Option<String>,
     source_diag_task: Option<Task<()>>,
+}
+
+/// The #458 comparison model and its pure bounds deltas against the tab's
+/// own mesh. Cleared on reload and on `Clear Scene Comparison`.
+struct CompareState {
+    mesh: Arc<Mesh>,
+    name: String,
+    comparison: SceneComparison,
+}
+
+/// Tint for the comparison mesh in the shared camera.
+const COMPARE_TINT: [u8; 4] = [255, 150, 60, 255];
+
+/// The render frame side in px; click positions are normalized through it.
+const FRAME_SIDE: f32 = 640.;
+
+/// #458: load a second local 3D file for comparison. Same bounded read and
+/// parser as the tab itself; no network, no reference resolution.
+pub(crate) fn load_mesh(path: &Path) -> Result<(Arc<Mesh>, String), String> {
+    let size = std::fs::metadata(path)
+        .map_err(|e| crate::file_watch::short_error(&e.to_string(), "file cannot be read"))?
+        .len();
+    if size > model3d::MESH_LIMIT {
+        return Err("Viewport limit is 16 MiB.".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(model3d::MESH_LIMIT).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    let metadata = model3d::inspect(path, &bytes, size)?;
+    let mesh = Mesh::load(metadata.format, &bytes).map_err(|e| e.to_string())?;
+    Ok((Arc::new(mesh), metadata.format.to_owned()))
 }
 
 impl ModelView {
@@ -132,10 +189,22 @@ impl ModelView {
             frame: None,
             snapshot_rgba: None,
             drag: None,
+            press: None,
+            viewport_size: [640.; 2],
             side: 640.,
             notice: None,
             rendering: false,
             pending: false,
+            annotations: Vec::new(),
+            annotation_tool: false,
+            pick_target: false,
+            selected: None,
+            next_annotation_id: 1,
+            annotation_status: None,
+            annotation_editor: None,
+            annotation_editor_sub: None,
+            pick: None,
+            compare: None,
             source_split: false,
             source_editor: None,
             source_editor_sub: None,
@@ -160,18 +229,59 @@ impl ModelView {
     }
 
     fn apply(&mut self, command: Model3dCommand, w: &mut Window, cx: &mut Context<Self>) {
-        // #457 shell-level verbs: snapshot export and the Vision Pro handoff
-        // run in Workspace::run against the whole view; the source split
-        // never touches the camera, so neither requests a frame.
+        // #457 shell-level verbs: snapshot export, the Vision Pro handoff
+        // and the #458 comparison prompt run in Workspace::run against the
+        // whole view; the source split never touches the camera, so none of
+        // these request a frame here.
         if command == Model3dCommand::ToggleSourceSplit {
             self.toggle_source_split(w, cx);
             return;
         }
         if matches!(
             command,
-            Model3dCommand::ExportSnapshotPng | Model3dCommand::PreviewOnVisionPro
+            Model3dCommand::ExportSnapshotPng
+                | Model3dCommand::PreviewOnVisionPro
+                | Model3dCommand::CompareWithFile
         ) {
             return;
+        }
+        // #458 annotation and pivot verbs: session state only.
+        match command {
+            Model3dCommand::ToggleAnnotationTool => {
+                self.annotation_tool = !self.annotation_tool;
+                if self.annotation_tool {
+                    self.pick_target = false;
+                }
+                self.annotation_status = None;
+                cx.notify();
+                return;
+            }
+            Model3dCommand::ToggleOrbitTarget => {
+                self.pick_target = !self.pick_target;
+                if self.pick_target {
+                    self.annotation_tool = false;
+                }
+                cx.notify();
+                return;
+            }
+            Model3dCommand::DeleteSelectedAnnotation => {
+                if let Some(id) = self.selected.take() {
+                    self.annotations.retain(|a| a.id != id);
+                    self.sync_annotation_editor(w, cx);
+                    self.request_frame(w, cx);
+                }
+                return;
+            }
+            Model3dCommand::SaveAnnotationsCopy => {
+                self.save_annotations_copy(w, cx);
+                return;
+            }
+            Model3dCommand::ClearComparison => {
+                self.compare = None;
+                self.request_frame(w, cx);
+                return;
+            }
+            _ => {}
         }
         let MediaState::Model3d {
             camera,
@@ -190,11 +300,17 @@ impl ModelView {
             Model3dCommand::Shaded => *renderer = Renderer::Automatic,
             Model3dCommand::Wireframe => *renderer = Renderer::Wireframe,
             Model3dCommand::ZoomBy(factor) => self.camera.zoom(factor as f32),
-            // #457 verbs are handled before the camera destructure above;
-            // they never request a frame.
+            // Shell/session verbs are handled before the camera destructure
+            // above; they never request a frame here.
             Model3dCommand::ToggleSourceSplit
             | Model3dCommand::ExportSnapshotPng
-            | Model3dCommand::PreviewOnVisionPro => return,
+            | Model3dCommand::PreviewOnVisionPro
+            | Model3dCommand::CompareWithFile
+            | Model3dCommand::ToggleAnnotationTool
+            | Model3dCommand::ToggleOrbitTarget
+            | Model3dCommand::DeleteSelectedAnnotation
+            | Model3dCommand::SaveAnnotationsCopy
+            | Model3dCommand::ClearComparison => return,
         }
         self.request_frame(w, cx);
     }
@@ -220,9 +336,48 @@ impl ModelView {
         self.rendering = true;
         let camera = self.camera;
         let generation = self.shell.watch.generation();
+        let pins: Vec<Pin> = self
+            .annotations
+            .iter()
+            .map(|a| Pin {
+                point: a.point,
+                color: a.color(),
+            })
+            .collect();
+        let compare = self.compare.as_ref().map(|c| c.mesh.clone());
         let task = cx.background_executor().spawn(async move {
             const SIDE: usize = 640;
-            let rgba = mesh.render(camera, double_sided, renderer == Renderer::Wireframe, SIDE)?;
+            let wire = renderer == Renderer::Wireframe;
+            let rgba = match compare.as_deref() {
+                Some(added) => render_scene(
+                    &[
+                        SceneMesh {
+                            mesh: &mesh,
+                            tint: None,
+                        },
+                        SceneMesh {
+                            mesh: added,
+                            tint: Some(COMPARE_TINT),
+                        },
+                    ],
+                    &pins,
+                    camera,
+                    double_sided,
+                    wire,
+                    SIDE,
+                ),
+                None => render_scene(
+                    &[SceneMesh {
+                        mesh: &mesh,
+                        tint: None,
+                    }],
+                    &pins,
+                    camera,
+                    double_sided,
+                    wire,
+                    SIDE,
+                ),
+            }?;
             let pixels = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, rgba)
                 .ok_or("Invalid frame size.")?;
             Ok::<_, &'static str>((crate::viewer::rgba_to_render_image(pixels.clone()), pixels))
@@ -272,9 +427,35 @@ impl ModelView {
         } else {
             "Single-sided"
         };
-        let status = format!(
+        let mut status = format!(
             "{mode} · {sides} · Drag to orbit · Shift-drag to pan · Scroll to zoom · 0 to reset"
         );
+        if let Some(mesh) = &self.mesh {
+            status += &format!(" · Pivot {}", format_point(mesh.center()));
+            let target = self.camera.target();
+            status += &format!(
+                " · Orbit {}",
+                format_point(std::array::from_fn(
+                    |i| mesh.center()[i] + mesh.radius() * target[i]
+                ))
+            );
+        }
+        if self.pick_target {
+            status += " · Orbit follows picked point";
+        }
+        if self.annotation_tool {
+            status += " · Click a surface to annotate";
+        }
+        if !self.annotations.is_empty() {
+            status += &format!(" · {} pins", self.annotations.len());
+        }
+        if let Some(hit) = &self.pick {
+            status += &format!(
+                " · Pick {} · {:.3} from camera",
+                format_point(hit.point),
+                hit.distance
+            );
+        }
         let canvas = div()
             .flex_1()
             .min_h_0()
@@ -290,6 +471,7 @@ impl ModelView {
                         this.apply(Model3dCommand::View(CameraPreset::Default), w, cx);
                     }
                     this.drag = Some(e.position);
+                    this.press = Some(e.position);
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
@@ -311,11 +493,22 @@ impl ModelView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.drag = None),
+                cx.listener(|this, e: &MouseUpEvent, w, cx| {
+                    this.drag = None;
+                    if let Some(press) = this.press.take()
+                        && f32::from(e.position.x - press.x).abs() < 3.
+                        && f32::from(e.position.y - press.y).abs() < 3.
+                    {
+                        this.surface_click(e.position, w, cx);
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.drag = None),
+                cx.listener(|this, _, _, _| {
+                    this.drag = None;
+                    this.press = None;
+                }),
             )
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, w, cx| {
                 let dy = match e.delta {
@@ -337,7 +530,11 @@ impl ModelView {
                         move |bounds, _, cx| {
                             let _ = weak.update(cx, |this, _| {
                                 this.side =
-                                    f32::from(bounds.size.width.min(bounds.size.height)).max(1.)
+                                    f32::from(bounds.size.width.min(bounds.size.height)).max(1.);
+                                this.viewport_size = [
+                                    f32::from(bounds.size.width).max(1.),
+                                    f32::from(bounds.size.height).max(1.),
+                                ];
                             });
                         }
                     },
@@ -355,21 +552,341 @@ impl ModelView {
                     .child(self.notice.unwrap_or("Rendering geometry…"))
                     .into_any_element(),
             });
-        div()
-            .size_full()
+        let status_row = |text: String, warn: bool, cx: &Context<Self>| {
+            div()
+                .px_2()
+                .py_1()
+                .text_xs()
+                .text_color(if warn {
+                    cx.theme().warning
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .truncate()
+                .child(text)
+        };
+        let canvas_column = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
             .child(canvas)
+            .child(status_row(status, false, cx))
+            .children(self.compare.as_ref().map(|c| {
+                status_row(
+                    format!("Compare {} · {}", c.name, c.comparison.summary()),
+                    false,
+                    cx,
+                )
+            }))
+            .children(self.annotation_status.as_deref().map(|text| {
+                status_row(
+                    text.to_string(),
+                    text.starts_with("No ") || text.starts_with("Save failed"),
+                    cx,
+                )
+            }));
+        if self.annotations.is_empty() && !self.annotation_tool {
+            return canvas_column.into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(canvas_column)
+            .child(self.annotations_rail(cx))
+            .into_any_element()
+    }
+
+    /// #458: a barely-moved left click over the canvas. With the annotation
+    /// tool armed it pins an annotation at the surface hit; with orbit
+    /// target armed it re-aims orbiting at the picked point. Plain views
+    /// ignore clicks (drag still orbits).
+    fn surface_click(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.annotation_tool && !self.pick_target {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else {
+            return;
+        };
+        let [vw, vh] = self.viewport_size;
+        let side = vw.min(vh);
+        if side < 1. {
+            return;
+        }
+        // The square frame is centered in the element (object-fit contain).
+        let fx = (f32::from(position.x) - (vw - side) * 0.5) / side * FRAME_SIDE;
+        let fy = (f32::from(position.y) - (vh - side) * 0.5) / side * FRAME_SIDE;
+        if !(0. ..=FRAME_SIDE).contains(&fx) || !(0. ..=FRAME_SIDE).contains(&fy) {
+            return;
+        }
+        let Some(hit) = mesh.probe(self.camera, fx, fy, FRAME_SIDE) else {
+            self.annotation_status = Some("No surface under the cursor".into());
+            cx.notify();
+            return;
+        };
+        if self.pick_target {
+            self.camera.focus(hit.point, mesh.center(), mesh.radius());
+        } else {
+            let id = self.next_annotation_id;
+            self.next_annotation_id += 1;
+            self.annotations.push(Annotation::new(
+                id,
+                hit.point,
+                hit.normal,
+                hit.distance,
+                self.annotations.len(),
+            ));
+            self.selected = Some(id);
+            self.sync_annotation_editor(w, cx);
+        }
+        self.pick = Some(hit);
+        self.annotation_status = None;
+        self.request_frame(w, cx);
+    }
+
+    /// Select a pin, frame it (orbit pivot moves to the hit) and open its
+    /// label editor.
+    fn select_annotation(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        if let Some(mesh) = &self.mesh
+            && let Some(a) = self.annotations.iter().find(|a| a.id == id)
+        {
+            self.camera.focus(a.point, mesh.center(), mesh.radius());
+            self.request_frame(w, cx);
+        }
+        self.sync_annotation_editor(w, cx);
+        cx.notify();
+    }
+
+    fn cycle_selected_color(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        if let Some(a) = self.annotations.iter_mut().find(|a| a.id == id) {
+            a.cycle_color();
+        }
+        self.request_frame(w, cx);
+    }
+
+    fn set_selected_label(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        if let Some(a) = self.annotations.iter_mut().find(|a| a.id == id) {
+            a.set_label(&text);
+        }
+        cx.notify();
+    }
+
+    /// Keep the single label editor in step with the selected annotation.
+    fn sync_annotation_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .selected
+            .and_then(|id| self.annotations.iter().find(|a| a.id == id))
+        {
+            Some(a) => {
+                let label = a.label.clone();
+                if let Some(editor) = &self.annotation_editor {
+                    editor.update(cx, |state, cx| state.set_value(label, window, cx));
+                } else {
+                    let editor = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx);
+                        state.set_value(label, window, cx);
+                        state
+                    });
+                    let sub = cx.subscribe_in(&editor, window, |this, input, event, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let text = input.read(cx).value().to_string();
+                            this.set_selected_label(text, cx);
+                        }
+                    });
+                    self.annotation_editor = Some(editor);
+                    self.annotation_editor_sub = Some(sub);
+                }
+            }
+            None => {
+                self.annotation_editor = None;
+                self.annotation_editor_sub = None;
+            }
+        }
+    }
+
+    /// Write the session pins to a never-overwrite JSON sidecar beside the
+    /// asset. The asset itself is never touched — the viewer's parsers are
+    /// read-only, so the sidecar is the explicit persistence format.
+    fn save_annotations_copy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.annotations.is_empty() {
+            self.annotation_status = Some("No annotations to save".into());
+            cx.notify();
+            return;
+        }
+        let source = self.shell.watch.path().to_owned();
+        let out = annotations_export_path(&source);
+        let json = annotations_json(&self.annotations);
+        let work = cx.background_executor().spawn(async move {
+            std::fs::write(&out, json.as_bytes())
+                .map(|_| out.clone())
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.annotation_status = Some(match &result {
+                    Ok(out) => format!("Saved copy: {}", crate::name(out)),
+                    Err(err) => format!("Save failed: {err}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// #458: attach a comparison mesh (a local file parsed by the same
+    /// bounded loader as the tab itself, drawn read-only in the shared
+    /// camera). The bounds deltas are computed once here so the status row
+    /// never re-derives them per frame.
+    pub(super) fn set_compare(
+        &mut self,
+        mesh: Arc<Mesh>,
+        name: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(own) = self.mesh.clone() else {
+            self.annotation_status = Some("Comparison needs a loaded model".into());
+            cx.notify();
+            return;
+        };
+        self.compare = Some(CompareState {
+            comparison: compare_scenes(&own, &mesh),
+            mesh,
+            name,
+        });
+        self.request_frame(w, cx);
+    }
+
+    fn annotations_rail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let mut rail = div()
+            .id("annotation-rail")
+            .h_full()
+            .w(px(224.))
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(border)
+            .bg(theme.muted)
+            .overflow_y_scroll()
             .child(
                 div()
                     .px_2()
                     .py_1()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .truncate()
-                    .child(status),
-            )
-            .into_any_element()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(format!("Annotations ({})", self.annotations.len())),
+            );
+        if self.annotation_tool {
+            rail = rail.child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Click the model to pin an annotation"),
+            );
+        }
+        for a in &self.annotations {
+            let id = a.id;
+            let selected = self.selected == Some(id);
+            let color = a.color();
+            let distance = format!("{:.3}", a.distance);
+            let mut row = div()
+                .id(id as usize)
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(selected, |row| row.bg(theme.background))
+                .on_click({
+                    let weak = cx.weak_entity();
+                    move |_, w, cx| {
+                        let _ = weak.update(cx, |this, cx| this.select_annotation(id, w, cx));
+                    }
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .size_2()
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(gpui::rgba(u32::from_be_bytes(color))),
+                        )
+                        .child(div().min_w_0().truncate().text_xs().child(a.label.clone())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(format!("{} from camera", distance)),
+                );
+            if selected {
+                if let Some(editor) = &self.annotation_editor {
+                    row = row.child(Input::new(editor).xsmall().appearance(false));
+                }
+                row = row.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("annotation-color")
+                                .xsmall()
+                                .label("Color")
+                                .on_click({
+                                    let weak = cx.weak_entity();
+                                    move |_, w, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.cycle_selected_color(w, cx)
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("annotation-delete")
+                                .xsmall()
+                                .label("Delete")
+                                .on_click({
+                                    let weak = cx.weak_entity();
+                                    move |_, w, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.apply(
+                                                Model3dCommand::DeleteSelectedAnnotation,
+                                                w,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                }),
+                        ),
+                );
+            }
+            rail = rail.child(row);
+        }
+        rail.into_any_element()
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -379,6 +896,11 @@ impl ModelView {
         self.pending = false;
         self.drag = None;
         self.source_diag_task = None;
+        // #458: a file change clears the comparison and the transient pick;
+        // the annotation sidecar (the explicit persistence format) is
+        // re-read below so saved pins come back after an external edit.
+        self.compare = None;
+        self.pick = None;
         // An open split keeps its editor across reloads (the #379 SVG
         // pattern): the draft lives nowhere else, and closing the split is
         // the explicit way to drop it.
@@ -420,10 +942,20 @@ impl ModelView {
                     };
                     (metadata, mesh)
                 });
-            (stamp, result)
+            // #458: bounded sidecar read. Sixty-four annotations with
+            // bounded labels can never approach this cap. A missing file is
+            // `None`, and so is a hostile or truncated sidecar — either way
+            // the session pins survive untouched.
+            const SIDECAR_LIMIT: u64 = 256 * 1024;
+            let mut sidecar_bytes = Vec::new();
+            let annotations = std::fs::File::open(model3d::annotations_sidecar_path(&path))
+                .and_then(|file| file.take(SIDECAR_LIMIT).read_to_end(&mut sidecar_bytes))
+                .ok()
+                .and_then(|_| parse_annotations(&sidecar_bytes).ok());
+            (stamp, result, annotations)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (stamp, result) = work.await;
+            let (stamp, result, annotations) = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -441,6 +973,13 @@ impl ModelView {
                             Err(reason) => this.notice = Some(reason),
                         }
                         this.metadata = metadata;
+                        if let Some(pins) = annotations {
+                            this.annotations = pins;
+                            this.selected = None;
+                            this.next_annotation_id =
+                                this.annotations.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                            this.sync_annotation_editor(w, cx);
+                        }
                     }
                     Err(reason) => this.shell.load.error = Some(reason),
                 }
@@ -991,7 +1530,7 @@ mod tests {
             .filter(|s| model(&s.command))
             .collect::<Vec<_>>();
         let rows = ViewerMenuBuilder::registry(model).build();
-        assert_eq!(palette.len(), 13);
+        assert_eq!(palette.len(), 19);
         for (i, spec) in palette.iter().enumerate() {
             assert!(
                 matches!(&rows[i],ViewerMenuEntry::Row(row) if row.command==spec.command && row.label==spec.label)
@@ -1012,11 +1551,21 @@ mod tests {
                 .iter()
                 .any(|(_, cmd, ctx)| *cmd == spec.command && *ctx == KEY_CTX_MODEL3D);
             match &spec.command {
+                // The #457 split/snapshot/handoff verbs and the #458
+                // annotation/comparison verbs are palette-only (no default
+                // keybindings, like the PDF export rows); every camera and
+                // render verb stays shortcut-bound.
                 Command::Viewer(ViewerCommand::Model3d(
                     Model3dCommand::ToggleSourceSplit
                     | Model3dCommand::ExportSnapshotPng
-                    | Model3dCommand::PreviewOnVisionPro,
-                )) => assert!(!bound, "#457 verbs are palette-only: {}", spec.label),
+                    | Model3dCommand::PreviewOnVisionPro
+                    | Model3dCommand::ToggleAnnotationTool
+                    | Model3dCommand::ToggleOrbitTarget
+                    | Model3dCommand::DeleteSelectedAnnotation
+                    | Model3dCommand::SaveAnnotationsCopy
+                    | Model3dCommand::CompareWithFile
+                    | Model3dCommand::ClearComparison,
+                )) => assert!(!bound, "session verbs are palette-only: {}", spec.label),
                 _ => assert!(bound, "camera/render verb needs a binding: {}", spec.label),
             }
         }
@@ -1357,5 +1906,144 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
     let bytes = std::fs::read(&png).expect("snapshot written beside the source");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(std::fs::read(&path).unwrap(), OBJ, "source untouched");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[gpui::test]
+fn model3d_compare_and_annotation_sidecar_round_trip(cx: &mut gpui::TestAppContext) {
+    use crate::{Database, Preferences, Workspace, tab_view::TabView};
+    use gpui_component::Root;
+    use omni_core::{Session, Store};
+    let dir = std::env::temp_dir().join(format!(
+        "omni-m3d-compare-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    const OBJ: &[u8] = b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n";
+    let path = dir.join("cube.obj");
+    std::fs::write(&path, OBJ).unwrap();
+    // The comparison target: two triangles spanning twice the bounds.
+    let other = dir.join("bigger.obj");
+    std::fs::write(
+        &other,
+        b"v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\nv 2 2 0\nv 3 2 0\nv 2 3 0\nf 4 5 6\n",
+    )
+    .unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(omni_core::Settings::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], w, cx));
+        workspace = Some(ws.clone());
+        Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |_, _, cx| {
+            let Some(TabView::Model3d(view)) = workspace.read(cx).active_view() else {
+                panic!("expected OBJ viewer")
+            };
+            view.clone()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Attaching the comparison mesh draws it read-only in the shared
+    // camera and reports the bounds deltas once.
+    window
+        .update(cx, |_, w, cx| {
+            let (mesh, format) = crate::model3d::load_mesh(&other).unwrap();
+            view.update(cx, |this, cx| {
+                this.set_compare(mesh, format!("bigger.obj ({format})"), w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            let compare = this.compare.as_ref().expect("comparison attached");
+            assert_eq!(compare.name, "bigger.obj (OBJ)");
+            assert_eq!(
+                (
+                    compare.comparison.triangles_a,
+                    compare.comparison.triangles_b
+                ),
+                (1, 2)
+            );
+            assert_eq!(compare.comparison.max_delta, [2., 2., 0.]);
+            assert_eq!(compare.comparison.size_delta, [1., 1., 0.]);
+            assert!(this.frame.is_some(), "comparison frame rendered");
+        })
+        .unwrap();
+    // Clear Scene Comparison detaches the mesh again.
+    let clear = Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ClearComparison));
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.run(clear, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            assert!(view.read(cx).compare.is_none());
+        })
+        .unwrap();
+    // The sidecar is the explicit persistence format: writing it beside
+    // the asset and reloading restores the pins, and a file change clears
+    // the comparison in the same pass.
+    let pins = vec![
+        Annotation::new(1, [0., 0., 0.], [0., 0., 1.], 1.5, 2),
+        Annotation::new(4, [1., 1., 0.], [1., 0., 0.], 2.5, 0),
+    ];
+    std::fs::write(
+        model3d::annotations_sidecar_path(&path),
+        annotations_json(&pins),
+    )
+    .unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |this, cx| this.reload(w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.annotations, pins, "sidecar pins restored");
+            assert_eq!(this.next_annotation_id, 5, "new pins never collide");
+            assert_eq!(this.selected, None);
+            assert!(this.compare.is_none(), "file change clears comparison");
+            assert_eq!(
+                this.annotations[0].color(),
+                omni_core::model3d::ANNOTATION_COLORS[2]
+            );
+        })
+        .unwrap();
+    // A hostile sidecar is ignored, not trusted: the pins stay as-is.
+    std::fs::write(
+        model3d::annotations_sidecar_path(&path),
+        b"{\"version\":99,\"annotations\":[]}",
+    )
+    .unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |this, cx| this.reload(w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, _, cx| {
+            assert_eq!(view.read(cx).annotations.len(), 2);
+        })
+        .unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

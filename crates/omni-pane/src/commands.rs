@@ -2390,6 +2390,50 @@ impl Workspace {
                     self.report_toast(crate::model3d::vision_handoff_message(opened), cx);
                     return;
                 }
+                // #458 comparison: the picked local file is parsed with the
+                // same bounded loader as the tab itself, then attached
+                // read-only in the shared camera with bounds deltas.
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::CompareWithFile,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let view = view.clone();
+                    let response = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let Ok(Ok(Some(paths))) = response.await else {
+                            return;
+                        };
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        let name = crate::name(&path);
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { crate::model3d::load_mesh(&path) })
+                            .await;
+                        let _ = weak.update_in(cx, |this, w, cx| match loaded {
+                            Ok((mesh, format)) => {
+                                view.update(cx, |view, cx| {
+                                    view.set_compare(mesh, format!("{name} ({format})"), w, cx);
+                                });
+                            }
+                            Err(message) => {
+                                this.report_toast(format!("Compare failed: {message}"), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }

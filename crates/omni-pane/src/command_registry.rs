@@ -2003,6 +2003,36 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Model3d),
     ),
     spec(
+        "Add 3D Annotation",
+        model3d(Model3dCommand::ToggleAnnotationTool),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Orbit Around Picked Point",
+        model3d(Model3dCommand::ToggleOrbitTarget),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Delete Selected Annotation",
+        model3d(Model3dCommand::DeleteSelectedAnnotation),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Save Annotations Copy",
+        model3d(Model3dCommand::SaveAnnotationsCopy),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Add to Scene (Compare 3D File)…",
+        model3d(Model3dCommand::CompareWithFile),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Clear Scene Comparison",
+        model3d(Model3dCommand::ClearComparison),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
         "Previous Chapter",
         epub(EpubCommand::PreviousChapter),
         CommandScope::Viewer(ViewerKind::Epub),
