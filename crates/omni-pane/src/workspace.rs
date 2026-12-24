@@ -445,6 +445,8 @@ impl Workspace {
         })
         .detach();
         cx.on_app_quit(|this, cx| {
+            // #464: quitting stops speech alongside the persist.
+            crate::speech::stop_speaking();
             this.persist(cx);
             async {}
         })
@@ -2214,6 +2216,8 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        // #464: speech halts immediately when its tab closes.
+        crate::speech::note_tab_closed(id);
         // #460: an unsaved clipboard import's staged file never outlives
         // its tab. A promoted import dropped its marker at save time, so
         // this only fires for a tab still backed by staging.
@@ -2341,6 +2345,101 @@ impl Workspace {
             }
         }
         omni_core::clipboard_import::remove_staged(&output);
+    }
+
+    /// Start Speaking (#464): resolve the active tab's text — the editor
+    /// selection when one exists, else the buffer; the active PDF page via
+    /// PDFKit (deferred, main thread); the document, rendered-Markdown or
+    /// EPUB-chapter text the tab already exposes — and start the local
+    /// session. Surfaces the `Speakable` scope excludes never reach here;
+    /// text-bearing surfaces with no readable text are quiet no-ops.
+    pub(super) fn start_speaking(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        let current = self.state.current();
+        let Some(tab) = self.state.tab(current).cloned() else {
+            return;
+        };
+        match &tab.resource {
+            Resource::Editor(doc) => {
+                let selection = self
+                    .views
+                    .get(&current)
+                    .and_then(|v| v.as_editor())
+                    .and_then(|input| {
+                        input.update(cx, |input, cx| {
+                            input.selected_text_range(true, w, cx).map(|sel| {
+                                let value = input.value().to_string();
+                                let start = omni_core::buffers::utf16_offset_to_byte(
+                                    &value,
+                                    sel.range.start,
+                                );
+                                let end =
+                                    omni_core::buffers::utf16_offset_to_byte(&value, sel.range.end);
+                                (start < end).then(|| value[start..end].to_owned())
+                            })
+                        })
+                    })
+                    .flatten();
+                let full = self.editor_text(*doc).unwrap_or_default();
+                let Some(text) = omni_core::speech::speech_text(selection.as_deref(), &full) else {
+                    return;
+                };
+                crate::speech::start_speaking(current, &text);
+            }
+            Resource::Media { path, state } => {
+                if let MediaState::Pdf { page, .. } = state {
+                    // PDFKit extraction runs deferred on the main thread
+                    // (the print bridge's loader); the session records the
+                    // speaking tab so a close in the interim stops cleanly.
+                    let path = path.clone();
+                    let page = *page;
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let text = crate::speech::pdf_page_text(&path, page).unwrap_or_default();
+                        let _ = weak.update(cx, |this, _cx| {
+                            if this.state.tab(current).is_some() {
+                                crate::speech::start_speaking(current, &text);
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                let kind = state.kind();
+                if !omni_core::speech::speech_applies(false, Some(kind)) {
+                    return;
+                }
+                let text = match self.views.get(&current) {
+                    Some(crate::tab_view::TabView::Doc(view)) => {
+                        view.update(cx, |view, cx| view.speech_text(w, cx))
+                    }
+                    Some(crate::tab_view::TabView::Markdown(view)) => view.read(cx).speech_text(),
+                    Some(crate::tab_view::TabView::Epub(view)) => view.read(cx).speech_text(),
+                    _ => None,
+                };
+                let Some(text) = text else { return };
+                let Some(text) = omni_core::speech::speech_text(None, &text) else {
+                    return;
+                };
+                crate::speech::start_speaking(current, &text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Share… (#464): hand the resolved file targets to the system
+    /// `NSSharingServicePicker`. The `FileTarget` scope (every resolved
+    /// target an existing regular file) already keeps the row off pathless
+    /// unsaved tabs and folder selections; dispatch re-resolves exactly
+    /// like Show in Finder, and the picker presents deferred with no GPUI
+    /// App borrow held. No network call of our own — the system picker
+    /// owns the sharing.
+    pub(super) fn share(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.resolve_file_targets(w, cx);
+        if !crate::file_target::file_target_applies(&targets) {
+            return;
+        }
+        let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+        crate::share::share_files(files, w, cx);
     }
 
     /// Which system surface a device import panel stands in for (#461).
@@ -2644,6 +2743,9 @@ impl Workspace {
     }
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // #464: speech halts when its window closes, whatever the close
+        // path takes from here (prompt, immediate removal, quit).
+        crate::speech::stop_speaking();
         self.persist(cx);
         let busy = self.views.values().any(|v| v.is_busy(cx));
         let dirty_viewer = self.state.tabs().keys().any(|&i| {

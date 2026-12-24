@@ -40,6 +40,9 @@ pub enum ExplorerMenuAction {
     ShowInFinder,
     /// Hand the file to its default handler, the system browser for HTML.
     OpenInDefaultBrowser,
+    /// #464: open the native macOS Share Sheet (`NSSharingServicePicker`)
+    /// over the menu targets; the system picker owns the sharing.
+    Share,
     CopyPath,
     /// #320: shell-safe POSIX single-quoted variant of Copy Path.
     CopyPosixPath,
@@ -136,6 +139,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::OpenWithOther => "Other…",
         ExplorerMenuAction::ShowInFinder => "Show in Finder",
         ExplorerMenuAction::OpenInDefaultBrowser => "Open in Default Browser",
+        ExplorerMenuAction::Share => "Share…",
         ExplorerMenuAction::CopyPath => "Copy Path",
         ExplorerMenuAction::CopyPosixPath => "Copy POSIX Path",
         ExplorerMenuAction::CopyName => "Copy Name",
@@ -240,6 +244,8 @@ pub fn build_explorer_menu(
             ExplorerMenuAction::ShowInFinder,
             target.exists,
         );
+        // #464: the native Share Sheet rides the Show in Finder group.
+        bg_item(&mut entries, ExplorerMenuAction::Share, target.exists);
         entries.push(MenuEntry::Separator);
         bg_item(
             &mut entries,
@@ -319,6 +325,8 @@ pub fn build_explorer_menu(
         open_with_enabled,
         None,
     );
+    // #464: the native Share Sheet sits in the Show in Finder group.
+    item(&mut entries, ExplorerMenuAction::Share, target.exists, None);
     entries.push(MenuEntry::Separator);
     item(
         &mut entries,
@@ -534,6 +542,8 @@ mod tests {
             // #324: Open With occupies canonical slot 2 as a submenu header.
             ExplorerMenuAction::ShowInFinder,
             ExplorerMenuAction::OpenInDefaultBrowser,
+            // #464: the Share Sheet joins the Show in Finder group.
+            ExplorerMenuAction::Share,
             ExplorerMenuAction::CopyPath,
             // #320: POSIX variant sits between Copy Path and Copy Name.
             ExplorerMenuAction::CopyPosixPath,
@@ -1124,6 +1134,8 @@ mod tests {
             ExplorerMenuAction::CopyPath,
             ExplorerMenuAction::CopyPosixPath,
             ExplorerMenuAction::ShowInFinder,
+            // #464: the Share Sheet rides the Show in Finder group.
+            ExplorerMenuAction::Share,
             ExplorerMenuAction::TerminalHere,
             ExplorerMenuAction::Undo,
         ];

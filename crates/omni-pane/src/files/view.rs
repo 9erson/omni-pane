@@ -2206,6 +2206,12 @@ impl Files {
                 w,
                 cx,
             ),
+            ExplorerMenuAction::Share => {
+                // #464: the native Share Sheet over the menu targets — the
+                // unified dispatch resolves and gates exactly like Show in
+                // Finder; the system picker owns the actual sharing.
+                self.dispatch_explicit(crate::commands::Command::Share, self.menu_targets(p), w, cx)
+            }
             ExplorerMenuAction::CopyPath => {
                 // #319/#335: the whole menu-target slice — a single row or a
                 // preserved multi-selection — rides the unified dispatch, so

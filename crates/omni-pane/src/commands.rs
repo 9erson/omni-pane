@@ -61,6 +61,29 @@ pub(super) enum Command {
     /// PDFs and land them in new untitled, saveable tabs like clipboard
     /// imports.
     ImportFromDevice,
+    /// Start Speaking (#464): read the active tab's text aloud through the
+    /// local macOS `AVSpeechSynthesizer` — the editor selection or buffer,
+    /// the active PDF page, the current document or EPUB chapter. Gated by
+    /// `CommandScope::Speakable`; nothing is persisted and no text is
+    /// ever logged.
+    Speak,
+    /// Stop Speaking (#464): halt the local synthesizer immediately. A
+    /// no-op at dispatch when nothing is speaking; tab and window close
+    /// stop playback through the same seam.
+    StopSpeaking,
+    /// Speak Faster (#464): step the session-only speaking rate up. Rate
+    /// changes take effect on the next utterance (the current one is
+    /// restarted from its stored text so the step is heard immediately).
+    SpeakFaster,
+    /// Speak Slower (#464): step the session-only speaking rate down.
+    SpeakSlower,
+    /// Share… (#464): open the native macOS `NSSharingServicePicker` over
+    /// the resolved file targets (File menu, Explorer context menu,
+    /// palette, media viewer context menus). The system picker owns the
+    /// actual sharing — no network call of our own. Gated by the existing
+    /// `CommandScope::FileTarget`, so pathless unsaved tabs honestly
+    /// lack the row.
+    Share,
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -2218,6 +2241,45 @@ impl Workspace {
             }
             Command::ImportFromDevice => {
                 self.present_device_import(crate::workspace::ImportSource::Device, w, cx)
+            }
+            // #464: local speech and the native Share Sheet. Every arm
+            // gates the same way its registry scope does — the speakable
+            // surfaces refuse quietly, Share resolves targets exactly like
+            // Show in Finder and presents deferred.
+            Command::Speak => {
+                if !command_applies(
+                    self.state.tab(self.state.current()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &Command::Speak,
+                ) {
+                    return;
+                }
+                self.start_speaking(w, cx);
+            }
+            Command::StopSpeaking => crate::speech::stop_speaking(),
+            Command::SpeakFaster => {
+                crate::speech::step_rate(crate::speech::FASTER);
+            }
+            Command::SpeakSlower => {
+                crate::speech::step_rate(crate::speech::SLOWER);
+            }
+            Command::Share => {
+                if !command_applies(
+                    self.state.tab(self.state.current()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &self.resolve_file_targets(w, cx),
+                    &Command::Share,
+                ) {
+                    return;
+                }
+                self.share(w, cx);
             }
             Command::Print => {
                 // #459: one unified Print for Image, PDF and Browser tabs;

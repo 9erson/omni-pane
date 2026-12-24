@@ -133,6 +133,8 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             MenuEntry::OpenWithMenu,
             cmd("Show in Finder", Command::ShowInFinder),
             cmd("Open in Default Browser", Command::OpenInDefaultBrowser),
+            // #464: the native Share Sheet over the resolved file targets.
+            cmd("Share…", Command::Share),
             SEP,
             cmd("Close Tab", Command::Close),
             cmd("Reopen Closed Tab", Command::ReopenClosedTab),
@@ -150,6 +152,10 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             edit("Select All", Command::SelectAll, OsEdit::SelectAll),
             SEP,
             cmd("Find & Replace Across Roots…", Command::FindAcrossRoots),
+            // #464: local speech, in the standard macOS Edit > Speech spot.
+            SEP,
+            cmd("Start Speaking", Command::Speak),
+            cmd("Stop Speaking", Command::StopSpeaking),
         ],
     },
     MenuBarMenu {
@@ -274,6 +280,7 @@ mod tests {
                 "Print…",
                 "Show in Finder",
                 "Open in Default Browser",
+                "Share…",
                 "Close Tab",
                 "Reopen Closed Tab",
             ]
@@ -348,7 +355,15 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(file.items[show + 2], MenuEntry::Separator));
+        // #464: Share… joins the Show in Finder group before the closer.
+        assert!(matches!(
+            file.items[show + 2],
+            MenuEntry::Item {
+                command: Command::Share,
+                ..
+            }
+        ));
+        assert!(matches!(file.items[show + 3], MenuEntry::Separator));
     }
 
     #[test]
@@ -386,12 +401,20 @@ mod tests {
         for (label, command, os) in expected {
             assert_eq!(seen.next(), Some((label, command, Some(os))));
         }
-        // Everything else in the Edit menu: a separator then the cross-root
-        // search entry, last.
+        // Everything else in the Edit menu: a separator, the cross-root
+        // search entry, then the #464 speech rows in the standard
+        // Edit > Speech spot.
         assert!(matches!(
             edit_menu.items.last(),
             Some(MenuEntry::Item {
-                command: Command::FindAcrossRoots,
+                command: Command::StopSpeaking,
+                ..
+            })
+        ));
+        assert!(matches!(
+            edit_menu.items.get(edit_menu.items.len() - 2),
+            Some(MenuEntry::Item {
+                command: Command::Speak,
                 ..
             })
         ));

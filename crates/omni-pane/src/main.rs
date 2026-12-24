@@ -131,6 +131,7 @@ mod reveal_activation_test;
 mod rtf_edit;
 mod save_flow;
 mod settings_panel;
+mod share;
 #[cfg(test)]
 mod sheet_batch_paste_test;
 #[cfg(test)]
@@ -156,6 +157,9 @@ mod shortcuts_sheet;
 mod sidebar_keyboard_test;
 #[cfg(test)]
 mod sidebar_open_test;
+mod speech;
+#[cfg(test)]
+mod speech_share_dispatch_test;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;

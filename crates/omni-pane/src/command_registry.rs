@@ -136,6 +136,11 @@ pub(crate) enum CommandScope {
     /// Edit and save verbs (#542): the active tab is a doc tab. Every doc
     /// format is editable (#402/#404); per-format refusals surface at save.
     EditableDocument,
+    /// Local speech verbs (#464): the active tab carries readable text —
+    /// an editor buffer, or the Doc / Markdown / Pdf / Epub viewers. The
+    /// media viewers without readable text, terminals, directories,
+    /// browsers and legacy paged-file tabs never show the rows.
+    Speakable,
 }
 
 /// What the Files surfaces offer the applicability gate.
@@ -2178,6 +2183,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ImportFromDevice,
         CommandScope::Always,
     ),
+    // Utilities — native Share Sheet (#464). The system
+    // NSSharingServicePicker owns the actual sharing; the row gates on the
+    // resolved file targets (the #321 `FileTarget` scope), so pathless
+    // unsaved tabs honestly lack it and the File menu, Explorer context
+    // menu, palette and media viewer context menus all share the row.
+    spec("Share…", Command::Share, CommandScope::FileTarget),
+    // Utilities — local speech (#464). Start/Stop Speaking plus the two
+    // session-only rate steps ride the `Speakable` text-bearing surfaces;
+    // nothing is persisted and the system voices are never downloaded.
+    spec("Start Speaking", Command::Speak, CommandScope::Speakable),
+    spec(
+        "Stop Speaking",
+        Command::StopSpeaking,
+        CommandScope::Speakable,
+    ),
+    spec(
+        "Speak Faster",
+        Command::SpeakFaster,
+        CommandScope::Speakable,
+    ),
+    spec(
+        "Speak Slower",
+        Command::SpeakSlower,
+        CommandScope::Speakable,
+    ),
 ];
 
 /// #395: commands that belong on the Shortcuts cheatsheet despite carrying
@@ -2294,6 +2324,12 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
     Command::ImportFromScanner,
     Command::ImportFromDevice,
+    // #464: Share and the speech verbs ship unbound and rebindable.
+    Command::Share,
+    Command::Speak,
+    Command::StopSpeaking,
+    Command::SpeakFaster,
+    Command::SpeakSlower,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
@@ -3001,6 +3037,12 @@ pub(crate) fn scope_applies(
         },
         CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
         CommandScope::EditableDocument => viewer.is_some_and(|(kind, _)| kind == ViewerKind::Doc),
+        // #464: speech rides the text-bearing surfaces — the omni-core
+        // `speech_applies` model is the documented gate; this arm mirrors
+        // it over the same answers `scope_applies` already holds.
+        CommandScope::Speakable => {
+            omni_core::speech::speech_applies(is_editor, viewer.map(|(kind, _)| kind))
+        }
         // #402: a doc tab whose file is a `.docx`. Gate on the tab's own
         // extension — the format the viewer loaded — not on the active path.
         CommandScope::DocxDocument => viewer.is_some_and(|(kind, path)| {

@@ -81,6 +81,7 @@ pub mod sheet_edit;
 pub mod signature_store;
 pub mod source_info;
 pub mod source_preview;
+pub mod speech;
 pub mod store;
 pub mod subtitles;
 pub mod tab_close_slot;

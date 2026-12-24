@@ -766,6 +766,26 @@ impl EpubView {
         self.epub_sel_drag = false;
     }
 
+    /// The text Start Speaking reads (#464): the live chapter selection
+    /// when one exists, else the current chapter's text. A loading or
+    /// unavailable reader honestly offers nothing. Read-only.
+    pub(crate) fn speech_text(&self) -> Option<String> {
+        if let (Some(sel), Some(map)) = (self.epub_sel.selection(), self.epub_sel_map.as_ref()) {
+            let text = omni_core::epub_selection::selection_text(map, sel);
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+        let Some(reader) = &self.reader else {
+            return None;
+        };
+        let ReaderContent::Available(text) = &reader.content else {
+            return None;
+        };
+        let text = text.trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Copy the chapter selection to the clipboard in reading order (#394).
     /// An empty or cleared selection is a silent no-op (no toast), and a
     /// successful copy shows no toast either, mirroring the PDF and

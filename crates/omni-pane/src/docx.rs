@@ -3216,6 +3216,37 @@ impl DocxView {
         self.editor.read(cx).value().to_string()
     }
 
+    /// The text Start Speaking reads (#464). Reading mode speaks the
+    /// parsed document's plain text; Edit mode prefers the live selection
+    /// and falls back to the editor buffer — the same text the tab already
+    /// exposes. An empty surface honestly offers nothing.
+    pub(crate) fn speech_text(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        use gpui::EntityInputHandler as _;
+        if !self.editing {
+            let doc = self.doc.as_ref()?;
+            let text = doc.text.trim().to_owned();
+            return (!text.is_empty()).then_some(text);
+        }
+        let selection = self
+            .editor
+            .update(cx, |input, cx| {
+                input.selected_text_range(true, window, cx).map(|sel| {
+                    let value = input.value().to_string();
+                    let start = omni_core::buffers::utf16_offset_to_byte(&value, sel.range.start);
+                    let end = omni_core::buffers::utf16_offset_to_byte(&value, sel.range.end);
+                    (start < end).then(|| value[start..end].to_owned())
+                })
+            })
+            .flatten();
+        let full = self.editor.read(cx).value().to_string();
+        let text = omni_core::speech::speech_text(selection.as_deref(), &full)?;
+        (!text.is_empty()).then_some(text)
+    }
+
     #[cfg(test)]
     pub(crate) fn status_for_test(&self) -> String {
         self.save_status.clone().unwrap_or_default()
