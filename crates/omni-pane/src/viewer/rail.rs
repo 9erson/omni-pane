@@ -1,5 +1,7 @@
-//! TIFFs use the image viewer's indexed decode and selection path. Only rows
-//! near the visible range keep thumbnail textures or pending decode tasks.
+//! The image viewer's thumbnail rail: TIFF pages and animation frames.
+//! TIFFs use the indexed decode and selection path, and only rows near the
+//! visible range keep thumbnail textures or pending decode tasks. Frame rows
+//! paint straight from the decoded animation, so they hold nothing extra.
 use super::*;
 use crate::viewer_commands::ViewerCommand;
 use gpui::{AnyElement, ScrollStrategy, UniformListScrollHandle, uniform_list};
@@ -40,24 +42,36 @@ impl ImageView {
             .then(|| (self.path.clone(), self.selected_rep))
     }
 
-    pub(crate) fn tiff_commands(&self) -> Vec<(&'static str, Command)> {
+    /// The rail verbs this image offers the Inspector.
+    pub(crate) fn rail_commands(&self) -> Vec<(&'static str, Command)> {
         crate::command_registry::PALETTE_COMMANDS
             .iter()
             .filter_map(|row| {
                 let Command::Viewer(ViewerCommand::Image(cmd)) = row.command else {
                     return None;
                 };
-                (self.is_multipage_tiff() && cmd.is_tiff_command())
-                    .then_some((row.label, row.command))
+                ((self.is_multipage_tiff() && cmd.is_tiff_command())
+                    || (self.is_animated() && cmd.is_animation_command()))
+                .then_some((row.label, row.command))
             })
             .collect()
     }
 
     pub(crate) fn shows_tiff_rail(&self) -> bool {
-        self.is_multipage_tiff() && !self.tiff.collapsed
+        self.is_multipage_tiff() && !self.rail.collapsed
     }
 
-    pub(super) fn tiff_rail(&self, cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn shows_frame_strip(&self) -> bool {
+        self.is_animated() && !self.rail.collapsed
+    }
+
+    /// The transport's frame, for exporting it.
+    pub(crate) fn frame_selection(&self) -> Option<(PathBuf, usize)> {
+        self.is_animated()
+            .then(|| (self.path.clone(), self.transport.frame))
+    }
+
+    fn rail_column(cx: &Context<Self>) -> gpui::Div {
         div()
             .w(px(110.))
             .max_w(gpui::relative(0.45))
@@ -66,6 +80,89 @@ impl ImageView {
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
+    }
+
+    pub(super) fn frame_strip(&self, cx: &Context<Self>) -> AnyElement {
+        let count = self.frames.as_ref().map_or(0, |f| f.frame_count());
+        Self::rail_column(cx)
+            .child(
+                uniform_list(
+                    ("animation-frames", self.shell.watch.generation()),
+                    count,
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|index| this.frame_row(index, cx))
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.rail.scroll.clone())
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    fn frame_row(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let frames = self.frames.clone()?;
+        let delay = frames.delay(index).numer_denom_ms().0;
+        let size = frames.size(index);
+        let (width, height) = (size.width.0 as f32, size.height.0 as f32);
+        let scale = (88. / width).min(96. / height);
+        let thumbnail = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let fitted = gpui::size(px(width * scale), px(height * scale));
+                let origin = gpui::point(
+                    bounds.origin.x + (bounds.size.width - fitted.width) / 2.,
+                    bounds.origin.y + (bounds.size.height - fitted.height) / 2.,
+                );
+                let target = Bounds::new(origin, fitted);
+                if let Err(error) =
+                    window.paint_image(target, Default::default(), frames.clone(), index, false)
+                {
+                    omni_core::observability::error(
+                        "omni_pane::viewer",
+                        "frame_thumbnail_paint_failed",
+                        format!("Could not paint a frame thumbnail: {error}"),
+                        None,
+                    );
+                }
+            },
+        )
+        .w(px(88.))
+        .h(px(96.));
+        let run = self.shell.workspace_run.clone();
+        Some(
+            div()
+                .id(("animation-frame", index))
+                .w_full()
+                .h(px(124.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(index == self.transport.frame, |d| d.bg(cx.theme().muted))
+                .hover(|s| s.bg(cx.theme().muted))
+                .child(thumbnail)
+                .child(format!("{} · {delay} ms", index + 1))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(
+                            Command::Viewer(ViewerCommand::Image(ImageViewCommand::SelectFrame(
+                                index,
+                            ))),
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn tiff_rail(&self, cx: &Context<Self>) -> AnyElement {
+        Self::rail_column(cx)
             .child(
                 uniform_list(
                     ("tiff-pages", self.shell.watch.generation()),
@@ -73,7 +170,7 @@ impl ImageView {
                     cx.processor(|this, range: Range<usize>, window, cx| {
                         // GPUI also measures the first row independently of scrolling.
                         if range.start != 0 || range.len() > 1 {
-                            this.tiff.thumbnails.retain(|&index, entry| {
+                            this.rail.thumbnails.retain(|&index, entry| {
                                 if index == 0
                                     || (range.start.saturating_sub(8)..range.end + 8)
                                         .contains(&index)
@@ -91,7 +188,7 @@ impl ImageView {
                             .collect()
                     }),
                 )
-                .track_scroll(self.tiff.scroll.clone())
+                .track_scroll(self.rail.scroll.clone())
                 .size_full(),
             )
             .into_any_element()
@@ -104,7 +201,7 @@ impl ImageView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut slot = div().w(px(88.)).h(px(108.));
-        if let Some(entry) = self.tiff.thumbnails.get(&index) {
+        if let Some(entry) = self.rail.thumbnails.get(&index) {
             if let Some(image) = entry.image.clone() {
                 slot = slot.child(
                     img(image)
@@ -127,7 +224,7 @@ impl ImageView {
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     if this.shell.watch.fresh(generation)
-                        && let Some(entry) = this.tiff.thumbnails.get_mut(&index)
+                        && let Some(entry) = this.rail.thumbnails.get_mut(&index)
                     {
                         entry.image = result.ok();
                         entry.task = None;
@@ -135,7 +232,7 @@ impl ImageView {
                     }
                 });
             });
-            self.tiff.thumbnails.insert(
+            self.rail.thumbnails.insert(
                 index,
                 Thumbnail {
                     image: None,

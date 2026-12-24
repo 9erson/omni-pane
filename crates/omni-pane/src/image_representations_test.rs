@@ -314,3 +314,52 @@ fn multi_entry_ico_enumerates_and_renders_each_entry(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+#[cfg(target_os = "macos")]
+fn the_selected_representation_restores_and_clamps(cx: &mut TestAppContext) {
+    let f = setup_workspace(cx);
+    let view = open_image_view(&f, f.multi_icns.clone(), cx);
+    let run = |command, cx: &mut TestAppContext| {
+        f.window
+            .update(cx, |_, window, cx| {
+                f.workspace.update(cx, |ws, cx| ws.run(command, window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    run(
+        commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+            crate::viewer_commands::ImageViewCommand::SelectRepresentation(2),
+        )),
+        cx,
+    );
+    assert!(matches!(
+        cx.update(|cx| view.read(cx).resource()),
+        omni_core::Resource::Media {
+            state: omni_core::MediaState::Image { page: 2, .. },
+            ..
+        }
+    ));
+    let selected = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = f.workspace.read(cx);
+            match ws.views.get(&ws.state.current()) {
+                Some(crate::TabView::Image(view)) => view.read(cx).selected_representation(),
+                _ => panic!("expected an image tab"),
+            }
+        })
+    };
+    // A tab built from the stored state opens on the same representation.
+    run(commands::Command::DuplicateTab, cx);
+    assert_eq!(selected(cx), 2);
+    // The file now holds two sizes: the stored index clamps.
+    icns_fixture(f.multi_icns.parent().unwrap(), "multi.icns", &[128, 256]);
+    f.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| view.read(cx).selected_representation()), 1);
+}

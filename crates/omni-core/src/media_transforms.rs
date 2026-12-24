@@ -382,19 +382,24 @@ pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> St
 /// WebP, PDF, unknown).
 pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
     let label = crate::viewer::detect_image_format(path)?;
+    let animated = || {
+        path.is_file()
+            && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
+    };
     match label {
+        "PNG" if animated() => None,
         "PNG" => Some(SourceImageFormat::Png),
         "JPEG" => Some(SourceImageFormat::Jpeg),
         "WebP" => {
-            if path.is_file()
-                && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
-            {
+            if animated() {
                 return None;
             }
             Some(SourceImageFormat::WebP)
         }
         "BMP" => Some(SourceImageFormat::Bmp),
         "TIFF" => Some(SourceImageFormat::Tiff),
+        // Image sequences would flatten to their first frame.
+        "HEIC" | "HEIF" | "AVIF" if animated() => None,
         "HEIC" => Some(SourceImageFormat::Heic),
         "HEIF" => Some(SourceImageFormat::Heif),
         "AVIF" => Some(SourceImageFormat::Avif),

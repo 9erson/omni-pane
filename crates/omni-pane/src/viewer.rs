@@ -21,10 +21,9 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
-use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
-    codecs::webp::WebPDecoder, imageops,
-};
+#[cfg(test)]
+use image::ImageFormat;
+use image::{DynamicImage, Frame, ImageReader, Rgba, RgbaImage, imageops};
 use omni_core::{
     Id, MediaState, Resource, ZoomState,
     image_edit::{
@@ -61,10 +60,10 @@ pub(crate) mod adjust;
 mod crop;
 mod orientation;
 pub(crate) mod profile;
+mod rail;
 mod resize;
 mod selection;
 mod slideshow;
-mod tiff;
 pub(crate) mod vision;
 
 const CHECKER_PX: f32 = 10.0;
@@ -275,6 +274,12 @@ enum ProbedImage {
     },
     /// Fully rasterized SVG: logical dimensions, planned raster target, and
     /// the rendered image produced off the main thread (#377).
+    /// Every playable frame of an animated source, within the byte budget.
+    Animation {
+        dimensions: (u32, u32),
+        frames: Arc<RenderImage>,
+        truncated: bool,
+    },
     Svg {
         dimensions: (u32, u32),
         target: (u32, u32),
@@ -448,20 +453,6 @@ fn load_oriented_render_image(
     orientation: u8,
 ) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bytes = fs::read(path)?;
-    if matches!(image::guess_format(&bytes), Ok(ImageFormat::WebP)) {
-        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
-        if decoder.has_animation() {
-            let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-            let mut frames = Vec::new();
-            for frame in decoder.into_frames() {
-                let frame = frame?;
-                let delay = frame.delay();
-                let oriented = apply_exif_orientation_rgba(frame.into_buffer(), orientation);
-                frames.push(rgba_to_bgra_frame(oriented, Some(delay)));
-            }
-            return Ok(Arc::new(RenderImage::new(frames)));
-        }
-    }
     let decoded = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|err| ImageCacheError::Io(Arc::new(err)))?
@@ -866,6 +857,33 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         };
     }
 
+    let animation = matches!(
+        format.as_str(),
+        "GIF" | "WebP" | "PNG" | "HEIC" | "HEIF" | "AVIF"
+    )
+    .then(|| inspect_image_animation(path))
+    .flatten();
+    if animation
+        .as_ref()
+        .is_some_and(AnimationMetadata::is_animated)
+    {
+        let result = probe_animation(path, target);
+        return ProbeOutcome {
+            stamp,
+            file_size,
+            format,
+            exif,
+            animation,
+            native_info: None,
+            representations: Vec::new(),
+            svg_info: None,
+            svg_text: None,
+            raster_alpha: false,
+            embedded_profile: None,
+            result,
+        };
+    }
+
     if is_imageio_decode_format(&format) || representations.len() > 1 {
         // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
         // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
@@ -899,10 +917,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
                 }
             })
         } else {
-            let selected = image_reps_model::resolve_representation(
-                &representations,
-                if format == "TIFF" { page } else { 0 },
-            );
+            let selected = image_reps_model::resolve_representation(&representations, page);
             let rep = &representations[selected];
             let is_large = rep.width > LARGE_IMAGE_LIMIT || rep.height > LARGE_IMAGE_LIMIT;
             let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
@@ -939,12 +954,6 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
             result,
         };
     }
-
-    let animation = if matches!(format.as_str(), "GIF" | "WebP") {
-        inspect_image_animation(path)
-    } else {
-        None
-    };
 
     let raster_alpha = probe_native_image_info(path).and_then(|i| i.has_alpha) == Some(true);
     let reader = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
@@ -1062,6 +1071,53 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
     }
 }
 
+/// Decode an animation's frames. When they cannot be decoded (a variant the
+/// decoder refuses), the first frame still shows, with no transport.
+fn probe_animation(path: &Path, target: (u32, u32)) -> Result<ProbedImage, String> {
+    match omni_core::animation::decode_animation(path) {
+        Ok(animation) => {
+            let frames: Vec<Frame> = animation
+                .frames
+                .into_iter()
+                .map(|frame| {
+                    let delay = image::Delay::from_numer_denom_ms(frame.delay_ms, 1);
+                    rgba_to_bgra_frame(frame.pixels, Some(delay))
+                })
+                .collect();
+            Ok(ProbedImage::Animation {
+                dimensions: animation.canvas,
+                frames: Arc::new(RenderImage::new(frames)),
+                truncated: animation.truncated,
+            })
+        }
+        Err(reason) => {
+            omni_core::observability::error(
+                "omni_pane::viewer",
+                "animation_decode_failed",
+                format!("Could not decode an animation: {reason}"),
+                None,
+            );
+            let still = omni_core::media_transforms::decode_upright(path)?;
+            let dimensions = still.dimensions();
+            let is_large = dimensions.0 > LARGE_IMAGE_LIMIT || dimensions.1 > LARGE_IMAGE_LIMIT;
+            let still = if is_large {
+                let bound = target.0.max(target.1).max(2048);
+                DynamicImage::ImageRgba8(still)
+                    .thumbnail(bound, bound)
+                    .into_rgba8()
+            } else {
+                still
+            };
+            Ok(ProbedImage::NativeDecoded {
+                dimensions,
+                is_large,
+                target,
+                image: rgba_to_render_image(still),
+            })
+        }
+    }
+}
+
 /// The embedded ICC profile of a PNG or JPEG file (#451): the parsed
 /// description name plus the raw bytes, or `None` when the container
 /// carries no complete readable profile. PNG's `iCCP` chunk names the
@@ -1127,8 +1183,10 @@ pub struct ImageView {
     animation: Option<AnimationMetadata>,
     /// Play/pause and frame position of an animated source.
     transport: Transport,
-    /// The animation's decoded frames, taken from the tab's image cache.
+    /// The animation's decoded frames, filled by the probe.
     frames: Option<Arc<RenderImage>>,
+    /// Footer notice when the budget or frame cap cut the animation short.
+    frames_truncated: Option<String>,
     /// When the current animation frame was first painted.
     frame_shown_at: Option<Instant>,
     native_info: Option<NativeImageInfo>,
@@ -1171,7 +1229,7 @@ pub struct ImageView {
     /// Position in [`Self::representations`] currently rendered; 0 is the
     /// primary frame.
     selected_rep: usize,
-    tiff: tiff::Rail,
+    rail: rail::Rail,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
     probed: bool,
@@ -1230,6 +1288,7 @@ impl ImageView {
             animation: None,
             transport: Transport::default(),
             frames: None,
+            frames_truncated: None,
             frame_shown_at: None,
             native_info: None,
             raster_alpha: false,
@@ -1248,7 +1307,7 @@ impl ImageView {
             neighbor: RefCell::default(),
             representations: Vec::new(),
             selected_rep: page,
-            tiff: Default::default(),
+            rail: Default::default(),
             svg_info: None,
             svg_text: None,
             probed: false,
@@ -1270,7 +1329,8 @@ impl ImageView {
             error: None,
         };
         cx.on_release(|this, cx| {
-            this.tiff.clear(cx);
+            this.rail.clear(cx);
+            this.drop_frames(None, cx);
             if let Some(image) = this.large_image.take() {
                 cx.drop_image(image, None);
             }
@@ -1293,6 +1353,19 @@ impl ImageView {
         this
     }
 
+    /// Restore a persisted paused frame; `None` plays from the start.
+    pub(crate) fn with_frame(mut self, frame: Option<usize>) -> Self {
+        self.transport = Transport::restored(frame);
+        self
+    }
+
+    fn drop_frames(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.frames_truncated = None;
+        if let Some(frames) = self.frames.take() {
+            cx.drop_image(frames, window);
+        }
+    }
+
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.shell.watch.set_path(path.clone());
@@ -1310,9 +1383,7 @@ impl ImageView {
             ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
                 self.has_folder_neighbor(cx)
             }
-            ImageViewCommand::PauseAnimation => self.is_animated() && self.transport.playing,
-            ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
-            ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
+            cmd if cmd.is_animation_command() => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
             // Vision (#452). A cutout may target a format without alpha:
             // the save path refuses it and Save Copy writes a PNG.
@@ -1369,7 +1440,7 @@ impl ImageView {
                     && self.error.is_none()
                     && self.format != "SVG"
                     && matches!(
-                        save_plan(&self.format, self.is_animated()),
+                        save_plan(&self.format, self.animated_source()),
                         SavePlan::InPlace
                     )
             }
@@ -1378,16 +1449,22 @@ impl ImageView {
         }
     }
 
-    fn is_animated(&self) -> bool {
+    /// Whether the source holds several frames, playable here or not; such a
+    /// file is never rewritten as one raster.
+    fn animated_source(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(AnimationMetadata::is_animated)
+    }
+
+    /// Whether frames are decoded, so the transport applies.
+    pub(crate) fn is_animated(&self) -> bool {
         self.probed
             && self.error.is_none()
-            // Oversized sources show one downscaled frame.
-            && !self.is_large
-            && !self.is_native_decoded
             && self
-                .animation
+                .frames
                 .as_ref()
-                .is_some_and(AnimationMetadata::is_animated)
+                .is_some_and(|frames| frames.frame_count() > 1)
     }
 
     fn step_frame(&mut self, delta: isize) {
@@ -1395,6 +1472,14 @@ impl ImageView {
             return;
         };
         self.transport.step(delta, count);
+        self.rail.reveal(self.transport.frame);
+    }
+
+    /// `(frame, count)` while paused on an animation.
+    #[cfg(test)]
+    pub(crate) fn paused_frame(&self) -> Option<(usize, usize)> {
+        let count = self.frames.as_ref()?.frame_count();
+        Some((self.transport.paused_frame()?, count))
     }
 
     #[cfg(test)]
@@ -1447,12 +1532,8 @@ impl ImageView {
         let now = Instant::now();
         let shown_at = *self.frame_shown_at.get_or_insert(now);
         let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
-        let mut delay = u64::from(numerator) / u64::from(denominator.max(1));
-        // Browsers treat near-zero GIF delays as 100 ms; so do we.
-        if delay < 20 {
-            delay = 100;
-        }
-        if now.duration_since(shown_at) >= Duration::from_millis(delay) {
+        let delay = omni_core::animation::effective_delay_ms(numerator / denominator.max(1));
+        if now.duration_since(shown_at) >= Duration::from_millis(delay.into()) {
             self.transport.frame = (frame + 1) % count;
             self.frame_shown_at = Some(now);
         }
@@ -1480,21 +1561,10 @@ impl ImageView {
                 RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
                     .ok_or_else(|| "Invalid SVG raster".to_owned())
             })
-        } else if let Some(frames) = self
-            .frames
-            .clone()
-            .filter(|_| self.is_animated() && !self.transport.playing)
-        {
+        } else if self.is_animated() {
+            // The playback frames may be downscaled; copy the full-size one.
             let frame = self.transport.frame;
-            Box::new(move || {
-                let size = frames.size(frame);
-                let mut bytes = frames.as_bytes(frame).ok_or("Missing frame")?.to_vec();
-                for pixel in bytes.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
-                    .ok_or_else(|| "Invalid animation frame".to_owned())
-            })
+            Box::new(move || omni_core::animation::decode_animation_frame(&path, frame))
         } else if let Some(rep) = self.representations.get(self.selected_rep) {
             let slot = rep.slot;
             Box::new(move || decode_representation(&path, slot, None).map(DynamicImage::into_rgba8))
@@ -1625,7 +1695,8 @@ impl ImageView {
         self.edits = ImageEdits::default();
         self.drag_last = None;
         self.selected_rep = 0;
-        self.tiff.collapsed = false;
+        self.transport = Transport::default();
+        self.rail.collapsed = false;
         self.set_path(next, window, cx);
         cx.emit(Stepped);
         Ok(true)
@@ -1656,11 +1727,8 @@ impl ImageView {
             state: MediaState::Image {
                 zoom: self.zoom,
                 view: self.edits.view(),
-                page: if self.format == "TIFF" {
-                    self.selected_rep
-                } else {
-                    0
-                },
+                page: self.selected_rep,
+                frame: self.transport.paused_frame(),
             },
         }
     }
@@ -1695,6 +1763,12 @@ impl ImageView {
         }
         if self.is_large {
             return Some("Downsampled");
+        }
+        if let Some(notice) = self.frames_truncated.as_deref() {
+            return Some(notice);
+        }
+        if self.probed && self.animated_source() && self.frames.is_none() {
+            return Some("Animation unavailable · first frame");
         }
         None
     }
@@ -1954,8 +2028,8 @@ impl ImageView {
             }
             ImageViewCommand::ToggleTiffThumbnails => {
                 if self.is_multipage_tiff() {
-                    self.tiff.collapsed = !self.tiff.collapsed;
-                    self.tiff.reveal(self.selected_rep);
+                    self.rail.collapsed = !self.rail.collapsed;
+                    self.rail.reveal(self.selected_rep);
                 }
             }
             ImageViewCommand::SelectRepresentation(index) => {
@@ -2116,8 +2190,23 @@ impl ImageView {
                 self.stop_slideshow(cx);
             }
             ImageViewCommand::CycleSlideshowInterval => self.cycle_slideshow_interval(window, cx),
-            ImageViewCommand::PauseAnimation => self.transport.playing = false,
-            ImageViewCommand::PlayAnimation => self.transport.playing = true,
+            ImageViewCommand::TogglePlayback => {
+                if self.is_animated() {
+                    self.transport.playing = !self.transport.playing;
+                }
+            }
+            ImageViewCommand::SelectFrame(index) => {
+                if let Some(frames) = &self.frames {
+                    self.transport.jump(index, frames.frame_count());
+                    self.rail.reveal(self.transport.frame);
+                }
+            }
+            ImageViewCommand::ToggleFrameStrip => {
+                if self.is_animated() {
+                    self.rail.collapsed = !self.rail.collapsed;
+                    self.rail.reveal(self.transport.frame);
+                }
+            }
             ImageViewCommand::NextFrame => self.step_frame(1),
             ImageViewCommand::PreviousFrame => self.step_frame(-1),
             // These run in the shell: stepping updates the session record,
@@ -2127,6 +2216,7 @@ impl ImageView {
             | ImageViewCommand::CopyImage
             | ImageViewCommand::ExportCurrentPage
             | ImageViewCommand::ExportAllPages
+            | ImageViewCommand::ExportCurrentFrame
             | ImageViewCommand::Export
             // Save Image rides `Workspace::save`'s TabEdits path; the shell
             // intercepts it before this view surface ever sees it.
@@ -2188,7 +2278,7 @@ impl ImageView {
             && self.dimensions.is_some()
             && !self.svg_split
             && !self.is_multipage_tiff()
-            && !self.is_animated()
+            && !self.animated_source()
             && matches!(save_plan(&self.format, false), SavePlan::InPlace)
     }
 
@@ -2306,7 +2396,7 @@ impl ImageView {
                 self.format
             ));
         }
-        let animated = self.is_animated() || self.animated_png();
+        let animated = self.animated_source() || self.animated_png();
         match save_plan(&self.format, animated) {
             SavePlan::InPlace => None,
             SavePlan::CopyOnly { reason } => {
@@ -2428,7 +2518,7 @@ impl ImageView {
         if let Some(image) = self.turned.take().and_then(|turned| turned.image) {
             cx.drop_image(image, None);
         }
-        self.frames = None;
+        self.drop_frames(None, cx);
         self.clamp_current_pan();
     }
 
@@ -2436,7 +2526,7 @@ impl ImageView {
     /// `-edited` sibling in the source's own format. The original file and
     /// the session's dirty state stay untouched.
     pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        let animated = self.is_animated();
+        let animated = self.animated_source();
         let result = || -> Result<PathBuf, String> {
             match save_plan(&self.format, animated) {
                 SavePlan::InPlace => {}
@@ -2707,7 +2797,7 @@ impl ImageView {
             }
             self.dimensions = Some(rep_dims);
             self.error = None;
-            self.tiff.reveal(selected);
+            self.rail.reveal(selected);
             cx.emit(Stepped);
             cx.notify();
         }
@@ -2981,13 +3071,15 @@ impl ImageView {
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
-        self.tiff.clear(cx);
+        self.rail.clear(cx);
         self.representations.clear();
         self.error = None;
         self.dimensions = None;
         self.animation = None;
-        self.transport = Transport::default();
-        self.frames = None;
+        // A paused frame survives the reload (and restores a session); the
+        // probe clamps it to the new frame count.
+        self.transport = Transport::restored(self.transport.paused_frame());
+        self.drop_frames(Some(window), cx);
         self.frame_shown_at = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
@@ -3009,11 +3101,7 @@ impl ImageView {
 
         let path = self.path.clone();
         let target = downscale_target_for_bounds(self.viewport_bounds);
-        let page = if self.format == "TIFF" {
-            self.selected_rep
-        } else {
-            0
-        };
+        let page = self.selected_rep;
         let work = cx
             .background_executor()
             .spawn(async move { probe_image_page(&path, target, page) });
@@ -3025,7 +3113,8 @@ impl ImageView {
                     if let Ok(
                         ProbedImage::Large { image, .. }
                         | ProbedImage::NativeDecoded { image, .. }
-                        | ProbedImage::Svg { image, .. },
+                        | ProbedImage::Svg { image, .. }
+                        | ProbedImage::Animation { frames: image, .. },
                     ) = outcome.result
                     {
                         cx.drop_image(image, Some(window));
@@ -3042,12 +3131,10 @@ impl ImageView {
                 this.raster_alpha = outcome.raster_alpha;
                 this.embedded_profile = outcome.embedded_profile;
                 this.representations = outcome.representations;
-                this.selected_rep = image_reps_model::resolve_representation(
-                    &this.representations,
-                    if this.format == "TIFF" { page } else { 0 },
-                );
+                this.selected_rep =
+                    image_reps_model::resolve_representation(&this.representations, page);
                 if this.format == "TIFF" {
-                    this.tiff.reveal(this.selected_rep);
+                    this.rail.reveal(this.selected_rep);
                 }
                 this.svg_info = outcome.svg_info;
                 this.svg_text = outcome.svg_text;
@@ -3095,6 +3182,22 @@ impl ImageView {
                         }
                         this.error = None;
                     }
+                    Ok(ProbedImage::Animation {
+                        dimensions,
+                        frames,
+                        truncated,
+                    }) => {
+                        this.is_large = false;
+                        this.is_native_decoded = false;
+                        this.dimensions = Some(dimensions);
+                        this.clamp_current_pan();
+                        let count = frames.frame_count();
+                        this.transport.frame = this.transport.frame.min(count - 1);
+                        this.rail.reveal(this.transport.frame);
+                        this.frames_truncated = truncated.then(|| format!("First {count} frames"));
+                        this.frames = Some(frames);
+                        this.error = None;
+                    }
                     Ok(ProbedImage::Svg {
                         dimensions,
                         target,
@@ -3119,6 +3222,10 @@ impl ImageView {
                         this.dimensions = None;
                         this.error = Some(reason);
                     }
+                }
+                // Nothing to hold a frame of: forget the paused position.
+                if this.frames.is_none() {
+                    this.transport = Transport::default();
                 }
                 cx.notify();
             });
@@ -3622,13 +3729,6 @@ impl Focusable for ImageView {
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_animated() {
-            let source = gpui::Resource::Path(self.path.clone().into());
-            self.frames = self
-                .cache
-                .update(cx, |cache, cx| cache.load(&source, window, cx))
-                .and_then(Result::ok);
-        }
         self.sync_cache_result(cx);
         // The Adjust Color panel (#450) always derives through the `turned`
         // path: even a neutral draft flows through it so the histogram has a
@@ -3639,6 +3739,8 @@ impl Render for ImageView {
         } else {
             let base = if self.svg_split {
                 self.svg_preview_image.clone()
+            } else if self.frames.is_some() {
+                self.frames.clone()
             } else if self.is_large || self.is_native_decoded {
                 self.large_image.clone()
             } else if self.probed && self.error.is_none() {
@@ -3940,6 +4042,13 @@ impl Render for ImageView {
                 .size_full()
                 .flex()
                 .when(self.shows_tiff_rail(), |d| d.child(self.tiff_rail(cx)))
+                .child(div().flex_1().h_full().min_w_0().child(preview_surface))
+                .into_any_element()
+        } else if self.is_animated() {
+            div()
+                .size_full()
+                .flex()
+                .when(self.shows_frame_strip(), |d| d.child(self.frame_strip(cx)))
                 .child(div().flex_1().h_full().min_w_0().child(preview_surface))
                 .into_any_element()
         } else if let Some(rail) = self.representation_rail(cx) {

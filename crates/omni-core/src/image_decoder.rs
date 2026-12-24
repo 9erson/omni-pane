@@ -45,6 +45,12 @@ pub trait ImageDecodeSeam: Send + Sync {
         self.decode(path, max_dim)
     }
 
+    /// Frame delays and loop count of a HEIF/AVIF image sequence. `None`
+    /// for stills and multi-image bursts, which carry no delays.
+    fn sequence_timing(&self, _path: &Path) -> Option<crate::animation::SequenceTiming> {
+        None
+    }
+
     /// Decode one auxiliary representation's pixels (#434) into a displayable
     /// grayscale image. Errors cleanly when the container lacks the member.
     fn decode_auxiliary(
@@ -308,13 +314,17 @@ mod imageio {
         path: &Path,
         max_dim: Option<u32>,
     ) -> Result<image::DynamicImage, String> {
+        // PFM, XBM and headerless DIB have their own bounded decoders.
+        if let Some(bitmap) = crate::bitmap_decode::decode_bitmap(path) {
+            return bitmap.map(|decoded| bounded(decoded, max_dim));
+        }
         let refusal = "Unable to decode the image; use Open With… or Show in Finder".to_owned();
         // First try what the `image` crate can recognize by signature.
         let guessed = image::ImageReader::open(path)
             .ok()
             .and_then(|reader| reader.with_guessed_format().ok())
             .and_then(|reader| reader.decode().ok());
-        let mut decoded = match guessed {
+        let decoded = match guessed {
             Some(decoded) => decoded,
             None => {
                 // Signature-less formats (TGA) need the extension to name
@@ -325,6 +335,11 @@ mod imageio {
                 reader.decode().map_err(|_| refusal.clone())?
             }
         };
+        Ok(bounded(decoded, max_dim))
+    }
+
+    /// `decoded` with its longest edge held to `max_dim`.
+    fn bounded(mut decoded: image::DynamicImage, max_dim: Option<u32>) -> image::DynamicImage {
         if let Some(bound) = max_dim.filter(|&d| d > 0) {
             let (width, height) = image::GenericImageView::dimensions(&decoded);
             let longest = width.max(height);
@@ -340,7 +355,7 @@ mod imageio {
                 ));
             }
         }
-        Ok(decoded)
+        decoded
     }
     impl ImageDecodeSeam for ImageIODecoder {
         fn probe(&self, path: &Path) -> Option<NativeImageInfo> {
@@ -368,6 +383,54 @@ mod imageio {
 
         fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String> {
             self.decode_frame(path, 0, max_dim)
+        }
+
+        fn sequence_timing(&self, path: &Path) -> Option<crate::animation::SequenceTiming> {
+            let source = source_for(path)?;
+            let count = unsafe { source.count() };
+            if count < 2 {
+                return None;
+            }
+            // HEIF and AVIF sequences use their own dictionaries with the
+            // same key names.
+            let dictionaries = unsafe {
+                [
+                    objc2_image_io::kCGImagePropertyHEICSDictionary,
+                    objc2_image_io::kCGImagePropertyAVISDictionary,
+                ]
+            };
+            let number = |dict: &CFDictionary, key: &CFString| unsafe {
+                dict.cast_unchecked::<CFString, CFNumber>()
+                    .get_unchecked(key)
+                    .and_then(|n| n.as_f64())
+            };
+            let mut delays_ms = Vec::new();
+            for index in 0..count.min(crate::animation::MAX_ANIMATION_FRAMES) {
+                let props = unsafe { source.properties_at_index(index, None) }?;
+                let timing = dictionaries.iter().find_map(|key| dict_dict(&props, key))?;
+                let seconds = number(timing, unsafe {
+                    objc2_image_io::kCGImagePropertyHEICSUnclampedDelayTime
+                })
+                .or_else(|| {
+                    number(timing, unsafe {
+                        objc2_image_io::kCGImagePropertyHEICSDelayTime
+                    })
+                })?;
+                delays_ms.push((seconds * 1000.0).round().max(0.0) as u32);
+            }
+            let loop_count = unsafe { source.properties(None) }
+                .and_then(|props| {
+                    dictionaries.iter().find_map(|key| {
+                        number(dict_dict(&props, key)?, unsafe {
+                            objc2_image_io::kCGImagePropertyHEICSLoopCount
+                        })
+                    })
+                })
+                .map_or(0, |n| n as u32);
+            Some(crate::animation::SequenceTiming {
+                delays_ms,
+                loop_count,
+            })
         }
 
         fn frame_representations(&self, path: &Path, format: &str) -> Vec<ImageRepresentation> {

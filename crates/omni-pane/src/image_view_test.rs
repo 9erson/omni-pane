@@ -282,7 +282,13 @@ fn animated_gif(path: &Path) {
     encoder.encode_frames(frames).unwrap();
 }
 
-const TRANSPORT_ROWS: [&str; 3] = ["Pause Animation", "Next Frame", "Previous Frame"];
+const TRANSPORT_ROWS: [&str; 5] = [
+    "Play/Pause Animation",
+    "Next Frame",
+    "Previous Frame",
+    "Toggle Frame Strip",
+    "Export Current Frame as PNG",
+];
 
 #[gpui::test]
 fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppContext) {
@@ -294,12 +300,10 @@ fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppCo
     for row in TRANSPORT_ROWS {
         assert!(labels.iter().any(|l| l == row), "{row}");
     }
-    assert!(!labels.iter().any(|l| l == "Play Animation"));
 
-    h.run(cx, ImageViewCommand::PauseAnimation);
+    h.run(cx, ImageViewCommand::TogglePlayback);
     let view = h.view(cx);
     let pinned = cx.update(|cx| view.read(cx).shown_frame()).expect("frames");
-    assert!(h.palette(cx).iter().any(|l| l == "Play Animation"));
 
     h.run(cx, ImageViewCommand::NextFrame);
     let next = cx.update(|cx| view.read(cx).shown_frame()).unwrap();
@@ -324,6 +328,225 @@ fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppCo
         !record.contains("playing") && !record.contains("frame"),
         "{record}"
     );
+}
+
+const APNG: &[u8] = include_bytes!("../../omni-core/testdata/rgb.apng");
+
+impl Harness {
+    fn paused_frame(&self, cx: &mut TestAppContext) -> Option<(usize, usize)> {
+        let view = self.view(cx);
+        cx.update(|cx| view.read(cx).paused_frame())
+    }
+
+    fn footer(&self, cx: &mut TestAppContext) -> String {
+        use crate::tab_capabilities::TabCapabilities as _;
+        let view = self.view(cx);
+        cx.update(|cx| {
+            let summary = view.read(cx).summary();
+            let mut info = omni_core::tab_footer::TabFooterInfo::from_summary(&summary);
+            view.footer_detail(&summary, &mut info, cx);
+            info.left
+        })
+    }
+
+    fn stored(&self, cx: &mut TestAppContext) -> MediaState {
+        let view = self.view(cx);
+        match cx.update(|cx| view.read(cx).resource()) {
+            Resource::Media { state, .. } => state,
+            other => panic!("unexpected resource {other:?}"),
+        }
+    }
+}
+
+#[gpui::test]
+fn apng_animates_steps_jumps_and_exports_frames(cx: &mut TestAppContext) {
+    use ImageViewCommand::*;
+    let h = harness(cx, "apng", "a.png", |dir| {
+        std::fs::write(dir.join("a.png"), APNG).unwrap();
+    });
+    let view = h.view(cx);
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    for (key, value) in [("Frames", "3"), ("Duration", "600 ms"), ("Loop", "2 times")] {
+        assert!(
+            rows.contains(&(key.into(), value.into())),
+            "{key}: {rows:?}"
+        );
+    }
+    assert!(cx.update(|cx| view.read(cx).shows_frame_strip()));
+    assert_eq!(h.paused_frame(cx), None, "plays on open");
+
+    h.run(cx, TogglePlayback);
+    assert_eq!(h.paused_frame(cx), Some((0, 3)));
+    assert!(h.footer(cx).starts_with("Paused 1/3"), "{}", h.footer(cx));
+    h.run(cx, PreviousFrame);
+    assert_eq!(h.paused_frame(cx), Some((2, 3)), "wraps backwards");
+    h.run(cx, NextFrame);
+    assert_eq!(h.paused_frame(cx), Some((0, 3)), "wraps forwards");
+    h.run(cx, SelectFrame(1));
+    assert!(h.footer(cx).starts_with("Paused 2/3"));
+    h.run(cx, SelectFrame(9));
+    assert_eq!(h.paused_frame(cx), Some((2, 3)), "jumps clamp");
+
+    h.run(cx, ExportCurrentFrame);
+    let exported = image::open(h.dir.join("a-frame-3.png")).unwrap().to_rgba8();
+    assert_eq!(exported.get_pixel(0, 0).0, [0, 0, 255, 255]);
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), APNG);
+
+    h.run(cx, ToggleFrameStrip);
+    assert!(!cx.update(|cx| view.read(cx).shows_frame_strip()));
+    h.run(cx, ToggleFrameStrip);
+    assert!(cx.update(|cx| view.read(cx).shows_frame_strip()));
+
+    h.run(cx, TogglePlayback);
+    assert_eq!(h.paused_frame(cx), None);
+}
+
+#[gpui::test]
+fn frame_verbs_share_one_registry_across_menu_and_keys(cx: &mut TestAppContext) {
+    use crate::command_registry::CONTEXT_BINDINGS;
+    use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry};
+    let h = harness(cx, "frame-keys", "a.png", |dir| {
+        std::fs::write(dir.join("a.png"), APNG).unwrap();
+    });
+    let view = h.view(cx);
+    cx.update(|cx| {
+        let image = view.read(cx);
+        let menu = ViewerMenuBuilder::registry(|command| {
+            matches!(command, Command::Viewer(ViewerCommand::Image(c)) if image.offers(*c, cx))
+        })
+        .build();
+        let inspector = image.rail_commands();
+        assert_eq!(
+            inspector.iter().map(|row| row.0).collect::<Vec<_>>(),
+            TRANSPORT_ROWS
+        );
+        for (label, command) in inspector {
+            assert!(
+                menu.iter()
+                    .any(|row| matches!(row, ViewerMenuEntry::Row(item)
+                    if item.command == command && item.label == label)),
+                "{label}"
+            );
+            assert!(
+                CONTEXT_BINDINGS.iter().any(|row| row.1 == command),
+                "{label}"
+            );
+        }
+    });
+    h.window
+        .update(cx, |_, window, cx| {
+            window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.keys(cx, "space");
+    assert_eq!(h.paused_frame(cx), Some((0, 3)));
+    h.keys(cx, ".");
+    assert_eq!(h.paused_frame(cx), Some((1, 3)));
+    h.keys(cx, ",");
+    assert_eq!(h.paused_frame(cx), Some((0, 3)));
+    h.keys(cx, "cmd-alt-t");
+    assert!(!cx.update(|cx| view.read(cx).shows_frame_strip()));
+    h.keys(cx, "cmd-alt-f");
+    assert!(h.dir.join("a-frame-1.png").exists());
+}
+
+#[gpui::test]
+fn the_paused_frame_persists_and_clamps_on_reload(cx: &mut TestAppContext) {
+    use ImageViewCommand::*;
+    let h = harness(cx, "frame-persist", "a.gif", |dir| {
+        animated_gif(&dir.join("a.gif"));
+    });
+    assert!(matches!(
+        h.stored(cx),
+        MediaState::Image { frame: None, .. }
+    ));
+    h.run(cx, SelectFrame(2));
+    let stored = h.stored(cx);
+    assert!(matches!(stored, MediaState::Image { frame: Some(2), .. }));
+    cx.update(|cx| {
+        h.workspace
+            .update(cx, |workspace, cx| workspace.persist(cx));
+        let tabs = h.workspace.read(cx).state.tabs();
+        let current = h.workspace.read(cx).state.current();
+        assert!(matches!(
+            &tabs[&current].resource,
+            Resource::Media { state, .. } if *state == stored
+        ));
+    });
+
+    // A restored tab opens paused on the stored frame.
+    h.window
+        .update(cx, |_, w, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                workspace.run(Command::DuplicateTab, w, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(h.paused_frame(cx), Some((2, 3)));
+
+    // The file loses a frame: the stored index clamps.
+    {
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let file = std::fs::File::create(h.dir.join("a.gif")).unwrap();
+        let mut encoder = image::codecs::gif::GifEncoder::new(file);
+        encoder
+            .encode_frames([1, 2].map(|red| {
+                Frame::from_parts(
+                    RgbaImage::from_pixel(4, 4, Rgba([red * 100, 0, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(60_000, 1),
+                )
+            }))
+            .unwrap();
+    }
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, w, cx| view.update(cx, |v, cx| v.reload(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(h.paused_frame(cx), Some((1, 2)));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn heif_sequences_play_step_and_export(cx: &mut TestAppContext) {
+    use ImageViewCommand::*;
+    let h = harness(cx, "heics", "a.heics", |dir| {
+        std::fs::write(
+            dir.join("a.heics"),
+            include_bytes!("../../omni-core/testdata/rgb.heics"),
+        )
+        .unwrap();
+    });
+    let view = h.view(cx);
+    assert!(cx.update(|cx| view.read(cx).shows_frame_strip()));
+    assert!(cx.update(|cx| view.read(cx).representations().is_empty()));
+    h.run(cx, TogglePlayback);
+    h.run(cx, NextFrame);
+    assert_eq!(h.paused_frame(cx), Some((1, 3)));
+    h.run(cx, ExportCurrentFrame);
+    let frame = image::open(h.dir.join("a-frame-2.png")).unwrap().to_rgba8();
+    assert!(frame.get_pixel(8, 8).0[1] > 200);
+}
+
+#[gpui::test]
+fn xbm_renders_pixels(cx: &mut TestAppContext) {
+    let h = harness(cx, "xbm", "g.xbm", |dir| {
+        std::fs::write(
+            dir.join("g.xbm"),
+            "#define g_width 8\n#define g_height 2\nchar g_bits[] = {0x0f, 0xf0};\n",
+        )
+        .unwrap();
+    });
+    let view = h.view(cx);
+    cx.update(|cx| {
+        let image = view.read(cx);
+        assert_eq!(image.footer_error(), None);
+        assert_eq!(image.shown_size(), Some((8, 2)));
+    });
 }
 
 #[gpui::test]
@@ -883,7 +1106,7 @@ fn tiff_pages_follow_commands_reopen_and_reload(cx: &mut TestAppContext) {
                 .metadata()
                 .contains(&("Compression".into(), "PackBits".into()))
         );
-        let inspector = image.tiff_commands();
+        let inspector = image.rail_commands();
         assert_eq!(
             inspector.iter().map(|row| row.0).collect::<Vec<_>>(),
             labels

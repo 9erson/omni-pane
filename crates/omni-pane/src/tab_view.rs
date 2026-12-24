@@ -393,6 +393,7 @@ impl TabView {
         zoom: ZoomState,
         orientation: omni_core::image_view::ViewOrientation,
         page: usize,
+        frame: Option<usize>,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
@@ -401,6 +402,7 @@ impl TabView {
         let view = cx.new(|cx| {
             ImageView::new(path, zoom, page, on_command, w, cx)
                 .with_orientation(orientation)
+                .with_frame(frame)
                 .with_tab_id(tab)
         });
         observe_changed(&view, cx);
@@ -544,9 +546,12 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         match state {
-            MediaState::Image { zoom, view, page } => {
-                Self::image(path, zoom, view, page, tab, w, cx)
-            }
+            MediaState::Image {
+                zoom,
+                view,
+                page,
+                frame,
+            } => Self::image(path, zoom, view, page, frame, tab, w, cx),
             MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
             MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {

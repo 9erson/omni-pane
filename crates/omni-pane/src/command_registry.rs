@@ -20,6 +20,9 @@ use std::path::Path;
 /// bindings never shadow editors, directory tabs or other viewers.
 pub(crate) const KEY_CTX_BROWSER: &str = "Browser";
 pub(crate) const KEY_CTX_IMAGE: &str = "ImageViewer";
+/// The image canvas with no text field (Adjust Size) focused, for bare keys
+/// that fields need to type.
+const KEY_CTX_IMAGE_CANVAS: &str = "ImageViewer && !Input";
 pub(crate) const KEY_CTX_PDF: &str = "PdfViewer";
 pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
@@ -620,13 +623,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Pause Animation",
-        img(ImageViewCommand::PauseAnimation),
-        CommandScope::Viewer(ViewerKind::Image),
-    ),
-    spec(
-        "Play Animation",
-        img(ImageViewCommand::PlayAnimation),
+        "Play/Pause Animation",
+        img(ImageViewCommand::TogglePlayback),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -662,6 +660,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Previous Frame",
         img(ImageViewCommand::PreviousFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Toggle Frame Strip",
+        img(ImageViewCommand::ToggleFrameStrip),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Export Current Frame as PNG",
+        img(ImageViewCommand::ExportCurrentFrame),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
@@ -2460,6 +2468,27 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     (
         "cmd-alt-2",
         img(ImageViewCommand::ToggleTiffThumbnails),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "space",
+        img(ImageViewCommand::TogglePlayback),
+        KEY_CTX_IMAGE_CANVAS,
+    ),
+    (".", img(ImageViewCommand::NextFrame), KEY_CTX_IMAGE_CANVAS),
+    (
+        ",",
+        img(ImageViewCommand::PreviousFrame),
+        KEY_CTX_IMAGE_CANVAS,
+    ),
+    (
+        "cmd-alt-t",
+        img(ImageViewCommand::ToggleFrameStrip),
+        KEY_CTX_IMAGE,
+    ),
+    (
+        "cmd-alt-f",
+        img(ImageViewCommand::ExportCurrentFrame),
         KEY_CTX_IMAGE,
     ),
     (

@@ -480,31 +480,10 @@ pub fn save_plan(format_label: &str, animated: bool) -> SavePlan {
     }
 }
 
-/// Whether PNG bytes carry the APNG animation chunk (`acTL`). The GIF/WebP
-/// animation probe does not cover PNG, so the overwrite gate checks this
-/// separately: an animated PNG saved in place would silently flatten to its
-/// first frame.
+/// Whether PNG bytes carry the APNG animation chunk (`acTL`), even one that
+/// declares a single frame: rewriting such a file would drop the chunk.
 pub fn png_is_animated(bytes: &[u8]) -> bool {
-    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if !bytes.starts_with(&PNG_SIGNATURE) {
-        return false;
-    }
-    // Walk chunk headers: length (4, big endian), type (4). `acTL` may sit
-    // anywhere before IDAT, so scan until the data chunks start.
-    let mut pos = 8usize;
-    while pos + 8 <= bytes.len() {
-        let length =
-            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                as usize;
-        if &bytes[pos + 4..pos + 8] == b"acTL" {
-            return true;
-        }
-        if &bytes[pos + 4..pos + 8] == b"IDAT" {
-            return false;
-        }
-        pos = pos.saturating_add(12 + length); // header + data + CRC
-    }
-    false
+    crate::viewer::apng_control(bytes).is_some()
 }
 
 /// Which part of the crop rectangle a mouse press grabbed (#448): the four

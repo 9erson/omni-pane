@@ -352,8 +352,12 @@ pub enum MediaState {
         zoom: ZoomState,
         #[serde(default)]
         view: crate::image_view::ViewOrientation,
+        /// The TIFF page or embedded representation on screen.
         #[serde(default)]
         page: usize,
+        /// The paused animation frame; `None` while playing or still.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<usize>,
     },
     Pdf {
         #[serde(default)]
@@ -418,6 +422,7 @@ impl Default for MediaState {
             zoom: ZoomState::default(),
             view: Default::default(),
             page: 0,
+            frame: None,
         }
     }
 }
@@ -478,6 +483,7 @@ impl MediaState {
                 zoom: ZoomState::default(),
                 view: Default::default(),
                 page: 0,
+                frame: None,
             },
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),
@@ -1784,7 +1790,7 @@ pub enum AnimationLoop {
     Finite(u32),
 }
 
-/// Header-only animation and container metadata for GIF and WebP images.
+/// Header-only animation and container metadata for animated images.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimationMetadata {
     pub frame_count: usize,
@@ -1803,7 +1809,7 @@ impl AnimationMetadata {
         self.frame_count > 1
     }
 
-    /// Human-readable Inspector metadata rows for this GIF/WebP container.
+    /// Human-readable Inspector metadata rows for this container.
     pub fn inspector_rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
         let frames_label = if self.frame_count_capped {
@@ -2116,7 +2122,78 @@ pub fn inspect_webp_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
     })
 }
 
-/// Bounded filesystem probe for GIF and WebP animation/container metadata.
+/// The APNG animation control of a PNG (`acTL`): declared frame and play
+/// counts. `None` for a PNG without the chunk. The inspector probe and the
+/// overwrite gate both read this, so they cannot disagree.
+pub(crate) fn apng_control(bytes: &[u8]) -> Option<(u32, u32)> {
+    let word = |data: &[u8], at: usize| {
+        data.get(at..at + 4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    png_chunks(bytes)
+        .take_while(|(kind, _)| *kind != b"IDAT")
+        .find(|(kind, _)| *kind == b"acTL")
+        .map(|(_, data)| (word(data, 0), word(data, 4)))
+}
+
+/// `(type, data)` of each PNG chunk; a truncated chunk yields what is there.
+fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").unwrap_or_default();
+    std::iter::from_fn(move || {
+        let (header, body) = rest.split_at_checked(8)?;
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let data = &body[..length.min(body.len())];
+        rest = body.get(length.saturating_add(4)..).unwrap_or_default();
+        Some((&header[4..], data))
+    })
+}
+
+/// Header-only APNG parser: frame and loop counts from `acTL`, total duration
+/// from each `fcTL` delay. `None` for a still PNG.
+pub fn inspect_apng_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
+    let (declared, plays) = apng_control(bytes)?;
+    let frame_count = (declared as usize).min(MAX_ANIMATION_PROBE_FRAMES);
+    if frame_count == 0 {
+        return None;
+    }
+    let mut duration_ms = 0u64;
+    let mut has_alpha = false;
+    for (kind, data) in png_chunks(bytes) {
+        match kind {
+            // Color types 4 and 6 carry alpha; `tRNS` adds it to the rest.
+            b"IHDR" => has_alpha = data.get(9).is_some_and(|t| matches!(t, 4 | 6)),
+            b"tRNS" => has_alpha = true,
+            b"fcTL" if data.len() >= 24 => {
+                let numerator = u64::from(u16::from_be_bytes([data[20], data[21]]));
+                let denominator = match u16::from_be_bytes([data[22], data[23]]) {
+                    0 => 100,
+                    d => u64::from(d),
+                };
+                duration_ms = duration_ms.saturating_add(numerator * 1000 / denominator);
+            }
+            _ => {}
+        }
+    }
+    let animated = frame_count > 1;
+    Some(AnimationMetadata {
+        frame_count,
+        frame_count_capped: declared as usize > frame_count,
+        duration_ms: animated.then_some(duration_ms),
+        loop_mode: animated.then_some(match plays {
+            0 => AnimationLoop::Infinite,
+            n => AnimationLoop::Finite(n),
+        }),
+        palette_colors: None,
+        lossless: None,
+        has_alpha: Some(has_alpha),
+        has_icc: false,
+    })
+}
+
+const PNG_CONTROL_PROBE_BYTES: u64 = 1024 * 1024;
+
+/// Bounded filesystem probe for GIF, WebP, APNG and HEIF/AVIF sequence
+/// animation metadata.
 pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
@@ -2125,14 +2202,27 @@ pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
     let mut file = File::open(path).ok()?;
     let cap = meta.len().min(MAX_ANIMATION_PROBE_BYTES) as usize;
     let mut buf = Vec::with_capacity(cap.min(65536));
+    // Still PNGs are the common case and this runs on every applicability
+    // check: `acTL` precedes the pixels, so the head settles it.
     (&mut file)
-        .take(MAX_ANIMATION_PROBE_BYTES)
+        .take(PNG_CONTROL_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.starts_with(b"\x89PNG") && apng_control(&buf).is_none() {
+        return None;
+    }
+    (&mut file)
+        .take(MAX_ANIMATION_PROBE_BYTES - PNG_CONTROL_PROBE_BYTES)
         .read_to_end(&mut buf)
         .ok()?;
     if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
         inspect_gif_bytes(&buf)
     } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
         inspect_webp_bytes(&buf)
+    } else if buf.starts_with(b"\x89PNG") {
+        inspect_apng_bytes(&buf)
+    } else if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        crate::animation::inspect_sequence(path)
     } else {
         None
     }
@@ -4060,6 +4150,53 @@ mod tests {
         // Unprobed or unrecognized containers are not attachable either.
         assert!(!av_playable_video_container(None));
         assert!(!av_playable_video_container(Some("AVI")));
+    }
+
+    #[test]
+    fn apng_animation_metadata_reports_frames_duration_and_loops() {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]); // CRC is not checked by the probe
+            out
+        }
+        fn fctl(numerator: u16, denominator: u16) -> Vec<u8> {
+            let mut data = vec![0; 26];
+            data[20..22].copy_from_slice(&numerator.to_be_bytes());
+            data[22..24].copy_from_slice(&denominator.to_be_bytes());
+            chunk(b"fcTL", &data)
+        }
+        let mut ihdr = vec![0; 13];
+        ihdr[9] = 6; // RGBA
+        let mut actl = 2u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&3u32.to_be_bytes());
+        let bytes = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &ihdr),
+            chunk(b"acTL", &actl),
+            fctl(1, 4),
+            chunk(b"IDAT", &[0]),
+            // A zero denominator means hundredths of a second.
+            fctl(50, 0),
+            chunk(b"fdAT", &[0]),
+            chunk(b"IEND", &[]),
+        ]
+        .concat();
+        let info = inspect_apng_bytes(&bytes).expect("apng");
+        assert_eq!(info.frame_count, 2);
+        assert_eq!(info.duration_ms, Some(750));
+        assert_eq!(info.loop_mode, Some(AnimationLoop::Finite(3)));
+        assert_eq!(info.has_alpha, Some(true));
+        assert!(info.is_animated());
+        // A plain PNG is not an animation.
+        let plain = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &ihdr),
+            chunk(b"IDAT", &[0]),
+        ]
+        .concat();
+        assert_eq!(inspect_apng_bytes(&plain), None);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 pub mod active_search;
 pub mod add_folder;
 pub mod address_bar;
+pub mod animation;
 pub mod archive_extract;
 pub mod audio_edit;
 pub mod auto_pair;
+pub mod bitmap_decode;
 pub mod browser_visibility;
 pub mod buffers;
 pub mod bundles;
@@ -1510,6 +1512,7 @@ mod tests {
                 page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                frame: None,
             },
         }));
         a.push_closed(entry(ClosedTabDescriptor::Directory(PathBuf::from(
@@ -1921,6 +1924,7 @@ dark_theme = "one-dark-pro"
                             pan_y: 18.0,
                         },
                         view: Default::default(),
+                        frame: None,
                     },
                 },
                 pinned: true,
@@ -1961,6 +1965,7 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 view: Default::default(),
+                frame: None,
             },
         };
         assert!(session.validate().is_err());

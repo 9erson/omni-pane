@@ -59,8 +59,8 @@ pub fn next_slideshow_interval(seconds: u64) -> u64 {
     SLIDESHOW_INTERVALS[at.map_or(0, |at| (at + 1) % SLIDESHOW_INTERVALS.len())]
 }
 
-/// Runtime-only transport of an animated image. It is never persisted: a
-/// reopened animation plays from the start.
+/// Transport of an animated image. Only a paused frame is persisted, so a
+/// playing animation never churns the session record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Transport {
     pub playing: bool,
@@ -77,6 +77,25 @@ impl Default for Transport {
 }
 
 impl Transport {
+    /// The transport a restored tab starts with: paused on the stored frame.
+    pub fn restored(frame: Option<usize>) -> Self {
+        frame.map_or_else(Self::default, |frame| Self {
+            playing: false,
+            frame,
+        })
+    }
+
+    /// The frame to persist; a playing animation stores none.
+    pub fn paused_frame(&self) -> Option<usize> {
+        (!self.playing).then_some(self.frame)
+    }
+
+    /// Pause on `frame`, clamped to the animation.
+    pub fn jump(&mut self, frame: usize, frame_count: usize) {
+        self.playing = false;
+        self.frame = frame.min(frame_count.saturating_sub(1));
+    }
+
     /// Pause on the current frame and move `delta` frames, wrapping.
     pub fn step(&mut self, delta: isize, frame_count: usize) {
         self.playing = false;
@@ -341,6 +360,7 @@ mod tests {
                 page: 0,
                 zoom: Default::default(),
                 view: Default::default(),
+                frame: None,
             }
         );
     }
@@ -364,6 +384,18 @@ mod tests {
         assert_eq!(transport.frame, 0);
         transport.step(1, 0);
         assert_eq!(transport.frame, 0);
+    }
+
+    #[test]
+    fn jumping_pauses_and_clamps() {
+        let mut transport = Transport::default();
+        transport.jump(9, 3);
+        assert_eq!((transport.playing, transport.frame), (false, 2));
+        transport.jump(1, 3);
+        assert_eq!(transport.frame, 1);
+        assert_eq!(transport.paused_frame(), Some(1));
+        assert_eq!(Transport::restored(Some(4)).frame, 4);
+        assert_eq!(Transport::restored(None), Transport::default());
     }
 
     #[test]

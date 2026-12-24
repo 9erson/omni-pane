@@ -2389,6 +2389,33 @@ impl Workspace {
                                 },
                             );
                         }
+                        ImageViewCommand::ExportCurrentFrame => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, frame)) = view.read(cx).frame_selection() else {
+                                return;
+                            };
+                            let edits = view.read(cx).session_edits();
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export frame".into(),
+                                directory,
+                                w,
+                                cx,
+                                move || {
+                                    omni_core::animation::export_animation_frame(
+                                        &path, frame, &edits,
+                                    )
+                                    .map(|out| format!("Wrote {}", out.display()))
+                                },
+                            );
+                        }
                         // Crop and Adjust Size commits (#448) are edit-session
                         // ops now: they fall through to the view's dispatch,
                         // where they record undoable steps like the turns.

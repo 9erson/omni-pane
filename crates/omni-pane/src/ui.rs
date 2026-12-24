@@ -1502,14 +1502,21 @@ impl Render for Workspace {
                             && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current_id)
                             && view.read(cx).is_multipage_tiff()
                         {
-                            view.read(cx).tiff_commands()
+                            view.read(cx).rail_commands()
                         } else {
-                            crate::inspector::inspector_transforms(
+                            let mut rows = crate::inspector::inspector_transforms(
                                 transforms_tab,
                                 Some(sniffed_json_language.as_str()),
                                 Some(pathed_json_language.as_str()),
                                 active_path,
-                            )
+                            );
+                            if transforms_tab.is_some()
+                                && let Some(crate::tab_view::TabView::Image(view)) =
+                                    self.views.get(&current_id)
+                            {
+                                rows.extend(view.read(cx).rail_commands());
+                            }
+                            rows
                         };
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {

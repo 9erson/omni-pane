@@ -166,6 +166,7 @@ fn other_kinds_clone_their_live_resource(cx: &mut TestAppContext) {
                 page: 0,
                 view: Default::default(),
                 zoom: ZoomState::default(),
+                frame: None,
             },
         },
         Resource::Media {

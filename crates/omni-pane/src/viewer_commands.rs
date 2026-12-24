@@ -21,13 +21,17 @@ pub(crate) enum ImageViewCommand {
     /// Put the shown image's pixels on the clipboard as PNG.
     CopyImage,
     /// Animated GIF/WebP transport. Stepping pauses first.
-    PauseAnimation,
-    PlayAnimation,
+    TogglePlayback,
     NextFrame,
     PreviousFrame,
     NextPage,
     PreviousPage,
     ToggleTiffThumbnails,
+    ToggleFrameStrip,
+    ExportCurrentFrame,
+    /// Pause on this zero-based animation frame. No palette row; the frame
+    /// strip dispatches it.
+    SelectFrame(usize),
     ExportCurrentPage,
     ExportAllPages,
     /// Turn or mirror the displayed image; the file is never touched.
@@ -233,6 +237,18 @@ impl ImageViewCommand {
             )
     }
 
+    pub(crate) fn is_animation_command(&self) -> bool {
+        matches!(
+            self,
+            Self::TogglePlayback
+                | Self::NextFrame
+                | Self::PreviousFrame
+                | Self::ToggleFrameStrip
+                | Self::ExportCurrentFrame
+                | Self::SelectFrame(_)
+        )
+    }
+
     pub(crate) fn is_tiff_command(&self) -> bool {
         matches!(
             self,
@@ -275,8 +291,10 @@ impl ImageViewCommand {
             | Self::NextImage
             | Self::PreviousImage
             | Self::CopyImage
-            | Self::PauseAnimation
-            | Self::PlayAnimation
+            | Self::TogglePlayback
+            | Self::ToggleFrameStrip
+            | Self::ExportCurrentFrame
+            | Self::SelectFrame(_)
             | Self::NextFrame
             | Self::PreviousFrame
             | Self::NextPage
@@ -941,8 +959,10 @@ mod tests {
             ImageViewCommand::NextImage,
             ImageViewCommand::PreviousImage,
             ImageViewCommand::CopyImage,
-            ImageViewCommand::PauseAnimation,
-            ImageViewCommand::PlayAnimation,
+            ImageViewCommand::TogglePlayback,
+            ImageViewCommand::ToggleFrameStrip,
+            ImageViewCommand::ExportCurrentFrame,
+            ImageViewCommand::SelectFrame(1),
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,
             ImageViewCommand::RotateViewCw,

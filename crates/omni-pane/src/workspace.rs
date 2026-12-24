@@ -2836,6 +2836,7 @@ mod closed_entry_tests {
                 page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                frame: None,
             },
         };
         let entry = Workspace::build_closed_entry(&media, None, None, true);
@@ -2847,6 +2848,7 @@ mod closed_entry_tests {
                     page: 0,
                     zoom: ZoomState::default(),
                     view: Default::default(),
+                    frame: None,
                 }
             }
         );
