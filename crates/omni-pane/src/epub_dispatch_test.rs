@@ -1,6 +1,6 @@
 //! Registry-routed chapter navigation tests for the EPUB reading surface
 //! (#383): Next/Previous Chapter live in the shared command registry, apply
-//! only to paged EPUB tabs, and dispatch through the workspace runner to
+//! only to EPUB viewer tabs, and dispatch through the workspace runner to
 //! the reading surface's per-tab chapter state with clamped transitions.
 
 use gpui::{AppContext, Entity, TestAppContext};
@@ -193,8 +193,7 @@ fn chapter_commands_apply_only_to_epub_viewer_tabs() {
                     None,
                     false,
                     &[],
-                    &command,
-                    false
+                    &command
                 ),
                 expected
             );

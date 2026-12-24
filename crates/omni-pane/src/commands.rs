@@ -805,7 +805,6 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
-                    false,
                 ) {
                     return;
                 }
@@ -858,7 +857,6 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
-                    false,
                 ) {
                     return;
                 }
@@ -1547,7 +1545,6 @@ impl Workspace {
                     false,
                     &[],
                     &cmd,
-                    false,
                 ) {
                     return;
                 }
@@ -1596,7 +1593,6 @@ impl Workspace {
                     false,
                     &[],
                     &Command::BrowserNav(nav),
-                    false,
                 ) {
                     return;
                 }
@@ -1625,7 +1621,6 @@ impl Workspace {
                     false,
                     &[],
                     &Command::Viewer(viewer_command),
-                    false,
                 ) {
                     return;
                 }
@@ -1817,22 +1812,9 @@ impl Workspace {
             )
             .into_any_element()
     }
-    /// Whether the active tab currently hosts an EPUB reading surface.
-    ///
-    /// Mirrors the reading surface's own classification (the pager's
-    /// mimetype detection), so the registry's `EpubReader` scope gate can
-    /// never disagree with the live reader (#380).
-    fn epub_reader_active(&self, cx: &App) -> bool {
-        self.views
-            .get(&self.state.current())
-            .and_then(|v| v.as_epub())
-            .is_some_and(|epub| epub.read(cx).reader().is_some())
-    }
-
     /// Whether the active tab's EPUB reading surface holds a live chapter
-    /// text selection (#394) — the extra gate on top of `epub_reader_active`
-    /// that keeps the Copy Selection registry row out of the palette and
-    /// reader context menu until a selection exists.
+    /// text selection (#394): the extra palette gate that keeps the Copy
+    /// Selection row out until a selection exists.
     pub(crate) fn epub_selection_live(&self, cx: &App) -> bool {
         self.views
             .get(&self.state.current())
@@ -1864,7 +1846,6 @@ impl Workspace {
             .views
             .get(&self.state.current())
             .is_some_and(|v| v.is_large());
-        let epub_reader_active = self.epub_reader_active(cx);
         let md_toolbar = self.markdown_toolbar_state(self.state.current());
         let gate = |command: &Command| {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
@@ -1883,9 +1864,7 @@ impl Workspace {
                         .map(|p| p.as_path()),
                     explorer_selection,
                     &file_targets,
-                    command,
-                    epub_reader_active,
-                )
+                    command)
         };
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();

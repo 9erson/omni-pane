@@ -1,5 +1,5 @@
 //! Focused reading view tests (#395): the toggle is a top-level registry
-//! row under the EPUB-reader scope with no default keybinding, dispatches
+//! row under the EPUB viewer scope with no default keybinding, dispatches
 //! through the shared runner to flip the per-tab reader's runtime flag,
 //! navigation stays reachable inside the mode, and toggling in or out
 //! never changes the chapter or clears a live selection. Opening a book
@@ -112,7 +112,7 @@ fn focused_reading_toggle_registers_without_a_default_keybinding() {
             EpubCommand::ToggleFocusedReading
         ))),
         Some("Toggle Focused Reading"),
-        "exactly one palette row under the EpubReader scope"
+        "exactly one palette row under the EPUB viewer scope"
     );
     // No default keybinding anywhere: not in the global table, not in any
     // viewer context table.
@@ -171,8 +171,7 @@ fn focused_reading_toggle_applies_only_to_epub_viewer_tabs() {
         None,
         false,
         &[],
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
-        true
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -181,8 +180,7 @@ fn focused_reading_toggle_applies_only_to_epub_viewer_tabs() {
         None,
         false,
         &[],
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
-        false
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
     ));
 }
 

@@ -173,8 +173,7 @@ fn copy_selection_applies_only_to_epub_viewer_tabs() {
                 None,
                 false,
                 &[],
-                &Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
-                false
+                &Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
             ),
             expected
         );

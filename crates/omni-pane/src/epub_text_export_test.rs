@@ -1,6 +1,6 @@
 //! Registry-routed text/Markdown export tests for the EPUB reading surface
 //! (#398): the four Export Book/Chapter as Text/Markdown rows live in the
-//! shared command registry, apply only to paged EPUB tabs through the live
+//! shared command registry, apply only to EPUB viewer tabs through the
 //! reader gate, carry no default keybindings, appear in the Shortcuts
 //! cheatsheet, and dispatch through the same runner as the PDF export.
 
@@ -128,8 +128,7 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
                 None,
                 false,
                 &[],
-                &command,
-                true
+                &command
             ),
             "{label} must apply on a book tab"
         );
@@ -141,8 +140,7 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
                 None,
                 false,
                 &[],
-                &command,
-                false
+                &command
             ),
             "{label} must not apply on a paged tab"
         );

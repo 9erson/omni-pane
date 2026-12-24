@@ -79,6 +79,11 @@ impl Workspace {
         let pinned = self.state.tabs()[&id].pinned;
         let icon = match &self.state.tabs()[&id].resource {
             _ if let Some(icon) = self.views.get(&id).and_then(|v| v.tab_icon_override()) => icon,
+            // Books keep the frame icon, loaded or not (#475).
+            Resource::Media {
+                state: omni_core::MediaState::Epub {},
+                ..
+            } => IconName::Frame,
             Resource::Media { .. } => IconName::Eye,
             Resource::Terminal(_) => IconName::SquareTerminal,
             Resource::Browser(_) => IconName::Globe,

@@ -1,6 +1,6 @@
 //! Registry-routed export tests for the EPUB reading surface (#384):
 //! Export Book as PDF lives in the shared command registry, applies only to
-//! paged EPUB tabs, and dispatches through the same runner as chapter
+//! EPUB viewer tabs, and dispatches through the same runner as chapter
 //! navigation; the reading surface's export plan mirrors the resolved
 //! chapter list, and the completion summary is a pure omni-core seam.
 
@@ -111,8 +111,7 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
-        true
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
     assert!(!crate::command_registry::command_applies(
         text_tab,
@@ -121,8 +120,7 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
         None,
         false,
         &[],
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
-        false
+        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
 }
 

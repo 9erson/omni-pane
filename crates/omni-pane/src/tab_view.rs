@@ -692,7 +692,7 @@ impl TabView {
     }
 
     pub(super) fn tab_icon_override(&self) -> Option<IconName> {
-        (self.is_large() || matches!(self, Self::Epub(_))).then_some(IconName::Frame)
+        self.is_large().then_some(IconName::Frame)
     }
 
     pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {

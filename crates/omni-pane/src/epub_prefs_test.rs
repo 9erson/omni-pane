@@ -1,5 +1,5 @@
 //! Per-book reader preference tests (#396): the preference commands are
-//! registry rows under the EPUB-reader scope with no default keybinding,
+//! registry rows under the EPUB viewer scope with no default keybinding,
 //! dispatch through the shared runner to the reading surface's validated
 //! preference model, persist debounced per book in the sidecar store, and
 //! restore from the sidecar on open — with invalid stored values falling
@@ -152,7 +152,7 @@ fn flush_debounce(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext) {
 }
 
 #[test]
-fn preference_commands_are_registry_rows_with_epub_scope() {
+fn preference_commands_are_registry_rows_with_epub_viewer_scope() {
     assert_eq!(
         palette_label(&Command::Viewer(ViewerCommand::Epub(
             EpubCommand::IncreaseFontSize
@@ -226,8 +226,7 @@ fn preference_commands_apply_only_to_epub_viewer_tabs() {
             None,
             false,
             &[],
-            &command,
-            true
+            &command
         ));
         assert!(!crate::command_registry::command_applies(
             text_tab,
@@ -236,8 +235,7 @@ fn preference_commands_apply_only_to_epub_viewer_tabs() {
             None,
             false,
             &[],
-            &command,
-            false
+            &command
         ));
     }
 }

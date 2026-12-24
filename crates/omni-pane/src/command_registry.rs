@@ -82,9 +82,6 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
-    /// EPUB chapter navigation (#383): the active tab is a paged file tab
-    /// whose file is an EPUB the pager classifies.
-    EpubReader,
 }
 
 /// One declarative palette command entry.
@@ -1117,8 +1114,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    // #395: the opt-in focused reading view. Same EpubReader gate (live
-    // reader presence, never the extension), and deliberately no default
+    // #395: the opt-in focused reading view. Deliberately no default
     // keybinding anywhere — global or reader-context.
     spec(
         "Toggle Focused Reading",
@@ -1145,7 +1141,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::ExportMarkdown(EpubExportScope::Chapter)),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
-    // #396: per-book reader preferences. Same EpubReader gate, no default
+    // #396: per-book reader preferences. No default
     // keybindings; the toolbar's preference controls dispatch these same
     // rows.
     spec(
@@ -1622,7 +1618,6 @@ pub(crate) fn scope_applies(
     active_path: Option<&Path>,
     explorer_selection: bool,
     file_targets: &[crate::file_target::FileTarget],
-    epub_reader_active: bool,
 ) -> bool {
     let is_editor = matches!(
         tab,
@@ -1702,11 +1697,6 @@ pub(crate) fn scope_applies(
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
         ),
-        // #383/#380: the gate mirrors the reading surface's live reader
-        // state — pager classification of the file — rather than an
-        // extension guess, so mimetype-classified EPUBs keep their
-        // keyboard, palette, context-menu and export controls live.
-        CommandScope::EpubReader => epub_reader_active,
     }
 }
 
@@ -1719,7 +1709,6 @@ pub(crate) fn command_applies(
     explorer_selection: bool,
     file_targets: &[crate::file_target::FileTarget],
     command: &Command,
-    epub_reader_active: bool,
 ) -> bool {
     if let Command::Export(target) = command {
         let ext = active_path
@@ -1740,7 +1729,6 @@ pub(crate) fn command_applies(
             active_path,
             explorer_selection,
             file_targets,
-            false,
         ) {
             return false;
         }
@@ -1758,7 +1746,6 @@ pub(crate) fn command_applies(
                 active_path,
                 explorer_selection,
                 file_targets,
-                false,
             )
         {
             return false;
@@ -1806,7 +1793,6 @@ pub(crate) fn command_applies(
                 active_path,
                 explorer_selection,
                 file_targets,
-                epub_reader_active,
             )
         })
 }
@@ -1839,8 +1825,7 @@ mod toggle_hidden_files_tests {
             None,
             false,
             &[],
-            &Command::ToggleHiddenFiles,
-            false
+            &Command::ToggleHiddenFiles
         ));
 
         // Global shortcuts: exactly one binding, cmd-., standard precedence.
@@ -2141,8 +2126,7 @@ mod tests {
             None,
             false,
             &[],
-            &pdf(PdfCommand::CopySelection),
-            false
+            &pdf(PdfCommand::CopySelection)
         ));
         assert_eq!(
             palette_label(&pdf(PdfCommand::CopySelection)),
@@ -2173,8 +2157,7 @@ mod tests {
             Some(Path::new("/tmp/tools/main.py")),
             false,
             &[],
-            &Command::RunPythonScript,
-            false
+            &Command::RunPythonScript
         ));
         // .pyi stub: no.
         assert!(!command_applies(
@@ -2184,8 +2167,7 @@ mod tests {
             Some(Path::new("/tmp/tools/main.pyi")),
             false,
             &[],
-            &Command::RunPythonScript,
-            false
+            &Command::RunPythonScript
         ));
         // Unsaved scratchpad (no path): no until Save As gives it a .py name.
         assert!(!command_applies(
@@ -2195,8 +2177,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::RunPythonScript,
-            false
+            &Command::RunPythonScript
         ));
         // Non-editor tabs and no tab at all: no.
         assert!(!command_applies(
@@ -2206,8 +2187,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::RunPythonScript,
-            false
+            &Command::RunPythonScript
         ));
         assert!(!command_applies(
             None,
@@ -2216,8 +2196,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::RunPythonScript,
-            false
+            &Command::RunPythonScript
         ));
     }
 
@@ -2256,8 +2235,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             assert!(!command_applies(
                 Some(&editor),
@@ -2266,8 +2244,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             assert!(!command_applies(
                 Some(&image_tab),
@@ -2276,19 +2253,9 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
-            assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
-                &cmd,
-                false
-            ));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -2315,9 +2282,8 @@ mod tests {
         };
         let docx_tab = tab(docx_path);
         let odt_tab = tab(odt_path);
-        let applies = |tab: Option<&Tab>, cmd| {
-            command_applies(tab, None, None, None, false, &[], &cmd, false)
-        };
+        let applies =
+            |tab: Option<&Tab>, cmd| command_applies(tab, None, None, None, false, &[], &cmd);
         for cmd in [
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
@@ -2367,8 +2333,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::FormatJson,
-            false
+            &Command::FormatJson
         ));
         assert!(command_applies(
             Some(&editor),
@@ -2377,8 +2342,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::ShowJsonTree,
-            false
+            &Command::ShowJsonTree
         ));
         assert!(command_applies(
             Some(&editor),
@@ -2387,8 +2351,7 @@ mod tests {
             Some(Path::new("/tmp/notes.md")),
             false,
             &[],
-            &Command::PreviewMarkdown,
-            false
+            &Command::PreviewMarkdown
         ));
         assert!(command_applies(
             Some(&editor),
@@ -2397,8 +2360,7 @@ mod tests {
             Some(Path::new("/tmp/notes.md")),
             false,
             &[],
-            &Command::ToggleMarkdownOutline,
-            false
+            &Command::ToggleMarkdownOutline
         ));
         assert!(command_applies(
             Some(&editor),
@@ -2407,8 +2369,7 @@ mod tests {
             Some(Path::new("/tmp/notes.md")),
             false,
             &[],
-            &Command::ToggleMarkdownFollow,
-            false
+            &Command::ToggleMarkdownFollow
         ));
         assert!(command_applies(
             Some(&md_preview),
@@ -2417,8 +2378,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::EditMarkdownSource,
-            false
+            &Command::EditMarkdownSource
         ));
         assert!(command_applies(
             Some(&image),
@@ -2427,8 +2387,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit)),
-            false
+            &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
         assert!(!command_applies(
             Some(&image),
@@ -2437,8 +2396,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage)),
-            false
+            &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
         // PDF page-export verbs are owned by the Pdf viewer kind alone.
         let pdf = Tab {
@@ -2482,8 +2440,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             assert!(!command_applies(
                 Some(&image),
@@ -2492,8 +2449,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             assert!(!command_applies(
                 Some(&editor),
@@ -2502,8 +2458,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
         }
         assert!(!command_applies(
@@ -2513,8 +2468,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::Save,
-            false
+            &Command::Save
         ));
         // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
         assert!(command_applies(
@@ -2524,8 +2478,7 @@ mod tests {
             None,
             true,
             &[],
-            &Command::DeleteFile,
-            false
+            &Command::DeleteFile
         ));
         assert!(!command_applies(
             Some(&image),
@@ -2534,8 +2487,7 @@ mod tests {
             None,
             false,
             &[],
-            &Command::DeleteFile,
-            false
+            &Command::DeleteFile
         ));
         let json_tree = Tab {
             resource: Resource::Media {
@@ -2559,8 +2511,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             assert!(!command_applies(
                 Some(&json_tree),
@@ -2569,19 +2520,9 @@ mod tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
-            assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
-                &cmd,
-                false
-            ));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
         }
     }
     #[test]
@@ -2618,8 +2559,7 @@ mod tests {
             None,
             false,
             &[],
-            &convert("png"),
-            false
+            &convert("png")
         ));
         assert!(command_applies(
             Some(&png_tab),
@@ -2628,8 +2568,7 @@ mod tests {
             None,
             false,
             &[],
-            &convert("jpeg"),
-            false
+            &convert("jpeg")
         ));
         assert!(command_applies(
             Some(&png_tab),
@@ -2638,8 +2577,7 @@ mod tests {
             None,
             false,
             &[],
-            &convert("webp"),
-            false
+            &convert("webp")
         ));
 
         // Other viewer kinds never see any convert command.
@@ -2664,8 +2602,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &convert(target),
-                false
+                &convert(target)
             ));
             assert!(!command_applies(
                 Some(&editor),
@@ -2674,8 +2611,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &convert(target),
-                false
+                &convert(target)
             ));
             assert!(!command_applies(
                 None,
@@ -2684,8 +2620,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &convert(target),
-                false
+                &convert(target)
             ));
         }
 
@@ -2708,8 +2643,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &convert(target),
-                false
+                &convert(target)
             ));
         }
         assert!(command_applies(
@@ -2719,8 +2653,7 @@ mod tests {
             None,
             false,
             &[],
-            &img(ImageViewCommand::ToggleSvgSource),
-            false
+            &img(ImageViewCommand::ToggleSvgSource)
         ));
         assert!(!command_applies(
             Some(&png_tab),
@@ -2729,8 +2662,7 @@ mod tests {
             None,
             false,
             &[],
-            &img(ImageViewCommand::ToggleSvgSource),
-            false
+            &img(ImageViewCommand::ToggleSvgSource)
         ));
 
         // HEIC/AVIF tabs offer cross-format exports only (no same-format rotate/crop/strip/compress).
@@ -2752,8 +2684,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &convert(target),
-                false
+                &convert(target)
             ));
         }
         for cmd in [
@@ -2769,8 +2700,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &img(cmd),
-                false
+                &img(cmd)
             ));
         }
         // Static PNG offers rotate/crop/strip presets.
@@ -2788,8 +2718,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &img(cmd),
-                false
+                &img(cmd)
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -2829,8 +2758,7 @@ mod tests {
             None,
             false,
             &[],
-            &resize_or_compress("r50"),
-            false
+            &resize_or_compress("r50")
         ));
         assert!(command_applies(
             Some(&png_tab),
@@ -2839,8 +2767,7 @@ mod tests {
             None,
             false,
             &[],
-            &resize_or_compress("r25"),
-            false
+            &resize_or_compress("r25")
         ));
         assert!(!command_applies(
             Some(&png_tab),
@@ -2849,8 +2776,7 @@ mod tests {
             None,
             false,
             &[],
-            &resize_or_compress("compress"),
-            false
+            &resize_or_compress("compress")
         ));
 
         // JPEG: all three offered.
@@ -2867,8 +2793,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress(cmd),
-                false
+                &resize_or_compress(cmd)
             ));
         }
 
@@ -2889,8 +2814,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress("compress"),
-                false
+                &resize_or_compress("compress")
             ));
             assert!(command_applies(
                 Some(&tab),
@@ -2899,8 +2823,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress("r50"),
-                false
+                &resize_or_compress("r50")
             ));
         }
 
@@ -2926,8 +2849,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress(cmd),
-                false
+                &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
                 Some(&editor),
@@ -2936,8 +2858,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress(cmd),
-                false
+                &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
                 None,
@@ -2946,8 +2867,7 @@ mod tests {
                 None,
                 false,
                 &[],
-                &resize_or_compress(cmd),
-                false
+                &resize_or_compress(cmd)
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -3011,8 +2931,7 @@ mod copy_path_tests {
                     Some(Path::new("/tmp/x")),
                     false,
                     &[],
-                    &Command::CopyPath,
-                    false
+                    &Command::CopyPath
                 ),
                 "{:?} must apply with a path",
                 t.resource
@@ -3032,33 +2951,14 @@ mod copy_path_tests {
                     None,
                     false,
                     &[],
-                    &cmd,
-                    false
+                    &cmd
                 ));
-                assert!(command_applies(
-                    Some(&t),
-                    None,
-                    None,
-                    None,
-                    true,
-                    &[],
-                    &cmd,
-                    false
-                ));
+                assert!(command_applies(Some(&t), None, None, None, true, &[], &cmd));
             }
         }
         // Media viewer with no path passed and no explorer selection: omitted.
         for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-            assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
-                &cmd,
-                false
-            ));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
         }
     }
 }
@@ -3155,8 +3055,7 @@ mod file_target_tests {
                 None,
                 false,
                 targets,
-                &Command::ShowInFinder,
-                false
+                &Command::ShowInFinder
             ));
         }
         assert!(!command_applies(
@@ -3166,8 +3065,7 @@ mod file_target_tests {
             None,
             false,
             &missing,
-            &Command::ShowInFinder,
-            false
+            &Command::ShowInFinder
         ));
         // No resolvable target: omitted everywhere.
         assert!(!command_applies(
@@ -3177,8 +3075,7 @@ mod file_target_tests {
             None,
             false,
             &[],
-            &Command::ShowInFinder,
-            false
+            &Command::ShowInFinder
         ));
     }
 
@@ -3208,8 +3105,7 @@ mod file_target_tests {
             None,
             false,
             &single_file,
-            &Command::OpenWith,
-            false
+            &Command::OpenWith
         ));
         assert!(command_applies(
             Some(&editor),
@@ -3218,8 +3114,7 @@ mod file_target_tests {
             None,
             false,
             &multi_files,
-            &Command::OpenWith,
-            false
+            &Command::OpenWith
         ));
         for targets in [
             &single_folder as &[_],
@@ -3233,8 +3128,7 @@ mod file_target_tests {
                 None,
                 false,
                 targets,
-                &Command::OpenWith,
-                false
+                &Command::OpenWith
             ));
         }
         assert!(!command_applies(
@@ -3244,8 +3138,7 @@ mod file_target_tests {
             None,
             false,
             &[],
-            &Command::OpenWith,
-            false
+            &Command::OpenWith
         ));
     }
 }
@@ -3306,8 +3199,7 @@ mod browser_nav_tests {
                 None,
                 false,
                 &[],
-                &cmd,
-                false
+                &cmd
             ));
             for tab in [&editor, &directory, &image] {
                 assert!(!command_applies(
@@ -3317,20 +3209,10 @@ mod browser_nav_tests {
                     None,
                     false,
                     &[],
-                    &cmd,
-                    false
+                    &cmd
                 ));
             }
-            assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
-                &cmd,
-                false
-            ));
+            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
             assert_eq!(label_context(&cmd), Some(KEY_CTX_BROWSER));
         }
