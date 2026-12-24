@@ -4,6 +4,7 @@
 
 use crate::browser::BrowserCommand;
 use crate::commands::Command;
+use crate::editor_find::FindVerb;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
     SheetCommand, ViewerCommand,
@@ -29,6 +30,12 @@ pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
 pub(crate) const KEY_CTX_EPUB_NON_INPUT: &str = "EpubReader && !Input";
 pub(crate) const KEY_CTX_FIND_ROOTS: &str = "FindRoots";
 pub(crate) const KEY_CTX_FILES: &str = "Files";
+/// Wrapper of every text editor pane; editor shortcuts scope to its input.
+pub(crate) const KEY_CTX_EDITOR: &str = "TextEditor";
+pub(crate) const KEY_CTX_EDITOR_INPUT: &str = "TextEditor > Input";
+/// Wrapper of the editor find bar (#502).
+pub(crate) const KEY_CTX_EDITOR_FIND: &str = "EditorFind";
+pub(crate) const KEY_CTX_EDITOR_FIND_INPUT: &str = "EditorFind > Input";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 /// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
@@ -116,6 +123,9 @@ const fn doc(c: DocCommand) -> Command {
 }
 const fn epub(c: EpubCommand) -> Command {
     Command::Viewer(ViewerCommand::Epub(c))
+}
+const fn find(v: FindVerb) -> Command {
+    Command::EditorFind(v)
 }
 const fn bnav(c: BrowserCommand) -> Command {
     Command::BrowserNav(c)
@@ -335,6 +345,27 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Open Folder", Command::OpenFolder, CommandScope::Always),
     spec("Save", Command::Save, CommandScope::Editor),
+    spec("Find in Editor", find(FindVerb::Open), CommandScope::Editor),
+    spec(
+        "Find Next in Editor",
+        find(FindVerb::Next),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Find Previous in Editor",
+        find(FindVerb::Previous),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Toggle Find Case Sensitivity",
+        find(FindVerb::ToggleCase),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Close Editor Find",
+        find(FindVerb::Close),
+        CommandScope::Editor,
+    ),
     spec(
         "Zoom In",
         img(ImageViewCommand::ZoomIn),
@@ -1315,8 +1346,58 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-/", Command::Shortcuts, false),
 ];
 
+/// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
+/// global shortcuts, but live only while an editor or its find bar holds
+/// focus. A command's first row is its rebindable default; later rows are
+/// aliases that an override replaces.
+pub(crate) const EDITOR_SHORTCUTS: &[(&str, Command)] = &[
+    ("cmd-f", find(FindVerb::Open)),
+    ("cmd-g", find(FindVerb::Next)),
+    ("cmd-shift-g", find(FindVerb::Previous)),
+];
+
+/// The editor table with valid Settings overrides applied.
+pub(crate) fn editor_keys(
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, Command)> {
+    let mut keys: Vec<(String, Command)> = Vec::new();
+    for &(default, command) in EDITOR_SHORTCUTS {
+        let custom = overrides
+            .get(&format!("{command:?}"))
+            .filter(|key| crate::commands::valid_shortcut(key));
+        match custom {
+            Some(_) if keys.iter().any(|(_, seen)| *seen == command) => {}
+            Some(key) => keys.push((key.clone(), command)),
+            None => keys.push((default.to_owned(), command)),
+        }
+    }
+    keys
+}
+
+/// Every row the Settings shortcut editor offers: `(default_key, command)`.
+pub(crate) fn rebindable_shortcuts() -> Vec<(&'static str, Command)> {
+    let mut rows: Vec<(&'static str, Command)> = GLOBAL_SHORTCUTS
+        .iter()
+        .map(|&(key, command, _)| (key, command))
+        .collect();
+    for &(key, command) in EDITOR_SHORTCUTS {
+        if !rows.iter().any(|(_, seen)| *seen == command) {
+            rows.push((key, command));
+        }
+    }
+    rows
+}
+
 /// Viewer key-context bindings: `(key, command, context)`.
 pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
+    // Editor find field (#502)
+    ("enter", find(FindVerb::Next), KEY_CTX_EDITOR_FIND_INPUT),
+    (
+        "shift-enter",
+        find(FindVerb::Previous),
+        KEY_CTX_EDITOR_FIND_INPUT,
+    ),
+    ("escape", find(FindVerb::Close), KEY_CTX_EDITOR_FIND_INPUT),
     // Image viewer (10)
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),

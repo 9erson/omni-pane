@@ -12,6 +12,9 @@ mod drag;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;
+mod editor_find;
+#[cfg(test)]
+mod editor_find_test;
 #[cfg(test)]
 mod editor_token_test;
 #[cfg(test)]
@@ -227,6 +230,8 @@ struct Workspace {
     settings: Settings,
     pending: Option<Task<()>>,
     previews: HashMap<Id, live_preview::Preview>,
+    /// Open editor find bars by tab. Runtime-only.
+    find_bars: HashMap<Id, editor_find::FindBar>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,

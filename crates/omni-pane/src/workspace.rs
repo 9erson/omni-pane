@@ -131,6 +131,7 @@ impl Workspace {
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             previews: HashMap::new(),
+            find_bars: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -314,6 +315,7 @@ impl Workspace {
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_find_bars(cx);
         if self.pending.is_none() {
             self.pending = Some(cx.spawn(async |weak, cx| {
                 Timer::after(Duration::from_millis(400)).await;

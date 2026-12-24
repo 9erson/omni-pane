@@ -20,7 +20,8 @@ use omni_core::{Direction, Id, Resource, Settings};
 use serde::Deserialize;
 
 use crate::command_registry::{
-    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, command_applies, label_context, palette_iter, palette_label,
+    CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
+    command_applies, editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -133,6 +134,8 @@ pub(super) enum Command {
     /// Read-only Keyboard Shortcuts cheatsheet overlay (⌘/).
     Shortcuts,
     FindAcrossRoots,
+    /// #502: the editor find bar's verbs.
+    EditorFind(crate::editor_find::FindVerb),
     OpenFile,
     OpenFolder,
     Save,
@@ -368,12 +371,26 @@ pub(super) fn install(cx: &mut App) {
         .iter()
         .map(|&(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     let find_roots_bindings = crate::find_roots::FindRootsPanel::key_bindings();
+    // #502: the app find bar owns ⌘F in text editors. The null action
+    // disables the component's own search binding for editor inputs only;
+    // the rows below install after it, so they win.
+    let mut editor_bindings = vec![KeyBinding::new(
+        "cmd-f",
+        gpui::NoAction,
+        Some(KEY_CTX_EDITOR_INPUT),
+    )];
+    for (key, command) in editor_keys(shortcuts) {
+        for ctx in [KEY_CTX_EDITOR_INPUT, KEY_CTX_EDITOR_FIND_INPUT] {
+            editor_bindings.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
+        }
+    }
     cx.bind_keys(
         new_defaults
             .into_iter()
             .chain(bindings)
             .chain(context_bindings)
-            .chain(find_roots_bindings),
+            .chain(find_roots_bindings)
+            .chain(editor_bindings),
     );
     // Install the native macOS menu bar immediately after the key bindings
     // register: GPUI resolves each item's right-aligned key equivalent from
@@ -1373,6 +1390,7 @@ impl Workspace {
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
+            Command::EditorFind(verb) => self.find_verb(verb, w, cx),
             Command::Palette | Command::FindFile | Command::Settings | Command::Shortcuts => {
                 // Preserve which Explorer surface (sidebar or directory tab)
                 // holds focus when the palette opens: palette execution moves
@@ -1456,9 +1474,9 @@ impl Workspace {
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();
-                    let bindings = GLOBAL_SHORTCUTS
-                        .iter()
-                        .map(|&(default, command, _)| {
+                    let bindings = rebindable_shortcuts()
+                        .into_iter()
+                        .map(|(default, command)| {
                             let value = self
                                 .settings
                                 .shortcuts

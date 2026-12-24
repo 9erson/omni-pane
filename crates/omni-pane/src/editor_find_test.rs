@@ -1,0 +1,153 @@
+//! Windowed tests for the editor find bar (#502/#511).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{AppContext as _, Entity, TestAppContext, VisualContext as _};
+use gpui_component::Root;
+use omni_core::{Id, Store};
+
+use crate::commands::Command;
+use crate::editor_find::FindVerb;
+use crate::{Database, Preferences, Workspace};
+
+fn setup(
+    text: &str,
+    cx: &mut TestAppContext,
+) -> (gpui::WindowHandle<Root>, Entity<Workspace>, Id, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "omni-editor-find-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("note.txt");
+    std::fs::write(&path, text).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(
+            Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        crate::commands::install(cx);
+    });
+    let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let paths = vec![path.clone()];
+    let window = cx.add_window(move |window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), paths, window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    cx.run_until_parked();
+    let tab = workspace.read_with(cx, |ws, _| ws.state.current());
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (input, _) = ws.editor_tab(tab).expect("editor tab");
+                input.update(cx, |input, cx| input.focus(w, cx));
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    (window, workspace, tab, path)
+}
+
+fn run(
+    window: &gpui::WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+    command: Command,
+    cx: &mut TestAppContext,
+) {
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.run(command, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn status(workspace: &Entity<Workspace>, tab: Id, cx: &mut TestAppContext) -> Option<String> {
+    workspace.read_with(cx, |ws, _| ws.find_bars.get(&tab).map(|bar| bar.status()))
+}
+
+fn keys(window: &gpui::WindowHandle<Root>, keys: &str, cx: &mut TestAppContext) {
+    cx.simulate_keystrokes((*window).into(), keys);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn cmd_f_opens_the_app_bar_counts_cycles_and_clears(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("Cat cat\nconcat\n", cx);
+    keys(&window, "cmd-f", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("0 of 0"));
+    // Focus moved to the find field, so typing edits the query.
+    keys(&window, "c a t", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("1 of 3"));
+    keys(&window, "enter", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("2 of 3"));
+    keys(&window, "shift-enter shift-enter", cx);
+    assert_eq!(
+        status(&workspace, tab, cx).as_deref(),
+        Some("3 of 3"),
+        "wraps"
+    );
+    run(
+        &window,
+        &workspace,
+        Command::EditorFind(FindVerb::ToggleCase),
+        cx,
+    );
+    assert!(status(&workspace, tab, cx).unwrap().ends_with("of 2"));
+
+    // Matches follow the live buffer.
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (_, doc) = ws.editor_tab(tab).unwrap();
+                ws.rewrite_editor_buffer(doc, "cat cat cat cat".into(), w, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(status(&workspace, tab, cx).unwrap().ends_with("of 4"));
+
+    keys(&window, "escape", cx);
+    assert_eq!(status(&workspace, tab, cx), None);
+    workspace.read_with(cx, |ws, cx| {
+        let (input, _) = ws.editor_tab(tab).unwrap();
+        assert!(input.read(cx).match_highlights().0.is_empty());
+    });
+}
+
+#[test]
+fn find_rows_are_editor_scoped_listed_and_rebindable() {
+    use crate::command_registry::{CommandScope, PALETTE_COMMANDS, rebindable_shortcuts};
+    for verb in [
+        FindVerb::Open,
+        FindVerb::Next,
+        FindVerb::Previous,
+        FindVerb::ToggleCase,
+        FindVerb::Close,
+    ] {
+        assert!(PALETTE_COMMANDS.iter().any(|spec| {
+            spec.command == Command::EditorFind(verb) && spec.scope == CommandScope::Editor
+        }));
+    }
+    let open = Command::EditorFind(FindVerb::Open);
+    assert!(rebindable_shortcuts().contains(&("cmd-f", open)));
+    let overrides = [(format!("{open:?}"), "cmd-shift-h".to_owned())].into();
+    let sheet = crate::shortcuts_sheet::build_cheatsheet(&overrides);
+    let row = sheet
+        .iter()
+        .flat_map(|section| &section.entries)
+        .find(|entry| entry.action == "Find in Editor")
+        .expect("cheatsheet row");
+    assert_eq!(row.raw_keys, ["cmd-shift-h"]);
+}

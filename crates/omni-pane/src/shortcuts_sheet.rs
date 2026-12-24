@@ -6,7 +6,7 @@
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_FILES, KEY_CTX_FILES_NON_INPUT,
-    UNBOUND_CHEATSHEET_COMMANDS, palette_label,
+    UNBOUND_CHEATSHEET_COMMANDS, editor_keys, palette_label,
 };
 use crate::commands::Command;
 use crate::files::Command as FilesCommand;
@@ -486,6 +486,25 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             .unwrap_or_else(|| name.clone());
         push_entry(&mut sections, categorize(&command), action, key);
     }
+    for (command, keys) in grouped_editor_keys(overrides) {
+        let Some(action) = palette_label(&command) else {
+            continue;
+        };
+        if let Some(section) = sections
+            .iter_mut()
+            .find(|section| section.category == ShortcutCategory::EditorFind)
+        {
+            section.entries.push(ShortcutEntry {
+                action: action.to_owned(),
+                shortcut: keys
+                    .iter()
+                    .map(|key| format_key(key))
+                    .collect::<Vec<_>>()
+                    .join(" or "),
+                raw_keys: keys,
+            });
+        }
+    }
     // Explorer & Files: the declarative Explorer shortcut table (#300).
     // An entry whose (action, shortcut) row already appears in another
     // section (e.g. Copy Path under General & Menus) is skipped to avoid
@@ -607,6 +626,18 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
         }
     }
     sections
+}
+
+/// Editor shortcuts with overrides applied, aliases merged per command.
+fn grouped_editor_keys(overrides: &BTreeMap<String, String>) -> Vec<(Command, Vec<String>)> {
+    let mut grouped: Vec<(Command, Vec<String>)> = Vec::new();
+    for (key, command) in editor_keys(overrides) {
+        match grouped.iter_mut().find(|(seen, _)| *seen == command) {
+            Some((_, keys)) => keys.push(key),
+            None => grouped.push((command, vec![key])),
+        }
+    }
+    grouped
 }
 
 fn push_entry(

@@ -95,7 +95,8 @@ impl Workspace {
             // apply_language below.
             let mut input = InputState::new(w, cx)
                 .code_editor(language.clone())
-                .searchable(true)
+                // #502: the app find bar replaces the component's panel.
+                .searchable(false)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.wrap);
             if python {

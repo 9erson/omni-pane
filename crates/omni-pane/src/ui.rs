@@ -443,7 +443,21 @@ impl Workspace {
         let content: AnyElement = self
             .views
             .get(&pane.active)
-            .map(|view| self.with_preview(pane.active, view.render(), cx))
+            .map(|view| {
+                let source = if view.as_editor().is_some() {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .key_context(crate::command_registry::KEY_CTX_EDITOR)
+                        .children(self.find_bar(pane.active, cx))
+                        .child(div().flex_1().min_h_0().child(view.render()))
+                        .into_any_element()
+                } else {
+                    view.render()
+                };
+                self.with_preview(pane.active, source, cx)
+            })
             .unwrap_or_else(|| div().into_any_element());
         let content = self.with_reading(pane.active, content, cx);
         let pane_id = pane.id;
