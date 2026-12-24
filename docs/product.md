@@ -28,4 +28,4 @@ Settings and sessions stay local. Open Settings with `⌘,` to configure local p
 
 Plain ←/→ step the image tab to the previous or next image in its folder, in place, wrapping at both ends. The order is the Explorer listing order and the Show Hidden Files preference applies. Zoom returns to fit, the session records the shown file, and the commands disappear when the folder holds no other image. ⌥←/⌥→ and ↑/↓ pan. Stepping is refused while an SVG source split holds unsaved edits.
 
-Raster images that carry alpha draw over a checkerboard so soft edges stay visible. It is display-only.
+Raster images that carry alpha draw over a checkerboard so soft edges stay visible. It is display-only. Copy Image (⌘C) puts the shown image on the clipboard as PNG at native dimensions, under the same 50-megapixel cap as the transforms.

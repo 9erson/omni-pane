@@ -1739,6 +1739,7 @@ impl Workspace {
                         ImageViewCommand::PreviousImage => {
                             return self.step_image(FolderStep::Previous, w, cx);
                         }
+                        ImageViewCommand::CopyImage => return self.copy_image(w, cx),
                         _ => {}
                     }
                 }
@@ -1790,6 +1791,36 @@ impl Workspace {
             Ok(false) => {}
             Err(reason) => self.report_toast(reason, cx),
         }
+    }
+
+    /// Put the active image tab's pixels on the clipboard as PNG. A tab
+    /// that is still loading (or failed to) is a silent no-op.
+    fn copy_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&self.state.current())
+        else {
+            return;
+        };
+        let Some(job) = view.read(cx).pixel_job() else {
+            return;
+        };
+        let (width, height) = job.dimensions;
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.report_toast("Image exceeds the 50-megapixel limit; not copied", cx);
+            return;
+        }
+        let work = cx
+            .background_executor()
+            .spawn(async move { (job.decode)().and_then(omni_core::media_transforms::encode_png) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(png) => cx.write_to_clipboard(gpui::ClipboardItem::new_image(
+                    &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
+                )),
+                Err(error) => this.report_toast(format!("Copy failed: {error}"), cx),
+            });
+        })
+        .detach();
     }
 
     /// Whether the active image tab can step to another image.

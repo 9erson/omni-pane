@@ -1025,6 +1025,29 @@ pub fn write_svg_copy_exclusive(source: &Path, text: &str) -> Result<PathBuf, St
     Ok(output)
 }
 
+/// Decode `source` to upright RGBA at native dimensions, through the same
+/// decoders the transforms use (the platform seam for formats it owns).
+pub fn decode_upright(source: &Path) -> Result<image::RgbaImage, String> {
+    if crate::viewer::detect_image_format(source)
+        .is_some_and(crate::viewer::is_imageio_decode_format)
+    {
+        return decode_native_image(source, None).map(image::DynamicImage::into_rgba8);
+    }
+    Ok(oriented_rgba(
+        decode_raster(source)?,
+        exif_orientation(source),
+    ))
+}
+
+/// Encode RGBA pixels as an in-memory PNG (clipboard payloads).
+pub fn encode_png(rgba: image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes.into_inner())
+}
+
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
     if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
         return decode_native_image(source, None);
@@ -2077,5 +2100,23 @@ mod tests {
         assert!(apply_preset(&source, &output, MediaPreset::ExportPageAsPng { page: 1 }).is_err());
         assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn upright_decode_round_trips_through_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        image::RgbaImage::from_pixel(5, 3, image::Rgba([1, 2, 3, 40]))
+            .save(&path)
+            .unwrap();
+        let bytes = encode_png(decode_upright(&path).unwrap()).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (5, 3));
+        assert_eq!(decoded.get_pixel(0, 0).0, [1, 2, 3, 40]);
     }
 }

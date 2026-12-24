@@ -456,6 +456,7 @@ fn viewer_action_label(command: &Command) -> Option<String> {
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PanRight)) => "Pan Image Right",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::NextImage)) => "Next Image",
         Command::Viewer(ViewerCommand::Image(ImageViewCommand::PreviousImage)) => "Previous Image",
+        Command::Viewer(ViewerCommand::Image(ImageViewCommand::CopyImage)) => "Copy Image",
         Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)) => "Play/Pause Audio",
         _ => {
             let _ = DocCommand::ZoomIn;

@@ -92,6 +92,13 @@ impl Harness {
         })
     }
 
+    fn toasts(&self, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            let toasts = self.workspace.read(cx).toasts.toasts();
+            toasts.iter().map(|toast| toast.text.clone()).collect()
+        })
+    }
+
     /// Palette labels offered for the active tab.
     fn palette(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.window
@@ -203,4 +210,58 @@ fn checkerboard_follows_the_alpha_signal(cx: &mut TestAppContext) {
 
     h.run(cx, ImageViewCommand::NextImage);
     assert!(!cx.update(|cx| view.read(cx).shows_checkerboard()));
+}
+
+/// The decoded dimensions of a PNG on the clipboard, if any.
+fn clipboard_png(cx: &mut TestAppContext) -> Option<(u32, u32)> {
+    let item = cx.read_from_clipboard()?;
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => {
+            assert_eq!(image.format, gpui::ImageFormat::Png);
+            let decoded = image::load_from_memory(&image.bytes).unwrap();
+            Some((decoded.width(), decoded.height()))
+        }
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn copy_image_puts_native_pixels_on_the_clipboard(cx: &mut TestAppContext) {
+    let h = harness(cx, "copy", "a.png", folder);
+    h.run(cx, ImageViewCommand::CopyImage);
+    assert_eq!(clipboard_png(cx), Some((40, 30)));
+    assert!(h.palette(cx).iter().any(|l| l == "Copy Image"));
+}
+
+#[gpui::test]
+fn copy_image_is_silent_while_loading_and_capped(cx: &mut TestAppContext) {
+    let h = harness(cx, "copy-cap", "a.png", folder);
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.reload(window, cx));
+            h.workspace.update(cx, |workspace, cx| {
+                let copy = ViewerCommand::Image(ImageViewCommand::CopyImage);
+                workspace.run(Command::Viewer(copy), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(clipboard_png(cx), None);
+    assert!(h.toasts(cx).is_empty());
+
+    cx.update(|cx| view.update(cx, |view, _| view.set_dimensions_for_test((10_000, 6_000))));
+    h.run(cx, ImageViewCommand::CopyImage);
+    assert_eq!(clipboard_png(cx), None);
+    assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
+}
+
+#[test]
+fn copy_image_is_bound_to_cmd_c() {
+    use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_IMAGE};
+    assert!(CONTEXT_BINDINGS.iter().any(|(key, command, context)| {
+        *key == "cmd-c"
+            && *context == KEY_CTX_IMAGE
+            && *command == Command::Viewer(ViewerCommand::Image(ImageViewCommand::CopyImage))
+    }));
 }

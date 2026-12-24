@@ -864,6 +864,13 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
     }
 }
 
+/// The shown image's pixels, ready to decode off the main thread.
+pub(crate) struct PixelJob {
+    /// Native upright dimensions, for the pixel-cap refusal before decoding.
+    pub(crate) dimensions: (u32, u32),
+    pub(crate) decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send>,
+}
+
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
@@ -982,6 +989,40 @@ impl ImageView {
             self.path = path;
             self.reload(window, cx);
         }
+    }
+
+    /// The shown image as a decode job, or `None` while loading or failed.
+    pub(crate) fn pixel_job(&self) -> Option<PixelJob> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        let dimensions = self.dimensions?;
+        let path = self.path.clone();
+        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.format == "SVG"
+        {
+            let text = self.svg_text.clone()?;
+            Box::new(move || {
+                let raster = crate::svg_raster::rasterize_svg_for_target(&text, dimensions, false)?;
+                let size = raster.image.size(0);
+                let mut bytes = raster.image.as_bytes(0).ok_or("Empty SVG raster")?.to_vec();
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
+                    .ok_or_else(|| "Invalid SVG raster".to_owned())
+            })
+        } else if let Some(rep) = self.representations.get(self.selected_rep) {
+            let slot = rep.slot;
+            Box::new(move || decode_representation(&path, slot, None).map(DynamicImage::into_rgba8))
+        } else {
+            Box::new(move || omni_core::media_transforms::decode_upright(&path))
+        };
+        Some(PixelJob { dimensions, decode })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dimensions_for_test(&mut self, dimensions: (u32, u32)) {
+        self.dimensions = Some(dimensions);
     }
 
     /// Whether the canvas draws a checkerboard behind the image: the shown
@@ -1306,8 +1347,11 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
-            // Folder stepping runs in the shell so the session record follows.
-            ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => return,
+            // These run in the shell: stepping updates the session record,
+            // copying reports through the toast pill.
+            ImageViewCommand::NextImage
+            | ImageViewCommand::PreviousImage
+            | ImageViewCommand::CopyImage => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng

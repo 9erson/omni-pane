@@ -18,6 +18,8 @@ pub(crate) enum ImageViewCommand {
     NextImage,
     /// Step the tab to the previous image in its folder, in place.
     PreviousImage,
+    /// Put the shown image's pixels on the clipboard as PNG.
+    CopyImage,
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -81,6 +83,7 @@ impl ImageViewCommand {
             | Self::PanRight
             | Self::NextImage
             | Self::PreviousImage
+            | Self::CopyImage
             | Self::ToggleSvgSource
             | Self::SelectRepresentation(_) => None,
         }
@@ -444,6 +447,7 @@ mod tests {
             ImageViewCommand::PanRight,
             ImageViewCommand::NextImage,
             ImageViewCommand::PreviousImage,
+            ImageViewCommand::CopyImage,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];

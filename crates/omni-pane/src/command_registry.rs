@@ -473,6 +473,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Copy Image",
+        img(ImageViewCommand::CopyImage),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),
@@ -1429,7 +1434,7 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 
 /// Viewer key-context bindings: `(key, command, context)`.
 pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
-    // Image viewer (12)
+    // Image viewer (13)
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("+", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
@@ -1442,6 +1447,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("alt-right", img(ImageViewCommand::PanRight), KEY_CTX_IMAGE),
     ("left", img(ImageViewCommand::PreviousImage), KEY_CTX_IMAGE),
     ("right", img(ImageViewCommand::NextImage), KEY_CTX_IMAGE),
+    ("cmd-c", img(ImageViewCommand::CopyImage), KEY_CTX_IMAGE),
     // PDF viewer (26)
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
     // PDF's internal jump history; the PDF key context keeps them from
