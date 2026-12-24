@@ -1044,6 +1044,9 @@ impl Workspace {
         let mapped = match cmd {
             Command::Undo if image.can_undo() => ImageViewCommand::Undo,
             Command::Redo if image.can_redo() => ImageViewCommand::Redo,
+            // Live Text owns ⌘C and ⌘A while its overlay shows (#452).
+            Command::Copy if image.live_text_selection().is_some() => ImageViewCommand::CopyText,
+            Command::SelectAll if image.live_text_active() => ImageViewCommand::SelectAllText,
             _ => return None,
         };
         if let Some(focused) = w.focused(cx)
@@ -2340,6 +2343,20 @@ impl Workspace {
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
                         ImageViewCommand::Export => return self.export_image(w, cx),
+                        ImageViewCommand::RemoveBackground => {
+                            return self.run_image_vision(
+                                crate::viewer::vision::VisionJob::RemoveBackground,
+                                w,
+                                cx,
+                            );
+                        }
+                        ImageViewCommand::ToggleLiveText => {
+                            return self.run_image_vision(
+                                crate::viewer::vision::VisionJob::LiveText,
+                                w,
+                                cx,
+                            );
+                        }
                         ImageViewCommand::ExportCurrentPage | ImageViewCommand::ExportAllPages => {
                             let Some(crate::tab_view::TabView::Image(view)) =
                                 self.views.get(&self.state.current())
@@ -2585,6 +2602,8 @@ impl Workspace {
             self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
             return;
         }
+        // Export writes what the canvas shows: unsaved edits included.
+        let edits = view.read(cx).session_edits();
         let Some(source) = self.path(id).cloned() else {
             return;
         };
@@ -2600,8 +2619,10 @@ impl Workspace {
                 return;
             };
             let work = cx.background_executor().spawn(async move {
-                (job.decode)()
-                    .and_then(|rgba| omni_core::media_transforms::export_rgba(rgba, &destination))
+                (job.decode)().and_then(|rgba| {
+                    let rgba = edits.apply_to_pixels(rgba, 1.0);
+                    omni_core::media_transforms::export_rgba(rgba, &destination)
+                })
             });
             let result = work.await;
             let _ = this.update(cx, |this, cx| match result {

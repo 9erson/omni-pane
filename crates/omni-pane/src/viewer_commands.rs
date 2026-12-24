@@ -78,6 +78,16 @@ pub(crate) enum ImageViewCommand {
     /// Clear the active selection, or disarm the armed tool when none.
     /// Bound to Escape while the canvas owns focus.
     DeselectSelection,
+    /// Cut out the subject with local Vision foreground segmentation as one
+    /// undoable transparency edit (#452). Runs in the shell.
+    RemoveBackground,
+    /// Recognize the shown image's text locally and overlay it for drag
+    /// selection; again closes the overlay (#452). Runs in the shell.
+    ToggleLiveText,
+    /// Select every recognized line.
+    SelectAllText,
+    /// Copy the selected recognized text.
+    CopyText,
     /// Commit the drawn rectangle (displayed image pixels) as one undoable
     /// crop edit (#448). Dispatched by the crop overlay; no palette row.
     ApplyCrop {
@@ -201,6 +211,10 @@ impl ImageViewCommand {
                     | Self::CropToSelection
                     | Self::ZoomToSelection
                     | Self::DeselectSelection
+                    | Self::RemoveBackground
+                    | Self::ToggleLiveText
+                    | Self::SelectAllText
+                    | Self::CopyText
                     | Self::OpenResize
                     | Self::OpenAdjustColor
                     | Self::AutoLevels
@@ -293,6 +307,10 @@ impl ImageViewCommand {
             | Self::CropToSelection
             | Self::ZoomToSelection
             | Self::DeselectSelection
+            | Self::RemoveBackground
+            | Self::ToggleLiveText
+            | Self::SelectAllText
+            | Self::CopyText
             | Self::OpenResize
             | Self::OpenAdjustColor
             | Self::AutoLevels
@@ -954,6 +972,10 @@ mod tests {
             ImageViewCommand::ConvertProfile,
             ImageViewCommand::SoftProofProfile,
             ImageViewCommand::ToggleSoftProof,
+            ImageViewCommand::RemoveBackground,
+            ImageViewCommand::ToggleLiveText,
+            ImageViewCommand::SelectAllText,
+            ImageViewCommand::CopyText,
             ImageViewCommand::CommitProfile {
                 mode: ProfileMode::Assign,
                 index: 0,

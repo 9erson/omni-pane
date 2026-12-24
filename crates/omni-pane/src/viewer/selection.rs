@@ -128,6 +128,7 @@ impl ImageView {
             return;
         }
         self.cancel_crop(cx);
+        self.close_live_text(cx);
         self.selection = SelectionSession {
             tool: Some(tool),
             committed: self.selection.committed.take(),

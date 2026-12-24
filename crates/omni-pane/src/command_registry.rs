@@ -875,6 +875,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Remove Background",
+        img(ImageViewCommand::RemoveBackground),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Live Text",
+        img(ImageViewCommand::ToggleLiveText),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Select All Image Text",
+        img(ImageViewCommand::SelectAllText),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Copy Image Text",
+        img(ImageViewCommand::CopyText),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Crop Center Square",
         img(ImageViewCommand::CropSquare),
         CommandScope::Viewer(ViewerKind::Image),

@@ -57,6 +57,14 @@ pub enum ImageEditOp {
         from_name: String,
         from_data: Vec<u8>,
     },
+    /// Bake one local Vision Remove Background (#452): the segmentation
+    /// mask's coverage multiplies every pixel's alpha, so the background
+    /// leaves through transparency. The mask rides in the op — like a
+    /// [`ImageEditOp::ClearSelection`] snapshot — so undo/redo replays
+    /// exactly without ever re-running Vision.
+    RemoveBackground {
+        mask: crate::image_vision::AlphaMask,
+    },
 }
 
 impl ImageEditOp {
@@ -74,7 +82,8 @@ impl ImageEditOp {
             | Self::ClearSelection(_)
             | Self::AdjustColor(_)
             | Self::AssignProfile { .. }
-            | Self::ConvertProfile { .. } => view,
+            | Self::ConvertProfile { .. }
+            | Self::RemoveBackground { .. } => view,
         }
     }
 
@@ -99,6 +108,7 @@ impl ImageEditOp {
             }
             Self::ClearSelection(_) | Self::AdjustColor(_) => size,
             Self::AssignProfile { .. } | Self::ConvertProfile { .. } => size,
+            Self::RemoveBackground { .. } => size,
             _ => self.apply_to(ViewOrientation::default()).display_size(size),
         }
     }
@@ -143,6 +153,8 @@ impl ImageEditOp {
             Self::ClearSelection(_) => false,
             Self::AdjustColor(adjustments) => adjustments.is_neutral(),
             Self::AssignProfile { .. } | Self::ConvertProfile { .. } => false,
+            // A fully-foreground mask would leave every pixel untouched.
+            Self::RemoveBackground { mask } => mask.is_full(),
             _ => false,
         }
     }
@@ -173,6 +185,7 @@ impl ImageEditOp {
             Self::Resize { .. } => "Set Resolution",
             Self::AssignProfile { .. } => "Assign ColorSync Profile",
             Self::ConvertProfile { .. } => "Convert to Profile",
+            Self::RemoveBackground { .. } => "Remove Background",
         }
     }
 }
@@ -335,6 +348,9 @@ impl ImageEdits {
                 // honestly (the committing pane refuses the op first, so
                 // this arm only replays a transform that once succeeded).
                 ImageEditOp::AssignProfile { .. } => pixels,
+                // The segmentation mask rides in the op and stretches to
+                // whichever raster replays it.
+                ImageEditOp::RemoveBackground { mask } => mask.apply_to(&pixels),
                 ImageEditOp::ConvertProfile {
                     data, from_data, ..
                 } => {
@@ -359,6 +375,14 @@ impl ImageEdits {
             }
             _ => None,
         })
+    }
+
+    /// Whether the session recorded a Remove Background cutout (#452), so
+    /// the canvas has transparency and a save needs a format that keeps it.
+    pub fn removes_background(&self) -> bool {
+        self.done
+            .iter()
+            .any(|op| matches!(op, ImageEditOp::RemoveBackground { .. }))
     }
 
     /// Whether the session recorded a color-manipulating edit (an Adjust
@@ -1044,6 +1068,14 @@ pub fn resolution_writable(format_label: &str) -> bool {
 /// on these, so an assigned profile is never silently dropped.
 pub fn profile_embeddable(format_label: &str) -> bool {
     matches!(format_label, "PNG" | "JPEG")
+}
+
+/// Whether a saved file labeled `format_label` can hold the transparency
+/// a Remove Background cutout needs (#452): PNG, WebP and TIFF carry alpha
+/// through this build's encoders; JPEG and BMP would silently flatten the
+/// cutout onto black, so the pane refuses them honestly instead.
+pub fn alpha_writable(format_label: &str) -> bool {
+    matches!(format_label, "PNG" | "WebP" | "TIFF")
 }
 
 /// Rewrite PNG `bytes` so the `pHYs` chunk carries `dpi` (pixels per inch,

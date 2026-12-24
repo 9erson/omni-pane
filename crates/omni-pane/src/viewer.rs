@@ -65,6 +65,7 @@ mod resize;
 mod selection;
 mod slideshow;
 mod tiff;
+pub(crate) mod vision;
 
 const CHECKER_PX: f32 = 10.0;
 
@@ -1153,6 +1154,11 @@ pub struct ImageView {
     /// session memory only — never written to any file.
     selection_clipboard: Option<RgbaImage>,
     slideshow: slideshow::Slideshow,
+    /// The Live Text overlay (#452), valid only for the pixels it was read
+    /// from.
+    live_text: Option<vision::LiveTextSession>,
+    /// A Vision request is running; no second one starts meanwhile.
+    vision_busy: bool,
     /// The running load. Replacing it cancels a superseded one, so holding an
     /// arrow key never queues a decode for every file passed.
     load_task: Option<Task<()>>,
@@ -1236,6 +1242,8 @@ impl ImageView {
             selection: selection::SelectionSession::default(),
             selection_clipboard: None,
             slideshow: Default::default(),
+            live_text: None,
+            vision_busy: false,
             load_task: None,
             neighbor: RefCell::default(),
             representations: Vec::new(),
@@ -1306,6 +1314,12 @@ impl ImageView {
             ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
+            // Vision (#452). A cutout may target a format without alpha:
+            // the save path refuses it and Save Copy writes a PNG.
+            ImageViewCommand::RemoveBackground => self.can_edit_pixels() && !self.vision_busy,
+            ImageViewCommand::ToggleLiveText => self.can_recognize() && !self.vision_busy,
+            ImageViewCommand::SelectAllText => self.live_text_active(),
+            ImageViewCommand::CopyText => self.live_text_selection().is_some(),
             ImageViewCommand::OpenAdjustColor => self.can_adjust(),
             // ColorSync profile verbs (#451): assign/convert need an
             // honestly-saveable raster in a format that can carry the tag;
@@ -1336,7 +1350,7 @@ impl ImageView {
             | ImageViewCommand::CropToSelection
             | ImageViewCommand::ZoomToSelection => self.selection_active(),
             ImageViewCommand::DeselectSelection => {
-                self.selection_active() || self.selection.tool.is_some()
+                self.selection_active() || self.selection.tool.is_some() || self.live_text_active()
             }
             ImageViewCommand::StartSlideshow => {
                 !self.slideshow_running() && self.has_folder_neighbor(cx)
@@ -1502,11 +1516,12 @@ impl ImageView {
             && self.error.is_none()
             && self.dimensions.is_some()
             && !self.svg_split
-            && self
-                .animation
-                .as_ref()
-                .and_then(|animation| animation.has_alpha)
-                .unwrap_or(self.raster_alpha)
+            && (self.edits.removes_background()
+                || self
+                    .animation
+                    .as_ref()
+                    .and_then(|animation| animation.has_alpha)
+                    .unwrap_or(self.raster_alpha))
     }
 
     /// The display-only checkerboard under the image's on-screen rectangle.
@@ -2027,6 +2042,7 @@ impl ImageView {
             }
             ImageViewCommand::Crop => {
                 self.stop_slideshow(cx);
+                self.close_live_text(cx);
                 self.start_crop(window, cx)
             }
             // Crop and size commits (#448): each records one undoable step
@@ -2067,7 +2083,9 @@ impl ImageView {
             }
             ImageViewCommand::InvertSelection => self.invert_selection(cx),
             ImageViewCommand::DeselectSelection => {
-                self.deselect(cx);
+                if !self.dismiss_live_text(cx) {
+                    self.deselect(cx);
+                }
             }
             ImageViewCommand::DeleteSelection => self.delete_selection(window, cx),
             ImageViewCommand::CopySelection => self.copy_selection(false, window, cx),
@@ -2112,7 +2130,12 @@ impl ImageView {
             | ImageViewCommand::Export
             // Save Image rides `Workspace::save`'s TabEdits path; the shell
             // intercepts it before this view surface ever sees it.
-            | ImageViewCommand::SaveEdits => return,
+            | ImageViewCommand::SaveEdits
+            // Vision runs ride the shell too, which owns the pill (#452).
+            | ImageViewCommand::RemoveBackground
+            | ImageViewCommand::ToggleLiveText => return,
+            ImageViewCommand::SelectAllText => self.select_all_live_text(cx),
+            ImageViewCommand::CopyText => self.copy_live_text(cx),
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -2137,6 +2160,11 @@ impl ImageView {
     }
 
     // --- Image edit session (#447) ---
+
+    /// The edit session, for jobs that write the shown pixels elsewhere.
+    pub(crate) fn session_edits(&self) -> ImageEdits {
+        self.edits.clone()
+    }
 
     /// Whether unsaved image edits exist; drives the tab-strip dot, close
     /// prompts and preview replacement through [`TabEdits`].
@@ -2271,6 +2299,12 @@ impl ImageView {
             return Some(
                 "A multi-page TIFF can't be saved in place without flattening its pages — use Save Image Copy".into(),
             );
+        }
+        if self.edits.removes_background() && !omni_core::image_edit::alpha_writable(&self.format) {
+            return Some(format!(
+                "{} can't hold transparency — use Save Image Copy or Export",
+                self.format
+            ));
         }
         let animated = self.is_animated() || self.animated_png();
         match save_plan(&self.format, animated) {
@@ -2408,8 +2442,14 @@ impl ImageView {
                 SavePlan::InPlace => {}
                 SavePlan::CopyOnly { reason } => return Err(reason.to_owned()),
             }
-            omni_core::media_transforms::edited_copy_path(&self.path)
-                .ok_or_else(|| "This source has no writable sibling format".to_owned())
+            let flattens = self.edits.removes_background()
+                && !omni_core::image_edit::alpha_writable(&self.format);
+            if flattens {
+                omni_core::media_transforms::edited_png_copy_path(&self.path)
+            } else {
+                omni_core::media_transforms::edited_copy_path(&self.path)
+            }
+            .ok_or_else(|| "This source has no writable sibling format".to_owned())
         }();
         let destination = match result {
             Ok(destination) => destination,
@@ -3289,8 +3329,10 @@ impl ImageView {
             return;
         }
         if self.crop.is_none() {
-            // A selection session owns Esc while anything is active (#449).
-            if event.keystroke.key == "escape" && self.deselect(cx) {
+            // Live Text (#452) or a selection session (#449) owns Esc while
+            // anything is active.
+            if event.keystroke.key == "escape" && (self.dismiss_live_text(cx) || self.deselect(cx))
+            {
                 cx.stop_propagation();
             }
             return;
@@ -3308,6 +3350,8 @@ impl ImageView {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.crop.is_some() {
             self.crop_drag_start(event.position, cx);
+        } else if self.live_text_active() {
+            self.live_text_drag_start(event.position, cx);
         } else if self.error.is_none() && self.selection.tool.is_some() {
             // An armed selection tool routes drags into selection drawing
             // instead of panning (#449).
@@ -3322,6 +3366,11 @@ impl ImageView {
             self.drag_last = None;
             self.crop_drag_end();
             self.selection_drag_end(cx);
+            self.live_text_drag_end();
+            return;
+        }
+        if self.live_text_active() {
+            self.live_text_drag_move(event.position, cx);
             return;
         }
         if self.crop.is_some() {
@@ -3350,6 +3399,7 @@ impl ImageView {
         self.drag_last = None;
         self.crop_drag_end();
         self.selection_drag_end(cx);
+        self.live_text_drag_end();
     }
 }
 
@@ -3781,6 +3831,7 @@ impl Render for ImageView {
             .on_key_down(cx.listener(Self::on_key_down))
             .children(self.crop_overlay(cx))
             .children(self.selection_overlay(cx))
+            .children(self.live_text_overlay(cx))
             .children(self.resize_card(cx))
             .children(self.adjust_card(cx))
             .children(self.profile_card(cx))

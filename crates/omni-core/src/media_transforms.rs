@@ -1301,6 +1301,17 @@ pub fn edited_copy_path(source: &Path) -> Option<PathBuf> {
     ))
 }
 
+/// The never-overwriting `-edited.png` sibling Save Copy writes when the
+/// source's own format cannot hold the session's transparency (#452).
+pub fn edited_png_copy_path(source: &Path) -> Option<PathBuf> {
+    let stem = source.file_stem()?.to_str()?;
+    Some(avoid_collision(
+        source.parent().unwrap_or(Path::new("")),
+        format!("{stem}-edited.png"),
+        source,
+    ))
+}
+
 fn existing_ext(file_name: &str) -> &str {
     Path::new(file_name)
         .extension()

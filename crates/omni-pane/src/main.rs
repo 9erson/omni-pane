@@ -99,6 +99,8 @@ mod icons;
 mod image_representations_test;
 #[cfg(test)]
 mod image_view_test;
+#[cfg(test)]
+mod image_vision_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
