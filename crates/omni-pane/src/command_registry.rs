@@ -2203,82 +2203,82 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::GoToEnd),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
-    spec(
+    export(
         "Export Markdown as HTML…",
         Command::Export(omni_core::export::Export::Html),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Markdown as Plain Text…",
         Command::Export(omni_core::export::Export::Plain),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export HTML as Plain Text…",
         Command::Export(omni_core::export::Export::HtmlPlain),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export HTML as Markdown…",
         Command::Export(omni_core::export::Export::HtmlMarkdown),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Source as Markdown Code Block…",
         Command::Export(omni_core::export::Export::Markdown),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Python as Jupyter Notebook…",
         Command::Export(omni_core::export::Export::Notebook),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export JSON Array as JSON Lines…",
         Command::Export(omni_core::export::Export::JsonLines),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Records or Config as JSON…",
         Command::Export(omni_core::export::Export::Json),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Records as CSV…",
         Command::Export(omni_core::export::Export::Csv),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Records as TSV…",
         Command::Export(omni_core::export::Export::Tsv),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export JSON as YAML…",
         Command::Export(omni_core::export::Export::Yaml),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export JSON as TOML…",
         Command::Export(omni_core::export::Export::Toml),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Text with LF…",
         Command::Export(omni_core::export::Export::Lf),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Text with CRLF…",
         Command::Export(omni_core::export::Export::Crlf),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Text as UTF-16 LE…",
         Command::Export(omni_core::export::Export::Utf16),
         CommandScope::Editor,
     ),
-    spec(
+    export(
         "Export Binary Property List…",
         Command::Export(omni_core::export::Export::BinaryPlist),
         CommandScope::Editor,

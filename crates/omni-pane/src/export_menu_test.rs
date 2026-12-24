@@ -127,7 +127,8 @@ fn export_rows_follow_the_active_tab(cx: &mut TestAppContext) {
     workspace.update(cx, |ws, cx| ws.bind_inspected(dir.join("notes.txt"), cx));
     assert_eq!(export_labels(&window, &workspace, cx), png);
 
-    open(&window, &workspace, dir.join("notes.txt"), cx);
+    std::fs::write(dir.join("memo.rtf"), "{\\rtf1 Hello}").unwrap();
+    open(&window, &workspace, dir.join("memo.rtf"), cx);
     assert!(export_labels(&window, &workspace, cx).is_empty());
 }
 
@@ -367,4 +368,81 @@ fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
             ["Edit a WAV Copy", "Copy Audio Technical Details"]
         );
     }
+}
+
+#[gpui::test]
+fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppContext) {
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("readme.md"), "# Title").unwrap();
+    std::fs::write(dir.join("page.html"), "<p>hi</p>").unwrap();
+    std::fs::write(dir.join("data.json"), "[{\"a\":1}]").unwrap();
+    std::fs::write(
+        dir.join("huge.txt"),
+        "x\n".repeat(omni_core::buffers::MAX_EDITABLE_BYTES / 2 + 1),
+    )
+    .unwrap();
+
+    const CODE: &str = "Export Source as Markdown Code Block…";
+    const TEXT: [&str; 3] = [
+        "Export Text with LF…",
+        "Export Text with CRLF…",
+        "Export Text as UTF-16 LE…",
+    ];
+    for (name, specific) in [
+        ("notes.txt", &[CODE][..]),
+        (
+            "readme.md",
+            &["Export Markdown as HTML…", "Export Markdown as Plain Text…"],
+        ),
+        (
+            "page.html",
+            &[
+                "Export HTML as Plain Text…",
+                "Export HTML as Markdown…",
+                CODE,
+            ],
+        ),
+        (
+            "data.json",
+            &[
+                CODE,
+                "Export JSON Array as JSON Lines…",
+                "Export Records as CSV…",
+                "Export Records as TSV…",
+                "Export JSON as YAML…",
+                "Export JSON as TOML…",
+            ],
+        ),
+    ] {
+        open(&window, &workspace, dir.join(name), cx);
+        assert_eq!(
+            export_labels(&window, &workspace, cx),
+            [specific, &TEXT[..]].concat(),
+            "{name}"
+        );
+        let inspector = cx.update(|cx| {
+            let ws = workspace.read(cx);
+            let tab = ws.state.tab(ws.state.current());
+            let path = dir.join(name);
+            let language = omni_core::languages::current_language(Some(&path));
+            crate::inspector::inspector_rows(
+                tab,
+                Some(&language),
+                Some(&language),
+                Some(&path),
+                None,
+            )
+        });
+        assert!(
+            inspector
+                .iter()
+                .all(|(label, _)| !label.starts_with("Export")),
+            "{name}: {inspector:?}"
+        );
+        assert!(inspector.iter().any(|(label, _)| *label == "Sort Lines"));
+    }
+
+    // The paged view has no buffer to export from.
+    open(&window, &workspace, dir.join("huge.txt"), cx);
+    assert!(export_labels(&window, &workspace, cx).is_empty());
 }

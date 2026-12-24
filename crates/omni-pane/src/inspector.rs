@@ -730,14 +730,12 @@ pub(crate) fn inspector_rows(
 }
 
 /// The applicable Inspector transform rows for the active tab, in registry
-/// order: the 8 text transforms on any editor tab, the 3 JSON verbs added
-/// on JSON editors (`.json` by path or JSON-sniffed content), the image
-/// transform presets on Image tabs (`convert_preset_applies` per source
-/// format, so no convert-to-self and no Compress on PNG), the PDF merge,
-/// permissions and recognition actions, and audio copies and reports on Audio tabs.
-/// Static raster buttons correspond to the presets from
-/// `omni_core::media_transforms::presets_for`. An empty list for every
-/// other tab kind hides the Transforms section entirely.
+/// order: the text transforms on any editor tab, the JSON and HTML verbs on
+/// those editors, the image transform presets on Image tabs
+/// (`convert_preset_applies` per source format, so no Compress on PNG), the
+/// PDF merge, permissions and recognition actions, and the WAV edit copy and
+/// technical details on Audio tabs. Marked exports are left to File > Export.
+/// An empty list for every other tab kind hides the Transforms section.
 pub(crate) fn inspector_transforms(
     tab: Option<&Tab>,
     sniffed_json_language: Option<&str>,
@@ -761,8 +759,7 @@ pub(crate) fn inspector_transforms(
                 CommandScope::Editor | CommandScope::JsonEditor | CommandScope::HtmlEditor
             ) && matches!(
                 spec.command,
-                Command::Export(_)
-                    | Command::SortLines
+                Command::SortLines
                     | Command::DeduplicateLines
                     | Command::TrimTrailingWhitespace
                     | Command::Base64Encode
@@ -837,7 +834,7 @@ mod tests {
         }
     }
 
-    const TEXT_TRANSFORMS: [&str; 12] = [
+    const TEXT_TRANSFORMS: [&str; 8] = [
         "Sort Lines",
         "Deduplicate Lines",
         "Trim Trailing Whitespace",
@@ -846,21 +843,17 @@ mod tests {
         "URL Encode",
         "URL Decode",
         "Convert Timestamp",
-        "Export Source as Markdown Code Block…",
-        "Export Text with LF…",
-        "Export Text with CRLF…",
-        "Export Text as UTF-16 LE…",
     ];
 
     #[test]
-    fn text_editor_tab_lists_exactly_the_eight_text_transforms() {
+    fn text_editor_tab_lists_exactly_the_text_transforms() {
         let rows = inspector_transforms(Some(&editor()), Some("text"), Some("text"), None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, TEXT_TRANSFORMS);
     }
 
     #[test]
-    fn html_editor_adds_its_exports_and_format_after_the_text_transforms() {
+    fn html_editor_adds_format_and_entity_verbs_after_the_text_transforms() {
         let rows = inspector_transforms(
             Some(&editor()),
             Some("text"),
@@ -871,9 +864,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                &TEXT_TRANSFORMS[..8],
-                &["Export HTML as Plain Text…", "Export HTML as Markdown…"],
-                &TEXT_TRANSFORMS[8..],
+                &TEXT_TRANSFORMS[..],
                 &[
                     "Format HTML",
                     "Encode HTML Entities",
@@ -885,21 +876,13 @@ mod tests {
     }
 
     #[test]
-    fn json_sniffed_editor_adds_the_three_json_verbs_after_the_text_transforms() {
+    fn json_sniffed_editor_adds_the_json_verbs_after_the_text_transforms() {
         let rows = inspector_transforms(Some(&editor()), Some("json"), Some("text"), None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(
             labels,
             [
-                &TEXT_TRANSFORMS[..9],
-                &[
-                    "Export JSON Array as JSON Lines…",
-                    "Export Records as CSV…",
-                    "Export Records as TSV…",
-                    "Export JSON as YAML…",
-                    "Export JSON as TOML…"
-                ],
-                &TEXT_TRANSFORMS[9..],
+                &TEXT_TRANSFORMS[..],
                 &[
                     "Validate Against Local JSON Schema…",
                     "Format JSON",
@@ -923,7 +906,7 @@ mod tests {
         assert!(labels.contains(&"Format JSON"));
         assert!(labels.contains(&"Minify JSON"));
         assert!(labels.contains(&"Validate JSON"));
-        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 9);
+        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 4);
     }
 
     #[test]
