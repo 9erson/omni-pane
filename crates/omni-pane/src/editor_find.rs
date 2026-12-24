@@ -10,9 +10,9 @@ use gpui_component::{ActiveTheme as _, IconName, Sizable as _, button::Button};
 use omni_core::{Id, Resource};
 
 use crate::Workspace;
-use crate::command_registry::KEY_CTX_EDITOR_FIND;
+use crate::command_registry::{KEY_CTX_EDITOR_FIND, KEY_CTX_EDITOR_REPLACE};
 use crate::commands::Command;
-use crate::find_roots::{FindQuery, match_offsets};
+use crate::find_roots::{FindQuery, apply_replacements, match_offsets};
 
 /// The find command family, dispatched through the workspace funnel.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
@@ -21,11 +21,14 @@ pub(crate) enum FindVerb {
     Next,
     Previous,
     ToggleCase,
+    Replace,
+    ReplaceAll,
     Close,
 }
 
 pub(crate) struct FindBar {
     pub(crate) query: Entity<InputState>,
+    pub(crate) replacement: Entity<InputState>,
     pub(crate) exact_case: bool,
     /// Byte offsets into the live buffer, ascending.
     pub(crate) matches: Vec<usize>,
@@ -108,6 +111,11 @@ impl Workspace {
                     self.show_find_match(tab, true, cx);
                 }
             }
+            FindVerb::Replace | FindVerb::ReplaceAll if !self.find_bars.contains_key(&tab) => {
+                self.open_find(tab, w, cx)
+            }
+            FindVerb::Replace => self.replace_matches(tab, false, w, cx),
+            FindVerb::ReplaceAll => self.replace_matches(tab, true, w, cx),
             FindVerb::ToggleCase => {
                 if let Some(bar) = self.find_bars.get_mut(&tab) {
                     bar.exact_case = !bar.exact_case;
@@ -152,10 +160,12 @@ impl Workspace {
                         this.refresh_find(tab, anchor, true, cx);
                     }
                 });
+            let replacement = cx.new(|cx| InputState::new(w, cx).placeholder("Replace with"));
             self.find_bars.insert(
                 tab,
                 FindBar {
                     query,
+                    replacement,
                     exact_case: false,
                     matches: Vec::new(),
                     current: 0,
@@ -172,6 +182,40 @@ impl Workspace {
             field.focus(w, cx);
         });
         self.refresh_find(tab, Some(cursor), true, cx);
+        cx.notify();
+    }
+
+    /// Substitute the active match (then advance) or every match, as one
+    /// shared-history rewrite of the live buffer.
+    fn replace_matches(&mut self, tab: Id, all: bool, w: &mut Window, cx: &mut Context<Self>) {
+        // Matches must describe the buffer being rewritten.
+        self.refresh_find(tab, None, false, cx);
+        let Some((input, doc)) = self.editor_tab(tab) else {
+            return;
+        };
+        let Some(bar) = self.find_bars.get(&tab) else {
+            return;
+        };
+        let Some(&at) = bar.matches.get(bar.current) else {
+            return;
+        };
+        let replacement = bar.replacement.read(cx).value().to_string();
+        let targets = if all { bar.matches.clone() } else { vec![at] };
+        let length = bar.seen.0.len();
+        let Some(text) = self
+            .buffers
+            .text(doc)
+            .and_then(|text| apply_replacements(text, &targets, length, &replacement))
+        else {
+            return;
+        };
+        self.rewrite_editor_buffer(doc, text, w, cx);
+        if all {
+            // Focus returns to the text so one ⌘Z reverts the substitution.
+            input.update(cx, |input, cx| input.focus(w, cx));
+        }
+        // Advance past the inserted text, which may itself match the query.
+        self.refresh_find(tab, Some(at + replacement.len()), true, cx);
         cx.notify();
     }
 
@@ -241,37 +285,50 @@ impl Workspace {
                     this.run(Command::EditorFind(verb), w, cx);
                 }))
         };
+        let row = || gpui::div().flex().items_center().gap_1();
+        let replace_row = row()
+            .key_context(KEY_CTX_EDITOR_REPLACE)
+            .child(
+                gpui::div()
+                    .w(gpui::px(240.))
+                    .child(Input::new(&bar.replacement).small()),
+            )
+            .child(button("find-replace", FindVerb::Replace, cx).label("Replace"))
+            .child(button("find-replace-all", FindVerb::ReplaceAll, cx).label("Replace All"));
+        let find_row = row()
+            .key_context(KEY_CTX_EDITOR_FIND)
+            .child(
+                gpui::div()
+                    .w(gpui::px(240.))
+                    .child(Input::new(&bar.query).small()),
+            )
+            .child(
+                gpui::div()
+                    .min_w(gpui::px(64.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(bar.status()),
+            )
+            .child(button("find-prev", FindVerb::Previous, cx).icon(IconName::ChevronUp))
+            .child(button("find-next", FindVerb::Next, cx).icon(IconName::ChevronDown))
+            .child({
+                use gpui_component::Selectable as _;
+                button("find-case", FindVerb::ToggleCase, cx)
+                    .label("Aa")
+                    .selected(bar.exact_case)
+            })
+            .child(button("find-close", FindVerb::Close, cx).icon(IconName::Close));
         Some(
             gpui::div()
-                .key_context(KEY_CTX_EDITOR_FIND)
                 .flex()
+                .flex_col()
                 .flex_none()
-                .items_center()
                 .gap_1()
                 .px_2()
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(
-                    gpui::div()
-                        .w(gpui::px(240.))
-                        .child(Input::new(&bar.query).small()),
-                )
-                .child(
-                    gpui::div()
-                        .min_w(gpui::px(64.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(bar.status()),
-                )
-                .child(button("find-prev", FindVerb::Previous, cx).icon(IconName::ChevronUp))
-                .child(button("find-next", FindVerb::Next, cx).icon(IconName::ChevronDown))
-                .child({
-                    use gpui_component::Selectable as _;
-                    button("find-case", FindVerb::ToggleCase, cx)
-                        .label("Aa")
-                        .selected(bar.exact_case)
-                })
-                .child(button("find-close", FindVerb::Close, cx).icon(IconName::Close))
+                .child(find_row)
+                .child(replace_row)
                 .into_any_element(),
         )
     }

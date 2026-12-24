@@ -21,7 +21,8 @@ use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    command_applies, editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, command_applies, editor_keys, label_context, palette_iter,
+    palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -380,7 +381,14 @@ pub(super) fn install(cx: &mut App) {
         Some(KEY_CTX_EDITOR_INPUT),
     )];
     for (key, command) in editor_keys(shortcuts) {
-        for ctx in [KEY_CTX_EDITOR_INPUT, KEY_CTX_EDITOR_FIND_INPUT] {
+        if key.is_empty() {
+            continue;
+        }
+        for ctx in [
+            KEY_CTX_EDITOR_INPUT,
+            KEY_CTX_EDITOR_FIND_INPUT,
+            KEY_CTX_EDITOR_REPLACE_INPUT,
+        ] {
             editor_bindings.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
         }
     }

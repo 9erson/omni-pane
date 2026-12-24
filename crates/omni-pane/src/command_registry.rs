@@ -36,6 +36,8 @@ pub(crate) const KEY_CTX_EDITOR_INPUT: &str = "TextEditor > Input";
 /// Wrapper of the editor find bar (#502).
 pub(crate) const KEY_CTX_EDITOR_FIND: &str = "EditorFind";
 pub(crate) const KEY_CTX_EDITOR_FIND_INPUT: &str = "EditorFind > Input";
+pub(crate) const KEY_CTX_EDITOR_REPLACE: &str = "EditorReplace";
+pub(crate) const KEY_CTX_EDITOR_REPLACE_INPUT: &str = "EditorReplace > Input";
 
 pub(crate) const KEY_CTX_PDF_NON_INPUT: &str = "PdfViewer && !Input";
 /// Inline HUD-pill edit inputs (zoom % / page jump) inside the PDF viewer.
@@ -359,6 +361,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Toggle Find Case Sensitivity",
         find(FindVerb::ToggleCase),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Replace Current Match",
+        find(FindVerb::Replace),
+        CommandScope::Editor,
+    ),
+    spec(
+        "Replace All Matches",
+        find(FindVerb::ReplaceAll),
         CommandScope::Editor,
     ),
     spec(
@@ -1349,11 +1361,14 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
 /// global shortcuts, but live only while an editor or its find bar holds
 /// focus. A command's first row is its rebindable default; later rows are
-/// aliases that an override replaces.
+/// aliases that an override replaces. An empty default is unbound.
 pub(crate) const EDITOR_SHORTCUTS: &[(&str, Command)] = &[
     ("cmd-f", find(FindVerb::Open)),
-    ("cmd-g", find(FindVerb::Next)),
-    ("cmd-shift-g", find(FindVerb::Previous)),
+    // No default binding: listed so Settings can bind them.
+    ("", find(FindVerb::Next)),
+    ("", find(FindVerb::Previous)),
+    ("", find(FindVerb::Replace)),
+    ("", find(FindVerb::ReplaceAll)),
 ];
 
 /// The editor table with valid Settings overrides applied.
@@ -1398,6 +1413,16 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         KEY_CTX_EDITOR_FIND_INPUT,
     ),
     ("escape", find(FindVerb::Close), KEY_CTX_EDITOR_FIND_INPUT),
+    (
+        "enter",
+        find(FindVerb::Replace),
+        KEY_CTX_EDITOR_REPLACE_INPUT,
+    ),
+    (
+        "escape",
+        find(FindVerb::Close),
+        KEY_CTX_EDITOR_REPLACE_INPUT,
+    ),
     // Image viewer (10)
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),

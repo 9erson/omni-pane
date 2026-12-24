@@ -498,10 +498,11 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
                 action: action.to_owned(),
                 shortcut: keys
                     .iter()
+                    .filter(|key| !key.is_empty())
                     .map(|key| format_key(key))
                     .collect::<Vec<_>>()
                     .join(" or "),
-                raw_keys: keys,
+                raw_keys: keys.into_iter().filter(|key| !key.is_empty()).collect(),
             });
         }
     }

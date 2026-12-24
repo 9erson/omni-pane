@@ -126,6 +126,44 @@ fn cmd_f_opens_the_app_bar_counts_cycles_and_clears(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn replace_advances_and_replace_all_is_one_undo_step(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("a a a\n", cx);
+    let text = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, _| {
+            let (_, doc) = ws.editor_tab(tab).unwrap();
+            ws.buffers.text(doc).unwrap().to_owned()
+        })
+    };
+    keys(&window, "cmd-f a", cx);
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let replacement = ws.find_bars[&tab].replacement.clone();
+                replacement.update(cx, |field, cx| field.set_value("aa", w, cx));
+            })
+        })
+        .unwrap();
+    run(
+        &window,
+        &workspace,
+        Command::EditorFind(FindVerb::Replace),
+        cx,
+    );
+    assert_eq!(text(cx), "aa a a\n");
+    // The active match skips the inserted text: third of four.
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("3 of 4"));
+    run(
+        &window,
+        &workspace,
+        Command::EditorFind(FindVerb::ReplaceAll),
+        cx,
+    );
+    assert_eq!(text(cx), "aaaa aa aa\n");
+    keys(&window, "cmd-z", cx);
+    assert_eq!(text(cx), "aa a a\n", "one undo reverts the whole rewrite");
+}
+
 #[test]
 fn find_rows_are_editor_scoped_listed_and_rebindable() {
     use crate::command_registry::{CommandScope, PALETTE_COMMANDS, rebindable_shortcuts};
@@ -134,6 +172,8 @@ fn find_rows_are_editor_scoped_listed_and_rebindable() {
         FindVerb::Next,
         FindVerb::Previous,
         FindVerb::ToggleCase,
+        FindVerb::Replace,
+        FindVerb::ReplaceAll,
         FindVerb::Close,
     ] {
         assert!(PALETTE_COMMANDS.iter().any(|spec| {
