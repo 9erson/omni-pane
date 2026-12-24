@@ -467,6 +467,10 @@ impl Workspace {
         }) else {
             return false;
         };
+        // Everything else skips the whole-text read below.
+        if !omni_core::auto_pair::is_pair_char(typed) {
+            return false;
+        }
         let Some((input, _)) = self.editor_tab(tab) else {
             return false;
         };

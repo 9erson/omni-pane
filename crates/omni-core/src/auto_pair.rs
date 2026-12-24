@@ -6,6 +6,13 @@ use std::ops::Range;
 /// The fixed pair set.
 const PAIRS: [(char, char); 5] = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\'')];
 
+/// Whether typing `typed` can open, wrap or skip a pair.
+pub fn is_pair_char(typed: char) -> bool {
+    PAIRS
+        .iter()
+        .any(|&(open, close)| typed == open || typed == close)
+}
+
 /// The edit that replaces ordinary insertion of the typed character.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairEdit {
@@ -36,6 +43,13 @@ impl AutoPairs {
         let Range { start, end } = selection;
         let after = text.get(end..)?;
         text.get(start..end)?;
+        // Drop closers that were deleted or that the caret has moved past.
+        self.pending.retain(|&(closer, tail)| {
+            tail <= after.len()
+                && text
+                    .get(text.len() - tail..)
+                    .is_some_and(|rest| rest.starts_with(closer))
+        });
         if start == end
             && after.starts_with(typed)
             && self.pending.last() == Some(&(typed, after.len()))
@@ -127,6 +141,18 @@ mod tests {
     #[test]
     fn a_closer_the_user_did_not_get_from_a_pair_is_typed_normally() {
         assert_eq!(AutoPairs::default().type_char("()", 1..1, ')'), None);
+    }
+
+    #[test]
+    fn a_deleted_inner_pair_does_not_block_skipping_the_outer_closer() {
+        let mut pairs = AutoPairs::default();
+        let mut text = String::new();
+        let caret = type_into(&mut pairs, &mut text, 0..0, '(');
+        let caret = type_into(&mut pairs, &mut text, caret, '[');
+        assert_eq!((text.as_str(), caret), ("([])", 2..2));
+        text.replace_range(1..3, "");
+        type_into(&mut pairs, &mut text, 1..1, ')');
+        assert_eq!(text, "()");
     }
 
     #[test]

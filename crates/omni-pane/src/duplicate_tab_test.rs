@@ -19,13 +19,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(cx: &mut TestAppContext) -> Self {
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "omni-duplicate-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
@@ -203,4 +201,61 @@ fn other_kinds_clone_their_live_resource(cx: &mut TestAppContext) {
             assert_eq!(ws.state.closed().len(), before.2);
         });
     }
+}
+
+/// Saving one of two tabs holding the same edits must not raise the
+/// changed-on-disk prompt in the other: only its baseline moved.
+#[gpui::test]
+fn saving_the_source_settles_an_identical_dirty_clone(cx: &mut TestAppContext) {
+    let fx = Fixture::new(cx);
+    let path = fx.dir.join("shared.txt");
+    std::fs::write(&path, "one").unwrap();
+    fx.update(cx, |ws, w, cx| ws.open_paths(vec![path.clone()], w, cx));
+    let source = fx.tabs(cx).1;
+    fx.update(cx, |ws, w, cx| {
+        let (_, doc) = ws.editor_tab(source).unwrap();
+        ws.rewrite_editor_buffer(doc, "two".into(), w, cx);
+        ws.run(Command::DuplicateTab, w, cx);
+    });
+    let clone = fx.tabs(cx).1;
+    fx.update(cx, |ws, w, cx| ws.save(source, false, false, w, cx));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        cx.run_until_parked();
+        if fx.workspace.read_with(cx, |ws, cx| !ws.dirty(clone, cx)) {
+            break;
+        }
+    }
+    assert!(!cx.has_pending_prompt());
+    fx.workspace.read_with(cx, |ws, cx| {
+        let (_, doc) = ws.editor_tab(clone).unwrap();
+        assert_eq!(ws.buffers.text(doc), Some("two"));
+        assert!(!ws.dirty(clone, cx));
+    });
+}
+
+/// Clones never overwrite each other's divergent edits on save.
+#[gpui::test]
+fn saving_a_divergent_clone_refuses_to_overwrite_the_source(cx: &mut TestAppContext) {
+    let fx = Fixture::new(cx);
+    let path = fx.dir.join("diverge.txt");
+    std::fs::write(&path, "base").unwrap();
+    fx.update(cx, |ws, w, cx| ws.open_paths(vec![path.clone()], w, cx));
+    let source = fx.tabs(cx).1;
+    fx.update(cx, |ws, w, cx| ws.run(Command::DuplicateTab, w, cx));
+    let clone = fx.tabs(cx).1;
+    fx.update(cx, |ws, w, cx| {
+        for (tab, text) in [(source, "from source"), (clone, "from clone")] {
+            let (_, doc) = ws.editor_tab(tab).unwrap();
+            ws.rewrite_editor_buffer(doc, text.into(), w, cx);
+            ws.save(tab, false, false, w, cx);
+        }
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "from source");
+    fx.workspace.read_with(cx, |ws, cx| {
+        let (_, doc) = ws.editor_tab(clone).unwrap();
+        assert_eq!(ws.buffers.text(doc), Some("from clone"));
+        assert!(ws.dirty(clone, cx), "the clone keeps its edits");
+    });
 }

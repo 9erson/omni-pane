@@ -1482,7 +1482,8 @@ impl Element for TextElement {
             state.last_selected_range = Some(selected_range);
             state.scroll_size = prepaint.scroll_size;
             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
-            state.deferred_scroll_offset = None;
+            // Omni patch: re-apply a restored scroll against wrapped text.
+            state.deferred_scroll_offset = state.app_restored_scroll.take();
 
             cx.notify();
         });

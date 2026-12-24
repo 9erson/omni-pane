@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Entity, TestAppContext, VisualContext as _};
+use gpui::{AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::{Id, Store};
 
@@ -16,13 +16,11 @@ fn setup(
     text: &str,
     cx: &mut TestAppContext,
 ) -> (gpui::WindowHandle<Root>, Entity<Workspace>, Id, PathBuf) {
+    static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "omni-editor-find-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("note.txt");

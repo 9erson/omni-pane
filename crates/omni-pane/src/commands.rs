@@ -387,6 +387,9 @@ pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
 struct InstalledShortcuts {
     bindings: Vec<InstalledBinding>,
     overrides: std::collections::BTreeMap<String, String>,
+    /// What the keymap held before the first install: the component
+    /// defaults. Those on a masked key are bound again after its mask.
+    components: std::rc::Rc<Vec<KeyBinding>>,
 }
 impl gpui::Global for InstalledShortcuts {}
 
@@ -394,9 +397,9 @@ type InstalledBinding = (String, Option<&'static str>, Command);
 
 /// Install every binding, defaults first and user overrides last so they
 /// win. The keymap only grows, so this is repeatable: a binding the previous
-/// install had and this one lacks is masked with a null action, which is
-/// what makes removing an override revert at once. The keymap is never
-/// cleared, since that would drop the component defaults.
+/// install had and this one lacks is masked with a null action, then the
+/// component defaults on that key are bound again, which is what makes
+/// removing an override revert at once.
 fn bind_shortcuts(cx: &mut App) {
     let shortcuts = cx.global::<Preferences>().0.shortcuts.clone();
     let mut installed: Vec<InstalledBinding> = Vec::new();
@@ -420,31 +423,34 @@ fn bind_shortcuts(cx: &mut App) {
         .map(|&(key, command, ctx)| KeyBinding::new(key, Run { command }, Some(ctx)));
     let find_roots_bindings = crate::find_roots::FindRootsPanel::key_bindings();
     // #502: the app find bar owns ⌘F in text editors. The null action
-    // disables the component's own search binding for editor inputs only;
-    // the rows below install after it, so they win.
-    let mut editor_bindings = vec![KeyBinding::new(
+    // disables the component's own search binding for editor inputs only.
+    // Default editor keys install before the global table, so a user's
+    // global override on one of them still wins; editor overrides go last.
+    let mut editor_defaults = vec![KeyBinding::new(
         "cmd-f",
         gpui::NoAction,
         Some(KEY_CTX_EDITOR_INPUT),
     )];
+    let mut editor_overrides = Vec::new();
     for (key, command) in editor_keys(&shortcuts) {
         if key.is_empty() {
             continue;
         }
+        let custom = shortcuts
+            .get(&format!("{command:?}"))
+            .is_some_and(|key| valid_shortcut(key));
+        let rows = if custom {
+            &mut editor_overrides
+        } else {
+            &mut editor_defaults
+        };
         for ctx in [
             KEY_CTX_EDITOR_INPUT,
             KEY_CTX_EDITOR_FIND_INPUT,
             KEY_CTX_EDITOR_REPLACE_INPUT,
         ] {
             installed.push((key.clone(), Some(ctx), command));
-            editor_bindings.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
-        }
-    }
-    for &command in UNBOUND_SHORTCUTS {
-        let custom = shortcuts.get(&format!("{command:?}"));
-        if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
-            installed.push((key.clone(), None, command));
-            bindings.push(KeyBinding::new(key, Run { command }, None));
+            rows.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
         }
     }
     for &command in UNBOUND_SHORTCUTS {
@@ -462,18 +468,34 @@ fn bind_shortcuts(cx: &mut App) {
         .filter(|(key, ctx, _)| !installed.iter().any(|(k, c, _)| k == key && c == ctx))
         .map(|(key, ctx, _)| KeyBinding::new(key, gpui::NoAction, *ctx))
         .collect();
+    let components = match cx.try_global::<InstalledShortcuts>() {
+        Some(previous) => previous.components.clone(),
+        None => std::rc::Rc::new(cx.key_bindings().borrow().bindings().cloned().collect()),
+    };
+    let restored: Vec<KeyBinding> = components
+        .iter()
+        .filter(|binding| {
+            masks
+                .iter()
+                .any(|mask| mask.keystrokes() == binding.keystrokes())
+        })
+        .cloned()
+        .collect();
     cx.bind_keys(
         masks
             .into_iter()
+            .chain(restored)
+            .chain(editor_defaults)
             .chain(new_defaults)
             .chain(bindings)
             .chain(context_bindings)
             .chain(find_roots_bindings)
-            .chain(editor_bindings),
+            .chain(editor_overrides),
     );
     cx.set_global(InstalledShortcuts {
         bindings: installed,
         overrides: shortcuts,
+        components,
     });
     // Install the native macOS menu bar immediately after the key bindings
     // register: GPUI resolves each item's right-aligned key equivalent from

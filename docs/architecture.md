@@ -83,7 +83,7 @@ Auto-pairing rules are `omni_core::auto_pair`. The editor wrapper consumes the k
 
 File > Open Recent is a dynamic menu slot fed by the session recents through `menu_refresh`: a changed recents snapshot in the active window re-installs the bar once, filtering missing files at that point. Rows dispatch `Command::OpenRecent` with their path in `RunExplicit`.
 
-Bindings are re-installed whenever the published shortcut overrides change: defaults, then overrides, with `NoAction` masks for keys the previous install held and the new one does not. The keymap is never cleared, so a component default sharing a removed override's key in the same context stays masked until relaunch. External `settings.toml` edits are polled, debounced and published through the same path as in-app saves; content equal to the published settings is ignored.
+Bindings are re-installed whenever the published shortcut overrides change: defaults, then overrides, with `NoAction` masks for keys the previous install held and the new one does not. The keymap is never cleared; component defaults on a masked key are bound again after its mask. Default editor keys rank below global overrides, so a global command moved onto ⌘F works inside editors too. External `settings.toml` edits are polled, debounced and published through the same path as in-app saves; content equal to the published settings is ignored.
 
 Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_tab` inserts it beside the source. Editor clones are new documents seeded from the source buffer and view.
 

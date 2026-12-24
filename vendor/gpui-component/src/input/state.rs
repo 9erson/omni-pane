@@ -274,6 +274,9 @@ pub struct InputState {
     pub(super) search_panel: Option<Entity<SearchPanel>>,
     /// Omni patch: app-owned find matches and the active index.
     pub(super) app_matches: (Vec<Range<usize>>, Option<usize>),
+    /// Omni patch: a restored scroll to apply again once the first layout
+    /// has wrapped the text; that layout clamps to the unwrapped height.
+    pub(super) app_restored_scroll: Option<Point<Pixels>>,
     pub(super) searchable: bool,
     /// Range for save the selected word, use to keep word range when drag move.
     pub(super) selected_word_range: Option<Selection>,
@@ -377,6 +380,7 @@ impl InputState {
             selected_range: Selection::default(),
             search_panel: None,
             app_matches: Default::default(),
+            app_restored_scroll: None,
             searchable: false,
             selected_word_range: None,
             selection_reversed: false,
@@ -835,6 +839,7 @@ impl InputState {
     /// is clamped to the scrollable range.
     pub fn restore_scroll_offset(&mut self, offset: Point<Pixels>, cx: &mut Context<Self>) {
         self.deferred_scroll_offset = Some(offset);
+        self.app_restored_scroll = self.soft_wrap.then_some(offset);
         cx.notify();
     }
 
