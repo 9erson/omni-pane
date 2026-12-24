@@ -778,6 +778,15 @@ impl TabView {
             ToolbarAction::WordRemoveParagraph => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::RemoveParagraph))
             }
+            ToolbarAction::WordNextCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::NextCell))
+            }
+            ToolbarAction::WordPreviousCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::PreviousCell))
+            }
+            ToolbarAction::WordClearCell => {
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ClearCell))
+            }
             ToolbarAction::SpreadsheetToggleEdit => {
                 Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
             }

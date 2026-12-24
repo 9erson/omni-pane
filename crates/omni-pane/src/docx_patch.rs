@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, ensure};
 use omni_core::document_text::{
-    Block, Document, ListKind, ListMark, Run, RunStyle, SaveVerdict, color_hex,
+    Block, Cell, Document, ListKind, ListMark, Paragraph, Run, RunStyle, SaveVerdict, color_hex,
 };
 use omni_core::odt_patch::{Originals, primaries};
 use omni_core::xml_tree::{NodeId, XmlTree, escape};
@@ -114,7 +114,23 @@ pub(crate) fn body_omissions(tree: &XmlTree) -> Vec<String> {
             }
             match (name(node), name(child)) {
                 // Copied along untouched, whatever it holds.
-                ("body", "sectPr") => {}
+                ("body", "sectPr") | ("tbl", "tblGrid") => {}
+                ("tbl", "tblPr") | ("tr", "trPr" | "tblPrEx") | ("tc", "tcPr") => {
+                    for property in tree.descendants(child) {
+                        match name(property) {
+                            "gridSpan" | "vMerge" | "hMerge" => omit("merged table cells".into()),
+                            "ins" | "del" | "cellIns" | "cellDel" | "cellMerge" | "tblPrChange"
+                            | "trPrChange" | "tcPrChange" | "tblPrExChange" => {
+                                omit("tracked changes".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ("tc", "tbl") => omit("nested tables".into()),
+                ("body", "tbl") | ("tbl", "tr") | ("tr", "tc") | ("tc", "p") => {
+                    inside.push(child);
+                }
                 ("body", "p")
                 | ("p", "pPr" | "r" | "proofErr")
                 | ("pPr", "numPr" | "rPr")
@@ -148,7 +164,6 @@ pub(crate) fn body_omissions(tree: &XmlTree) -> Vec<String> {
 
 fn omission_label(parent: &str, local: &str, qualified: &str) -> String {
     match local {
-        "tbl" => "tables",
         "drawing" | "pict" => "images",
         "object" => "embedded objects",
         "hyperlink" => "links",
@@ -170,12 +185,17 @@ fn omission_label(parent: &str, local: &str, qualified: &str) -> String {
     .to_owned()
 }
 
+/// Table sources start here, apart from the paragraph ordinals they would
+/// otherwise share numbers with.
+pub(crate) const TABLES: usize = 1 << 30;
+
 /// Which heading a paragraph style stands for: `0` title, `1..=6` levels.
 pub(crate) type HeadingStyles = BTreeMap<u8, String>;
 
 struct Patch<'a> {
     tree: XmlTree,
     paragraphs: Vec<NodeId>,
+    tables: Vec<NodeId>,
     runs: Vec<NodeId>,
     /// Text and style each run was read with, to reuse unchanged runs.
     read: HashMap<usize, (String, RunStyle)>,
@@ -206,11 +226,21 @@ pub(crate) fn patch_document(
             .filter(|node| tree.local(*node) == Some(local))
             .collect::<Vec<_>>()
     };
-    let (paragraphs, runs) = (named("p"), named("r"));
+    let (paragraphs, tables, runs) = (named("p"), named("tbl"), named("r"));
     let read = original
         .blocks
         .iter()
-        .flat_map(|block| block.runs().unwrap_or_default())
+        .flat_map(|block| -> Vec<&Run> {
+            match block {
+                Block::Table { rows, .. } => rows
+                    .iter()
+                    .flatten()
+                    .flat_map(|cell| &cell.paragraphs)
+                    .flat_map(|paragraph| &paragraph.runs)
+                    .collect(),
+                block => block.runs().unwrap_or_default().iter().collect(),
+            }
+        })
         .filter_map(|run| {
             Some((
                 run.style().source.index()?,
@@ -221,6 +251,7 @@ pub(crate) fn patch_document(
     let mut patch = Patch {
         tree,
         paragraphs,
+        tables,
         runs,
         read,
         headings,
@@ -258,7 +289,7 @@ impl Patch<'_> {
             let source = block.source().index();
             let origin = match source {
                 Some(source) => Some((
-                    *self.paragraphs.get(source).context("Unknown paragraph")?,
+                    self.node_of(source)?,
                     originals.get(source).context("Unknown paragraph")?,
                 )),
                 None => None,
@@ -267,19 +298,67 @@ impl Patch<'_> {
                 Some((node, before))
                     if source.and_then(|source| primary.get(&source)) == Some(&index) =>
                 {
-                    if before != block {
-                        self.paragraph(node, before, block)?;
+                    match block {
+                        _ if before == block => {}
+                        Block::Table { rows, .. } => self.table(before, rows)?,
+                        _ => self.paragraph(node, before, block)?,
                     }
                     node
                 }
-                origin => self.add_paragraph(origin, block, previous)?,
+                origin => {
+                    // If the primary block for `source` already patched `node`,
+                    // `node`'s properties reflect that block rather than `before`.
+                    let current = origin.map(|(node, before)| {
+                        let live = source
+                            .and_then(|s| primary.get(&s).copied())
+                            .filter(|p| *p < index)
+                            .map(|p| &draft.blocks[p])
+                            .unwrap_or(before);
+                        (node, live)
+                    });
+                    self.add_paragraph(current, block, previous)?
+                }
             };
             self.open_list = list_of(block).and_then(|mark| Some((mark.kind, self.num_id(node)?)));
             previous = Some(node);
         }
         for source in originals.leaves() {
             if !primary.contains_key(&source) {
-                self.tree.detach(self.paragraphs[source]);
+                let node = self.node_of(source)?;
+                self.tree.detach(node);
+            }
+        }
+        Ok(())
+    }
+
+    fn node_of(&self, source: usize) -> Result<NodeId> {
+        match source.checked_sub(TABLES) {
+            Some(table) => self.tables.get(table),
+            None => self.paragraphs.get(source),
+        }
+        .copied()
+        .context("Unknown paragraph")
+    }
+
+    /// Rewrites the changed cell paragraphs of a table in place.
+    fn table(&mut self, before: &Block, rows: &[Vec<Cell>]) -> Result<()> {
+        let Block::Table { rows: old, .. } = before else {
+            anyhow::bail!("Tables cannot be added");
+        };
+        let shape = |rows: &[Vec<Cell>]| -> Vec<Vec<usize>> {
+            rows.iter()
+                .map(|row| row.iter().map(|cell| cell.paragraphs.len()).collect())
+                .collect()
+        };
+        ensure!(shape(rows) == shape(old), "Table structure cannot change");
+        let paragraphs = |rows: &[Vec<Cell>]| -> Vec<Paragraph> {
+            let cells = rows.iter().flatten();
+            cells.flat_map(|cell| cell.paragraphs.clone()).collect()
+        };
+        for (paragraph, old) in paragraphs(rows).iter().zip(paragraphs(old)) {
+            if *paragraph != old {
+                let node = self.node_of(old.source.index().context("Unknown table cell")?)?;
+                self.write_runs(node, &paragraph.runs)?;
             }
         }
         Ok(())
@@ -293,6 +372,7 @@ impl Patch<'_> {
         block: &Block,
         previous: Option<NodeId>,
     ) -> Result<NodeId> {
+        ensure!(block.runs().is_some(), "Tables cannot be added");
         let node = self.tree.fragment_one("<w:p></w:p>")?;
         let blank = Block::Paragraph(Default::default());
         let before = match origin {

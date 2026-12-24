@@ -1198,7 +1198,7 @@ impl Parser {
             }
             b"tbl" if !self.in_cell() && !self.frames.contains(&Frame::Table) => {
                 self.frames.push(Frame::Table);
-                self.table_source = Source::at(self.seen.tables - 1);
+                self.table_source = Source::at(docx_patch::TABLES + self.seen.tables - 1);
             }
             b"tbl" => {
                 self.doc.review.omit("Nested tables");
@@ -1462,9 +1462,14 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String>
     let mut doc = parser.doc;
     doc.heading_styles = heading_styles(&parser.styles);
     doc.collect_text();
-    doc.save_refusal = package_refusal(&doc, protected);
-    if doc.save_refusal.is_none() {
-        (doc.mode, doc.save_refusal) = docx_edit::edit_mode(&document, &doc.text);
+    // The body names exactly what would drop; the package only adds reasons
+    // the body cannot see.
+    (doc.mode, doc.save_refusal) = docx_edit::edit_mode(&document, &doc.text);
+    if doc.save_refusal.is_none() || protected || doc.truncated {
+        doc.save_refusal = package_refusal(&doc, protected);
+    }
+    if doc.save_refusal.is_some() {
+        doc.mode = EditMode::CopyOnly;
     }
     if doc.mode != EditMode::CopyOnly {
         doc.raw = docx_edit::raw_parts(&mut archive);
@@ -2398,6 +2403,9 @@ impl DocxView {
             DocCommand::ToggleList => self.toggle_list(window, cx),
             DocCommand::AddParagraph => self.add_paragraph(window, cx),
             DocCommand::RemoveParagraph => self.remove_paragraph(window, cx),
+            DocCommand::NextCell => self.step_cell(true, window, cx),
+            DocCommand::PreviousCell => self.step_cell(false, window, cx),
+            DocCommand::ClearCell => self.clear_cell(window, cx),
             DocCommand::OpenFind => self.open_find(window, cx),
             DocCommand::CloseFind => self.close_find(window, cx),
             DocCommand::FindNext => self.step_match(true, window, cx),
@@ -2812,6 +2820,43 @@ impl DocxView {
             .is_some_and(|doc| doc.mode != EditMode::CopyOnly)
     }
 
+    pub(crate) fn has_tables(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| doc.tables > 0)
+    }
+
+    /// Selects a neighbouring cell's text, ready to be typed over.
+    fn step_cell(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        match document_text::step_cell(self.draft.document(), range.start, forward) {
+            Some(cell) => {
+                self.save_status = None;
+                self.show_draft(cell, window, cx);
+            }
+            None => self.status("This document has no tables.", cx),
+        }
+    }
+
+    fn clear_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = None;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::clear_cell(doc, range.start);
+            let after = caret.unwrap_or(range.start);
+            Ok(after..after)
+        });
+        match caret {
+            Some(caret) => {
+                self.save_status = None;
+                self.show_draft(caret..caret, window, cx);
+            }
+            None => self.status("Place the caret inside a table cell first.", cx),
+        }
+    }
+
     /// The caret for a structural verb, refused with the document's own
     /// reason when it cannot be saved in place.
     fn structure_target(
@@ -2824,7 +2869,7 @@ impl DocxView {
             let refusal = self.doc.as_ref().and_then(|doc| doc.save_refusal.clone());
             self.status(
                 format!(
-                    "Paragraphs cannot be added or removed here. {}",
+                    "The structure cannot be edited here. {}",
                     refusal.unwrap_or_default()
                 ),
                 cx,
@@ -2964,7 +3009,8 @@ impl DocxView {
             return true;
         };
         (self.editing || !command.needs_edit_mode())
-            && (self.saves_in_place() || !command.is_structural())
+            && (self.saves_in_place() || !(command.is_structural() || command.is_cell()))
+            && (self.has_tables() || !command.is_cell())
     }
 
     /// The editor's focus while editing: where ⌘Z and typing belong.

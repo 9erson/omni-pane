@@ -411,6 +411,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cell_edits_rewrite_only_the_changed_run() {
+        let path = temp_docx("cells");
+        let before = write_body(
+            &path,
+            r#"<w:p><w:r><w:t>first</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblStyle w:val="Grid"/></w:tblPr><w:tblGrid><w:gridCol w:w="9"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:shd w:fill="EEEEEE"/></w:tcPr><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p><w:r><w:t>last</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let (doc, revision) = load_docx(&path).unwrap();
+        assert_eq!(doc.mode, EditMode::Styled);
+        let mut draft = doc.model.clone();
+        // "first\n\na\t\n\nlast"
+        replace_range(&mut draft, 9..9, "filled").unwrap();
+        replace_range(&mut draft, 7..8, "A").unwrap();
+        let (saved, revision) = save_docx_atomic(&path, revision, &doc, &draft).unwrap();
+        assert_eq!(saved.text, "first\n\nA\tfilled\n\nlast");
+        assert_eq!(
+            part_text(&path, DOCUMENT_XML_ENTRY),
+            before
+                .replace("<w:t>a</w:t>", r#"<w:t xml:space="preserve">A</w:t>"#)
+                .replace(
+                    "<w:tc><w:p/></w:tc>",
+                    r#"<w:tc><w:p><w:r><w:t xml:space="preserve">filled</w:t></w:r></w:p></w:tc>"#
+                )
+        );
+        // Paragraphs around a table still come and go.
+        let mut draft = saved.model.clone();
+        omni_core::document_text::remove_paragraphs(&mut draft, 0..0).unwrap();
+        let caret = omni_core::document_text::add_paragraph(&mut draft, 3);
+        replace_range(&mut draft, caret..caret, "after").unwrap();
+        let (saved, _) = save_docx_atomic(&path, revision, &saved, &draft).unwrap();
+        assert_eq!(saved.text, "A\tfilled\n\nafter\n\nlast");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn structural_edits_insert_and_remove_paragraphs_in_place() {
         use omni_core::document_text::{add_paragraph, remove_paragraphs};
         let path = temp_docx("structure");
@@ -477,10 +512,23 @@ pub(crate) mod tests {
         ] {
             assert_eq!(mode(&paragraph(extra)), EditMode::CopyOnly, "{extra}");
         }
+        let table = |properties: &str, content: &str| {
+            format!(
+                "<w:p/><w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{properties}{content}<w:p/></w:tc></w:tr></w:tbl><w:p/>"
+            )
+        };
         assert_eq!(
-            mode("<w:p/><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"),
-            EditMode::CopyOnly
+            mode(&table("<w:tcPr><w:tcW/></w:tcPr>", "")),
+            EditMode::Styled
         );
+        for (properties, content) in [
+            (r#"<w:tcPr><w:gridSpan w:val="2"/></w:tcPr>"#, ""),
+            ("<w:tcPr><w:vMerge/></w:tcPr>", ""),
+            ("<w:tcPr><w:cellIns/></w:tcPr>", ""),
+            ("", "<w:tbl/>"),
+        ] {
+            assert_eq!(mode(&table(properties, content)), EditMode::CopyOnly);
+        }
     }
 
     /// What each format's classifier says about the same kind of document.
@@ -528,6 +576,16 @@ pub(crate) mod tests {
                 "comments",
             ),
             (
+                r#"<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>"#,
+                r#"<table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell table:number-columns-spanned="2"><text:p/></table:table-cell></table:table-row></table:table>"#,
+                "merged table cells",
+            ),
+            (
+                "<w:tbl><w:tr><w:tc><w:tbl/><w:p/></w:tc></w:tr></w:tbl>",
+                r#"<table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell><table:table/></table:table-cell></table:table-row></table:table>"#,
+                "nested tables",
+            ),
+            (
                 "<w:p><w:unknown/></w:p>",
                 "<text:p><text:unknown/></text:p>",
                 "unsupported markup",
@@ -543,12 +601,12 @@ pub(crate) mod tests {
     #[test]
     fn refusals_list_every_feature_once_in_document_order() {
         let (docx, _) = verdicts(
-            r#"<w:p><w:hyperlink><w:r/></w:hyperlink><w:r><w:rPr><w:highlight/></w:rPr><w:drawing/></w:r><w:hyperlink/></w:p><w:tbl/>"#,
+            r#"<w:p><w:hyperlink><w:r/></w:hyperlink><w:r><w:rPr><w:highlight/></w:rPr><w:drawing/></w:r><w:hyperlink/></w:p><w:sdt/>"#,
             "<text:p/>",
         );
         assert_eq!(
             docx.unwrap(),
-            "Saving would drop tables; Saving would drop links; Saving would drop images; Saving would drop styles this editor cannot keep (<w:highlight>)."
+            "Saving would drop content controls; Saving would drop links; Saving would drop images; Saving would drop styles this editor cannot keep (<w:highlight>)."
         );
     }
 
@@ -702,5 +760,110 @@ pub(crate) mod tests {
             .is_err()
         );
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod random_edit_tests {
+    //! Random edit sessions over documents using every feature the writers
+    //! patch: each save must hold the whole draft and stay editable.
+    use super::tests::{temp_docx, write_body};
+    use super::*;
+    use crate::docx::load_doc;
+    use omni_core::document_draft::DocumentDraft;
+    use omni_core::document_text::*;
+
+    /// A small deterministic generator (xorshift).
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit.max(1) as u64) as usize
+        }
+    }
+
+    const DOCX_BODY: &str = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:jc w:val="center"/></w:pPr><w:r><w:t>Héad</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">plain </w:t></w:r><w:r><w:rPr><w:b/><w:sz w:val="30"/></w:rPr><w:t>bold</w:t></w:r><w:r><w:tab/><w:t>t</w:t><w:br/><w:t>b</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p><w:p/></w:tc><w:tc><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:t>c</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:color w:val="00FF00"/></w:rPr><w:t>last one</w:t></w:r></w:p>"#;
+    const ODT_BODY: &str = r#"<text:h text:outline-level="2">Héad</text:h><text:p>a <text:span>b <text:a xlink:href="https://example.net" xmlns:xlink="http://www.w3.org/1999/xlink">link</text:a></text:span><draw:frame xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><draw:image xlink:href="Pictures/x.png" xmlns:xlink="http://www.w3.org/1999/xlink"/></draw:frame> tail<text:tab/><text:line-break/><text:s text:c="3"/></text:p><text:list><text:list-item><text:p>one</text:p><text:list><text:list-item><text:p>deep</text:p></text:list-item><text:list-item><text:p>deeper</text:p></text:list-item></text:list></text:list-item><text:list-item><text:p>two</text:p><text:p>more</text:p></text:list-item></text:list><table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell><text:p>a</text:p><text:p/></table:table-cell><table:table-cell/></table:table-row></table:table><text:p/><text:p>end</text:p>"#;
+
+    fn edit(draft: &mut DocumentDraft, random: &mut Random) {
+        let text = draft.text().to_owned();
+        let boundary = |at: usize| text.floor_char_boundary(at.min(text.len()));
+        let from = boundary(random.below(text.len() + 1));
+        let to = boundary(from + random.below(9));
+        let range = from..to.max(from);
+        let words = ["x", " ", "  y ", "\n", "\n\n", "é&<", "p\n\nq\n\n", "", ""];
+        let word = words[random.below(words.len())];
+        let choice = random.below(12);
+        // Refused edits leave the draft alone, which is what they promise.
+        let _ = match choice {
+            0..=4 => {
+                let mut typed = text.clone();
+                typed.replace_range(range.clone(), word);
+                draft.sync(&typed, range.start + word.len())
+            }
+            5 => draft.edit(range.clone(), |doc| {
+                let caret = add_paragraph(doc, range.start);
+                Ok(caret..caret)
+            }),
+            6 => draft.edit(range.clone(), |doc| {
+                remove_paragraphs(doc, range.clone()).map(|caret| caret..caret)
+            }),
+            7 => {
+                draft.undo();
+                Ok(())
+            }
+            _ => draft.edit(range.clone(), |doc| {
+                match choice {
+                    8 => toggle_bold(doc, range.clone()),
+                    9 => toggle_strikethrough(doc, range.clone()),
+                    10 => drop(cycle_heading(doc, range.clone(), false)),
+                    _ => drop(toggle_list(doc, range.clone())),
+                }
+                Ok(range.clone())
+            }),
+        };
+        assert_eq!(draft.text(), plain_text(draft.document()));
+    }
+
+    #[test]
+    fn random_edit_sessions_always_save_faithfully() {
+        for seed in 1..=60_u64 {
+            for format in ["docx", "odt"] {
+                let path = temp_docx("random").with_extension(format);
+                if format == "odt" {
+                    crate::odt_edit::tests::build_odt(&path, ODT_BODY);
+                } else {
+                    write_body(&path, DOCX_BODY, &[]);
+                }
+                let (basis, mut revision) = load_doc(&path).unwrap();
+                assert_ne!(basis.mode, EditMode::CopyOnly);
+                let mut draft = DocumentDraft::new(basis.model.clone());
+                let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                for save in 0..3 {
+                    for _ in 0..12 {
+                        edit(&mut draft, &mut random);
+                    }
+                    let model = draft.document();
+                    let result = if format == "odt" {
+                        crate::odt_edit::save_odt_atomic(&path, revision, &basis.raw, model)
+                            .map(|(_, revision)| revision)
+                    } else {
+                        save_docx_atomic(&path, revision, &basis, model)
+                            .map(|(_, revision)| revision)
+                            .map_err(|err| err.to_string())
+                    };
+                    revision = result.unwrap_or_else(|err| {
+                        panic!("{format} seed {seed} save {save}: {err}\n{model:#?}")
+                    });
+                    let reopened = load_doc(&path).unwrap().0;
+                    assert!(preserves(model, &reopened.model));
+                    assert_ne!(reopened.mode, EditMode::CopyOnly);
+                }
+                fs::remove_file(path).unwrap();
+            }
+        }
     }
 }

@@ -43,6 +43,9 @@ pub enum ToolbarAction {
     WordFind,
     WordAddParagraph,
     WordRemoveParagraph,
+    WordNextCell,
+    WordPreviousCell,
+    WordClearCell,
     /// Toggle spreadsheet view/edit.
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
@@ -180,13 +183,16 @@ impl TabToolbar {
 
     /// Appends the structural document verbs to an Edit toolbar. Callers
     /// pass only documents whose classifier admits a save.
-    pub fn document_structure(mut self) -> Self {
+    pub fn document_structure(mut self, tables: bool) -> Self {
         if self
             .left
             .iter()
             .any(|b| b.action == ToolbarAction::WordBold)
         {
             self.left.extend(STRUCTURE_BUTTONS);
+            if tables {
+                self.left.extend(CELL_BUTTONS);
+            }
         }
         self
     }
@@ -359,6 +365,20 @@ const STRUCTURE_BUTTONS: [ToolbarButton; 2] = [
         "Remove ¶",
         ToolbarAction::WordRemoveParagraph,
         "Remove Paragraph",
+    ),
+];
+
+const CELL_BUTTONS: [ToolbarButton; 3] = [
+    document_button("Next Cell", ToolbarAction::WordNextCell, "Next Table Cell"),
+    document_button(
+        "Previous Cell",
+        ToolbarAction::WordPreviousCell,
+        "Previous Table Cell",
+    ),
+    document_button(
+        "Clear Cell",
+        ToolbarAction::WordClearCell,
+        "Clear Table Cell",
     ),
 ];
 

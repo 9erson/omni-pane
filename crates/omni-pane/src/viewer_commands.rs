@@ -282,12 +282,23 @@ pub(crate) enum DocCommand {
     AddParagraph,
     /// Remove the paragraphs the selection touches (#552).
     RemoveParagraph,
+    /// Select the text of the next or previous table cell (#555).
+    NextCell,
+    PreviousCell,
+    /// Empty the current table cell.
+    ClearCell,
 }
 
 impl DocCommand {
     /// Structural verbs, offered only when the document can be saved.
     pub(crate) const fn is_structural(self) -> bool {
         matches!(self, Self::AddParagraph | Self::RemoveParagraph)
+    }
+
+    /// Table cell verbs, offered only when the document can be saved and has
+    /// a table.
+    pub(crate) const fn is_cell(self) -> bool {
+        matches!(self, Self::NextCell | Self::PreviousCell | Self::ClearCell)
     }
 
     /// Verbs that act on the draft and only exist in Edit mode.
@@ -309,7 +320,10 @@ impl DocCommand {
             | Self::ReplaceMatch
             | Self::ReplaceAll
             | Self::AddParagraph
-            | Self::RemoveParagraph => true,
+            | Self::RemoveParagraph
+            | Self::NextCell
+            | Self::PreviousCell
+            | Self::ClearCell => true,
             Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomBy(_)

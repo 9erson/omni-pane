@@ -799,6 +799,13 @@ fn replace_entry_range(
         (last, to) = (last + 1, 0);
     }
     let (first_block, last_block) = (owners[first], owners[last]);
+    if first == last
+        && from <= first_len
+        && let Block::Table { rows, .. } = &mut doc.blocks[first_block]
+    {
+        let row = first - owners.partition_point(|owner| *owner < first_block);
+        return replace_cell_range(&mut rows[row], from..to, text);
+    }
     let paragraphs = |doc: &Document| {
         doc.blocks[first_block..=last_block]
             .iter()
@@ -851,7 +858,11 @@ fn replace_entry_range(
     let whole: String = runs.iter().map(Run::as_text).collect();
     let mut pieces = Vec::new();
     let mut done = 0;
-    let mut search = kept.saturating_sub(1);
+    let mut search = if kept > 0 && whole.as_bytes()[kept - 1] == b'\n' {
+        kept - 1
+    } else {
+        kept
+    };
     while let Some(at) = whole[search..].find(SEPARATOR).map(|at| at + search) {
         if at >= kept + middle.len() {
             break;
@@ -949,7 +960,96 @@ fn continuation(shell: &Block, runs: Vec<Run>) -> Block {
 }
 
 const TABLE_REFUSAL: &str =
-    "table text cannot be edited in this version. Revert changes inside tables and retry.";
+    "tables keep their rows and columns. Undo the change across cells and retry.";
+
+/// Replaces a byte range of one flattened table row. The range must stay
+/// inside one paragraph of one cell, and the text cannot open new cells.
+fn replace_cell_range(
+    row: &mut [Cell],
+    range: std::ops::Range<usize>,
+    text: &str,
+) -> Result<(), String> {
+    if text.contains('\t') {
+        return Err("a tab cannot be typed inside a table cell. Undo it and retry.".into());
+    }
+    let mut start = 0;
+    for cell in row {
+        if cell.paragraphs.is_empty() && start == range.start && range.is_empty() {
+            cell.paragraphs.push(Paragraph::default());
+        }
+        let mut end = start;
+        for (index, paragraph) in cell.paragraphs.iter_mut().enumerate() {
+            let from = if index == 0 { start } else { end + 1 };
+            end = from + paragraph_text(paragraph).len();
+            if from <= range.start && range.end <= end {
+                splice_runs(
+                    &mut paragraph.runs,
+                    range.start - from..range.end - from,
+                    text,
+                );
+                return Ok(());
+            }
+        }
+        start = end + 1;
+    }
+    Err(TABLE_REFUSAL.into())
+}
+
+/// Byte range of every table cell's text, in reading order.
+pub fn cell_ranges(doc: &Document) -> Vec<std::ops::Range<usize>> {
+    let mut starts = entry_spans(doc).into_iter().map(|(start, _)| start);
+    let mut out = Vec::new();
+    for block in &doc.blocks {
+        let Block::Table { rows, .. } = block else {
+            starts.by_ref().take(block.entry_count()).for_each(drop);
+            continue;
+        };
+        for (row, mut start) in rows.iter().zip(starts.by_ref()) {
+            for cell in row {
+                let end = start + cell_text(cell).len();
+                out.push(start..end);
+                start = end + 1;
+            }
+        }
+    }
+    out
+}
+
+/// The cell after or before `offset`, wrapping around the document.
+pub fn step_cell(doc: &Document, offset: usize, forward: bool) -> Option<std::ops::Range<usize>> {
+    let cells = cell_ranges(doc);
+    let next = if forward {
+        // An offset inside a cell steps past it.
+        let after = cells.partition_point(|cell| cell.start <= offset);
+        cells.get(after).or(cells.first())
+    } else {
+        let before = cells.partition_point(|cell| cell.end < offset);
+        before.checked_sub(1).map(|at| &cells[at]).or(cells.last())
+    };
+    next.cloned()
+}
+
+/// Empties the cell at `offset`, keeping its paragraphs and the table's
+/// structure. Returns the caret offset, or `None` outside any table.
+pub fn clear_cell(doc: &mut Document, offset: usize) -> Option<usize> {
+    let index = cell_ranges(doc)
+        .iter()
+        .position(|cell| (cell.start..=cell.end).contains(&offset))?;
+    let cell = doc
+        .blocks
+        .iter_mut()
+        .filter_map(|block| match block {
+            Block::Table { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .flatten()
+        .flatten()
+        .nth(index)?;
+    for paragraph in &mut cell.paragraphs {
+        paragraph.runs.clear();
+    }
+    cell_ranges(doc).get(index).map(|cell| cell.start)
+}
 
 /// Adds an empty paragraph after the block at `offset`, continuing a list
 /// it stands in. Returns the caret offset inside the new paragraph.
@@ -1809,6 +1909,7 @@ mod tests {
         let before = doc.clone();
         assert!(replace_range(&mut doc, 0..5, "").is_err());
         assert!(replace_range(&mut doc, 4..6, "").is_err());
+        assert!(replace_range(&mut doc, 4..6, "x").is_err());
         assert_eq!(doc, before);
     }
 
@@ -1856,5 +1957,88 @@ mod tests {
                 .unwrap_err()
                 .contains("image")
         );
+    }
+
+    #[test]
+    fn cell_text_edits_leave_the_table_structure_alone() {
+        let table = |rows: Vec<Vec<Cell>>| Block::Table {
+            rows,
+            source: Source::default(),
+        };
+        let original = || {
+            vec![
+                item("before"),
+                table(vec![
+                    vec![cell(&["a", "b"]), Cell::default(), cell(&["c"])],
+                    vec![cell(&["d"])],
+                ]),
+                item("after"),
+            ]
+        };
+        // Row one flattens to "a\nb\t\tc" from offset 8.
+        assert_eq!(
+            plain_text(&Document { blocks: original() }),
+            "before\n\na\nb\t\tc\n\nd\n\nafter"
+        );
+        let edit = |range, text: &str| edited(original(), range, text)[1].clone();
+        assert_eq!(
+            edit(10..11, "B!"),
+            table(vec![
+                vec![cell(&["a", "B!"]), Cell::default(), cell(&["c"])],
+                vec![cell(&["d"])],
+            ])
+        );
+        // An empty cell takes text, and the last cell of a row its end.
+        assert_eq!(
+            edit(12..12, "new"),
+            table(vec![
+                vec![cell(&["a", "b"]), cell(&["new"]), cell(&["c"])],
+                vec![cell(&["d"])],
+            ])
+        );
+        assert_eq!(
+            edit(16..17, "D"),
+            table(vec![
+                vec![cell(&["a", "b"]), Cell::default(), cell(&["c"])],
+                vec![cell(&["D"])],
+            ])
+        );
+        for (range, text) in [
+            (9..10, ""),    // between a cell's paragraphs
+            (11..12, ""),   // between cells
+            (10..14, "x"),  // across cells
+            (14..16, ""),   // between rows
+            (8..8, "a\tb"), // a new column
+        ] {
+            let mut doc = Document { blocks: original() };
+            assert!(
+                replace_range(&mut doc, range.clone(), text).is_err(),
+                "{range:?}"
+            );
+            assert_eq!(doc.blocks, original());
+        }
+    }
+
+    #[test]
+    fn cells_step_in_reading_order_and_clear() {
+        let mut doc = Document {
+            blocks: vec![
+                item("x"),
+                Block::Table {
+                    rows: vec![vec![cell(&["a", "b"]), cell(&["c"])], vec![cell(&[""])]],
+                    source: Source::default(),
+                },
+            ],
+        };
+        assert_eq!(cell_ranges(&doc), [3..6, 7..8, 10..10]);
+        assert_eq!(step_cell(&doc, 0, true), Some(3..6));
+        assert_eq!(step_cell(&doc, 4, true), Some(7..8));
+        assert_eq!(step_cell(&doc, 10, true), Some(3..6), "wraps");
+        assert_eq!(step_cell(&doc, 7, false), Some(3..6));
+        assert_eq!(step_cell(&doc, 3, false), Some(10..10), "wraps");
+        assert_eq!(clear_cell(&mut doc, 0), None);
+        assert_eq!(clear_cell(&mut doc, 5), Some(3));
+        assert_eq!(plain_text(&doc), "x\n\n\n\tc\n\n");
+        assert_eq!(step_cell(&Document::default(), 0, true), None);
     }
 }

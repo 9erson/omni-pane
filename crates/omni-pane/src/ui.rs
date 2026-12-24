@@ -1626,7 +1626,7 @@ impl Workspace {
         if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab)
             && view.read(cx).saves_in_place()
         {
-            toolbar = toolbar.document_structure();
+            toolbar = toolbar.document_structure(view.read(cx).has_tables());
         }
         (!toolbar.is_empty()).then_some(toolbar)
     }

@@ -329,9 +329,15 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
     assert!(verbs.iter().all(|verb| !rows.contains(verb)));
 
     f.run(cx, DocCommand::ToggleEdit);
-    assert_eq!(live(cx), verbs, "the menu offers every row");
+    // Everything but the cell verbs, which wait for a table.
+    let expected: Vec<Command> = verbs
+        .iter()
+        .copied()
+        .filter(|verb| !matches!(verb, Command::Viewer(ViewerCommand::Doc(verb)) if verb.is_cell()))
+        .collect();
+    assert_eq!(live(cx), expected, "the menu offers every row");
     let rows = f.palette(cx);
-    assert!(verbs.iter().all(|verb| rows.contains(verb)));
+    assert!(expected.iter().all(|verb| rows.contains(verb)));
     let buttons = toolbar(cx);
     assert_eq!(buttons[0].0, Command::Save);
     for (command, tooltip) in &buttons[1..] {
@@ -751,4 +757,88 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
     assert!(f.status(cx).contains("Save Simplified Copy"));
     assert!(f.dirty(cx), "the close prompt still protects the draft");
     assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+}
+
+#[gpui::test]
+fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("table.{format}"), |path| {
+            if format == "odt" {
+                crate::odt_edit::tests::build_odt(
+                    path,
+                    r#"<text:p>x</text:p><table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>"#,
+                );
+            } else {
+                crate::docx_edit::tests::write_body(
+                    path,
+                    "<w:p><w:r><w:t>x</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+                    &[],
+                );
+            }
+        });
+        f.run(cx, DocCommand::ToggleEdit);
+        // The cell verbs show up everywhere at once.
+        let rows = f.palette(cx);
+        let view = f.view(cx);
+        let toolbar = cx.update(|cx| {
+            let workspace = f.workspace.read(cx);
+            workspace
+                .tab_toolbar_descriptor(workspace.state.current(), cx)
+                .unwrap()
+        });
+        for verb in [
+            DocCommand::NextCell,
+            DocCommand::PreviousCell,
+            DocCommand::ClearCell,
+        ] {
+            assert!(rows.contains(&doc(verb)));
+            assert!(cx.update(|cx| view.read(cx).row_is_live(&doc(verb))));
+            let button = toolbar
+                .left_buttons()
+                .iter()
+                .find(|button| TabView::toolbar_command(button.action) == doc(verb))
+                .expect("a toolbar button");
+            assert_eq!(
+                crate::command_registry::palette_label(&doc(verb)),
+                Some(button.tooltip)
+            );
+        }
+
+        // Step to a cell and type over it.
+        f.select(cx, 0..0);
+        f.run(cx, DocCommand::NextCell);
+        assert_eq!(f.selected(cx), 3..4);
+        f.key(cx, "z");
+        f.run(cx, DocCommand::NextCell);
+        f.run(cx, DocCommand::ClearCell);
+        assert_eq!(f.text(cx), "x\n\nz\t");
+        assert!(f.dirty(cx));
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved", "{format}");
+        assert_eq!(
+            omni_core::document_text::plain_text(&f.on_disk()),
+            "x\n\nz\t"
+        );
+        f.run(cx, DocCommand::Undo);
+        f.run(cx, DocCommand::Undo);
+        assert_eq!(f.text(cx), "x\n\na\tb");
+
+        // Joining two cells is refused, blocks saving, and undoes cleanly.
+        let bytes = std::fs::read(&f.path).unwrap();
+        f.select(cx, 5..5);
+        f.key(cx, "backspace");
+        assert_eq!(f.text(cx), "x\n\nab");
+        f.command(cx, Command::Save);
+        assert!(
+            f.status(cx).contains("rows and columns"),
+            "{}",
+            f.status(cx)
+        );
+        assert!(f.dirty(cx));
+        assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+        f.key(cx, "cmd-z");
+        assert_eq!(f.text(cx), "x\n\na\tb");
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved");
+    }
 }

@@ -3,15 +3,13 @@
 //! attributes keep their exact bytes, and only changed paragraphs get new
 //! inline content, still wrapped in the spans and links they came from.
 
-use crate::document_text::{
-    Block, Document, ListKind, ListMark, Run, RunStyle, color_hex, text_change,
-};
+use crate::document_text::{Block, Cell, Document, ListKind, ListMark, Run, RunStyle, color_hex};
 use crate::odt::{
     FrameOffsets, NS_DRAW, NS_FO, NS_OFFICE, NS_STYLE, NS_TABLE, NS_TEXT, NS_XLINK, Styles,
     parse_with_frames, styles_of,
 };
 use crate::xml_tree::{NodeId, XmlTree, escape};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 
 const BULLET_STYLE: &str = "OmniBulletList";
@@ -212,12 +210,8 @@ impl Patch<'_> {
                 let before = before.context("Unknown paragraph")?;
                 kept.insert(node);
                 match block {
-                    Block::Table { .. } => {
-                        ensure!(
-                            before == block,
-                            "Table text cannot be edited in this version"
-                        );
-                    }
+                    Block::Table { .. } if before == block => {}
+                    Block::Table { rows, .. } => self.table(node, before, rows)?,
                     _ => {
                         let wanted = frames.remove(&index).unwrap_or_default();
                         self.paragraph(node, before, block, &wanted, &markup)?;
@@ -243,6 +237,55 @@ impl Patch<'_> {
         Ok(())
     }
 
+    /// Rewrites the changed cell paragraphs of a table in place.
+    fn table(&mut self, node: NodeId, before: &Block, rows: &[Vec<Cell>]) -> Result<()> {
+        let Block::Table { rows: old, .. } = before else {
+            bail!("Tables cannot be added");
+        };
+        let row_nodes: Vec<NodeId> = self
+            .tree
+            .descendants(node)
+            .into_iter()
+            .filter(|id| self.tree.is(*id, NS_TABLE, "table-row"))
+            .collect();
+        ensure!(
+            rows.len() == old.len() && rows.len() == row_nodes.len(),
+            "Table rows cannot change"
+        );
+        for ((row, old), row_node) in rows.iter().zip(old).zip(row_nodes) {
+            let cells: Vec<NodeId> = self
+                .tree
+                .elements(row_node)
+                .filter(|id| self.tree.is(*id, NS_TABLE, "table-cell"))
+                .collect();
+            ensure!(
+                row.len() == old.len() && row.len() == cells.len(),
+                "Table columns cannot change"
+            );
+            for ((cell, old), cell_node) in row.iter().zip(old).zip(cells) {
+                if old.paragraphs.is_empty() {
+                    // An empty cell gets the paragraph its new text needs.
+                    for paragraph in &cell.paragraphs {
+                        let node = self.add_child(cell_node, "<text:p></text:p>")?;
+                        self.write_runs(node, &paragraph.runs, Vec::new())?;
+                    }
+                    continue;
+                }
+                ensure!(
+                    cell.paragraphs.len() == old.paragraphs.len(),
+                    "Table cells cannot change their paragraphs"
+                );
+                for (paragraph, old) in cell.paragraphs.iter().zip(&old.paragraphs) {
+                    if paragraph != old {
+                        let node = old.source.index().context("Unknown table cell")?;
+                        self.write_runs(node, &paragraph.runs, Vec::new())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The paragraph an image is anchored in; `None` directly in the body.
     fn anchor(&self, frame: NodeId) -> Option<NodeId> {
         let mut at = self.tree.parent(frame);
@@ -260,12 +303,18 @@ impl Patch<'_> {
     fn new_paragraph(&mut self, origin: Option<(NodeId, &Block)>, block: &Block) -> Result<NodeId> {
         let origin = origin.filter(|(_, before)| before.runs().is_some());
         let (node, level) = match origin {
-            Some((node, before)) => {
+            Some((node, _)) => {
                 let copy = self.tree.copy_shallow(node);
                 for name in ["xml:id", "text:id", "text:start-value"] {
                     self.tree.remove_attr(copy, name);
                 }
-                (copy, level_of(before))
+                let current = self.tree.is(copy, NS_TEXT, "h").then(|| {
+                    self.tree
+                        .attr(copy, "text:outline-level")
+                        .and_then(|level| level.parse::<u8>().ok())
+                        .unwrap_or(1)
+                });
+                (copy, current)
             }
             None => (self.tree.fragment_one("<text:p></text:p>")?, None),
         };

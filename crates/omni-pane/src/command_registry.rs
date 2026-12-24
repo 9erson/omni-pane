@@ -934,6 +934,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::EditableDocument,
     ),
     spec(
+        "Next Table Cell",
+        doc(DocCommand::NextCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Previous Table Cell",
+        doc(DocCommand::PreviousCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Clear Table Cell",
+        doc(DocCommand::ClearCell),
+        CommandScope::EditableDocument,
+    ),
+    spec(
         "Find and Replace in Document…",
         doc(DocCommand::OpenFind),
         CommandScope::EditableDocument,
@@ -1454,6 +1469,9 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     doc(DocCommand::ReplaceAll),
     doc(DocCommand::AddParagraph),
     doc(DocCommand::RemoveParagraph),
+    doc(DocCommand::NextCell),
+    doc(DocCommand::PreviousCell),
+    doc(DocCommand::ClearCell),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.

@@ -531,6 +531,9 @@ impl<'a> BodyParser<'a> {
     }
 
     fn table_row(&mut self, row: &roxmltree::Node) -> Vec<Cell> {
+        if is_repeated(row) {
+            self.omits("repeated table cells");
+        }
         let mut cells = Vec::new();
         for node in row.children().filter(|node| node.is_element()) {
             if node.has_tag_name((NS_TABLE, "covered-table-cell")) {
@@ -546,6 +549,9 @@ impl<'a> BodyParser<'a> {
                     });
                 if spans {
                     self.omits("merged table cells");
+                }
+                if is_repeated(&node) {
+                    self.omits("repeated table cells");
                 }
                 let mut paragraphs = Vec::new();
                 for child in node.children().filter(|child| child.is_element()) {
@@ -694,6 +700,15 @@ fn push_text(runs: &mut Vec<Run>, text: String, style: &RunStyle) {
             style: style.clone(),
         });
     }
+}
+
+/// Whether one row or cell element stands for several; the model reads it
+/// once, so an edit would reach all of them.
+fn is_repeated(node: &roxmltree::Node) -> bool {
+    ["number-columns-repeated", "number-rows-repeated"]
+        .iter()
+        .filter_map(|name| node.attribute((NS_TABLE, *name)))
+        .any(|count| count.trim() != "1")
 }
 
 /// Collapses XML white space the way OpenDocument consumers do: any run of
@@ -1721,5 +1736,28 @@ mod tests {
         assert_eq!(moved.style().size, Some(2000));
         assert_eq!(moved.style().color, Some([0, 0, 255]));
         assert_eq!(moved.style().align, None);
+    }
+
+    #[test]
+    fn cell_edits_rewrite_only_the_changed_cell() {
+        let body = r#"<table:table table:style-name="T"><table:table-column table:style-name="C"/><table:table-header-rows><table:table-row><table:table-cell table:style-name="H"><text:p text:style-name="P">head</text:p></table:table-cell><table:table-cell/></table:table-row></table:table-header-rows><table:table-row><table:table-cell><text:p>a</text:p><text:p>b</text:p></table:table-cell><table:table-cell><text:p>c</text:p></table:table-cell></table:table-row></table:table>"#;
+        let (before, xml, model) = edit_and_save("cells", body, "", |model| {
+            // "head\t\n\na\nb\tc"
+            crate::document_text::replace_range(model, 9..10, "B").unwrap();
+            crate::document_text::replace_range(model, 5..5, "filled").unwrap();
+        });
+        assert_eq!(plain_text(&model), "head\tfilled\n\na\nB\tc");
+        assert_eq!(
+            xml,
+            before
+                .replace("<text:p>b</text:p>", "<text:p>B</text:p>")
+                .replace(
+                    "<table:table-cell/>",
+                    "<table:table-cell><text:p>filled</text:p></table:table-cell>"
+                )
+        );
+        let repeated = r#"<table:table><table:table-row><table:table-cell table:number-columns-repeated="2"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"#;
+        let doc = read_odt(&fixture(repeated, &[])).unwrap();
+        assert_eq!(doc.omissions, ["repeated table cells"]);
     }
 }
