@@ -1037,6 +1037,22 @@ fn epub_reading_surface_seam_rejects_non_epub_archives() -> Result<()> {
 }
 
 #[test]
+fn epub_export_plan_requires_readable_text_in_the_requested_scope() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path)?;
+    let order = [
+        ("Missing".into(), "OEBPS/missing.xhtml".into()),
+        ("Readable".into(), "OEBPS/ch1.xhtml".into()),
+    ];
+    assert!(validate_epub_export_plan(&path, &[], None).is_err());
+    assert!(validate_epub_export_plan(&path, &order, Some(0)).is_err());
+    validate_epub_export_plan(&path, &order, None)?;
+    validate_epub_export_plan(&path, &order, Some(1))?;
+    Ok(())
+}
+
+#[test]
 fn epub_exports_whole_book_to_pdf_in_reading_order() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("handbook.epub");
@@ -1100,12 +1116,9 @@ fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
     zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
     zip.finish()?;
 
-    let err = export_book_pdf(
-        &path,
-        &[("Only".to_string(), "OEBPS/ch1.xhtml".to_string())],
-        &Arc::default(),
-    )
-    .unwrap_err();
+    let order = [("Only".to_string(), "OEBPS/ch1.xhtml".to_string())];
+    assert!(validate_epub_export_plan(&path, &order, None).is_err());
+    let err = export_book_pdf(&path, &order, &Arc::default()).unwrap_err();
     assert!(err.to_string().to_lowercase().contains("readable chapters"));
     Ok(())
 }

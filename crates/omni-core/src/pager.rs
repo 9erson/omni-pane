@@ -25,6 +25,33 @@ pub fn epub_chapter_content(
     archive::epub_chapter_content(path, member, cancelled)
 }
 
+/// Check the requested scope before asking for a destination. Extraction
+/// rejects blank bodies. Stop at the first readable member, preserving the
+/// original order so conversion can report skipped chapters.
+pub fn validate_epub_export_plan(
+    path: &Path,
+    order: &[(String, String)],
+    chapter: Option<usize>,
+) -> Result<()> {
+    let scope = match chapter {
+        Some(index) => order.get(index..=index).unwrap_or_default(),
+        None => order,
+    };
+    let cancelled = AtomicBool::new(false);
+    ensure!(
+        scope.iter().any(|(_, member)| matches!(
+            epub_chapter_content(path, member, &cancelled),
+            Ok(ChapterContent::Available { .. })
+        )),
+        if chapter.is_some() {
+            "No readable text in this chapter — nothing to export"
+        } else {
+            "No readable chapters in this book — nothing to export"
+        }
+    );
+    Ok(())
+}
+
 /// Export the whole EPUB book at `path` as a bounded PDF (#384). `order` is
 /// the reading surface's resolved chapter plan in reading order as
 /// `(title, member)` pairs; members that are missing or unextractable count

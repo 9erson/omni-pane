@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
-use crate::viewer_commands::{EpubCommand, ViewerCommand};
+use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -129,8 +129,6 @@ fn export_plan_mirrors_the_resolved_chapter_list(cx: &mut TestAppContext) {
     let (window, workspace) = workspace_on(cx, "epub-export", |path| write_epub(path));
     cx.run_until_parked();
 
-    // Toolbar/keyboard/palette dispatch is a safe no-op in headless tests
-    // (the save panel cannot open); routing is what these tests pin.
     window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -144,6 +142,7 @@ fn export_plan_mirrors_the_resolved_chapter_list(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
 
+    assert!(cx.did_prompt_for_new_path());
     // The plan the export consumes: every readable chapter in reading
     // order, carrying its archive member path.
     assert_eq!(
@@ -200,12 +199,7 @@ fn export_command_is_a_noop_without_a_reader(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn blank_chapter_book_dispatches_export_but_the_seam_refuses(cx: &mut TestAppContext) {
-    // An EPUB whose spine has no readable chapters: the plan still carries
-    // the (navigable) blank chapter, the command dispatches safely, and the
-    // omni-core seam refuses with a clear error before any file is written
-    // (pinned by `export_refuses_zero_readable_chapters` in omni-core and
-    // the refusal summary below).
+fn blank_epub_refuses_export_before_prompting_for_a_path(cx: &mut TestAppContext) {
     let (window, workspace) = workspace_on(cx, "epub-export-empty", |path| {
         use std::io::Write as _;
         use zip::{ZipWriter, write::SimpleFileOptions};
@@ -243,28 +237,28 @@ fn blank_chapter_book_dispatches_export_but_the_seam_refuses(cx: &mut TestAppCon
     });
     cx.run_until_parked();
 
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(
-                    Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
-                    window,
-                    cx,
-                );
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
-    // The blank chapter is navigable, so it stays in the plan; the refusal
-    // itself happens inside the export seam.
+    // A navigable chapter with a title is insufficient for export.
     assert_eq!(
         export_plan(&workspace, cx),
         Some(vec![("ch1".to_owned(), "OEBPS/ch1.xhtml".to_owned())])
     );
-    let err =
-        omni_core::epub_pdf::export_epub_pdf(&[omni_core::epub_pdf::EpubChapter::new("ch1", "")])
-            .unwrap_err();
-    assert!(err.to_string().to_lowercase().contains("readable chapters"));
+    for command in [
+        EpubCommand::ExportPdf,
+        EpubCommand::ExportText(EpubExportScope::Book),
+        EpubCommand::ExportMarkdown(EpubExportScope::Book),
+        EpubCommand::ExportText(EpubExportScope::Chapter),
+        EpubCommand::ExportMarkdown(EpubExportScope::Chapter),
+    ] {
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.run(Command::Viewer(ViewerCommand::Epub(command)), window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_new_path());
+    }
 }
 
 #[test]

@@ -528,15 +528,13 @@ impl EpubView {
     /// carries the page, skipped-chapter, replacement and truncation counts;
     /// a book with zero readable chapters refuses and writes no file.
     fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plan) = self.epub_export_plan() else {
-            return;
-        };
         let path = self.shell.watch.path().to_owned();
         let suggested = format!("{}.pdf", file_stem(&path));
         self.export_file(
             suggested,
-            move |dest| {
-                let export = pager::export_book_pdf(&path, &plan, &AtomicBool::new(false))?;
+            None,
+            move |dest, plan| {
+                let export = pager::export_book_pdf(&path, plan, &AtomicBool::new(false))?;
                 omni_core::export::write_copy(&dest, &export.bytes)?;
                 Ok(omni_core::epub_pdf::export_summary(&export))
             },
@@ -554,9 +552,6 @@ impl EpubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(plan) = self.epub_export_plan() else {
-            return;
-        };
         let Some(reader) = &self.reader else {
             return;
         };
@@ -576,13 +571,14 @@ impl EpubView {
         };
         self.export_file(
             suggested,
-            move |dest| {
+            chapter,
+            move |dest, plan| {
                 let cancelled = AtomicBool::new(false);
                 let export = match chapter {
                     Some(index) => {
-                        pager::export_chapter_text(&path, index, &plan, format, &cancelled)?
+                        pager::export_chapter_text(&path, index, plan, format, &cancelled)?
                     }
-                    None => pager::export_book_text(&path, &plan, format, &cancelled)?,
+                    None => pager::export_book_text(&path, plan, format, &cancelled)?,
                 };
                 omni_core::export::write_copy(&dest, &export.bytes)?;
                 Ok(pager::text_export_summary(&export))
@@ -592,35 +588,50 @@ impl EpubView {
         );
     }
 
-    /// The save-dialog + no-clobber + background-write flow shared by every
-    /// EPUB export: the native save panel opens first, then `convert` runs on
-    /// the background executor with the chosen path and produces the
-    /// completion summary; only a successful conversion writes anything,
-    /// through the never-overwrite [`omni_core::export::write_copy`]. The
-    /// summary toasts on the workspace, so it survives a closed tab.
+    /// Validate off the UI thread before opening the save panel. Conversion
+    /// still runs after confirmation and uses the same reading order.
     fn export_file(
         &mut self,
         suggested: String,
-        convert: impl FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+        chapter: Option<usize>,
+        convert: impl FnOnce(PathBuf, &[(String, String)]) -> anyhow::Result<String> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let directory = self
-            .shell
-            .watch
-            .path()
-            .parent()
-            .map_or_else(crate::home, |parent| parent.to_owned());
-        let answer = cx.prompt_for_new_path(&directory, Some(suggested.as_str()));
+        let Some(plan) = self.epub_export_plan() else {
+            return;
+        };
+        let source = self.shell.watch.path().to_owned();
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(dest))) = answer.await else {
-                return;
-            };
-            let result = cx
+        cx.spawn_in(window, async move |weak, cx| {
+            let validation = cx
                 .background_executor()
-                .spawn(async move { convert(dest) })
+                .spawn(async move {
+                    pager::validate_epub_export_plan(&source, &plan, chapter).map(|_| plan)
+                })
                 .await;
+            let result = match validation {
+                Err(error) => Err(error),
+                Ok(plan) => {
+                    let Ok(answer) = weak.update(cx, |this, cx| {
+                        let directory = this
+                            .shell
+                            .watch
+                            .path()
+                            .parent()
+                            .map_or_else(crate::home, Path::to_owned);
+                        cx.prompt_for_new_path(&directory, Some(&suggested))
+                    }) else {
+                        return;
+                    };
+                    let Ok(Ok(Some(dest))) = answer.await else {
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move { convert(dest, &plan) })
+                        .await
+                }
+            };
             let _ = workspace.update(cx, |workspace, cx| {
                 let message = match result {
                     Ok(summary) => summary,
