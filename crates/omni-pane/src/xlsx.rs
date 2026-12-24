@@ -1709,6 +1709,8 @@ impl SheetView {
             move |this, _cx, result| {
                 let status = match result {
                     Ok(outcome) => {
+                        // This save is the baseline for the next one.
+                        this.loaded_stamp = Some(outcome.stamp);
                         this.shell.load.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())

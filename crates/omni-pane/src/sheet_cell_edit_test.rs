@@ -458,3 +458,38 @@ fn xlsx_bytes() -> Vec<u8> {
     sheet.write(2, 0, "Tail").unwrap();
     book.save_to_buffer().unwrap()
 }
+
+/// Type `key` over the selected cell, commit, then save through the view's
+/// own entry (the one ⌘S, the toolbar and the close prompt all reach).
+async fn edit_and_save(
+    cx: &mut TestAppContext,
+    window: &RootHandle,
+    workspace: &Entity<Workspace>,
+    key: &str,
+) -> Result<(), String> {
+    type_key(cx, window, key);
+    type_key(cx, window, "enter");
+    let sheet = sheet_view(cx, workspace);
+    let save = cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.save_edits(cx)));
+    save.await
+}
+
+/// Each successful save is the next save's conflict baseline: consecutive
+/// saves of one open sheet must not mistake their own write for an external
+/// change.
+#[gpui::test]
+async fn consecutive_saves_of_one_sheet_all_publish(cx: &mut TestAppContext) {
+    let (window, path, workspace) = workspace_window(cx, "twice.csv", b"Name,Qty\nWidget,4\n");
+    run(
+        cx,
+        &window,
+        &workspace,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+    );
+    focus_and_select(cx, &window, &workspace, 0, 1);
+
+    assert_eq!(edit_and_save(cx, &window, &workspace, "a").await, Ok(()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"Name,a\nWidget,4\n");
+    assert_eq!(edit_and_save(cx, &window, &workspace, "b").await, Ok(()));
+    assert_eq!(std::fs::read(&path).unwrap(), b"Name,a\nWidget,b\n");
+}
