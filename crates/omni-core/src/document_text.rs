@@ -715,6 +715,31 @@ pub fn text_change<'a>(
     Some((prefix..old.len() - suffix, &new[prefix..new.len() - suffix]))
 }
 
+/// Save-honesty verdict for one document: editable when a save keeps every
+/// feature, otherwise a refusal naming what would be lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveVerdict {
+    Editable,
+    CopyOnly { reason: String },
+}
+
+impl SaveVerdict {
+    /// Any feature a save cannot keep refuses the document.
+    pub fn from_omissions(omissions: &[String]) -> Self {
+        if omissions.is_empty() {
+            return Self::Editable;
+        }
+        let reason = omissions
+            .iter()
+            .map(|label| format!("Saving would drop {label}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Self::CopyOnly {
+            reason: format!("{reason}."),
+        }
+    }
+}
+
 /// Whether a saved document still holds everything the draft did: the same
 /// blocks, and for every character the same text, flags and link. Run
 /// boundaries may differ, because formats split and join runs freely.

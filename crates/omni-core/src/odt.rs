@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use crate::document_text::SaveVerdict;
 use crate::document_text::{
     Block, Cell, Document, ListKind, ListMark, Paragraph, Run, RunStyle, Source, merge_runs,
     preserves, storable_text,
@@ -45,31 +46,10 @@ pub struct OdtDocument {
     pub omissions: Vec<String>,
 }
 
-/// Save-honesty verdict for one ODT document: editable when every parsed
-/// feature survives a save; otherwise a refusal whose reason names what
-/// would be lost.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SaveVerdict {
-    Editable,
-    CopyOnly { reason: String },
-}
-
 /// Classifies whether a save would honestly preserve the document. Any
 /// omission means content would drop on a save, so the document refuses.
 pub fn save_verdict(doc: &OdtDocument) -> SaveVerdict {
-    if doc.omissions.is_empty() {
-        SaveVerdict::Editable
-    } else {
-        let reason = doc
-            .omissions
-            .iter()
-            .map(|label| format!("Saving would drop {label}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        SaveVerdict::CopyOnly {
-            reason: format!("{reason}."),
-        }
-    }
+    SaveVerdict::from_omissions(&doc.omissions)
 }
 
 /// Reads an ODT package's `content.xml` into the shared document-text

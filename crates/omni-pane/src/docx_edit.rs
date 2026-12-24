@@ -5,7 +5,7 @@
 use crate::docx_patch;
 use crate::file_watch::Revision;
 use anyhow::{Context, Result, ensure};
-use omni_core::document_text::{Document, preserves, storable_text};
+use omni_core::document_text::{Document, SaveVerdict, preserves, storable_text};
 use omni_core::xml_tree::{XmlTree, escape};
 use quick_xml::{Reader, events::Event};
 use std::fs::{self, File};
@@ -17,8 +17,9 @@ use zip::{ZipArchive, ZipWriter};
 
 use docx_patch::DOCUMENT as DOCUMENT_XML_ENTRY;
 
-const COPY_ONLY: &str =
-    "This edit cannot preserve the Word structure. Use Save Simplified Copy or Extract Text.";
+const COPY_ONLY: &str = "This Word document cannot be saved in place.";
+/// The way out every Word refusal ends with.
+pub const COPY_GUIDANCE: &str = "Use Save Simplified Copy or Extract Text.";
 
 /// Build a valid `word/document.xml` body from plain paragraph strings.
 pub fn build_document_xml(text: &str) -> String {
@@ -76,17 +77,22 @@ fn valid_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn edit_mode(xml: &[u8], baseline: &str) -> EditMode {
+/// Classifies a document body: how it saves in place, or a refusal naming
+/// what a save would drop.
+pub fn edit_mode(xml: &[u8], baseline: &str) -> (EditMode, Option<String>) {
     if build_document_xml(baseline).as_bytes() == xml {
-        EditMode::Plain
-    } else if std::str::from_utf8(xml)
+        return (EditMode::Plain, None);
+    }
+    let omissions = std::str::from_utf8(xml)
         .ok()
         .and_then(|xml| XmlTree::parse(xml).ok())
-        .is_some_and(|tree| docx_patch::body_supported(&tree))
-    {
-        EditMode::Styled
-    } else {
-        EditMode::CopyOnly
+        .map_or_else(
+            || vec!["unusual document encoding".to_owned()],
+            |tree| docx_patch::body_omissions(&tree),
+        );
+    match SaveVerdict::from_omissions(&omissions) {
+        SaveVerdict::Editable => (EditMode::Styled, None),
+        SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
     }
 }
 
@@ -406,6 +412,105 @@ pub(crate) mod tests {
             mode("<w:p/><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"),
             EditMode::CopyOnly
         );
+    }
+
+    /// What each format's classifier says about the same kind of document.
+    fn verdicts(docx_body: &str, odt_body: &str) -> (Option<String>, Option<String>) {
+        let path = temp_docx("verdict");
+        write_body(&path, docx_body, &[]);
+        let bytes = fs::read(&path).unwrap();
+        let (doc, revision) = load_docx(&path).unwrap();
+        assert_eq!(doc.mode == EditMode::CopyOnly, doc.save_refusal.is_some());
+        if doc.mode == EditMode::CopyOnly {
+            assert!(save_docx_atomic(&path, revision, &doc, &doc.model).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes, "a refusal writes nothing");
+        }
+        fs::remove_file(&path).unwrap();
+        let path = path.with_extension("odt");
+        crate::odt_edit::tests::build_odt(&path, odt_body);
+        let odt = crate::docx::load_doc(&path).unwrap().0;
+        fs::remove_file(&path).unwrap();
+        (doc.save_refusal, odt.save_refusal)
+    }
+
+    #[test]
+    fn verdicts_match_the_odt_classifier_and_name_what_would_drop() {
+        for (docx, odt) in [
+            (
+                "<w:p><w:r><w:t>plain</w:t></w:r></w:p>",
+                "<text:p>plain</text:p>",
+            ),
+            (
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>a</w:t><w:tab/><w:br/></w:r></w:p>"#,
+                r#"<text:h text:outline-level="1"><text:span>a</text:span><text:tab/><text:line-break/></text:h>"#,
+            ),
+        ] {
+            assert_eq!(verdicts(docx, odt), (None, None));
+        }
+        for (docx, odt, what) in [
+            (
+                "<w:p><w:ins><w:r><w:t>new</w:t></w:r></w:ins></w:p>",
+                "<text:tracked-changes/><text:p>new</text:p>",
+                "tracked changes",
+            ),
+            (
+                "<w:p><w:commentRangeStart/><w:r><w:t>a</w:t></w:r></w:p>",
+                r#"<text:p>a<office:annotation/></text:p>"#,
+                "comments",
+            ),
+            (
+                "<w:p><w:unknown/></w:p>",
+                "<text:p><text:unknown/></text:p>",
+                "unsupported markup",
+            ),
+        ] {
+            let (docx, odt) = verdicts(docx, odt);
+            let expected = format!("Saving would drop {what}");
+            assert!(docx.unwrap().contains(&expected));
+            assert!(odt.unwrap().contains(&expected));
+        }
+    }
+
+    #[test]
+    fn refusals_list_every_feature_once_in_document_order() {
+        let (docx, _) = verdicts(
+            r#"<w:p><w:hyperlink><w:r/></w:hyperlink><w:r><w:rPr><w:highlight/></w:rPr><w:drawing/></w:r><w:hyperlink/></w:p><w:tbl/>"#,
+            "<text:p/>",
+        );
+        assert_eq!(
+            docx.unwrap(),
+            "Saving would drop tables; Saving would drop links; Saving would drop images; Saving would drop styles this editor cannot keep (<w:highlight>)."
+        );
+    }
+
+    #[test]
+    fn package_features_refuse_with_their_own_reason() {
+        for (part, content, reason) in [
+            ("word/header1.xml", "<w:hdr/>", "headers"),
+            (
+                "word/comments.xml",
+                r#"<c><comment author="Sam"/></c>"#,
+                "comments",
+            ),
+            ("word/media/unused.png", "", "embedded media"),
+            (
+                "word/settings.xml",
+                "<w:settings><w:documentProtection/></w:settings>",
+                "protected",
+            ),
+        ] {
+            let path = temp_docx("package");
+            write_body(
+                &path,
+                "<w:p><w:r><w:t>a</w:t></w:r></w:p>",
+                &[(part, content)],
+            );
+            let doc = load_docx(&path).unwrap().0;
+            assert_eq!(doc.mode, EditMode::CopyOnly, "{part}");
+            let refusal = doc.save_refusal.unwrap();
+            assert!(refusal.contains(reason), "{part}: {refusal}");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

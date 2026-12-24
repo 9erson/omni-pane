@@ -132,6 +132,7 @@ pub(crate) enum Block {
 }
 
 pub(crate) struct DocxDocument {
+    format: DocFormat,
     pub blocks: Vec<Block>,
     pub text: String,
     /// The same content mapped into the shared omni-core document-text
@@ -154,9 +155,8 @@ pub(crate) struct DocxDocument {
     pub tables: u32,
     pub images_shown: u32,
     pub truncated: bool,
-    /// ODT only (#402): the save-honesty refusal when the reader reported
-    /// features outside the bounded model; surfaced through the notices.
-    save_refusal: Option<String>,
+    /// Why the document cannot be saved in place, naming what would drop.
+    pub(crate) save_refusal: Option<String>,
 }
 
 /// Which word-processor format a doc tab holds (#402). DOCX keeps its
@@ -680,7 +680,11 @@ impl DocxDocument {
             notes
                 .push("Preview truncated. Text editing and body exports are disabled.".to_string());
         }
-        if let Some(refusal) = &self.save_refusal {
+        // A Word refusal shows where it matters, beside the editor and in the
+        // Inspector; the Word preview itself is complete without it.
+        if self.format == DocFormat::Odt
+            && let Some(refusal) = &self.save_refusal
+        {
             notes.push(refusal.clone());
         }
         if !self.review.revisions.is_empty() {
@@ -842,6 +846,7 @@ impl Parser {
     ) -> Self {
         Self {
             doc: DocxDocument {
+                format: DocFormat::Docx,
                 blocks: Vec::new(),
                 words: 0,
                 text: String::new(),
@@ -1379,20 +1384,54 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String>
     let mut doc = parser.doc;
     doc.heading_styles = heading_styles(&parser.styles);
     doc.collect_text();
-    if !protected
-        && !doc.truncated
-        && doc.review.omitted.is_empty()
-        && doc.review.revisions.is_empty()
-        && doc.review.comments.is_empty()
-        && doc.review.assets.is_empty()
-    {
-        doc.mode = docx_edit::edit_mode(&document, &doc.text);
+    doc.save_refusal = package_refusal(&doc, protected);
+    if doc.save_refusal.is_none() {
+        (doc.mode, doc.save_refusal) = docx_edit::edit_mode(&document, &doc.text);
     }
     if doc.mode != EditMode::CopyOnly {
         doc.raw = docx_edit::raw_parts(&mut archive);
     }
     revision.check(path)?;
     Ok((doc, revision))
+}
+
+/// Reasons outside the body that keep a Word document from saving in place.
+fn package_refusal(doc: &DocxDocument, protected: bool) -> Option<String> {
+    let review = &doc.review;
+    if protected {
+        return Some("This document is protected, signed, runs macros or records changes.".into());
+    }
+    if doc.truncated {
+        return Some("Only part of this document was loaded.".into());
+    }
+    let mut drops = Vec::new();
+    if !review.revisions.is_empty() {
+        drops.push("tracked changes".to_owned());
+    }
+    if !review.comments.is_empty() {
+        drops.push("comments".to_owned());
+    }
+    if let document_text::SaveVerdict::CopyOnly { reason } =
+        document_text::SaveVerdict::from_omissions(&drops)
+    {
+        return Some(reason);
+    }
+    // These parts would survive a save, but saving beside them is not
+    // supported yet.
+    let mut beside: Vec<String> = review
+        .omitted
+        .iter()
+        .map(|label| label.to_lowercase())
+        .collect();
+    if !review.assets.is_empty() {
+        beside.push("embedded media".into());
+    }
+    (!beside.is_empty()).then(|| {
+        format!(
+            "In-place saves do not support documents with {} yet.",
+            beside.join(", ")
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,6 +1556,7 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument) -> DocxDocument {
         omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
     };
     let mut doc = DocxDocument {
+        format: DocFormat::Odt,
         blocks,
         words: 0,
         text: String::new(),
@@ -2306,8 +2346,11 @@ impl DocxView {
         self.sync_draft(cx);
         let copy_only_message = |doc: &DocxDocument, format: DocFormat| match format {
             DocFormat::Docx => {
-                "Cannot replace this Word document. Use Save Simplified Copy or Extract Text."
-                    .to_owned()
+                format!(
+                    "Cannot save in place. {} {}",
+                    doc.save_refusal.as_deref().unwrap_or_default(),
+                    docx_edit::COPY_GUIDANCE
+                )
             }
             DocFormat::Odt => doc
                 .save_refusal
@@ -2489,6 +2532,11 @@ impl DocxView {
                 if doc.review.outline.len() > 12 {
                     rows.push(("Outline".into(), "See Word Outline for all headings".into()));
                 }
+            }
+            if self.format == DocFormat::Docx
+                && let Some(refusal) = &doc.save_refusal
+            {
+                rows.push(("Save in place".into(), refusal.clone()));
             }
             if !doc.notice().is_empty() {
                 rows.push(("Preview limits".into(), doc.notice()));
@@ -3163,6 +3211,11 @@ impl Render for DocxView {
                         .push("Save refused — this document has features that would drop.".into()),
                     _ => messages.push(doc.mode.label().to_string()),
                 }
+                if self.format == DocFormat::Docx
+                    && let Some(refusal) = &doc.save_refusal
+                {
+                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
+                }
             } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
                 messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
             }
@@ -3801,6 +3854,12 @@ mod tests {
         assert_eq!(doc.mode, EditMode::CopyOnly);
         assert!(docx_edit::save_docx_atomic(&path, stamp, &doc, &doc.model).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(
+            doc.save_refusal
+                .as_deref()
+                .unwrap()
+                .contains("tracked changes")
+        );
         assert_eq!(doc.review.outline.len(), 2);
         assert_eq!(doc.review.revisions.len(), 2);
         assert!(doc.review.revisions[1].contains("would delete"));

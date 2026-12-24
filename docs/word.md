@@ -21,7 +21,7 @@ Edit mode adds a formatting group to the tab toolbar, mirrored in the palette an
 Both formats save by patching the original markup. Paragraphs you did not change keep their exact bytes, and changed text keeps the fonts, spacing, links and styles it came from.
 
 - A DOCX saves in place when its body holds only markup this editor can keep: styled paragraphs and runs, lists, tabs and line breaks. Heading styles and list definitions are added only when the document lacks them.
-- A DOCX with tables, drawings, tracked changes, protected settings, signed packages or unknown body markup uses simplified editing. Export a new file to keep edits. The original remains unchanged.
+- A DOCX with tables, images, links, tracked changes, comments, bookmarks, fields, page breaks or styles the editor cannot keep is refused, and the editor and Inspector name every one of them. Documents with headers, footers, notes or embedded media, and protected, signed, macro or change-tracking documents, are refused too. Use Save Simplified Copy or Extract Text to keep your edits; the original is never touched.
 - An ODT saves by rewriting only the changed paragraphs of `content.xml`; every other package member is copied byte-for-byte. The save-honesty classifier runs first: a document whose parsed features would drop on save is refused with a clear message and the original stays untouched.
 - Before replacing a file, both formats compare its whole content with the version you opened, once before reading it and again right before the rename. The staged package is re-read first and must hold the entire draft.
 

@@ -4,7 +4,7 @@
 //! definitions are added to their parts only when the document lacks them.
 
 use anyhow::{Context, Result, ensure};
-use omni_core::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle};
+use omni_core::document_text::{Block, Document, ListKind, ListMark, Run, RunStyle, SaveVerdict};
 use omni_core::xml_tree::{NodeId, XmlTree, escape};
 use std::collections::{BTreeMap, HashMap};
 
@@ -74,18 +74,18 @@ const PARAGRAPH_ORDER: &[&str] = &[
     "numPr",
 ];
 
-/// Whether this editor can rewrite any paragraph of the body without losing
-/// markup. Everything it does not know by name forces a copy.
-pub(crate) fn body_supported(tree: &XmlTree) -> bool {
+/// Everything in the body a rewritten paragraph could not keep, named for
+/// the refusal in first-seen order. Markup is admitted by name: anything
+/// this editor does not know refuses the document.
+pub(crate) fn body_omissions(tree: &XmlTree) -> Vec<String> {
     let root = tree.root();
-    if !tree.is(root, NS_W, "document")
-        || tree.qualified(root) != "w:document"
-        || tree.elements(root).count() != 1
-    {
-        return false;
-    }
-    let Some(body) = tree.child(root, NS_W, "body") else {
-        return false;
+    let body = tree.child(root, NS_W, "body");
+    let Some(body) = body.filter(|_| {
+        tree.qualified(root) == "w:document"
+            && tree.is(root, NS_W, "document")
+            && tree.elements(root).count() == 1
+    }) else {
+        return vec!["unusual document structure".into()];
     };
     let name = |node: NodeId| {
         (tree.namespace(node) == Some(NS_W) && tree.qualified(node).starts_with("w:"))
@@ -93,17 +93,24 @@ pub(crate) fn body_supported(tree: &XmlTree) -> bool {
             .flatten()
             .unwrap_or_default()
     };
+    let mut omissions: Vec<String> = Vec::new();
+    let mut omit = |label: String| {
+        if !omissions.contains(&label) {
+            omissions.push(label);
+        }
+    };
     let mut pending = vec![body];
     while let Some(node) = pending.pop() {
+        let mut inside = Vec::new();
         for &child in tree.children(node) {
             if tree.local(child).is_none() {
-                if !tree.is_blank(child) && !matches!(name(node), "t") {
-                    return false;
+                if !tree.is_blank(child) && name(node) != "t" {
+                    omit("stray text".into());
                 }
                 continue;
             }
             match (name(node), name(child)) {
-                // Everything inside these is copied along untouched.
+                // Copied along untouched, whatever it holds.
                 ("body", "sectPr") => {}
                 ("body", "p")
                 | ("p", "pPr" | "r" | "proofErr")
@@ -119,16 +126,45 @@ pub(crate) fn body_supported(tree: &XmlTree) -> bool {
                     "rPr",
                     "b" | "bCs" | "i" | "iCs" | "u" | "strike" | "sz" | "szCs" | "rFonts" | "color"
                     | "lang" | "rStyle" | "noProof",
-                ) => pending.push(child),
-                ("r", "br")
+                ) => inside.push(child),
+                ("r", "br") => {
                     if tree
                         .attr(child, "w:type")
-                        .is_none_or(|kind| kind == "textWrapping") => {}
-                _ => return false,
+                        .is_some_and(|kind| kind != "textWrapping")
+                    {
+                        omit("page breaks".into());
+                    }
+                }
+                (parent, local) => omit(omission_label(parent, local, tree.qualified(child))),
             }
         }
+        pending.extend(inside.into_iter().rev());
     }
-    true
+    omissions
+}
+
+fn omission_label(parent: &str, local: &str, qualified: &str) -> String {
+    match local {
+        "tbl" => "tables",
+        "drawing" | "pict" => "images",
+        "object" => "embedded objects",
+        "hyperlink" => "links",
+        "ins" | "del" | "moveFrom" | "moveTo" | "moveFromRangeStart" | "moveFromRangeEnd"
+        | "moveToRangeStart" | "moveToRangeEnd" | "pPrChange" | "rPrChange" | "numberingChange" => {
+            "tracked changes"
+        }
+        "commentRangeStart" | "commentRangeEnd" | "commentReference" => "comments",
+        "bookmarkStart" | "bookmarkEnd" => "bookmarks",
+        "fldChar" | "fldSimple" | "instrText" => "fields",
+        "footnoteReference" | "footnoteRef" => "footnotes",
+        "endnoteReference" | "endnoteRef" => "endnotes",
+        "sdt" => "content controls",
+        _ if matches!(parent, "pPr" | "rPr") => {
+            return format!("styles this editor cannot keep (<{qualified}>)");
+        }
+        _ => return format!("unsupported markup (<{qualified}>)"),
+    }
+    .to_owned()
 }
 
 /// Which heading a paragraph style stands for: `0` title, `1..=6` levels.
@@ -157,7 +193,9 @@ pub(crate) fn patch_document(
 ) -> Result<BTreeMap<String, String>> {
     let mut parts = raw.clone();
     let tree = XmlTree::parse(parts.get(DOCUMENT).context("Cannot read Word body")?)?;
-    ensure!(body_supported(&tree), "Unsupported Word markup");
+    if let SaveVerdict::CopyOnly { reason } = SaveVerdict::from_omissions(&body_omissions(&tree)) {
+        anyhow::bail!("{reason}");
+    }
     let all = tree.descendants(tree.root());
     let named = |local: &str| {
         all.iter()
