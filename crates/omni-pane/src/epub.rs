@@ -8,7 +8,7 @@ use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
-use crate::viewer_shell::ViewerShell;
+use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, Window, div, prelude::*, px, rgba,
@@ -209,6 +209,7 @@ impl EpubView {
             EpubCommand::PreviousChapter | EpubCommand::NextChapter => {
                 self.chapter_command(cmd, cx)
             }
+            EpubCommand::CopySelection => self.copy_epub_selection(cx),
         }
     }
 
@@ -342,6 +343,7 @@ impl EpubView {
         match cmd {
             EpubCommand::NextChapter => reader.go_next(),
             EpubCommand::PreviousChapter => reader.go_previous(),
+            EpubCommand::CopySelection => return,
         }
         // A chapter switch clears the text selection (#394).
         self.epub_sel.clear();
@@ -598,7 +600,7 @@ impl EpubView {
     /// An empty or cleared selection is a silent no-op (no toast), and a
     /// successful copy shows no toast either, mirroring the PDF and
     /// spreadsheet copy paths. Read-only: never dirties the tab.
-    pub(crate) fn copy_epub_selection(&mut self, cx: &mut Context<Self>) {
+    fn copy_epub_selection(&mut self, cx: &mut Context<Self>) {
         if !self.epub_selection_live() {
             return;
         }
@@ -706,7 +708,11 @@ impl EpubView {
                 )
                 .child(
                     button("Copy Selection", cx, |this, w, cx| {
-                        this.run(Command::CopyEpubSelection, w, cx)
+                        this.run(
+                            Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
+                            w,
+                            cx,
+                        )
                     })
                     .disabled(!has_selection),
                 )
@@ -922,23 +928,8 @@ impl EpubView {
         }
 
         // Context menu: the same registry rows the palette and shortcuts
-        // show, plus the shared external-handoff tail. Copy Selection
-        // appears only while a chapter selection is live (#394); the
-        // focused-reading toggle is present in both surfaces (#395).
-        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            if matches!(c, Command::CopyEpubSelection) {
-                return has_selection;
-            }
-            matches!(
-                c,
-                Command::Viewer(ViewerCommand::Epub(_))
-                    | Command::ExportEpubPdf
-                    | Command::ToggleFocusedReading
-                    | Command::ExportEpubText(_)
-                    | Command::ExportEpubMarkdown(_)
-            )
-        })
-        .build();
+        // show, plus the shared external-handoff tail.
+        let rows = menu_entries(has_selection);
         let run_cb = self.shell.workspace_run.clone();
         self.shell
             .surface("epub-surface", crate::command_registry::KEY_CTX_EPUB)
@@ -959,6 +950,22 @@ impl EpubView {
             })
             .into_any_element()
     }
+}
+
+/// The reading surface's context menu: the EPUB viewer's registry rows in
+/// palette order, Copy Selection only while a chapter selection is live
+/// (#394).
+pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
+    ViewerMenuBuilder::registry(|command| match command {
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
+        Command::Viewer(ViewerCommand::Epub(_))
+        | Command::ExportEpubPdf
+        | Command::ToggleFocusedReading
+        | Command::ExportEpubText(_)
+        | Command::ExportEpubMarkdown(_) => true,
+        _ => false,
+    })
+    .build()
 }
 
 impl Focusable for EpubView {

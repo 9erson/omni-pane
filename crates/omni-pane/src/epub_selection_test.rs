@@ -95,18 +95,22 @@ fn palette_rows(
 #[test]
 fn copy_selection_is_an_epub_scoped_registry_row_with_cmd_c_outside_inputs() {
     assert_eq!(
-        palette_label(&Command::CopyEpubSelection),
+        palette_label(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::CopySelection
+        ))),
         Some("Copy Selection")
     );
     assert_eq!(
-        crate::command_registry::label_context(&Command::CopyEpubSelection),
+        crate::command_registry::label_context(&Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::CopySelection
+        ))),
         Some(KEY_CTX_EPUB)
     );
     assert!(
         CONTEXT_BINDINGS
             .iter()
             .any(|(key, command, context)| *key == "cmd-c"
-                && *command == Command::CopyEpubSelection
+                && *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
                 && *context == KEY_CTX_EPUB_NON_INPUT)
     );
 
@@ -135,7 +139,9 @@ fn copy_selection_is_an_epub_scoped_registry_row_with_cmd_c_outside_inputs() {
             .first()
             .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
             .map(|r| r.command),
-        Some(Command::CopyEpubSelection),
+        Some(Command::Viewer(ViewerCommand::Epub(
+            EpubCommand::CopySelection
+        ))),
         "cmd-c in EpubReader && !Input must resolve CopyEpubSelection"
     );
     assert!(
@@ -145,39 +151,34 @@ fn copy_selection_is_an_epub_scoped_registry_row_with_cmd_c_outside_inputs() {
 }
 
 #[test]
-fn copy_selection_applies_only_with_a_live_epub_reader() {
-    let epub =
-        std::env::temp_dir().join(format!("omni-epub-sel-scope-{}.epub", std::process::id()));
-    write_epub(&epub);
-    let epub = epub.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: omni_core::Resource::File(epub),
+fn copy_selection_applies_only_to_epub_viewer_tabs() {
+    let tab = |resource| omni_core::Tab {
+        resource,
         pinned: false,
         preview: false,
+    };
+    let book = tab(omni_core::Resource::Media {
+        path: "/tmp/book.epub".into(),
+        state: omni_core::MediaState::Epub {},
     });
-    // Reader active: the registry scope applies (the live-selection gate is
-    // layered on top by the palette and menu builders).
-    assert!(crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::CopyEpubSelection,
-        true
-    ));
-    // No reading surface: the row must not apply.
-    assert!(!crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &Command::CopyEpubSelection,
-        false
-    ));
+    let paged = tab(omni_core::Resource::File("/tmp/notes.bin".into()));
+    // The registry scope applies to the viewer's tabs; the live-selection
+    // gate is layered on top by the palette and menu builders.
+    for (tab, expected) in [(&book, true), (&paged, false)] {
+        assert_eq!(
+            crate::command_registry::command_applies(
+                Some(tab),
+                None,
+                None,
+                None,
+                false,
+                &[],
+                &Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
+                false
+            ),
+            expected
+        );
+    }
 }
 
 #[gpui::test]
@@ -196,7 +197,12 @@ fn copy_dispatch_without_a_selection_is_a_silent_noop(cx: &mut TestAppContext) {
     });
     // ⌘C with no selection must be a clean no-op: no panic, no clipboard
     // write, no toast.
-    run_in_window(&window, &workspace, cx, Command::CopyEpubSelection);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
+    );
     cx.run_until_parked();
     cx.update(|cx| {
         assert!(
@@ -226,10 +232,15 @@ fn copy_selection_dispatch_writes_reading_order_text_and_palette_gates_on_select
     assert!(
         palette_rows(&window, &workspace, cx)
             .iter()
-            .any(|(_, c)| *c == Command::CopyEpubSelection),
+            .any(|(_, c)| *c == Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))),
         "Copy Selection row must appear while a selection exists"
     );
-    run_in_window(&window, &workspace, cx, Command::CopyEpubSelection);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
+    );
     cx.run_until_parked();
     cx.update(|cx| {
         let clipboard = cx
@@ -257,7 +268,7 @@ fn copy_selection_dispatch_writes_reading_order_text_and_palette_gates_on_select
     assert!(
         !palette_rows(&window, &workspace, cx)
             .iter()
-            .any(|(_, c)| *c == Command::CopyEpubSelection),
+            .any(|(_, c)| *c == Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))),
         "Copy Selection row must disappear after a chapter switch"
     );
     // Overwrite the clipboard with a sentinel: the no-op copy must leave
@@ -265,7 +276,12 @@ fn copy_selection_dispatch_writes_reading_order_text_and_palette_gates_on_select
     cx.update(|cx| {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".to_owned()));
     });
-    run_in_window(&window, &workspace, cx, Command::CopyEpubSelection);
+    run_in_window(
+        &window,
+        &workspace,
+        cx,
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
+    );
     cx.run_until_parked();
     cx.update(|cx| {
         let clipboard = cx

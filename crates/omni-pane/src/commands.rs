@@ -22,7 +22,7 @@ use serde::Deserialize;
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, command_applies, label_context, palette_iter, palette_label,
 };
-use crate::viewer_commands::{AudioCommand, ViewerCommand};
+use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
@@ -175,13 +175,6 @@ pub(super) enum Command {
     /// `EpubReader`; toolbar, keyboard, palette and the reader context menu
     /// share it.
     ExportEpubPdf,
-    /// EPUB reading-surface copy (#394): copy the live chapter text
-    /// selection to the clipboard in reading order. Registered under
-    /// `EpubReader` with ⌘C outside focused inputs; a silent no-op without
-    /// a selection, and the palette/context-menu row only shows while a
-    /// selection exists. The surface stays read-only — this never dirties
-    /// the tab or writes the book.
-    CopyEpubSelection,
     /// EPUB focused reading view (#395): flip the active tab's per-tab
     /// reader between the default chapter-picker surface and the opt-in
     /// distraction-free reading column. Registered under `EpubReader` with
@@ -1785,30 +1778,6 @@ impl Workspace {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("book");
                 self.export_epub_pdf(directory, &format!("{stem}.pdf"), path.clone(), plan, w, cx);
             }
-            Command::CopyEpubSelection => {
-                // #394: same EPUB-tab gate as chapter navigation, plus the
-                // reading surface's own live-selection gate (the registry
-                // row only exists while a selection does). Empty or cleared
-                // selection: silent no-op, no toast.
-                let current = self.state.current();
-                let active = self.state.tab(current);
-
-                if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
-                    &cmd,
-                    self.epub_reader_active(cx),
-                ) {
-                    return;
-                }
-                if let Some(crate::tab_view::TabView::Epub(view)) = self.views.get(&current) {
-                    view.update(cx, |epub, cx| epub.copy_epub_selection(cx));
-                }
-            }
             Command::ToggleFocusedReading => {
                 // #395: same EPUB-tab gate as chapter navigation (live
                 // reader presence, never the extension). The flip is
@@ -2196,7 +2165,8 @@ impl Workspace {
             (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
                 // #394: Copy Selection only exists while a chapter selection
                 // is live on the active reading surface.
-                && (*command != Command::CopyEpubSelection || self.epub_selection_live(cx))
+                && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
+                    || self.epub_selection_live(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && !(paged && crate::command_registry::requires_loaded_view(command))

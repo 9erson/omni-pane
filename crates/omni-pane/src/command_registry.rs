@@ -1114,8 +1114,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     // Selection row.
     spec(
         "Copy Selection",
-        Command::CopyEpubSelection,
-        CommandScope::EpubReader,
+        epub(EpubCommand::CopySelection),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     // #395: the opt-in focused reading view. Same EpubReader gate (live
     // reader presence, never the extension), and deliberately no default
@@ -1550,7 +1550,11 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-shift-e", Command::ExportEpubPdf, KEY_CTX_EPUB),
     // #394: ⌘C copies the chapter text selection; the non-input context
     // keeps a focused edit input's own ⌘C, mirroring the PDF viewer.
-    ("cmd-c", Command::CopyEpubSelection, KEY_CTX_EPUB_NON_INPUT),
+    (
+        "cmd-c",
+        epub(EpubCommand::CopySelection),
+        KEY_CTX_EPUB_NON_INPUT,
+    ),
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
@@ -1606,7 +1610,6 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
         Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
-        Command::CopyEpubSelection => Some(KEY_CTX_EPUB),
         // #395: the toggle carries no default binding, so the context
         // lookup simply resolves to an empty shortcut label.
         Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),

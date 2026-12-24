@@ -326,3 +326,73 @@ fn a_session_saved_with_a_paged_book_tab_reopens_in_the_epub_viewer(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(reader_current(&workspace, cx), Some(0));
 }
+
+/// Palette, context menu and cheatsheet come from one table (#475): every
+/// EPUB verb has exactly one palette row under the EPUB viewer scope, the
+/// generated menu lists the same rows in the same order (Copy Selection
+/// only with a live selection), and each label is on the cheatsheet.
+#[test]
+fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
+    use crate::command_registry::{CommandScope, PALETTE_COMMANDS};
+    use crate::viewer_shell::ViewerMenuEntry;
+
+    let all = [
+        EpubCommand::PreviousChapter,
+        EpubCommand::NextChapter,
+        EpubCommand::CopySelection,
+    ];
+    // Exhaustive: a new verb must join the list above.
+    for verb in all {
+        match verb {
+            EpubCommand::PreviousChapter
+            | EpubCommand::NextChapter
+            | EpubCommand::CopySelection => {}
+        }
+    }
+    let palette: Vec<(&str, Command)> = PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| spec.scope == CommandScope::Viewer(omni_core::ViewerKind::Epub))
+        .map(|spec| (spec.label, spec.command))
+        .collect();
+    assert_eq!(palette.len(), all.len());
+    for verb in all {
+        let command = Command::Viewer(ViewerCommand::Epub(verb));
+        assert_eq!(palette.iter().filter(|(_, c)| *c == command).count(), 1);
+    }
+    let menu = |has_selection| -> Vec<(String, Command)> {
+        crate::epub::menu_entries(has_selection)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ViewerMenuEntry::Row(row)
+                    if matches!(row.command, Command::Viewer(ViewerCommand::Epub(_))) =>
+                {
+                    Some((row.label, row.command))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let owned: Vec<(String, Command)> = palette
+        .iter()
+        .map(|&(label, command)| (label.to_owned(), command))
+        .collect();
+    assert_eq!(menu(true), owned);
+    let without_copy: Vec<_> = owned
+        .iter()
+        .filter(|(_, c)| *c != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)))
+        .cloned()
+        .collect();
+    assert_eq!(menu(false), without_copy);
+
+    let sheet = crate::shortcuts_sheet::build_cheatsheet(&Default::default());
+    let viewers = sheet
+        .iter()
+        .find(|section| section.category == crate::shortcuts_sheet::ShortcutCategory::Viewers)
+        .expect("viewers section");
+    for (label, _) in palette {
+        assert!(
+            viewers.entries.iter().any(|entry| entry.action == label),
+            "missing cheatsheet row for {label}"
+        );
+    }
+}

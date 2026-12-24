@@ -306,6 +306,9 @@ pub(crate) enum EpubCommand {
     PreviousChapter,
     /// Next chapter, clamped at the end.
     NextChapter,
+    /// Copy the chapter text selection (#394) to the clipboard in reading
+    /// order. Silent no-op with no selection; read-only.
+    CopySelection,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.
