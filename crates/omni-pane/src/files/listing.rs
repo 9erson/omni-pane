@@ -263,6 +263,20 @@ fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String,
         .collect())
 }
 
+/// The files of `dir` in listing order, honoring the hidden-files preference.
+/// `keep` stays listed even when hidden, so a viewer showing a dotfile can
+/// still step away from it.
+pub(super) fn files_in_listing_order(dir: &Path, hidden: bool, keep: &Path) -> Vec<PathBuf> {
+    read_entries(dir, true, false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(label, row)| {
+            !row.folder && (hidden || !label.starts_with('.') || row.path == keep)
+        })
+        .map(|(_, row)| row.path)
+        .collect()
+}
+
 /// Default OS filesystem implementation of [`DirSource`].
 pub(super) struct FsDirSource;
 

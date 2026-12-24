@@ -56,6 +56,7 @@ use omni_core::explorer_state::{
     resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
+use omni_core::image_view::{FolderStep, folder_neighbor};
 use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
 use operations::{Operation, Undo, child};
 use std::{
@@ -203,6 +204,31 @@ fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 use crate::name;
+
+fn is_image_file(path: &Path) -> bool {
+    omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Image)
+}
+
+/// The image one folder step away from `current`, in Explorer listing order.
+pub(crate) fn image_neighbor(current: &Path, hidden: bool, step: FolderStep) -> Option<PathBuf> {
+    let entries = listing::files_in_listing_order(current.parent()?, hidden, current);
+    folder_neighbor(current, &entries, step, is_image_file)
+}
+
+/// Whether `current`'s folder offers another visible image. Cheap enough for
+/// applicability checks: no sort, and it stops at the first hit.
+pub(crate) fn has_image_neighbor(current: &Path, hidden: bool) -> bool {
+    let Some(entries) = current.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        (hidden || !entry.file_name().as_encoded_bytes().starts_with(b"."))
+            && path.file_name() != current.file_name()
+            && path.is_file()
+            && is_image_file(&path)
+    })
+}
 /// Process-wide undo-entry id counter. Ids must be unique across every
 /// Files instance — explorer sidebar and all directory tabs receive each
 /// `FileEvent::Trashed` toast action, and only the owning surface's entry

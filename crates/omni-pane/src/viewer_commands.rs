@@ -14,6 +14,10 @@ pub(crate) enum ImageViewCommand {
     PanDown,
     PanLeft,
     PanRight,
+    /// Step the tab to the next image in its folder, in place.
+    NextImage,
+    /// Step the tab to the previous image in its folder, in place.
+    PreviousImage,
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -75,6 +79,8 @@ impl ImageViewCommand {
             | Self::PanDown
             | Self::PanLeft
             | Self::PanRight
+            | Self::NextImage
+            | Self::PreviousImage
             | Self::ToggleSvgSource
             | Self::SelectRepresentation(_) => None,
         }
@@ -436,6 +442,8 @@ mod tests {
             ImageViewCommand::PanDown,
             ImageViewCommand::PanLeft,
             ImageViewCommand::PanRight,
+            ImageViewCommand::NextImage,
+            ImageViewCommand::PreviousImage,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];

@@ -1729,6 +1729,19 @@ impl Workspace {
                 // tab's source path; every other viewer verb dispatches to
                 // its owning view. The command↔preset bijection lives in
                 // `ImageViewCommand::preset`.
+                if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command {
+                    use crate::viewer_commands::ImageViewCommand;
+                    use omni_core::image_view::FolderStep;
+                    match image_cmd {
+                        ImageViewCommand::NextImage => {
+                            return self.step_image(FolderStep::Next, w, cx);
+                        }
+                        ImageViewCommand::PreviousImage => {
+                            return self.step_image(FolderStep::Previous, w, cx);
+                        }
+                        _ => {}
+                    }
+                }
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
                     && let Some(preset) = image_cmd.preset()
                 {
@@ -1754,6 +1767,39 @@ impl Workspace {
             }
         }
     }
+    /// Step the active image tab through its folder and record the shown
+    /// path at once, so restore and Reopen Closed Tab follow it.
+    fn step_image(
+        &mut self,
+        step: omni_core::image_view::FolderStep,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.state.current();
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
+            return;
+        };
+        let view = view.clone();
+        match view.update(cx, |view, cx| view.step_folder(step, w, cx)) {
+            Ok(true) => {
+                let resource = view.read(cx).resource();
+                self.state.set_tab_resource(id, resource);
+                self.changed(cx);
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(reason) => self.report_toast(reason, cx),
+        }
+    }
+
+    /// Whether the active image tab can step to another image.
+    fn image_has_neighbor(&self, cx: &App) -> bool {
+        matches!(
+            self.views.get(&self.state.current()),
+            Some(crate::tab_view::TabView::Image(view)) if view.read(cx).has_folder_neighbor(cx)
+        )
+    }
+
     /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then decode/encode on the
     /// background executor and report the sibling output path. The source
@@ -1998,6 +2044,13 @@ impl Workspace {
                 // is live on the active reading surface.
                 && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
                     || self.epub_selection_live(cx))
+                && (!matches!(
+                    command,
+                    Command::Viewer(ViewerCommand::Image(
+                        crate::viewer_commands::ImageViewCommand::NextImage
+                            | crate::viewer_commands::ImageViewCommand::PreviousImage
+                    ))
+                ) || self.image_has_neighbor(cx))
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(

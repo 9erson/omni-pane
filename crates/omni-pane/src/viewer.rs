@@ -29,6 +29,7 @@ use omni_core::{
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
+    image_view::FolderStep,
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -48,6 +49,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// The saved Show Hidden Files preference the Explorer listing follows.
+fn show_hidden_files(cx: &App) -> bool {
+    cx.try_global::<crate::Preferences>()
+        .is_some_and(|preferences| preferences.0.show_hidden_files)
+}
 
 const LARGE_IMAGE_LIMIT: u32 = 8192;
 const MAX_TAB_CACHE_ENTRIES: usize = 1;
@@ -844,6 +851,8 @@ pub struct ImageView {
     svg_render_task: Option<Task<()>>,
     svg_zoom_debounce: Option<Task<()>>,
     svg_status: Option<String>,
+    /// The last split draft written by Save Copy.
+    svg_saved_draft: Option<String>,
     svg_footer_notice: Option<String>,
     error: Option<String>,
 }
@@ -893,6 +902,7 @@ impl ImageView {
             svg_render_task: None,
             svg_zoom_debounce: None,
             svg_status: None,
+            svg_saved_draft: None,
             svg_footer_notice: None,
             error: None,
         };
@@ -922,6 +932,44 @@ impl ImageView {
             self.path = path;
             self.reload(window, cx);
         }
+    }
+
+    /// Whether the folder offers another visible image to step to.
+    pub(crate) fn has_folder_neighbor(&self, cx: &App) -> bool {
+        crate::files::has_image_neighbor(&self.path, show_hidden_files(cx))
+    }
+
+    /// Show the neighboring image in place: same tab, zoom back to fit.
+    /// Refused while the SVG split holds source edits that exist nowhere on
+    /// disk, since loading another file would discard them.
+    pub(crate) fn step_folder(
+        &mut self,
+        step: FolderStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, &'static str> {
+        let Some(next) = crate::files::image_neighbor(&self.path, show_hidden_files(cx), step)
+        else {
+            return Ok(false);
+        };
+        if self.has_unsaved_svg_draft(cx) {
+            return Err("Unsaved SVG source edits: Save Copy or Reset first");
+        }
+        if self.svg_split {
+            self.svg_split = false;
+            window.focus(&self.shell.focus);
+        }
+        self.zoom = ZoomState::default();
+        self.drag_last = None;
+        self.set_path(next, window, cx);
+        Ok(true)
+    }
+
+    fn has_unsaved_svg_draft(&self, cx: &App) -> bool {
+        self.svg_editor.as_ref().is_some_and(|editor| {
+            let draft = editor.read(cx).value().to_string();
+            Some(&draft) != self.svg_text.as_ref() && Some(&draft) != self.svg_saved_draft.as_ref()
+        })
     }
 
     pub fn resource(&self) -> Resource {
@@ -1168,6 +1216,8 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
+            // Folder stepping runs in the shell so the session record follows.
+            ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => return,
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1372,12 +1422,16 @@ impl ImageView {
         };
         let draft = editor.read(cx).value().to_string();
         let source = self.path.clone();
+        let saved = draft.clone();
         let work = cx
             .background_executor()
             .spawn(async move { write_svg_copy_exclusive(&source, &draft) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| {
+                if result.is_ok() {
+                    this.svg_saved_draft = Some(saved);
+                }
                 this.svg_status = Some(match result {
                     Ok(out) => format!("Saved copy: {}", name(&out)),
                     Err(err) => format!("Save copy failed: {err}"),
@@ -2005,31 +2059,42 @@ impl Render for ImageView {
 
         let run_cb = self.shell.workspace_run.clone();
         let menu_path = self.path.clone();
+        let weak_menu = cx.weak_entity();
         let is_svg_menu = self.format == "SVG";
         // The context menu is generated once per open from the registry
         // rows the palette and shortcuts already show (ViewerShell), with
         // the same applicability truth as the palette: transform presets
         // only for sources they apply to, the SVG split only on SVG tabs,
         // plus the shared #326 tail.
-        let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
-                    return false;
-                };
-                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
-                    return is_svg_menu;
-                }
-                match image_cmd.preset() {
-                    Some(preset) => {
-                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
+        let context_menu =
+            move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
+                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+                let has_neighbor = weak_menu
+                    .upgrade()
+                    .is_some_and(|view| view.read(menu_cx).has_folder_neighbor(menu_cx));
+                let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                    let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
+                        return false;
+                    };
+                    if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
+                        return is_svg_menu;
                     }
-                    None => true,
-                }
-            })
-            .build();
-            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
-        };
+                    if matches!(
+                        image_cmd,
+                        ImageViewCommand::NextImage | ImageViewCommand::PreviousImage
+                    ) {
+                        return has_neighbor;
+                    }
+                    match image_cmd.preset() {
+                        Some(preset) => {
+                            omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
+                        }
+                        None => true,
+                    }
+                })
+                .build();
+                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+            };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
             crate::viewer_shell::render_error_card(

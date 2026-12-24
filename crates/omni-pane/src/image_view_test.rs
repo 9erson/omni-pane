@@ -1,0 +1,175 @@
+//! Windowed dispatch tests for the image viewer's folder, view and file verbs
+//! (spec #470), driven through `Workspace::run`.
+
+use gpui::{AppContext, Entity, TestAppContext};
+use omni_core::{MediaState, Resource, Store};
+use std::path::{Path, PathBuf};
+
+use crate::commands::Command;
+use crate::tab_view::TabView;
+use crate::viewer::ImageView;
+use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+use crate::{Database, Preferences, Workspace};
+
+struct Harness {
+    window: gpui::WindowHandle<gpui_component::Root>,
+    workspace: Entity<Workspace>,
+    dir: PathBuf,
+}
+
+/// A temp folder filled by `setup`, with `open` as the active image tab.
+fn harness(cx: &mut TestAppContext, tag: &str, open: &str, setup: impl FnOnce(&Path)) -> Harness {
+    let dir = std::env::temp_dir().join(format!("omni-470-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    setup(&dir);
+    let dir = dir.canonicalize().unwrap();
+    let path = dir.join(open);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), vec![path], window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    Harness {
+        window,
+        workspace,
+        dir,
+    }
+}
+
+fn png(path: &Path, width: u32, height: u32) {
+    image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+        .save(path)
+        .unwrap();
+}
+
+impl Harness {
+    fn run(&self, cx: &mut TestAppContext, command: ImageViewCommand) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.run(Command::Viewer(ViewerCommand::Image(command)), window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn view(&self, cx: &mut TestAppContext) -> Entity<ImageView> {
+        cx.update(|cx| {
+            let workspace = self.workspace.read(cx);
+            let Some(TabView::Image(view)) = workspace.views.get(&workspace.state.current()) else {
+                panic!("active tab is not an image");
+            };
+            view.clone()
+        })
+    }
+
+    /// The active tab's persisted path and whether its zoom is fit.
+    fn record(&self, cx: &mut TestAppContext) -> (PathBuf, bool) {
+        cx.update(|cx| {
+            let workspace = self.workspace.read(cx);
+            let current = workspace.state.current();
+            match &workspace.state.tabs()[&current].resource {
+                Resource::Media {
+                    path,
+                    state: MediaState::Image { zoom, .. },
+                } => (path.clone(), zoom.is_fit()),
+                other => panic!("unexpected resource {other:?}"),
+            }
+        })
+    }
+
+    /// Palette labels offered for the active tab.
+    fn palette(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .read(cx)
+                    .palette_matches(window, cx)
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect()
+            })
+            .unwrap()
+    }
+}
+
+fn folder(dir: &Path) {
+    png(&dir.join("a.png"), 40, 30);
+    std::fs::write(dir.join("b.txt"), "not an image").unwrap();
+    png(&dir.join(".c.png"), 10, 10);
+    png(&dir.join("d.png"), 20, 20);
+}
+
+#[gpui::test]
+fn arrows_step_through_the_folder_in_place(cx: &mut TestAppContext) {
+    let h = harness(cx, "step", "a.png", folder);
+    let tabs = cx.update(|cx| h.workspace.read(cx).state.tabs().len());
+    h.run(cx, ImageViewCommand::ZoomIn);
+
+    h.run(cx, ImageViewCommand::NextImage);
+    // The hidden file and the text file are skipped, and zoom is fit again.
+    assert_eq!(h.record(cx), (h.dir.join("d.png"), true));
+    assert_eq!(
+        cx.update(|cx| h.workspace.read(cx).state.tabs().len()),
+        tabs
+    );
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"), "wraps to the start");
+    h.run(cx, ImageViewCommand::PreviousImage);
+    assert_eq!(h.record(cx).0, h.dir.join("d.png"), "wraps to the end");
+}
+
+#[gpui::test]
+fn navigation_rows_hide_without_another_image(cx: &mut TestAppContext) {
+    let h = harness(cx, "single", "a.png", |dir| {
+        png(&dir.join("a.png"), 4, 4);
+        std::fs::write(dir.join("b.txt"), "text").unwrap();
+    });
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Zoom In"));
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == "Next Image" || l == "Previous Image")
+    );
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(h.record(cx).0, h.dir.join("a.png"));
+
+    png(&h.dir.join("z.png"), 4, 4);
+    let labels = h.palette(cx);
+    assert!(labels.iter().any(|l| l == "Next Image"));
+    assert!(labels.iter().any(|l| l == "Previous Image"));
+}
+
+#[test]
+fn arrows_navigate_and_option_arrows_pan() {
+    use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_IMAGE};
+    let bound = |key: &str| {
+        CONTEXT_BINDINGS
+            .iter()
+            .find(|(k, _, context)| *k == key && *context == KEY_CTX_IMAGE)
+            .map(|(_, command, _)| *command)
+    };
+    let image = |c| Some(Command::Viewer(ViewerCommand::Image(c)));
+    assert_eq!(bound("left"), image(ImageViewCommand::PreviousImage));
+    assert_eq!(bound("right"), image(ImageViewCommand::NextImage));
+    assert_eq!(bound("alt-left"), image(ImageViewCommand::PanLeft));
+    assert_eq!(bound("alt-right"), image(ImageViewCommand::PanRight));
+    assert_eq!(bound("up"), image(ImageViewCommand::PanUp));
+    assert_eq!(bound("down"), image(ImageViewCommand::PanDown));
+}

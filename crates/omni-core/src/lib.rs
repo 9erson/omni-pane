@@ -26,6 +26,7 @@ pub mod external_open;
 pub mod favorites;
 pub mod image_decoder;
 pub mod image_reps;
+pub mod image_view;
 pub mod json;
 pub mod languages;
 mod layout;
