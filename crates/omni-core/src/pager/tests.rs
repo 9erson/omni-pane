@@ -510,7 +510,7 @@ fn write_ofd_fixture(path: &Path, broken_root: bool) -> Result<()> {
 <CommonData><MaxPageNo>2</MaxPageNo><PageWidth>21000</PageWidth><PageHeight>29700</PageHeight></CommonData>
 <Pages>
 <Page ID="0" BaseLoc="Pages/Page_0/Content.xml"/>
-<Page ID="1" BaseLoc="Pages/Page_1/Content.xml"/>
+<Page ID="1" BaseLoc="/Doc_0/Pages/Page_1/Content.xml"/>
 </Pages></Document>"#,
     )?;
     add(
@@ -1372,4 +1372,27 @@ fn epub_text_export_summary_is_a_pure_seam() {
         full,
         "Exported 3 chapters · 2 chapters skipped · stopped at the 32 MiB cap"
     );
+}
+
+#[test]
+fn illustrator_without_pdf_data_opens_with_a_read_only_notice() -> Result<()> {
+    let dir = tempdir()?;
+    for (name, bytes) in [
+        (
+            "legacy.ai",
+            &b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator\n"[..],
+        ),
+        ("damaged.ai", &b"\x00\x01garbage"[..]),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        assert_eq!(
+            crate::viewer::file_route(&path),
+            crate::viewer::FileRoute::Paged
+        );
+        let view = preview(&path, Request::default())?;
+        assert_eq!(view.warning.as_deref(), Some(AI_WITHOUT_PDF));
+        assert_eq!(fs::read(&path)?, bytes);
+    }
+    Ok(())
 }

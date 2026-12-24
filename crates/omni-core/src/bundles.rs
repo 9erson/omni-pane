@@ -22,10 +22,17 @@ pub fn is_lpdf_bundle(path: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("lpdf"))
 }
 
-/// Best-effort language subtag of the process locale environment
-/// (`LC_ALL` > `LC_MESSAGES` > `LANG`), defaulting to `en` when nothing
-/// usable is set. GPUI-free and filesystem-free.
+/// The user's preferred locale tag: the first macOS preferred language
+/// (apps launched from Finder carry no `LANG`), else the process locale
+/// environment (`LC_ALL` > `LC_MESSAGES` > `LANG`), defaulting to `en`.
 pub fn system_locale() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(language) = objc2_foundation::NSLocale::preferredLanguages().firstObject() {
+        let tag = normalize_locale_tag(&language.to_string());
+        if !tag.is_empty() {
+            return tag;
+        }
+    }
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(value) = std::env::var(key) {
             let tag = normalize_locale_tag(&value);
@@ -37,8 +44,8 @@ pub fn system_locale() -> String {
     "en".to_owned()
 }
 
-/// Language tag used for matching: lowercase, codeset and modifier stripped
-/// (`en_US.UTF-8` → `en_us`), empty when the value carries no usable
+/// Language tag used for matching: lowercase, `_`-separated, codeset and
+/// modifier stripped (`en_US.UTF-8` and `en-US` → `en_us`), empty when the value carries no usable
 /// language subtag (`C`, empty strings).
 fn normalize_locale_tag(raw: &str) -> String {
     let head = raw.split('.').next().unwrap_or(raw);
@@ -47,7 +54,11 @@ fn normalize_locale_tag(raw: &str) -> String {
     if language.len() < 2 || !language.chars().all(|c| c.is_ascii_alphabetic()) {
         return String::new();
     }
-    head.to_ascii_lowercase()
+    match head.to_ascii_lowercase().replace('-', "_") {
+        // Legacy bundles name folders `English.lproj`.
+        tag if tag == "english" => "en".to_owned(),
+        tag => tag,
+    }
 }
 
 /// `tag` covers `locale` when they are equal after normalization or when one
@@ -104,14 +115,24 @@ pub fn resolve_lpdf_pdf(bundle: &Path, locale: &str) -> Option<PathBuf> {
                 .unwrap_or_default(),
         )
     };
-    // Locale match, then English, then first available — in that order.
-    for want in [locale, "en"] {
-        if let Some((_, pdf)) = with_pdf
-            .iter()
-            .find(|(lproj, _)| locale_matches(&tag_of(lproj), want))
-        {
-            return Some(pdf.clone());
-        }
+    // Locale match, same language in another region or script, English,
+    // then first available — in that order.
+    let language = |tag: &str| tag.split('_').next().unwrap_or_default().to_owned();
+    let found = with_pdf
+        .iter()
+        .find(|(lproj, _)| locale_matches(&tag_of(lproj), locale))
+        .or_else(|| {
+            with_pdf
+                .iter()
+                .find(|(lproj, _)| language(&tag_of(lproj)) == language(locale))
+        })
+        .or_else(|| {
+            with_pdf
+                .iter()
+                .find(|(lproj, _)| locale_matches(&tag_of(lproj), "en"))
+        });
+    if let Some((_, pdf)) = found {
+        return Some(pdf.clone());
     }
     if let Some((_, pdf)) = with_pdf.first() {
         return Some(pdf.clone());
@@ -264,6 +285,28 @@ mod tests {
             resolve_lpdf_pdf(&no_english, "zh"),
             Some(no_english.join("Contents/Resources/fr.lproj/Guide.pdf"))
         );
+    }
+
+    #[test]
+    fn lpdf_matches_macos_language_tags_and_legacy_folder_names() {
+        let dir = tempdir().unwrap();
+        let bundle = make_bundle(
+            dir.path(),
+            "Tags.lpdf",
+            &[
+                ("English", &["a.pdf"]),
+                ("pt_BR", &["b.pdf"]),
+                ("zh_CN", &["c.pdf"]),
+            ],
+        );
+        let res = bundle.join("Contents/Resources");
+        for (locale, expected) in [
+            ("pt-BR", "pt_BR.lproj/b.pdf"),
+            ("zh-Hans-CN", "zh_CN.lproj/c.pdf"),
+            ("de-DE", "English.lproj/a.pdf"),
+        ] {
+            assert_eq!(resolve_lpdf_pdf(&bundle, locale), Some(res.join(expected)));
+        }
     }
 
     #[test]

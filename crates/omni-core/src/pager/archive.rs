@@ -849,7 +849,11 @@ fn ofd_plan_inner(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Result<
 /// archive browser applies to every member.
 fn join_member(doc_root: &str, base: &str) -> Result<String> {
     ensure!(base.len() <= 1024, "Oversized OFD page path");
-    let dir = doc_root.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    // A leading `/` is relative to the package root, not the document.
+    let dir = match doc_root.rsplit_once('/') {
+        Some((dir, _)) if !base.starts_with('/') => dir,
+        _ => "",
+    };
     let mut parts: Vec<&str> = dir
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")

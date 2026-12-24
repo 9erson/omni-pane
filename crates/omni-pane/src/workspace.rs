@@ -1096,7 +1096,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         for path in paths {
-            if path.is_dir() {
+            if path.is_dir() && omni_core::bundles::resolve_lpdf_bundle(&path).is_none() {
                 self.state.set_explorer(true);
                 self.explorer.update(cx, |e, cx| {
                     e.add_root(path.canonicalize().unwrap_or_else(|_| path.clone()), cx)
@@ -1116,7 +1116,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = path.canonicalize().unwrap_or(path);
-        if !path.is_dir() {
+        if !path.is_dir() || omni_core::bundles::resolve_lpdf_bundle(&path).is_some() {
             self.open_path(path, false, w, cx);
             return;
         }
@@ -1245,9 +1245,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let path = path.canonicalize().unwrap_or(path);
+        // An LPDF bundle opens as its localized PDF (#435), so that file
+        // identifies an already-open bundle tab.
+        let bundle_pdf = omni_core::bundles::resolve_lpdf_bundle(&path);
         // Already open: activate instead of duplicating; a non-preview open
         // clears the existing tab's preview flag (model work).
-        if let Some(id) = self.state.tab_for_path(&path) {
+        if let Some(id) = self
+            .state
+            .tab_for_path(bundle_pdf.as_deref().unwrap_or(&path))
+        {
             if !preview {
                 self.state.clear_preview(id);
             }
@@ -1262,19 +1268,16 @@ impl Workspace {
             let doc = self.state.create_document(path);
             self.state.set_doc_recovery(doc, Some(recovery));
             Resource::Editor(doc)
-        } else if path.is_dir() {
+        } else if let Some(pdf) = bundle_pdf {
             // Apple Localized PDF bundles (#435) resolve their best-matching
             // localized PDF (system locale → English → first available) and
-            // open read-only in the PDF viewer; every other directory keeps
-            // the folder listing.
-            if let Some(pdf) = omni_core::bundles::resolve_lpdf_bundle(&path) {
-                Resource::Media {
-                    path: pdf,
-                    state: MediaState::for_kind(omni_core::viewer::ViewerKind::Pdf),
-                }
-            } else {
-                Resource::Directory(path)
+            // open read-only in the PDF viewer.
+            Resource::Media {
+                path: pdf,
+                state: MediaState::for_kind(omni_core::viewer::ViewerKind::Pdf),
             }
+        } else if path.is_dir() {
+            Resource::Directory(path)
         } else {
             use omni_core::viewer::{FileRoute, file_route};
             match file_route(&path) {
