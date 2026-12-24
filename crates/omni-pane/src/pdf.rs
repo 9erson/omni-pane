@@ -1,8 +1,10 @@
 mod crop;
+mod draw;
 mod export;
 mod markup;
 mod ocr;
 mod permissions;
+mod shapes;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -465,6 +467,14 @@ enum PageMutation {
     /// whole-document snapshot the page mutations use so failed writes
     /// never change the open document and annotations share one history.
     Annotate(markup::AnnotationEdit),
+    /// Replace the baked canvas-shape tail on one page (#443): remove the
+    /// previous `tail` objects and draw `shapes` in their place, staged
+    /// like `Annotate`.
+    Shapes {
+        page: u32,
+        tail: usize,
+        shapes: Vec<omni_core::pdf_markup::CanvasShape>,
+    },
     Undo,
     Redo,
 }
@@ -916,7 +926,7 @@ fn mutate_document_in_worker<'a>(
     // must never shift the live document.
     if matches!(
         mutation,
-        PageMutation::Crop { .. } | PageMutation::Annotate(_)
+        PageMutation::Crop { .. } | PageMutation::Annotate(_) | PageMutation::Shapes { .. }
     ) {
         let mut staged = pdfium
             .load_pdf_from_byte_vec(before.clone(), None)
@@ -1069,6 +1079,9 @@ fn apply_page_mutation(
                 .map_err(|_| "Cannot insert pages".to_owned())
         }
         PageMutation::Annotate(edit) => markup::apply_annotation_edit(doc, edit),
+        PageMutation::Shapes { page, tail, shapes } => {
+            shapes::apply_shape_mutation(doc, *page, *tail, shapes)
+        }
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
         }
@@ -1995,6 +2008,16 @@ pub struct PdfView {
     /// The sidebar's shared inline note editor; shown while `note_editing`
     /// matches a row.
     note_input: Entity<InputState>,
+    /// The active canvas drawing tool (#443); `None` reads and annotates
+    /// as before, keeping default tabs toolbar-free.
+    draw_tool: Option<omni_core::pdf_markup::ShapeKind>,
+    /// The in-progress shape drag (#443): the page it started on and the
+    /// pure draft growing with the pointer.
+    draw_draft: Option<(u32, omni_core::pdf_markup::ShapeDraft)>,
+    /// The selected canvas shape: `(page, index in that page's list)`.
+    selected_shape: Option<(u32, usize)>,
+    /// A live move or resize drag over the selected shape (#443).
+    shape_drag: Option<draw::ShapeDrag>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -2154,6 +2177,10 @@ impl PdfView {
             pending_note_page: None,
             last_press_point: None,
             note_input,
+            draw_tool: None,
+            draw_draft: None,
+            selected_shape: None,
+            shape_drag: None,
             tab_id,
         };
         cx.on_release(|this, cx| {
@@ -2874,6 +2901,10 @@ impl PdfView {
             );
             self.session = omni_core::pdf_edit::PdfEditSession::original(count);
             self.rail_selection.clear();
+            self.draw_tool = None;
+            self.draw_draft = None;
+            self.selected_shape = None;
+            self.shape_drag = None;
         }
         self.page_sizes = layout.page_sizes;
         self.page_labels = omni_core::pdf_reading::PageLabels::from_labels(layout.page_labels);
@@ -2895,6 +2926,11 @@ impl PdfView {
         self.link_cache.clear();
         if structural {
             self.clear_selection();
+            // Shape indices shift with the pages (#443): the drag and the
+            // selection identity are stale.
+            self.draw_draft = None;
+            self.selected_shape = None;
+            self.shape_drag = None;
             self.rail_selection.retain_len(count);
             self.current_page = self.current_page.min(count.saturating_sub(1) as u32);
             if let Some(primary) = self.rail_selection.primary() {
@@ -3728,6 +3764,32 @@ impl PdfView {
             PdfCommand::CycleMarkupColor => self.cycle_markup_color(cx),
             PdfCommand::CycleMarkupFilter => self.cycle_markup_filter(cx),
             PdfCommand::SaveFlattenedCopy => self.save_flattened_copy(cx),
+            // Canvas drawing tools (#443): one command path for the
+            // palette, the sidebar toolbar and the shortcuts.
+            PdfCommand::DrawRectangle => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Rectangle, window, cx)
+            }
+            PdfCommand::DrawSquare => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Square, window, cx)
+            }
+            PdfCommand::DrawOval => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Oval, window, cx)
+            }
+            PdfCommand::DrawCircle => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Circle, window, cx)
+            }
+            PdfCommand::DrawLine => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Line, window, cx)
+            }
+            PdfCommand::DrawArrow => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Arrow, window, cx)
+            }
+            PdfCommand::DrawInk => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Ink, window, cx)
+            }
+            PdfCommand::CancelDrawTool => self.cancel_draw_tool(cx),
+            PdfCommand::DeleteShape(page, index) => self.delete_shape(page, index, window, cx),
+            PdfCommand::RecolorShape(page, index) => self.recolor_shape(page, index, window, cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -4566,6 +4628,12 @@ impl PdfView {
                         this.markup.clear();
                         this.note_editing = None;
                         this.pending_note_page = None;
+                        // And a fresh shape model (#443): the old page
+                        // identities are gone with the document.
+                        this.draw_tool = None;
+                        this.draw_draft = None;
+                        this.selected_shape = None;
+                        this.shape_drag = None;
                         this.refresh_markup(window, cx);
                         if need_scroll {
                             this.jump(clamped_page, ScrollStrategy::Top);
@@ -4584,6 +4652,10 @@ impl PdfView {
                         this.edit_status = None;
                         this.page_mutation = false;
                         this.markup.clear();
+                        this.draw_tool = None;
+                        this.draw_draft = None;
+                        this.selected_shape = None;
+                        this.shape_drag = None;
                         this.note_editing = None;
                         this.pending_note_page = None;
                     }
@@ -5107,6 +5179,10 @@ impl PdfView {
         }
         if self.crop.is_some() {
             self.crop_press(event.position);
+        } else if self.draw_tool.is_some() {
+            self.draw_press(event.position);
+        } else if self.shape_press(event.position) {
+            // A shape hit owns the press: selection, not text selection.
         } else {
             self.selection_press(event.position, event.modifiers.shift);
         }
@@ -5114,6 +5190,12 @@ impl PdfView {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draw_draft.is_some() {
+            self.draw_release(window, cx);
+        }
+        if self.shape_drag.is_some() {
+            self.shape_drag_release(window, cx);
+        }
         if let Some(crop) = &mut self.crop {
             crop.release();
         }
@@ -5186,6 +5268,22 @@ impl PdfView {
         if self.crop.is_some() {
             if event.dragging() {
                 self.crop_drag(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        // #443: an open shape draft or a shape drag owns the pointer; the
+        // text selection never starts under it.
+        if self.draw_draft.is_some() {
+            if event.dragging() {
+                self.draw_drag(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        if self.shape_drag.is_some() {
+            if event.dragging() {
+                self.shape_drag_move(event.position);
                 cx.notify();
             }
             return;
@@ -5344,6 +5442,16 @@ impl PdfView {
                         })),
                 );
             }
+        }
+
+        // Canvas shapes (#443): the live overlay draws the session model
+        // (plus any draft or selection) over the raster, so a committed
+        // shape is visible the instant its drag ends, before the
+        // shape-baked raster lands.
+        if self.crop.is_none()
+            && let Some(layer) = self.draw_overlay(page_u32 as usize, dw, dh, pw)
+        {
+            card = card.child(layer);
         }
 
         div()
@@ -5795,7 +5903,8 @@ impl PdfView {
     /// markup color, and one interactive row per annotation — click to
     /// jump to its page, edit note text inline, cycle its color, delete.
     fn render_markup_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        use omni_core::pdf_markup::{MarkupFilter, MarkupKind, PALETTE};
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        use omni_core::pdf_markup::{MarkupFilter, MarkupKind, PALETTE, ShapeKind};
 
         let dot = |color: omni_core::pdf_markup::MarkupColor| {
             let hex = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
@@ -5818,6 +5927,7 @@ impl PdfView {
             MarkupFilter::All,
             MarkupFilter::Notes,
             MarkupFilter::Highlights,
+            MarkupFilter::Shapes,
         ] {
             let active = self.markup_filter == filter;
             let mut chip = Button::new(("pdf-markup-filter", filter as usize))
@@ -5856,6 +5966,50 @@ impl PdfView {
                 .on_click(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
         );
 
+        // The canvas drawing tools (#443): one toggle button per shape
+        // kind, routed through the shared command surface for palette and
+        // menu parity. The active tool highlights and the click on the
+        // page draws.
+        let tools = [
+            (PdfCommand::DrawRectangle, "▭", "Draw Rectangle"),
+            (PdfCommand::DrawSquare, "▯", "Draw Square"),
+            (PdfCommand::DrawOval, "◯", "Draw Oval"),
+            (PdfCommand::DrawCircle, "⬤", "Draw Circle"),
+            (PdfCommand::DrawLine, "╱", "Draw Line"),
+            (PdfCommand::DrawArrow, "↗", "Draw Arrow"),
+            (PdfCommand::DrawInk, "✎", "Draw Ink Sketch"),
+        ];
+        for (command, glyph, tip) in tools {
+            let active = match command {
+                PdfCommand::DrawRectangle => self.draw_tool == Some(ShapeKind::Rectangle),
+                PdfCommand::DrawSquare => self.draw_tool == Some(ShapeKind::Square),
+                PdfCommand::DrawOval => self.draw_tool == Some(ShapeKind::Oval),
+                PdfCommand::DrawCircle => self.draw_tool == Some(ShapeKind::Circle),
+                PdfCommand::DrawLine => self.draw_tool == Some(ShapeKind::Line),
+                PdfCommand::DrawArrow => self.draw_tool == Some(ShapeKind::Arrow),
+                PdfCommand::DrawInk => self.draw_tool == Some(ShapeKind::Ink),
+                _ => false,
+            };
+            let run = self.shell.workspace_run.clone();
+            let command = Command::Viewer(ViewerCommand::Pdf(command));
+            let mut button = Button::new(SharedString::from(format!(
+                "pdf-markup-tool-{}",
+                tip.replace(' ', "-")
+            )))
+            .xsmall()
+            .label(glyph)
+            .tooltip(tip)
+            .on_click(move |_, w, cx| {
+                if let Some(run) = &run {
+                    run(command, w, cx);
+                }
+            });
+            if active {
+                button = button.primary();
+            }
+            toolbar = toolbar.child(button);
+        }
+
         let mut rows = div()
             .id("pdf-markup-rows")
             .flex()
@@ -5864,20 +6018,119 @@ impl PdfView {
             .min_h_0()
             .overflow_y_scroll()
             .on_action(cx.listener(|this, _: &Escape, _w, cx| this.cancel_note_edit(cx)));
-        let filtered = self.filtered_markup();
+        // One merged row list: worker-extracted annotations first, then
+        // the session-carried canvas shapes (#443), each under the active
+        // filter.
+        enum SidebarRow<'a> {
+            Annotation(&'a omni_core::pdf_markup::AnnotationInfo),
+            Shape(usize, usize, &'a omni_core::pdf_markup::CanvasShape),
+        }
+        let mut filtered: Vec<SidebarRow> = self
+            .markup
+            .iter()
+            .filter(|info| self.markup_filter.matches(info.kind))
+            .map(SidebarRow::Annotation)
+            .collect();
+        if self.markup_filter.matches_shapes() {
+            for (page, entry) in self.session.pages().iter().enumerate() {
+                for (index, shape) in entry.shapes.iter().enumerate() {
+                    filtered.push(SidebarRow::Shape(page, index, shape));
+                }
+            }
+        }
         if filtered.is_empty() {
+            let empty = if self.markup.is_empty()
+                && self.session.pages().iter().all(|p| p.shapes.is_empty())
+            {
+                "No highlights, notes or shapes yet. Select text and choose Highlight, add a sticky note, or pick a drawing tool."
+            } else {
+                "Nothing matches this filter"
+            };
             rows = rows.child(
                 div()
                     .p_2()
                     .text_color(cx.theme().muted_foreground)
-                    .child(if self.markup.is_empty() {
-                        "No highlights or notes yet. Select text and choose Highlight, or add a sticky note."
-                    } else {
-                        "Nothing matches this filter"
-                    }),
+                    .child(empty),
             );
         }
-        for info in filtered {
+        for row in filtered {
+            let SidebarRow::Annotation(info) = row else {
+                let SidebarRow::Shape(page, index, shape) = row else {
+                    unreachable!("sidebar row");
+                };
+                let page_u32 = page as u32;
+                let page_label = self.page_labels.label_for(page);
+                let kind_label = shape.kind.label();
+                let mut shape_row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(dot(shape.color))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{kind_label} · {page_label}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pdf-shape-row-{page}-{index}")))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.jump(page_u32, ScrollStrategy::Top);
+                                this.reveal_hud(w, cx);
+                                cx.notify();
+                            }))
+                            .child("Canvas shape"),
+                    );
+                let run = self.shell.workspace_run.clone();
+                let recolor = Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecolorShape(
+                    page_u32, index,
+                )));
+                let delete_run = self.shell.workspace_run.clone();
+                let delete =
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteShape(page_u32, index)));
+                let mut actions = div().flex().items_center().gap_0p5();
+                let mut recolor_button = Button::new(SharedString::from(format!(
+                    "pdf-shape-recolor-{page}-{index}"
+                )))
+                .xsmall()
+                .icon(IconName::Palette)
+                .tooltip("Change color")
+                .on_click(move |_, w, cx| {
+                    if let Some(run) = &run {
+                        run(recolor, w, cx);
+                    }
+                });
+                if self.selected_shape == Some((page_u32, index)) {
+                    recolor_button = recolor_button.primary();
+                }
+                actions = actions.child(recolor_button).child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-shape-delete-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Delete)
+                    .tooltip("Delete shape")
+                    .on_click(move |_, w, cx| {
+                        if let Some(run) = &delete_run {
+                            run(delete, w, cx);
+                        }
+                    }),
+                );
+                shape_row = shape_row.child(actions);
+                rows = rows.child(shape_row);
+                continue;
+            };
+
             let (page, index) = (info.page, info.index);
             let editing = self.note_editing == Some((page, index));
             let page_label = self.page_labels.label_for(page as usize);
@@ -8455,6 +8708,142 @@ mod tests {
     }
 
     #[gpui::test]
+    fn draw_tool_drag_commits_shape_select_move_and_undo(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_path, window, dispatched) = edit_test_view(cx, "draw");
+        window
+            .update(cx, |this, w, cx| {
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                let press = |x: f64, y: f64| MouseDownEvent {
+                    position: pos(x, y),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                };
+                let move_to = |x: f64, y: f64| MouseMoveEvent {
+                    position: pos(x, y),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                };
+
+                // Activating the tool routes through the shared command
+                // surface and stays off the dirty list.
+                this.apply_pdf_command(PdfCommand::DrawRectangle, w, cx);
+                assert_eq!(
+                    this.draw_tool,
+                    Some(omni_core::pdf_markup::ShapeKind::Rectangle)
+                );
+                assert!(!this.is_dirty());
+
+                // A click is not a shape: nothing commits.
+                this.on_mouse_down(&press(300., 300.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(300., 300.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.session.pages()[0].shapes.is_empty());
+
+                // A real drag commits exactly one undoable shape.
+                this.on_mouse_down(&press(153., 198.), w, cx);
+                this.on_mouse_move(&move_to(459., 396.), w, cx);
+                assert!(this.draw_draft.is_some(), "the draft is live mid-drag");
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(459., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_none());
+                assert_eq!(this.session.pages()[0].shapes.len(), 1);
+                let bounds = this.session.pages()[0].shapes[0].bounds();
+                assert!(
+                    (bounds.0 - 153. / 612.).abs() < 1e-3 && (bounds.1 - 198. / 792.).abs() < 1e-3,
+                    "the geometry is normalized page space"
+                );
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(
+                    matches!(
+                        dispatched.lock().unwrap().as_slice(),
+                        [Command::PromoteTab(_)]
+                    ),
+                    "the first edit promotes the preview tab"
+                );
+
+                // The fake worker never replies, so the in-flight flag is
+                // cleared by hand — the session applied optimistically,
+                // exactly what a real completion would confirm.
+                this.page_mutation = false;
+
+                // The tool stays active for the next stroke; cancelling
+                // it returns the canvas to reading and selecting.
+                this.apply_pdf_command(PdfCommand::CancelDrawTool, w, cx);
+                assert_eq!(this.draw_tool, None);
+
+                // Pressing inside the shape selects it and arms a move.
+                this.on_mouse_down(&press(300., 320.), w, cx);
+                assert_eq!(this.selected_shape, Some((0, 0)));
+                this.on_mouse_move(&move_to(390., 396.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(390., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                let moved = this.session.pages()[0].shapes[0].bounds();
+                assert!(
+                    moved.0 > bounds.0,
+                    "the shape moved right: {:?} → {:?}",
+                    bounds,
+                    moved
+                );
+                assert!(this.selected_shape == Some((0, 0)));
+                this.page_mutation = false;
+
+                // ⌘Z undoes the move, then the draw.
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert_eq!(
+                    this.session.pages()[0].shapes[0].bounds(),
+                    bounds,
+                    "the move undid"
+                );
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(this.session.pages()[0].shapes.is_empty());
+                assert!(!this.is_dirty() && !this.can_undo());
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Redo, w, cx);
+                assert_eq!(this.session.pages()[0].shapes.len(), 1);
+
+                // Clicking empty space deselects but never steals the
+                // press from the text selection.
+                this.on_mouse_down(&press(30., 30.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(30., 30.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert_eq!(this.selected_shape, None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn crop_drag_updates_inspector_and_dispatches_one_document_edit(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
         let (_, window, dispatched) = edit_test_view(cx, "crop");
@@ -8716,6 +9105,187 @@ mod tests {
         worker.tx.send(WorkerReq::Close { doc_id: 4421 }).unwrap();
         worker.tx.send(WorkerReq::Close { doc_id: 4422 }).unwrap();
         let _ = note_index;
+    }
+
+    /// Bind the engine once and drive the worker functions directly: a
+    /// second `FPDF_InitLibrary` on the same dylib is undefined behavior,
+    /// so object introspection shares the worker's own binding.
+    fn shapes_test_engine() -> Option<Pdfium> {
+        let cwd = std::env::current_dir().ok();
+        let candidates = candidate_pdfium_paths(None, None, cwd.as_deref());
+        bind_pdfium_from_candidates(&candidates)
+            .ok()
+            .map(Pdfium::new)
+    }
+
+    /// The stroke colors of every path object on page 0, in order.
+    fn page0_path_strokes(pdfium: &Pdfium, path: &Path) -> Vec<(u8, u8, u8)> {
+        let Ok(doc) = pdfium.load_pdf_from_file(path, None) else {
+            panic!("saved PDF must reopen for inspection");
+        };
+        let page = doc.pages().get(0).expect("page 0");
+        let mut strokes = Vec::new();
+        for object in page.objects().iter() {
+            if let Some(path) = object.as_path_object()
+                && let Ok(color) = path.stroke_color()
+            {
+                strokes.push((color.red(), color.green(), color.blue()));
+            }
+        }
+        strokes
+    }
+
+    fn test_rect_shape(
+        color: omni_core::pdf_markup::MarkupColor,
+    ) -> omni_core::pdf_markup::CanvasShape {
+        omni_core::pdf_markup::CanvasShape {
+            kind: omni_core::pdf_markup::ShapeKind::Rectangle,
+            color,
+            geometry: omni_core::pdf_markup::ShapeGeometry::Corners {
+                from: (0.1, 0.2),
+                to: (0.4, 0.5),
+            },
+        }
+    }
+
+    fn test_ink_shape(
+        color: omni_core::pdf_markup::MarkupColor,
+    ) -> omni_core::pdf_markup::CanvasShape {
+        omni_core::pdf_markup::CanvasShape {
+            kind: omni_core::pdf_markup::ShapeKind::Ink,
+            color,
+            geometry: omni_core::pdf_markup::ShapeGeometry::Ink {
+                points: vec![(0.1, 0.1), (0.3, 0.3), (0.5, 0.2)],
+            },
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_shapes_bake_as_path_objects_and_round_trip_save_undo_flatten() {
+        let Some(engine) = shapes_test_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        // Never destroy the library: other tests in this process run the
+        // shared worker on the same dylib, and `FPDF_DestroyLibrary` would
+        // pull the ground out from under it. `ManuallyDrop` keeps the
+        // documents borrowed from it alive past the test body.
+        let pdfium = std::mem::ManuallyDrop::new(engine);
+        let dir = std::env::temp_dir().join(format!("omni-pdf-shapes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("shapes.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta", "second page"]),
+        )
+        .unwrap();
+        let mut docs = HashMap::new();
+        let mut history = HashMap::new();
+        open_document_in_worker(&pdfium, &mut docs, 4430, &source, None);
+        fn bake<'a>(
+            pdfium: &'a Pdfium,
+            docs: &mut HashMap<u64, PdfDocument<'a>>,
+            history: &mut HashMap<u64, DocHistory>,
+            page: u32,
+            tail: usize,
+            shapes: Vec<omni_core::pdf_markup::CanvasShape>,
+        ) {
+            mutate_document_in_worker(
+                pdfium,
+                docs,
+                history,
+                4430,
+                PageMutation::Shapes { page, tail, shapes },
+            )
+            .expect("the shape mutation succeeds");
+        }
+        fn save_to<'a>(docs: &HashMap<u64, PdfDocument<'a>>, path: &Path) {
+            let doc = docs.get(&4430).expect("document open");
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|_| "Cannot write the PDF".to_owned())
+                .expect("serialize");
+            fs::write(path, bytes).unwrap();
+        }
+
+        // Draw a rectangle and an ink stroke on page 1: each bakes as one
+        // stroked path object at the page tail.
+        let rect = test_rect_shape(omni_core::pdf_markup::PALETTE[2]);
+        let ink = test_ink_shape(omni_core::pdf_markup::PALETTE[3]);
+        bake(&pdfium, &mut docs, &mut history, 0, 0, vec![rect, ink]);
+        let saved = dir.join("shapes-live.pdf");
+        save_to(&docs, &saved);
+        let strokes = page0_path_strokes(&pdfium, &saved);
+        assert_eq!(strokes.len(), 2, "one path object per shape");
+        assert_eq!(
+            strokes[0],
+            (
+                omni_core::pdf_markup::PALETTE[2].r,
+                omni_core::pdf_markup::PALETTE[2].g,
+                omni_core::pdf_markup::PALETTE[2].b
+            )
+        );
+        assert_eq!(
+            strokes[1],
+            (
+                omni_core::pdf_markup::PALETTE[3].r,
+                omni_core::pdf_markup::PALETTE[3].g,
+                omni_core::pdf_markup::PALETTE[3].b
+            )
+        );
+
+        // Replacing the tail redraws exactly the baked region: one shape
+        // left, same object count.
+        let moved = test_rect_shape(omni_core::pdf_markup::PALETTE[2]).moved(0.2, 0.1);
+        bake(&pdfium, &mut docs, &mut history, 0, 2, vec![moved]);
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            1,
+            "tail replaced"
+        );
+
+        // Undo restores the whole-document snapshot with both shapes.
+        mutate_document_in_worker(&pdfium, &mut docs, &mut history, 4430, PageMutation::Undo)
+            .expect("undo succeeds");
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            2,
+            "undo restores both shapes"
+        );
+
+        // Rotating the page keeps the shapes baked: the tail rides the
+        // page content.
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4430,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        )
+        .expect("rotate succeeds");
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            2,
+            "rotation keeps the shapes"
+        );
+
+        // A flattened copy keeps the shapes (they are page content, not
+        // annotations).
+        let doc = docs.get(&4430).expect("document open");
+        let flat_bytes = markup::flatten_in_worker(&pdfium, doc).expect("flatten succeeds");
+        let flat = dir.join("shapes-flattened.pdf");
+        fs::write(&flat, flat_bytes).unwrap();
+        assert_eq!(
+            page0_path_strokes(&pdfium, &flat).len(),
+            2,
+            "shapes survive flattening as content"
+        );
+        fs::remove_dir_all(dir).ok();
     }
 
     #[::core::prelude::v1::test]

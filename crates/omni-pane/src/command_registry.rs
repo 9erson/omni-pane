@@ -1141,6 +1141,49 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         pdf(PdfCommand::SaveFlattenedCopy),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
+    // Canvas drawing tools (#443): each verb toggles its tool; drawing
+    // happens by dragging on the page. Default read-only tabs stay
+    // toolbar-free until a tool is picked.
+    spec(
+        "Draw Rectangle",
+        pdf(PdfCommand::DrawRectangle),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Square",
+        pdf(PdfCommand::DrawSquare),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Oval",
+        pdf(PdfCommand::DrawOval),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Circle",
+        pdf(PdfCommand::DrawCircle),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Line",
+        pdf(PdfCommand::DrawLine),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Arrow",
+        pdf(PdfCommand::DrawArrow),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Ink Sketch",
+        pdf(PdfCommand::DrawInk),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cancel Draw Tool",
+        pdf(PdfCommand::CancelDrawTool),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
     spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),

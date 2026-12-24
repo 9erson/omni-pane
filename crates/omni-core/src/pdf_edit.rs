@@ -11,7 +11,7 @@
 //! through [`PdfEditSession::rollback`]. Page content never changes here —
 //! crop requests travel with the entry through reorders and history.
 
-use crate::pdf_markup::{MarkupColor, MarkupKind};
+use crate::pdf_markup::{CanvasShape, MarkupColor, MarkupKind};
 use std::path::PathBuf;
 
 /// Finite, non-empty rectangle in unrotated PDF points (left, bottom, right, top).
@@ -110,6 +110,10 @@ pub const MAX_HISTORY: usize = 64;
 /// cannot bloat the saved PDF with a single annotation.
 pub const MAX_MARKUP_TEXT_CHARS: usize = 2_000;
 
+/// The most canvas shapes one page may carry (#443), so a runaway
+/// drawing session cannot bloat either the session or the saved PDF.
+pub const MAX_SHAPES_PER_PAGE: usize = 256;
+
 /// The honest explanation carried by every destructive page command on a
 /// permission-restricted document (#438 acceptance 5).
 pub const PROTECTED_EDIT_BLOCKER: &str =
@@ -170,6 +174,11 @@ pub struct PdfPageEntry {
     pub rotation: Rotation,
     /// Requested box before per-page clipping by the worker.
     pub crop: Option<CropBox>,
+    /// Canvas shapes drawn on this page (#443), in draw order. The pure
+    /// session model is the edit-side source of truth; the worker bakes
+    /// them into page content through the staged-write pipeline, so the
+    /// shapes ride page moves and die with page deletion automatically.
+    pub shapes: Vec<CanvasShape>,
 }
 
 /// What an applied operation did, so the rail can follow the pages it
@@ -240,6 +249,17 @@ pub enum PdfEditOp {
     },
     /// Delete the annotation at `index` within `page` (#442).
     DeleteMarkup { page: usize, index: u32 },
+    /// Draw one canvas shape (#443) at the end of `page`'s shape list.
+    AddShape { page: usize, shape: CanvasShape },
+    /// Replace the shape at `index` within `page` (#443) — a move, a
+    /// resize, or a recolor all travel as the shape's new value.
+    EditShape {
+        page: usize,
+        index: usize,
+        shape: CanvasShape,
+    },
+    /// Delete the shape at `index` within `page` (#443).
+    DeleteShape { page: usize, index: usize },
 }
 
 /// One undo/redo snapshot of the whole logical document: the page list
@@ -289,6 +309,7 @@ impl PdfEditSession {
                     source: PdfPageSource::Original(i as u32),
                     rotation: Rotation::default(),
                     crop: None,
+                    shapes: Vec::new(),
                 })
                 .collect(),
         )
@@ -411,6 +432,7 @@ impl PdfEditSession {
                         source: PdfPageSource::Blank,
                         rotation: Rotation::default(),
                         crop: None,
+                        shapes: Vec::new(),
                     },
                 );
                 PdfEditOutcome {
@@ -435,6 +457,7 @@ impl PdfEditSession {
                         },
                         rotation: Rotation::default(),
                         crop: None,
+                        shapes: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 self.state.pages.splice(*at..*at, entries);
@@ -486,6 +509,53 @@ impl PdfEditSession {
             }
             PdfEditOp::DeleteMarkup { page, .. } => {
                 self.markup_page_bounds(*page)?;
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            // Shape edits (#443) mutate the page entry's shape list, so
+            // they share the markup epoch, the dirty flag and the history
+            // with everything else — and ride page moves for free.
+            PdfEditOp::AddShape { page, shape } => {
+                self.shape_list_mut(*page)?;
+                let shapes = &mut self.state.pages[*page].shapes;
+                validate_shape(shapes.len(), shape)?;
+                shapes.push(shape.clone());
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::EditShape { page, index, shape } => {
+                self.shape_list_mut(*page)?;
+                let shapes = &mut self.state.pages[*page].shapes;
+                if *index >= shapes.len() {
+                    return Err(format!("Shape {} is out of range", index + 1));
+                }
+                if shapes[*index] == *shape {
+                    return Ok(PdfEditOutcome {
+                        changed: false,
+                        affected_at: None,
+                    });
+                }
+                validate_shape(shapes.len() - 1, shape)?;
+                shapes[*index] = shape.clone();
+                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DeleteShape { page, index } => {
+                self.shape_list_mut(*page)?;
+                let shapes = &mut self.state.pages[*page].shapes;
+                if *index >= shapes.len() {
+                    return Err(format!("Shape {} is out of range", index + 1));
+                }
+                shapes.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 PdfEditOutcome {
                     changed: true,
@@ -560,6 +630,25 @@ impl PdfEditSession {
             Err(format!("Page {} is out of range", page + 1))
         }
     }
+
+    /// Bounds-check a shape op's page (#443). Shapes are session-owned
+    /// (unlike worker-addressed annotations), so only the page is looked
+    /// up here; the per-shape index is validated by the op arm.
+    fn shape_list_mut(&mut self, page: usize) -> Result<(), String> {
+        self.markup_page_bounds(page)
+    }
+}
+
+/// Shared shape validation (#443): the per-page cap and drawable
+/// geometry, refused honestly before the session changes.
+fn validate_shape(shapes_len: usize, shape: &CanvasShape) -> Result<(), String> {
+    if shapes_len >= MAX_SHAPES_PER_PAGE {
+        return Err("This page has too many shapes".to_owned());
+    }
+    if !shape.is_valid() {
+        return Err("The shape is too small or off the page".to_owned());
+    }
+    Ok(())
 }
 
 /// Sort, deduplicate and bounds-check operation indices.
@@ -1358,4 +1447,183 @@ fn restoring_a_snapshot_rolls_back_markup_edits_wholesale() {
     s.restore_snapshot(&before);
     assert!(!s.is_dirty());
     assert!(!s.can_undo());
+}
+
+// --- Canvas shape ops (#443): shapes share the markup epoch and history ---
+
+#[cfg(test)]
+fn test_rect() -> crate::pdf_markup::CanvasShape {
+    crate::pdf_markup::CanvasShape {
+        kind: crate::pdf_markup::ShapeKind::Rectangle,
+        color: crate::pdf_markup::DEFAULT_COLOR,
+        geometry: crate::pdf_markup::ShapeGeometry::Corners {
+            from: (0.1, 0.2),
+            to: (0.4, 0.5),
+        },
+    }
+}
+
+#[cfg(test)]
+fn test_ink() -> crate::pdf_markup::CanvasShape {
+    crate::pdf_markup::CanvasShape {
+        kind: crate::pdf_markup::ShapeKind::Ink,
+        color: crate::pdf_markup::PALETTE[2],
+        geometry: crate::pdf_markup::ShapeGeometry::Ink {
+            points: vec![(0.1, 0.1), (0.3, 0.3), (0.5, 0.2)],
+        },
+    }
+}
+
+#[test]
+fn shape_add_edit_and_delete_dirty_undo_and_redo() {
+    let mut s = PdfEditSession::original(2);
+    assert!(
+        s.apply(&PdfEditOp::AddShape {
+            page: 0,
+            shape: test_rect(),
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].shapes, vec![test_rect()]);
+    assert!(s.is_dirty());
+    assert!(s.can_undo());
+
+    // Moving the shape through EditShape replaces its geometry.
+    let moved = s.pages()[0].shapes[0].moved(0.1, 0.0);
+    assert!(
+        s.apply(&PdfEditOp::EditShape {
+            page: 0,
+            index: 0,
+            shape: moved.clone(),
+        })
+        .unwrap()
+        .changed
+    );
+    assert_eq!(s.pages()[0].shapes[0], moved);
+
+    // Deleting removes it; the page list never moved.
+    assert!(
+        s.apply(&PdfEditOp::DeleteShape { page: 0, index: 0 })
+            .unwrap()
+            .changed
+    );
+    assert!(s.pages()[0].shapes.is_empty());
+    assert_eq!(s.page_count(), 2);
+
+    // Three stacked edits: three undos return to the clean baseline.
+    for _ in 0..3 {
+        assert!(s.undo());
+    }
+    assert!(!s.is_dirty() && !s.can_undo());
+    assert!(s.pages()[0].shapes.is_empty());
+    // And three redos restore the full sequence.
+    for _ in 0..3 {
+        assert!(s.redo());
+    }
+    assert!(s.pages()[0].shapes.is_empty(), "the shape was deleted last");
+}
+
+#[test]
+fn shapes_ride_page_edits_and_die_with_their_page() {
+    let mut s = PdfEditSession::original(3);
+    s.apply(&PdfEditOp::AddShape {
+        page: 1,
+        shape: test_ink(),
+    })
+    .unwrap();
+    // Move original page 1 to the front: its ink rides along.
+    s.apply(&PdfEditOp::MovePages {
+        indices: vec![1],
+        to: 0,
+    })
+    .unwrap();
+    assert_eq!(s.pages()[0].shapes, vec![test_ink()]);
+    assert!(s.pages()[1].shapes.is_empty());
+
+    // Deleting the shape's page deletes the shape with it.
+    s.apply(&PdfEditOp::DeletePages { indices: vec![0] })
+        .unwrap();
+    assert!(s.pages().iter().all(|p| p.shapes.is_empty()));
+    // Undo restores the page and its shape together.
+    assert!(s.undo());
+    assert_eq!(s.pages()[0].shapes, vec![test_ink()]);
+}
+
+#[test]
+fn shape_ops_refuse_out_of_range_and_invalid_shapes() {
+    let mut s = PdfEditSession::original(2);
+    assert_eq!(
+        s.apply(&PdfEditOp::AddShape {
+            page: 2,
+            shape: test_rect()
+        }),
+        Err("Page 3 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::EditShape {
+            page: 0,
+            index: 0,
+            shape: test_rect()
+        }),
+        Err("Shape 1 is out of range".to_owned())
+    );
+    assert_eq!(
+        s.apply(&PdfEditOp::DeleteShape { page: 0, index: 3 }),
+        Err("Shape 4 is out of range".to_owned())
+    );
+    // A degenerate or non-finite shape is refused before it enters the
+    // session.
+    let degenerate = crate::pdf_markup::CanvasShape {
+        geometry: crate::pdf_markup::ShapeGeometry::Corners {
+            from: (0.5, 0.5),
+            to: (0.5, 0.5),
+        },
+        ..test_rect()
+    };
+    assert!(
+        s.apply(&PdfEditOp::AddShape {
+            page: 0,
+            shape: degenerate
+        })
+        .is_err()
+    );
+    let oversized = crate::pdf_markup::CanvasShape {
+        kind: crate::pdf_markup::ShapeKind::Ink,
+        geometry: crate::pdf_markup::ShapeGeometry::Ink {
+            points: (0..=crate::pdf_markup::MAX_INK_POINTS)
+                .map(|i| (0.1 + i as f64 * crate::pdf_markup::MIN_INK_SPACING, 0.1))
+                .collect(),
+        },
+        ..test_ink()
+    };
+    assert!(
+        s.apply(&PdfEditOp::AddShape {
+            page: 0,
+            shape: oversized
+        })
+        .is_err()
+    );
+    assert!(!s.is_dirty(), "refused ops leave no trace");
+    assert!(!s.can_undo());
+}
+
+#[test]
+fn shapes_per_page_are_capped() {
+    let mut s = PdfEditSession::original(1);
+    for _ in 0..MAX_SHAPES_PER_PAGE {
+        s.apply(&PdfEditOp::AddShape {
+            page: 0,
+            shape: test_rect(),
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        s.apply(&PdfEditOp::AddShape {
+            page: 0,
+            shape: test_rect()
+        }),
+        Err("This page has too many shapes".to_owned())
+    );
+    assert_eq!(s.pages()[0].shapes.len(), MAX_SHAPES_PER_PAGE);
 }

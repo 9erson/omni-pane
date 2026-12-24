@@ -62,13 +62,13 @@ impl AnnotationEdit {
     }
 }
 
-fn pdf_color(color: MarkupColor) -> PdfColor {
+pub(super) fn pdf_color(color: MarkupColor) -> PdfColor {
     PdfColor::new(color.r, color.g, color.b, 255)
 }
 
 /// The visible page box `(l, b, r, t)` in unrotated PDF points: the crop
 /// box when the page defines one, else the media box.
-fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), String> {
+pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), String> {
     let boundaries = page.boundaries();
     let rect = boundaries
         .crop()

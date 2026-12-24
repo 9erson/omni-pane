@@ -400,6 +400,30 @@ pub(crate) enum PdfCommand {
     /// Serialize a flattened delivery copy (#442) — markup baked into page
     /// content — into a never-overwrite sibling PDF.
     SaveFlattenedCopy,
+    // Canvas drawing tools (#443). Each verb toggles its tool; drawing
+    // happens by dragging directly on the page. The shape joins the shared
+    // PDF edit session as an undoable `AddShape` op.
+    /// Toggle the rectangle tool.
+    DrawRectangle,
+    /// Toggle the square tool (drag stays equal-sized).
+    DrawSquare,
+    /// Toggle the oval tool.
+    DrawOval,
+    /// Toggle the circle tool (drag stays equal-sized).
+    DrawCircle,
+    /// Toggle the straight-line tool.
+    DrawLine,
+    /// Toggle the arrow tool (shaft plus a two-stroke head).
+    DrawArrow,
+    /// Toggle the freehand ink tool (a bounded point list).
+    DrawInk,
+    /// Deactivate the drawing tool and clear any draft or shape selection.
+    CancelDrawTool,
+    /// Delete the canvas shape at `(page, index)` (#443).
+    DeleteShape(u32, usize),
+    /// Cycle the canvas shape at `(page, index)` to the next palette
+    /// color (#443).
+    RecolorShape(u32, usize),
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.

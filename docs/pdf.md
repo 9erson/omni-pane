@@ -26,6 +26,14 @@ Choose **Current Page** to trim the displayed page or **Entire Document** to use
 
 Cropping changes the visible area only. The original Media Box and hidden content remain in the file. Use a redaction tool to remove sensitive information.
 
+## Draw shapes and sketches
+
+Pick a drawing tool — Rectangle, Square, Oval, Circle, Line, Arrow, or Ink Sketch — from the command palette or the Highlights & Notes sidebar toolbar. Drag on the page to draw; Square and Circle keep their sides equal while you drag, and Ink captures your stroke as a bounded point list. The tool stays active so you can draw several shapes in a row; pick the same tool again or press its palette command to stop, which also clears the current selection. Drawing picks up the sidebar's current markup color.
+
+Click a shape to select it and drag to move it; drag its handles to resize (lines and arrows drag by their endpoints). The Highlights & Notes sidebar lists every shape with **Change color** and **Delete** buttons under its filter chips (`All` and `Shapes`). Every draw, move, resize, recolor and delete is one undo step (⌘Z / ⌘⇧Z) in the same history as the page edits and highlights, counts toward the dirty tab, and is checked against external file changes on save.
+
+Shapes are baked into the page as vector content when you save (⌘S), export a copy, or save a flattened copy, so they print and open everywhere. Reopening a saved file shows them as page content; further reshaping happens only on shapes drawn in the current session.
+
 ## Edit Permissions
 
 Choose **Edit Permissions…** from the PDF context menu, palette, or Inspector. Set an open password to require it on every reopen. Set a separate owner password to restrict printing, copying text and graphics, adding annotations, inserting or deleting pages, or filling forms. Allowing annotations also permits form filling. Readers enforce these restrictions, so use an open password for confidentiality. An owner password alone lets anyone read the document.
