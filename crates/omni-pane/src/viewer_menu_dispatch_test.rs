@@ -71,7 +71,7 @@ fn image_zoom(workspace: &Entity<Workspace>, tab: Id, cx: &mut TestAppContext) -
     cx.update(|cx| match workspace.read(cx).views.get(&tab) {
         Some(TabView::Image(view)) => match view.read(cx).resource() {
             Resource::Media {
-                state: MediaState::Image { zoom },
+                state: MediaState::Image { zoom, view: _ },
                 ..
             } => zoom,
             other => panic!("expected an image media state, got {other:?}"),

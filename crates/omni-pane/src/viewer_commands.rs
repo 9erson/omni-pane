@@ -25,6 +25,11 @@ pub(crate) enum ImageViewCommand {
     PlayAnimation,
     NextFrame,
     PreviousFrame,
+    /// Turn or mirror the displayed image; the file is never touched.
+    RotateViewCw,
+    RotateViewCcw,
+    FlipViewHorizontal,
+    FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
     Export,
     /// Open the Resize… dialog on a resizable source.
@@ -104,6 +109,10 @@ impl ImageViewCommand {
             | Self::PlayAnimation
             | Self::NextFrame
             | Self::PreviousFrame
+            | Self::RotateViewCw
+            | Self::RotateViewCcw
+            | Self::FlipViewHorizontal
+            | Self::FlipViewVertical
             | Self::Export
             | Self::OpenResize
             | Self::ResizeTo { .. }
@@ -475,6 +484,10 @@ mod tests {
             ImageViewCommand::PlayAnimation,
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,
+            ImageViewCommand::RotateViewCw,
+            ImageViewCommand::RotateViewCcw,
+            ImageViewCommand::FlipViewHorizontal,
+            ImageViewCommand::FlipViewVertical,
             ImageViewCommand::Export,
             ImageViewCommand::OpenResize,
             ImageViewCommand::ToggleSvgSource,

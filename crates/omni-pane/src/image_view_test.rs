@@ -412,3 +412,51 @@ fn export_writes_a_chosen_copy_and_never_overwrites(cx: &mut TestAppContext) {
     );
     assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
 }
+
+#[gpui::test]
+fn view_rotation_persists_per_tab_and_navigation_resets_it(cx: &mut TestAppContext) {
+    let h = harness(cx, "turn", "a.png", folder);
+    let labels = h.palette(cx);
+    for row in [
+        "Rotate View CW",
+        "Rotate View CCW",
+        "Flip View Horizontal",
+        "Flip View Vertical",
+    ] {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+    let source = std::fs::read(h.dir.join("a.png")).unwrap();
+    let upright = omni_core::image_view::ViewOrientation::default();
+
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    let view = h.view(cx);
+    // The 40x30 image is displayed 30x40, from a turned copy of its pixels.
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((30, 40)));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let persisted = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let workspace = h.workspace.read(cx);
+            match &workspace.state.tabs()[&workspace.state.current()].resource {
+                Resource::Media {
+                    state: MediaState::Image { view, .. },
+                    ..
+                } => *view,
+                other => panic!("unexpected resource {other:?}"),
+            }
+        })
+    };
+    let live = cx.update(|cx| match view.read(cx).resource() {
+        Resource::Media {
+            state: MediaState::Image { view, .. },
+            ..
+        } => view,
+        other => panic!("unexpected resource {other:?}"),
+    });
+    assert_eq!(live, upright.rotated_cw());
+
+    h.run(cx, ImageViewCommand::NextImage);
+    assert_eq!(persisted(cx), upright);
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
+}

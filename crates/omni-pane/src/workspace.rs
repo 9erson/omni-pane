@@ -2075,6 +2075,7 @@ mod closed_entry_tests {
             path: PathBuf::from("/tmp/pic.png"),
             state: MediaState::Image {
                 zoom: ZoomState::default(),
+                view: Default::default(),
             },
         };
         let entry = Workspace::build_closed_entry(&media, None, None, true);
@@ -2083,7 +2084,8 @@ mod closed_entry_tests {
             ClosedTabDescriptor::Media {
                 path: PathBuf::from("/tmp/pic.png"),
                 state: MediaState::Image {
-                    zoom: ZoomState::default()
+                    zoom: ZoomState::default(),
+                    view: Default::default(),
                 }
             }
         );

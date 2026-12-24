@@ -58,6 +58,81 @@ impl Transport {
     }
 }
 
+/// How the viewer turns an image for display, on top of the EXIF bake: an
+/// optional horizontal mirror followed by clockwise quarter turns. The file
+/// is never touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ViewOrientation {
+    quarter_turns: u8,
+    flipped: bool,
+}
+
+impl ViewOrientation {
+    pub fn is_identity(self) -> bool {
+        self.quarter_turns % 4 == 0 && !self.flipped
+    }
+
+    /// Whether displayed width and height are the source's swapped.
+    pub fn swaps_axes(self) -> bool {
+        self.quarter_turns % 2 == 1
+    }
+
+    pub fn rotated_cw(self) -> Self {
+        self.turned(1)
+    }
+
+    pub fn rotated_ccw(self) -> Self {
+        self.turned(3)
+    }
+
+    /// Mirror what is on screen left to right.
+    pub fn flipped_horizontal(self) -> Self {
+        // Mirroring after a turn equals mirroring first and turning back.
+        Self {
+            quarter_turns: (4 - self.quarter_turns % 4) % 4,
+            flipped: !self.flipped,
+        }
+    }
+
+    /// Mirror what is on screen top to bottom.
+    pub fn flipped_vertical(self) -> Self {
+        self.flipped_horizontal().turned(2)
+    }
+
+    fn turned(self, turns: u8) -> Self {
+        Self {
+            quarter_turns: (self.quarter_turns % 4 + turns) % 4,
+            flipped: self.flipped,
+        }
+    }
+
+    /// The displayed size of a `width` x `height` source.
+    pub fn display_size(self, (width, height): (u32, u32)) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// The pixels as displayed.
+    pub fn apply(self, image: image::RgbaImage) -> image::RgbaImage {
+        use image::imageops;
+        let image = if self.flipped {
+            imageops::flip_horizontal(&image)
+        } else {
+            image
+        };
+        match self.quarter_turns % 4 {
+            1 => imageops::rotate90(&image),
+            2 => imageops::rotate180(&image),
+            3 => imageops::rotate270(&image),
+            _ => image,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +161,75 @@ mod tests {
         assert_eq!(
             step("a.png", &all, FolderStep::Previous),
             Some("c.jpg".into())
+        );
+    }
+
+    /// Six distinct pixels, so every orientation is distinguishable.
+    fn sample() -> image::RgbaImage {
+        image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([(y * 3 + x) as u8, 0, 0, 255]))
+    }
+
+    #[test]
+    fn composed_orientations_match_composed_pixels() {
+        use image::imageops;
+        type Step = (
+            fn(ViewOrientation) -> ViewOrientation,
+            fn(&image::RgbaImage) -> image::RgbaImage,
+        );
+        let steps: [Step; 4] = [
+            (ViewOrientation::rotated_cw, |i| imageops::rotate90(i)),
+            (ViewOrientation::rotated_ccw, |i| imageops::rotate270(i)),
+            (ViewOrientation::flipped_horizontal, |i| {
+                imageops::flip_horizontal(i)
+            }),
+            (ViewOrientation::flipped_vertical, |i| {
+                imageops::flip_vertical(i)
+            }),
+        ];
+        for (a, pixels_a) in steps {
+            for (b, pixels_b) in steps {
+                for (c, pixels_c) in steps {
+                    let view = c(b(a(ViewOrientation::default())));
+                    let expected = pixels_c(&pixels_b(&pixels_a(&sample())));
+                    assert_eq!(view.apply(sample()), expected, "{view:?}");
+                    assert_eq!(view.display_size((3, 2)), expected.dimensions());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn double_flips_and_four_turns_are_identity() {
+        let view = ViewOrientation::default();
+        assert!(view.flipped_horizontal().flipped_horizontal().is_identity());
+        assert!(view.flipped_vertical().flipped_vertical().is_identity());
+        let turned = view.rotated_cw().rotated_cw().rotated_cw().rotated_cw();
+        assert!(turned.is_identity());
+    }
+
+    #[test]
+    fn view_turns_compose_over_the_exif_bake() {
+        // EXIF 6 bakes a clockwise turn; one view turn back restores it.
+        let baked =
+            crate::media_transforms::oriented_rgba(image::DynamicImage::ImageRgba8(sample()), 6);
+        let view = ViewOrientation::default().rotated_ccw();
+        assert_eq!(view.apply(baked), sample());
+    }
+
+    #[test]
+    fn older_session_records_read_as_upright() {
+        let resource: crate::Resource =
+            serde_json::from_str(r#"{"Media":{"path":"/a.png","state":{"kind":"image"}}}"#)
+                .unwrap();
+        let crate::Resource::Media { state, .. } = resource else {
+            panic!("media");
+        };
+        assert_eq!(
+            state,
+            crate::MediaState::Image {
+                zoom: Default::default(),
+                view: Default::default(),
+            }
         );
     }
 

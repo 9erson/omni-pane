@@ -503,6 +503,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Rotate View CW",
+        img(ImageViewCommand::RotateViewCw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Rotate View CCW",
+        img(ImageViewCommand::RotateViewCcw),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Horizontal",
+        img(ImageViewCommand::FlipViewHorizontal),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Flip View Vertical",
+        img(ImageViewCommand::FlipViewVertical),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),

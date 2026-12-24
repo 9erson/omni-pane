@@ -30,7 +30,7 @@ use omni_core::{
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
-    image_view::{FolderStep, Transport},
+    image_view::{FolderStep, Transport, ViewOrientation},
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -51,6 +51,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod orientation;
 mod resize;
 
 const CHECKER_PX: f32 = 10.0;
@@ -890,6 +891,9 @@ pub(crate) struct PixelJob {
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
+    /// How the image is turned for display; persisted with the tab.
+    orientation: ViewOrientation,
+    turned: Option<orientation::Turned>,
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     cache: Entity<BoundedTabImageCache>,
     viewport_bounds: Bounds<Pixels>,
@@ -950,6 +954,8 @@ impl ImageView {
         let mut this = Self {
             path,
             zoom,
+            orientation: ViewOrientation::default(),
+            turned: None,
             shell,
             cache,
             viewport_bounds: Bounds::default(),
@@ -996,6 +1002,9 @@ impl ImageView {
                 cx.drop_image(image, None);
             }
             if let Some(image) = this.svg_preview_image.take() {
+                cx.drop_image(image, None);
+            }
+            if let Some(image) = this.turned.take().and_then(|turned| turned.image) {
                 cx.drop_image(image, None);
             }
         })
@@ -1228,6 +1237,7 @@ impl ImageView {
             window.focus(&self.shell.focus);
         }
         self.zoom = ZoomState::default();
+        self.orientation = ViewOrientation::default();
         self.drag_last = None;
         self.set_path(next, window, cx);
         Ok(true)
@@ -1243,7 +1253,10 @@ impl ImageView {
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Image { zoom: self.zoom },
+            state: MediaState::Image {
+                zoom: self.zoom,
+                view: self.orientation,
+            },
         }
     }
 
@@ -1410,7 +1423,7 @@ impl ImageView {
 
     fn image_and_view_size(&self) -> (f64, f64, f64, f64) {
         let (iw, ih) = self
-            .dimensions
+            .display_dimensions()
             .map(|(w, h)| (w as f64, h as f64))
             .unwrap_or((1.0, 1.0));
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
@@ -1419,7 +1432,7 @@ impl ImageView {
     }
 
     fn clamp_current_pan(&mut self) {
-        let Some((iw, ih)) = self.dimensions else {
+        let Some((iw, ih)) = self.display_dimensions() else {
             return;
         };
         let vw = px_f64(self.viewport_bounds.size.width);
@@ -1484,6 +1497,14 @@ impl ImageView {
             ImageViewCommand::SelectRepresentation(index) => {
                 self.select_representation(index, window, cx);
                 return;
+            }
+            ImageViewCommand::RotateViewCw => self.set_orientation(self.orientation.rotated_cw()),
+            ImageViewCommand::RotateViewCcw => self.set_orientation(self.orientation.rotated_ccw()),
+            ImageViewCommand::FlipViewHorizontal => {
+                self.set_orientation(self.orientation.flipped_horizontal())
+            }
+            ImageViewCommand::FlipViewVertical => {
+                self.set_orientation(self.orientation.flipped_vertical())
             }
             ImageViewCommand::OpenResize => self.open_resize_dialog(window, cx),
             ImageViewCommand::PauseAnimation => self.transport.playing = false,
@@ -1795,6 +1816,7 @@ impl ImageView {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.resize_dialog = None;
+        self.drop_turned(window, cx);
         self.probed = false;
         self.error = None;
         self.dimensions = None;
@@ -2335,6 +2357,23 @@ impl Render for ImageView {
                 .and_then(Result::ok);
         }
         self.sync_cache_result(cx);
+        let turned = if self.orientation.is_identity() {
+            None
+        } else {
+            let base = if self.svg_split {
+                self.svg_preview_image.clone()
+            } else if self.is_large || self.is_native_decoded {
+                self.large_image.clone()
+            } else if self.probed && self.error.is_none() {
+                let source = gpui::Resource::Path(self.path.clone().into());
+                self.cache
+                    .update(cx, |cache, cx| cache.load(&source, window, cx))
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            Some(base.and_then(|base| self.turned_image(base, window, cx)))
+        };
 
         let weak = cx.weak_entity();
         let bounds_probe = canvas(
@@ -2409,6 +2448,21 @@ impl Render for ImageView {
             )
         } else if !self.probed {
             div().size_full().into_any_element()
+        } else if let Some(turned) = turned {
+            match turned {
+                Some(frames) => {
+                    let (iw, ih, vw, vh) = self.image_and_view_size();
+                    let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+                    self.animation_surface(frames, cx)
+                        .absolute()
+                        .left(px(x as f32))
+                        .top(px(y as f32))
+                        .w(px(dw as f32))
+                        .h(px(dh as f32))
+                        .into_any_element()
+                }
+                None => div().size_full().into_any_element(),
+            }
         } else if self.svg_split
             && let Some(render_img) = self.svg_preview_image.clone()
         {
@@ -2439,7 +2493,7 @@ impl Render for ImageView {
             } else {
                 div().size_full().into_any_element()
             }
-        } else if let Some((iw_u, ih_u)) = self.dimensions {
+        } else if let Some((iw_u, ih_u)) = self.display_dimensions() {
             let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
             let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
             let (x, y, dw, dh) = self.zoom.displayed_rect(iw_u as f64, ih_u as f64, vw, vh);
