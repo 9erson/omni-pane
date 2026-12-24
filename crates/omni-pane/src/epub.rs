@@ -8,7 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
@@ -1156,6 +1156,14 @@ fn file_stem(path: &Path) -> String {
 impl TabCapabilities for gpui::Entity<EpubView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

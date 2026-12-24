@@ -1,4 +1,4 @@
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use crate::{
     Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
     epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
@@ -240,6 +240,14 @@ pub(super) struct ErrorTab(pub(super) String);
 impl TabCapabilities for ErrorTab {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 
@@ -503,6 +511,18 @@ impl TabView {
             .map(|edits| edits.save_edits(cx))
     }
 
+    pub(super) fn is_busy(&self, cx: &App) -> bool {
+        self.capabilities().activity(cx) == Activity::Busy
+    }
+
+    pub(super) fn is_playing(&self, cx: &App) -> bool {
+        self.capabilities().activity(cx) == Activity::Playing
+    }
+
+    pub(super) fn is_large(&self) -> bool {
+        self.capabilities().is_oversized()
+    }
+
     // --- Exhaustive operations across all variants ---
 
     /// Project the live view's current resource (unflushed terminal cwd,
@@ -616,48 +636,6 @@ impl TabView {
         }
     }
 
-    pub(super) fn is_busy(&self, cx: &App) -> bool {
-        match self {
-            Self::Terminal(t) => t.read(cx).busy(),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
-    }
-
-    pub(super) fn is_playing(&self, cx: &App) -> bool {
-        match self {
-            Self::Audio(v) => v.read(cx).is_playing(),
-            // #408: the native player is the transport, so liveness is
-            // queried from it directly (rate > 0), audio-viewer parity.
-            Self::Video(v) => v.read(cx).is_playing(),
-            Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
-    }
-
     /// The EPUB view, for the live-selection palette gate and tests.
     pub(super) fn as_epub(&self) -> Option<&Entity<EpubView>> {
         match self {
@@ -671,26 +649,6 @@ impl TabView {
         match self {
             Self::Sheet(view) => Some(view),
             _ => None,
-        }
-    }
-
-    pub(super) fn is_large(&self) -> bool {
-        match self {
-            Self::Large(_) => true,
-            Self::Epub(_)
-            | Self::Image(_)
-            | Self::Pdf(_)
-            | Self::Sheet(_)
-            | Self::Audio(_)
-            | Self::Doc(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Editor(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
         }
     }
 

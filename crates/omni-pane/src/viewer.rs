@@ -1,5 +1,5 @@
 use super::{Command, name};
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 
 use crate::tab_view::InspectorPreview;
 
@@ -1874,6 +1874,14 @@ impl ImageView {
 impl TabCapabilities for gpui::Entity<ImageView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

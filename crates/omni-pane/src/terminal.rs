@@ -2,7 +2,7 @@ mod input;
 mod paint;
 mod session;
 
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use std::{env, path::PathBuf, time::Duration};
 
 use alacritty_terminal::{
@@ -132,6 +132,11 @@ impl Terminal {
 
     pub(super) fn footer_status(&self) -> Option<&str> {
         self.exit.as_deref().or(self.busy.then_some("Running"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_for_test(&self, text: &str) {
+        self.session.as_ref().unwrap().write(text.into());
     }
 
     pub fn busy(&self) -> bool {
@@ -440,6 +445,18 @@ impl Terminal {
 impl TabCapabilities for gpui::Entity<Terminal> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        if self.read(cx).busy() {
+            Activity::Busy
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

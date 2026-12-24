@@ -1,5 +1,5 @@
 use super::name;
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
@@ -261,6 +261,14 @@ impl JsonTreeView {
 impl TabCapabilities for gpui::Entity<JsonTreeView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

@@ -2,7 +2,7 @@ use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
@@ -2590,6 +2590,14 @@ impl DocxView {
 impl TabCapabilities for gpui::Entity<DocxView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

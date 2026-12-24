@@ -1,7 +1,7 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
@@ -3398,6 +3398,18 @@ use crate::viewer::px_f64;
 impl TabCapabilities for gpui::Entity<AudioView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         Some(self)
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        if self.read(cx).is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

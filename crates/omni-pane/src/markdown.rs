@@ -6,7 +6,7 @@
 //! Link activation opens an in-app browser tab through the shared open-url
 //! seam the Word viewer uses; Wry isolation is unchanged.
 
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -709,6 +709,14 @@ impl MarkdownView {
 impl TabCapabilities for gpui::Entity<MarkdownView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

@@ -43,6 +43,17 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir.canonicalize().unwrap()
 }
 
+/// An 8 kHz mono PCM16 WAV.
+fn write_tone(path: &Path, sample_count: usize) {
+    let samples = (0..sample_count)
+        .map(|i| ((i % 100) as f32) / 200.0)
+        .collect();
+    let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
+        .encode_wav_pcm16()
+        .unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
 /// One live view per tab kind, labelled for assertion messages.
 fn every_kind(
     dir: &Path,
@@ -121,6 +132,15 @@ fn every_kind_answers_the_capability_queries(cx: &mut TestAppContext) {
                     kinds_where(&views, |v| v.is_dirty(cx)).is_empty(),
                     "a freshly opened view is clean"
                 );
+                // The shell may run startup jobs, so only it may be busy here;
+                // see `a_running_command_makes_the_terminal_tab_busy`.
+                assert!(
+                    kinds_where(&views, |v| v.is_busy(cx))
+                        .iter()
+                        .all(|kind| *kind == "terminal")
+                );
+                assert!(kinds_where(&views, |v| v.is_playing(cx)).is_empty());
+                assert_eq!(kinds_where(&views, TabView::is_large), ["large"]);
             });
         })
         .unwrap();
@@ -195,11 +215,7 @@ async fn sheet_edits_reach_the_close_and_replacement_guards(cx: &mut TestAppCont
 async fn audio_edits_reach_the_close_and_replacement_guards(cx: &mut TestAppContext) {
     let dir = scratch_dir("audio");
     let path = dir.join("tone.wav");
-    let samples = (0..4000).map(|i| ((i % 100) as f32) / 200.0).collect();
-    let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
-        .encode_wav_pcm16()
-        .unwrap();
-    std::fs::write(&path, bytes).unwrap();
+    write_tone(&path, 4000);
     edit_reaches_the_guards(
         cx,
         path,
@@ -210,5 +226,54 @@ async fn audio_edits_reach_the_close_and_replacement_guards(cx: &mut TestAppCont
         ViewerCommand::Audio(AudioCommand::FadeIn),
     )
     .await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn a_running_command_makes_the_terminal_tab_busy(cx: &mut TestAppContext) {
+    let dir = scratch_dir("busy");
+    let (window, workspace) = workspace_window(cx, vec![]);
+    let view = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |_, cx| {
+                TabView::Terminal(cx.new(|cx| Terminal::new(dir.clone(), w, cx)))
+            })
+        })
+        .unwrap();
+    // `cat` holds the PTY foreground until the terminal drops.
+    cx.update(|cx| view.as_terminal().unwrap().read(cx).write_for_test("cat\n"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !cx.update(|cx| view.is_busy(cx)) {
+        assert!(std::time::Instant::now() < deadline, "never became busy");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!cx.update(|cx| view.is_playing(cx)), "busy is not playing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn playback_makes_the_audio_tab_playing_but_not_busy(cx: &mut TestAppContext) {
+    let dir = scratch_dir("playing");
+    let path = dir.join("tone.wav");
+    // 60 s, so real-time playback cannot run out mid-test.
+    write_tone(&path, 8000 * 60);
+    let (window, workspace) = workspace_window(cx, vec![path]);
+    let tab = cx.update(|cx| workspace.read(cx).state.current());
+    for playing in [true, false] {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| {
+                    let toggle = ViewerCommand::Audio(AudioCommand::PlayPause);
+                    ws.run(Command::Viewer(toggle), w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let view = &workspace.read(cx).views[&tab];
+            assert_eq!(view.is_playing(cx), playing);
+            assert!(!view.is_busy(cx), "playback never prompts on close");
+        });
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

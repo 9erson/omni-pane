@@ -15,7 +15,7 @@ mod row_style_test;
 mod tree_selection_test;
 mod view;
 use crate::icons;
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -104,6 +104,14 @@ impl EventEmitter<FileEvent> for Files {}
 impl TabCapabilities for gpui::Entity<Files> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

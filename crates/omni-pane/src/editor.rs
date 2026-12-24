@@ -1,7 +1,7 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
 use super::{TabView, Workspace, home};
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use crate::tab_view::ErrorTab;
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
@@ -18,6 +18,14 @@ pub(super) fn language_for_path(path: Option<&Path>) -> std::borrow::Cow<'static
 impl TabCapabilities for gpui::Entity<InputState> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

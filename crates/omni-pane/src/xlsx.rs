@@ -1,5 +1,5 @@
 use super::{Command, name};
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -2863,6 +2863,14 @@ impl SheetView {
 impl TabCapabilities for gpui::Entity<SheetView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

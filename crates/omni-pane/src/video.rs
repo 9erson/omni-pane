@@ -1,4 +1,4 @@
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -293,6 +293,20 @@ impl VideoView {
 impl TabCapabilities for gpui::Entity<VideoView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
+    }
+
+    fn activity(&self, cx: &gpui::App) -> Activity {
+        // #408: the native player is the transport, so liveness is queried
+        // from it directly (rate > 0), audio-viewer parity.
+        if self.read(cx).is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 

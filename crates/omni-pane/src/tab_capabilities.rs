@@ -14,6 +14,23 @@ pub(crate) trait TabCapabilities {
     /// owns edits. Text editors answer `None`: their drafts live in the
     /// shared document buffers, which `Workspace::dirty` consults first.
     fn edits(&self) -> Option<&dyn TabEdits>;
+
+    /// What the view is doing right now.
+    fn activity(&self, cx: &App) -> Activity;
+
+    /// True for the read-only paged fallback that stands in when a file has
+    /// no richer view or is too large for one.
+    fn is_oversized(&self) -> bool;
+}
+
+/// A view's live activity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activity {
+    Idle,
+    /// A running process that closing would interrupt; close and quit prompt.
+    Busy,
+    /// Audible playback; the tab strip shows the playing indicator.
+    Playing,
 }
 
 /// Unsaved edits owned by a view. Dirty state and saving are one capability,

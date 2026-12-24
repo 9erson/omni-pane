@@ -2,7 +2,7 @@ mod export;
 mod ocr;
 use super::{Command, name};
 use crate::file_watch::Stamp;
-use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -5419,6 +5419,14 @@ impl PdfView {
 impl TabCapabilities for gpui::Entity<PdfView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         Some(self)
+    }
+
+    fn activity(&self, _: &gpui::App) -> Activity {
+        Activity::Idle
+    }
+
+    fn is_oversized(&self) -> bool {
+        false
     }
 }
 
