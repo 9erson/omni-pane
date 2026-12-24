@@ -278,9 +278,18 @@ pub(crate) enum DocCommand {
     ReplaceMatch,
     /// Replace every match as one undo step.
     ReplaceAll,
+    /// Add an empty paragraph after the current one (#552).
+    AddParagraph,
+    /// Remove the paragraphs the selection touches (#552).
+    RemoveParagraph,
 }
 
 impl DocCommand {
+    /// Structural verbs, offered only when the document can be saved.
+    pub(crate) const fn is_structural(self) -> bool {
+        matches!(self, Self::AddParagraph | Self::RemoveParagraph)
+    }
+
     /// Verbs that act on the draft and only exist in Edit mode.
     pub(crate) const fn needs_edit_mode(self) -> bool {
         match self {
@@ -298,7 +307,9 @@ impl DocCommand {
             | Self::FindPrevious
             | Self::ToggleMatchCase
             | Self::ReplaceMatch
-            | Self::ReplaceAll => true,
+            | Self::ReplaceAll
+            | Self::AddParagraph
+            | Self::RemoveParagraph => true,
             Self::ZoomIn
             | Self::ZoomOut
             | Self::ZoomBy(_)

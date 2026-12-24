@@ -1860,7 +1860,9 @@ impl EditMode {
     fn label(self) -> &'static str {
         match self {
             Self::Plain => "Plain paragraphs · blank lines start new paragraphs",
-            Self::Styled => "Styled text · formatting is kept when you save",
+            Self::Styled => {
+                "Styled text · formatting is kept when you save · blank lines start new paragraphs"
+            }
             Self::CopyOnly => "Simplified editing only · export a copy to keep your changes",
         }
     }
@@ -2394,6 +2396,8 @@ impl DocxView {
             ),
             DocCommand::CycleHeading => self.cycle_heading(window, cx),
             DocCommand::ToggleList => self.toggle_list(window, cx),
+            DocCommand::AddParagraph => self.add_paragraph(window, cx),
+            DocCommand::RemoveParagraph => self.remove_paragraph(window, cx),
             DocCommand::OpenFind => self.open_find(window, cx),
             DocCommand::CloseFind => self.close_find(window, cx),
             DocCommand::FindNext => self.step_match(true, window, cx),
@@ -2801,6 +2805,66 @@ impl DocxView {
         );
     }
 
+    /// Whether the classifier admits an in-place save of this document.
+    pub(crate) fn saves_in_place(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| doc.mode != EditMode::CopyOnly)
+    }
+
+    /// The caret for a structural verb, refused with the document's own
+    /// reason when it cannot be saved in place.
+    fn structure_target(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let range = self.edit_target(window, cx)?;
+        if !self.saves_in_place() {
+            let refusal = self.doc.as_ref().and_then(|doc| doc.save_refusal.clone());
+            self.status(
+                format!(
+                    "Paragraphs cannot be added or removed here. {}",
+                    refusal.unwrap_or_default()
+                ),
+                cx,
+            );
+            return None;
+        }
+        Some(range)
+    }
+
+    fn add_paragraph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = range.end;
+        let _ = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::add_paragraph(doc, range.end);
+            Ok(caret..caret)
+        });
+        self.save_status = None;
+        self.show_draft(caret..caret, window, cx);
+    }
+
+    fn remove_paragraph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self.structure_target(window, cx) else {
+            return;
+        };
+        let mut caret = range.start;
+        let result = self.draft.edit(range.clone(), |doc| {
+            caret = document_text::remove_paragraphs(doc, range.clone())?;
+            Ok(caret..caret)
+        });
+        match result {
+            Ok(()) => {
+                self.save_status = None;
+                self.show_draft(caret..caret, window, cx);
+            }
+            Err(reason) => self.status(reason, cx),
+        }
+    }
+
     fn step_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing || !self.edit_loaded {
             return;
@@ -2891,15 +2955,16 @@ impl DocxView {
         self.save_status.clone().unwrap_or_default()
     }
 
-    /// Whether an editing row has something to act on: only in Edit mode.
+    /// Whether an editing row has something to act on: only in Edit mode, and
+    /// structural rows only where the classifier admits the save.
     pub(crate) fn row_is_live(&self, command: &crate::commands::Command) -> bool {
-        self.editing
-            || !matches!(
-                command,
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(
-                    command
-                )) if command.needs_edit_mode()
-            )
+        let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(command)) =
+            command
+        else {
+            return true;
+        };
+        (self.editing || !command.needs_edit_mode())
+            && (self.saves_in_place() || !command.is_structural())
     }
 
     /// The editor's focus while editing: where ⌘Z and typing belong.

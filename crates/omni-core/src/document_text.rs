@@ -777,30 +777,249 @@ fn replace_entry_range(
     range: std::ops::Range<usize>,
     text: &str,
 ) -> Result<(), String> {
-    let entry = spans.partition_point(|(_, end)| *end < range.start);
-    let Some(&(start, end)) = spans.get(entry) else {
-        return Err(BOUNDARY_REFUSAL.into());
+    // The entry an offset falls in. An offset between the two newlines of a
+    // paragraph break belongs to the entry before it, one past its end.
+    let locate = |offset: usize| {
+        let entry = spans
+            .partition_point(|(start, _)| *start <= offset)
+            .checked_sub(1)?;
+        let (start, end) = spans[entry];
+        (offset <= end + 1).then_some((entry, offset - start, end - start))
     };
-    if range.start < start || range.end > end {
-        return Err(BOUNDARY_REFUSAL.into());
+    let (Some((first, from, first_len)), Some((mut last, mut to, last_len))) =
+        (locate(range.start), locate(range.end))
+    else {
+        return Err("this edit is outside the document. Undo it and retry.".into());
+    };
+    let split_break = to > last_len;
+    if split_break {
+        if last + 1 >= spans.len() {
+            return Err("this edit is outside the document. Undo it and retry.".into());
+        }
+        (last, to) = (last + 1, 0);
     }
-    let Some(runs) = doc.blocks[owners[entry]].runs_mut() else {
+    let (first_block, last_block) = (owners[first], owners[last]);
+    let paragraphs = |doc: &Document| {
+        doc.blocks[first_block..=last_block]
+            .iter()
+            .all(|block| !matches!(block, Block::Table { .. }))
+    };
+    if !paragraphs(doc) {
         return Err(TABLE_REFUSAL.into());
-    };
-    let local = range.start - start..range.end - start;
-    let mut edited: String = runs.iter().map(Run::as_text).collect();
-    edited.replace_range(local.clone(), text);
-    // A blank line is a paragraph break in the flattened text.
-    if edited.contains(SEPARATOR) && !text.is_empty() {
-        return Err(BOUNDARY_REFUSAL.into());
     }
-    splice_runs(runs, local, text);
+
+    // Everything the edit touches as one stretch of runs.
+    let first_runs = doc.blocks[first_block].runs().unwrap_or_default().to_vec();
+    let last_runs = doc.blocks[last_block].runs().unwrap_or_default();
+    let mut tail = last_runs.to_vec();
+    split_runs_at(&mut tail, to);
+    let mut skipped = 0;
+    tail.retain(|run| {
+        skipped += run.as_text().len();
+        skipped > to
+    });
+    let at_end = tail.is_empty();
+    let kept = from.min(first_len);
+    let selected = if first == last { to } else { first_len };
+    let style = if first_runs.is_empty() {
+        insertion_style(&tail, &(0..0))
+    } else {
+        insertion_style(&first_runs, &(kept..selected.max(kept)))
+    };
+    let middle = format!(
+        "{}{text}{}",
+        if from > first_len { "\n" } else { "" },
+        if split_break { "\n" } else { "" }
+    );
+    let mut runs = first_runs;
+    split_runs_at(&mut runs, kept);
+    let mut length = 0;
+    runs.retain(|run| {
+        length += run.as_text().len();
+        length <= kept
+    });
+    if !middle.is_empty() {
+        runs.push(Run::Span {
+            text: middle.clone(),
+            style,
+        });
+    }
+    runs.extend(tail);
+
+    // Blank lines this edit formed become paragraph breaks. Older ones stay
+    // the line breaks they were read as.
+    let whole: String = runs.iter().map(Run::as_text).collect();
+    let mut pieces = Vec::new();
+    let mut done = 0;
+    let mut search = kept.saturating_sub(1);
+    while let Some(at) = whole[search..].find(SEPARATOR).map(|at| at + search) {
+        if at >= kept + middle.len() {
+            break;
+        }
+        pieces.push(done..at);
+        done = at + SEPARATOR.len();
+        search = done;
+    }
+    pieces.push(done..whole.len());
+    let mut pieces: Vec<Vec<Run>> = pieces
+        .into_iter()
+        .map(|piece| {
+            let mut part = runs.clone();
+            split_runs_at(&mut part, piece.start);
+            split_runs_at(&mut part, piece.end);
+            let mut offset = 0;
+            part.retain(|run| {
+                let start = offset;
+                offset += run.as_text().len();
+                start >= piece.start && offset <= piece.end && start < offset
+            });
+            merge_runs(&mut part);
+            part
+        })
+        .collect();
+
+    // Give each piece a paragraph to be: the ends keep the paragraphs they
+    // came from, and anything between continues the first.
+    let head = &doc.blocks[first_block];
+    let foot = &doc.blocks[last_block];
+    let mut blocks = Vec::new();
+    let final_runs = pieces.pop().unwrap_or_default();
+    if pieces.is_empty() {
+        // A paragraph emptied from its start gives way to the one after it.
+        let shell = if from == 0 && first != last {
+            foot
+        } else {
+            head
+        };
+        blocks.push(with_runs(shell, final_runs));
+    } else {
+        for (index, runs) in pieces.into_iter().enumerate() {
+            // A break typed before a heading opens body text above it.
+            let keeps = index == 0 && !(runs.is_empty() && first == last);
+            blocks.push(if keeps {
+                with_runs(head, runs)
+            } else {
+                continuation(head, runs)
+            });
+        }
+        // Nothing followed the caret, so the new paragraph is all new text.
+        blocks.push(if first == last && at_end {
+            continuation(head, final_runs)
+        } else {
+            with_runs(foot, final_runs)
+        });
+    }
+    // Images anchored along the way move to the last paragraph.
+    let frames: Vec<Block> = doc.blocks[first_block..=last_block]
+        .iter()
+        .filter(|block| matches!(block, Block::Frame { .. }))
+        .cloned()
+        .collect();
+    let at = blocks.len() - 1;
+    blocks.splice(at..at, frames);
+    doc.blocks.splice(first_block..=last_block, blocks);
     Ok(())
 }
 
-const BOUNDARY_REFUSAL: &str = "edits must keep the document's paragraph boundaries. Undo added or removed paragraph breaks and retry.";
+/// `shell` holding other runs, which take on its alignment.
+fn with_runs(shell: &Block, mut runs: Vec<Run>) -> Block {
+    let own = shell.runs().unwrap_or_default();
+    let align = own.iter().find_map(|run| run.style().align);
+    for Run::Span { style, .. } in &mut runs {
+        style.align = align;
+    }
+    let mut block = shell.clone();
+    if let Some(slot) = block.runs_mut() {
+        *slot = runs;
+    }
+    block
+}
+
+/// The paragraph that follows when `shell` is continued: the same, except
+/// that a heading continues as body text.
+fn continuation(shell: &Block, runs: Vec<Run>) -> Block {
+    match with_runs(shell, runs) {
+        Block::Heading { runs, source, .. } => Block::Paragraph(Paragraph {
+            runs,
+            list: None,
+            source,
+        }),
+        block => block,
+    }
+}
+
 const TABLE_REFUSAL: &str =
     "table text cannot be edited in this version. Revert changes inside tables and retry.";
+
+/// Adds an empty paragraph after the block at `offset`, continuing a list
+/// it stands in. Returns the caret offset inside the new paragraph.
+pub fn add_paragraph(doc: &mut Document, offset: usize) -> usize {
+    let spans = entry_spans(doc);
+    let mut entry = 0;
+    let mut at = doc.blocks.len();
+    let mut new = Block::Paragraph(Paragraph::default());
+    for (index, block) in doc.blocks.iter().enumerate() {
+        entry += block.entry_count();
+        if entry > 0 && spans[entry - 1].1 >= offset {
+            at = index + 1;
+            if block.runs().is_some() {
+                new = continuation(block, Vec::new());
+            }
+            break;
+        }
+    }
+    doc.blocks.insert(at, new);
+    let entries: usize = doc.blocks[..at].iter().map(Block::entry_count).sum();
+    entry_spans(doc)[entries].0
+}
+
+/// Removes every paragraph the range touches; tables stay. The last
+/// paragraph of a document only empties. Returns the caret offset after it,
+/// or a refusal when that would drop an image or nothing can be removed.
+pub fn remove_paragraphs(
+    doc: &mut Document,
+    range: std::ops::Range<usize>,
+) -> Result<usize, String> {
+    let spans = entry_spans(doc);
+    let mut entry = 0;
+    let mut remove = Vec::new();
+    for (index, block) in doc.blocks.iter().enumerate() {
+        let Some(&(start, end)) = spans.get(entry) else {
+            break;
+        };
+        entry += block.entry_count();
+        let touched = if range.is_empty() {
+            (start..=end).contains(&range.start)
+        } else {
+            range.start < end.max(start + 1) && range.end > start
+        };
+        if touched && block.runs().is_some() {
+            if index > 0 && matches!(doc.blocks[index - 1], Block::Frame { .. }) {
+                return Err("This paragraph holds an image that would be dropped.".into());
+            }
+            remove.push(index);
+        }
+    }
+    let Some(&first) = remove.first() else {
+        return Err("There is no paragraph to remove here.".into());
+    };
+    let entries: usize = doc.blocks[..first].iter().map(Block::entry_count).sum();
+    if remove.len() == entry.max(spans.len()) {
+        // Every entry is a paragraph on its way out: keep an empty one.
+        let kept = continuation(&doc.blocks[first], Vec::new());
+        doc.blocks[first] = kept;
+        remove.remove(0);
+    }
+    for index in remove.into_iter().rev() {
+        doc.blocks.remove(index);
+    }
+    let spans = entry_spans(doc);
+    Ok(spans
+        .get(entries)
+        .map(|(start, _)| *start)
+        .or_else(|| spans.last().map(|(_, end)| *end))
+        .unwrap_or(0))
+}
 
 /// The single replacement that turns `old` into `new`: the old byte range
 /// and the text that takes its place. `caret` is the byte offset after the
@@ -1481,6 +1700,161 @@ mod tests {
                 para(vec![Run::plain("mouse "), bold_span("mouse")]),
                 para(vec![Run::plain("conmouse")]),
             ]
+        );
+    }
+
+    fn heading(text: &str) -> Block {
+        Block::Heading {
+            level: 2,
+            runs: vec![Run::plain(text)],
+            source: Source::at(9),
+        }
+    }
+
+    fn item(text: &str) -> Block {
+        Block::Paragraph(Paragraph {
+            runs: vec![Run::plain(text)],
+            list: Some(ListMark {
+                kind: ListKind::Bullet,
+                depth: 0,
+            }),
+            source: Source::at(3),
+        })
+    }
+
+    fn picture() -> Block {
+        Block::Frame {
+            image: Some("a.png".into()),
+            title: None,
+            source: Source::at(5),
+        }
+    }
+
+    /// Applies one text edit and checks the flattened text agrees with it.
+    fn edited(blocks: Vec<Block>, range: std::ops::Range<usize>, text: &str) -> Vec<Block> {
+        let mut doc = Document { blocks };
+        let mut expected = plain_text(&doc);
+        expected.replace_range(range.clone(), text);
+        replace_range(&mut doc, range, text).unwrap();
+        assert_eq!(plain_text(&doc), expected);
+        doc.blocks
+    }
+
+    #[test]
+    fn blank_lines_split_and_merge_paragraphs() {
+        let text = |blocks: &[Block]| -> Vec<String> {
+            blocks
+                .iter()
+                .map(|block| {
+                    let runs = block.runs().unwrap_or_default();
+                    runs.iter().map(Run::as_text).collect()
+                })
+                .collect()
+        };
+        // Split in the middle: both halves keep list and provenance.
+        let split = edited(vec![item("onetwo")], 3..3, "\n\n");
+        assert_eq!(split, [item("one"), item("two")]);
+        assert!(split[1].source().same(Source::at(3)));
+        // A second Enter after a line break completes the paragraph break.
+        assert_eq!(edited(vec![item("one\n")], 4..4, "\n").len(), 2);
+        // After a heading comes body text; a break inside keeps two headings.
+        let after = edited(vec![heading("Head")], 4..4, "\n\nbody");
+        assert!(matches!(&after[1], Block::Paragraph(p) if p.list.is_none()));
+        assert_eq!(text(&after), ["Head", "body"]);
+        let inside = edited(vec![heading("Head")], 2..2, "\n\n");
+        assert!(
+            inside
+                .iter()
+                .all(|block| matches!(block, Block::Heading { .. }))
+        );
+        let ended = edited(vec![heading("Head")], 4..4, "\n\n");
+        assert!(matches!(ended[1], Block::Paragraph(_)));
+        let above = edited(vec![heading("Head")], 0..0, "\n\n");
+        assert!(matches!(above[0], Block::Paragraph(_)));
+        assert!(matches!(above[1], Block::Heading { .. }));
+        // Pasting several paragraphs between two.
+        let pasted = edited(vec![item("a"), heading("b")], 1..1, "1\n\n2\n\n3");
+        assert_eq!(text(&pasted), ["a1", "2", "3", "b"]);
+
+        // Deleting the break merges; deleting half of it leaves a line break.
+        assert_eq!(
+            edited(vec![item("a"), heading("b")], 1..3, ""),
+            [item("ab")]
+        );
+        assert_eq!(edited(vec![item("a"), item("b")], 1..2, ""), [item("a\nb")]);
+        assert_eq!(edited(vec![item("a"), item("b")], 2..3, ""), [item("a\nb")]);
+        // A paragraph deleted from its start leaves the next one's kind.
+        assert_eq!(
+            edited(vec![item("a"), heading("b")], 0..3, ""),
+            [heading("b")]
+        );
+        // Blank lines the document came with are not reinterpreted.
+        assert_eq!(edited(vec![item("a\n\nb")], 4..4, "c"), [item("a\n\nbc")]);
+    }
+
+    #[test]
+    fn merging_carries_images_and_never_crosses_tables() {
+        let merged = edited(vec![item("a"), picture(), item("b")], 1..3, "");
+        assert_eq!(merged, [picture(), item("ab")]);
+        let mut doc = Document {
+            blocks: vec![
+                item("a"),
+                Block::Table {
+                    rows: vec![vec![cell(&["t"])]],
+                    source: Source::default(),
+                },
+                item("b"),
+            ],
+        };
+        let before = doc.clone();
+        assert!(replace_range(&mut doc, 0..5, "").is_err());
+        assert!(replace_range(&mut doc, 4..6, "").is_err());
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn paragraphs_are_added_and_removed_around_tables_and_in_empty_documents() {
+        let table = || Block::Table {
+            rows: vec![vec![cell(&["t"])], vec![cell(&["u"])]],
+            source: Source::default(),
+        };
+        let empty = |blocks: &[Block], index: usize| blocks[index].runs().unwrap().is_empty();
+        let mut doc = Document {
+            blocks: vec![item("a"), table()],
+        };
+        // Beside the list item, then after the table from either row.
+        assert_eq!(add_paragraph(&mut doc, 0), 3);
+        assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.list.is_some()));
+        assert!(empty(&doc.blocks, 1));
+        let caret = add_paragraph(&mut doc, 6);
+        assert_eq!(doc.blocks.len(), 4);
+        assert!(empty(&doc.blocks, 3));
+        assert_eq!(caret, plain_text(&doc).len());
+        // The table itself is never removed.
+        assert!(remove_paragraphs(&mut doc, 6..6).is_err());
+        let end = plain_text(&doc).len();
+        remove_paragraphs(&mut doc, 0..end + 1).unwrap();
+        assert_eq!(doc.blocks, [table()]);
+
+        let mut doc = Document::default();
+        assert_eq!(add_paragraph(&mut doc, 0), 0);
+        assert_eq!(doc.blocks.len(), 1);
+        // The only paragraph empties instead of leaving no paragraph at all.
+        let mut doc = Document {
+            blocks: vec![heading("only")],
+        };
+        assert_eq!(remove_paragraphs(&mut doc, 1..1), Ok(0));
+        assert_eq!(doc.blocks, [para(vec![])]);
+
+        let mut doc = Document {
+            blocks: vec![item("a"), item("b"), picture(), item("c")],
+        };
+        assert_eq!(remove_paragraphs(&mut doc, 3..3), Ok(3));
+        assert_eq!(doc.blocks, [item("a"), picture(), item("c")]);
+        assert!(
+            remove_paragraphs(&mut doc, 3..3)
+                .unwrap_err()
+                .contains("image")
         );
     }
 }

@@ -924,6 +924,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::EditableDocument,
     ),
     spec(
+        "Add Paragraph",
+        doc(DocCommand::AddParagraph),
+        CommandScope::EditableDocument,
+    ),
+    spec(
+        "Remove Paragraph",
+        doc(DocCommand::RemoveParagraph),
+        CommandScope::EditableDocument,
+    ),
+    spec(
         "Find and Replace in Document…",
         doc(DocCommand::OpenFind),
         CommandScope::EditableDocument,
@@ -1442,6 +1452,8 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     doc(DocCommand::ToggleMatchCase),
     doc(DocCommand::ReplaceMatch),
     doc(DocCommand::ReplaceAll),
+    doc(DocCommand::AddParagraph),
+    doc(DocCommand::RemoveParagraph),
 ];
 
 /// Global default shortcut entry: `(default_key, command, low_precedence)`.

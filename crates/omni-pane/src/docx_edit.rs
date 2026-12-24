@@ -411,6 +411,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn structural_edits_insert_and_remove_paragraphs_in_place() {
+        use omni_core::document_text::{add_paragraph, remove_paragraphs};
+        let path = temp_docx("structure");
+        let before = write_body(
+            &path,
+            r#"<w:p w14:paraId="1" xmlns:w14="u"><w:pPr><w:pStyle w:val="Heading1"/><w:jc w:val="center"/></w:pPr><w:r><w:t>Head</w:t></w:r></w:p><w:p><w:pPr><w:spacing w:after="9"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>onetwo</w:t></w:r></w:p><w:p><w:r><w:t>gone</w:t></w:r></w:p>"#,
+            &[],
+        );
+        let (doc, revision) = load_docx(&path).unwrap();
+        let mut draft = doc.model.clone();
+        replace_range(&mut draft, 9..9, "\n\n").unwrap();
+        let at = plain_text(&draft).find("gone").unwrap();
+        remove_paragraphs(&mut draft, at..at).unwrap();
+        let caret = add_paragraph(&mut draft, 0);
+        replace_range(&mut draft, caret..caret, "body").unwrap();
+        let (saved, revision) = save_docx_atomic(&path, revision, &doc, &draft).unwrap();
+        assert_eq!(saved.text, "Head\n\nbody\n\none\n\ntwo");
+        let body = part_text(&path, DOCUMENT_XML_ENTRY);
+        let head = &before[..before.find("</w:p>").unwrap() + 6];
+        assert!(body.starts_with(head), "the heading keeps its bytes");
+        assert!(
+            body.contains(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr>"#),
+            "{body}"
+        );
+        let bold = r#"<w:pPr><w:spacing w:after="9"/></w:pPr><w:r><w:rPr><w:b/></w:rPr>"#;
+        assert_eq!(body.matches(bold).count(), 2, "both halves keep their look");
+
+        // Down to nothing: one empty paragraph remains, before the section.
+        let mut draft = saved.model.clone();
+        let all = plain_text(&draft).len();
+        remove_paragraphs(&mut draft, 0..all).unwrap();
+        let (empty, revision) = save_docx_atomic(&path, revision, &saved, &draft).unwrap();
+        assert_eq!((empty.text.as_str(), empty.model.blocks.len()), ("", 1));
+        let mut draft = empty.model.clone();
+        replace_range(&mut draft, 0..0, "again\n\nand again").unwrap();
+        let (saved, _) = save_docx_atomic(&path, revision, &empty, &draft).unwrap();
+        assert_eq!(saved.text, "again\n\nand again");
+        assert!(part_text(&path, DOCUMENT_XML_ENTRY).contains("</w:p><w:sectPr"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn markup_the_editor_cannot_keep_forces_a_copy() {
         let mode = |body: &str| {
             let path = temp_docx("modes");

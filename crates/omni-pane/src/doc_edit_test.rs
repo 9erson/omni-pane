@@ -676,3 +676,79 @@ fn find_steps_and_replaces_with_one_undo(cx: &mut TestAppContext) {
         assert_eq!(f.status(cx), "No matches.");
     }
 }
+
+#[gpui::test]
+fn paragraphs_come_and_go_through_typing_and_commands(cx: &mut TestAppContext) {
+    for format in FORMATS {
+        let f = Fixture::editing(cx, format, &["one", "two", "three"]);
+        f.select(cx, 3..3);
+        f.run(cx, DocCommand::AddParagraph);
+        assert_eq!(f.text(cx), "one\n\n\n\ntwo\n\nthree");
+        assert_eq!(f.selected(cx), 5..5, "typing lands in the new paragraph");
+        f.key(cx, "x");
+        let at = f.text(cx).find("two").unwrap();
+        f.select(cx, at..at);
+        f.run(cx, DocCommand::RemoveParagraph);
+        assert_eq!(f.text(cx), "one\n\nx\n\nthree");
+        // Enter twice types a paragraph break.
+        f.select(cx, 6..6);
+        f.key(cx, "enter");
+        f.key(cx, "enter");
+        f.key(cx, "y");
+        assert_eq!(f.draft(cx).blocks.len(), 4, "{format}");
+        assert!(f.dirty(cx));
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved", "{format}");
+        let expected = "one\n\nx\n\ny\n\nthree";
+        assert_eq!(f.text(cx), expected);
+        assert_eq!(omni_core::document_text::plain_text(&f.on_disk()), expected);
+        for _ in 0..8 {
+            f.run(cx, DocCommand::Undo);
+        }
+        assert_eq!(f.text(cx), "one\n\ntwo\n\nthree", "undo restores it all");
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved");
+        assert_eq!(f.on_disk().blocks.len(), 3);
+    }
+}
+
+#[gpui::test]
+fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut TestAppContext) {
+    let f = Fixture::open(cx, "links.docx", |path| {
+        crate::docx_edit::tests::write_body(
+            path,
+            "<w:p><w:r><w:t>text</w:t></w:r><w:hyperlink/></w:p>",
+            &[],
+        );
+    });
+    let bytes = std::fs::read(&f.path).unwrap();
+    f.run(cx, DocCommand::ToggleEdit);
+    let rows = f.palette(cx);
+    assert!(rows.contains(&doc(DocCommand::Bold)));
+    let toolbar = cx.update(|cx| {
+        let workspace = f.workspace.read(cx);
+        workspace
+            .tab_toolbar_descriptor(workspace.state.current(), cx)
+            .unwrap()
+    });
+    for verb in [DocCommand::AddParagraph, DocCommand::RemoveParagraph] {
+        assert!(!rows.contains(&doc(verb)));
+        assert!(
+            toolbar
+                .left_buttons()
+                .iter()
+                .all(|button| TabView::toolbar_command(button.action) != doc(verb))
+        );
+        f.run(cx, verb);
+        assert!(f.status(cx).contains("Saving would drop links"));
+        assert_eq!(f.text(cx), "text");
+    }
+    // Typing a new paragraph is still possible, but only a copy can keep it.
+    f.select(cx, 4..4);
+    f.key(cx, "enter");
+    f.key(cx, "enter");
+    f.command(cx, Command::Save);
+    assert!(f.status(cx).contains("Save Simplified Copy"));
+    assert!(f.dirty(cx), "the close prompt still protects the draft");
+    assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+}

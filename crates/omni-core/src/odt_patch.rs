@@ -7,11 +7,11 @@ use crate::document_text::{
     Block, Document, ListKind, ListMark, Run, RunStyle, color_hex, text_change,
 };
 use crate::odt::{
-    FrameOffsets, NS_DRAW, NS_FO, NS_OFFICE, NS_STYLE, NS_TEXT, NS_XLINK, Styles,
+    FrameOffsets, NS_DRAW, NS_FO, NS_OFFICE, NS_STYLE, NS_TABLE, NS_TEXT, NS_XLINK, Styles,
     parse_with_frames, styles_of,
 };
 use crate::xml_tree::{NodeId, XmlTree, escape};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 
 const BULLET_STYLE: &str = "OmniBulletList";
@@ -91,6 +91,67 @@ pub(crate) fn patch_content(
     })
 }
 
+fn text_of(block: &Block) -> String {
+    let runs = block.runs().unwrap_or_default();
+    runs.iter().map(Run::as_text).collect()
+}
+
+/// The original blocks by source, for finding what a draft block was.
+pub struct Originals<'a> {
+    by_source: HashMap<usize, &'a Block>,
+}
+
+impl<'a> Originals<'a> {
+    pub fn new(original: &'a Document) -> Self {
+        Self {
+            by_source: original
+                .blocks
+                .iter()
+                .filter_map(|block| Some((block.source().index()?, block)))
+                .collect(),
+        }
+    }
+
+    pub fn get(&self, source: usize) -> Option<&'a Block> {
+        self.by_source.get(&source).copied()
+    }
+
+    /// Sources of every paragraph and table.
+    pub fn leaves(&self) -> Vec<usize> {
+        let mut out: Vec<_> = self
+            .by_source
+            .iter()
+            .filter(|(_, block)| !matches!(block, Block::Frame { .. }))
+            .map(|(source, _)| *source)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+/// Which draft block keeps each original element when a split left several
+/// with the same source: the unchanged one, else the first with text.
+pub fn primaries(originals: &Originals, draft: &Document) -> HashMap<usize, usize> {
+    let mut out: HashMap<usize, (u8, usize)> = HashMap::new();
+    for (index, block) in draft.blocks.iter().enumerate() {
+        let Some(source) = block.source().index() else {
+            continue;
+        };
+        let rank = if originals.get(source) == Some(block) {
+            2
+        } else {
+            u8::from(!text_of(block).is_empty())
+        };
+        let best = out.entry(source).or_insert((rank, index));
+        if rank > best.0 {
+            *best = (rank, index);
+        }
+    }
+    out.into_iter()
+        .map(|(source, (_, index))| (source, index))
+        .collect()
+}
+
 fn list_of(block: &Block) -> Option<ListMark> {
     match block {
         Block::Paragraph(paragraph) => paragraph.list,
@@ -107,40 +168,207 @@ fn level_of(block: &Block) -> Option<u8> {
 
 impl Patch<'_> {
     fn blocks(&mut self, original: &Document, draft: &Document) -> Result<()> {
-        let by_source: HashMap<usize, &Block> = original
-            .blocks
-            .iter()
-            .filter_map(|block| Some((block.source().index()?, block)))
+        let originals = Originals::new(original);
+        let primary = primaries(&originals, draft);
+        // Where each image belongs now: the next paragraph of the draft.
+        let mut waiting = Vec::new();
+        let mut frames: HashMap<usize, Vec<NodeId>> = HashMap::new();
+        for (index, block) in draft.blocks.iter().enumerate() {
+            match block {
+                Block::Frame { source, .. } => {
+                    let frame = source.index().context("Unknown image")?;
+                    if self.anchor(frame).is_some() {
+                        waiting.push(frame);
+                    }
+                }
+                Block::Table { .. } => ensure!(waiting.is_empty(), "An image lost its paragraph"),
+                _ => {
+                    frames.insert(index, std::mem::take(&mut waiting));
+                }
+            }
+        }
+        ensure!(waiting.is_empty(), "An image lost its paragraph");
+        let count = |doc: &Document| {
+            let is_frame = |block: &&Block| matches!(block, Block::Frame { .. });
+            doc.blocks.iter().filter(is_frame).count()
+        };
+        ensure!(count(original) == count(draft), "An image would be dropped");
+        let markup: HashMap<NodeId, String> = frames
+            .values()
+            .flatten()
+            .map(|frame| (*frame, self.tree.outer(*frame)))
             .collect();
-        ensure!(
-            draft.blocks.len() == original.blocks.len(),
-            "Paragraphs cannot be added or removed in this version"
-        );
-        for block in &draft.blocks {
-            let source = block.source().index();
-            let (Some(node), Some(before)) =
-                (source, source.and_then(|source| by_source.get(&source)))
-            else {
-                bail!("Paragraphs cannot be added or removed in this version");
-            };
-            if *before == block {
+
+        let mut kept = HashSet::new();
+        let mut previous: Option<(NodeId, Option<ListMark>)> = None;
+        for (index, block) in draft.blocks.iter().enumerate() {
+            if matches!(block, Block::Frame { .. }) {
                 continue;
             }
-            match block {
-                Block::Frame { .. } => bail!("Images cannot be edited"),
-                Block::Table { .. } => bail!("Table text cannot be edited in this version"),
-                _ => self.paragraph(node, before, block)?,
+            let source = block.source().index();
+            let before = source.and_then(|source| originals.get(source));
+            if source.is_some() && primary.get(&source.unwrap_or_default()) == Some(&index) {
+                let node = source.context("Unknown paragraph")?;
+                let before = before.context("Unknown paragraph")?;
+                kept.insert(node);
+                match block {
+                    Block::Table { .. } => {
+                        ensure!(
+                            before == block,
+                            "Table text cannot be edited in this version"
+                        );
+                    }
+                    _ => {
+                        let wanted = frames.remove(&index).unwrap_or_default();
+                        self.paragraph(node, before, block, &wanted, &markup)?;
+                    }
+                }
+                previous = Some((node, list_of(block)));
+                continue;
+            }
+            ensure!(block.runs().is_some(), "Tables cannot be added");
+            let node = self.new_paragraph(source.zip(before), block)?;
+            let wanted = frames.remove(&index).unwrap_or_default();
+            let end = text_of(block).len();
+            let images = wanted.iter().map(|frame| (end, markup[frame].clone()));
+            self.write_runs(node, block.runs().unwrap_or_default(), images.collect())?;
+            self.place(node, previous, list_of(block))?;
+            previous = Some((node, list_of(block)));
+        }
+        for source in originals.leaves() {
+            if !kept.contains(&source) {
+                self.remove(source);
             }
         }
         Ok(())
     }
 
+    /// The paragraph an image is anchored in; `None` directly in the body.
+    fn anchor(&self, frame: NodeId) -> Option<NodeId> {
+        let mut at = self.tree.parent(frame);
+        while let Some(node) = at {
+            if self.tree.is(node, NS_TEXT, "p") || self.tree.is(node, NS_TEXT, "h") {
+                return Some(node);
+            }
+            at = self.tree.parent(node);
+        }
+        None
+    }
+
+    /// A new element for a paragraph split off or added beside `origin`,
+    /// carrying its attributes over.
+    fn new_paragraph(&mut self, origin: Option<(NodeId, &Block)>, block: &Block) -> Result<NodeId> {
+        let origin = origin.filter(|(_, before)| before.runs().is_some());
+        let (node, level) = match origin {
+            Some((node, before)) => {
+                let copy = self.tree.copy_shallow(node);
+                for name in ["xml:id", "text:id", "text:start-value"] {
+                    self.tree.remove_attr(copy, name);
+                }
+                (copy, level_of(before))
+            }
+            None => (self.tree.fragment_one("<text:p></text:p>")?, None),
+        };
+        if level != level_of(block) {
+            self.set_level(node, level_of(block))?;
+        }
+        Ok(node)
+    }
+
+    /// Puts a new paragraph after the previous one, inside its list when it
+    /// continues that list.
+    fn place(
+        &mut self,
+        node: NodeId,
+        previous: Option<(NodeId, Option<ListMark>)>,
+        mark: Option<ListMark>,
+    ) -> Result<()> {
+        let Some((previous, previous_mark)) = previous else {
+            // Before all content, but after leading declarations.
+            let content = |id: &NodeId| {
+                ["p", "h", "list"]
+                    .iter()
+                    .any(|local| self.tree.is(*id, NS_TEXT, local))
+                    || self.tree.is(*id, NS_TABLE, "table")
+                    || self.tree.is(*id, NS_DRAW, "frame")
+            };
+            let first = self.tree.elements(self.body).find(content);
+            match first {
+                Some(first) => self.tree.insert_before(first, node),
+                None => self.tree.append(self.body, node),
+            }
+            return match mark {
+                Some(mark) => self.wrap_in_list(node, mark),
+                None => Ok(()),
+            };
+        };
+        self.tree.insert_after(previous, node);
+        let parent = self.tree.parent(node).context("Lost a paragraph")?;
+        if parent != self.body && mark == previous_mark {
+            // The next item: anything after the previous paragraph in its
+            // item, such as a nested list, follows the new one.
+            let index = self.tree.index_in_parent(node).unwrap_or_default();
+            let moved = self.tree.children(parent)[index..].to_vec();
+            let item = self.split_copy(parent);
+            self.tree.insert_after(parent, item);
+            for child in moved {
+                self.tree.append(item, child);
+            }
+            return Ok(());
+        }
+        self.lift_out_of_lists(node);
+        match mark {
+            Some(mark) => self.wrap_in_list(node, mark),
+            None => Ok(()),
+        }
+    }
+
+    /// Removes a paragraph with any list item or list it leaves empty.
+    fn remove(&mut self, node: NodeId) {
+        let mut at = Some(node);
+        while let Some(node) = at.filter(|node| *node != self.body) {
+            let parent = self.tree.parent(node);
+            self.tree.detach(node);
+            at = parent.filter(|parent| self.tree.elements(*parent).next().is_none());
+        }
+    }
+
     /// Brings one paragraph or heading element up to date with the draft.
-    fn paragraph(&mut self, node: NodeId, before: &Block, block: &Block) -> Result<()> {
+    /// `wanted` are the images it anchors now.
+    fn paragraph(
+        &mut self,
+        node: NodeId,
+        before: &Block,
+        block: &Block,
+        wanted: &[NodeId],
+        markup: &HashMap<NodeId, String>,
+    ) -> Result<()> {
+        let own: Vec<NodeId> = self
+            .tree
+            .descendants(node)
+            .into_iter()
+            .filter(|id| self.tree.is(*id, NS_DRAW, "frame"))
+            .collect();
+        if before == block && own == wanted {
+            return Ok(());
+        }
         if level_of(before) != level_of(block) {
             self.set_level(node, level_of(block))?;
         }
-        let frames = self.moved_frames(node, before, block);
+        let (old, new) = (text_of(before), text_of(block));
+        let moved = OffsetMap::new(&old, &new);
+        let mut frames = Vec::new();
+        for (index, frame) in wanted.iter().enumerate() {
+            let at = if own.contains(frame) {
+                moved.map(self.frame_offsets.get(frame).copied().unwrap_or(old.len()))
+            } else if wanted[index..].iter().any(|later| own.contains(later)) {
+                0
+            } else {
+                new.len()
+            };
+            frames.push((at, markup[frame].clone()));
+        }
+        frames.sort_by_key(|(at, _)| *at);
         self.write_runs(node, block.runs().unwrap_or_default(), frames)?;
         if list_of(before) != list_of(block) {
             self.lift_out_of_lists(node);
@@ -454,34 +682,6 @@ impl Patch<'_> {
                 return name;
             }
         }
-    }
-
-    /// The paragraph's image frames as raw markup, each with the offset it
-    /// belongs at in the new text.
-    fn moved_frames(&self, node: NodeId, before: &Block, block: &Block) -> Vec<(usize, String)> {
-        let text = |block: &Block| -> String {
-            block
-                .runs()
-                .unwrap_or_default()
-                .iter()
-                .map(Run::as_text)
-                .collect()
-        };
-        let (old, new) = (text(before), text(block));
-        let moved = OffsetMap::new(&old, &new);
-        let mut frames: Vec<_> = self
-            .tree
-            .descendants(node)
-            .into_iter()
-            .filter(|id| self.tree.is(*id, NS_DRAW, "frame"))
-            .map(|id| {
-                let at = self.frame_offsets.get(&id).copied().unwrap_or(old.len());
-                let at = moved.map(at);
-                (at, self.tree.outer(id))
-            })
-            .collect();
-        frames.sort_by_key(|(at, _)| *at);
-        frames
     }
 
     /// Replaces a paragraph's inline content. Runs reopen the wrappers they

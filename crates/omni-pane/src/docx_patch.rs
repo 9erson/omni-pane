@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use omni_core::document_text::{
     Block, Document, ListKind, ListMark, Run, RunStyle, SaveVerdict, color_hex,
 };
+use omni_core::odt_patch::{Originals, primaries};
 use omni_core::xml_tree::{NodeId, XmlTree, escape};
 use std::collections::{BTreeMap, HashMap};
 
@@ -250,22 +251,72 @@ fn level_of(block: &Block) -> Option<u8> {
 
 impl Patch<'_> {
     fn blocks(&mut self, original: &Document, draft: &Document) -> Result<()> {
-        ensure!(
-            draft.blocks.len() == original.blocks.len(),
-            "Paragraphs cannot be added or removed in this version"
-        );
-        for (before, block) in original.blocks.iter().zip(&draft.blocks) {
-            let node = block
-                .source()
-                .index()
-                .and_then(|index| self.paragraphs.get(index).copied())
-                .context("Unknown paragraph")?;
-            if before != block {
-                self.paragraph(node, before, block)?;
-            }
+        let originals = Originals::new(original);
+        let primary = primaries(&originals, draft);
+        let mut previous: Option<NodeId> = None;
+        for (index, block) in draft.blocks.iter().enumerate() {
+            let source = block.source().index();
+            let origin = match source {
+                Some(source) => Some((
+                    *self.paragraphs.get(source).context("Unknown paragraph")?,
+                    originals.get(source).context("Unknown paragraph")?,
+                )),
+                None => None,
+            };
+            let node = match origin {
+                Some((node, before))
+                    if source.and_then(|source| primary.get(&source)) == Some(&index) =>
+                {
+                    if before != block {
+                        self.paragraph(node, before, block)?;
+                    }
+                    node
+                }
+                origin => self.add_paragraph(origin, block, previous)?,
+            };
             self.open_list = list_of(block).and_then(|mark| Some((mark.kind, self.num_id(node)?)));
+            previous = Some(node);
+        }
+        for source in originals.leaves() {
+            if !primary.contains_key(&source) {
+                self.tree.detach(self.paragraphs[source]);
+            }
         }
         Ok(())
+    }
+
+    /// Writes a paragraph split off or added beside `origin`, with the same
+    /// paragraph properties, after the previous one.
+    fn add_paragraph(
+        &mut self,
+        origin: Option<(NodeId, &Block)>,
+        block: &Block,
+        previous: Option<NodeId>,
+    ) -> Result<NodeId> {
+        let node = self.tree.fragment_one("<w:p></w:p>")?;
+        let blank = Block::Paragraph(Default::default());
+        let before = match origin {
+            Some((origin, before)) => {
+                if let Some(properties) = self.tree.child(origin, NS_W, "pPr") {
+                    let properties = self.tree.copy(properties);
+                    self.tree.append(node, properties);
+                }
+                before
+            }
+            None => &blank,
+        };
+        match previous {
+            Some(previous) => self.tree.insert_after(previous, node),
+            None => {
+                let body = self
+                    .tree
+                    .child(self.tree.root(), NS_W, "body")
+                    .context("Missing document body")?;
+                self.tree.insert(body, 0, node);
+            }
+        }
+        self.paragraph(node, before, block)?;
+        Ok(node)
     }
 
     fn paragraph(&mut self, node: NodeId, before: &Block, block: &Block) -> Result<()> {

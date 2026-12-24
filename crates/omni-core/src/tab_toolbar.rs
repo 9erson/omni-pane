@@ -41,6 +41,8 @@ pub enum ToolbarAction {
     WordCycleHeading,
     WordToggleList,
     WordFind,
+    WordAddParagraph,
+    WordRemoveParagraph,
     /// Toggle spreadsheet view/edit.
     SpreadsheetToggleEdit,
     /// Toggle audio play/edit.
@@ -172,6 +174,19 @@ impl TabToolbar {
                 },
                 enabled: true,
             });
+        }
+        self
+    }
+
+    /// Appends the structural document verbs to an Edit toolbar. Callers
+    /// pass only documents whose classifier admits a save.
+    pub fn document_structure(mut self) -> Self {
+        if self
+            .left
+            .iter()
+            .any(|b| b.action == ToolbarAction::WordBold)
+        {
+            self.left.extend(STRUCTURE_BUTTONS);
         }
         self
     }
@@ -335,6 +350,15 @@ const DOCUMENT_BUTTONS: [ToolbarButton; 7] = [
         "Find",
         ToolbarAction::WordFind,
         "Find and Replace in Document…",
+    ),
+];
+
+const STRUCTURE_BUTTONS: [ToolbarButton; 2] = [
+    document_button("Add ¶", ToolbarAction::WordAddParagraph, "Add Paragraph"),
+    document_button(
+        "Remove ¶",
+        ToolbarAction::WordRemoveParagraph,
+        "Remove Paragraph",
     ),
 ];
 

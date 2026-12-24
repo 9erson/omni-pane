@@ -36,7 +36,7 @@ pub mod media_transforms;
 pub mod nav_gesture;
 pub mod observability;
 pub mod odt;
-mod odt_patch;
+pub mod odt_patch;
 pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;

@@ -1653,4 +1653,73 @@ mod tests {
             assert_eq!(reason(&body), format!("Saving would drop {what}."));
         }
     }
+
+    #[test]
+    fn structural_edits_insert_and_remove_elements_in_place() {
+        use crate::document_text::{add_paragraph, remove_paragraphs, replace_range};
+        let styles = r#"<style:style style:name="P1" style:family="paragraph"><style:paragraph-properties fo:text-align="center"/></style:style>"#;
+        let body = r#"<text:sequence-decls/><text:p text:style-name="P1" xml:id="k">onetwo</text:p><text:list text:style-name="L"><text:list-item><text:p>a</text:p><text:list><text:list-item><text:p>nested</text:p></text:list-item></text:list></text:list-item><text:list-item><text:p>b</text:p></text:list-item></text:list><table:table><table:table-row><table:table-cell><text:p>t</text:p></table:table-cell></table:table-row></table:table>"#;
+        let (_, xml, model) = edit_and_save("structure", body, styles, |model| {
+            let find = |model: &Document, what: &str| plain_text(model).find(what).unwrap();
+            replace_range(model, 3..3, "\n\n").unwrap();
+            // A new item between "a" and its nested list.
+            let at = find(model, "\n\na") + 3;
+            replace_range(model, at..at, "\n\nnew").unwrap();
+            // The last item goes, and a paragraph follows the table.
+            let at = find(model, "\n\nb\n") + 2;
+            remove_paragraphs(model, at..at).unwrap();
+            let end = plain_text(model).len();
+            let caret = add_paragraph(model, end);
+            replace_range(model, caret..caret, "after").unwrap();
+        });
+        assert!(xml.contains(r#"<text:sequence-decls/><text:p text:style-name="P1" xml:id="k">one</text:p><text:p text:style-name="P1">two</text:p><text:list text:style-name="L"><text:list-item><text:p>a</text:p></text:list-item><text:list-item><text:p>new</text:p><text:list><text:list-item><text:p>nested</text:p></text:list-item></text:list></text:list-item></text:list><table:table>"#), "{xml}");
+        assert!(
+            xml.contains("</table:table><text:p>after</text:p></office:text>"),
+            "{xml}"
+        );
+        assert_eq!(
+            plain_text(&model),
+            "one\n\ntwo\n\na\n\nnew\n\nnested\n\nt\n\nafter"
+        );
+    }
+
+    #[test]
+    fn paragraphs_grow_from_and_shrink_to_an_empty_document() {
+        use crate::document_text::{add_paragraph, remove_paragraphs, replace_range};
+        let (_, xml, _) = edit_and_save("grow", "", "", |model| {
+            add_paragraph(model, 0);
+            replace_range(model, 0..0, "first\n\nsecond").unwrap();
+            set_list(model, 0..14, Some(ListKind::Ordered));
+        });
+        assert_eq!(xml.matches("<text:list ").count(), 1, "one list: {xml}");
+        assert_eq!(xml.matches("<text:list-item>").count(), 2);
+        let (_, xml, _) =
+            edit_and_save("shrink", "<text:p>a</text:p><text:p>b</text:p>", "", |m| {
+                remove_paragraphs(m, 0..4).unwrap();
+            });
+        assert!(
+            xml.contains("<office:text><text:p></text:p></office:text>"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn merged_paragraphs_keep_every_image_and_their_own_look() {
+        use crate::document_text::replace_range;
+        let styles = r##"<style:style style:name="Big" style:family="paragraph"><style:paragraph-properties fo:text-align="end"/><style:text-properties fo:font-size="20pt" fo:color="#0000ff"/></style:style>"##;
+        let body = format!(
+            r#"<text:p>one{PICTURE}</text:p><text:p text:style-name="Big">{PICTURE}two</text:p><text:p>three</text:p>"#
+        );
+        let (_, xml, model) = edit_and_save("merge", &body, styles, |model| {
+            replace_range(model, 3..5, "").unwrap();
+        });
+        assert_eq!(xml.matches(PICTURE).count(), 2);
+        assert_eq!(plain_text(&model), "onetwo\n\nthree");
+        let runs = model.blocks[2].runs().unwrap();
+        let moved = runs.iter().find(|run| run.as_text() == "two").unwrap();
+        // The moved text keeps its size and color but joins the line.
+        assert_eq!(moved.style().size, Some(2000));
+        assert_eq!(moved.style().color, Some([0, 0, 255]));
+        assert_eq!(moved.style().align, None);
+    }
 }
