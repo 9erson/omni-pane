@@ -40,6 +40,7 @@ fn redact(
         mutation: PageMutation::Shapes {
             page: 0,
             tail: 0,
+            overlays_before: 0,
             shapes: Vec::new(),
             signatures: Vec::new(),
             contents: Vec::new(),

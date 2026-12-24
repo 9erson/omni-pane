@@ -1,6 +1,8 @@
-//! Worker-side canvas shape baking (#443): every shape the session model
-//! carries is baked into page content as exactly one vector path object,
-//! appended after the page's own content.
+//! Worker-side canvas shape baking (#443): the shapes the session model
+//! carries are baked into page content after the page's own content, as
+//! [`baked_object_count`] objects each: one path for a drawn shape, the
+//! frame and one text object per line for a text box, the magnified image
+//! and its ring for a loupe.
 //!
 //! The tail protocol: the shapes a session has baked onto a page always
 //! occupy the last `tail` objects of that page's object list, because
@@ -22,7 +24,10 @@
 //! closes, so the leak lives exactly as long as one staged write.
 
 use super::*;
-use omni_core::pdf_markup::{CanvasShape, SHAPE_STROKE_POINTS, ShapePath, shape_paths_in_points};
+use omni_core::pdf_markup::{
+    CanvasShape, LOUPE_MAGNIFICATION, SHAPE_STROKE_POINTS, ShapeKind, ShapePath, TEXT_LINE_HEIGHT,
+    TEXT_PADDING, baked_object_count, point_in_box, shape_paths_in_points, wrap_text,
+};
 use omni_core::pdf_redact::RedactionMark;
 use omni_core::pdf_signature::{
     SignatureContent, SignaturePlacement, signature_strokes_in_points, typed_rect_in_points,
@@ -30,10 +35,10 @@ use omni_core::pdf_signature::{
 
 /// Replace a page's baked markup region (#443/#444) with `shapes`,
 /// `signatures` and the pending redaction `marks`: drop the previous
-/// `tail` objects, then draw each shape as one path object, each signature
-/// as one page object and each mark as one opaque box — so the tail always
-/// holds exactly `shapes.len() + signatures.len() + marks.len()` objects in
-/// that order. Nothing under a mark is removed here: that happens only in
+/// `tail` objects, then draw the flat-form overlays, each shape, each
+/// signature as one page object and each mark as one opaque box, in that
+/// order. Shapes, signatures and marks end the list, so a reopened
+/// document can address them without knowing about overlays. Nothing under a mark is removed here: that happens only in
 /// the confirmed save (`redact::apply_redaction_scrub`). Runs on the staged
 /// copy `mutate_document_in_worker` prepares, so a failure never leaves a
 /// half-drawn tail behind.
@@ -67,21 +72,49 @@ pub(super) fn apply_shape_mutation(
                 .ok_or("Cannot read the page boxes")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // The stroked path objects (line shafts, arrow heads, ink, signature
-    // ink) build against the document's bindings, so they are pre-built
-    // before the page is borrowed mutably; pdfium-render exposes no
-    // polyline constructor on the page objects collection.
-    let mut strokes = Vec::new();
-    for shape in shapes {
-        let paths =
-            shape_paths_in_points(shape, visible, quarters).ok_or("Cannot read the page boxes")?;
-        let stroke = markup::pdf_color(shape.color);
-        let width = PdfPoints::new(SHAPE_STROKE_POINTS as f32);
-        for path in paths {
-            if let ShapePath::Stroke { subpaths } = path {
-                strokes.push(stroke_path_object(doc, &subpaths, stroke, width)?);
-            }
+    // 1. Drop the previously baked objects, descending so removing one
+    //    never shifts a later index, and commit: the loupe magnifies the
+    //    page as it is without them.
+    {
+        let mut page = doc
+            .pages_mut()
+            .get(idx)
+            .map_err(|_| "Cannot open the shape page".to_owned())?;
+        page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        let object_count = usize::from(page.objects().len());
+        let tail = tail.min(object_count);
+        for offset in (0..tail).rev() {
+            let index = object_count - tail + offset;
+            let object = page
+                .objects_mut()
+                .remove_object_at_index(index)
+                .map_err(|_| "Cannot remove a baked shape".to_owned())?;
+            std::mem::forget(object);
         }
+        if tail > 0 {
+            page.regenerate_content()
+                .map_err(|_| "Cannot regenerate the page content".to_owned())?;
+        }
+    }
+    let rendered = shapes
+        .iter()
+        .any(|shape| shape.kind == ShapeKind::Loupe)
+        .then(|| render_page(doc, idx))
+        .transpose()?;
+    // Objects build against the document's bindings before the page is
+    // borrowed mutably again.
+    let mut shape_objects: Vec<PdfPageObject<'_>> = Vec::new();
+    let font = doc.fonts_mut().new_built_in(PdfFontBuiltin::Helvetica);
+    for shape in shapes {
+        build_shape(
+            doc,
+            font,
+            shape,
+            visible,
+            quarters,
+            rendered.as_ref(),
+            &mut shape_objects,
+        )?;
     }
     // Signature ink pre-builds the same way; typed signatures become text
     // objects sized to the placement rect (created, measured, then scaled
@@ -157,8 +190,6 @@ pub(super) fn apply_shape_mutation(
             }
         }
     }
-    let mut signature_objects = signature_objects.into_iter();
-    let mut strokes = strokes.into_iter();
     // One page handle for the whole mutation: with `Manual` regeneration
     // every step lands in the same object list, and the explicit
     // regeneration at the end commits it (see the module comment).
@@ -167,85 +198,7 @@ pub(super) fn apply_shape_mutation(
         .get(idx)
         .map_err(|_| "Cannot open the shape page".to_owned())?;
     page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-    // 1. Drop the previously baked shape objects, descending so removing
-    //    one never shifts a later index.
-    let object_count = usize::from(page.objects().len());
-    let tail = tail.min(object_count);
-    for offset in (0..tail).rev() {
-        let index = object_count - tail + offset;
-        let object = page
-            .objects_mut()
-            .remove_object_at_index(index)
-            .map_err(|_| "Cannot remove a baked shape".to_owned())?;
-        std::mem::forget(object);
-    }
-    // 2. Draw the fresh list, one path object per shape, appended so the
-    //    tail invariant holds for the next write.
-    for shape in shapes {
-        let paths =
-            shape_paths_in_points(shape, visible, quarters).ok_or("Cannot read the page boxes")?;
-        let stroke = markup::pdf_color(shape.color);
-        let width = PdfPoints::new(SHAPE_STROKE_POINTS as f32);
-        for path in paths {
-            match path {
-                ShapePath::Rect { l, b, r, t } => {
-                    page.objects_mut()
-                        .create_path_object_rect(
-                            PdfRect::new_from_values(b as f32, l as f32, t as f32, r as f32),
-                            Some(stroke),
-                            Some(width),
-                            None,
-                        )
-                        .map_err(|_| "Cannot draw the shape".to_owned())?;
-                }
-                ShapePath::Ellipse { cx, cy, rx, ry } => {
-                    page.objects_mut()
-                        .create_path_object_ellipse_at(
-                            PdfPoints::new(cx as f32),
-                            PdfPoints::new(cy as f32),
-                            PdfPoints::new(rx as f32),
-                            PdfPoints::new(ry as f32),
-                            Some(stroke),
-                            Some(width),
-                            None,
-                        )
-                        .map_err(|_| "Cannot draw the shape".to_owned())?;
-                }
-                ShapePath::Stroke { .. } => {
-                    // Pre-built above, in path order.
-                    let object = strokes.next().ok_or("Cannot draw the shape")?;
-                    page.objects_mut()
-                        .add_path_object(object)
-                        .map_err(|_| "Cannot draw the shape".to_owned())?;
-                }
-            }
-        }
-    }
-    // 2b. Draw the signatures after the shapes, one object per placement,
-    //     keeping the tail invariant for the next write.
-    for _ in signatures {
-        let object = signature_objects
-            .next()
-            .ok_or("Cannot draw the signature")?;
-        page.objects_mut()
-            .add_object(object)
-            .map_err(|_| "Cannot draw the signature".to_owned())?;
-    }
-    // 2c. Draw each redaction mark as one opaque black box (#445). The
-    //     boxes close the tail: a shape edit on a redacted page redraws
-    //     them with everything else, and the post-save marks keep them
-    //     baked permanently.
-    for &(l, b, r, t) in &targets {
-        page.objects_mut()
-            .create_path_object_rect(
-                PdfRect::new_from_values(b as f32, l as f32, t as f32, r as f32),
-                None,
-                None,
-                Some(redact::redaction_fill()),
-            )
-            .map_err(|_| "Cannot bake the redaction box".to_owned())?;
-    }
-    // 2d. Draw each flat-form overlay as one text object (#446) — the
+    // Draw each flat-form overlay as one text object (#446) — the
     //     typed value on the detected blank, one object per overlay so
     //     the tail invariant holds. An overlay with no text yet still
     //     owns one (blank) object so removal arithmetic stays exact.
@@ -298,6 +251,26 @@ pub(super) fn apply_shape_mutation(
             .add_text_object(text_object)
             .map_err(|_| "Cannot bake the form field".to_owned())?;
     }
+    // 2. Draw the shapes, then the signatures, one object per placement.
+    for object in shape_objects.into_iter().chain(signature_objects) {
+        page.objects_mut()
+            .add_object(object)
+            .map_err(|_| "Cannot draw the markup".to_owned())?;
+    }
+    // 2c. Draw each redaction mark as one opaque black box (#445). The
+    //     boxes close the tail: a shape edit on a redacted page redraws
+    //     them with everything else, and the post-save marks keep them
+    //     baked permanently.
+    for &(l, b, r, t) in &targets {
+        page.objects_mut()
+            .create_path_object_rect(
+                PdfRect::new_from_values(b as f32, l as f32, t as f32, r as f32),
+                None,
+                None,
+                Some(redact::redaction_fill()),
+            )
+            .map_err(|_| "Cannot bake the redaction box".to_owned())?;
+    }
     // 3. Commit: with `Manual` strategy nothing regenerated along the
     //    way, and the save path serializes only regenerated content.
     page.regenerate_content()
@@ -319,6 +292,191 @@ fn signature_builtin_font(content: &SignatureContent) -> PdfFontBuiltin {
         },
         SignatureContent::Ink { .. } => PdfFontBuiltin::TimesItalic,
     }
+}
+
+/// Pixels the loupe samples the page at, per point, and the raster cap.
+const LOUPE_PIXELS_PER_POINT: f64 = 4.0;
+const LOUPE_RASTER_CAP: f64 = 3000.0;
+
+/// The page as rendered, for the loupe to magnify.
+fn render_page(doc: &PdfDocument<'_>, idx: u16) -> Result<image::RgbaImage, String> {
+    let page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| "Cannot open the shape page".to_owned())?;
+    let longest = f64::from(page.width().value.max(page.height().value)).max(1.);
+    let scale = LOUPE_PIXELS_PER_POINT.min(LOUPE_RASTER_CAP / longest);
+    let width = (f64::from(page.width().value) * scale).round().max(1.) as i32;
+    let height = (f64::from(page.height().value) * scale).round().max(1.) as i32;
+    let bitmap = page
+        .render_with_config(
+            &PdfRenderConfig::new()
+                .set_target_width(width)
+                .set_target_height(height),
+        )
+        .map_err(|_| "Cannot magnify the page".to_owned())?;
+    Ok(bitmap.as_image().into_rgba8())
+}
+
+/// The circle of the magnified content under a loupe whose box is
+/// `(x, y, w, h)`: the middle of the circle at twice the size, transparent
+/// outside it. Returns it with the normalized square it covers.
+fn loupe_image(
+    page: &image::RgbaImage,
+    (x, y, w, h): (f64, f64, f64, f64),
+) -> (image::RgbaImage, (f64, f64, f64, f64)) {
+    let (pw, ph) = (f64::from(page.width()), f64::from(page.height()));
+    let radius = (w * pw).min(h * ph) / 2.;
+    let (cx, cy) = ((x + w / 2.) * pw, (y + h / 2.) * ph);
+    let side = ((radius * 2. / LOUPE_MAGNIFICATION).round() as u32).max(1);
+    let half = f64::from(side) / 2.;
+    let mut out = image::RgbaImage::new(side, side);
+    for (px, py, pixel) in out.enumerate_pixels_mut() {
+        let (dx, dy) = (f64::from(px) + 0.5 - half, f64::from(py) + 0.5 - half);
+        if dx.hypot(dy) <= half {
+            let sx = (cx + dx).floor().clamp(0., pw - 1.) as u32;
+            let sy = (cy + dy).floor().clamp(0., ph - 1.) as u32;
+            *pixel = *page.get_pixel(sx, sy);
+        }
+    }
+    let (rx, ry) = (radius / pw, radius / ph);
+    (out, (x + w / 2. - rx, y + h / 2. - ry, rx * 2., ry * 2.))
+}
+
+/// The page objects of one shape, in drawing order.
+fn build_shape<'a>(
+    doc: &PdfDocument<'a>,
+    font: PdfFontToken,
+    shape: &CanvasShape,
+    visible: (f64, f64, f64, f64),
+    quarters: u8,
+    rendered: Option<&image::RgbaImage>,
+    out: &mut Vec<PdfPageObject<'a>>,
+) -> Result<(), String> {
+    const FAILED: &str = "Cannot draw the shape";
+    let failed = |_| FAILED.to_owned();
+    // A point of the rendered page, normalized, in unrotated PDF points.
+    let at = |x: f64, y: f64| point_in_box(x, y, visible, quarters);
+    let (x, y, w, h) = shape.bounds();
+    if shape.kind == ShapeKind::Loupe {
+        let (pixels, (x, y, w, h)) = loupe_image(rendered.ok_or(FAILED)?, shape.bounds());
+        let mut image = PdfPageImageObject::new(doc, &image::DynamicImage::ImageRgba8(pixels))
+            .map_err(failed)?;
+        // The unit image maps its corners onto the rendered square.
+        let origin = at(x, y + h);
+        let (right, up) = (at(x + w, y + h), at(x, y));
+        image
+            .apply_matrix(PdfMatrix::new(
+                (right.0 - origin.0) as f32,
+                (right.1 - origin.1) as f32,
+                (up.0 - origin.0) as f32,
+                (up.1 - origin.1) as f32,
+                origin.0 as f32,
+                origin.1 as f32,
+            ))
+            .map_err(failed)?;
+        out.push(PdfPageObject::Image(image));
+    }
+    let color = markup::pdf_color(shape.color);
+    let fill = shape.style.fill.map(markup::pdf_color);
+    let stroke = (shape.style.width > 0).then_some(color);
+    let width = Some(PdfPoints::new(f32::from(shape.style.width)));
+    let paths =
+        shape_paths_in_points(shape, visible, quarters).ok_or("Cannot read the page boxes")?;
+    for path in paths {
+        let object = match path {
+            ShapePath::Rect { l, b, r, t } => PdfPagePathObject::new_rect(
+                doc,
+                PdfRect::new_from_values(b as f32, l as f32, t as f32, r as f32),
+                stroke,
+                width,
+                fill,
+            )
+            .map_err(failed)?,
+            ShapePath::Ellipse { cx, cy, rx, ry } => PdfPagePathObject::new_ellipse_at(
+                doc,
+                PdfPoints::new(cx as f32),
+                PdfPoints::new(cy as f32),
+                PdfPoints::new(rx as f32),
+                PdfPoints::new(ry as f32),
+                stroke,
+                width,
+                // The loupe's ring must not paint over its own image.
+                fill.filter(|_| shape.kind != ShapeKind::Loupe),
+            )
+            .map_err(failed)?,
+            ShapePath::Stroke { subpaths } => stroke_path_object(
+                doc,
+                &subpaths,
+                color,
+                PdfPoints::new(f32::from(shape.style.width.max(1))),
+            )?,
+            ShapePath::Polygon { points } => {
+                let mut points = points.into_iter();
+                let (x, y) = points.next().ok_or(FAILED)?;
+                let mut object = PdfPagePathObject::new(
+                    doc,
+                    PdfPoints::new(x as f32),
+                    PdfPoints::new(y as f32),
+                    stroke,
+                    width,
+                    fill,
+                )
+                .map_err(failed)?;
+                for (x, y) in points {
+                    object
+                        .line_to(PdfPoints::new(x as f32), PdfPoints::new(y as f32))
+                        .map_err(failed)?;
+                }
+                object.close_path().map_err(failed)?;
+                object
+            }
+        };
+        out.push(PdfPageObject::Path(object));
+    }
+    if shape.kind != ShapeKind::Text {
+        return Ok(());
+    }
+    // The page's size as rendered, in points.
+    let (l, b, r, t) = visible;
+    let (pw, ph) = if quarters % 2 == 1 {
+        (t - b, r - l)
+    } else {
+        (r - l, t - b)
+    };
+    // Unit vectors along and up a line of text, in unrotated points.
+    let unit = |from: (f64, f64), to: (f64, f64)| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = dx.hypot(dy).max(1e-6);
+        ((dx / length) as f32, (dy / length) as f32)
+    };
+    let along = unit(at(0., 0.), at(1., 0.));
+    let up = unit(at(0., 1.), at(0., 0.));
+    let size = f64::from(shape.style.font_size);
+    for (line, words) in wrap_text(&shape.text, w * pw, h * ph, shape.style.font_size)
+        .iter()
+        .enumerate()
+    {
+        if words.trim().is_empty() {
+            continue;
+        }
+        let mut text = PdfPageTextObject::new(doc, words, font, PdfPoints::new(size as f32))
+            .map_err(failed)?;
+        let baseline = TEXT_PADDING + size * (0.8 + TEXT_LINE_HEIGHT * line as f64);
+        let origin = at(x + TEXT_PADDING / pw, y + baseline / ph);
+        text.apply_matrix(PdfMatrix::new(
+            along.0,
+            along.1,
+            up.0,
+            up.1,
+            origin.0 as f32,
+            origin.1 as f32,
+        ))
+        .map_err(failed)?;
+        text.set_fill_color(color).map_err(failed)?;
+        out.push(PdfPageObject::Text(text));
+    }
+    Ok(())
 }
 
 /// Build one stroked polyline path object from sub-paths, skipping

@@ -60,11 +60,16 @@ Cropping changes the visible area only. The original Media Box and hidden conten
 
 ## Draw shapes and sketches
 
-Pick a drawing tool — Rectangle, Square, Oval, Circle, Line, Arrow, or Ink Sketch — from the command palette or the Highlights & Notes sidebar toolbar. Drag on the page to draw; Square and Circle keep their sides equal while you drag, and Ink captures your stroke as a bounded point list. The tool stays active so you can draw several shapes in a row; pick the same tool again or press its palette command to stop, which also clears the current selection. Drawing picks up the sidebar's current markup color.
+Pick a tool — Rectangle, Square, Oval, Circle, Line, Arrow, Ink Sketch, Polygon, Star, Speech Bubble, Text Box or Loupe Callout — from the command palette or the Highlights & Notes sidebar toolbar, then drag on the page. Square and Circle keep their sides equal. The tool stays active so you can draw several in a row; pick it again, or choose **Cancel Draw Tool**, to stop.
 
-Click a shape to select it and drag to move it; drag its handles to resize (lines and arrows drag by their endpoints). The Highlights & Notes sidebar lists every shape with **Change color** and **Delete** buttons under its filter chips (`All` and `Shapes`). Every draw, move, resize, recolor and delete is one undo step (⌘Z / ⌘⇧Z) in the same history as the page edits and highlights, counts toward the dirty tab, and is checked against external file changes on save.
+- **Polygon:** click once per corner, then press Enter or double-click to close it. Esc discards the corners.
+- **Smart Shapes:** with the toggle on, a sketched line, rectangle, oval or corner shape (such as a triangle) becomes that shape. Other sketches stay as drawn.
+- **Text Box:** typing starts as soon as you place it. Enter breaks the line; ⌘↩ or clicking elsewhere finishes; Esc drops what you typed. Editing keys, including Space, Backspace, arrows and ⌘A/C/V/Z, stay in the box. Double-click a box to edit it again. Words wrap inside the box, and lines that do not fit are not drawn. Only Latin characters are supported, as in form fields.
+- **Loupe:** a ringed circle showing the page content under it at twice the size. It magnifies the page itself, not other markup drawn over it.
 
-Shapes are baked into the page as vector content when you save (⌘S), export a copy, or save a flattened copy, so they print and open everywhere. Reopening a saved file shows them as page content; further reshaping happens only on shapes drawn in the current session.
+Click a shape to select it, drag to move it and drag its handles to resize (lines and arrows by their endpoints). With a shape selected, **Change Markup Color**, **Cycle Shape Fill**, **Cycle Shape Line Width** and **Cycle Text Box Size** restyle it, and Delete or Backspace removes it (not the page). The sidebar lists every shape with **Change color** and **Delete** under the `Shapes` filter. Each change is one undo step in the same history as page edits and highlights.
+
+Shapes are drawn into the page when you save (⌘S) or export a copy, so they print and open everywhere. Omni Pane also stores a small description of them in the page, so shapes and signatures stay selectable and editable after reopening. If another program changes that page's content, they remain visible but are no longer editable. **Save Flattened Copy** and redacted saves leave the description out.
 
 ## Signatures
 

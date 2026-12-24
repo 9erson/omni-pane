@@ -1448,6 +1448,61 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Draw Polygon",
+        pdf(PdfCommand::DrawPolygon),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Star",
+        pdf(PdfCommand::DrawStar),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Draw Speech Bubble",
+        pdf(PdfCommand::DrawBubble),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Add Text Box",
+        pdf(PdfCommand::DrawText),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Add Loupe Callout",
+        pdf(PdfCommand::DrawLoupe),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Toggle Smart Shapes",
+        pdf(PdfCommand::ToggleSmartShapes),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle Shape Fill",
+        pdf(PdfCommand::CycleShapeFill),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle Shape Line Width",
+        pdf(PdfCommand::CycleShapeWidth),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cycle Text Box Size",
+        pdf(PdfCommand::CycleShapeTextSize),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Edit Text Box",
+        pdf(PdfCommand::EditShapeText),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Delete Selected Shape or Signature",
+        pdf(PdfCommand::DeleteMarkupSelection),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Cancel Draw Tool",
         pdf(PdfCommand::CancelDrawTool),
         CommandScope::Viewer(ViewerKind::Pdf),

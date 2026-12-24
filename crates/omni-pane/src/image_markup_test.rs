@@ -210,7 +210,9 @@ fn placement_selection_and_item_verbs_ride_the_edit_session(cx: &mut TestAppCont
         let items = view.markup_test_items();
         assert_eq!(items.len(), 1);
         match &items[0] {
-            MarkupItem::Star { color, .. } => assert_eq!(*color, PALETTE[1], "cycled to green"),
+            MarkupItem::Shape(omni_core::pdf_markup::CanvasShape { color, .. }) => {
+                assert_eq!(*color, PALETTE[1], "cycled to green")
+            }
             other => panic!("star expected, got {other:?}"),
         }
     });
@@ -219,7 +221,9 @@ fn placement_selection_and_item_verbs_ride_the_edit_session(cx: &mut TestAppCont
     h.run(cx, ImageViewCommand::Undo);
     h.view(cx)
         .update(cx, |view, _| match &view.markup_test_items()[0] {
-            MarkupItem::Star { color, .. } => assert_eq!(*color, DEFAULT_COLOR),
+            MarkupItem::Shape(omni_core::pdf_markup::CanvasShape { color, .. }) => {
+                assert_eq!(*color, DEFAULT_COLOR)
+            }
             other => panic!("star expected, got {other:?}"),
         });
     h.run(cx, ImageViewCommand::Undo);

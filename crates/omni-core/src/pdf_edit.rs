@@ -546,6 +546,18 @@ impl PdfEditSession {
                     for overlay in &mut entry.form_overlays {
                         overlay.turn(*quarter_turns);
                     }
+                    for shape in &mut entry.shapes {
+                        *shape = shape.turned(*quarter_turns);
+                    }
+                    for signature in &mut entry.signatures {
+                        let (x, y, w, h) = signature.rect;
+                        signature.rect = match quarter_turns.rem_euclid(4) {
+                            1 => (1. - y - h, x, h, w),
+                            2 => (1. - x - w, 1. - y - h, w, h),
+                            3 => (y, 1. - x - w, h, w),
+                            _ => (x, y, w, h),
+                        };
+                    }
                 }
                 PdfEditOutcome {
                     changed: true,
@@ -956,6 +968,23 @@ impl PdfEditSession {
     /// the copy.
     pub fn restore_snapshot(&mut self, snapshot: &PdfEditSession) {
         *self = snapshot.clone();
+    }
+
+    /// Restore the markup a reopened document carries on `page`: part of
+    /// the saved state, so it neither dirties the session nor enters
+    /// history.
+    pub fn seed_markup(
+        &mut self,
+        page: usize,
+        shapes: Vec<CanvasShape>,
+        signatures: Vec<SignaturePlacement>,
+    ) {
+        for state in [&mut self.state, &mut self.baseline] {
+            if let Some(entry) = state.pages.get_mut(page) {
+                entry.shapes = shapes.clone();
+                entry.signatures = signatures.clone();
+            }
+        }
     }
 
     /// Re-baseline after a successful save: the current page list and the
@@ -1831,6 +1860,8 @@ fn test_rect() -> crate::pdf_markup::CanvasShape {
             from: (0.1, 0.2),
             to: (0.4, 0.5),
         },
+        style: Default::default(),
+        text: Default::default(),
     }
 }
 
@@ -1842,6 +1873,8 @@ fn test_ink() -> crate::pdf_markup::CanvasShape {
         geometry: crate::pdf_markup::ShapeGeometry::Ink {
             points: vec![(0.1, 0.1), (0.3, 0.3), (0.5, 0.2)],
         },
+        style: Default::default(),
+        text: Default::default(),
     }
 }
 

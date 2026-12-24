@@ -109,14 +109,14 @@ fn build_flat_test_pdf() -> Vec<u8> {
     out
 }
 
-struct Harness {
-    cx: VisualTestContext,
-    view: Entity<PdfView>,
-    path: PathBuf,
+pub(super) struct Harness {
+    pub(super) cx: VisualTestContext,
+    pub(super) view: Entity<PdfView>,
+    pub(super) path: PathBuf,
 }
 
 impl Harness {
-    fn open(cx: &mut TestAppContext, tag: &str, bytes: &[u8]) -> Option<Self> {
+    pub(super) fn open(cx: &mut TestAppContext, tag: &str, bytes: &[u8]) -> Option<Self> {
         ensure_engine().ok()?;
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("omni-form-{tag}-{}", std::process::id()));
@@ -166,12 +166,12 @@ impl Harness {
         Some(harness)
     }
 
-    fn read<R>(&mut self, read: impl FnOnce(&PdfView) -> R) -> R {
+    pub(super) fn read<R>(&mut self, read: impl FnOnce(&PdfView) -> R) -> R {
         let view = self.view.clone();
         self.cx.update(|_, cx| read(view.read(cx)))
     }
 
-    fn update<R>(
+    pub(super) fn update<R>(
         &mut self,
         update: impl FnOnce(&mut PdfView, &mut Window, &mut Context<PdfView>) -> R,
     ) -> R {
@@ -184,7 +184,7 @@ impl Harness {
     }
 
     /// Wait for the real worker thread until `done` holds.
-    fn settle(&mut self, done: impl Fn(&PdfView) -> bool) {
+    pub(super) fn settle(&mut self, done: impl Fn(&PdfView) -> bool) {
         for _ in 0..500 {
             self.cx.run_until_parked();
             self.cx
@@ -202,7 +202,7 @@ impl Harness {
     }
 
     /// Writes finished and the widgets re-read from the written document.
-    fn settle_form(&mut self) {
+    pub(super) fn settle_form(&mut self) {
         let mark = self.read(|view| view.form_extraction);
         self.settle(|view| !view.page_mutation && view.form_queue.is_empty());
         // Let the newest extraction answer before reading widget state.
@@ -217,13 +217,13 @@ impl Harness {
         self.settle(|view| view.form_fields.len() == 6);
     }
 
-    fn keys(&mut self, keys: &str) {
+    pub(super) fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.cx.run_until_parked();
         self.settle_form();
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         self.cx.simulate_input(text);
         self.cx.run_until_parked();
     }

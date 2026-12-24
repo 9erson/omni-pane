@@ -75,6 +75,7 @@ pub mod pdf_forms;
 pub mod pdf_keywords;
 pub mod pdf_links;
 pub mod pdf_markup;
+pub mod pdf_markup_record;
 pub mod pdf_permissions;
 pub mod pdf_reading;
 pub mod pdf_redact;

@@ -189,6 +189,8 @@ pub fn finish_redaction(bytes: &[u8], pages: &[PageScrub]) -> Result<Vec<u8>, St
         rewrite_images(&mut doc, id, scrub, &mut replaced)?;
     }
     strip_document_text(&mut doc)?;
+    // The markup model could repeat words the redaction removes.
+    crate::pdf_markup_record::strip(&mut doc);
     let mut visited = HashSet::new();
     let mut rebuilt = Vec::new();
     for &id in &ids {

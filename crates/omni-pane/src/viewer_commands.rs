@@ -606,6 +606,21 @@ pub(crate) enum PdfCommand {
     DrawArrow,
     /// Toggle the freehand ink tool (a bounded point list).
     DrawInk,
+    /// Place polygon vertices; Enter or a double-click closes it.
+    DrawPolygon,
+    DrawStar,
+    DrawBubble,
+    DrawText,
+    DrawLoupe,
+    /// Read freehand sketches as lines, rectangles, ovals and polygons.
+    ToggleSmartShapes,
+    /// Restyle the selected shape.
+    CycleShapeFill,
+    CycleShapeWidth,
+    CycleShapeTextSize,
+    EditShapeText,
+    /// Delete the selected shape or signature.
+    DeleteMarkupSelection,
     /// Deactivate the drawing tool and clear any draft or shape selection.
     CancelDrawTool,
     /// Toggle the redact tool (#445): dragging a rectangle on the page

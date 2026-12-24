@@ -14,6 +14,7 @@
 
 use super::*;
 use omni_core::pdf_edit::PdfEditOp;
+use omni_core::pdf_markup::baked_object_count;
 use omni_core::pdf_signature::{
     SavedSignature, SignatureCapture, SignatureContent, SignatureFont, SignaturePlacement,
 };
@@ -828,6 +829,20 @@ impl PdfView {
             }
             _ => return,
         };
+        // Text boxes and loupes are more than one object each.
+        let baked = self.shape_list(page as usize);
+        let (width, height) = self
+            .page_sizes
+            .get(page as usize)
+            .copied()
+            .unwrap_or((612., 792.));
+        let tail = (tail
+            + baked
+                .iter()
+                .map(|shape| baked_object_count(shape, width, height))
+                .sum::<usize>())
+        .saturating_sub(baked.len());
+        let overlays_before = self.overlay_list(page as usize).len();
         self.draw_draft = None;
         if self
             .selected_shape
@@ -848,6 +863,7 @@ impl PdfView {
             PageMutation::Shapes {
                 page,
                 tail,
+                overlays_before,
                 shapes,
                 signatures,
                 contents,

@@ -54,7 +54,7 @@ impl std::fmt::Display for MarkupKind {
 }
 
 /// An annotation color as sRGB bytes, drawn from the fixed local palette.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MarkupColor {
     pub r: u8,
     pub g: u8,
@@ -225,7 +225,7 @@ fn unrotate_point(x: f64, y: f64, quarters: u8) -> (f64, f64) {
 
 /// Map a normalized point into unrotated PDF points inside the visible
 /// page box `(l, b, r, t)`, clamped into it.
-fn point_in_box(x: f64, y: f64, visible: (f64, f64, f64, f64), quarters: u8) -> (f64, f64) {
+pub fn point_in_box(x: f64, y: f64, visible: (f64, f64, f64, f64), quarters: u8) -> (f64, f64) {
     let (l, b, r, t) = visible;
     let (u, v) = unrotate_point(x.clamp(0., 1.), y.clamp(0., 1.), quarters);
     (l + u * (r - l), b + v * (t - b))
@@ -297,10 +297,10 @@ pub fn note_anchor_in_points(
 // staged-write pipeline the page edits use; this module stays GPUI-free
 // and pdfium-free.
 
-/// The canvas drawing tool kinds #443 covers. Bounded kinds drag from one
-/// corner to its opposite (`Corners` geometry); `Ink` accumulates a
-/// bounded point list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The markup primitives the PDF and image viewers share (#443, #454).
+/// Bounded kinds drag from one corner to its opposite (`Corners`
+/// geometry); `Ink` and `Polygon` carry a bounded point list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShapeKind {
     Rectangle,
     Square,
@@ -309,6 +309,17 @@ pub enum ShapeKind {
     Line,
     Arrow,
     Ink,
+    /// A closed polygon through its points.
+    Polygon,
+    /// A five-pointed star inscribed in its box.
+    Star,
+    /// A speech bubble with a tail toward the lower left.
+    Bubble,
+    /// A free-text box.
+    Text,
+    /// A magnifier callout: the circle in its box shows the content under
+    /// it at [`LOUPE_MAGNIFICATION`].
+    Loupe,
 }
 
 impl ShapeKind {
@@ -322,12 +333,17 @@ impl ShapeKind {
             ShapeKind::Line => "Line",
             ShapeKind::Arrow => "Arrow",
             ShapeKind::Ink => "Ink",
+            ShapeKind::Polygon => "Polygon",
+            ShapeKind::Star => "Star",
+            ShapeKind::Bubble => "Speech Bubble",
+            ShapeKind::Text => "Text Box",
+            ShapeKind::Loupe => "Loupe",
         }
     }
 
     /// Whether the kind drags a corner pair instead of accumulating ink.
     pub fn is_bounded(self) -> bool {
-        !matches!(self, ShapeKind::Ink)
+        !matches!(self, ShapeKind::Ink | ShapeKind::Polygon)
     }
 
     /// Square and Circle drags keep their extents equal, like holding
@@ -347,7 +363,7 @@ impl ShapeKind {
 /// One shape's placement in normalized page space. `Corners` carries the
 /// two drag corners (or, for `Line`/`Arrow`, the two endpoints) in raw
 /// drag order — `bounds` normalizes; `Ink` carries the ordered point list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ShapeGeometry {
     Corners { from: (f64, f64), to: (f64, f64) },
     Ink { points: Vec<(f64, f64)> },
@@ -378,12 +394,77 @@ pub const MIN_INK_SPACING: f64 = 0.004;
 pub const ARROW_HEAD_MIN_POINTS: f64 = 10.0;
 pub const ARROW_HEAD_MAX_POINTS: f64 = 16.0;
 
-/// One baked shape: its tool kind, its palette color, and where it sits.
-#[derive(Clone, Debug, PartialEq)]
+/// The loupe's fixed magnification.
+pub const LOUPE_MAGNIFICATION: f64 = 2.0;
+/// The fewest vertices a polygon accepts.
+pub const MIN_POLY_POINTS: usize = 3;
+/// The longest free-text box accepted.
+pub const MAX_TEXT_CHARS: usize = 1000;
+/// Line widths in points, in the order the restyle verb cycles them.
+pub const LINE_WIDTHS: [u8; 4] = [1, 2, 4, 8];
+/// Text box borders: none first, since a text box starts without one.
+pub const BORDER_WIDTHS: [u8; 4] = [0, 1, 2, 4];
+/// Text sizes in points.
+pub const FONT_SIZES: [u8; 5] = [10, 14, 18, 24, 36];
+/// Line height of free text, as a multiple of the font size.
+pub const TEXT_LINE_HEIGHT: f64 = 1.2;
+/// Inner margin of a text box, in points.
+pub const TEXT_PADDING: f64 = 3.0;
+/// The words a new text box holds until the user types.
+pub const PLACEHOLDER_TEXT: &str = "Text";
+
+/// How a shape is painted: `color` strokes it (and colors its text), this
+/// carries the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShapeStyle {
+    pub fill: Option<MarkupColor>,
+    /// Stroke or border width in points; `0` draws no border on a text box.
+    pub width: u8,
+    pub font_size: u8,
+}
+
+impl Default for ShapeStyle {
+    fn default() -> Self {
+        Self {
+            fill: None,
+            width: SHAPE_STROKE_POINTS as u8,
+            font_size: FONT_SIZES[1],
+        }
+    }
+}
+
+impl ShapeStyle {
+    /// The style a fresh shape of `kind` starts with.
+    pub fn for_kind(kind: ShapeKind) -> Self {
+        Self {
+            width: if kind == ShapeKind::Text {
+                0
+            } else {
+                SHAPE_STROKE_POINTS as u8
+            },
+            ..Self::default()
+        }
+    }
+}
+
+/// The value after `current` in `list`, wrapping.
+fn next_of(list: &[u8], current: u8) -> u8 {
+    let at = list.iter().position(|&value| value == current);
+    list[at.map_or(0, |at| (at + 1) % list.len())]
+}
+
+/// One shape: its tool kind, its palette color, where it sits and how it is
+/// painted.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CanvasShape {
     pub kind: ShapeKind,
     pub color: MarkupColor,
     pub geometry: ShapeGeometry,
+    #[serde(default)]
+    pub style: ShapeStyle,
+    /// The words of a [`ShapeKind::Text`] box; empty for every other kind.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 // Coordinates are clamped at every entry point (see [`ShapeGeometry`]).
@@ -559,6 +640,13 @@ impl CanvasShape {
                 if points.len() < 2 {
                     return false;
                 }
+                if self.kind == ShapeKind::Polygon
+                    && (point_in_polygon(point, points)
+                        || segment_distance_sq(point, points[points.len() - 1], points[0])
+                            <= tolerance * tolerance)
+                {
+                    return true;
+                }
                 points.windows(2).any(|pair| {
                     segment_distance_sq(point, pair[0], pair[1]) <= tolerance * tolerance
                 })
@@ -566,9 +654,124 @@ impl CanvasShape {
         }
     }
 
+    /// The shape through a per-point mapping (turns, flips, crops).
+    #[must_use]
+    pub fn mapped(&self, map: impl Fn((f64, f64)) -> (f64, f64)) -> CanvasShape {
+        CanvasShape {
+            geometry: match &self.geometry {
+                ShapeGeometry::Corners { from, to } => ShapeGeometry::Corners {
+                    from: map(*from),
+                    to: map(*to),
+                },
+                ShapeGeometry::Ink { points } => ShapeGeometry::Ink {
+                    points: points.iter().map(|&p| map(p)).collect(),
+                },
+            },
+            ..self.clone()
+        }
+    }
+
+    /// The shape turned `quarters` clockwise with its page.
+    #[must_use]
+    pub fn turned(&self, quarters: i32) -> CanvasShape {
+        self.mapped(|(x, y)| match quarters.rem_euclid(4) {
+            1 => (1. - y, x),
+            2 => (1. - x, 1. - y),
+            3 => (y, 1. - x),
+            _ => (x, y),
+        })
+    }
+
+    /// The next fill: none, then each palette color.
+    #[must_use]
+    pub fn with_next_fill(&self) -> CanvasShape {
+        let mut next = self.clone();
+        next.style.fill = match self.style.fill {
+            None => Some(PALETTE[0]),
+            Some(color) => PALETTE
+                .iter()
+                .position(|&entry| entry == color)
+                .and_then(|at| PALETTE.get(at + 1))
+                .copied(),
+        };
+        next
+    }
+
+    /// The next line or border width.
+    #[must_use]
+    pub fn with_next_width(&self) -> CanvasShape {
+        let mut next = self.clone();
+        let widths: &[u8] = if self.kind == ShapeKind::Text {
+            &BORDER_WIDTHS
+        } else {
+            &LINE_WIDTHS
+        };
+        next.style.width = next_of(widths, self.style.width);
+        next
+    }
+
+    /// The next text size.
+    #[must_use]
+    pub fn with_next_font_size(&self) -> CanvasShape {
+        let mut next = self.clone();
+        next.style.font_size = next_of(&FONT_SIZES, self.style.font_size);
+        next
+    }
+
+    /// The closed or open polylines that draw the shape, in normalized
+    /// page space, as `(points, closed)`. `aspect` is the page's width over
+    /// height, which keeps circles round and arrow heads symmetric.
+    pub fn outline(&self, aspect: f64) -> Vec<(Vec<(f64, f64)>, bool)> {
+        let aspect = if aspect.is_finite() && aspect > 0. {
+            aspect
+        } else {
+            1.
+        };
+        let (x, y, w, h) = self.bounds();
+        match &self.geometry {
+            ShapeGeometry::Ink { points } => {
+                vec![(points.clone(), self.kind == ShapeKind::Polygon)]
+            }
+            ShapeGeometry::Corners { from, to } => match self.kind {
+                ShapeKind::Line => vec![(vec![*from, *to], false)],
+                ShapeKind::Arrow => {
+                    let (a, b) = ((from.0 * aspect, from.1), (to.0 * aspect, to.1));
+                    let head = (b.0 - a.0).hypot(b.1 - a.1).min(0.1) * 0.25;
+                    let angle = (b.1 - a.1).atan2(b.0 - a.0) + std::f64::consts::PI;
+                    let side = |offset: f64| {
+                        let at = angle + offset.to_radians();
+                        ((b.0 + head * at.cos()) / aspect, b.1 + head * at.sin())
+                    };
+                    vec![
+                        (vec![*from, *to], false),
+                        (vec![side(25.), *to, side(-25.)], false),
+                    ]
+                }
+                ShapeKind::Oval | ShapeKind::Circle => {
+                    vec![(ellipse_points(x + w / 2., y + h / 2., w / 2., h / 2.), true)]
+                }
+                ShapeKind::Loupe => {
+                    let radius = (w * aspect).min(h) / 2.;
+                    vec![(
+                        ellipse_points(x + w / 2., y + h / 2., radius / aspect, radius),
+                        true,
+                    )]
+                }
+                ShapeKind::Star => vec![(star_points((x, y, w, h)), true)],
+                ShapeKind::Bubble => vec![(bubble_points((x, y, w, h)), true)],
+                _ => vec![(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true)],
+            },
+        }
+    }
+
     /// Whether the geometry is drawable: finite, in-page, and large
-    /// enough to be a shape rather than a click.
+    /// enough to be a shape rather than a click. A text box needs words.
     pub fn is_valid(&self) -> bool {
+        if self.kind == ShapeKind::Text
+            && (self.text.is_empty() || self.text.chars().count() > MAX_TEXT_CHARS)
+        {
+            return false;
+        }
         match &self.geometry {
             ShapeGeometry::Corners { from, to } => {
                 let (Some(from), Some(to)) = (finite_point(*from), finite_point(*to)) else {
@@ -585,7 +788,12 @@ impl CanvasShape {
                 extent >= MIN_SHAPE_EXTENT
             }
             ShapeGeometry::Ink { points } => {
-                (2..=MAX_INK_POINTS).contains(&points.len())
+                let fewest = if self.kind == ShapeKind::Polygon {
+                    MIN_POLY_POINTS
+                } else {
+                    2
+                };
+                (fewest..=MAX_INK_POINTS).contains(&points.len())
                     && points.iter().all(|p| finite_point(*p).is_some())
             }
         }
@@ -625,7 +833,7 @@ impl ShapeDraft {
         };
         self.anchor = Some(p);
         match self.kind {
-            ShapeKind::Ink => self.ink = vec![p],
+            ShapeKind::Ink | ShapeKind::Polygon => self.ink = vec![p],
             _ => self.current = Some(p),
         }
     }
@@ -638,7 +846,7 @@ impl ShapeDraft {
             return;
         };
         match self.kind {
-            ShapeKind::Ink => {
+            ShapeKind::Ink | ShapeKind::Polygon => {
                 let spaced = self
                     .ink
                     .last()
@@ -668,7 +876,7 @@ impl ShapeDraft {
     /// The geometry as it stands right now, for the live overlay preview.
     pub fn geometry(&self) -> Option<ShapeGeometry> {
         Some(match self.kind {
-            ShapeKind::Ink => ShapeGeometry::Ink {
+            ShapeKind::Ink | ShapeKind::Polygon => ShapeGeometry::Ink {
                 points: self.ink.clone(),
             },
             _ => ShapeGeometry::Corners {
@@ -685,6 +893,12 @@ impl ShapeDraft {
             kind: self.kind,
             color,
             geometry: self.geometry()?,
+            style: ShapeStyle::for_kind(self.kind),
+            text: if self.kind == ShapeKind::Text {
+                PLACEHOLDER_TEXT.to_owned()
+            } else {
+                String::new()
+            },
         };
         shape.is_valid().then_some(shape)
     }
@@ -711,6 +925,10 @@ pub enum ShapePath {
     /// plus head strokes, or an ink stroke's whole point list).
     Stroke {
         subpaths: Vec<Vec<(f64, f64)>>,
+    },
+    /// A closed, fillable outline.
+    Polygon {
+        points: Vec<(f64, f64)>,
     },
 }
 
@@ -746,7 +964,44 @@ pub fn shape_paths_in_points(
         return None;
     }
     let mapped = |p: (f64, f64)| point_in_box(p.0, p.1, visible, quarters);
+    let aspect = {
+        let (w, h) = (r - l, t - b);
+        if quarters % 2 == 1 { h / w } else { w / h }
+    };
+    let outline_path = || ShapePath::Polygon {
+        points: shape
+            .outline(aspect)
+            .into_iter()
+            .flat_map(|(points, _)| points)
+            .map(mapped)
+            .collect(),
+    };
     let path = match &shape.geometry {
+        ShapeGeometry::Corners { .. }
+            if matches!(shape.kind, ShapeKind::Star | ShapeKind::Bubble) =>
+        {
+            outline_path()
+        }
+        // A text box paints a frame only when it has a border or a fill;
+        // its words are text objects the worker adds.
+        ShapeGeometry::Corners { .. }
+            if shape.kind == ShapeKind::Text
+                && shape.style.width == 0
+                && shape.style.fill.is_none() =>
+        {
+            return Some(Vec::new());
+        }
+        ShapeGeometry::Corners { from, to } if shape.kind == ShapeKind::Loupe => {
+            let (x0, y0) = mapped(*from);
+            let (x1, y1) = mapped(*to);
+            let radius = (x1 - x0).abs().min((y1 - y0).abs()) / 2.;
+            ShapePath::Ellipse {
+                cx: (x0 + x1) / 2.,
+                cy: (y0 + y1) / 2.,
+                rx: radius,
+                ry: radius,
+            }
+        }
         ShapeGeometry::Corners { from, to } => {
             let (x0, y0) = mapped(*from);
             let (x1, y1) = mapped(*to);
@@ -771,6 +1026,7 @@ pub fn shape_paths_in_points(
                 },
             }
         }
+        ShapeGeometry::Ink { .. } if shape.kind == ShapeKind::Polygon => outline_path(),
         ShapeGeometry::Ink { points } => ShapePath::Stroke {
             subpaths: vec![points.iter().map(|&p| mapped(p)).collect()],
         },
@@ -778,9 +1034,312 @@ pub fn shape_paths_in_points(
     Some(vec![path])
 }
 
+fn point_in_polygon(p: (f64, f64), points: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut j = points.len().saturating_sub(1);
+    for (i, &(xi, yi)) in points.iter().enumerate() {
+        let (xj, yj) = points[j];
+        if ((yi > p.1) != (yj > p.1)) && p.0 < (xj - xi) * (p.1 - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<(f64, f64)> {
+    (0..48)
+        .map(|i| {
+            let at = f64::from(i) / 48. * std::f64::consts::TAU;
+            (cx + rx * at.cos(), cy + ry * at.sin())
+        })
+        .collect()
+}
+
+/// The ten vertices of a five-point star inscribed in `(x, y, w, h)`, the
+/// top point up.
+pub fn star_points((x, y, w, h): (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
+    const INNER: f64 = 0.4;
+    let (cx, cy) = (x + w / 2., y + h / 2.);
+    (0..10)
+        .map(|i| {
+            let angle = std::f64::consts::FRAC_PI_2 - f64::from(i) * std::f64::consts::PI / 5.;
+            let scale = if i % 2 == 0 { 1. } else { INNER };
+            (
+                cx + w / 2. * scale * angle.cos(),
+                cy - h / 2. * scale * angle.sin(),
+            )
+        })
+        .collect()
+}
+
+/// A speech bubble: a body over the top of the box and a tail to its
+/// lower left, as one outline.
+pub fn bubble_points((x, y, w, h): (f64, f64, f64, f64)) -> Vec<(f64, f64)> {
+    let body = y + h * 0.72;
+    vec![
+        (x, y),
+        (x + w, y),
+        (x + w, body),
+        (x + w * 0.45, body),
+        (x + w * 0.05, y + h),
+        (x + w * 0.22, body),
+        (x, body),
+    ]
+}
+
+/// Break `text` into the lines of a box `width` × `height` points at
+/// `font_size`, wrapping at words and dropping what does not fit. The
+/// width estimate is Helvetica's average advance, so the bake and the
+/// overlay agree without font metrics. Never empty.
+pub fn wrap_text(text: &str, width: f64, height: f64, font_size: u8) -> Vec<String> {
+    let size = f64::from(font_size.max(1));
+    let columns = (((width - 2. * TEXT_PADDING) / (size * 0.55)).floor()).max(1.) as usize;
+    let rows = (((height - TEXT_PADDING) / (size * TEXT_LINE_HEIGHT)).floor()).max(1.) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            if !line.is_empty() && line.chars().count() + 1 + word.len() > columns {
+                lines.push(std::mem::take(&mut line));
+            }
+            while word.len() > columns {
+                lines.push(word.drain(..columns).collect());
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.extend(word);
+        }
+        lines.push(line);
+    }
+    lines.truncate(rows);
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// How many page objects the bake draws `shape` as on a page `width` ×
+/// `height` points as rendered. A text box is its frame, when it has one,
+/// plus a text object per non-blank line; a loupe is its magnified image
+/// and its ring.
+pub fn baked_object_count(shape: &CanvasShape, width: f64, height: f64) -> usize {
+    match shape.kind {
+        ShapeKind::Loupe => 2,
+        ShapeKind::Text => {
+            let frame = usize::from(shape.style.width > 0 || shape.style.fill.is_some());
+            let (_, _, w, h) = shape.bounds();
+            frame
+                + wrap_text(&shape.text, w * width, h * height, shape.style.font_size)
+                    .iter()
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+        }
+        _ => 1,
+    }
+}
+
+/// Smart shapes: read a freehand stroke as the line, rectangle, oval or
+/// polygon it approximates. Anything else stays the sketch it was.
+/// `aspect` is the page's width over height.
+pub fn smart_shape(ink: &CanvasShape, aspect: f64) -> CanvasShape {
+    let ShapeGeometry::Ink { points } = &ink.geometry else {
+        return ink.clone();
+    };
+    if ink.kind != ShapeKind::Ink || points.len() < 2 {
+        return ink.clone();
+    }
+    let scaled: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x * aspect, y)).collect();
+    let (bx, by, bw, bh) = ink.bounds();
+    let size = (bw * aspect).hypot(bh);
+    let (first, last) = (scaled[0], scaled[scaled.len() - 1]);
+    let gap = (first.0 - last.0).hypot(first.1 - last.1);
+    let worst = |a: (f64, f64), b: (f64, f64)| {
+        scaled
+            .iter()
+            .map(|&p| segment_distance_sq(p, a, b).sqrt())
+            .fold(0., f64::max)
+    };
+    let bounded = |kind| CanvasShape {
+        kind,
+        geometry: ShapeGeometry::Corners {
+            from: (bx, by),
+            to: (bx + bw, by + bh),
+        },
+        ..ink.clone()
+    };
+    if gap > size * 0.2 {
+        return if worst(first, last) <= size * 0.06 {
+            CanvasShape {
+                kind: ShapeKind::Line,
+                geometry: ShapeGeometry::Corners {
+                    from: points[0],
+                    to: points[points.len() - 1],
+                },
+                ..ink.clone()
+            }
+        } else {
+            ink.clone()
+        };
+    }
+    let corners = simplify(&scaled, size * 0.08);
+    // The closing point repeats the first.
+    let mut corners: Vec<(f64, f64)> = corners;
+    if corners.len() > 1 {
+        let (a, b) = (corners[0], corners[corners.len() - 1]);
+        if (a.0 - b.0).hypot(a.1 - b.1) <= size * 0.2 {
+            corners.pop();
+        }
+    }
+    let (w, h) = (bw * aspect, bh);
+    if w <= f64::EPSILON || h <= f64::EPSILON {
+        return ink.clone();
+    }
+    let (cx, cy) = (bx * aspect + w / 2., by + h / 2.);
+    let mean = |error: &dyn Fn((f64, f64)) -> f64| {
+        scaled.iter().map(|&p| error(p)).sum::<f64>() / scaled.len() as f64
+    };
+    let oval = mean(&|p| {
+        let r = ((p.0 - cx) / (w / 2.)).hypot((p.1 - cy) / (h / 2.));
+        (r - 1.).abs() * w.min(h) / 2.
+    });
+    let rect = mean(&|p| {
+        let dx = (p.0 - cx).abs() - w / 2.;
+        let dy = (p.1 - cy).abs() - h / 2.;
+        dx.abs().min(dy.abs())
+    });
+    if oval.min(rect) <= size * 0.03 {
+        return bounded(if oval < rect {
+            ShapeKind::Oval
+        } else {
+            ShapeKind::Rectangle
+        });
+    }
+    if (MIN_POLY_POINTS..=8).contains(&corners.len()) {
+        return CanvasShape {
+            kind: ShapeKind::Polygon,
+            geometry: ShapeGeometry::Ink {
+                points: corners.iter().map(|&(x, y)| (x / aspect, y)).collect(),
+            },
+            ..ink.clone()
+        };
+    }
+    ink.clone()
+}
+
+/// Ramer–Douglas–Peucker: the corners of a stroke.
+fn simplify(points: &[(f64, f64)], tolerance: f64) -> Vec<(f64, f64)> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let (at, distance) = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (i, segment_distance_sq(p, first, last).sqrt()))
+        .fold(
+            (0, 0.),
+            |best, next| {
+                if next.1 > best.1 { next } else { best }
+            },
+        );
+    if distance <= tolerance {
+        return vec![first, last];
+    }
+    let mut left = simplify(&points[..=at], tolerance);
+    left.pop();
+    left.extend(simplify(&points[at..], tolerance));
+    left
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sketch(points: Vec<(f64, f64)>) -> CanvasShape {
+        CanvasShape {
+            kind: ShapeKind::Ink,
+            color: DEFAULT_COLOR,
+            geometry: ShapeGeometry::Ink { points },
+            style: ShapeStyle::default(),
+            text: String::new(),
+        }
+    }
+
+    /// Points along the closed or open path through `corners`.
+    fn traced(corners: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        corners
+            .windows(2)
+            .flat_map(|pair| {
+                (0..12).map(move |i| {
+                    let t = f64::from(i) / 12.;
+                    (
+                        pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                        pair[0].1 + (pair[1].1 - pair[0].1) * t,
+                    )
+                })
+            })
+            .chain(corners.last().copied())
+            .collect()
+    }
+
+    #[test]
+    fn smart_shapes_read_lines_rectangles_ovals_and_triangles() {
+        let line = sketch(traced(&[(0.1, 0.1), (0.6, 0.4)]));
+        assert_eq!(smart_shape(&line, 1.).kind, ShapeKind::Line);
+        let square = [(0.2, 0.2), (0.6, 0.2), (0.6, 0.6), (0.2, 0.6), (0.2, 0.2)];
+        assert_eq!(
+            smart_shape(&sketch(traced(&square)), 1.).kind,
+            ShapeKind::Rectangle
+        );
+        let round = sketch(
+            (0..=40)
+                .map(|i| {
+                    let at = f64::from(i) / 40. * std::f64::consts::TAU;
+                    (0.5 + 0.2 * at.cos(), 0.5 + 0.2 * at.sin())
+                })
+                .collect(),
+        );
+        assert_eq!(smart_shape(&round, 1.).kind, ShapeKind::Oval);
+        let triangle = [(0.5, 0.2), (0.8, 0.7), (0.2, 0.7), (0.5, 0.2)];
+        let read = smart_shape(&sketch(traced(&triangle)), 1.);
+        assert_eq!(read.kind, ShapeKind::Polygon);
+        assert!(read.is_valid());
+        let scribble = sketch(traced(&[(0.1, 0.1), (0.3, 0.4), (0.4, 0.1), (0.7, 0.5)]));
+        assert_eq!(smart_shape(&scribble, 1.), scribble);
+    }
+
+    #[test]
+    fn text_wraps_at_words_within_the_box() {
+        assert_eq!(
+            wrap_text("alpha beta gamma\ndelta", 70., 200., 10),
+            ["alpha beta", "gamma", "delta"]
+        );
+        assert_eq!(wrap_text("abcdefghijklmnop", 39., 200., 10).len(), 3);
+        assert_eq!(wrap_text("one two three", 500., 1., 10).len(), 1);
+        assert_eq!(wrap_text("", 100., 100., 10), [""]);
+    }
+
+    #[test]
+    fn restyle_cycles_and_a_turn_keeps_the_box_on_its_content() {
+        let shape = ShapeDraft {
+            kind: ShapeKind::Star,
+            anchor: Some((0.1, 0.2)),
+            current: Some((0.3, 0.6)),
+            ink: Vec::new(),
+        }
+        .shape(DEFAULT_COLOR)
+        .expect("star");
+        assert_eq!(shape.with_next_fill().style.fill, Some(PALETTE[0]));
+        assert_eq!(shape.with_next_width().style.width, 4);
+        assert_eq!(shape.with_next_font_size().style.font_size, 18);
+        let (x, y, w, h) = shape.turned(1).bounds();
+        assert!((x - 0.4).abs() < 1e-9 && (y - 0.1).abs() < 1e-9);
+        assert!((w - 0.4).abs() < 1e-9 && (h - 0.2).abs() < 1e-9);
+        assert_eq!(shape.turned(4), shape);
+    }
 
     const LETTER: (f64, f64, f64, f64) = (0., 0., 612., 792.);
 
@@ -1086,6 +1645,8 @@ mod tests {
                 from: (0.1, 0.2),
                 to: (0.4, 0.5),
             },
+            style: Default::default(),
+            text: Default::default(),
         }
     }
 
@@ -1206,7 +1767,7 @@ mod tests {
                 from: (0.1, 0.5),
                 to: (0.5, 0.5),
             },
-            ..rect
+            ..rect.clone()
         };
         assert!(line.hit((0.3, 0.52), 0.05));
         assert!(!line.hit((0.3, 0.8), 0.05));

@@ -418,7 +418,9 @@ pub(super) fn flatten_in_worker(pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Resul
                 .map_err(|_| "Cannot bake the form values into the page".to_owned())?;
         }
     }
-    staged
+    let bytes = staged
         .save_to_bytes()
-        .map_err(|_| "Cannot write the flattened copy".to_owned())
+        .map_err(|_| "Cannot write the flattened copy".to_owned())?;
+    // Flattened means no longer editable.
+    omni_core::pdf_markup_record::stripped(bytes)
 }

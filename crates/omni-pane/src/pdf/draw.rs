@@ -14,7 +14,8 @@
 use super::*;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_markup::{
-    CanvasShape, SHAPE_STROKE_POINTS, ShapeDraft, ShapeGeometry, ShapeKind,
+    CanvasShape, MAX_INK_POINTS, PLACEHOLDER_TEXT, ShapeDraft, ShapeGeometry, ShapeKind,
+    ShapeStyle, TEXT_LINE_HEIGHT, TEXT_PADDING, smart_shape, wrap_text,
 };
 
 /// How close a press must land to a shape (in normalized page units) to
@@ -62,6 +63,7 @@ impl PdfView {
         self.redact_tool = false;
         self.draw_tool = Some(kind);
         self.draw_draft = None;
+        self.poly_points.clear();
         self.selected_shape = None;
         self.shape_drag = None;
         if self.rail != Some(Rail::Notes) {
@@ -76,7 +78,9 @@ impl PdfView {
         let changed = self.draw_tool.is_some()
             || self.draw_draft.is_some()
             || self.selected_shape.is_some()
-            || self.shape_drag.is_some();
+            || self.shape_drag.is_some()
+            || !self.poly_points.is_empty();
+        self.poly_points.clear();
         self.draw_tool = None;
         self.draw_draft = None;
         self.selected_shape = None;
@@ -114,7 +118,13 @@ impl PdfView {
     /// mapping (`pdf_page_point` with clamping) needs an armed drag page,
     /// so the text-selection slot is reused — it stays dormant while a
     /// tool is active.
-    pub(super) fn draw_press(&mut self, position: Point<Pixels>) {
+    pub(super) fn draw_press(
+        &mut self,
+        position: Point<Pixels>,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(kind) = self.draw_tool else {
             return;
         };
@@ -125,6 +135,24 @@ impl PdfView {
             return;
         };
         let page = page as u32;
+        // A polygon is placed one vertex per click; a double-click or
+        // Enter closes it.
+        if kind == ShapeKind::Polygon {
+            if self
+                .poly_points
+                .first()
+                .is_some_and(|first| first.0 != page)
+            {
+                self.poly_points.clear();
+            }
+            if clicks >= 2 {
+                self.finish_polygon(window, cx);
+            } else if self.poly_points.len() < MAX_INK_POINTS {
+                self.poly_points.push((page, (f64::from(x), f64::from(y))));
+                cx.notify();
+            }
+            return;
+        }
         self.selection_drag = Some(page);
         let mut draft = ShapeDraft::begin(kind);
         draft.press((f64::from(x), f64::from(y)));
@@ -152,10 +180,33 @@ impl PdfView {
             return;
         };
         self.selection_drag = None;
-        let Some(shape) = draft.shape(self.markup_color) else {
+        let Some(mut shape) = draft.shape(self.markup_color) else {
             cx.notify();
             return;
         };
+        if self.smart_shapes {
+            let (width, height) = self
+                .page_sizes
+                .get(page as usize)
+                .copied()
+                .unwrap_or((612., 792.));
+            let read = smart_shape(&shape, width / height.max(1.));
+            if read.is_valid() {
+                shape = read;
+            }
+        }
+        self.add_shape(page, shape, window, cx);
+    }
+
+    pub(super) fn add_shape(
+        &mut self,
+        page: u32,
+        shape: CanvasShape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = shape.kind;
+        let before = self.shape_list(page as usize).len();
         self.apply_shape_op(
             PdfEditOp::AddShape {
                 page: page as usize,
@@ -164,13 +215,197 @@ impl PdfView {
             window,
             cx,
         );
+        // A new text box opens for typing straight away.
+        if kind == ShapeKind::Text && self.shape_list(page as usize).len() > before {
+            self.selected_shape = Some((page, before));
+            self.begin_shape_text_edit(page, before, window, cx);
+        }
+    }
+
+    /// Close the placed vertices into a polygon; fewer than three are
+    /// dropped.
+    pub(super) fn finish_polygon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let points = std::mem::take(&mut self.poly_points);
+        let Some(&(page, _)) = points.first() else {
+            return;
+        };
+        let mut vertices: Vec<(f64, f64)> = points.into_iter().map(|(_, p)| p).collect();
+        // The double-click that closes it also placed its first click.
+        vertices.dedup_by(|a, b| (a.0 - b.0).hypot(a.1 - b.1) < 0.005);
+        let shape = CanvasShape {
+            kind: ShapeKind::Polygon,
+            color: self.markup_color,
+            geometry: ShapeGeometry::Ink { points: vertices },
+            style: ShapeStyle::default(),
+            text: String::new(),
+        };
+        if shape.is_valid() {
+            self.add_shape(page, shape, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Restyle the selected shape as one undoable edit.
+    pub(super) fn restyle_selected_shape(
+        &mut self,
+        change: impl FnOnce(&CanvasShape) -> CanvasShape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((page, index)) = self.selected_shape else {
+            self.edit_status = Some("Select a shape first".into());
+            cx.notify();
+            return;
+        };
+        let Some(shape) = self.shape_list(page as usize).get(index).cloned() else {
+            return;
+        };
+        self.apply_shape_op(
+            PdfEditOp::EditShape {
+                page: page as usize,
+                index,
+                shape: change(&shape),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Delete the selected shape or signature. `false` with neither.
+    pub(super) fn delete_selected_markup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((page, index)) = self.selected_shape {
+            self.delete_shape(page, index, window, cx);
+        } else if let Some((page, index)) = self.selected_signature {
+            self.delete_placed_signature(page, index, window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Open the inline editor on a text box.
+    pub(super) fn begin_shape_text_edit(
+        &mut self,
+        page: u32,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shape) = self.shape_list(page as usize).get(index).cloned() else {
+            return;
+        };
+        if shape.kind != ShapeKind::Text {
+            return;
+        }
+        let words = if shape.text == PLACEHOLDER_TEXT {
+            String::new()
+        } else {
+            shape.text
+        };
+        self.draw_tool = None;
+        self.shape_drag = None;
+        self.selection_drag = None;
+        self.selected_shape = Some((page, index));
+        self.shape_text_editing = Some((page, index));
+        self.shape_text_input.update(cx, |input, cx| {
+            input.set_value(&words, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Typed words not yet in the document are unsaved content.
+    pub(super) fn shape_text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((page, index)) = self.shape_text_editing else {
+            return;
+        };
+        let typed = self.shape_text_input.read(cx).value().to_string();
+        let draft = !typed.trim_end().is_empty()
+            && self
+                .shape_list(page as usize)
+                .get(index)
+                .is_some_and(|shape| shape.text != typed.trim_end());
+        if draft
+            && !self.is_dirty()
+            && let Some(run) = self.shell.workspace_run.clone()
+        {
+            run(
+                crate::commands::Command::PromoteTab(self.tab_id),
+                window,
+                cx,
+            );
+        }
+        self.shape_text_draft = draft;
+        cx.notify();
+    }
+
+    /// Put the typed words into the box. Text the built-in font cannot
+    /// show keeps the editor open with the reason, and returns `false`. An
+    /// emptied box keeps the words it had.
+    pub(super) fn commit_shape_text(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((page, index)) = self.shape_text_editing else {
+            return true;
+        };
+        let typed: String = self
+            .shape_text_input
+            .read(cx)
+            .value()
+            .trim_end()
+            .chars()
+            .take(omni_core::pdf_markup::MAX_TEXT_CHARS)
+            .collect();
+        if let Err(reason) = omni_core::pdf_form_write::require_encodable(&typed) {
+            self.edit_status = Some(reason.replace("Form fields accept", "Text boxes accept"));
+            cx.notify();
+            return false;
+        }
+        self.close_shape_text(cx);
+        if let Some(shape) = self.shape_list(page as usize).get(index).cloned()
+            && !typed.is_empty()
+            && shape.text != typed
+        {
+            // Queued: the box itself may still be on its way to the worker.
+            self.queue_form_op(
+                PdfEditOp::EditShape {
+                    page: page as usize,
+                    index,
+                    shape: CanvasShape {
+                        text: typed,
+                        ..shape
+                    },
+                },
+                window,
+                cx,
+            );
+        }
+        true
+    }
+
+    pub(super) fn close_shape_text(&mut self, cx: &mut Context<Self>) {
+        self.shape_text_editing = None;
+        self.shape_text_draft = false;
+        cx.notify();
     }
 
     /// Plain press with no tool active: a press near the selected shape's
     /// handles arms a resize, a press on any shape selects it and arms a
     /// move (topmost shape wins). Returns `true` when the press was
     /// consumed so the text selection never starts.
-    pub(super) fn shape_press(&mut self, position: Point<Pixels>) -> bool {
+    pub(super) fn shape_press(
+        &mut self,
+        position: Point<Pixels>,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.probed || self.error.is_some() || self.page_sizes.is_empty() {
             return false;
         }
@@ -205,6 +440,12 @@ impl PdfView {
         // The list draws in order, so the topmost shape is scanned first.
         for (index, shape) in shapes.iter().enumerate().rev() {
             if shape.hit(point, tolerance) {
+                if clicks >= 2 && shape.kind == ShapeKind::Text {
+                    self.begin_shape_text_edit(page, index, window, cx);
+                    // The press must not take focus back from the editor.
+                    window.prevent_default();
+                    return true;
+                }
                 let original = shape.clone();
                 self.selected_shape = Some((page, index));
                 // Clearing the text selection also clears the drag-mapping
@@ -343,8 +584,8 @@ impl PdfView {
     }
 
     /// The live shape layer (#443) for one page card: session shapes,
-    /// the selection outline with handles, and any draft or drag preview.
-    /// `None` when the page has nothing to draw.
+    /// the selection outline with handles, any draft or drag preview and
+    /// the open text editor. `None` when the page has nothing to draw.
     pub(super) fn draw_overlay(
         &self,
         index: usize,
@@ -362,12 +603,22 @@ impl PdfView {
             .as_ref()
             .filter(|(page, _)| *page as usize == index);
         let has_draft = draft.is_some_and(|(_, d)| d.geometry().is_some());
-        if shapes.is_empty() && drag.is_none() && !has_draft {
+        let placed: Vec<(f64, f64)> = self
+            .poly_points
+            .iter()
+            .filter(|(page, _)| *page as usize == index)
+            .map(|&(_, p)| p)
+            .collect();
+        if shapes.is_empty() && drag.is_none() && !has_draft && placed.is_empty() {
             return None;
         }
-        let stroke_px = (SHAPE_STROKE_POINTS * width / page_width.max(1.)).max(1.2) as f32;
+        // Display pixels per point.
+        let scale = width / page_width.max(1.);
         let selected = self
             .selected_shape
+            .filter(|(page, _)| *page as usize == index);
+        let editing = self
+            .shape_text_editing
             .filter(|(page, _)| *page as usize == index);
         let mut layer = div().absolute().inset_0();
         for (i, shape) in shapes.iter().enumerate() {
@@ -376,17 +627,55 @@ impl PdfView {
                 .map(|d| &d.preview)
                 .unwrap_or(shape);
             let is_selected = selected == Some((index as u32, i));
-            layer = layer.child(shape_element(drawn, width, height, stroke_px, is_selected));
+            layer = layer.child(shape_element(drawn, width, height, scale, is_selected));
         }
-        if let Some((_, draft)) = draft {
-            let preview = draft.geometry().map(|geometry| CanvasShape {
+        if let Some((_, draft)) = draft
+            && let Some(geometry) = draft.geometry()
+        {
+            let preview = CanvasShape {
                 kind: draft.kind(),
                 color: self.markup_color,
                 geometry,
-            });
-            if let Some(preview) = preview {
-                layer = layer.child(shape_element(&preview, width, height, stroke_px, false));
-            }
+                style: ShapeStyle::for_kind(draft.kind()),
+                text: String::new(),
+            };
+            let mut preview = preview;
+            // A text box has no border of its own; show the drag anyway.
+            preview.style.width = preview.style.width.max(1);
+            layer = layer.child(shape_element(&preview, width, height, scale, false));
+        }
+        if !placed.is_empty() {
+            let preview = CanvasShape {
+                kind: ShapeKind::Ink,
+                color: self.markup_color,
+                geometry: ShapeGeometry::Ink {
+                    points: placed.clone(),
+                },
+                style: ShapeStyle::default(),
+                text: String::new(),
+            };
+            layer = layer.child(shape_element(&preview, width, height, scale, true));
+        }
+        if let Some((_, i)) = editing
+            && let Some(shape) = shapes.get(i)
+        {
+            let (x, y, w, h) = shape.bounds();
+            layer = layer.child(
+                div()
+                    .id("pdf-shape-text-editor")
+                    .absolute()
+                    .occlude()
+                    .left(px((x * width) as f32))
+                    .top(px((y * height) as f32))
+                    .w(px(((w * width) as f32).max(160.)))
+                    .h(px(((h * height) as f32).max(56.)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        gpui_component::input::Input::new(&self.shape_text_input)
+                            .h_full()
+                            .small(),
+                    ),
+            );
         }
         Some(layer.into_any_element())
     }
@@ -425,92 +714,88 @@ fn color_hex(color: omni_core::pdf_markup::MarkupColor) -> u32 {
 }
 
 /// Render one shape over a page card of `width` × `height` display
-/// pixels. Bounded shapes draw as bordered divs (rounded for the oval
-/// family); strokes draw through the low-level path painter so diagonals
-/// and polylines are faithful. Selected shapes gain the grab handles.
+/// pixels at `scale` pixels per point, from the same outline the bake
+/// draws. Selected shapes gain the grab handles.
 fn shape_element(
     shape: &CanvasShape,
     width: f64,
     height: f64,
-    stroke_px: f32,
+    scale: f64,
     selected: bool,
 ) -> AnyElement {
-    let hex = color_hex(shape.color);
-    let box_rect = |b: (f64, f64, f64, f64)| {
-        (
-            (b.0 * width) as f32,
-            (b.1 * height) as f32,
-            ((b.2 * width) as f32).max(1.),
-            ((b.3 * height) as f32).max(1.),
-        )
+    let color = color_hex(shape.color);
+    let fill = shape.style.fill.map(color_hex);
+    let paths = shape.outline(width / height.max(1.));
+    let stroke_px = (f64::from(shape.style.width) * scale) as f32;
+    // A borderless, unfilled text box shows its frame only while selected.
+    let stroke = if shape.style.width > 0 {
+        Some(stroke_px.max(1.2))
+    } else {
+        selected.then_some(1.)
     };
-    let element: AnyElement = match &shape.geometry {
-        ShapeGeometry::Corners { .. }
-            if matches!(shape.kind, ShapeKind::Rectangle | ShapeKind::Square) =>
-        {
-            let (x, y, w, h) = box_rect(shape.bounds());
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .border_2()
-                .border_color(gpui::rgb(hex))
-                .when(selected, |el| el.bg(gpui::rgba((hex << 8) | 0x20)))
-                .into_any_element()
-        }
-        ShapeGeometry::Corners { .. }
-            if matches!(shape.kind, ShapeKind::Oval | ShapeKind::Circle) =>
-        {
-            let (x, y, w, h) = box_rect(shape.bounds());
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .rounded_full()
-                .border_2()
-                .border_color(gpui::rgb(hex))
-                .when(selected, |el| el.bg(gpui::rgba((hex << 8) | 0x20)))
-                .into_any_element()
-        }
-        _ => {
-            // Line, Arrow and Ink: one canvas painting every sub-path.
-            let subpaths: Vec<Vec<(f64, f64)>> = match &shape.geometry {
-                ShapeGeometry::Corners { from, to } => vec![vec![*from, *to]],
-                ShapeGeometry::Ink { points } => vec![points.clone()],
+    let painted = canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let at = |p: (f64, f64)| {
+                gpui::point(
+                    bounds.origin.x + px((p.0 * width) as f32),
+                    bounds.origin.y + px((p.1 * height) as f32),
+                )
             };
-            let color = hex;
-            canvas(
-                move |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let mut builder = gpui::PathBuilder::stroke(px(stroke_px));
-                    for subpath in &subpaths {
-                        for (i, p) in subpath.iter().enumerate() {
-                            let pt = gpui::point(
-                                bounds.origin.x + px((p.0 * width) as f32),
-                                bounds.origin.y + px((p.1 * height) as f32),
-                            );
-                            if i == 0 {
-                                builder.move_to(pt);
-                            } else {
-                                builder.line_to(pt);
-                            }
-                        }
+            let trace = |mut builder: gpui::PathBuilder, points: &[(f64, f64)], closed: bool| {
+                for (i, &p) in points.iter().enumerate() {
+                    if i == 0 {
+                        builder.move_to(at(p));
+                    } else {
+                        builder.line_to(at(p));
                     }
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, gpui::rgb(color));
-                    }
-                },
-            )
-            .absolute()
-            .inset_0()
-            .into_any_element()
-        }
-    };
-    with_handles(element, shape, width, height, selected)
+                }
+                if closed {
+                    builder.close();
+                }
+                builder.build()
+            };
+            for (points, closed) in &paths {
+                if let Some(fill) = fill
+                    && *closed
+                    && let Ok(path) = trace(gpui::PathBuilder::fill(), points, true)
+                {
+                    window.paint_path(path, gpui::rgb(fill));
+                }
+                if let Some(stroke) = stroke
+                    && let Ok(path) = trace(gpui::PathBuilder::stroke(px(stroke)), points, *closed)
+                {
+                    window.paint_path(path, gpui::rgb(color));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    let mut element = div().absolute().inset_0().child(painted);
+    if shape.kind == ShapeKind::Text {
+        let (x, y, w, h) = shape.bounds();
+        let size = f64::from(shape.style.font_size);
+        let lines = wrap_text(
+            &shape.text,
+            w * width / scale,
+            h * height / scale,
+            shape.style.font_size,
+        );
+        element = element.children(lines.into_iter().enumerate().map(|(line, words)| {
+            let top = TEXT_PADDING + size * TEXT_LINE_HEIGHT * line as f64;
+            div()
+                .absolute()
+                .left(px((x * width + TEXT_PADDING * scale) as f32))
+                .top(px((y * height + top * scale) as f32))
+                .text_size(px((size * scale) as f32))
+                .line_height(px((size * TEXT_LINE_HEIGHT * scale) as f32))
+                .whitespace_nowrap()
+                .text_color(gpui::rgb(color))
+                .child(words)
+        }));
+    }
+    with_handles(element.into_any_element(), shape, width, height, selected)
 }
 
 /// Wrap a shape's element with its grab handles when selected.

@@ -266,7 +266,10 @@ impl PdfView {
 
     /// Whether form input has not yet reached the document.
     pub(super) fn form_busy(&self) -> bool {
-        self.form_editor_open() || !self.form_queue.is_empty() || self.form_writing
+        self.form_editor_open()
+            || self.shape_text_editing.is_some()
+            || !self.form_queue.is_empty()
+            || self.form_writing
     }
 
     /// The stored text of whatever the open editor is editing.
@@ -310,6 +313,10 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // An open text box (#443) commits wherever a form field would.
+        if !self.commit_shape_text(window, cx) {
+            return false;
+        }
         if !self.form_editor_open() {
             return true;
         }
@@ -520,7 +527,12 @@ impl PdfView {
         self.queue_form_op(PdfEditOp::SetFormField { page, key, value }, window, cx);
     }
 
-    fn queue_form_op(&mut self, op: PdfEditOp, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn queue_form_op(
+        &mut self,
+        op: PdfEditOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.form_queue.push_back(op);
         self.drain_form_queue(window, cx);
     }

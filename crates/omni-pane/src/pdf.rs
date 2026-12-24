@@ -8,6 +8,8 @@ mod forms;
 mod inspect;
 mod loupe;
 mod markup;
+#[cfg(test)]
+mod markup_window_tests;
 mod ocr;
 mod permissions;
 mod redact;
@@ -322,6 +324,8 @@ struct ExtractedPage {
 
 struct OpenedPdf {
     info: DocumentInfo,
+    /// The editable markup the file carries, per page.
+    markup: Vec<(u32, omni_core::pdf_markup_record::PageMarkup)>,
     page_sizes: Vec<(f64, f64)>,
     /// One logical label per page (#437); decimal fallbacks where the
     /// document defines none. `PageLabels::from_labels` decides whether the
@@ -536,6 +540,8 @@ enum PageMutation {
     Shapes {
         page: u32,
         tail: usize,
+        /// How many of `tail` are flat-form overlays.
+        overlays_before: usize,
         shapes: Vec<omni_core::pdf_markup::CanvasShape>,
         signatures: Vec<omni_core::pdf_signature::SignaturePlacement>,
         contents: Vec<omni_core::pdf_signature::SignatureContent>,
@@ -1094,8 +1100,34 @@ fn mutate_document_in_worker<'a>(
         let mut staged = pdfium
             .load_pdf_from_byte_vec(before.clone(), None)
             .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
+        let mut mutation = mutation;
+        // A record on the page knows the baked count better than the
+        // viewer does: the page may have turned since the bake.
+        if let PageMutation::Shapes {
+            page,
+            tail,
+            overlays_before,
+            ..
+        } = &mut mutation
+            && let Some(objects) = omni_core::pdf_markup_record::tail_objects(&before, *page)
+        {
+            *tail = objects + *overlays_before;
+        }
         apply_page_mutation(pdfium, &mut staged, &mutation)?;
         let outcome = layout_outcome(&staged)?;
+        if let PageMutation::Shapes {
+            page,
+            shapes,
+            signatures,
+            contents,
+            redactions,
+            ..
+        } = &mutation
+        {
+            staged = record_markup(
+                pdfium, &staged, *page, shapes, signatures, contents, redactions,
+            )?;
+        }
         *doc = staged;
         history.entry(doc_id).or_default().record(before);
         return Ok(outcome);
@@ -1103,6 +1135,55 @@ fn mutate_document_in_worker<'a>(
     apply_page_mutation(pdfium, doc, &mutation)?;
     history.entry(doc_id).or_default().record(before);
     layout_outcome(doc)
+}
+
+/// Leave the model of `page`'s baked markup beside it, so the shapes stay
+/// editable after reopening. Pending redaction marks keep only the object
+/// count: the model could repeat words the redaction will remove.
+fn record_markup<'a>(
+    pdfium: &'a Pdfium,
+    doc: &PdfDocument<'_>,
+    page: u32,
+    shapes: &[omni_core::pdf_markup::CanvasShape],
+    signatures: &[omni_core::pdf_signature::SignaturePlacement],
+    contents: &[omni_core::pdf_signature::SignatureContent],
+    redactions: &[omni_core::pdf_redact::RedactionMark],
+) -> Result<PdfDocument<'a>, String> {
+    let (width, height) = u16::try_from(page)
+        .ok()
+        .and_then(|index| doc.pages().get(index).ok())
+        .map(|page| {
+            (
+                f64::from(page.width().value),
+                f64::from(page.height().value),
+            )
+        })
+        .ok_or("Cannot open the shape page")?;
+    let objects = shapes
+        .iter()
+        .map(|shape| omni_core::pdf_markup::baked_object_count(shape, width, height))
+        .sum::<usize>()
+        + signatures.len()
+        + redactions.len();
+    let markup = if redactions.is_empty() {
+        omni_core::pdf_markup_record::PageMarkup {
+            shapes: shapes.to_vec(),
+            signatures: signatures
+                .iter()
+                .cloned()
+                .zip(contents.iter().cloned())
+                .collect(),
+        }
+    } else {
+        Default::default()
+    };
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    let bytes = omni_core::pdf_markup_record::write(&bytes, page, &markup, objects)?;
+    pdfium
+        .load_pdf_from_byte_vec(bytes, None)
+        .map_err(|_| "Cannot record the markup".to_owned())
 }
 
 /// The structural half of a mutation: pdfium calls only, in the order the
@@ -1250,6 +1331,7 @@ fn apply_page_mutation(
             contents,
             redactions,
             overlays,
+            ..
         } => shapes::apply_shape_mutation(
             doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
         ),
@@ -1569,6 +1651,9 @@ fn open_document_in_worker<'a>(
         stamp,
         file_size,
         result: Ok(OpenedPdf {
+            markup: fs::read(path)
+                .map(|bytes| omni_core::pdf_markup_record::read(&bytes))
+                .unwrap_or_default(),
             info,
             page_sizes,
             page_labels,
@@ -2212,6 +2297,14 @@ pub struct PdfView {
     /// The active canvas drawing tool (#443); `None` reads and annotates
     /// as before, keeping default tabs toolbar-free.
     draw_tool: Option<omni_core::pdf_markup::ShapeKind>,
+    /// Read freehand sketches as the shapes they approximate.
+    smart_shapes: bool,
+    /// Polygon vertices placed so far, as `(page, point)`.
+    poly_points: Vec<(u32, (f64, f64))>,
+    /// The text box being typed in, as `(page, shape index)`.
+    shape_text_editing: Option<(u32, usize)>,
+    shape_text_input: Entity<InputState>,
+    shape_text_draft: bool,
     /// The redact tool (#445): dragging a rectangle on the page marks a
     /// pending region — an opaque preview box over intact text until the
     /// confirmed save scrubs it.
@@ -2360,6 +2453,31 @@ impl PdfView {
         })
         .detach();
 
+        // The free-text box editor (#443): ⌘↩ or leaving it commits, Enter
+        // breaks the line, Esc cancels.
+        let shape_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type, then ⌘↩")
+                .multi_line(true)
+        });
+        cx.subscribe_in(
+            &shape_text_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => this.shape_text_changed(window, cx),
+                InputEvent::PressEnter { secondary: true } => {
+                    if this.commit_shape_text(window, cx) {
+                        window.focus(&this.shell.focus);
+                    }
+                }
+                InputEvent::Blur => {
+                    this.commit_shape_text(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         // The form layer's shared inline text editor (#446): Enter
         // commits the value through the shared edit session, blur cancels.
         let form_input = cx.new(|cx| InputState::new(window, cx).placeholder("Fill this field…"));
@@ -2486,6 +2604,11 @@ impl PdfView {
             last_press_point: None,
             note_input,
             draw_tool: None,
+            smart_shapes: false,
+            poly_points: Vec::new(),
+            shape_text_editing: None,
+            shape_text_input,
+            shape_text_draft: false,
             redact_tool: false,
             redaction_confirm: None,
             draw_draft: None,
@@ -3163,7 +3286,7 @@ impl PdfView {
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty() || self.keywords_dirty() || self.form_draft
+        self.session.is_dirty() || self.keywords_dirty() || self.form_draft || self.shape_text_draft
     }
 
     /// Whether page history exists to undo (the global ⌘Z mapping gates on
@@ -4319,7 +4442,21 @@ impl PdfView {
                 window,
                 cx,
             ),
-            PdfCommand::CycleMarkupColor => self.cycle_markup_color(cx),
+            PdfCommand::CycleMarkupColor => {
+                self.cycle_markup_color(cx);
+                // A selected shape takes the new color too.
+                if self.selected_shape.is_some() {
+                    let color = self.markup_color;
+                    self.restyle_selected_shape(
+                        |shape| omni_core::pdf_markup::CanvasShape {
+                            color,
+                            ..shape.clone()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
             PdfCommand::CycleMarkupFilter => self.cycle_markup_filter(cx),
             PdfCommand::SaveFlattenedCopy => self.save_flattened_copy(cx),
             // Canvas drawing tools (#443): one command path for the
@@ -4344,6 +4481,50 @@ impl PdfView {
             }
             PdfCommand::DrawInk => {
                 self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Ink, window, cx)
+            }
+            PdfCommand::DrawPolygon => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Polygon, window, cx)
+            }
+            PdfCommand::DrawStar => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Star, window, cx)
+            }
+            PdfCommand::DrawBubble => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Bubble, window, cx)
+            }
+            PdfCommand::DrawText => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Text, window, cx)
+            }
+            PdfCommand::DrawLoupe => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Loupe, window, cx)
+            }
+            PdfCommand::ToggleSmartShapes => {
+                self.smart_shapes = !self.smart_shapes;
+                self.edit_status = Some(
+                    if self.smart_shapes {
+                        "Smart Shapes on"
+                    } else {
+                        "Smart Shapes off"
+                    }
+                    .into(),
+                );
+                cx.notify();
+            }
+            PdfCommand::CycleShapeFill => {
+                self.restyle_selected_shape(|shape| shape.with_next_fill(), window, cx)
+            }
+            PdfCommand::CycleShapeWidth => {
+                self.restyle_selected_shape(|shape| shape.with_next_width(), window, cx)
+            }
+            PdfCommand::CycleShapeTextSize => {
+                self.restyle_selected_shape(|shape| shape.with_next_font_size(), window, cx)
+            }
+            PdfCommand::EditShapeText => {
+                if let Some((page, index)) = self.selected_shape {
+                    self.begin_shape_text_edit(page, index, window, cx);
+                }
+            }
+            PdfCommand::DeleteMarkupSelection => {
+                self.delete_selected_markup(window, cx);
             }
             PdfCommand::CancelDrawTool => {
                 self.cancel_draw_tool(cx);
@@ -4495,6 +4676,8 @@ impl PdfView {
                 cx,
             ),
             PdfCommand::OpenFind => self.open_search(window, cx),
+            // Enter closes a polygon being placed before it means "find".
+            PdfCommand::FindNext if !self.poly_points.is_empty() => self.finish_polygon(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
             PdfCommand::CloseFind if self.redaction_confirm.is_some() => {
@@ -4502,6 +4685,17 @@ impl PdfView {
                 cx.stop_propagation();
             }
             PdfCommand::CloseFind => {
+                if self.shape_text_editing.is_some() {
+                    self.close_shape_text(cx);
+                    window.focus(&self.shell.focus);
+                    cx.stop_propagation();
+                    return;
+                }
+                if !self.poly_points.is_empty() {
+                    self.cancel_draw_tool(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.export_format.is_some()
                     || self.exporting.is_some()
                     || self.export_message.is_some()
@@ -4525,6 +4719,9 @@ impl PdfView {
             // and the global ⌘Z mapping.
             PdfCommand::Undo => self.page_undo(false, window, cx),
             PdfCommand::Redo => self.page_undo(true, window, cx),
+            // Delete and Backspace belong to a selected shape or signature
+            // before they reach the page under it.
+            PdfCommand::DeletePages if self.delete_selected_markup(window, cx) => {}
             PdfCommand::DeletePages => {
                 let targets = self.selected_or_current();
                 self.apply_page_op(
@@ -5247,6 +5444,20 @@ impl PdfView {
                         // Revert to Saved alike.
                         this.session =
                             omni_core::pdf_edit::PdfEditSession::original(this.page_sizes.len());
+                        for (page, markup) in opened.markup {
+                            let placements = markup
+                                .signatures
+                                .into_iter()
+                                .map(|(placement, content)| {
+                                    this.signature_contents
+                                        .entry(placement.signature_id.clone())
+                                        .or_insert(content);
+                                    placement
+                                })
+                                .collect();
+                            this.session
+                                .seed_markup(page as usize, markup.shapes, placements);
+                        }
                         this.rail_selection.clear();
                         this.rail_drag = None;
                         this.rail_did_drag = false;
@@ -5262,6 +5473,9 @@ impl PdfView {
                         this.draw_draft = None;
                         this.selected_shape = None;
                         this.shape_drag = None;
+                        this.poly_points.clear();
+                        this.shape_text_editing = None;
+                        this.shape_text_draft = false;
                         // Fresh form layer (#446): the old widgets are gone.
                         this.form_fields.clear();
                         this.form_editing = None;
@@ -5837,11 +6051,11 @@ impl PdfView {
         } else if self.redact_tool {
             self.redact_press(event.position);
         } else if self.draw_tool.is_some() {
-            self.draw_press(event.position);
+            self.draw_press(event.position, event.click_count, window, cx);
         } else if self.signature_press(event.position) {
             // A signature hit owns the press: selection, not text
             // selection (#444).
-        } else if self.shape_press(event.position) {
+        } else if self.shape_press(event.position, event.click_count, window, cx) {
             // A shape hit owns the press: selection, not text selection.
         } else if self.form_press(event.position, window, cx) {
             // A form field or flat-form overlay owns the press (#446):
@@ -6398,6 +6612,9 @@ impl PdfView {
         if event.button != MouseButton::Left {
             return;
         }
+        // Working in the rail: Delete means pages again.
+        self.selected_shape = None;
+        self.selected_signature = None;
         let len = self.session.page_count();
         if event.modifiers.platform {
             self.rail_selection.toggle(index, len);
@@ -6734,6 +6951,15 @@ impl PdfView {
             (PdfCommand::DrawLine, "╱", "Draw Line"),
             (PdfCommand::DrawArrow, "↗", "Draw Arrow"),
             (PdfCommand::DrawInk, "✎", "Draw Ink Sketch"),
+            (PdfCommand::ToggleSmartShapes, "✨", "Smart Shapes"),
+            (PdfCommand::DrawPolygon, "⬠", "Draw Polygon"),
+            (PdfCommand::DrawStar, "☆", "Draw Star"),
+            (PdfCommand::DrawBubble, "💬", "Draw Speech Bubble"),
+            (PdfCommand::DrawText, "T", "Add Text Box"),
+            (PdfCommand::DrawLoupe, "🔍", "Add Loupe Callout"),
+            (PdfCommand::CycleShapeFill, "Fill", "Cycle Shape Fill"),
+            (PdfCommand::CycleShapeWidth, "≡", "Cycle Shape Line Width"),
+            (PdfCommand::CycleShapeTextSize, "Aa", "Cycle Text Box Size"),
             // The redact tool (#445) sits with the drawing tools: drag a
             // region, then confirm before anything is destroyed.
             (PdfCommand::RedactRegion, "▓", "Redact Region"),
@@ -6747,6 +6973,12 @@ impl PdfView {
                 PdfCommand::DrawLine => self.draw_tool == Some(ShapeKind::Line),
                 PdfCommand::DrawArrow => self.draw_tool == Some(ShapeKind::Arrow),
                 PdfCommand::DrawInk => self.draw_tool == Some(ShapeKind::Ink),
+                PdfCommand::ToggleSmartShapes => self.smart_shapes,
+                PdfCommand::DrawPolygon => self.draw_tool == Some(ShapeKind::Polygon),
+                PdfCommand::DrawStar => self.draw_tool == Some(ShapeKind::Star),
+                PdfCommand::DrawBubble => self.draw_tool == Some(ShapeKind::Bubble),
+                PdfCommand::DrawText => self.draw_tool == Some(ShapeKind::Text),
+                PdfCommand::DrawLoupe => self.draw_tool == Some(ShapeKind::Loupe),
                 PdfCommand::RedactRegion => self.redact_tool,
                 _ => false,
             };
@@ -10320,6 +10552,8 @@ mod tests {
                 from: (0.1, 0.2),
                 to: (0.4, 0.5),
             },
+            style: Default::default(),
+            text: Default::default(),
         }
     }
 
@@ -10332,6 +10566,8 @@ mod tests {
             geometry: omni_core::pdf_markup::ShapeGeometry::Ink {
                 points: vec![(0.1, 0.1), (0.3, 0.3), (0.5, 0.2)],
             },
+            style: Default::default(),
+            text: Default::default(),
         }
     }
 
@@ -10368,6 +10604,7 @@ mod tests {
                 PageMutation::Shapes {
                     page,
                     tail,
+                    overlays_before: 0,
                     shapes,
                     signatures: Vec::new(),
                     contents: Vec::new(),
@@ -10526,6 +10763,7 @@ mod tests {
             PageMutation::Shapes {
                 page: 0,
                 tail: 0,
+                overlays_before: 0,
                 shapes: Vec::new(),
                 signatures: vec![ink.clone(), typed.clone()],
                 contents: contents.clone(),
@@ -10556,6 +10794,7 @@ mod tests {
             PageMutation::Shapes {
                 page: 0,
                 tail: 2,
+                overlays_before: 0,
                 shapes: Vec::new(),
                 signatures: vec![ink.clone()],
                 contents: contents[..1].to_vec(),
@@ -10781,6 +11020,7 @@ mod tests {
             PageMutation::Shapes {
                 page: 0,
                 tail,
+                overlays_before: 0,
                 shapes: Vec::new(),
                 signatures: Vec::new(),
                 contents: Vec::new(),

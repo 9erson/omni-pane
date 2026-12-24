@@ -51,7 +51,7 @@ raw-window-handle = "0.6"
 block2 = "0.6"
 futures = "0.3"
 smol = "2"
-pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_latest"] }
+pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_latest", "image_025"] }
 # Safe off-main-thread SVG rasterization (#377); versions are pinned to the
 # entries already in Cargo.lock so no resolution drift occurs.
 resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts", "raster-images"] }

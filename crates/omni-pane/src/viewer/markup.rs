@@ -481,7 +481,9 @@ impl ImageView {
             .markup_items()
             .get(index)
             .and_then(|item| match item {
-                MarkupItem::Text { text, .. } => Some(text.clone()),
+                MarkupItem::Shape(shape) if shape.kind == ShapeKind::Text => {
+                    Some(shape.text.clone())
+                }
                 _ => None,
             })
             .unwrap_or_default();

@@ -2,14 +2,10 @@
 //! photo or screenshot, the session edits that record them, and the
 //! full-resolution compositing that bakes them into a save or export.
 //!
-//! This is the image side of the shared markup vocabulary: the seven
-//! canvas primitives (rectangle, square, oval, circle, line, arrow, ink)
-//! are literally [`crate::pdf_markup::CanvasShape`] values — same model,
-//! same move/resize/hit algebra, zero duplicated geometry. The kinds the
-//! PDF canvas does not have (polygon, star, speech bubble, free-text
-//! callout, loupe, placed signatures) live here and reuse the same
-//! normalized space and palette; rect-shaped ones delegate their move and
-//! resize algebra to a `CanvasShape` rectangle rather than re-deriving it.
+//! This is the image side of the shared markup vocabulary: every primitive
+//! is a [`crate::pdf_markup::CanvasShape`], the same model with the same
+//! move, resize, hit and outline algebra the PDF canvas uses. Only placed
+//! signatures are separate.
 //! Signatures place from the encrypted [`crate::signature_store`] library:
 //! the store stays the only storage; a placement snapshots the content it
 //! renders (like a [`crate::image_edit::ImageEditOp::ClearSelection`]
@@ -23,7 +19,10 @@
 //! buffer per op: compositing draws every item in one pass over the
 //! session's folded pixels.
 
-use crate::pdf_markup::{CanvasShape, DEFAULT_COLOR, MarkupColor, ShapeGeometry, ShapeKind};
+use crate::pdf_markup::{
+    CanvasShape, DEFAULT_COLOR, MarkupColor, SHAPE_STROKE_POINTS, ShapeGeometry, ShapeKind,
+    ShapeStyle, bubble_points, star_points,
+};
 use crate::pdf_signature::SignatureContent;
 
 /// The marker stroke width, in pixels, for a canvas of `(w, h)`: a small
@@ -35,9 +34,7 @@ pub fn stroke_width_px(w: u32, h: u32) -> f64 {
         .clamp(2.0, 24.0)
 }
 
-/// The loupe's fixed magnification: what the circle shows is the pixels
-/// under it at twice the size.
-pub const LOUPE_MAGNIFICATION: f64 = 2.0;
+pub use crate::pdf_markup::{LOUPE_MAGNIFICATION, MIN_POLY_POINTS};
 
 /// The most markup items one image session carries, so a runaway
 /// place-loop cannot bloat the op history or the composite pass.
@@ -50,43 +47,11 @@ pub const MAX_CALLOUT_CHARS: usize = 256;
 /// signature placement) accepts; a smaller drag is a click, not an item.
 pub const MIN_BOX_EXTENT: f64 = 0.02;
 
-/// The fewest vertices a closed polygon accepts.
-pub const MIN_POLY_POINTS: usize = 3;
-
 /// One markup object over an image, in normalized image space.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MarkupItem {
-    /// One of the seven shared canvas primitives; the geometry, color and
-    /// the whole edit algebra are the PDF viewer's own model.
+    /// A shared canvas primitive.
     Shape(CanvasShape),
-    /// A closed polygon through `points` (drag-accumulated like ink).
-    Polygon {
-        color: MarkupColor,
-        points: Vec<(f64, f64)>,
-    },
-    /// A five-pointed star inscribed in the dragged box.
-    Star {
-        color: MarkupColor,
-        rect: (f64, f64, f64, f64),
-    },
-    /// A filled speech bubble: a rounded body with a tail toward the
-    /// lower-left corner of its box.
-    Bubble {
-        color: MarkupColor,
-        rect: (f64, f64, f64, f64),
-    },
-    /// A free-text callout: `text` drawn inside the box in `color`.
-    Text {
-        color: MarkupColor,
-        rect: (f64, f64, f64, f64),
-        text: String,
-    },
-    /// A loupe magnifier: the circle inscribed in `rect` shows the pixels
-    /// under it at [`LOUPE_MAGNIFICATION`], ringed in `color`.
-    Loupe {
-        color: MarkupColor,
-        rect: (f64, f64, f64, f64),
-    },
     /// A placed signature: which library entry it came from (`id`), where
     /// it sits, and the content snapshot it renders (ink strokes or typed
     /// text — the store's own vocabulary, never a copy of it).
@@ -117,6 +82,8 @@ fn box_is_valid(rect: (f64, f64, f64, f64)) -> bool {
 fn rect_shape(rect: (f64, f64, f64, f64)) -> CanvasShape {
     let (x, y, w, h) = rect;
     CanvasShape {
+        style: ShapeStyle::default(),
+        text: String::new(),
         kind: ShapeKind::Rectangle,
         color: DEFAULT_COLOR,
         geometry: ShapeGeometry::Corners {
@@ -136,33 +103,51 @@ fn clamp_point(p: (f64, f64)) -> Option<(f64, f64)> {
     (p.0.is_finite() && p.1.is_finite()).then(|| (p.0.clamp(0., 1.), p.1.clamp(0., 1.)))
 }
 
+/// A box-shaped primitive over `rect`.
+fn boxed(
+    kind: ShapeKind,
+    color: MarkupColor,
+    rect: (f64, f64, f64, f64),
+    fill: bool,
+) -> CanvasShape {
+    let mut style = ShapeStyle::for_kind(kind);
+    style.fill = fill.then_some(color);
+    CanvasShape {
+        style,
+        color,
+        kind,
+        ..rect_shape(rect)
+    }
+}
+
 impl MarkupItem {
     // --- Constructors ---
 
     /// A star inscribed in `rect`. `None` for a non-finite or
     /// sub-minimum box.
     pub fn star(color: MarkupColor, rect: (f64, f64, f64, f64)) -> Option<Self> {
-        box_is_valid(rect).then(|| Self::Star { color, rect })
+        box_is_valid(rect).then(|| Self::Shape(boxed(ShapeKind::Star, color, rect, true)))
     }
 
     /// A speech bubble filling `rect`.
     pub fn bubble(color: MarkupColor, rect: (f64, f64, f64, f64)) -> Option<Self> {
-        box_is_valid(rect).then(|| Self::Bubble { color, rect })
+        box_is_valid(rect).then(|| Self::Shape(boxed(ShapeKind::Bubble, color, rect, true)))
     }
 
     /// A loupe ringed in `color`, circle inscribed in `rect`.
     pub fn loupe(color: MarkupColor, rect: (f64, f64, f64, f64)) -> Option<Self> {
-        box_is_valid(rect).then(|| Self::Loupe { color, rect })
+        box_is_valid(rect).then(|| Self::Shape(boxed(ShapeKind::Loupe, color, rect, false)))
     }
 
     /// A text callout with `text` inside `rect`. Empty or over-length
     /// text is refused: a callout carries words.
     pub fn text(color: MarkupColor, rect: (f64, f64, f64, f64), text: &str) -> Option<Self> {
         let chars = text.chars().count();
-        (box_is_valid(rect) && !text.is_empty() && chars <= MAX_CALLOUT_CHARS).then(|| Self::Text {
-            color,
-            rect,
-            text: text.to_owned(),
+        (box_is_valid(rect) && !text.is_empty() && chars <= MAX_CALLOUT_CHARS).then(|| {
+            Self::Shape(CanvasShape {
+                text: text.to_owned(),
+                ..boxed(ShapeKind::Text, color, rect, false)
+            })
         })
     }
 
@@ -188,8 +173,19 @@ impl MarkupItem {
         if points.len() < MIN_POLY_POINTS || points.len() > crate::pdf_markup::MAX_INK_POINTS {
             return None;
         }
-        let clamped: Option<Vec<(f64, f64)>> = points.iter().map(|&p| clamp_point(p)).collect();
-        clamped.map(|points| Self::Polygon { color, points })
+        let points: Option<Vec<(f64, f64)>> = points.iter().map(|&p| clamp_point(p)).collect();
+        points.map(|points| {
+            Self::Shape(CanvasShape {
+                kind: ShapeKind::Polygon,
+                color,
+                geometry: ShapeGeometry::Ink { points },
+                style: ShapeStyle {
+                    fill: Some(color),
+                    ..ShapeStyle::default()
+                },
+                text: String::new(),
+            })
+        })
     }
 
     // --- Geometry: bounds, move, resize, hit ---
@@ -198,48 +194,18 @@ impl MarkupItem {
     pub fn bounds(&self) -> (f64, f64, f64, f64) {
         match self {
             Self::Shape(shape) => shape.bounds(),
-            Self::Polygon { points, .. } => {
-                let Some(&first) = points.first() else {
-                    return (0., 0., 0., 0.);
-                };
-                let (min_x, max_x, min_y, max_y) = points
-                    .iter()
-                    .fold((first.0, first.0, first.1, first.1), |acc, &(x, y)| {
-                        (acc.0.min(x), acc.1.max(x), acc.2.min(y), acc.3.max(y))
-                    });
-                (min_x, min_y, max_x - min_x, max_y - min_y)
-            }
-            Self::Star { rect, .. }
-            | Self::Bubble { rect, .. }
-            | Self::Text { rect, .. }
-            | Self::Loupe { rect, .. }
-            | Self::Signature { rect, .. } => *rect,
+            Self::Signature { rect, .. } => *rect,
         }
     }
 
     /// The item translated by `(dx, dy)`, clamped so its bounds stay
-    /// inside the image. Reuses [`CanvasShape::moved`] for every rect
-    /// family item and for shapes; only the polygon walks its own points.
+    /// inside the image.
     #[must_use]
     pub fn moved(&self, dx: f64, dy: f64) -> MarkupItem {
         match self {
             Self::Shape(shape) => Self::Shape(shape.moved(dx, dy)),
-            Self::Polygon { color, points } => {
-                let (bx, by, bw, bh) = self.bounds();
-                let shift_x = dx.clamp(-bx, (1. - bx - bw).max(-bx));
-                let shift_y = dy.clamp(-by, (1. - by - bh).max(-by));
-                Self::Polygon {
-                    color: *color,
-                    points: points
-                        .iter()
-                        .map(|&(x, y)| (x + shift_x, y + shift_y))
-                        .collect(),
-                }
-            }
-            _ => {
-                let (x, y, w, h) = self.bounds();
-                let moved = rect_shape((x, y, w, h)).moved(dx, dy);
-                self.with_rect(rect_of(&moved))
+            Self::Signature { rect, .. } => {
+                self.with_rect(rect_of(&rect_shape(*rect).moved(dx, dy)))
             }
         }
     }
@@ -247,44 +213,21 @@ impl MarkupItem {
     /// Drag the bounds corner `handle` (`0` top-left … `3` bottom-right);
     /// the opposite corner stays fixed. `None` when the drag collapses
     /// below the minimum extent, which the caller surfaces as "keep the
-    /// old geometry". Shapes and polygons reuse [`CanvasShape`]'s own
-    /// resize; box items reuse the same algebra through a rectangle.
+    /// old geometry".
     #[must_use]
     pub fn resized(&self, handle: usize, to: (f64, f64)) -> Option<MarkupItem> {
-        let Some(point) = clamp_point(to) else {
-            return None;
-        };
+        let point = clamp_point(to)?;
         match self {
-            Self::Shape(shape) => Some(Self::Shape(shape.resized(handle, point))),
-            Self::Polygon { color, points } => {
-                let (bx, by, bw, bh) = self.bounds();
-                if bw <= f64::EPSILON || bh <= f64::EPSILON {
-                    return None;
-                }
-                let (fx, fy) = (
-                    if handle == 0 || handle == 2 {
-                        bx + bw
-                    } else {
-                        bx
-                    },
-                    if handle == 0 || handle == 1 {
-                        by + bh
-                    } else {
-                        by
-                    },
+            Self::Shape(shape) => {
+                let resized = shape.resized(handle, point);
+                let boxy = matches!(
+                    shape.kind,
+                    ShapeKind::Star | ShapeKind::Bubble | ShapeKind::Text | ShapeKind::Loupe
                 );
-                let scale_x = (point.0 - fx) / (if fx > bx { bx - fx } else { bx + bw - fx });
-                let scale_y = (point.1 - fy) / (if fy > by { by - fy } else { by + bh - fy });
-                let scaled: Vec<(f64, f64)> = points
-                    .iter()
-                    .map(|&(x, y)| ((x - fx) * scale_x + fx, (y - fy) * scale_y + fy))
-                    .collect();
-                Self::polygon(*color, scaled)
+                (!boxy || box_is_valid(resized.bounds())).then_some(Self::Shape(resized))
             }
-            _ => {
-                let (x, y, w, h) = self.bounds();
-                let resized = rect_shape((x, y, w, h)).resized(handle, point);
-                let item = self.with_rect(rect_of(&resized));
+            Self::Signature { rect, .. } => {
+                let item = self.with_rect(rect_of(&rect_shape(*rect).resized(handle, point)));
                 box_is_valid(item.bounds()).then_some(item)
             }
         }
@@ -293,47 +236,27 @@ impl MarkupItem {
     /// Whether a press at `point` lands on this item, within `tolerance`
     /// (normalized units).
     pub fn hit(&self, point: (f64, f64), tolerance: f64) -> bool {
-        let (x, y, w, h) = self.bounds();
         match self {
             Self::Shape(shape) => shape.hit(point, tolerance),
-            Self::Polygon { points, .. } => {
-                points_in_poly(point, points) || near_outline(point, points, tolerance)
-            }
-            // Box items hit by interior proximity; the star's box stands
-            // in for its points, exactly like the crop selection.
-            _ => {
-                point.0 >= x - tolerance
-                    && point.0 <= x + w + tolerance
-                    && point.1 >= y - tolerance
-                    && point.1 <= y + h + tolerance
-            }
+            Self::Signature { rect, .. } => rect_shape(*rect).hit(point, tolerance),
         }
     }
 
     // --- Restyle ---
 
-    /// The item with every paint color swapped for `color`. The loupe's
-    /// ring restyles like everything else; the signature's stroke color
-    /// is its placement's own, not the library's.
+    /// The item with every paint color swapped for `color`. A signature's
+    /// stroke color is its placement's own, not the library's.
     #[must_use]
     pub fn recolored(&self, color: MarkupColor) -> MarkupItem {
         match self {
-            Self::Shape(shape) => Self::Shape(CanvasShape {
-                color,
-                ..shape.clone()
-            }),
-            Self::Polygon { points, .. } => Self::Polygon {
-                color,
-                points: points.clone(),
-            },
-            Self::Star { rect, .. } => Self::Star { color, rect: *rect },
-            Self::Bubble { rect, .. } => Self::Bubble { color, rect: *rect },
-            Self::Text { rect, text, .. } => Self::Text {
-                color,
-                rect: *rect,
-                text: text.clone(),
-            },
-            Self::Loupe { rect, .. } => Self::Loupe { color, rect: *rect },
+            Self::Shape(shape) => {
+                let mut next = shape.clone();
+                if next.style.fill == Some(next.color) {
+                    next.style.fill = Some(color);
+                }
+                next.color = color;
+                Self::Shape(next)
+            }
             Self::Signature {
                 id, rect, content, ..
             } => Self::Signature {
@@ -349,32 +272,21 @@ impl MarkupItem {
     /// would refuse, or for a non-text item.
     pub fn with_text(&self, text: &str) -> Option<MarkupItem> {
         match self {
-            Self::Text { color, rect, .. } => Self::text(*color, *rect, text),
+            Self::Shape(shape) if shape.kind == ShapeKind::Text => {
+                (!text.is_empty() && text.chars().count() <= MAX_CALLOUT_CHARS).then(|| {
+                    Self::Shape(CanvasShape {
+                        text: text.to_owned(),
+                        ..shape.clone()
+                    })
+                })
+            }
             _ => None,
         }
     }
 
-    /// The same item over a new bounds box — the shared move/resize
-    /// algebra's output re-dressed into the concrete variant.
+    /// A signature over a new bounds box.
     fn with_rect(&self, rect: (f64, f64, f64, f64)) -> MarkupItem {
         match self {
-            Self::Star { color, .. } => Self::Star {
-                color: *color,
-                rect,
-            },
-            Self::Bubble { color, .. } => Self::Bubble {
-                color: *color,
-                rect,
-            },
-            Self::Text { color, text, .. } => Self::Text {
-                color: *color,
-                rect,
-                text: text.clone(),
-            },
-            Self::Loupe { color, .. } => Self::Loupe {
-                color: *color,
-                rect,
-            },
             Self::Signature {
                 id, color, content, ..
             } => Self::Signature {
@@ -383,9 +295,7 @@ impl MarkupItem {
                 rect,
                 content: content.clone(),
             },
-            Self::Shape(_) | Self::Polygon { .. } => {
-                unreachable!("corner-based items do not dress through with_rect")
-            }
+            Self::Shape(_) => unreachable!("shapes map their own geometry"),
         }
     }
 
@@ -394,17 +304,6 @@ impl MarkupItem {
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Shape(shape) => shape.is_valid(),
-            Self::Polygon { points, .. } => {
-                points.len() >= MIN_POLY_POINTS
-                    && points.len() <= crate::pdf_markup::MAX_INK_POINTS
-                    && points.iter().all(|p| clamp_point(*p).is_some())
-            }
-            Self::Star { rect, .. } | Self::Bubble { rect, .. } | Self::Loupe { rect, .. } => {
-                box_is_valid(*rect)
-            }
-            Self::Text { rect, text, .. } => {
-                box_is_valid(*rect) && !text.is_empty() && text.chars().count() <= MAX_CALLOUT_CHARS
-            }
             Self::Signature { rect, .. } => box_is_valid(*rect),
         }
     }
@@ -426,32 +325,6 @@ fn segment_distance_sq(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     (p.0 - cx).powi(2) + (p.1 - cy).powi(2)
 }
 
-fn near_outline(point: (f64, f64), points: &[(f64, f64)], tolerance: f64) -> bool {
-    if points.len() < 2 {
-        return false;
-    }
-    // The closed loop: each vertex to the next, last back to first.
-    (0..points.len()).any(|i| {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        segment_distance_sq(point, a, b) <= tolerance * tolerance
-    })
-}
-
-/// Even-odd point-in-polygon test over the vertex list.
-fn points_in_poly(p: (f64, f64), points: &[(f64, f64)]) -> bool {
-    let mut inside = false;
-    let mut j = points.len().saturating_sub(1);
-    for (i, &(xi, yi)) in points.iter().enumerate() {
-        let (xj, yj) = points[j];
-        if ((yi > p.1) != (yj > p.1)) && p.0 < (xj - xi) * (p.1 - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
 // --- Full-resolution compositing ---
 //
 // One pass over the item list draws everything onto the session's folded
@@ -468,28 +341,11 @@ pub fn composite(canvas: &mut RgbaImage, items: &[MarkupItem]) {
     let stroke = stroke_width_px(w, h);
     for item in items {
         match item {
-            MarkupItem::Shape(shape) => composite_shape(canvas, shape, stroke),
-            MarkupItem::Polygon { color, points } => {
-                let pixel_points: Vec<(f64, f64)> = points
-                    .iter()
-                    .map(|&(x, y)| (x * f64::from(w), y * f64::from(h)))
-                    .collect();
-                fill_polygon(canvas, &pixel_points, *color);
-                stroke_polyline(canvas, &pixel_points, true, *color, stroke);
-            }
-            MarkupItem::Star { color, rect } => {
-                fill_polygon(canvas, &star_points(*rect, w, h), *color);
-                stroke_polyline(canvas, &star_points(*rect, w, h), true, *color, stroke);
-            }
-            MarkupItem::Bubble { color, rect } => {
-                composite_bubble(canvas, *rect, *color, w, h, stroke)
-            }
-            MarkupItem::Text { color, rect, text } => {
-                draw_text(canvas, text, map_rect(*rect, w, h), *color, false);
-            }
-            MarkupItem::Loupe { color, rect } => {
-                composite_loupe(canvas, *rect, *color, LOUPE_MAGNIFICATION);
-            }
+            MarkupItem::Shape(shape) => composite_shape(
+                canvas,
+                shape,
+                stroke * f64::from(shape.style.width) / SHAPE_STROKE_POINTS,
+            ),
             MarkupItem::Signature {
                 color,
                 rect,
@@ -623,37 +479,42 @@ fn fill_polygon(canvas: &mut RgbaImage, points: &[(f64, f64)], color: MarkupColo
     }
 }
 
-/// The ten vertices of a five-point star inscribed in the pixel box.
-fn star_points(rect: (f64, f64, f64, f64), w: u32, h: u32) -> Vec<(f64, f64)> {
-    let (rx, ry, rw, rh) = map_rect(rect, w, h);
-    let (cx, cy) = (rx + rw / 2., ry + rh / 2.);
-    let (rx_o, ry_o) = (rw / 2., rh / 2.);
-    // Vertices on an ellipse: outer at every 72°, inner at 36° offsets,
-    // the top point up.
-    const INNER_SCALE: f64 = 0.4;
-    let mut points = Vec::with_capacity(10);
-    for k in 0..5u8 {
-        let outer_angle =
-            std::f64::consts::FRAC_PI_2 - f64::from(k) * 2. * (std::f64::consts::PI / 5.);
-        points.push((cx + rx_o * outer_angle.cos(), cy - ry_o * outer_angle.sin()));
-        let inner_angle = outer_angle - std::f64::consts::PI / 5.;
-        points.push((
-            cx + rx_o * INNER_SCALE * inner_angle.cos(),
-            cy - ry_o * INNER_SCALE * inner_angle.sin(),
-        ));
-    }
-    points
-}
-
 fn composite_shape(canvas: &mut RgbaImage, shape: &CanvasShape, stroke: f64) {
     let (w, h) = canvas.dimensions();
     let px = |p: (f64, f64)| (p.0 * f64::from(w), p.1 * f64::from(h));
+    // The closed outline of a shape, in pixels.
+    let traced = |points: Vec<(f64, f64)>| points.into_iter().map(px).collect::<Vec<_>>();
+    let outlined = |canvas: &mut RgbaImage, points: Vec<(f64, f64)>| {
+        if let Some(fill) = shape.style.fill {
+            fill_polygon(canvas, &points, fill);
+        }
+        if stroke > 0. {
+            stroke_polyline(canvas, &points, true, shape.color, stroke);
+        }
+    };
     match &shape.geometry {
         ShapeGeometry::Corners { from, to } => {
             let (x0, y0) = px(*from);
             let (x1, y1) = px(*to);
             let (l, r, t, b) = (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1));
             match shape.kind {
+                ShapeKind::Star => outlined(canvas, traced(star_points(shape.bounds()))),
+                ShapeKind::Bubble => outlined(canvas, traced(bubble_points(shape.bounds()))),
+                ShapeKind::Loupe => {
+                    composite_loupe(canvas, shape.bounds(), shape.color, LOUPE_MAGNIFICATION);
+                }
+                ShapeKind::Text => {
+                    if shape.style.fill.is_some() || shape.style.width > 0 {
+                        outlined(canvas, vec![(l, t), (r, t), (r, b), (l, b)]);
+                    }
+                    draw_text(
+                        canvas,
+                        &shape.text,
+                        map_rect(shape.bounds(), w, h),
+                        shape.color,
+                        false,
+                    );
+                }
                 ShapeKind::Line | ShapeKind::Arrow => {
                     stroke_segment(canvas, (x0, y0), (x1, y1), shape.color, stroke);
                     if shape.kind == ShapeKind::Arrow {
@@ -697,54 +558,18 @@ fn composite_shape(canvas: &mut RgbaImage, shape: &CanvasShape, stroke: f64) {
                         }
                     }
                 }
-                _ => {
-                    stroke_polyline(
-                        canvas,
-                        &[(l, t), (r, t), (r, b), (l, b)],
-                        true,
-                        shape.color,
-                        stroke,
-                    );
-                }
+                _ => outlined(canvas, vec![(l, t), (r, t), (r, b), (l, b)]),
             }
         }
         ShapeGeometry::Ink { points } => {
             let pixel_points: Vec<(f64, f64)> = points.iter().map(|&p| px(p)).collect();
-            stroke_polyline(canvas, &pixel_points, false, shape.color, stroke);
+            if shape.kind == ShapeKind::Polygon {
+                outlined(canvas, pixel_points);
+            } else {
+                stroke_polyline(canvas, &pixel_points, false, shape.color, stroke);
+            }
         }
     }
-}
-
-/// A speech bubble: the body fills the top of the box, a triangular tail
-/// dips toward the lower-left, both filled and outlined.
-fn composite_bubble(
-    canvas: &mut RgbaImage,
-    rect: (f64, f64, f64, f64),
-    color: MarkupColor,
-    w: u32,
-    h: u32,
-    stroke: f64,
-) {
-    let (x, y, bw, bh) = map_rect(rect, w, h);
-    let body_height = bh * 0.72;
-    let body = [
-        (x, y),
-        (x + bw, y),
-        (x + bw, y + body_height),
-        (x, y + body_height),
-    ];
-    let tail = [
-        (x + bw * 0.22, y + body_height - 1.),
-        (x + bw * 0.05, y + bh),
-        (x + bw * 0.45, y + body_height - 1.),
-    ];
-    let outline = [
-        body[0], body[1], body[2], tail[1], // right edge steps down the tail's outer side
-        tail[0], body[3],
-    ];
-    fill_polygon(canvas, &body, color);
-    fill_polygon(canvas, &tail, color);
-    stroke_polyline(canvas, &outline, true, color, stroke);
 }
 
 /// The loupe: the circle inscribed in `rect` shows the pixels under it at
@@ -927,72 +752,18 @@ pub fn crop_items(items: &[MarkupItem], crop: (f64, f64, f64, f64)) -> Vec<Marku
         return items.to_vec();
     }
     let map = |p: (f64, f64)| ((p.0 - ox) / w, (p.1 - oy) / h);
-    items
-        .iter()
-        .map(|item| match item {
-            MarkupItem::Shape(shape) => MarkupItem::Shape(match &shape.geometry {
-                ShapeGeometry::Corners { from, to } => CanvasShape {
-                    geometry: ShapeGeometry::Corners {
-                        from: map(*from),
-                        to: map(*to),
-                    },
-                    ..shape.clone()
-                },
-                ShapeGeometry::Ink { points } => CanvasShape {
-                    geometry: ShapeGeometry::Ink {
-                        points: points.iter().map(|&p| map(p)).collect(),
-                    },
-                    ..shape.clone()
-                },
-            }),
-            MarkupItem::Polygon { color, points } => MarkupItem::Polygon {
-                color: *color,
-                points: points.iter().map(|&p| map(p)).collect(),
-            },
-            _ => item.with_rect({
-                let (x, y, bw, bh) = item.bounds();
-                let (a, b) = (map((x, y)), map((x + bw, y + bh)));
-                (
-                    a.0.min(b.0),
-                    a.1.min(b.1),
-                    (a.0 - b.0).abs(),
-                    (a.1 - b.1).abs(),
-                )
-            }),
-        })
-        .collect()
+    items.iter().map(|item| item.mapped(map)).collect()
 }
 
 impl MarkupItem {
-    /// The item mapped through `quarters` of clockwise turn.
-    #[must_use]
-    pub fn turned(&self, quarters: u8) -> MarkupItem {
-        let map_point = |p: (f64, f64)| turn_point(p, quarters);
+    /// The item through a per-point mapping. A signature maps its two
+    /// corners, so a quarter turn swaps its box axes like the pixels'.
+    fn mapped(&self, map: impl Fn((f64, f64)) -> (f64, f64)) -> MarkupItem {
         match self {
-            Self::Shape(shape) => Self::Shape(match &shape.geometry {
-                ShapeGeometry::Corners { from, to } => CanvasShape {
-                    geometry: ShapeGeometry::Corners {
-                        from: map_point(*from),
-                        to: map_point(*to),
-                    },
-                    ..shape.clone()
-                },
-                ShapeGeometry::Ink { points } => CanvasShape {
-                    geometry: ShapeGeometry::Ink {
-                        points: points.iter().map(|&p| map_point(p)).collect(),
-                    },
-                    ..shape.clone()
-                },
-            }),
-            Self::Polygon { color, points } => Self::Polygon {
-                color: *color,
-                points: points.iter().map(|&p| map_point(p)).collect(),
-            },
-            // Box items turn through their two corners so a 90° turn
-            // swaps the box axes exactly like the pixels'.
-            _ => {
-                let (x, y, w, h) = self.bounds();
-                let (a, b) = (map_point((x, y)), map_point((x + w, y + h)));
+            Self::Shape(shape) => Self::Shape(shape.mapped(map)),
+            Self::Signature { rect, .. } => {
+                let (x, y, w, h) = *rect;
+                let (a, b) = (map((x, y)), map((x + w, y + h)));
                 self.with_rect((
                     a.0.min(b.0),
                     a.1.min(b.1),
@@ -1003,41 +774,16 @@ impl MarkupItem {
         }
     }
 
+    /// The item mapped through `quarters` of clockwise turn.
+    #[must_use]
+    pub fn turned(&self, quarters: u8) -> MarkupItem {
+        self.mapped(|p| turn_point(p, quarters))
+    }
+
     /// The item mirrored: horizontally when `horizontal`, else vertically.
     #[must_use]
     pub fn flipped(&self, horizontal: bool) -> MarkupItem {
-        let map_point = |p: (f64, f64)| flip_point(p, horizontal);
-        match self {
-            Self::Shape(shape) => Self::Shape(match &shape.geometry {
-                ShapeGeometry::Corners { from, to } => CanvasShape {
-                    geometry: ShapeGeometry::Corners {
-                        from: map_point(*from),
-                        to: map_point(*to),
-                    },
-                    ..shape.clone()
-                },
-                ShapeGeometry::Ink { points } => CanvasShape {
-                    geometry: ShapeGeometry::Ink {
-                        points: points.iter().map(|&p| map_point(p)).collect(),
-                    },
-                    ..shape.clone()
-                },
-            }),
-            Self::Polygon { color, points } => Self::Polygon {
-                color: *color,
-                points: points.iter().map(|&p| map_point(p)).collect(),
-            },
-            _ => {
-                let (x, y, w, h) = self.bounds();
-                let (a, b) = (map_point((x, y)), map_point((x + w, y + h)));
-                self.with_rect((
-                    a.0.min(b.0),
-                    a.1.min(b.1),
-                    (a.0 - b.0).abs(),
-                    (a.1 - b.1).abs(),
-                ))
-            }
-        }
+        self.mapped(|p| flip_point(p, horizontal))
     }
 }
 
@@ -1107,6 +853,8 @@ mod tests {
                 from: (0.1, 0.2),
                 to: (0.4, 0.5),
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         assert_eq!(
             MarkupItem::Shape(shape.clone()).moved(0.2, -0.1).bounds(),
@@ -1120,7 +868,10 @@ mod tests {
             MarkupItem::polygon(DEFAULT_COLOR, vec![(0.2, 0.2), (0.4, 0.2), (0.3, 0.4)]).unwrap();
         let resized = tri.resized(3, (0.6, 0.6)).unwrap();
         match &resized {
-            MarkupItem::Polygon { points, .. } => {
+            MarkupItem::Shape(CanvasShape {
+                geometry: ShapeGeometry::Ink { points },
+                ..
+            }) => {
                 // The fixed corner (bounds top-left 0.2, 0.2) stays.
                 assert_eq!(points[0], (0.2, 0.2));
                 // The far corner doubles.
@@ -1148,6 +899,8 @@ mod tests {
                 from: (0.1, 0.5),
                 to: (0.5, 0.5),
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         assert!(MarkupItem::Shape(line.clone()).hit((0.3, 0.52), 0.05));
         assert_eq!(MarkupItem::Shape(line).hit((0.3, 0.8), 0.05), false);
@@ -1158,9 +911,12 @@ mod tests {
         let green = crate::pdf_markup::PALETTE[1];
         let star = rect_item().recolored(green);
         match &star {
-            MarkupItem::Star { color, rect } => {
-                assert_eq!(*color, green);
-                assert_eq!(*rect, (0.1, 0.2, 0.3, 0.3));
+            MarkupItem::Shape(shape) => {
+                assert_eq!(shape.color, green);
+                assert_eq!(shape.style.fill, Some(green));
+                let (x, y, w, h) = shape.bounds();
+                assert!((x - 0.1).abs() + (y - 0.2).abs() < 1e-9);
+                assert!((w - 0.3).abs() + (h - 0.3).abs() < 1e-9);
             }
             other => panic!("star expected, got {other:?}"),
         }
@@ -1168,9 +924,9 @@ mod tests {
             .unwrap()
             .recolored(green);
         match &text {
-            MarkupItem::Text { color, text, .. } => {
-                assert_eq!(*color, green);
-                assert_eq!(text, "hi");
+            MarkupItem::Shape(shape) => {
+                assert_eq!(shape.color, green);
+                assert_eq!(shape.text, "hi");
             }
             other => panic!("text expected, got {other:?}"),
         }
@@ -1181,7 +937,7 @@ mod tests {
         let text = MarkupItem::text(DEFAULT_COLOR, (0.1, 0.1, 0.3, 0.2), "hi").unwrap();
         let edited = text.with_text("changed").unwrap();
         match &edited {
-            MarkupItem::Text { text, .. } => assert_eq!(text, "changed"),
+            MarkupItem::Shape(shape) => assert_eq!(shape.text, "changed"),
             other => panic!("text expected, got {other:?}"),
         }
         assert!(text.with_text("").is_none());
@@ -1239,6 +995,8 @@ mod tests {
                 from: (0.1, 0.1),
                 to: (0.4, 0.4),
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         composite(&mut canvas, &[MarkupItem::Shape(rect)]);
         let stroke = stroke_width_px(100, 100); // 2.0
@@ -1263,6 +1021,8 @@ mod tests {
                 from: (0.0, 0.0),
                 to: (0.6, 0.6),
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         // Arrow from (0.7,0.1) to (0.95,0.1): the shaft's midpoint paints.
         let arrow = CanvasShape {
@@ -1272,6 +1032,8 @@ mod tests {
                 from: (0.7, 0.1),
                 to: (0.95, 0.1),
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         let ink = CanvasShape {
             kind: ShapeKind::Ink,
@@ -1279,6 +1041,8 @@ mod tests {
             geometry: ShapeGeometry::Ink {
                 points: vec![(0.1, 0.9), (0.3, 0.9), (0.5, 0.9)],
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         composite(
             &mut canvas,
@@ -1382,6 +1146,8 @@ mod tests {
             geometry: ShapeGeometry::Ink {
                 points: vec![(-1.0, 0.5), (2.0, 0.5)],
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         composite(&mut canvas, &[off, MarkupItem::Shape(ink)]);
         // Something clipped at the edge still paints: x=0..5 near y=17.5
@@ -1417,6 +1183,8 @@ mod tests {
             geometry: ShapeGeometry::Ink {
                 points: vec![(0.5, 0.5), (0.75, 0.5)],
             },
+            style: Default::default(),
+            text: Default::default(),
         };
         let cropped = super::crop_items(&[MarkupItem::Shape(ink)], (0.5, 0., 0.5, 0.5));
         match &cropped[0] {
