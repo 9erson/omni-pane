@@ -1148,10 +1148,7 @@ pub struct AudioView {
     path: PathBuf,
     format: String,
     shell: crate::viewer_shell::ViewerShell,
-    file_size: u64,
     meta: AudioMeta,
-    probed: bool,
-    error: Option<String>,
 
     player: Option<Arc<Player>>,
     position_ms: u64,
@@ -1169,7 +1166,6 @@ pub struct AudioView {
     selection: AudioSelection,
     markers: Vec<u64>,
     spectrum: bool,
-    exporting: Option<Arc<std::sync::atomic::AtomicBool>>,
     refresh_after_save: bool,
 
     edit_baseline: Option<(Stamp, u64)>,
@@ -1224,10 +1220,7 @@ impl AudioView {
             path,
             format,
             shell,
-            file_size: 0,
             meta: AudioMeta::default(),
-            probed: false,
-            error: None,
             player: None,
             position_ms,
             speed: clamp_audio_speed(speed),
@@ -1242,7 +1235,6 @@ impl AudioView {
             selection: AudioSelection::new(),
             markers: vec![],
             spectrum: false,
-            exporting: None,
             refresh_after_save: false,
             edit_baseline: None,
             edit_peaks: vec![],
@@ -1265,7 +1257,7 @@ impl AudioView {
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
-            if let Some(cancel) = this.exporting.take() {
+            if let Some(cancel) = this.shell.load.exporting.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
             // Dropping the Player stops its source on the audio thread.
@@ -1280,7 +1272,7 @@ impl AudioView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.is_dirty() {
+                if this.shell.skip_reload(this.is_dirty()) {
                     this.edit_status = Some(
                         "File changed on disk · export a WAV copy to keep both versions".into(),
                     );
@@ -1344,13 +1336,15 @@ impl AudioView {
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.shell.load.error.as_deref()
     }
 
     pub fn summary(&self) -> omni_core::tab_footer::TabSummary {
-        let duration = (self.probed && self.error.is_none() && self.meta.duration_ms > 0)
+        let duration = (self.shell.load.probed
+            && self.shell.load.error.is_none()
+            && self.meta.duration_ms > 0)
             .then(|| format_audio_time(self.meta.duration_ms));
-        let sample_rate = (self.probed && self.error.is_none())
+        let sample_rate = (self.shell.load.probed && self.shell.load.error.is_none())
             .then(|| sample_rate_label(self.meta.sample_rate))
             .flatten();
         omni_core::tab_footer::TabSummary::Audio {
@@ -1366,8 +1360,8 @@ impl AudioView {
             ("Name".into(), name(&self.path)),
             ("Format".into(), self.format.clone()),
         ];
-        if self.probed {
-            if let Some(reason) = &self.error {
+        if self.shell.load.probed {
+            if let Some(reason) = &self.shell.load.error {
                 rows.push(("Playback".into(), reason.clone()));
             }
             rows.push((
@@ -1424,10 +1418,10 @@ impl AudioView {
                 rows.push(("Bitrate".into(), bitrate));
             }
         }
-        if self.file_size > 0 || self.error.is_none() {
+        if self.shell.load.file_size > 0 || self.shell.load.error.is_none() {
             rows.push((
                 "Size".into(),
-                omni_core::tab_footer::format_bytes_verbose(self.file_size),
+                omni_core::tab_footer::format_bytes_verbose(self.shell.load.file_size),
             ));
         }
         rows
@@ -1452,7 +1446,7 @@ impl AudioView {
     }
 
     fn export(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting.is_some() {
+        if self.shell.load.exporting.is_some() {
             self.edit_status = Some("An export is already running".into());
             cx.notify();
             return;
@@ -1523,7 +1517,7 @@ impl AudioView {
             },
         };
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.exporting = Some(cancel.clone());
+        self.shell.load.exporting = Some(cancel.clone());
         self.edit_status = Some("Exporting a sibling copy…".into());
         cx.notify();
         let work = cx.background_executor().spawn(async move {
@@ -1569,7 +1563,7 @@ impl AudioView {
         cx.spawn_in(window, async move |weak, cx| {
             let result = work.await;
             let opened = weak.update(cx, |this, cx| {
-                this.exporting = None;
+                this.shell.load.exporting = None;
                 this.edit_status = Some(match &result {
                     Ok(path) => format!("Created {}", name(path)),
                     Err(e) => format!("Export failed · {e}"),
@@ -1641,7 +1635,7 @@ impl AudioView {
             ExtractAac => self.export(Target::ExtractAac, window, cx),
             RemuxM4a => self.export(Target::RemuxM4a, window, cx),
             CancelExport => {
-                if let Some(cancel) = &self.exporting {
+                if let Some(cancel) = &self.shell.load.exporting {
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -1993,7 +1987,7 @@ impl AudioView {
                 self.player = Some(player);
             }
             Err(reason) => {
-                self.error = Some(reason);
+                self.shell.load.error = Some(reason);
                 self.playing = false;
             }
         }
@@ -2019,7 +2013,7 @@ impl AudioView {
             writable,
             self.meta.streams,
             self.edit_buffer.as_ref().map_or(0, |b| b.samples().len()),
-            self.file_size,
+            self.shell.load.file_size,
             &encoders,
         )
     }
@@ -2145,7 +2139,7 @@ impl AudioView {
             },
             |this, _cx, result| match result {
                 Ok(outcome) => {
-                    this.file_size = outcome.stamp.len;
+                    this.shell.load.file_size = outcome.stamp.len;
                     this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
                     if let Some(buf) = this.edit_buffer.as_mut() {
                         buf.clear_dirty();
@@ -2213,7 +2207,7 @@ impl AudioView {
             },
             move |this, _cx, result| match result {
                 Ok(outcome) => {
-                    this.file_size = outcome.stamp.len;
+                    this.shell.load.file_size = outcome.stamp.len;
                     this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
                     if let Some(buf) = this.edit_buffer.as_mut() {
                         buf.clear_dirty();
@@ -2253,7 +2247,7 @@ impl AudioView {
             .multi_stream(self.meta.streams > 1)
             .multi_channel(self.meta.channels.unwrap_or_default() > 1)
             .artwork(self.meta.artwork)
-            .exporting(self.exporting.is_some())
+            .exporting(self.shell.load.exporting.is_some())
             .spectrum(self.spectrum)
             .show_tags(self.show_tags)
     }
@@ -2473,7 +2467,7 @@ impl AudioView {
                         this.attach_buffer_player(player, source, resume, autoplay, cx)
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                         this.playing = false;
                         cx.notify();
                     }
@@ -2521,7 +2515,7 @@ impl AudioView {
                         this.playing = autoplay && !player.empty();
                     }
                     Err(reason) => {
-                        this.error = Some(reason);
+                        this.shell.load.error = Some(reason);
                         this.playing = false;
                     }
                 }
@@ -2618,8 +2612,8 @@ impl AudioView {
     fn refresh_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
+        self.shell.load.probed = false;
+        self.shell.load.error = None;
         self.player = None;
         self.playing = false;
         self.peaks = None;
@@ -2647,15 +2641,15 @@ impl AudioView {
                     return;
                 }
                 this.shell.watch.observe(outcome.stamp);
-                this.file_size = outcome.stamp.len;
-                this.probed = true;
+                this.shell.load.file_size = outcome.stamp.len;
+                this.shell.load.probed = true;
                 this.meta = outcome.meta;
                 this.play_path = outcome.play_path;
                 this.stage = outcome.stage;
                 this.position_ms = clamp_audio_position(this.position_ms, this.duration_ms());
                 match outcome.player {
                     Ok(player) => this.player = Some(player),
-                    Err(reason) => this.error = Some(reason),
+                    Err(reason) => this.shell.load.error = Some(reason),
                 }
                 // #369: whenever an edit buffer is loaded, playback and exports
                 // are driven from it in both modes.
@@ -2736,7 +2730,7 @@ impl AudioView {
     }
 
     fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing && self.probed && self.error.is_none() {
+        if !self.editing && self.shell.load.probed && self.shell.load.error.is_none() {
             self.reveal_hud(window, cx);
         }
     }
@@ -3194,7 +3188,7 @@ impl AudioView {
 
     fn render_transport(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         // #367: the transport is always accessible — Play and Edit share it.
-        if self.error.is_some() || !self.probed || self.player.is_none() {
+        if self.shell.load.error.is_some() || !self.shell.load.probed || self.player.is_none() {
             return div().into_any_element();
         }
         // Deliberate exception to the 2s fade: while playing the transport
@@ -3415,7 +3409,7 @@ impl Render for AudioView {
 
         let content: AnyElement = if self.editing {
             self.render_edit_mode(cx)
-        } else if let Some(reason) = self.error.clone() {
+        } else if let Some(reason) = self.shell.load.error.clone() {
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &[format!("Format: {}", self.format)],
@@ -3426,7 +3420,7 @@ impl Render for AudioView {
                 &self.shell,
                 cx,
             )
-        } else if !self.probed {
+        } else if !self.shell.load.probed {
             div().size_full().into_any_element()
         } else {
             self.render_summary(cx)
