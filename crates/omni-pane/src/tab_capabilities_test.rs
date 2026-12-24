@@ -379,3 +379,56 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The registry's applicability and the live view's own answers agree: a tab
+/// the registry offers viewer rows for has a view that owns viewer verbs,
+/// and every zoom verb a view maps a gesture to applies on its own tab only.
+#[gpui::test]
+fn registry_applicability_agrees_with_the_live_view(cx: &mut TestAppContext) {
+    use crate::command_registry::{PALETTE_COMMANDS, command_applies};
+    let dir = scratch_dir("applies");
+    let (window, workspace) = workspace_window(cx, vec![]);
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |_, cx| {
+                let tabs: Vec<_> = every_kind(&dir, w, cx)
+                    .into_iter()
+                    .filter_map(|(name, view)| {
+                        let resource = view.live_resource(cx)?;
+                        let tab = omni_core::Tab {
+                            resource,
+                            pinned: false,
+                            preview: false,
+                        };
+                        Some((name, view, tab))
+                    })
+                    .collect();
+                let applies = |tab, command: ViewerCommand| {
+                    let command = Command::Viewer(command);
+                    command_applies(Some(tab), None, None, None, false, &[], &command)
+                };
+                for (name, view, tab) in &tabs {
+                    for spec in PALETTE_COMMANDS {
+                        if let Command::Viewer(command) = spec.command
+                            && applies(tab, command)
+                        {
+                            assert!(
+                                view.capabilities().viewer().is_some(),
+                                "{name}: {command:?}"
+                            );
+                        }
+                    }
+                    for gesture in [ZoomGesture::Magnify(1.25), ZoomGesture::SmartMagnify] {
+                        let Some(command) = view.zoom_command(gesture) else {
+                            continue;
+                        };
+                        for (other, _, tab) in &tabs {
+                            assert_eq!(applies(tab, command), name == other, "{command:?}");
+                        }
+                    }
+                }
+            });
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
