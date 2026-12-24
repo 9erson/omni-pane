@@ -766,6 +766,9 @@ pub enum RouteProvider {
     /// Print through the app's WebKit seam (#595). Runs only on the desktop
     /// app, which owns the web view.
     WebPdf,
+    /// WebKit page screenshot (#633). Built by [`crate::capture::targets`];
+    /// no registry route uses it.
+    Capture,
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -773,7 +776,7 @@ pub enum RouteProvider {
 impl RouteProvider {
     /// Whether a plain background job can run it, as batches and presets do.
     pub fn is_batchable(self) -> bool {
-        !matches!(self, Self::PlannedOnly | Self::WebPdf)
+        !matches!(self, Self::PlannedOnly | Self::WebPdf | Self::Capture)
     }
 }
 

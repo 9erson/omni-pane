@@ -22,6 +22,12 @@ const BODIES: &[(&str, Body)] = &[
     ("web_pdf_long_page", crate::web_pdf::tests::long_page),
     ("web_pdf_live_page", crate::web_pdf::tests::live_page),
     ("web_pdf_job", crate::web_pdf::tests::job_publishes),
+    (
+        "web_capture_document",
+        crate::web_capture::tests::document_shots,
+    ),
+    ("web_capture_live", crate::web_capture::tests::live_page),
+    ("web_capture_job", crate::web_capture::tests::job_publishes),
 ];
 
 /// Run the body listed as `name` in a child process and pass its verdict on.

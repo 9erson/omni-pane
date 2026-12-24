@@ -421,9 +421,14 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
         ),
     ] {
         open(&window, &workspace, dir.join(name), cx);
+        let capture: &[&str] = if name.ends_with(".md") || name.ends_with(".html") {
+            &["Capture Page Screenshot…"]
+        } else {
+            &[]
+        };
         assert_eq!(
             export_labels(&window, &workspace, cx),
-            [specific, &TEXT[..], &[pdf]].concat(),
+            [specific, &TEXT[..], &[pdf], capture].concat(),
             "{name}"
         );
         let inspector = cx.update(|cx| {
@@ -594,4 +599,52 @@ fn web_pdf_exports_the_live_draft_beside_the_source(cx: &mut TestAppContext) {
     let read = |name| std::fs::read_to_string(dir.join(name)).unwrap();
     assert_eq!(read("readme.md"), "saved text");
     assert_eq!(read("readme.pdf"), "keep me");
+}
+
+/// #633: the screenshot sheet shoots the unsaved draft and leaves the file,
+/// and an existing picture, alone.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn capture_shoots_the_live_draft_beside_the_source(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("shot.md"), "saved text").unwrap();
+    open(&window, &workspace, dir.join("shot.md"), cx);
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let TabView::Editor(input) = &ws.views[&ws.state.current()] else {
+                    panic!("not an editor");
+                };
+                input.clone().update(cx, |input, cx| {
+                    input.replace("unshot draft ", window, cx);
+                });
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    std::fs::write(dir.join("shot.png"), "keep me").unwrap();
+    choose_from_submenu(&window, Command::CapturePage, cx);
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("no options sheet");
+                };
+                let keys: Vec<_> = sheet.schema.fields.iter().map(|f| f.key).collect();
+                assert_eq!(keys, ["area", "scale", "window"]);
+                ws.convert_sheet_run(window, cx);
+            })
+        })
+        .unwrap();
+    wait_for(cx, "the screenshot", |_| dir.join("shot-1.png").exists());
+
+    let seen = crate::web_pdf::seen::DOCUMENTS.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|(root, html)| *root == dir && html.contains("unshot draft"))
+    );
+    let read = |name| std::fs::read_to_string(dir.join(name)).unwrap();
+    assert_eq!(read("shot.md"), "saved text");
+    assert_eq!(read("shot.png"), "keep me");
 }

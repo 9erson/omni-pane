@@ -266,6 +266,25 @@ impl Workspace {
             .get(&tab)
             .is_some_and(|p| p.kind == Kind::Html && p.mode != Mode::Source)
     }
+    /// The preview's native view, when it shows the text the editor holds now.
+    pub(crate) fn current_html_page(
+        &self,
+        tab: Id,
+        cx: &gpui::App,
+    ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebView>> {
+        use wry::WebViewExtMacOS as _;
+        let preview = self
+            .previews
+            .get(&tab)
+            .filter(|_| self.html_rendered(tab))?;
+        let surface = preview.html.as_ref()?;
+        let revision = self.buffers.get(preview.doc)?.revision();
+        if surface.applied != preview.html_seq || preview.html_revision != revision {
+            return None;
+        }
+        let page = surface.web.read(cx).raw().webview();
+        Some(objc2::rc::Retained::into_super(page))
+    }
     pub(super) fn html_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)

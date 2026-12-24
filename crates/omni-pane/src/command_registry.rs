@@ -103,6 +103,8 @@ pub(crate) enum CommandScope {
     Editor,
     /// Editor documents that are neither HTML nor Markdown.
     PlainEditor,
+    /// Browser tabs and HTML and Markdown documents: what has a page to shoot.
+    Capturable,
     /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
     JsonEditor,
     /// Run Python Script: file-backed `.py` documents only (`.pyi` stubs
@@ -2597,6 +2599,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExportWebPdf(crate::web_pdf::Surface::Text),
         CommandScope::PlainEditor,
     ),
+    export(
+        "Capture Page Screenshot…",
+        Command::CapturePage,
+        CommandScope::Capturable,
+    ),
     spec("Print…", Command::Print, CommandScope::Printable),
     // Utilities — New from Clipboard (#460). One row for the pasteboard
     // import, shared by palette and File menu; `ClipboardMedia` hides it
@@ -3610,6 +3617,15 @@ pub(crate) fn scope_applies(
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
         CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
         CommandScope::Editor => is_editor,
+        CommandScope::Capturable => {
+            matches!(tab.map(|t| &t.resource), Some(Resource::Browser(_)))
+                || is_editor
+                    && active_path.is_some_and(|p| {
+                        omni_core::viewer::is_html_path(p)
+                            || omni_core::viewer::markdown_format_from_extension(p).is_some()
+                    })
+                || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Markdown)
+        }
         CommandScope::PlainEditor => {
             is_editor
                 && !active_path.is_some_and(|p| {

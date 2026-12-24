@@ -440,6 +440,25 @@ impl Render {
         })
     }
 
+    pub(crate) fn web(&self) -> &WKWebView {
+        &self.web
+    }
+
+    /// Whether the page is ready to draw: a live one already is.
+    pub(crate) fn loaded(&self) -> Option<Result<(), String>> {
+        match &self.offscreen {
+            Some(offscreen) => offscreen.loader.ivars().loaded.borrow().clone(),
+            None => Some(Ok(())),
+        }
+    }
+
+    /// Give an offscreen document a window size; a live view keeps its own.
+    pub(crate) fn resize(&self, width: f64, height: f64) {
+        if let Some(offscreen) = &self.offscreen {
+            offscreen.window.setContentSize(NSSize::new(width, height));
+        }
+    }
+
     pub(crate) fn printing(&self) -> bool {
         matches!(self.step, Step::Printing { .. })
     }
@@ -450,12 +469,8 @@ impl Render {
         }
         match &self.step {
             Step::Loading => {
-                if let Some(offscreen) = &self.offscreen {
-                    match offscreen.loader.ivars().loaded.borrow().clone() {
-                        None => return None,
-                        Some(Err(reason)) => return Some(Err(reason)),
-                        Some(Ok(())) => {}
-                    }
+                if let Err(reason) = self.loaded()? {
+                    return Some(Err(reason));
                 }
                 self.step = Step::Measuring(self.measure());
             }

@@ -10,6 +10,7 @@ pub mod bitmap_decode;
 pub mod browser_visibility;
 pub mod buffers;
 pub mod bundles;
+pub mod capture;
 pub mod checksum;
 pub mod clipboard_import;
 pub mod convert;

@@ -630,10 +630,10 @@ impl Workspace {
         self.present_convert_sheet(operation, source, targets, None, window, cx);
     }
 
-    /// The sheet narrowed to Export as PDF through WebKit (#595).
-    pub(crate) fn open_web_pdf_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The active browser page, or editor text as HTML, Markdown or plain.
+    pub(crate) fn web_source(&self, cx: &App) -> Option<ConvertSource> {
         let current = self.state.current();
-        let source = match self.views.get(&current) {
+        match self.views.get(&current) {
             Some(crate::tab_view::TabView::Browser(browser)) => {
                 let browser = browser.read(cx);
                 browser
@@ -650,7 +650,12 @@ impl Workspace {
                 }
                 source
             }),
-        };
+        }
+    }
+
+    /// The sheet narrowed to Export as PDF through WebKit (#595).
+    pub(crate) fn open_web_pdf_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.web_source(cx);
         let Some(source) = source else {
             self.report_toast("Nothing to export as PDF in the active tab", cx);
             return;
@@ -804,7 +809,7 @@ impl Workspace {
         .detach();
     }
 
-    fn present_convert_sheet(
+    pub(crate) fn present_convert_sheet(
         &mut self,
         operation: OperationKind,
         source: ConvertSource,
@@ -1231,6 +1236,21 @@ impl Workspace {
             self.submit_convert_job(job, window, cx);
             return;
         }
+        if opt.provider == RouteProvider::Capture {
+            let page = sheet.source.page.clone();
+            let (job, served) = crate::web_capture::job(
+                title,
+                base_path.clone(),
+                wanted,
+                omni_core::capture::CaptureSetup::from_values(opt.target, &values),
+                crate::web_pdf::input(sheet_format, base_path, editor_snapshot, page.is_some()),
+                page,
+                cx.background_executor().clone(),
+            );
+            cx.spawn(async move |_, _| served.await).detach();
+            self.submit_convert_job(job, window, cx);
+            return;
+        }
         let draft = editor_snapshot
             .clone()
             .filter(|_| sheet_format.category() == FormatCategory::Vector);
@@ -1377,7 +1397,7 @@ impl Workspace {
                     },
                 )
             }
-            RouteProvider::WebPdf | RouteProvider::PlannedOnly => return,
+            RouteProvider::WebPdf | RouteProvider::Capture | RouteProvider::PlannedOnly => return,
         };
         self.submit_convert_job(job, window, cx);
     }

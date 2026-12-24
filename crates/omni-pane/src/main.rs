@@ -232,6 +232,7 @@ mod viewer_menu_dispatch_test;
 mod viewer_shell;
 #[cfg(test)]
 mod viewer_tooltip_test;
+mod web_capture;
 mod web_pdf;
 mod workspace;
 mod xlsx;
