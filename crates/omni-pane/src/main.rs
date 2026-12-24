@@ -100,6 +100,8 @@ mod sheet_batch_paste_test;
 #[cfg(test)]
 mod sheet_cell_edit_test;
 #[cfg(test)]
+mod sheet_column_resize_test;
+#[cfg(test)]
 mod sheet_filter_chips_test;
 #[cfg(test)]
 mod sheet_sort_click_test;

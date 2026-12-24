@@ -298,6 +298,161 @@ impl SheetEdits {
     }
 }
 
+/// Per-column viewer widths (#528). Logical (zoom-independent) units;
+/// bounds keep a dragged or autofit column sane. Runtime state: widths
+/// reset to the default when a sheet reopens and never persist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnWidths {
+    widths: Vec<f64>,
+    default_width: f64,
+}
+
+pub const SHEET_COL_MIN_WIDTH: f64 = 40.0;
+pub const SHEET_COL_MAX_WIDTH: f64 = 400.0;
+
+impl ColumnWidths {
+    pub fn new(count: usize, default_width: f64) -> Self {
+        Self {
+            widths: vec![default_width; count],
+            default_width,
+        }
+    }
+
+    pub fn default_width(&self) -> f64 {
+        self.default_width
+    }
+
+    /// The width of `col`; columns past the materialized list use the
+    /// default.
+    pub fn width(&self, col: usize) -> f64 {
+        self.widths.get(col).copied().unwrap_or(self.default_width)
+    }
+
+    /// Drag-resize a column, clamped to the sane bounds. Columns past the
+    /// list extend it.
+    pub fn resize(&mut self, col: usize, width: f64) {
+        let width = width.clamp(SHEET_COL_MIN_WIDTH, SHEET_COL_MAX_WIDTH);
+        if col >= self.widths.len() {
+            self.widths.resize(col + 1, self.default_width);
+        }
+        self.widths[col] = width;
+    }
+
+    /// Autofit a column to its content width, clamped to the same bounds.
+    pub fn autofit(&mut self, col: usize, content_width: f64) {
+        self.resize(col, content_width);
+    }
+
+    /// Every column back to the default (a sheet reopen, #528).
+    pub fn reset(&mut self) {
+        for w in &mut self.widths {
+            *w = self.default_width;
+        }
+    }
+
+    /// Track structural changes (#529): new columns appear at the default.
+    pub fn set_count(&mut self, count: usize) {
+        if count > self.widths.len() {
+            self.widths.resize(count, self.default_width);
+        } else {
+            self.widths.truncate(count);
+        }
+    }
+
+    /// Content width of columns `range`, for layout and scrolling math.
+    pub fn span(&self, range: impl Iterator<Item = usize>) -> f64 {
+        range.map(|c| self.width(c)).sum()
+    }
+
+    pub fn total(&self, cols: usize) -> f64 {
+        (0..cols).map(|c| self.width(c)).sum()
+    }
+
+    /// The content-space x where column `col` starts.
+    pub fn x_before(&self, col: usize) -> f64 {
+        self.total(col)
+    }
+
+    /// The column at content-space `x`, or `None` before the first column
+    /// and past the last one.
+    pub fn col_at(&self, x: f64, cols: usize) -> Option<usize> {
+        if x < 0.0 {
+            return None;
+        }
+        let mut acc = 0.0;
+        for c in 0..cols {
+            let w = self.width(c);
+            if x < acc + w {
+                return Some(c);
+            }
+            acc += w;
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod column_width_tests {
+    use super::*;
+
+    #[test]
+    fn widths_resize_clamped_and_default_past_the_list() {
+        let mut widths = ColumnWidths::new(3, 72.0);
+        assert_eq!(widths.width(0), 72.0);
+        widths.resize(1, 300.0);
+        assert_eq!(widths.width(1), 300.0);
+        widths.resize(2, 1.0);
+        assert_eq!(
+            widths.width(2),
+            SHEET_COL_MIN_WIDTH,
+            "drag clamps at the minimum"
+        );
+        widths.resize(0, 10_000.0);
+        assert_eq!(
+            widths.width(0),
+            SHEET_COL_MAX_WIDTH,
+            "drag clamps at the maximum"
+        );
+        // A column never touched (or beyond the sheet) stays at the default.
+        assert_eq!(widths.width(5), 72.0);
+        widths.resize(5, 120.0);
+        assert_eq!(widths.width(5), 120.0, "resizing extends the list");
+    }
+
+    #[test]
+    fn autofit_respects_bounds_and_reset_restores_defaults() {
+        let mut widths = ColumnWidths::new(2, 72.0);
+        widths.autofit(0, 250.0);
+        assert_eq!(widths.width(0), 250.0);
+        widths.autofit(0, 2.0);
+        assert_eq!(widths.width(0), SHEET_COL_MIN_WIDTH);
+        widths.autofit(0, 100.0);
+        widths.resize(1, 400.0);
+        widths.reset();
+        assert_eq!(widths.width(0), 72.0);
+        assert_eq!(widths.width(1), 72.0);
+    }
+
+    #[test]
+    fn offsets_columns_at_and_totals_track_widths() {
+        let mut widths = ColumnWidths::new(3, 72.0);
+        widths.resize(0, 100.0);
+        assert_eq!(widths.x_before(1), 100.0);
+        assert_eq!(widths.x_before(2), 172.0);
+        assert_eq!(widths.total(3), 244.0);
+        assert_eq!(widths.col_at(50.0, 3), Some(0));
+        assert_eq!(widths.col_at(150.0, 3), Some(1));
+        assert_eq!(widths.col_at(200.0, 3), Some(2));
+        assert_eq!(widths.col_at(244.0, 3), None, "past the last column");
+        assert_eq!(widths.col_at(-1.0, 3), None);
+        // Structural growth appends default-width columns.
+        widths.set_count(4);
+        assert_eq!(widths.width(3), 72.0);
+        widths.set_count(2);
+        assert_eq!(widths.total(2), 172.0);
+    }
+}
+
 /// The typed sort key a cell value classifies into (#525). Numbers order
 /// numerically, ISO-8601 dates chronologically, everything else as
 /// case-insensitive text; mixed-type columns order numbers before dates

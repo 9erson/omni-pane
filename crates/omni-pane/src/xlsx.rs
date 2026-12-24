@@ -1009,6 +1009,12 @@ pub struct SheetView {
     /// from the pure `CellEditSession` in omni-core.
     cell_edit: Option<omni_core::sheet_edit::CellEditSession>,
     order: Arc<Vec<usize>>,
+    /// Per-column logical widths (#528): drag-resized, autofit on
+    /// double-click, reset on every reopen, never persisted.
+    col_widths: omni_core::sheet_edit::ColumnWidths,
+    /// The in-flight header-border drag: `(col, start pointer x, start
+    /// width)`; a double-click on the border autofits instead.
+    resize_drag: Option<(usize, f64, f64)>,
     /// Ordered per-column predicates (#526); viewer runtime state, never
     /// persisted.
     filters: omni_core::sheet_edit::SheetFilters,
@@ -1065,6 +1071,8 @@ impl SheetView {
             edit_subscription: None,
             cell_edit: None,
             order: Arc::default(),
+            col_widths: omni_core::sheet_edit::ColumnWidths::new(0, COL_WIDTH),
+            resize_drag: None,
             filters: omni_core::sheet_edit::SheetFilters::new(),
             filter_op: omni_core::sheet_edit::FilterOp::Gt,
             sort: None,
@@ -2023,6 +2031,10 @@ impl SheetView {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
                         this.disk_source = sheet_data.delimited.as_ref().map(|d| d.source.clone());
+                        // Widths reset to defaults on every reopen (#528).
+                        let cols = sheet_data.cols as usize;
+                        this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+                        this.resize_drag = None;
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.error = None;
@@ -2079,12 +2091,49 @@ impl SheetView {
         let sheet = self.loaded.as_ref();
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let content_w = (GUTTER_WIDTH * self.zoom_scale())
-            + sheet.map_or(0.0, |s| s.cols as f64 * (COL_WIDTH * self.zoom_scale()));
+            + sheet.map_or(0.0, |s| {
+                self.col_widths.total(s.cols as usize) * self.zoom_scale()
+            });
         let max_scroll = (content_w - vw).max(0.0);
         (-px_f64(self.scroll_offset.x)).max(0.0).min(max_scroll)
     }
 
-    /// Visible column range in used-range indices, padded with a small margin.
+    /// The scaled width of column `j` (#528).
+    fn col_w(&self, j: usize) -> f64 {
+        self.col_widths.width(j) * self.zoom_scale()
+    }
+
+    /// The scaled content x where column `j` starts (after the gutter).
+    fn col_x(&self, j: usize) -> f64 {
+        (GUTTER_WIDTH + self.col_widths.x_before(j)) * self.zoom_scale()
+    }
+
+    /// Autofit column `j` to its longest visible value (#528), bounded by
+    /// the shared minimum and maximum widths. Sampling stays bounded so a
+    /// huge sheet autofits responsively.
+    fn autofit_column(&mut self, j: usize, cx: &mut Context<Self>) {
+        let Some(sheet) = &self.loaded else {
+            return;
+        };
+        let rows = sheet.rows as usize;
+        let step = (rows / 1000).max(1);
+        let mut longest = 0usize;
+        let mut r = 0;
+        while r < rows {
+            let value = sheet.value(&self.edits, self.sheet, r, j);
+            longest = longest.max(value.chars().count());
+            r += step;
+        }
+        let width = (longest as f64 * 7.2 + 14.0).clamp(
+            omni_core::sheet_edit::SHEET_COL_MIN_WIDTH,
+            omni_core::sheet_edit::SHEET_COL_MAX_WIDTH,
+        );
+        self.col_widths.autofit(j, width);
+        cx.notify();
+    }
+
+    /// Visible column range in used-range indices, padded with a small
+    /// margin. Per-column widths drive the window (#528).
     fn column_window(&self) -> Range<usize> {
         let Some(sheet) = self.loaded.as_ref() else {
             return 0..0;
@@ -2094,18 +2143,22 @@ impl SheetView {
         if vw <= 1.0 {
             return 0..cols.min(32);
         }
-        let scroll_left = self.scroll_left();
-        let first = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()))
-            / (COL_WIDTH * self.zoom_scale()))
-        .floor()
-        .max(0.0) as usize)
-            .saturating_sub(COL_WINDOW_MARGIN);
-        let last = (((scroll_left - (GUTTER_WIDTH * self.zoom_scale()) + vw)
-            / (COL_WIDTH * self.zoom_scale()))
-        .ceil() as usize)
-            .saturating_add(COL_WINDOW_MARGIN)
-            .min(cols);
-        first.min(last)..last
+        let view_left = self.scroll_left() - (GUTTER_WIDTH * self.zoom_scale());
+        let view_right = view_left + vw;
+        let mut first = cols;
+        let mut last = 0;
+        for c in 0..cols {
+            let x = self.col_widths.x_before(c) * self.zoom_scale();
+            let w = self.col_w(c);
+            if x + w > view_left && x < view_right {
+                first = first.min(c);
+                last = last.max(c + 1);
+            }
+        }
+        if first >= last {
+            return 0..0;
+        }
+        first.saturating_sub(COL_WINDOW_MARGIN)..(last + COL_WINDOW_MARGIN).min(cols)
     }
 
     fn reveal_cell(&mut self, cell: CellRef) {
@@ -2117,20 +2170,20 @@ impl SheetView {
 
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let j = cell.1.saturating_sub(sheet.start.1) as usize;
-        let left = j as f64 * COL_WIDTH * self.zoom_scale();
-        let right = left + (GUTTER_WIDTH + COL_WIDTH) * self.zoom_scale();
+        let left = self.col_x(j);
+        let right = left + self.col_w(j);
         let scroll = self.scroll_left();
         if left < scroll || right > scroll + vw {
             let target = if left < scroll {
                 left
             } else {
                 ((GUTTER_WIDTH * self.zoom_scale())
-                    + (j + 1) as f64 * (COL_WIDTH * self.zoom_scale())
+                    + (self.col_widths.x_before(j + 1)) * self.zoom_scale()
                     - vw)
                     .max(0.0)
             };
             let content_w = (GUTTER_WIDTH * self.zoom_scale())
-                + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
+                + self.col_widths.total(sheet.cols as usize) * self.zoom_scale();
             let max_scroll = (content_w - vw).max(0.0);
             let y = self.scroll.0.borrow().base_handle.offset().y;
             self.scroll
@@ -2163,13 +2216,9 @@ impl SheetView {
         // Content x minus the leading gutter offset; clicks on the sticky
         // gutter itself select nothing.
         let gx = x + self.scroll_left() - (GUTTER_WIDTH * self.zoom_scale());
-        if gx < 0.0 {
+        let Some(col) = self.col_widths.col_at(gx, sheet.cols as usize) else {
             return None;
-        }
-        let col = (gx / (COL_WIDTH * self.zoom_scale())).floor();
-        if col >= sheet.cols as f64 {
-            return None;
-        }
+        };
         Some((sheet.start.0 + row as u32, sheet.start.1 + col as u32))
     }
 
@@ -2201,6 +2250,14 @@ impl SheetView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // An active header-border drag resizes that column (#528).
+        if let Some((col, start_x, start_w)) = self.resize_drag {
+            let dx = px_f64(event.position.x) - start_x;
+            let width = start_w + dx / self.zoom_scale();
+            self.col_widths.resize(col, width);
+            cx.notify();
+            return;
+        }
         let Some(drag_start) = self.drag_last else {
             return;
         };
@@ -2221,8 +2278,11 @@ impl SheetView {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
+        if self.resize_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
@@ -2241,7 +2301,7 @@ impl SheetView {
         let sheet = self.loaded.as_ref().expect("rows render only when loaded");
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let content_w = (GUTTER_WIDTH * self.zoom_scale())
-            + sheet.cols as f64 * (COL_WIDTH * self.zoom_scale());
+            + self.col_widths.total(sheet.cols as usize) * self.zoom_scale();
         let row_w = vw.max(content_w);
         let scroll_left = self.scroll_left();
         let col_window = self.column_window();
@@ -2260,11 +2320,9 @@ impl SheetView {
             let value = self.display_value(sheet, source_row, j);
             let mut cell_el = div()
                 .absolute()
-                .left(px(((GUTTER_WIDTH * self.zoom_scale())
-                    + j as f64 * (COL_WIDTH * self.zoom_scale()))
-                    as f32))
+                .left(px(self.col_x(j) as f32))
                 .top_0()
-                .w(px((COL_WIDTH * self.zoom_scale()) as f32))
+                .w(px(self.col_w(j) as f32))
                 .h(px((ROW_HEIGHT * self.zoom_scale()) as f32))
                 .flex()
                 .items_center()
@@ -2290,9 +2348,8 @@ impl SheetView {
             && c1 >= col_window.start
             && c0 <= col_window.end.saturating_sub(1)
         {
-            let x =
-                (GUTTER_WIDTH * self.zoom_scale()) + c0 as f64 * (COL_WIDTH * self.zoom_scale());
-            let w = (c1 - c0 + 1) as f64 * (COL_WIDTH * self.zoom_scale());
+            let x = self.col_x(c0);
+            let w = self.col_widths.span(c0..=c1) * self.zoom_scale();
             row = row.child(
                 div()
                     .absolute()
@@ -2359,11 +2416,9 @@ impl SheetView {
                 div()
                     .id(("sheet-header-cell", j))
                     .absolute()
-                    .left(px(((GUTTER_WIDTH * self.zoom_scale())
-                        + j as f64 * (COL_WIDTH * self.zoom_scale())
-                        - scroll_left) as f32))
+                    .left(px((self.col_x(j) - scroll_left) as f32))
                     .top_0()
-                    .w(px((COL_WIDTH * self.zoom_scale()) as f32))
+                    .w(px(self.col_w(j) as f32))
                     .h_full()
                     .flex()
                     .items_center()
@@ -2384,7 +2439,35 @@ impl SheetView {
                         this.sort = omni_core::sheet_edit::header_sort_toggle(this.sort, j);
                         this.refresh_order();
                         cx.notify();
-                    })),
+                    }))
+                    // The border drag handle (#528): press starts a drag
+                    // resize, double-press autofits. Stopping propagation
+                    // keeps the header's sort click quiet.
+                    .child(
+                        div()
+                            .id(("sheet-col-resize", j))
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(6.))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    if event.click_count >= 2 {
+                                        this.resize_drag = None;
+                                        this.autofit_column(j, cx);
+                                    } else {
+                                        this.resize_drag = Some((
+                                            j,
+                                            px_f64(event.position.x),
+                                            this.col_widths.width(j),
+                                        ));
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    ),
             );
         }
         // Sticky corner over the scrolling labels.
@@ -3222,9 +3305,7 @@ impl SheetView {
         }
         let z = self.zoom_scale();
         let scroll_top = (-px_f64(self.scroll_offset.y)).max(0.0);
-        let x = px_f64(self.viewport_bounds.origin.x)
-            + GUTTER_WIDTH * z
-            + (col as f64 + 0.5) * (COL_WIDTH * z)
+        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col) / 2.0
             - self.scroll_left();
         let y = px_f64(self.viewport_bounds.origin.y)
             + (visual_row as f64 + 0.5) * (ROW_HEIGHT * z)
@@ -3292,12 +3373,37 @@ impl SheetView {
             return None;
         }
         let z = self.zoom_scale();
-        let x = px_f64(self.viewport_bounds.origin.x)
-            + GUTTER_WIDTH * z
-            + (col as f64 + 0.5) * (COL_WIDTH * z)
+        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col) / 2.0
             - self.scroll_left();
         let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
         Some(point(px(x as f32), px(y as f32)))
+    }
+
+    /// The logical width of column `col`, for asserting resize state (#528).
+    pub(crate) fn col_width_for_test(&self, col: usize) -> f64 {
+        self.col_widths.width(col)
+    }
+
+    /// The window point on column `col`'s header resize handle (its right
+    /// border), for synthesized drag-resize gestures (#528).
+    pub(crate) fn header_border_point_for_test(
+        &self,
+        col: usize,
+    ) -> Option<gpui::Point<gpui::Pixels>> {
+        let sheet = self.loaded.as_ref()?;
+        if col >= sheet.cols as usize {
+            return None;
+        }
+        let z = self.zoom_scale();
+        let x = px_f64(self.viewport_bounds.origin.x) + self.col_x(col) + self.col_w(col)
+            - self.scroll_left()
+            - 3.0;
+        let y = px_f64(self.viewport_bounds.origin.y) - (HEADER_HEIGHT * z) / 2.0;
+        Some(point(px(x as f32), px(y as f32)))
+    }
+
+    pub(crate) fn resize_column_for_test(&mut self, col: usize, width: f64) {
+        self.col_widths.resize(col, width);
     }
 }
 
