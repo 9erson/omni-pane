@@ -379,6 +379,16 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Move the shared edit session into the formula-bar slot (#419). An
+    /// open session re-hosts with its draft and text undo intact; without
+    /// one, the bar opens a preserved session on the active cell seeded
+    /// with the raw value (formula text when present). Bound to ⌘E on the
+    /// sheet, with the same registry row driving palette and context menu.
+    FocusFormulaBar,
+    /// Move the shared edit session back into the cell overlay and refocus
+    /// the grid without committing or losing the draft (#419). No default
+    /// keybinding.
+    FocusGrid,
     /// Undo one cell edit, paste or structural change (⌘Z on the grid).
     Undo,
     /// Redo it (⌘⇧Z on the grid).

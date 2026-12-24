@@ -1101,6 +1101,19 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         sheet(SheetCommand::Redo),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
+    // #419: the shared cell/formula-bar session's focus verbs. Registry
+    // rows so palette, shortcut and the generated context menu share one
+    // applicability truth; dispatch no-ops gracefully in View mode.
+    spec(
+        "Focus Formula Bar",
+        sheet(SheetCommand::FocusFormulaBar),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Focus Grid",
+        sheet(SheetCommand::FocusGrid),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
     // #529: structural verbs. Registry rows so palette, shortcuts sheet
     // and the generated context menu share one truth (ADR-0001); no
     // default keybindings anywhere.
@@ -2378,6 +2391,10 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         KEY_CTX_SHEET_NON_INPUT,
     ),
     ("cmd-g", sheet(SheetCommand::GoToCell), KEY_CTX_SHEET),
+    // #419: ⌘E moves the shared edit session between grid and formula bar.
+    // The SheetViewer context stays in scope while the shared input holds
+    // focus, so the verb works from both hosts.
+    ("cmd-e", sheet(SheetCommand::FocusFormulaBar), KEY_CTX_SHEET),
     (
         "enter",
         sheet(SheetCommand::CommitGoTo),
@@ -2406,6 +2423,15 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         sheet(SheetCommand::CancelCellEdit),
         KEY_CTX_SHEET_EDIT_INPUT,
+    ),
+    // #419: Enter commits from either surface. After Focus Grid the grid
+    // holds focus while the shared session stays open, so the grid's own
+    // Enter routes the commit; it no-ops without a session, and a focused
+    // input keeps its own binding via the deeper !Input exclusion.
+    (
+        "enter",
+        sheet(SheetCommand::CommitCellEditDown),
+        KEY_CTX_SHEET_NON_INPUT,
     ),
     // Word document viewer (5)
     ("cmd-shift-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),

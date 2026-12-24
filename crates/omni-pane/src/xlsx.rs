@@ -1468,7 +1468,12 @@ impl SheetView {
                 cx.notify();
             }
             SheetCommand::ClearSelection => {
-                if self.selection.take().is_some() {
+                // Escape with an open session cancels it (#419): after
+                // Focus Grid the grid holds focus, and Escape cancels from
+                // either surface. No session: clear the selection as before.
+                if self.cell_edit.is_some() {
+                    self.cancel_cell_edit(window, cx);
+                } else if self.selection.take().is_some() {
                     cx.notify();
                 }
             }
@@ -1510,6 +1515,8 @@ impl SheetView {
                 self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Right), window, cx)
             }
             SheetCommand::CancelCellEdit => self.cancel_cell_edit(window, cx),
+            SheetCommand::FocusFormulaBar => self.focus_formula_bar(window, cx),
+            SheetCommand::FocusGrid => self.focus_grid(window, cx),
             SheetCommand::InsertRow => self.structural_from_selection(true, true, window, cx),
             SheetCommand::DeleteRow => self.structural_from_selection(true, false, window, cx),
             SheetCommand::InsertColumn => self.structural_from_selection(false, true, window, cx),
@@ -1778,6 +1785,65 @@ impl SheetView {
         let _ = session.cancel();
         self.close_editor();
         self.paste.clear();
+        window.focus(&self.shell.focus);
+        cx.notify();
+    }
+
+    /// The raw formula-bar seed (#419): the formula text when the cell has
+    /// one, else the effective value including unsaved edits.
+    fn raw_value(&self, sheet: &LoadedSheet, r: usize, c: usize) -> String {
+        sheet
+            .formula(r, c)
+            .map(str::to_owned)
+            .unwrap_or_else(|| sheet.value(&self.edits, self.sheet, r, c).to_owned())
+    }
+
+    /// Move the shared session into the formula-bar slot (#419). An open
+    /// session re-hosts — the same per-target input entity moves with it,
+    /// so the draft and its per-cell text undo never restart; without one,
+    /// the bar opens a preserved session on the active cell seeded with the
+    /// raw value (formula text when present). Enter commits with the same
+    /// move-down semantics as an in-cell commit.
+    fn focus_formula_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let Some((r, c)) = self.selected_source() else {
+            return;
+        };
+        let fresh = match &mut self.cell_edit {
+            Some(session) => {
+                session.rehost(omni_core::sheet_edit::EditHost::FormulaBar);
+                false
+            }
+            None => true,
+        };
+        if fresh {
+            let current = self.raw_value(&sheet, r, c);
+            let mut session = omni_core::sheet_edit::CellEditSession::preserved(
+                self.sheet as usize,
+                r,
+                c,
+                &current,
+            );
+            session.rehost(omni_core::sheet_edit::EditHost::FormulaBar);
+            self.open_editor(session, window, cx);
+        }
+        self.edit_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Back to the grid (#419). An open session re-hosts into the cell
+    /// overlay with the draft intact — commit and cancel semantics are
+    /// unchanged — and the grid takes focus so its bindings resume.
+    fn focus_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.cell_edit {
+            session.rehost(omni_core::sheet_edit::EditHost::Cell);
+        }
         window.focus(&self.shell.focus);
         cx.notify();
     }
@@ -2340,7 +2406,15 @@ impl SheetView {
         // on-screen viewport so hit-testing counts the scroll only once.
         self.viewport_bounds = Bounds::new(bounds.origin - scroll_offset, bounds.size);
         self.scroll_offset = scroll_offset;
-        if let Some((row, col)) = self.edit_target {
+        if let Some((row, col)) = self.edit_target
+            // A formula-bar-hosted session (#419) outlives its cell
+            // leaving the viewport: only the in-cell overlay commits when
+            // virtualization unmounts it.
+            && self
+                .cell_edit
+                .as_ref()
+                .is_none_or(|s| s.host() == omni_core::sheet_edit::EditHost::Cell)
+        {
             let x = self.screen_x(col);
             let left =
                 GUTTER_WIDTH * self.zoom_scale() + if col == 0 { 0. } else { self.pinned_w() };
@@ -2639,12 +2713,15 @@ impl SheetView {
         ))
     }
 
-    fn cell_editor(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The shared session input's host wrapper (#419): the same key
+    /// context and Run interception in both the cell overlay and the
+    /// formula-bar slot, so Enter/Tab commit-and-move and Escape cancels
+    /// from either surface.
+    fn editor_host(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         use crate::viewer_commands::{SheetCommand, ViewerCommand};
         div()
-            .id("sheet-cell-editor")
-            .debug_selector(|| "sheet-cell-editor".into())
-            .size_full()
+            .id(id)
+            .debug_selector(|| id.to_owned())
             .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
             // A caret click must never bubble into commit-then-select.
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2663,14 +2740,100 @@ impl SheetView {
                     }
                 }),
             )
-            .child(
-                gpui_component::input::Input::new(&self.edit_input)
-                    .appearance(false)
-                    .h_full()
-                    .py_0()
-                    .px_1()
-                    .text_size(px(13. * self.zoom_scale() as f32)),
+    }
+
+    fn cell_editor(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        self.editor_host("sheet-cell-editor", cx).size_full().child(
+            gpui_component::input::Input::new(&self.edit_input)
+                .appearance(false)
+                .h_full()
+                .py_0()
+                .px_1()
+                .text_size(px(13. * self.zoom_scale() as f32)),
+        )
+    }
+
+    /// The formula-bar slot (#419), the session's second host. When the
+    /// session hosts here it carries the live shared input; otherwise the
+    /// slot mirrors the draft (in-cell host) or the raw value of the active
+    /// cell (no session), and a click moves the session here without
+    /// losing the draft.
+    fn formula_bar(
+        &self,
+        r: usize,
+        c: usize,
+        sheet: &LoadedSheet,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hosting = self
+            .cell_edit
+            .as_ref()
+            .is_some_and(|s| s.host() == omni_core::sheet_edit::EditHost::FormulaBar);
+        let slot: gpui::AnyElement = if hosting {
+            self.editor_host("sheet-formula-input", cx)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    gpui_component::input::Input::new(&self.edit_input)
+                        .appearance(false)
+                        .h_full(),
+                )
+                .into_any_element()
+        } else {
+            // Mirror, not a second editor: the draft or raw value renders
+            // as plain text so the two surfaces can never diverge.
+            let text = match self.cell_edit.as_ref() {
+                Some(session) => session.draft().to_owned(),
+                None => self.raw_value(sheet, r, c),
+            };
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .child(text)
+                .into_any_element()
+        };
+        div()
+            .id("sheet-formula-bar")
+            .debug_selector(|| "sheet-formula-bar".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .px_1()
+            .py_1()
+            .h(px(28.))
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(px(12.))
+            .overflow_x_scroll()
+            .whitespace_nowrap()
+            // Click-to-focus (#419): the session moves here without losing
+            // the draft, and the input keeps the focus — the surface's
+            // automatic mouse-down focus transfer must not take it back
+            // (the #418 double-click suppresses it for the same reason).
+            // The mounted input swallows its own caret clicks.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    this.focus_formula_bar(window, cx);
+                }),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(address((
+                        sheet.start.0 + r as u32,
+                        sheet.start.1 + c as u32,
+                    ))),
+            )
+            .child(slot)
     }
 
     fn render_sheet_row(&self, rel_row: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2724,12 +2887,24 @@ impl SheetView {
                 cell_el = cell_el.bg(tint);
             }
             // Host the single focused input in the source cell's normal
-            // paint layer so zoom, resizing and pinned columns apply to it.
-            if self.edit_target == Some((source_row, j)) {
+            // paint layer so zoom, resizing and pinned columns apply to it
+            // — but only while the session hosts in-cell (#419); a
+            // formula-bar-hosted session mirrors its draft here instead.
+            let overlay = self.edit_target == Some((source_row, j));
+            if overlay
+                && self
+                    .cell_edit
+                    .as_ref()
+                    .is_none_or(|s| s.host() == omni_core::sheet_edit::EditHost::Cell)
+            {
                 cell_el = cell_el
                     .p_0()
                     .bg(cx.theme().background)
                     .child(self.cell_editor(cx));
+            } else if overlay {
+                if let Some(session) = &self.cell_edit {
+                    cell_el = cell_el.child(session.draft().to_owned());
+                }
             } else if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
@@ -3373,6 +3548,14 @@ impl SheetView {
         let Some(sheet) = self.loaded.as_ref() else {
             return div().children(self.save_status.clone()).into_any_element();
         };
+        // Built before the `button` helper captures `cx` (#419).
+        let formula_bar = if self.editing {
+            self.edit_target
+                .or_else(|| self.selected_source())
+                .map(|(r, c)| self.formula_bar(r, c, sheet, cx).into_any_element())
+        } else {
+            None
+        };
         let button = |id: &'static str, label: String, action: A| {
             Button::new(id)
                 .xsmall()
@@ -3499,6 +3682,11 @@ impl SheetView {
                     .child(button("sheet-redo", "Redo".into(), A::Redo))
                     .child(button("sheet-paste", "Paste TSV…".into(), A::Paste)),
             );
+            // The formula bar (#419): cell reference plus the shared
+            // session's second host, whenever the sheet has a target cell.
+            if let Some(bar) = formula_bar {
+                surface = surface.child(bar);
+            }
             if !self.paste.is_empty() {
                 surface = surface.child(
                     bar("sheet-paste-confirm")
@@ -3819,6 +4007,12 @@ impl SheetView {
         self.selected_source()
     }
 
+    /// The raw selection head, so tests can observe a cleared selection
+    /// (`selected_source` falls back to the first cell when it is `None`).
+    pub(crate) fn selection_head_for_test(&self) -> Option<CellRef> {
+        self.selection.map(|(_, head)| head)
+    }
+
     pub(crate) fn cell_value_for_test(&self, r: usize, c: usize) -> String {
         let sheet = self.loaded.as_ref().expect("sheet loaded");
         sheet.value(&self.edits, self.sheet, r, c).to_owned()
@@ -3831,6 +4025,11 @@ impl SheetView {
     ) -> Option<((usize, usize, usize), String)> {
         let target = self.cell_edit.as_ref()?.target();
         Some((target, self.edit_input.read(cx).value().to_string()))
+    }
+
+    /// Which surface hosts the open session, for the #419 swap tests.
+    pub(crate) fn cell_edit_host_for_test(&self) -> Option<omni_core::sheet_edit::EditHost> {
+        self.cell_edit.as_ref().map(|session| session.host())
     }
 
     pub(crate) fn editor_focus_for_test(&self, cx: &App) -> gpui::FocusHandle {

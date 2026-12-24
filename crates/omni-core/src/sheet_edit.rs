@@ -1066,10 +1066,24 @@ pub fn go_to_target(
     Some((visual, col))
 }
 
+/// Which surface hosts the shared edit session (#419). Host is session
+/// state, not a separate edit: swapping re-hosts the same draft, so the
+/// per-target input entity — and with it the per-cell text undo — never
+/// restarts mid-edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditHost {
+    /// The in-cell overlay input.
+    Cell,
+    /// The formula-bar slot in the edit bar.
+    FormulaBar,
+}
+
 /// One in-flight inline cell edit (#417). The GPUI host owns the focused
 /// input; this session owns the decision: what the keystroke seeded, what
 /// commit writes back through `SheetEdits::set_cell` (the only write path),
-/// and what a cancel restores.
+/// and what a cancel restores. The formula bar and the cell overlay are two
+/// hosts of one session (#419): [`CellEditSession::rehost`] swaps between
+/// them, and a commit from either host is indistinguishable in `SheetEdits`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellEditSession {
     sheet: usize,
@@ -1077,6 +1091,7 @@ pub struct CellEditSession {
     col: usize,
     original: String,
     draft: String,
+    host: EditHost,
 }
 
 /// Where the selection goes after a commit lands.
@@ -1089,7 +1104,9 @@ pub enum CommitMove {
 }
 
 impl CellEditSession {
-    /// Type-to-edit start: the keystroke replaces the cell content.
+    /// Type-to-edit start: the keystroke replaces the cell content. The
+    /// session opens in the cell overlay; [`CellEditSession::rehost`]
+    /// moves it to the formula bar.
     pub fn seeded(sheet: usize, row: usize, col: usize, current: &str, seed: char) -> Self {
         Self {
             sheet,
@@ -1097,6 +1114,7 @@ impl CellEditSession {
             col,
             original: current.to_owned(),
             draft: seed.to_string(),
+            host: EditHost::Cell,
         }
     }
 
@@ -1108,6 +1126,7 @@ impl CellEditSession {
             col,
             original: current.to_owned(),
             draft: current.to_owned(),
+            host: EditHost::Cell,
         }
     }
 
@@ -1115,6 +1134,19 @@ impl CellEditSession {
     /// per-target input bookkeeping.
     pub fn target(&self) -> (usize, usize, usize) {
         (self.sheet, self.row, self.col)
+    }
+
+    /// Which surface currently hosts the edit (#419).
+    pub fn host(&self) -> EditHost {
+        self.host
+    }
+
+    /// Swap the hosting surface (#419): the draft, the original and the
+    /// target all stay exactly as they are — the single per-target input
+    /// entity simply re-hosts, which is what keeps text undo from
+    /// restarting (fresh inputs are reserved for new cells only).
+    pub fn rehost(&mut self, host: EditHost) {
+        self.host = host;
     }
 
     pub fn draft(&self) -> &str {
@@ -1214,6 +1246,65 @@ mod tests {
         assert_eq!(edits.cell_value(0, 2, 1, "old"), "keep!");
         edits.undo();
         assert_eq!(edits.cell_value(0, 2, 1, "old"), "keep");
+    }
+
+    #[test]
+    fn host_swap_preserves_the_draft_target_and_original() {
+        let mut session = CellEditSession::seeded(1, 2, 3, "42", 'x');
+        assert_eq!(session.host(), EditHost::Cell);
+        session.set_draft("xy".into());
+        session.rehost(EditHost::FormulaBar);
+        assert_eq!(session.host(), EditHost::FormulaBar);
+        assert_eq!(
+            session.draft(),
+            "xy",
+            "the swap re-hosts the draft, it does not restart it"
+        );
+        assert_eq!(
+            session.original(),
+            "42",
+            "cancel still restores the pre-edit value after a swap"
+        );
+        assert_eq!(
+            session.target(),
+            (1, 2, 3),
+            "the swap never moves the target"
+        );
+        session.rehost(EditHost::Cell);
+        assert_eq!(session.host(), EditHost::Cell);
+        assert_eq!(session.draft(), "xy");
+    }
+
+    #[test]
+    fn commit_from_either_host_is_indistinguishable_in_sheet_edits() {
+        let run = |host: EditHost| {
+            let mut edits = SheetEdits::new();
+            let mut session = CellEditSession::seeded(0, 1, 1, "old", 'n');
+            session.set_draft("new".into());
+            session.rehost(host);
+            let (sheet, row, col, value) = session.commit();
+            let changed = edits.set_cell(sheet, row, col, "old", value);
+            let undone = matches!(
+                edits.undo(),
+                Some(EditOutcome::Cell {
+                    coord: CellCoord { row: 1, col: 1 },
+                    previous,
+                    ..
+                }) if previous == "old"
+            );
+            (
+                changed,
+                edits.cell_value(0, 1, 1, "old").to_owned(),
+                edits.revision(),
+                edits.undo_step_count(),
+                undone,
+            )
+        };
+        assert_eq!(
+            run(EditHost::Cell),
+            run(EditHost::FormulaBar),
+            "value, revision, undo entry and redo state must not depend on the host"
+        );
     }
 
     #[test]
