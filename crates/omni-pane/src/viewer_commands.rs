@@ -598,6 +598,17 @@ pub(crate) enum Model3dCommand {
     Shaded,
     Wireframe,
     ZoomBy(f64),
+    /// #457: open or close the bounded text source view beside the live
+    /// render (UTF-8 text 3D formats only; gated per tab in
+    /// `command_applies` and per file at toggle time).
+    ToggleSourceSplit,
+    /// #457: export the current viewport render as a never-overwrite
+    /// sibling PNG. Runs in the shell against the view's latest frame.
+    ExportSnapshotPng,
+    /// #457: hand the asset to the system's spatial preview when the host
+    /// macOS environment reports Vision Pro availability (gated in
+    /// `command_applies`).
+    PreviewOnVisionPro,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.

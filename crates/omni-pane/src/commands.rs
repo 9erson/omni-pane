@@ -2282,6 +2282,55 @@ impl Workspace {
                 ) {
                     return;
                 }
+                // #457 Model3d shell-level verbs: snapshot export runs
+                // against the view's on-screen frame through the shared
+                // never-overwrite PNG writer; the Vision Pro handoff opens
+                // the asset with the system's spatial-capable handler.
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let Some(rgba) = view.read(cx).snapshot_frame() else {
+                        self.report_toast("Snapshot unavailable · no rendered frame yet", cx);
+                        return;
+                    };
+                    let path = view.read(cx).watch_path().to_owned();
+                    let out = omni_core::model3d::snapshot_export_path(&path);
+                    let directory = path
+                        .parent()
+                        .unwrap_or(std::path::Path::new(""))
+                        .to_path_buf();
+                    return self.spawn_transform(
+                        "Export 3D snapshot".into(),
+                        directory,
+                        w,
+                        cx,
+                        move || {
+                            omni_core::media_transforms::write_png_exclusive(
+                                (*rgba).clone(),
+                                &out,
+                            )?;
+                            Ok(format!("Wrote {}", out.display()))
+                        },
+                    );
+                }
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::PreviewOnVisionPro,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let path = view.read(cx).watch_path().to_owned();
+                    let opened = crate::model3d::vision_handoff_open(&path);
+                    self.report_toast(crate::model3d::vision_handoff_message(opened), cx);
+                    return;
+                }
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }

@@ -1299,9 +1299,29 @@ fn existing_ext(file_name: &str) -> &str {
         .unwrap_or("")
 }
 
+/// Write a text copy beside `source` (`{stem}-edited.{ext}`, with numeric
+/// collision avoidance and exclusive create) so the original file is never
+/// overwritten. Shared by the SVG (#379) and 3D (#457) source splits.
+pub fn write_text_copy_exclusive(source: &Path, text: &str) -> Result<PathBuf, String> {
+    let file_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = existing_ext(file_name);
+    let parent = source.parent().unwrap_or(Path::new(""));
+    let output = avoid_collision(parent, format!("{stem}-edited.{ext}"), source);
+    let mut file = open_output_exclusive(&output)?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(output)
+}
+
 /// Return `parent/first` if free, else `first-1`, `first-2`, ... skipping
 /// occupied paths and the source path itself.
-fn avoid_collision(parent: &Path, first: String, source: &Path) -> PathBuf {
+pub(crate) fn avoid_collision(parent: &Path, first: String, source: &Path) -> PathBuf {
     let mut candidate = parent.join(&first);
     if candidate != source && !candidate.exists() {
         return candidate;
@@ -2378,6 +2398,23 @@ mod resize_tests {
         assert_eq!(aspect_locked((4000, 3000), 800, true), 600);
         assert_eq!(aspect_locked((4000, 3000), 600, false), 800);
         assert_eq!(aspect_locked((1000, 1), 2, true), 1);
+    }
+
+    #[test]
+    fn text_copy_writes_a_never_overwriting_sibling_with_the_same_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("scene.obj");
+        std::fs::write(&source, b"v 0 0 0\n").unwrap();
+        let first = write_text_copy_exclusive(&source, "draft one\n").unwrap();
+        assert_eq!(first, dir.path().join("scene-edited.obj"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "draft one\n");
+        let second = write_text_copy_exclusive(&source, "draft two\n").unwrap();
+        assert_eq!(second, dir.path().join("scene-edited-1.obj"));
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "v 0 0 0\n",
+            "the original file must stay byte-identical"
+        );
     }
 }
 

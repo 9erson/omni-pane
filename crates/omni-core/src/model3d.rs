@@ -4,7 +4,8 @@ pub use viewport::Camera;
 mod mesh;
 pub use mesh::{MESH_LIMIT, Mesh};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -96,6 +97,91 @@ pub fn detect(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
 /// Never follow references or inflate members. Large files can still supply
 /// header facts, but a partial scan must not masquerade as a complete count.
 pub const READ_LIMIT: u64 = 512 * 1024;
+
+/// Size cap for the #457 source split, mirroring the SVG split limit: a
+/// bounded editor beside the render, never an unbounded text load.
+pub const SOURCE_SPLIT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether the inspected format is a UTF-8 text encoding that admits the
+/// #457 source split (`usda`, `gltf`, `obj`, `mtlx`, ASCII `stl`/`ply`).
+pub fn source_split_format(format: &str) -> bool {
+    matches!(
+        format,
+        "USDA" | "glTF" | "OBJ" | "MaterialX" | "PLY (ASCII)" | "STL (ASCII)"
+    )
+}
+
+/// Why the source split cannot open this asset, or `None` to open it. The
+/// verdict is pure: the caller supplies the on-disk size and the inspected
+/// format (`None` when the asset did not classify as a text encoding).
+pub fn source_split_reason(size: u64, format: Option<&str>) -> Option<String> {
+    let Some(format) = format else {
+        return Some("Source view unavailable: the file is not a UTF-8 text 3D format".into());
+    };
+    if !source_split_format(format) {
+        return Some(format!(
+            "Source view unavailable: {format} is a binary encoding; the source split only opens UTF-8 text 3D formats"
+        ));
+    }
+    if size > SOURCE_SPLIT_MAX_BYTES {
+        return Some(format!(
+            "Source view unavailable: file is {size} bytes, above the {} MiB source-split limit",
+            SOURCE_SPLIT_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    None
+}
+
+/// Apply-time gate for the `Toggle 3D Source Split` row: known-text formats
+/// by extension; STL/PLY are probed by their magic head so binary encodings
+/// gate off before the row dispatches.
+pub fn source_split_applies(path: &Path) -> bool {
+    let mut head = [0u8; 512];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let read = file.read(&mut head).unwrap_or(0);
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("usda" | "gltf" | "obj" | "mtlx") => true,
+        Some("stl" | "ply") => {
+            matches!(
+                detect(path, Some(&head[..read])),
+                Some("STL (ASCII)" | "PLY (ASCII)")
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Never-overwrite sibling PNG path for the #457 viewport snapshot export:
+/// `scene.obj` exports to `scene-snapshot.png`, rotating to
+/// `scene-snapshot-1.png` and so on when names are occupied.
+pub fn snapshot_export_path(source: &Path) -> PathBuf {
+    let file_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let parent = source.parent().unwrap_or(Path::new(""));
+    crate::media_transforms::avoid_collision(parent, format!("{stem}-snapshot.png"), source)
+}
+
+/// Whether the host macOS environment reports Apple Vision Pro spatial
+/// preview availability. macOS exposes no direct query for the capability,
+/// so the gate keys on the OS version that introduced the system handoff
+/// (macOS 15's "Preview on Apple Vision Pro"); callers pass the host's
+/// major version (0 elsewhere), and nothing here dispatches by itself.
+pub fn vision_handoff_available(macos_major: u32) -> bool {
+    macos_major >= 15
+}
 
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
 pub struct Metadata {
@@ -634,6 +720,136 @@ mod tests {
                 "{ext}"
             );
         }
+    }
+
+    #[test]
+    fn source_split_gate_admits_only_utf8_text_formats_under_the_size_cap() {
+        for format in [
+            "USDA",
+            "glTF",
+            "OBJ",
+            "MaterialX",
+            "PLY (ASCII)",
+            "STL (ASCII)",
+        ] {
+            assert!(source_split_format(format), "{format} must admit the split");
+            assert_eq!(source_split_reason(1024, Some(format)), None, "{format}");
+        }
+        for format in [
+            "STL (binary)",
+            "PLY (binary)",
+            "GLB",
+            "USDC",
+            "USDZ",
+            "Alembic",
+            "OpenVDB",
+            "USD",
+        ] {
+            assert!(
+                !source_split_format(format),
+                "{format} must refuse the split"
+            );
+            let reason = source_split_reason(1024, Some(format)).expect("binary reason");
+            assert!(
+                reason.contains("binary") || reason.contains("text"),
+                "{reason}"
+            );
+        }
+        let reason =
+            source_split_reason(SOURCE_SPLIT_MAX_BYTES + 1, Some("OBJ")).expect("oversized reason");
+        assert!(reason.contains("source-split limit"), "{reason}");
+        assert_eq!(
+            source_split_reason(SOURCE_SPLIT_MAX_BYTES, Some("OBJ")),
+            None,
+            "exactly at the cap still opens"
+        );
+        let reason = source_split_reason(1024, None).expect("unknown-format reason");
+        assert!(reason.contains("text"), "{reason}");
+    }
+
+    #[test]
+    fn source_split_applies_follows_the_text_encoding_on_disk() {
+        let dir = std::env::temp_dir().join(format!("omni-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        assert!(source_split_applies(&write(
+            "scene.usda",
+            b"#usda 1.0\n(\n)\n"
+        )));
+        assert!(source_split_applies(&write(
+            "scene.gltf",
+            br#"{"asset":{"version":"2.0"}}"#
+        )));
+        assert!(source_split_applies(&write(
+            "cube.obj",
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+        )));
+        assert!(source_split_applies(&write(
+            "shader.mtlx",
+            b"<materialx version=\"1.38\"></materialx>"
+        )));
+        assert!(source_split_applies(&write(
+            "mesh.ply",
+            b"ply\nformat ascii 1.0\nelement face 0\nend_header\n"
+        )));
+        assert!(source_split_applies(&write(
+            "part.stl",
+            b"solid part\nfacet normal 0 0 1\nendsolid part\n"
+        )));
+        // Binary encodings gate off: the split must never open them.
+        assert!(!source_split_applies(&write(
+            "mesh.ply",
+            b"ply\nformat binary_little_endian 1.0\n"
+        )));
+        let mut binary_stl = vec![0u8; 84];
+        binary_stl[80..84].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!source_split_applies(&write("part.stl", &binary_stl)));
+        assert!(!source_split_applies(&write(
+            "scene.glb",
+            b"glTF\x02\0\0\0"
+        )));
+        assert!(!source_split_applies(&write("scene.usdz", b"PK\x03\x04")));
+        assert!(!source_split_applies(&dir.join("missing.obj")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_export_path_picks_a_free_numbered_sibling() {
+        let dir = std::env::temp_dir().join(format!("omni-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("scene.obj");
+        std::fs::write(&source, b"v 0 0 0\n").unwrap();
+        assert_eq!(
+            snapshot_export_path(&source),
+            dir.join("scene-snapshot.png"),
+            "first snapshot takes the plain sibling name"
+        );
+        std::fs::write(dir.join("scene-snapshot.png"), b"x").unwrap();
+        assert_eq!(
+            snapshot_export_path(&source),
+            dir.join("scene-snapshot-1.png"),
+            "occupied names rotate to numbered siblings"
+        );
+        std::fs::write(dir.join("scene-snapshot-1.png"), b"x").unwrap();
+        assert_eq!(
+            snapshot_export_path(&source),
+            dir.join("scene-snapshot-2.png")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vision_handoff_gate_follows_the_reporting_os() {
+        // macOS 15 introduced the system's "Preview on Apple Vision Pro"
+        // handoff; earlier systems never report the capability.
+        assert!(!vision_handoff_available(14));
+        assert!(!vision_handoff_available(10));
+        assert!(vision_handoff_available(15));
+        assert!(vision_handoff_available(26));
     }
 
     #[test]

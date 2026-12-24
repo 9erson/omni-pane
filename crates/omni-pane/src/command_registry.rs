@@ -1780,6 +1780,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Model3d),
     ),
     spec(
+        "Toggle 3D Source Split",
+        model3d(Model3dCommand::ToggleSourceSplit),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Export Snapshot as PNG",
+        model3d(Model3dCommand::ExportSnapshotPng),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "Preview on Apple Vision Pro",
+        model3d(Model3dCommand::PreviewOnVisionPro),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
         "Previous Chapter",
         epub(EpubCommand::PreviousChapter),
         CommandScope::Viewer(ViewerKind::Epub),
@@ -2685,6 +2700,23 @@ pub(crate) fn command_applies(
                 return false;
             };
             return omni_core::viewer::detect_image_format(path) == Some("SVG");
+        }
+        if let crate::viewer_commands::ViewerCommand::Model3d(model_cmd) = viewer {
+            return match model_cmd {
+                // #457: the source split admits only UTF-8 text 3D formats,
+                // judged from the tab's own file (extension, plus a magic
+                // head probe for ASCII-vs-binary STL/PLY).
+                Model3dCommand::ToggleSourceSplit => tab
+                    .and_then(Tab::viewer)
+                    .is_some_and(|(_, path)| omni_core::model3d::source_split_applies(path)),
+                // #457: the spatial handoff exists only when the host macOS
+                // reports Vision Pro preview availability.
+                Model3dCommand::PreviewOnVisionPro => omni_core::model3d::vision_handoff_available(
+                    crate::model3d::macos_major_version(),
+                ),
+                Model3dCommand::ExportSnapshotPng => true,
+                _ => true,
+            };
         }
         return true;
     }
