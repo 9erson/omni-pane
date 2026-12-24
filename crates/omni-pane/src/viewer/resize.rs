@@ -6,8 +6,8 @@ use super::ImageView;
 use crate::commands::Command;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    Subscription, Window, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -88,6 +88,12 @@ impl ImageView {
             _subscriptions: subscriptions,
         });
         cx.notify();
+    }
+
+    /// The field that takes the keyboard while the dialog is open.
+    pub(super) fn resize_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let dialog = self.resize_dialog.as_ref()?;
+        Some(dialog.width.read(cx).focus_handle(cx))
     }
 
     pub(super) fn close_resize_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -599,3 +599,27 @@ fn slideshow_needs_a_second_image(cx: &mut TestAppContext) {
     let view = h.view(cx);
     assert!(!cx.update(|cx| view.read(cx).slideshow_running()));
 }
+
+#[gpui::test]
+fn resize_dialog_opened_from_the_palette_takes_typing(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-keys", "a.png", folder);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                let resize = ViewerCommand::Image(ImageViewCommand::OpenResize);
+                workspace.run_palette_command(Command::Viewer(resize), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.keys(cx, "cmd-a 2 0");
+    let view = h.view(cx);
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    // The aspect lock follows the typed width.
+    assert_eq!((fields.0.as_str(), fields.1.as_str()), ("20", "15"));
+    h.keys(cx, "enter");
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a-resized-20x15.png")).unwrap(),
+        (20, 15)
+    );
+}

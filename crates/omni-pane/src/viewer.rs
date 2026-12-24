@@ -2375,7 +2375,13 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
-        Some(gpui::Focusable::focus_handle(self, cx))
+        // An open dialog keeps the keyboard, so the shell handing focus back
+        // (as the palette does after a command) lands in its first field.
+        let view = self.read(cx);
+        Some(
+            view.resize_focus(cx)
+                .unwrap_or_else(|| view.shell.focus.clone()),
+        )
     }
 
     fn element(&self) -> gpui::AnyElement {
