@@ -328,6 +328,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CopyName,
         CommandScope::ExplorerSelection,
     ),
+    spec("Copy", Command::CopyFiles, CommandScope::ExplorerSelection),
+    spec("Cut", Command::CutFiles, CommandScope::ExplorerSelection),
+    spec(
+        "Terminal Here",
+        Command::TerminalHere,
+        CommandScope::ExplorerSelection,
+    ),
     spec(
         "Delete File",
         Command::DeleteFile,
@@ -3046,6 +3053,9 @@ mod palette_parity_tests {
             ("Rename…", Command::RenameFile),
             ("Move to Folder…", Command::MoveToFolder),
             ("Copy Name", Command::CopyName),
+            ("Copy", Command::CopyFiles),
+            ("Cut", Command::CutFiles),
+            ("Terminal Here", Command::TerminalHere),
         ] {
             assert_eq!(palette_label(&command), Some(label));
             assert!(applies(&command, true.into()));

@@ -221,7 +221,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "c",
         "Copy",
-        Some(TableCommand::Private(FilesCommand::Copy)),
+        Some(TableCommand::Unified(Command::CopyFiles)),
         true,
     ),
     // Copy Path is dispatched by the workspace ⌘⌥C global action, not
@@ -240,7 +240,7 @@ pub(crate) const EXPLORER_SHORTCUTS: &[ExplorerShortcut] = &[
         false,
         "x",
         "Cut",
-        Some(TableCommand::Private(FilesCommand::Cut)),
+        Some(TableCommand::Unified(Command::CutFiles)),
         true,
     ),
     // Duplicate (⌘D) is dispatched through the workspace unified registry
@@ -1072,7 +1072,7 @@ mod tests {
         );
         assert_eq!(
             lookup_explorer_shortcut(true, false, false, "c").and_then(|entry| entry.files_command),
-            Some(TableCommand::Private(FilesCommand::Copy))
+            Some(TableCommand::Unified(Command::CopyFiles))
         );
         // Selection-required entries carry the flag; navigation commands do not.
         let copy = lookup_explorer_shortcut(true, false, false, "c").unwrap();

@@ -226,10 +226,7 @@ pub(crate) enum TableCommand {
 pub(crate) enum Command {
     Location,
     Duplicate,
-    Copy,
-    Cut,
     Undo,
-    Terminal,
     Pin,
     Remove,
     Open,

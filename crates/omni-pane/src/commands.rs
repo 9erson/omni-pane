@@ -102,6 +102,9 @@ pub(super) enum Command {
     QuickLook,
     RenameFile,
     MoveToFolder,
+    CopyFiles,
+    CutFiles,
+    TerminalHere,
     /// Unified Duplicate (⌘D): duplicate the Explorer/directory-tab selection
     /// with copy-style naming through the shared Files operation runner.
     /// Dispatched from shortcuts, palette and the Explorer row menu.
@@ -705,6 +708,8 @@ fn explorer_table_action(command: &Command) -> Option<&'static str> {
         Command::PasteFiles => Some("Paste"),
         Command::QuickLook => Some("Quick Look"),
         Command::RenameFile => Some("Rename"),
+        Command::CopyFiles => Some("Copy"),
+        Command::CutFiles => Some("Cut"),
         _ => None,
     }
 }
@@ -1355,7 +1360,12 @@ impl Workspace {
                     files.run_verb(cmd, folder, w, cx)
                 });
             }
-            Command::QuickLook | Command::RenameFile | Command::MoveToFolder => {
+            Command::QuickLook
+            | Command::RenameFile
+            | Command::MoveToFolder
+            | Command::CopyFiles
+            | Command::CutFiles
+            | Command::TerminalHere => {
                 let Some(files) = self.selection_files(w, cx) else {
                     return;
                 };

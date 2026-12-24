@@ -263,7 +263,6 @@ impl Files {
             _ => {}
         }
         self.error = None;
-        let folder = containing(&p);
         // #275, #277: the Focus Location shortcut opens the unified in-place
         // path bar everywhere — directory tabs and the Explorer sidebar.
         if cmd == Location {
@@ -285,18 +284,6 @@ impl Files {
                         cx.emit(FileEvent::Open(p, false))
                     }
                 }
-            }
-            Terminal => cx.emit(FileEvent::Terminal(folder)),
-            // #333: the internal clipboard holds the whole multi-selection
-            // (visual order) when the command targets a selected row, else
-            // the single row — ⌘C/⌘X transfer the entire selection.
-            Copy | Cut => {
-                let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
-                    self.selected_paths()
-                } else {
-                    vec![p]
-                };
-                CLIP.with_borrow_mut(|c| *c = Some((paths, cmd == Cut)));
             }
             Duplicate => {
                 let multi = self.selection.contains(&p) && self.selection.len() > 1;
@@ -469,6 +456,18 @@ impl Files {
             Verb::RenameFile => self.begin_edit(EditKind::Rename, p, w, cx),
             Verb::MoveToFolder => self.begin_edit(EditKind::Move, p, w, cx),
             Verb::QuickLook => quick_look(p, cx),
+            // #333: the internal clipboard holds the whole multi-selection
+            // (visual order) when the command targets a selected row, else
+            // the single row.
+            Verb::CopyFiles | Verb::CutFiles => {
+                let paths = if self.selection.contains(&p) && self.selection.len() > 1 {
+                    self.selected_paths()
+                } else {
+                    vec![p]
+                };
+                CLIP.with_borrow_mut(|c| *c = Some((paths, cmd == Verb::CutFiles)));
+            }
+            Verb::TerminalHere => cx.emit(FileEvent::Terminal(containing(&p))),
             Verb::PasteFiles => {
                 let folder = containing(&p);
                 if let Some((from, cut)) = CLIP.with_borrow(Clone::clone) {
@@ -831,8 +830,14 @@ impl Files {
                     "Move to Folder…",
                     TableCommand::Unified(crate::commands::Command::MoveToFolder),
                 ),
-                ("Copy", TableCommand::Private(Copy)),
-                ("Cut", TableCommand::Private(Cut)),
+                (
+                    "Copy",
+                    TableCommand::Unified(crate::commands::Command::CopyFiles),
+                ),
+                (
+                    "Cut",
+                    TableCommand::Unified(crate::commands::Command::CutFiles),
+                ),
             ]);
         }
         if CLIP.with_borrow(|c| c.is_some()) {
@@ -841,7 +846,10 @@ impl Files {
                 TableCommand::Unified(crate::commands::Command::PasteFiles),
             ))
         }
-        items.extend([("Terminal Here", TableCommand::Private(Terminal))]);
+        items.extend([(
+            "Terminal Here",
+            TableCommand::Unified(crate::commands::Command::TerminalHere),
+        )]);
         let has_undo = !self.undo.is_empty();
         if has_undo {
             items.push(("Undo", TableCommand::Private(Undo)))
@@ -1909,6 +1917,9 @@ impl Files {
             Verb::RenameFile => ExplorerMenuAction::Rename,
             Verb::MoveToFolder => ExplorerMenuAction::MoveToFolder,
             Verb::QuickLook => ExplorerMenuAction::QuickLook,
+            Verb::CopyFiles => ExplorerMenuAction::Copy,
+            Verb::CutFiles => ExplorerMenuAction::Cut,
+            Verb::TerminalHere => ExplorerMenuAction::TerminalHere,
             _ => return true,
         };
         build_explorer_menu_multi(
@@ -2211,12 +2222,18 @@ impl Files {
             ExplorerMenuAction::MoveToFolder => {
                 self.run_verb(crate::commands::Command::MoveToFolder, p.to_owned(), w, cx)
             }
-            ExplorerMenuAction::Copy => self.command(Copy, p.to_owned(), w, cx),
-            ExplorerMenuAction::Cut => self.command(Cut, p.to_owned(), w, cx),
+            ExplorerMenuAction::Copy => {
+                self.run_verb(crate::commands::Command::CopyFiles, p.to_owned(), w, cx)
+            }
+            ExplorerMenuAction::Cut => {
+                self.run_verb(crate::commands::Command::CutFiles, p.to_owned(), w, cx)
+            }
             ExplorerMenuAction::Paste => {
                 self.run_verb(crate::commands::Command::PasteFiles, p.to_owned(), w, cx)
             }
-            ExplorerMenuAction::TerminalHere => self.command(Terminal, p.to_owned(), w, cx),
+            ExplorerMenuAction::TerminalHere => {
+                self.run_verb(crate::commands::Command::TerminalHere, p.to_owned(), w, cx)
+            }
             ExplorerMenuAction::Undo => self.command(Undo, p.to_owned(), w, cx),
             ExplorerMenuAction::GetInfo => {
                 // #309: unified Get Info routes through the workspace

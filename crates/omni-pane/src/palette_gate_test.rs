@@ -315,7 +315,7 @@ fn palette_paste_transfers_into_the_focused_directory(cx: &mut TestAppContext) {
     f.window
         .update(cx, |_, window, cx| {
             dir.update(cx, |files, cx| {
-                files.command_for_test(files::Command::Copy, source.clone(), window, cx)
+                files.run_verb(Command::CopyFiles, source.clone(), window, cx)
             });
         })
         .unwrap();
@@ -374,4 +374,33 @@ fn rows_follow_the_context_menus_enablement(cx: &mut TestAppContext) {
         !has_row(&labels, "Rename…") && !has_row(&labels, "Quick Look"),
         "single-item verbs hide on a multi-selection: {labels:?}"
     );
+}
+
+#[gpui::test]
+fn palette_copy_cut_and_terminal_here_use_the_selection(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let dir = focus_directory(&f, cx);
+    for (command, cut) in [(Command::CopyFiles, false), (Command::CutFiles, true)] {
+        focus_directory(&f, cx);
+        select(&f, &dir, &[f.a.clone(), f.b.clone()], cx);
+        run_from_palette(&f, command, cx);
+        assert_eq!(
+            files::clipboard_for_test(),
+            Some((vec![f.a.clone(), f.b.clone()], cut))
+        );
+    }
+
+    focus_directory(&f, cx);
+    select(&f, &dir, std::slice::from_ref(&f.a), cx);
+    run_from_palette(&f, Command::TerminalHere, cx);
+    cx.update(|cx| {
+        let ws = f.workspace.read(cx);
+        assert!(
+            matches!(
+                &ws.state.tabs()[&ws.state.current()].resource,
+                omni_core::Resource::Terminal(folder) if *folder == f.root
+            ),
+            "a terminal rooted at the selection's folder is active"
+        );
+    });
 }
