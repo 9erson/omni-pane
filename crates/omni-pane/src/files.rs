@@ -1620,7 +1620,8 @@ impl Files {
         }
     }
     pub(super) fn navigate(&mut self, p: PathBuf, cx: &mut Context<Self>) {
-        if !p.is_dir() {
+        // An LPDF bundle with a PDF opens as a document, not a folder (#435).
+        if !p.is_dir() || omni_core::bundles::resolve_lpdf_bundle(&p).is_some() {
             cx.emit(FileEvent::Open(p, false));
             return;
         }

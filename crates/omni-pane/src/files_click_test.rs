@@ -634,3 +634,18 @@ fn star_toggle_updates_favorites_without_selecting_or_navigating(cx: &mut TestAp
     );
     assert_eq!(rec.borrow().opens, vec![]);
 }
+
+#[gpui::test]
+fn activating_an_lpdf_bundle_opens_it_instead_of_browsing(cx: &mut TestAppContext) {
+    let root = temp_tree("lpdf");
+    let bundle = root.join("Manual.lpdf");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("Manual.pdf"), b"%PDF-1.7\n").unwrap();
+    let recorder: Rc<RefCell<Recorder>> = Rc::default();
+    let (_window, files) = files_window(recorder.clone(), vec![], Some(root.clone()), cx);
+    cx.update(|cx| files.update(cx, |files, cx| files.navigate(bundle.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(recorder.borrow().open_count(&bundle, false), 1);
+    assert_eq!(directory(&files, cx), Some(root.clone()));
+    std::fs::remove_dir_all(root).unwrap();
+}
