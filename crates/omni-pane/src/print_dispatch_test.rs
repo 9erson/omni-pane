@@ -277,7 +277,7 @@ fn dispatching_print_on_an_image_tab_runs_the_pipeline(cx: &mut TestAppContext) 
                 .any(|toast| toast.text.starts_with("Cannot print")),
         );
     });
-    std::fs::remove_dir_all(&harness.dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -306,5 +306,5 @@ fn the_disabled_menu_action_has_no_handler(cx: &mut TestAppContext) {
         assert!(cx.is_action_available(&*live));
         assert!(!cx.is_action_available(&*disabled));
     });
-    std::fs::remove_dir_all(&harness.dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
