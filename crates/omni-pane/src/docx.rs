@@ -10,7 +10,7 @@ use gpui::{
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Disableable, Sizable,
     button::Button,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
@@ -2705,6 +2705,9 @@ impl DocxView {
         use crate::commands::Command;
         use crate::viewer_commands::ViewerCommand;
         let run = self.shell.workspace_run.clone();
+        // #405: on copy-only documents the row renders disabled with the
+        // copy-only explanation that the status area already carries.
+        let disabled = self.formatting_controls_disabled();
         let button = |id: &'static str, label: &'static str, command: DocCommand| {
             let run = run.clone();
             let command = Command::Viewer(ViewerCommand::Doc(command));
@@ -2712,6 +2715,7 @@ impl DocxView {
             Button::new(id)
                 .label(label)
                 .small()
+                .disabled(disabled)
                 .tooltip(crate::commands::tooltip_text(name, command, window))
                 .on_click(move |_, window, cx| {
                     if let Some(run) = &run {
@@ -2738,6 +2742,7 @@ impl DocxView {
                 Button::new(id)
                     .label(label)
                     .small()
+                    .disabled(disabled)
                     .dropdown_caret(true)
                     .dropdown_menu(move |menu, _, _| {
                         let mut menu = menu;
@@ -3217,7 +3222,8 @@ impl DocxView {
     }
 
     /// Whether an editing row has something to act on: only in Edit mode, and
-    /// structural rows only where the classifier admits the save.
+    /// structural, cell and formatting rows (#405) only where the classifier
+    /// admits the save.
     pub(crate) fn row_is_live(&self, command: &crate::commands::Command) -> bool {
         let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(command)) =
             command
@@ -3225,8 +3231,53 @@ impl DocxView {
             return true;
         };
         (self.editing || !command.needs_edit_mode())
-            && (self.saves_in_place() || !(command.is_structural() || command.is_cell()))
+            && (self.saves_in_place()
+                || !(command.is_structural() || command.is_cell() || command.is_formatting()))
             && (self.has_tables() || !command.is_cell())
+    }
+
+    /// Whether the shared #405 control row renders its buttons disabled: on
+    /// copy-only documents the formatting verbs cannot be kept by a save, so
+    /// the row stays visible but inert behind the copy-only explanation.
+    pub(crate) fn formatting_controls_disabled(&self) -> bool {
+        !self.saves_in_place()
+    }
+
+    /// The status-area lines shown above the document: the latest status
+    /// message, the edit-mode explanation and any document notices.
+    pub(crate) fn status_messages(&self, cx: &App) -> Vec<String> {
+        let mut messages = Vec::new();
+        if let Some(message) = &self.save_status {
+            messages.push(message.clone());
+        }
+        if self.editing
+            && let Some(refusal) = self.draft.refusal()
+        {
+            messages.push(format!("This edit cannot be saved: {refusal}"));
+        }
+        if let Some(doc) = &self.doc {
+            if self.editing {
+                // The CopyOnly label's "export a copy" guidance is a DOCX
+                // verb; ODT and RTF refusals point at the save-honesty reason.
+                match (self.format, doc.mode) {
+                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => messages
+                        .push("Save refused — this document has features that would drop.".into()),
+                    _ => messages.push(doc.mode.label().to_string()),
+                }
+                if self.format == DocFormat::Docx
+                    && let Some(refusal) = &doc.save_refusal
+                {
+                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
+                }
+            } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
+                messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
+            }
+            let notice = doc.notice();
+            if !notice.is_empty() {
+                messages.push(notice);
+            }
+        }
+        messages
     }
 
     /// The editor's focus while editing: where ⌘Z and typing belong.
@@ -4278,37 +4329,7 @@ impl Render for DocxView {
                     .into_any_element()
             };
 
-        let mut messages = Vec::new();
-        if let Some(message) = &self.save_status {
-            messages.push(message.clone());
-        }
-        if self.editing
-            && let Some(refusal) = self.draft.refusal()
-        {
-            messages.push(format!("This edit cannot be saved: {refusal}"));
-        }
-        if let Some(doc) = &self.doc {
-            if self.editing {
-                // The CopyOnly label's "export a copy" guidance is a DOCX
-                // verb; ODT and RTF refusals point at the save-honesty reason.
-                match (self.format, doc.mode) {
-                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => messages
-                        .push("Save refused — this document has features that would drop.".into()),
-                    _ => messages.push(doc.mode.label().to_string()),
-                }
-                if self.format == DocFormat::Docx
-                    && let Some(refusal) = &doc.save_refusal
-                {
-                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
-                }
-            } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
-                messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
-            }
-            let notice = doc.notice();
-            if !notice.is_empty() {
-                messages.push(notice);
-            }
-        }
+        let messages = self.status_messages(cx);
         let mut body = div().size_full().flex().flex_col();
         if !messages.is_empty() {
             body = body.child(

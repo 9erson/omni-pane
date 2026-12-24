@@ -468,6 +468,25 @@ impl DocCommand {
         matches!(self, Self::NextCell | Self::PreviousCell | Self::ClearCell)
     }
 
+    /// Inline formatting and paragraph-style verbs (#405): they only change
+    /// the draft, so a copy-only document renders them disabled like the
+    /// structural ones — only an exported copy can keep their effect.
+    pub(crate) const fn is_formatting(self) -> bool {
+        matches!(
+            self,
+            Self::Bold
+                | Self::Italic
+                | Self::Underline
+                | Self::Strikethrough
+                | Self::CycleHeading
+                | Self::ToggleList
+                | Self::SetHeading(_)
+                | Self::ClearHeading
+                | Self::SetListKind(_)
+                | Self::ClearList
+        )
+    }
+
     /// Verbs that act on the draft and only exist in Edit mode.
     pub(crate) const fn needs_edit_mode(self) -> bool {
         match self {

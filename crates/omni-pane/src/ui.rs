@@ -2235,10 +2235,15 @@ impl Workspace {
                 .view_mode(self.preview_only(tab) || !edit_mode, md_state.split)
                 .markdown_controls(md_state);
         }
-        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab)
-            && view.read(cx).saves_in_place()
-        {
-            toolbar = toolbar.document_structure(view.read(cx).has_tables());
+        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab) {
+            let view = view.read(cx);
+            if view.saves_in_place() {
+                toolbar = toolbar.document_structure(view.has_tables());
+            } else {
+                // #405: a copy-only save would drop formatting, so its
+                // toolbar group hides with the structural verbs.
+                toolbar = toolbar.document_formatting(false);
+            }
         }
         if kind == ToolbarViewKind::Html {
             let (has_outline, open) = self.html_outline_state(tab);

@@ -983,13 +983,36 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
     let bytes = std::fs::read(&f.path).unwrap();
     f.run(cx, DocCommand::ToggleEdit);
     let rows = f.palette(cx);
-    assert!(rows.contains(&doc(DocCommand::Bold)));
     let toolbar = cx.update(|cx| {
         let workspace = f.workspace.read(cx);
         workspace
             .tab_toolbar_descriptor(workspace.state.current(), cx)
             .unwrap()
     });
+    // #405: formatting rows are gated like the structural ones — a
+    // copy-only save would drop them, so the palette and toolbar hide them.
+    for verb in [
+        DocCommand::Bold,
+        DocCommand::Italic,
+        DocCommand::Underline,
+        DocCommand::Strikethrough,
+        DocCommand::CycleHeading,
+        DocCommand::ToggleList,
+        DocCommand::SetHeading(1),
+        DocCommand::ClearHeading,
+        DocCommand::SetListKind(ListKind::Bullet),
+        DocCommand::ClearList,
+        DocCommand::AddParagraph,
+        DocCommand::RemoveParagraph,
+    ] {
+        assert!(!rows.contains(&doc(verb)));
+        assert!(
+            toolbar
+                .left_buttons()
+                .iter()
+                .all(|button| TabView::toolbar_command(button.action) != doc(verb))
+        );
+    }
     for verb in [DocCommand::AddParagraph, DocCommand::RemoveParagraph] {
         assert!(!rows.contains(&doc(verb)));
         assert!(
@@ -1010,6 +1033,63 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
     assert!(f.status(cx).contains("Save Simplified Copy"));
     assert!(f.dirty(cx), "the close prompt still protects the draft");
     assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+}
+
+#[gpui::test]
+fn copy_only_documents_disable_the_formatting_controls_with_the_explanation(
+    cx: &mut TestAppContext,
+) {
+    // Contrast first: a plain document keeps the controls live.
+    let plain = Fixture::editing(cx, "docx", &["text"]);
+    let view = plain.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).formatting_controls_disabled()));
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("complex.{format}"), |path| {
+            match path.extension().unwrap().to_str().unwrap() {
+                "odt" => crate::odt_edit::tests::build_odt(
+                    path,
+                    r#"<text:p>keep</text:p><draw:frame xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" svg:width="1cm" svg:height="1cm" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"><draw:text-box><text:p>framed</text:p></draw:text-box></draw:frame>"#,
+                ),
+                "rtf" => std::fs::write(path, br"{\rtf1 keep{\pict\wmetafile8 0102}}").unwrap(),
+                _ => {
+                    crate::docx_edit::tests::write_body(
+                        path,
+                        "<w:p><w:r><w:t>text</w:t></w:r><w:hyperlink/></w:p>",
+                        &[],
+                    );
+                }
+            }
+        });
+        f.run(cx, DocCommand::ToggleEdit);
+        let view = f.view(cx);
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(view.formatting_controls_disabled(), "{format}");
+            // #405: every formatting verb is gated like the structural ones.
+            for verb in [
+                DocCommand::Bold,
+                DocCommand::Italic,
+                DocCommand::Underline,
+                DocCommand::Strikethrough,
+                DocCommand::CycleHeading,
+                DocCommand::ToggleList,
+                DocCommand::SetHeading(1),
+                DocCommand::ClearHeading,
+                DocCommand::SetListKind(ListKind::Bullet),
+                DocCommand::ClearList,
+            ] {
+                assert!(!view.row_is_live(&doc(verb)), "{verb:?} on {format}");
+            }
+            // The existing copy-only explanation still renders beside the
+            // disabled controls.
+            let messages = view.status_messages(cx).join(" ");
+            assert!(
+                messages.contains("export a copy to keep your changes")
+                    || messages.contains("features that would drop"),
+                "{format}: {messages}"
+            );
+        });
+    }
 }
 
 #[gpui::test]

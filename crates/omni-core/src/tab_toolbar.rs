@@ -207,6 +207,26 @@ impl TabToolbar {
         self
     }
 
+    /// Drops the formatting group from a copy-only document's Edit toolbar
+    /// (#405): only an exported copy keeps formatting. Find stays — typed
+    /// edits survive in a copy, and replacing is typed editing too.
+    pub fn document_formatting(mut self, keeps: bool) -> Self {
+        if !keeps {
+            self.left.retain(|b| {
+                !matches!(
+                    b.action,
+                    ToolbarAction::WordBold
+                        | ToolbarAction::WordItalic
+                        | ToolbarAction::WordUnderline
+                        | ToolbarAction::WordStrikethrough
+                        | ToolbarAction::WordCycleHeading
+                        | ToolbarAction::WordToggleList
+                )
+            });
+        }
+        self
+    }
+
     /// The HTML heading outline toggle, offered only when headings exist.
     pub fn html_outline(mut self, has_outline: bool, open: bool) -> Self {
         if has_outline {
