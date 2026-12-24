@@ -11,9 +11,7 @@ use zip::{AesMode, CompressionMethod, ZipWriter};
 use super::{Action, Corner, FanIn, PipelinePlan, PlannedItem, PlannedStep, pdf};
 use crate::convert::{FormatId, OptionValues, RouteProvider, Secret, batch, exec};
 use crate::image_markup::draw_text;
-use crate::jobs::{
-    Collision, ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage,
-};
+use crate::jobs::{ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage};
 use crate::media_transforms::{
     SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, source_format_for,
     strip_metadata_image,
@@ -100,7 +98,7 @@ impl PipelinePlan {
         let wanted = self.item_output(source, format);
         let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
         let output = self.run_steps(ctx, tools, &stage, item, steps)?;
-        ctx.publish(&output, &wanted, Collision::NumberFrom(1))?;
+        ctx.publish(&output, &wanted, self.collision)?;
         Ok(())
     }
 
@@ -244,7 +242,7 @@ impl PipelinePlan {
                 write_zip(ctx, &collected, &staged, password)?;
             }
         }
-        let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+        let output = ctx.publish(&staged, &wanted, self.collision)?;
         ctx.completion_message(format!(
             "Created {} from {} of {} files",
             output.file_name().unwrap_or_default().to_string_lossy(),

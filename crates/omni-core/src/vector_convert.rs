@@ -113,7 +113,12 @@ pub fn execute(
 }
 
 /// Publishes the staged files: the first as `wanted`, later pages beside it.
-pub fn publish(ctx: &JobContext, staged: &Staged, wanted: &Path) -> Result<PathBuf, String> {
+pub fn publish(
+    ctx: &JobContext,
+    staged: &Staged,
+    wanted: &Path,
+    collision: Collision,
+) -> Result<PathBuf, String> {
     let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
     let mut first = None;
     for (index, file) in staged.files.iter().enumerate() {
@@ -125,7 +130,7 @@ pub fn publish(ctx: &JobContext, staged: &Staged, wanted: &Path) -> Result<PathB
                 file.extension().unwrap_or_default().to_string_lossy()
             )),
         };
-        let output = ctx.publish(file, &requested, Collision::NumberFrom(1))?;
+        let output = ctx.publish(file, &requested, collision)?;
         first.get_or_insert(output);
     }
     first.ok_or_else(|| "The engine wrote no output".into())

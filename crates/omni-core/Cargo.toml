@@ -59,6 +59,12 @@ color_quant = "1.1"
 # Raster -> SVG tracing (#630): pure Rust, MIT/Apache-2.0.
 vtracer = "1"
 lofty = "0.26.0"
+# SVG -> pixels and vector PDF, shared by the app and omni-convert (#647).
+# MIT/Apache-2.0, pure Rust.
+resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+tiny-skia = "0.11.4"
+usvg = "0.45.1"
+svg2pdf = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 # Kill an engine's whole process group on cancellation (#619).

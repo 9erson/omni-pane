@@ -1360,7 +1360,12 @@ impl Workspace {
                             engines,
                             &|| ctx.is_cancelled(),
                         )?;
-                        let output = omni_core::vector_convert::publish(ctx, &staged, &wanted)?;
+                        let output = omni_core::vector_convert::publish(
+                            ctx,
+                            &staged,
+                            &wanted,
+                            Collision::NumberFrom(1),
+                        )?;
                         if operation == OperationKind::Optimize {
                             ctx.completion_message(crate::jobs::size_delta_message(
                                 &input, &output,

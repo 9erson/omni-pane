@@ -149,6 +149,8 @@ pub struct BatchPlan {
     /// Distinct disclosures across the planned items.
     pub notes: Vec<FidelityNote>,
     values: OptionValues,
+    /// What publication does when a wanted name is taken.
+    collision: Collision,
 }
 
 /// Plan `request` over `sources`. Every source appears in the plan, in order,
@@ -220,6 +222,7 @@ pub fn plan_batch(
         schema: OptionSchema::new(fields),
         notes,
         values: request.values.clone(),
+        collision: Collision::NumberFrom(1),
     }
 }
 
@@ -255,6 +258,25 @@ fn plan_item(
     Ok((resolved.route, info.clone()))
 }
 
+/// `wanted`, or its first numbered name neither on disk nor in `taken`, which
+/// then claims it.
+pub fn claim_free(wanted: &Path, taken: &mut BTreeSet<PathBuf>) -> PathBuf {
+    let free = |p: &PathBuf| !taken.contains(p) && p.symlink_metadata().is_err();
+    let mut output = wanted.to_path_buf();
+    if !free(&output) {
+        let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = wanted.extension().unwrap_or_default().to_string_lossy();
+        if let Some(numbered) = (1..10_000u32)
+            .map(|n| wanted.with_file_name(format!("{stem}-{n}.{ext}")))
+            .find(|p| free(p))
+        {
+            output = numbered;
+        }
+    }
+    taken.insert(output.clone());
+    output
+}
+
 impl BatchPlan {
     pub fn runnable(&self) -> usize {
         self.items
@@ -280,6 +302,11 @@ impl BatchPlan {
         }
     }
 
+    /// Fail an item whose name is taken instead of numbering around it.
+    pub fn refuse_collisions(&mut self) {
+        self.collision = Collision::Refuse;
+    }
+
     /// Field errors for the values the plan was built with.
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         schema::validate_options(&self.schema, &self.defaulted_values())
@@ -303,22 +330,7 @@ impl BatchPlan {
                 ItemPlan::Skip(_) => None,
             })
             .take(limit)
-            .map(|(source, wanted)| {
-                let free = |p: &PathBuf| !taken.contains(p) && p.symlink_metadata().is_err();
-                let mut output = wanted.clone();
-                if !free(&output) {
-                    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-                    let ext = wanted.extension().unwrap_or_default().to_string_lossy();
-                    if let Some(numbered) = (1..10_000u32)
-                        .map(|n| wanted.with_file_name(format!("{stem}-{n}.{ext}")))
-                        .find(|p| free(p))
-                    {
-                        output = numbered;
-                    }
-                }
-                taken.insert(output.clone());
-                (source, output)
-            })
+            .map(|(source, wanted)| (source, claim_free(wanted, &mut taken)))
             .collect()
     }
 
@@ -326,6 +338,7 @@ impl BatchPlan {
     /// recorded as skipped, and failures stay isolated and retryable.
     pub fn into_job(self) -> Job {
         let operation = self.operation;
+        let collision = self.collision;
         let mut targets = BTreeSet::new();
         let mut class = ConcurrencyClass::CpuBounded;
         for item in &self.items {
@@ -368,7 +381,8 @@ impl BatchPlan {
                     wanted,
                     values,
                 }) => {
-                    let output = run_item(ctx, source, *target, *provider, wanted, values)?;
+                    let output =
+                        run_item(ctx, source, *target, *provider, wanted, values, collision)?;
                     if operation == OperationKind::Optimize {
                         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
                         let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,6 +414,7 @@ fn run_item(
     provider: RouteProvider,
     wanted: &Path,
     values: &OptionValues,
+    collision: Collision,
 ) -> Result<PathBuf, String> {
     let name = wanted.file_name().ok_or("Missing file name")?;
     let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
@@ -416,12 +431,12 @@ fn run_item(
         if let Some(note) = &staged.note {
             ctx.completion_message(note.clone());
         }
-        return crate::vector_convert::publish(ctx, &staged, wanted);
+        return crate::vector_convert::publish(ctx, &staged, wanted, collision);
     }
     let staged = stage.file(&name.to_string_lossy());
     let tools = crate::tools::registry();
     produce(ctx, tools, source, target, provider, values, &staged)?;
-    ctx.publish(&staged, wanted, Collision::NumberFrom(1))
+    ctx.publish(&staged, wanted, collision)
 }
 
 /// Run one resolved route from `source` into the not yet existing `staged`

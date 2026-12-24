@@ -48,6 +48,11 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] Grouped image metadata, PDF Security rows, explicit Show Location in Maps, GPS-only Remove Location Info, image and PDF Keywords and live selection readouts. Core tests search output bytes and re-read tags for JPEG, PNG, TIFF and WebP; `sips` and the Spotlight importer judge HEIC removal and written keywords; windowed GPUI tests cover the Inspector. A debug build with an isolated `HOME` showed the image Inspector, and Save Copy from the Remove Location Info dialog produced a copy with no coordinates while the original stayed byte-identical.
 - [ ] Real-window pass over the PDF Keywords field and PDF Security rows, and over a camera-original HEIC.
 
+## Headless CLI (#647) — automated evidence recorded 2026-12-25
+
+- [x] `cargo test -p omni-core --test omni_convert`: listing, dry run, single and batch conversion, SVG, presets, pipelines, encrypted ZIP over stdin, collision refusal, exit codes and SIGINT staging cleanup.
+- [ ] Run `omni-convert` from a macOS Shortcuts action.
+
 ## Known limits
 
 The editor accepts regular UTF-8 files up to 16 MiB. Larger files use read-only 64 KiB pages loaded on demand. Split views share bounded undo and redo history. File search is bounded. File-backed editors check for changes about once per second. Downloads require a new destination and report status without a percentage indicator.

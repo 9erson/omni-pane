@@ -12,7 +12,7 @@ pub mod schema;
 
 pub use batch::{
     BatchItem, BatchPlan, BatchRequest, BatchSource, ItemPlan, OutputPolicy, batch_applicable,
-    batch_targets, plan_batch,
+    batch_targets, claim_free, plan_batch,
 };
 pub use schema::{
     OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, Secret, ValidationError,

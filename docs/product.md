@@ -157,3 +157,11 @@ The selected icon size or auxiliary representation is restored with the tab, cla
 ## Archive extraction
 
 From a ZIP, TAR, gzip/TGZ, bzip2/TBZ2, XZ/TXZ, Zstd/TZST, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Extractions run on the background job manager with live progress and cancellation (keeping completed files). The completion message reports skips and failures, including locked or unsupported entries. Encrypted archives unlock through **Unlock with Password…**: a masked card verifies the password against the archive and keeps it only for that tab's session, after which listing and extraction include the encrypted members. See [the paged viewer](paged-viewer.md) for limits and safety details.
+
+## Command line (`omni-convert`)
+
+An optional binary runs the app's converters from Terminal or a macOS Shortcuts "Run Shell Script" action. It is not part of the app bundle; build it with `cargo build --release -p omni-core --bin omni-convert`.
+
+`list-formats`, `list-engines`, `list-presets`, `convert <inputs…> --to <format> [--opt key=value]` and `run-preset <name> <inputs…>` use the same registry, local engines, `presets.toml` presets and pipelines, and job queue as the app. `--output-dir`, `--dry-run` (planned outputs and fidelity notes, nothing written) and `--json` apply to runs. Unlike the app, which numbers around a taken name, the command line refuses the whole run when a destination exists; `--number-collisions` opts into numbering. Nothing is ever overwritten. Encrypted pipelines read the password with `--password-stdin`. Ctrl+C cancels and removes the private staging folders.
+
+Exit codes: 0 success, 1 a file failed or was skipped, 2 invalid request, 3 missing local engine, 4 destination exists, 130 interrupted.

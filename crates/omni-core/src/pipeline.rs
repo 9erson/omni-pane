@@ -18,6 +18,7 @@ use crate::convert::{
     OptionValue, OptionValues, RouteProvider, SourceInfo, fidelity_notes, registry_routes,
     resolve_route, validate_options_for,
 };
+use crate::jobs::Collision;
 use crate::media_transforms::{SourceImageFormat, source_format_for};
 use crate::presets::{from_toml, without_secrets};
 use crate::tools::ToolCapabilities;
@@ -260,9 +261,52 @@ pub struct PipelinePlan {
     pub notes: Vec<FidelityNote>,
     /// Linear steps plus the fan-in stage.
     step_count: usize,
+    /// Where outputs go; beside each original otherwise.
+    output_dir: Option<PathBuf>,
+    /// What publication does when a wanted name is taken.
+    collision: Collision,
 }
 
 impl PipelinePlan {
+    /// Write every output into `folder`.
+    pub fn set_output_dir(&mut self, folder: PathBuf) {
+        self.output_dir = Some(folder);
+    }
+
+    /// Fail an output whose name is taken instead of numbering around it.
+    pub fn refuse_collisions(&mut self) {
+        self.collision = Collision::Refuse;
+    }
+
+    /// `(source, wanted output)`; one pair, for the first file, after a fan-in.
+    pub fn planned_outputs(&self) -> Vec<(&Path, PathBuf)> {
+        let runnable = self.items.iter().filter(|i| i.steps.is_ok());
+        match self.fan_in {
+            Some(fan_in) => runnable
+                .take(1)
+                .map(|item| {
+                    let output = self.fan_in_output(&item.source, fan_in);
+                    (item.source.as_path(), output)
+                })
+                .collect(),
+            None => runnable
+                .filter_map(|item| {
+                    let format = item.steps.as_ref().ok()?.last()?.output;
+                    let output = self.item_output(&item.source, format);
+                    Some((item.source.as_path(), output))
+                })
+                .collect(),
+        }
+    }
+
+    /// `path`'s name in the chosen folder, if there is one.
+    fn placed(&self, path: PathBuf) -> PathBuf {
+        match (&self.output_dir, path.file_name()) {
+            (Some(folder), Some(name)) => folder.join(name),
+            _ => path,
+        }
+    }
+
     pub fn needs_password(&self) -> bool {
         matches!(self.fan_in, Some(FanIn::Zip { encrypt: true }))
     }
@@ -284,30 +328,18 @@ impl PipelinePlan {
 
     /// The output names the run would use now, before collision numbering.
     pub fn wanted_outputs(&self) -> Vec<PathBuf> {
-        let runnable = self.items.iter().filter(|i| i.steps.is_ok());
-        match self.fan_in {
-            Some(fan_in) => runnable
-                .take(1)
-                .map(|item| self.fan_in_output(&item.source, fan_in))
-                .collect(),
-            None => runnable
-                .filter_map(|item| {
-                    let format = item.steps.as_ref().ok()?.last()?.output;
-                    Some(self.item_output(&item.source, format))
-                })
-                .collect(),
-        }
+        self.planned_outputs().into_iter().map(|(_, p)| p).collect()
     }
 
     fn item_output(&self, source: &Path, format: FormatId) -> PathBuf {
         let name = output_name(source, format, self.naming.suffix.as_deref());
-        source.with_file_name(name)
+        self.placed(source.with_file_name(name))
     }
 
     fn fan_in_output(&self, first: &Path, fan_in: FanIn) -> PathBuf {
         let stem = self.naming.name.as_deref().unwrap_or(&self.name);
         let stem = crate::jobs::sanitize_name(stem);
-        first.with_file_name(format!("{stem}.{}", fan_in.extension()))
+        self.placed(first.with_file_name(format!("{stem}.{}", fan_in.extension())))
     }
 }
 
@@ -330,8 +362,26 @@ fn output_name(source: &Path, format: FormatId, suffix: Option<&str>) -> String 
 enum Refusal {
     /// The format does not fit: a skip at step one, an invalid chain later.
     Format(String),
-    /// Wrong whatever the file: bad options or a missing engine.
+    /// Wrong whatever the file, such as bad options.
     Chain(String),
+    /// A local engine the step needs is not installed.
+    Engine(String),
+}
+
+/// Why a whole pipeline cannot run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineError {
+    pub message: String,
+    pub missing_engine: bool,
+}
+
+impl From<String> for PipelineError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            missing_engine: false,
+        }
+    }
 }
 
 /// Check the whole chain against `sources` without writing anything.
@@ -340,8 +390,17 @@ pub fn validate_pipeline(
     sources: &[BatchSource],
     caps: &ToolCapabilities,
 ) -> Result<PipelinePlan, String> {
+    check_pipeline(recipe, sources, caps).map_err(|error| error.message)
+}
+
+/// [`validate_pipeline`], telling a missing engine apart.
+pub fn check_pipeline(
+    recipe: &PipelineRecipe,
+    sources: &[BatchSource],
+    caps: &ToolCapabilities,
+) -> Result<PipelinePlan, PipelineError> {
     if recipe.steps.is_empty() {
-        return Err("Add at least one step".into());
+        return Err(String::from("Add at least one step").into());
     }
     let fan_in_at = recipe.steps.iter().position(PipelineStep::is_fan_in);
     if let Some(at) = fan_in_at
@@ -350,7 +409,8 @@ pub fn validate_pipeline(
         return Err(format!(
             "“{}” combines every file, so it must be the last step",
             recipe.steps[at].label()
-        ));
+        )
+        .into());
     }
     let linear = &recipe.steps[..fan_in_at.unwrap_or(recipe.steps.len())];
     let fan_in = match recipe.steps.last() {
@@ -374,7 +434,7 @@ pub fn validate_pipeline(
             .find_map(|item| item.steps.as_ref().err())
             .cloned()
             .unwrap_or_else(|| "No file is selected".into());
-        return Err(format!("No file can run this pipeline: {reason}"));
+        return Err(format!("No file can run this pipeline: {reason}").into());
     }
     match fan_in {
         Some(FanIn::MergePdf) => note(
@@ -398,6 +458,8 @@ pub fn validate_pipeline(
         naming: recipe.naming.clone(),
         notes,
         step_count: recipe.steps.len(),
+        output_dir: None,
+        collision: Collision::NumberFrom(1),
     })
 }
 
@@ -424,7 +486,7 @@ fn plan_item(
     source: &BatchSource,
     caps: &ToolCapabilities,
     notes: &mut Vec<FidelityNote>,
-) -> Result<Result<Vec<PlannedStep>, String>, String> {
+) -> Result<Result<Vec<PlannedStep>, String>, PipelineError> {
     // A ZIP with no transforms takes any readable file.
     let zips_as_is = linear.is_empty() && matches!(fan_in, Some(FanIn::Zip { .. }));
     let info = match &source.info {
@@ -460,13 +522,18 @@ fn plan_item(
             }
             Err(Refusal::Format(reason)) if index == 0 => return Ok(Err(reason)),
             Err(Refusal::Format(reason)) => {
-                return Err(format!(
-                    "Step {} cannot follow step {index}: {reason}",
-                    index + 1
-                ));
+                return Err(
+                    format!("Step {} cannot follow step {index}: {reason}", index + 1).into(),
+                );
             }
             Err(Refusal::Chain(reason)) => {
-                return Err(format!("Step {}: {reason}", index + 1));
+                return Err(format!("Step {}: {reason}", index + 1).into());
+            }
+            Err(Refusal::Engine(reason)) => {
+                return Err(PipelineError {
+                    message: format!("Step {}: {reason}", index + 1),
+                    missing_engine: true,
+                });
             }
         }
     }
@@ -475,7 +542,7 @@ fn plan_item(
         return if linear.is_empty() {
             Ok(Err(reason))
         } else {
-            Err(format!("Step {}: {reason}", recipe.steps.len()))
+            Err(format!("Step {}: {reason}", recipe.steps.len()).into())
         };
     }
     Ok(Ok(planned))
@@ -664,7 +731,7 @@ fn routed(
         .filter(|r| r.route.provider.is_batchable())
         .ok_or_else(refused)?;
     if let Some(reason) = resolved.availability.reason() {
-        return Err(Refusal::Chain(reason.to_owned()));
+        return Err(Refusal::Engine(reason.to_owned()));
     }
     let route = resolved.route;
     let mut values = route.schema.defaults(info);
