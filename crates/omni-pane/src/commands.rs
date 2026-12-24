@@ -1823,12 +1823,15 @@ impl Workspace {
         .detach();
     }
 
-    /// Whether the active image tab can step to another image.
-    fn image_has_neighbor(&self, cx: &App) -> bool {
-        matches!(
-            self.views.get(&self.state.current()),
-            Some(crate::tab_view::TabView::Image(view)) if view.read(cx).has_folder_neighbor(cx)
-        )
+    /// Whether the active image tab offers `command` right now.
+    fn image_offers(&self, command: &Command, cx: &App) -> bool {
+        let Command::Viewer(ViewerCommand::Image(command)) = command else {
+            return true;
+        };
+        match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view.read(cx).offers(*command, cx),
+            _ => true,
+        }
     }
 
     /// Run an image transform preset end to end: gate on the source format,
@@ -2075,13 +2078,7 @@ impl Workspace {
                 // is live on the active reading surface.
                 && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
                     || self.epub_selection_live(cx))
-                && (!matches!(
-                    command,
-                    Command::Viewer(ViewerCommand::Image(
-                        crate::viewer_commands::ImageViewCommand::NextImage
-                            | crate::viewer_commands::ImageViewCommand::PreviousImage
-                    ))
-                ) || self.image_has_neighbor(cx))
+                && self.image_offers(command, cx)
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
                 && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
                 && (!matches!(

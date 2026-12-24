@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use crate::viewer_commands::ImageViewCommand;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 
 use crate::tab_view::InspectorPreview;
@@ -29,7 +30,7 @@ use omni_core::{
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
-    image_view::FolderStep,
+    image_view::{FolderStep, Transport},
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -47,7 +48,7 @@ use std::{
     io::{BufReader, Cursor},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CHECKER_PX: f32 = 10.0;
@@ -883,6 +884,12 @@ pub struct ImageView {
     dimensions: Option<(u32, u32)>,
     exif: ExifMetadata,
     animation: Option<AnimationMetadata>,
+    /// Play/pause and frame position of an animated source.
+    transport: Transport,
+    /// The animation's decoded frames, taken from the tab's image cache.
+    frames: Option<Arc<RenderImage>>,
+    /// When the current animation frame was first painted.
+    frame_shown_at: Option<Instant>,
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     /// Embedded sub-representations (#434): non-empty only for multi-image
@@ -939,6 +946,9 @@ impl ImageView {
                 rows: Vec::new(),
             },
             animation: None,
+            transport: Transport::default(),
+            frames: None,
+            frame_shown_at: None,
             native_info: None,
             raster_alpha: false,
             representations: Vec::new(),
@@ -991,6 +1001,99 @@ impl ImageView {
         }
     }
 
+    /// Whether this view offers `command` right now, beyond what the file's
+    /// format decides. The palette and context menu both ask here.
+    pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
+        match command {
+            ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
+                self.has_folder_neighbor(cx)
+            }
+            ImageViewCommand::PauseAnimation => self.is_animated() && self.transport.playing,
+            ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
+            ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
+            _ => true,
+        }
+    }
+
+    fn is_animated(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            && self
+                .animation
+                .as_ref()
+                .is_some_and(AnimationMetadata::is_animated)
+    }
+
+    fn step_frame(&mut self, delta: isize) {
+        let Some(count) = self.frames.as_ref().map(|frames| frames.frame_count()) else {
+            return;
+        };
+        self.transport.step(delta, count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// The pixels of the frame the transport shows.
+    #[cfg(test)]
+    pub(crate) fn shown_frame(&self) -> Option<Vec<u8>> {
+        let frames = self.frames.as_ref()?;
+        frames.as_bytes(self.transport.frame).map(<[u8]>::to_vec)
+    }
+
+    /// Paint the animation's current frame into its on-screen rectangle,
+    /// advancing by the frames' own delays while playing.
+    fn animation_surface(
+        &self,
+        frames: Arc<RenderImage>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Canvas<()> {
+        let view = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let frame = view
+                    .update(cx, |this, _| this.advance_animation(&frames, window))
+                    .unwrap_or(0);
+                if let Err(error) =
+                    window.paint_image(bounds, Default::default(), frames.clone(), frame, false)
+                {
+                    omni_core::observability::error(
+                        "omni_pane::viewer",
+                        "animation_paint_failed",
+                        format!("Could not paint an animation frame: {error}"),
+                        None,
+                    );
+                }
+            },
+        )
+    }
+
+    fn advance_animation(&mut self, frames: &RenderImage, window: &mut Window) -> usize {
+        let count = frames.frame_count();
+        let frame = self.transport.frame.min(count.saturating_sub(1));
+        if !self.transport.playing || count < 2 {
+            self.frame_shown_at = None;
+            return frame;
+        }
+        let now = Instant::now();
+        let shown_at = *self.frame_shown_at.get_or_insert(now);
+        let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
+        let mut delay = u64::from(numerator) / u64::from(denominator.max(1));
+        // Browsers treat near-zero GIF delays as 100 ms; so do we.
+        if delay < 20 {
+            delay = 100;
+        }
+        if now.duration_since(shown_at) >= Duration::from_millis(delay) {
+            self.transport.frame = (frame + 1) % count;
+            self.frame_shown_at = Some(now);
+        }
+        window.request_animation_frame();
+        self.transport.frame
+    }
+
     /// The shown image as a decode job, or `None` while loading or failed.
     pub(crate) fn pixel_job(&self) -> Option<PixelJob> {
         if !self.probed || self.error.is_some() {
@@ -1010,6 +1113,21 @@ impl ImageView {
                 }
                 RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
                     .ok_or_else(|| "Invalid SVG raster".to_owned())
+            })
+        } else if let Some(frames) = self
+            .frames
+            .clone()
+            .filter(|_| self.is_animated() && !self.transport.playing)
+        {
+            let frame = self.transport.frame;
+            Box::new(move || {
+                let size = frames.size(frame);
+                let mut bytes = frames.as_bytes(frame).ok_or("Missing frame")?.to_vec();
+                for pixel in bytes.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
+                    .ok_or_else(|| "Invalid animation frame".to_owned())
             })
         } else if let Some(rep) = self.representations.get(self.selected_rep) {
             let slot = rep.slot;
@@ -1347,6 +1465,10 @@ impl ImageView {
                 self.select_representation(index, window, cx);
                 return;
             }
+            ImageViewCommand::PauseAnimation => self.transport.playing = false,
+            ImageViewCommand::PlayAnimation => self.transport.playing = true,
+            ImageViewCommand::NextFrame => self.step_frame(1),
+            ImageViewCommand::PreviousFrame => self.step_frame(-1),
             // These run in the shell: stepping updates the session record,
             // copying reports through the toast pill.
             ImageViewCommand::NextImage
@@ -1652,6 +1774,10 @@ impl ImageView {
         self.probed = false;
         self.error = None;
         self.dimensions = None;
+        self.animation = None;
+        self.transport = Transport::default();
+        self.frames = None;
+        self.frame_shown_at = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
         self.svg_zoom_debounce = None;
@@ -2100,6 +2226,16 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         if let Some(notice) = image.footer_notice() {
             info.prepend(notice);
         }
+        if let Some(frames) = image.frames.as_ref()
+            && image.is_animated()
+            && !image.transport.playing
+        {
+            info.prepend(&format!(
+                "Paused {}/{}",
+                image.transport.frame + 1,
+                frames.frame_count()
+            ));
+        }
         image.footer_error().map(str::to_owned)
     }
 
@@ -2166,7 +2302,14 @@ impl Focusable for ImageView {
 }
 
 impl Render for ImageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_animated() && !self.is_large && !self.is_native_decoded {
+            let source = gpui::Resource::Path(self.path.clone().into());
+            self.frames = self
+                .cache
+                .update(cx, |cache, cx| cache.load(&source, window, cx))
+                .and_then(Result::ok);
+        }
         self.sync_cache_result(cx);
 
         let weak = cx.weak_entity();
@@ -2204,9 +2347,7 @@ impl Render for ImageView {
         let context_menu =
             move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
                 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-                let has_neighbor = weak_menu
-                    .upgrade()
-                    .is_some_and(|view| view.read(menu_cx).has_folder_neighbor(menu_cx));
+                let view = weak_menu.upgrade();
                 let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
                     let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
                         return false;
@@ -2214,11 +2355,11 @@ impl Render for ImageView {
                     if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
                         return is_svg_menu;
                     }
-                    if matches!(
-                        image_cmd,
-                        ImageViewCommand::NextImage | ImageViewCommand::PreviousImage
-                    ) {
-                        return has_neighbor;
+                    if !view
+                        .as_ref()
+                        .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
+                    {
+                        return false;
                     }
                     match image_cmd.preset() {
                         Some(preset) => {
@@ -2278,17 +2419,27 @@ impl Render for ImageView {
             let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
             let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
             let (x, y, dw, dh) = self.zoom.displayed_rect(iw_u as f64, ih_u as f64, vw, vh);
-            // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
-            // schedules `request_animation_frame()` for animated GIF and WebP files.
-            img(self.path.clone())
-                .id(("viewer-img", self.shell.watch.generation()))
-                .object_fit(ObjectFit::Fill)
-                .absolute()
-                .left(px(x as f32))
-                .top(px(y as f32))
-                .w(px(dw as f32))
-                .h(px(dh as f32))
-                .into_any_element()
+            if let Some(frames) = self.frames.clone() {
+                self.animation_surface(frames, cx)
+                    .absolute()
+                    .left(px(x as f32))
+                    .top(px(y as f32))
+                    .w(px(dw as f32))
+                    .h(px(dh as f32))
+                    .into_any_element()
+            } else {
+                // Attach a stable ElementId so GPUI's `Img` maintains `ImgState` and
+                // schedules `request_animation_frame()` for animated GIF and WebP files.
+                img(self.path.clone())
+                    .id(("viewer-img", self.shell.watch.generation()))
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x as f32))
+                    .top(px(y as f32))
+                    .w(px(dw as f32))
+                    .h(px(dh as f32))
+                    .into_any_element()
+            }
         } else {
             // Probed but not yet displayable: nothing to draw this frame.
             div().size_full().into_any_element()

@@ -265,3 +265,63 @@ fn copy_image_is_bound_to_cmd_c() {
             && *command == Command::Viewer(ViewerCommand::Image(ImageViewCommand::CopyImage))
     }));
 }
+
+/// A three-frame GIF (red, green, blue) with long delays.
+fn animated_gif(path: &Path) {
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = image::codecs::gif::GifEncoder::new(file);
+    let frames = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].map(|color| {
+        Frame::from_parts(
+            RgbaImage::from_pixel(4, 4, Rgba(color)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(60_000, 1),
+        )
+    });
+    encoder.encode_frames(frames).unwrap();
+}
+
+const TRANSPORT_ROWS: [&str; 3] = ["Pause Animation", "Next Frame", "Previous Frame"];
+
+#[gpui::test]
+fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppContext) {
+    let h = harness(cx, "gif", "a.gif", |dir| {
+        animated_gif(&dir.join("a.gif"));
+        png(&dir.join("b.png"), 4, 4);
+    });
+    let labels = h.palette(cx);
+    for row in TRANSPORT_ROWS {
+        assert!(labels.iter().any(|l| l == row), "{row}");
+    }
+    assert!(!labels.iter().any(|l| l == "Play Animation"));
+
+    h.run(cx, ImageViewCommand::PauseAnimation);
+    let view = h.view(cx);
+    let pinned = cx.update(|cx| view.read(cx).shown_frame()).expect("frames");
+    assert!(h.palette(cx).iter().any(|l| l == "Play Animation"));
+
+    h.run(cx, ImageViewCommand::NextFrame);
+    let next = cx.update(|cx| view.read(cx).shown_frame()).unwrap();
+    assert_ne!(next, pinned);
+    h.run(cx, ImageViewCommand::PreviousFrame);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_frame()).unwrap(), pinned);
+    h.run(cx, ImageViewCommand::PreviousFrame);
+    assert_eq!(cx.update(|cx| view.read(cx).transport().frame), 2);
+
+    // Stepping away and back starts playing fresh, and nothing about the
+    // transport is in the session record.
+    h.run(cx, ImageViewCommand::NextImage);
+    let still = h.palette(cx);
+    for row in TRANSPORT_ROWS {
+        assert!(!still.iter().any(|l| l == row), "{row} on a still image");
+    }
+    h.run(cx, ImageViewCommand::PreviousImage);
+    let fresh = cx.update(|cx| view.read(cx).transport());
+    assert_eq!(fresh, omni_core::image_view::Transport::default());
+    let record = cx.update(|cx| serde_json::to_string(&view.read(cx).resource()).unwrap());
+    assert!(
+        !record.contains("playing") && !record.contains("frame"),
+        "{record}"
+    );
+}

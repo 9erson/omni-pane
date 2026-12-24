@@ -478,6 +478,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Pause Animation",
+        img(ImageViewCommand::PauseAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Play Animation",
+        img(ImageViewCommand::PlayAnimation),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Next Frame",
+        img(ImageViewCommand::NextFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Previous Frame",
+        img(ImageViewCommand::PreviousFrame),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Convert to PNG",
         img(ImageViewCommand::ConvertToPng),
         CommandScope::Viewer(ViewerKind::Image),

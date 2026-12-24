@@ -31,6 +31,33 @@ pub fn folder_neighbor(
         .cloned()
 }
 
+/// Runtime-only transport of an animated image. It is never persisted: a
+/// reopened animation plays from the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transport {
+    pub playing: bool,
+    pub frame: usize,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            frame: 0,
+        }
+    }
+}
+
+impl Transport {
+    /// Pause on the current frame and move `delta` frames, wrapping.
+    pub fn step(&mut self, delta: isize, frame_count: usize) {
+        self.playing = false;
+        if frame_count > 0 {
+            self.frame = (self.frame as isize + delta).rem_euclid(frame_count as isize) as usize;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +87,18 @@ mod tests {
             step("a.png", &all, FolderStep::Previous),
             Some("c.jpg".into())
         );
+    }
+
+    #[test]
+    fn stepping_pauses_and_wraps() {
+        let mut transport = Transport::default();
+        assert!(transport.playing);
+        transport.step(-1, 3);
+        assert_eq!((transport.playing, transport.frame), (false, 2));
+        transport.step(1, 3);
+        assert_eq!(transport.frame, 0);
+        transport.step(1, 0);
+        assert_eq!(transport.frame, 0);
     }
 
     #[test]

@@ -20,6 +20,11 @@ pub(crate) enum ImageViewCommand {
     PreviousImage,
     /// Put the shown image's pixels on the clipboard as PNG.
     CopyImage,
+    /// Animated GIF/WebP transport. Stepping pauses first.
+    PauseAnimation,
+    PlayAnimation,
+    NextFrame,
+    PreviousFrame,
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
     /// source already in the target format never offers the command.
@@ -84,6 +89,10 @@ impl ImageViewCommand {
             | Self::NextImage
             | Self::PreviousImage
             | Self::CopyImage
+            | Self::PauseAnimation
+            | Self::PlayAnimation
+            | Self::NextFrame
+            | Self::PreviousFrame
             | Self::ToggleSvgSource
             | Self::SelectRepresentation(_) => None,
         }
@@ -448,6 +457,10 @@ mod tests {
             ImageViewCommand::NextImage,
             ImageViewCommand::PreviousImage,
             ImageViewCommand::CopyImage,
+            ImageViewCommand::PauseAnimation,
+            ImageViewCommand::PlayAnimation,
+            ImageViewCommand::NextFrame,
+            ImageViewCommand::PreviousFrame,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
         ];
