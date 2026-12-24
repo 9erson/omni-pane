@@ -442,15 +442,12 @@ impl Workspace {
                 }
             }
         }
-        let visible = if omni_core::browser_visibility::browser_visible(
+        let unobscured = omni_core::browser_visibility::browser_visible(
             self.overlay.is_some(),
             self.drag_target.is_some(),
             self.open_popovers.open_count(),
-        ) {
-            active
-        } else {
-            vec![]
-        };
+        );
+        let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
                 let show = visible.contains(&id);
@@ -479,6 +476,7 @@ impl Workspace {
                 let tab_active = pane.active == id;
                 let pane_visible = !self.zen.is_on() || pane.id == self.state.active();
                 v.update(cx, |v, cx| {
+                    v.set_obscured(!unobscured);
                     v.set_host_inputs(tab_active, pane_visible, w, cx)
                 });
             }
