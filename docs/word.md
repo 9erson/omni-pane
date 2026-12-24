@@ -20,6 +20,8 @@ Edit mode adds a formatting group to the tab toolbar, mirrored in the palette an
 
 Font size, color and alignment show in Preview as authored, for both formats, and survive edits around and inside the text. Two display limits: justified text reads left-aligned, and a color that would vanish into the theme background, such as black on a dark theme, falls back to the theme color. The file keeps the authored values either way.
 
+Your reading position comes back when you reopen a tab or restart the app. It is stored with the session as a block and an offset into it, so it holds across window sizes and zoom, and lands on the last block when the document got shorter.
+
 Both formats save by patching the original markup. Paragraphs you did not change keep their exact bytes, and changed text keeps the fonts, spacing, links and styles it came from.
 
 - A DOCX saves in place when its body holds only markup this editor can keep: styled paragraphs and runs, lists, tabs and line breaks. Heading styles and list definitions are added only when the document lacks them.

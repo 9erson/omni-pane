@@ -427,13 +427,14 @@ impl TabView {
     pub(super) fn doc(
         path: PathBuf,
         zoom: ZoomState,
+        position: omni_core::viewer::DocPosition,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let open_url = browser_opener(cx.weak_entity());
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| DocxView::new(path, zoom, open_url, on_command, w, cx));
+        let view = cx.new(|cx| DocxView::new(path, zoom, position, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Doc(view)
     }
@@ -509,7 +510,7 @@ impl TabView {
             MediaState::Audio { position_ms, speed } => {
                 Self::audio(path, position_ms, speed, tab, w, cx)
             }
-            MediaState::Doc { zoom } => Self::doc(path, zoom, tab, w, cx),
+            MediaState::Doc { zoom, position } => Self::doc(path, zoom, position, tab, w, cx),
             MediaState::Markdown {} => Self::markdown(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
             MediaState::Video {} => Self::video(path, tab, w, cx),

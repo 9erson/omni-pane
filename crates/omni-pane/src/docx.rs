@@ -18,7 +18,10 @@ use omni_core::document_draft::DocumentDraft;
 use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::xml_tree::escape;
-use omni_core::{MediaState, Resource, viewer::doc_format_from_extension};
+use omni_core::{
+    MediaState, Resource,
+    viewer::{DocPosition, doc_format_from_extension},
+};
 use quick_xml::{
     Decoder, Reader,
     events::{BytesStart, Event},
@@ -1996,6 +1999,10 @@ pub struct DocxView {
     panel: Option<DocPanel>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
+    /// Scrolls the reading view; its children are the document's blocks.
+    scroll: gpui::ScrollHandle,
+    /// The position to show once the blocks have been laid out.
+    restore: Option<DocPosition>,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 }
 
@@ -2025,6 +2032,7 @@ impl DocxView {
     pub fn new(
         path: PathBuf,
         zoom: omni_core::ZoomState,
+        position: DocPosition,
         open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
         on_command: Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>,
         window: &mut Window,
@@ -2049,6 +2057,8 @@ impl DocxView {
             panel: None,
             _editor_sub,
             save_status: None,
+            scroll: Default::default(),
+            restore: Some(position),
             open_url,
         };
         // Evict decoded inline-image textures from all windows on tab close.
@@ -2091,8 +2101,53 @@ impl DocxView {
     pub fn resource(&self) -> Resource {
         Resource::Media {
             path: self.path.clone(),
-            state: MediaState::Doc { zoom: self.zoom },
+            state: MediaState::Doc {
+                zoom: self.zoom,
+                position: self.position(),
+            },
         }
+    }
+
+    /// Where the reading view currently starts.
+    fn position(&self) -> DocPosition {
+        if let Some(waiting) = self.restore {
+            return waiting;
+        }
+        let block = self.scroll.top_item();
+        let Some(bounds) = self.scroll.bounds_for_item(block) else {
+            return DocPosition::default();
+        };
+        let above = self.scroll.bounds().top() - self.scroll.offset().y - bounds.top();
+        let within = f32::from(above) / f32::from(bounds.size.height).max(1.) * 1000.;
+        DocPosition {
+            block: block as u32,
+            within: within.clamp(0., 1000.) as u16,
+        }
+    }
+
+    /// Scrolls to the waiting position after a layout, clamped to the blocks
+    /// and height the document has now.
+    fn apply_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(position) = self.restore else {
+            return;
+        };
+        let blocks = self.doc.as_ref().map_or(0, |doc| doc.blocks.len());
+        let last = blocks.saturating_sub(1);
+        let block = position.block as usize;
+        let Some(bounds) = self.scroll.bounds_for_item(block.min(last)) else {
+            return;
+        };
+        self.restore = None;
+        let within = if block > last { 0 } else { position.within };
+        let y = if (block, within) == (0, 0) {
+            px(0.)
+        } else {
+            let into = bounds.size.height * (f32::from(within.min(1000)) / 1000.);
+            self.scroll.bounds().top() - bounds.top() - into
+        };
+        let y = y.clamp(-self.scroll.max_offset().height, px(0.));
+        self.scroll.set_offset(gpui::point(px(0.), y));
+        cx.notify();
     }
 
     fn zoom_scale(&self) -> f64 {
@@ -2359,6 +2414,17 @@ impl DocxView {
         cx: &mut Context<Self>,
     ) {
         self.show_draft(range, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn position_for_test(&self) -> DocPosition {
+        self.position()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_for_test(&mut self, position: DocPosition, cx: &mut Context<Self>) {
+        self.restore = Some(position);
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -2667,6 +2733,8 @@ impl DocxView {
             return;
         }
         self.shell.watch.bump();
+        // A reload keeps the reader's place.
+        self.restore = Some(self.position());
         if self.edit_loaded {
             // A new editor also drops the stale undo history.
             (self.editor, self._editor_sub) = Self::make_editor(window, cx);
@@ -3293,78 +3361,99 @@ impl Render for DocxView {
             } else {
                 let doc = self.doc.clone().expect("probed without a parsed document");
                 let empty = doc.blocks.is_empty();
-                let mut column = div()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH))
-                    .flex()
-                    .flex_col();
+                // Blocks are direct children of the scroll container, so the
+                // scroll handle can find and reach each one.
+                let mut children = Vec::with_capacity(doc.blocks.len() + 2);
                 let mut image_index = 0usize;
                 for (index, block) in doc.blocks.iter().enumerate() {
-                    match block {
-                        Block::Paragraph(para) => {
-                            column = column.child(self.paragraph_element(para, index, cx));
-                        }
-                        Block::Table { rows, .. } => {
-                            column = column.child(self.table_element(rows, index, cx));
-                        }
-                        Block::Image { image, .. } => {
-                            let Some(render) = self.images.get(*image) else {
-                                continue;
-                            };
-                            column = column.child(
-                                div().w_full().flex().justify_center().py(px(6.)).child(
-                                    img(render.clone())
-                                        .id(("docx-image", image_index))
-                                        .object_fit(ObjectFit::Contain)
-                                        .max_w_full()
-                                        .max_h(px(IMAGE_MAX_HEIGHT)),
-                                ),
-                            );
-                            image_index += 1;
-                        }
-                    }
+                    children.push(match block {
+                        Block::Paragraph(para) => self.paragraph_element(para, index, cx),
+                        Block::Table { rows, .. } => self.table_element(rows, index, cx),
+                        Block::Image { image } => match self.images.get(*image) {
+                            Some(render) => {
+                                image_index += 1;
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .py(px(6.))
+                                    .child(
+                                        img(render.clone())
+                                            .id(("docx-image", image_index))
+                                            .object_fit(ObjectFit::Contain)
+                                            .max_w_full()
+                                            .max_h(px(IMAGE_MAX_HEIGHT)),
+                                    )
+                                    .into_any_element()
+                            }
+                            None => div().into_any_element(),
+                        },
+                    });
                 }
                 if doc.truncated {
-                    column = column.child(
+                    children.push(
                         div()
                             .mt(px(10.))
                             .text_size(px(12.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("Document truncated for preview"),
+                            .child("Document truncated for preview")
+                            .into_any_element(),
                     );
                 }
                 if empty {
-                    column = column.child(
+                    children.push(
                         div()
                             .w_full()
                             .py(px(32.))
                             .flex()
                             .justify_center()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Empty document"),
+                            .child("Empty document")
+                            .into_any_element(),
                     );
                 }
 
-                // Definite widths down the chain: the scroll container stretches
-                // its column child, which centers the reading column capped at
-                // CONTENT_MAX_WIDTH; percentage widths against a flex-row parent
-                // resolve indefinite and collapse text to one character per line.
+                // Definite widths down the chain: each row stretches to the
+                // scroll container and centers a reading column capped at
+                // CONTENT_MAX_WIDTH; percentage widths against a flex-row
+                // parent resolve indefinite and collapse text to one
+                // character per line.
+                let rows = children.into_iter().map(|child| {
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .px(px(16.))
+                        .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(child))
+                });
+                let view = cx.entity();
                 div()
-                    .id(("docx-scroll", self.shell.watch.generation()))
                     .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
+                    .relative()
                     .child(
                         div()
-                            .w_full()
+                            .id(("docx-scroll", self.shell.watch.generation()))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
                             .flex()
                             .flex_col()
-                            .items_center()
-                            .px(px(16.))
                             .py(px(24.))
-                            .child(column),
+                            .children(rows),
                     )
+                    .when(self.restore.is_some(), |frame| {
+                        // Lays out after the blocks, once their bounds exist.
+                        frame.child(
+                            gpui::canvas(
+                                move |_, _, cx| view.update(cx, |this, cx| this.apply_restore(cx)),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_0(),
+                        )
+                    })
                     .into_any_element()
             };
 
@@ -4145,6 +4234,7 @@ mod tests {
             let entity = cx.new(|cx| {
                 DocxView::new(
                     path.clone(),
+                    Default::default(),
                     Default::default(),
                     Arc::new(|_, _, _| {}),
                     Arc::new(|_, _, _| {}),

@@ -364,3 +364,58 @@ fn list_and_heading_steps_report_where_the_paragraph_landed(cx: &mut TestAppCont
         assert_eq!(f.status(cx), "Saved");
     }
 }
+
+#[gpui::test]
+fn reading_position_survives_reopening_and_restart(cx: &mut TestAppContext) {
+    use omni_core::viewer::DocPosition;
+    let paragraphs: Vec<String> = (0..200).map(|n| format!("Paragraph {n}")).collect();
+    let paragraphs: Vec<&str> = paragraphs.iter().map(String::as_str).collect();
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("long.{format}"), |path| {
+            write_document(path, &paragraphs);
+        });
+        let position = |f: &Fixture, cx: &mut TestAppContext| {
+            let view = f.view(cx);
+            cx.update(|cx| view.read(cx).position_for_test())
+        };
+        assert_eq!(position(&f, cx), DocPosition::default());
+        let target = DocPosition {
+            block: 120,
+            within: 500,
+        };
+        let view = f.view(cx);
+        cx.update(|cx| view.update(cx, |view, cx| view.scroll_for_test(target, cx)));
+        cx.run_until_parked();
+        let reached = position(&f, cx);
+        assert_eq!(reached.block, 120, "{format}");
+        assert!(reached.within.abs_diff(500) < 60, "{reached:?}");
+
+        // Edit mode and back leaves the place alone.
+        f.run(cx, DocCommand::ToggleEdit);
+        f.run(cx, DocCommand::ToggleEdit);
+        assert_eq!(position(&f, cx).block, 120);
+
+        // Close and reopen the tab.
+        f.command(cx, Command::Close);
+        f.command(cx, Command::ReopenClosedTab);
+        assert_eq!(position(&f, cx).block, 120, "{format} after reopening");
+
+        // The session record a restart loads carries it too.
+        let view = f.view(cx);
+        let state = cx.update(|cx| match view.read(cx).resource() {
+            omni_core::Resource::Media { state, .. } => state,
+            other => panic!("unexpected {other:?}"),
+        });
+        assert!(
+            serde_json::to_string(&state)
+                .unwrap()
+                .contains("\"block\":120")
+        );
+
+        // A shorter document clamps to its last block.
+        f.command(cx, Command::Close);
+        write_document(&f.path, &paragraphs[..3]);
+        f.command(cx, Command::ReopenClosedTab);
+        assert!(position(&f, cx).block <= 2);
+    }
+}
