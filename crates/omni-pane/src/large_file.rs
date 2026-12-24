@@ -225,11 +225,17 @@ impl LargeFile {
         );
     }
 
-    /// Whether the loaded page is the container's entry overview.
-    pub(crate) fn shows_archive_overview(&self) -> bool {
-        self.preview
-            .as_ref()
-            .is_some_and(|view| view.mode == Mode::Archive(None))
+    /// Whether the loaded page is the overview of a book whose package parsed.
+    pub(crate) fn shows_book_overview(&self) -> bool {
+        self.preview.as_ref().is_some_and(|view| {
+            view.mode == Mode::Archive(None) && view.summary.starts_with("EPUB")
+        })
+    }
+
+    /// Re-read the current request, as the Refresh button does.
+    #[cfg(test)]
+    pub(crate) fn refresh_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(self.request.clone(), window, cx);
     }
 
     fn export(&self, i: usize, window: &mut Window, cx: &mut Context<Self>) {

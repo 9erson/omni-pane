@@ -2,7 +2,7 @@
 //! list from omni-core's seam, the per-tab current-chapter index, and the
 //! degraded-content marker. Deliberately GPUI-free so navigation
 //! transitions are unit-testable; the toolbar rendering lives in
-//! [`crate::large_file`].
+//! [`crate::epub`].
 
 use omni_core::pager::{EpubBook, ResolvedChapter, next_chapter, previous_chapter};
 

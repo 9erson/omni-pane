@@ -27,9 +27,9 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
-/// The embedded paged view: `hex` marks a user-requested byte inspection
-/// (returning to the overview re-opens the book); otherwise the book did not
-/// parse and the pager's own surface stands in.
+/// The embedded paged view: `hex` marks a user-requested byte inspection;
+/// otherwise the book did not parse and the pager's own surface stands in.
+/// Either way, reaching the pager's book overview re-opens the book.
 struct Fallback {
     view: Entity<LargeFile>,
     hex: bool,
@@ -119,7 +119,11 @@ impl EpubView {
             let stamp = crate::file_watch::Stamp::read(&path);
             let cancel = Arc::new(AtomicBool::new(false));
             let preview = pager::read(&path, &Request::default(), cancel.clone()).ok();
-            let book = pager::epub_book(&path, &cancel).ok().flatten();
+            // A book the pager refuses (its archive caps) stays refused: the
+            // paged view states why instead of the reader bypassing the cap.
+            let book = preview
+                .as_ref()
+                .and_then(|_| pager::epub_book(&path, &cancel).ok().flatten());
             (stamp, preview, book)
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -175,18 +179,25 @@ impl EpubView {
             view.update(cx, |large, cx| large.show_hex(window, cx));
         }
         cx.observe_in(&view, window, |this, view, window, cx| {
-            let back_to_book = this.fallback.as_ref().is_some_and(|f| f.hex)
-                && view.read(cx).shows_archive_overview();
-            if back_to_book {
+            // The pager's book overview means the package parses: leaving Hex,
+            // or refreshing a book that was missing or broken and is readable
+            // again, returns to the reading surface.
+            if view.read(cx).shows_book_overview() {
+                let refocus = this.fallback.as_ref().is_some_and(|f| f.hex)
+                    || view.focus_handle(cx).is_focused(window);
                 this.load(window, cx);
-                window.focus(&this.shell.focus);
+                // A book recovering in a background pane never takes focus.
+                if refocus {
+                    window.focus(&this.shell.focus);
+                }
             }
             cx.notify();
         })
         .detach();
-        // Only a requested inspection takes focus: an unparseable book may
-        // be loading in a background pane.
-        if hex {
+        // An unparseable book may be loading in a background pane, so it only
+        // passes on focus this view already held; its own handle is not
+        // rendered while the pager stands in.
+        if hex || self.shell.focus.is_focused(window) {
             window.focus(&view.focus_handle(cx));
         }
         self.fallback = Some(Fallback { view, hex });
@@ -289,6 +300,12 @@ impl EpubView {
             ));
         }
         rows
+    }
+
+    /// The embedded paged view, for fallback tests.
+    #[cfg(test)]
+    pub(crate) fn fallback_view(&self) -> Option<&Entity<LargeFile>> {
+        self.fallback.as_ref().map(|fallback| &fallback.view)
     }
 
     /// The live reader state, for dispatch tests and toolbar rendering.

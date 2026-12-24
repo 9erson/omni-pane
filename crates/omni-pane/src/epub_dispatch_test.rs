@@ -297,6 +297,86 @@ fn a_session_saved_with_a_paged_book_tab_reopens_in_the_epub_viewer(cx: &mut Tes
     assert_eq!(reader_current(&workspace, cx), Some(0));
 }
 
+fn active_epub(
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+) -> Entity<crate::epub::EpubView> {
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        workspace.views[&workspace.state.current()]
+            .as_epub()
+            .expect("book tab")
+            .clone()
+    })
+}
+
+#[gpui::test]
+fn a_broken_book_takes_focus_and_returns_to_the_reader_once_readable(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    // A zip head classifies the file as a book, but nothing parses.
+    let (window, workspace) = workspace_on(cx, "epub-dispatch-recover", |path| {
+        std::fs::write(path, b"PK\x03\x04 not a package").unwrap();
+    });
+    cx.run_until_parked();
+    // Session restore focuses the active tab while the book still loads.
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let tab = workspace.state.current();
+                workspace.views.remove(&tab);
+                workspace.focus_current(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let view = active_epub(&workspace, cx);
+    assert_eq!(reader_current(&workspace, cx), None);
+    let pager = cx.update(|cx| view.read(cx).fallback_view().cloned().expect("paged"));
+    window
+        .update(cx, |_, window, cx| {
+            assert!(pager.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+
+    let path = cx.update(|cx| match view.read(cx).resource() {
+        Resource::Media { path, .. } => path,
+        _ => unreachable!(),
+    });
+    write_epub(&path);
+    window
+        .update(cx, |_, window, cx| {
+            pager.update(cx, |pager, cx| pager.refresh_for_test(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(reader_current(&workspace, cx), Some(0));
+    window
+        .update(cx, |_, window, cx| {
+            assert!(view.read(cx).fallback_view().is_none());
+            assert!(view.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn a_book_over_the_archive_cap_stays_in_the_paged_view(cx: &mut TestAppContext) {
+    let (_window, workspace) = workspace_on(cx, "epub-dispatch-cap", |path| {
+        // Sparse zeros ahead of a valid package: still a readable zip, but
+        // past the pager's 128 MiB on-disk cap.
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        write_epub(path);
+        let book = std::fs::read(path).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(b"PK\x03\x04").unwrap();
+        file.seek(SeekFrom::Start(129 << 20)).unwrap();
+        file.write_all(&book).unwrap();
+    });
+    cx.run_until_parked();
+    let view = active_epub(&workspace, cx);
+    assert_eq!(reader_current(&workspace, cx), None);
+    assert!(cx.update(|cx| view.read(cx).fallback_view().is_some()));
+}
+
 /// Palette, context menu and cheatsheet come from one table (#475): every
 /// EPUB verb has exactly one palette row under the EPUB viewer scope, the
 /// generated menu lists the same rows in the same order (Copy Selection
