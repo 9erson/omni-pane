@@ -587,3 +587,68 @@ fn workspace_select_target(
 ) {
     ws.update(cx, |ws, cx| ws.convert_select_target(target, window, cx));
 }
+
+/// Runs the open sheet after selecting `target` and typing `inputs`.
+fn run_sheet(h: &Harness, cx: &mut TestAppContext, target: FormatId, inputs: &[(&str, &str)]) {
+    h.run(cx, Command::Convert);
+    h.window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, target, window, cx);
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("expected ConvertSheet");
+                };
+                for (key, text) in inputs {
+                    let input = sheet.field_inputs.get(key).unwrap().primary.clone();
+                    input.update(cx, |input, cx| {
+                        input.set_value(text.to_string(), window, cx)
+                    });
+                }
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .update(cx, |ws, cx| ws.convert_sheet_run(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn transparent_svg_converts_to_jpeg_on_the_chosen_matte(cx: &mut TestAppContext) {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"/>"#.to_vec();
+    let h = harness(
+        cx,
+        &[("logo.svg", svg.clone())],
+        ToolCapabilities::default(),
+    );
+    run_sheet(&h, cx, FormatId::Jpeg, &[("matte", "#00FF00")]);
+
+    let out = image::open(h.dir.path().join("logo.jpg"))
+        .unwrap()
+        .into_rgb8();
+    assert_eq!(out.dimensions(), (16, 8));
+    let [r, g, b] = out.get_pixel(3, 3).0;
+    assert!(r < 8 && g > 247 && b < 8, "{r} {g} {b}");
+    assert_eq!(std::fs::read(h.dir.path().join("logo.svg")).unwrap(), svg);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn heic_target_offers_dpi_and_colour_space_and_writes_the_file(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("photo.jpg", jpeg_bytes())],
+        ToolCapabilities::default(),
+    );
+    run_sheet(&h, cx, FormatId::Heic, &[("quality", "60"), ("dpi", "300")]);
+
+    let written = h.dir.path().join("photo.heic");
+    assert_eq!(
+        omni_core::media_transforms::source_dimensions(&written),
+        Some((12, 8))
+    );
+}

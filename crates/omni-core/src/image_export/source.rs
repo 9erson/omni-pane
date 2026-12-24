@@ -25,6 +25,7 @@ pub fn tag_for(edits: &ImageEdits) -> Tag {
     Tag {
         profile: edits.session_profile().map(|(_, data)| data.to_vec()),
         dpi: edits.dpi_override(),
+        ..Tag::default()
     }
 }
 

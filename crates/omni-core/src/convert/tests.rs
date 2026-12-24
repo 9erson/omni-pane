@@ -108,12 +108,12 @@ fn missing_and_broken_optional_tools_are_named_honestly() {
 
     let svg = SourceInfo::new(FormatId::Svg);
     let svg_targets = available_targets_for(&[svg], &empty_caps);
-    let png = svg_targets
+    let pdf = svg_targets
         .iter()
-        .find(|t| t.target == FormatId::Png)
+        .find(|t| t.target == FormatId::Pdf)
         .unwrap();
-    assert!(!png.is_available());
-    assert!(png.availability.reason().unwrap().contains("Inkscape"));
+    assert!(!pdf.is_available());
+    assert!(pdf.availability.reason().unwrap().contains("Inkscape"));
 
     // Audio encoder missing reports the exact encoder name.
     let wav = SourceInfo::new(FormatId::Wav);

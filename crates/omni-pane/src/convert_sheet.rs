@@ -636,6 +636,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        convert::exec::set_svg_rasterizer(crate::svg_raster::rasterize_rgba);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter target format…"));
         cx.subscribe_in(
             &filter,

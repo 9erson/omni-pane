@@ -44,6 +44,10 @@ pub struct Tag {
     /// The ICC profile of the space the pixel values are in; `None` is sRGB.
     pub profile: Option<Vec<u8>>,
     pub dpi: Option<u32>,
+    /// Write a progressive JPEG.
+    pub progressive: bool,
+    /// The TIFF compression tag value; `None` keeps ImageIO's choice.
+    pub tiff_compression: Option<u32>,
 }
 
 /// The targets this host can really write.
@@ -63,7 +67,12 @@ pub fn encode(sequence: Sequence, settings: ExportSettings, tag: &Tag) -> Result
         return Err("Nothing to export".into());
     }
     let mut tag = tag.clone();
-    let convert = (!format.embeds_profile())
+    // A gray profile stays with its gray pixels: there is no RGB to match.
+    let gray = tag
+        .profile
+        .as_deref()
+        .is_some_and(|icc| icc.get(16..20) == Some(b"GRAY"));
+    let convert = (!format.embeds_profile() && !gray)
         .then(|| tag.profile.take())
         .flatten();
     let mut frames = Vec::with_capacity(count);
@@ -101,6 +110,39 @@ pub fn encode(sequence: Sequence, settings: ExportSettings, tag: &Tag) -> Result
     }
 }
 
+/// `bytes` with the resolution in its `jp2h` / `res ` box set to `dpi`.
+/// ImageIO always writes 72 there. Resolution is stored per metre, as
+/// `dpi / 254 * 10^4`.
+#[cfg(any(target_os = "macos", test))]
+fn jp2_with_resolution(mut bytes: Vec<u8>, dpi: u32) -> Option<Vec<u8>> {
+    /// The `(payload start, end)` of the first `name` box in `bytes[from..to]`.
+    fn find(bytes: &[u8], name: &[u8], mut from: usize, to: usize) -> Option<(usize, usize)> {
+        loop {
+            let header = bytes.get(from..from + 8)?;
+            let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+            if length < 8 || from + length > to {
+                return None;
+            }
+            if &header[4..] == name {
+                return Some((from + 8, from + length));
+            }
+            from += length;
+        }
+    }
+    let [high, low] = u16::try_from(dpi).ok()?.to_be_bytes();
+    let value = [high, low, 0, 254, high, low, 0, 254, 4, 4];
+    let header = find(&bytes, b"jp2h", 0, bytes.len())?;
+    let res = find(&bytes, b"res ", header.0, header.1)?;
+    let mut written = false;
+    for name in [b"resc", b"resd"] {
+        if let Some((start, end)) = find(&bytes, name, res.0, res.1) {
+            bytes.get_mut(start..end)?.copy_from_slice(&value);
+            written = true;
+        }
+    }
+    written.then_some(bytes)
+}
+
 /// Color-match into sRGB, leaving alpha exactly as it was.
 fn to_srgb(pixels: RgbaImage, profile: &[u8]) -> Result<RgbaImage, String> {
     crate::image_colorsync::to_srgb(&pixels, Some(profile))
@@ -134,7 +176,8 @@ mod imageio {
 mod imageio {
     use super::{ExportFormat, ExportSettings, Frame, Tag};
     use objc2_core_foundation::{
-        CFArray, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL,
+        CFArray, CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString,
+        CFType, CFURL,
     };
     use objc2_core_graphics::{
         CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
@@ -210,8 +253,8 @@ mod imageio {
             None => CGColorSpace::with_name(Some(&CFString::from_str("kCGColorSpaceSRGB"))),
         };
         space
-            .filter(|space| CGColorSpace::number_of_components(Some(space)) == 3)
-            .ok_or_else(|| "Export needs an RGB colour profile".into())
+            .filter(|space| matches!(CGColorSpace::number_of_components(Some(space)), 1 | 3))
+            .ok_or_else(|| "Export needs an RGB or gray colour profile".into())
     }
 
     fn cg_image(
@@ -231,7 +274,26 @@ mod imageio {
         // 32-bit floats; every other deep target keeps the input depth.
         let wide = settings.depth > 8
             && !(settings.format == ExportFormat::OpenExr && settings.depth == 16);
-        let (data, bits, order) = if wide {
+        // A gray space takes one value per pixel, plus alpha when needed.
+        // The pixels are already gray, so the first channel is the value.
+        let gray = CGColorSpace::number_of_components(Some(space)) == 1;
+        let channels = match (gray, opaque) {
+            (false, _) => 4,
+            (true, false) => 2,
+            (true, true) => 1,
+        };
+        let alpha = match (gray, opaque) {
+            (true, true) => CGImageAlphaInfo::None,
+            _ => alpha,
+        };
+        let (data, bits, order) = if gray {
+            let data: Vec<u8> = frame
+                .pixels
+                .pixels()
+                .flat_map(|p| [p[0], p[3]].into_iter().take(channels))
+                .collect();
+            (data, 8, 0)
+        } else if wide {
             let data: Vec<u8> = frame
                 .pixels
                 .as_raw()
@@ -250,8 +312,8 @@ mod imageio {
                 width as usize,
                 height as usize,
                 bits,
-                bits * 4,
-                width as usize * bits / 2,
+                bits * channels,
+                width as usize * bits * channels / 8,
                 Some(space),
                 CGBitmapInfo::from_bits_retain(alpha.0 | order),
                 Some(&provider),
@@ -330,6 +392,26 @@ mod imageio {
                 entries.push((x, number(f64::from(dpi))));
                 entries.push((y, number(f64::from(dpi))));
             }
+            // SAFETY: ImageIO's constant keys.
+            unsafe {
+                use objc2_image_io::*;
+                if tag.progressive && format == ExportFormat::Jpeg {
+                    let on: CFRetained<CFType> =
+                        CFRetained::<CFType>::from(&**CFBoolean::new(true));
+                    entries.push((
+                        kCGImagePropertyJFIFDictionary,
+                        nested(&[(kCGImagePropertyJFIFIsProgressive, on)]),
+                    ));
+                }
+                if let Some(code) = tag.tiff_compression
+                    && format == ExportFormat::Tiff
+                {
+                    entries.push((
+                        kCGImagePropertyTIFFDictionary,
+                        nested(&[(kCGImagePropertyTIFFCompression, integer(code))]),
+                    ));
+                }
+            }
             if let Some((container, _, delay_key)) = animation {
                 let seconds = f64::from(frame.delay_ms) / 1000.0;
                 entries.push((container, nested(&[(delay_key, number(seconds))])));
@@ -341,6 +423,11 @@ mod imageio {
         // SAFETY: every declared image was added.
         if !unsafe { destination.finalize() } {
             return Err(refused());
+        }
+        if let Some(dpi) = tag.dpi
+            && format == ExportFormat::Jpeg2000
+        {
+            return super::jp2_with_resolution(data.to_vec(), dpi).ok_or_else(refused);
         }
         Ok(data.to_vec())
     }

@@ -75,6 +75,7 @@ pub enum FormatId {
     Avif,
     Ico,
     Icns,
+    Jpeg2000,
     // Vector
     Svg,
     // Audio
@@ -127,6 +128,7 @@ impl FormatId {
         Self::Avif,
         Self::Ico,
         Self::Icns,
+        Self::Jpeg2000,
         Self::Svg,
         Self::Wav,
         Self::Flac,
@@ -173,7 +175,8 @@ impl FormatId {
             | Self::Heif
             | Self::Avif
             | Self::Ico
-            | Self::Icns => FormatCategory::Image,
+            | Self::Icns
+            | Self::Jpeg2000 => FormatCategory::Image,
             Self::Svg => FormatCategory::Vector,
             Self::Wav
             | Self::Flac
@@ -217,6 +220,7 @@ impl FormatId {
             Self::Avif => "AVIF",
             Self::Ico => "ICO",
             Self::Icns => "ICNS",
+            Self::Jpeg2000 => "JPEG 2000",
             Self::Svg => "SVG",
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
@@ -269,6 +273,7 @@ impl FormatId {
             Self::Avif => &["avif"],
             Self::Ico => &["ico"],
             Self::Icns => &["icns"],
+            Self::Jpeg2000 => &["jp2"],
             Self::Svg => &["svg"],
             Self::Wav => &["wav"],
             Self::Flac => &["flac"],
@@ -327,6 +332,7 @@ impl FormatId {
                 "AVIF" => Some(Self::Avif),
                 "ICO" => Some(Self::Ico),
                 "ICNS" => Some(Self::Icns),
+                "JP2" => Some(Self::Jpeg2000),
                 "SVG" => Some(Self::Svg),
                 _ => None,
             };
@@ -350,6 +356,7 @@ impl FormatId {
                 | Self::Avif
                 | Self::Ico
                 | Self::Icns
+                | Self::Jpeg2000
                 | Self::Svg
         )
     }
@@ -361,6 +368,7 @@ impl FormatId {
                 | Self::Heic
                 | Self::Heif
                 | Self::Avif
+                | Self::Jpeg2000
                 | Self::Mp3
                 | Self::M4a
                 | Self::Aac
@@ -549,6 +557,8 @@ impl SourceInfo {
                 info.has_alpha = format.supports_alpha();
             }
         }
+        // An SVG canvas is transparent unless its artwork covers it.
+        info.has_alpha |= format == FormatId::Svg;
         Some(info)
     }
 
@@ -938,7 +948,7 @@ pub fn fidelity_notes(
     let target = route.target;
 
     // Image disclosures.
-    if source.format.category() == FormatCategory::Image
+    if (source.format.category() == FormatCategory::Image || source.format == FormatId::Svg)
         && target.category() == FormatCategory::Image
     {
         let keep_alpha = values
@@ -974,6 +984,21 @@ pub fn fidelity_notes(
                 severity: FidelitySeverity::Info,
                 title: "Lossless WebP".into(),
                 detail: "The built-in WebP encoder writes lossless pixels.".into(),
+            });
+        }
+        if source.format == FormatId::Svg {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Vector artwork will be rasterized".into(),
+                detail: "The SVG is drawn once at its own size.".into(),
+            });
+        }
+        if target == FormatId::Gif {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "GIF limits".into(),
+                detail: "At most 256 colours, on/off transparency, no DPI or colour profile."
+                    .into(),
             });
         }
         if target.is_lossy() && !source.format.is_lossy() {

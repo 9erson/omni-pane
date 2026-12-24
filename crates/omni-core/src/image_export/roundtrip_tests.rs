@@ -169,6 +169,7 @@ fn profiles_are_embedded_where_possible_and_converted_otherwise() {
     let tag = Tag {
         profile: Some(p3),
         dpi: None,
+        ..Tag::default()
     };
     for format in encode::available()
         .into_iter()
@@ -347,6 +348,7 @@ fn pdf_export_writes_one_page_per_frame_in_order() {
     let tag = Tag {
         profile: None,
         dpi: Some(144),
+        ..Tag::default()
     };
     let bytes = encode::encode(pages(), single, &tag).unwrap();
     let read = read_pdf(&bytes);

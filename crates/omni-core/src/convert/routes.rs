@@ -86,13 +86,149 @@ const AUDIO_BITRATES: &[(&str, &str)] = &[
     ("320", "320 kbps"),
 ];
 
+const FIT_MODES: &[(&str, &str)] = &[
+    ("none", "Off"),
+    ("max", "Max"),
+    ("crop", "Crop"),
+    ("scale", "Scale"),
+    ("pad", "Pad"),
+];
+const COLOR_SPACES: &[(&str, &str)] = &[
+    ("srgb", "sRGB"),
+    ("p3", "Display P3"),
+    ("gray", "Grayscale"),
+];
+const SRGB_OR_GRAY: &[(&str, &str)] = &[("srgb", "sRGB"), ("gray", "Grayscale")];
+const TIFF_COMPRESSIONS: &[(&str, &str)] =
+    &[("none", "None"), ("lzw", "LZW"), ("deflate", "Deflate")];
+
+fn choice(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+) -> OptionField {
+    OptionField {
+        key,
+        label,
+        description,
+        kind: OptionKind::EnumChoice {
+            choices,
+            default: choices[0].0,
+        },
+        visible_when: VisibilityCondition::Always,
+        required: true,
+    }
+}
+
+/// Fit geometry, available for every image target.
+fn fit_fields() -> [OptionField; 3] {
+    [
+        choice(
+            "fit",
+            "Fit",
+            "How the image is fitted into the width and height below.",
+            FIT_MODES,
+        ),
+        OptionField {
+            key: "fit_size",
+            label: "Width × Height",
+            description: "Target box in pixels.",
+            kind: OptionKind::Dimensions {
+                min: 1,
+                max: 100_000,
+                default_width: 1920,
+                default_height: 1080,
+                default_lock_aspect: false,
+            },
+            visible_when: VisibilityCondition::NotEquals {
+                key: "fit",
+                value: "none",
+            },
+            required: true,
+        },
+        OptionField {
+            key: "pad_color",
+            label: "Pad Color",
+            description: "Color of the bars added around the image.",
+            kind: OptionKind::ColorHex { default: "#FFFFFF" },
+            visible_when: VisibilityCondition::Equals {
+                key: "fit",
+                value: "pad",
+            },
+            required: true,
+        },
+    ]
+}
+
+/// Options only the platform encoder honors.
+fn native_fields(target: FormatId) -> Vec<OptionField> {
+    let mut fields = Vec::new();
+    match target {
+        FormatId::Jpeg => fields.push(OptionField {
+            key: "progressive",
+            label: "Progressive",
+            description: "Write a progressive JPEG.",
+            kind: OptionKind::Bool { default: false },
+            visible_when: VisibilityCondition::Always,
+            required: false,
+        }),
+        FormatId::Tiff => fields.push(choice(
+            "tiff_compression",
+            "Compression",
+            "Lossless TIFF compression.",
+            TIFF_COMPRESSIONS,
+        )),
+        FormatId::Gif => {
+            fields.push(choice(
+                "color_space",
+                "Color Space",
+                "Colors of the written pixels.",
+                SRGB_OR_GRAY,
+            ));
+            return fields;
+        }
+        FormatId::Png | FormatId::Heic | FormatId::Avif | FormatId::Jpeg2000 => {}
+        _ => return fields,
+    }
+    fields.push(OptionField {
+        key: "dpi",
+        label: "DPI (0 = unset)",
+        description: "Pixel density written to the file.",
+        kind: OptionKind::IntRange {
+            min: 0,
+            max: 2400,
+            step: 1,
+            unit: "",
+            default: 0,
+        },
+        visible_when: VisibilityCondition::Always,
+        required: true,
+    });
+    fields.push(choice(
+        "color_space",
+        "Color Space",
+        "Convert the pixels and embed the matching profile.",
+        // macOS cannot read back a Display P3 profile in JPEG 2000.
+        if target == FormatId::Jpeg2000 {
+            SRGB_OR_GRAY
+        } else {
+            COLOR_SPACES
+        },
+    ));
+    fields
+}
+
 fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema {
     let mut fields = Vec::new();
-    if matches!(target, FormatId::Jpeg) {
+    if matches!(
+        target,
+        FormatId::Jpeg | FormatId::Heic | FormatId::Avif | FormatId::Jpeg2000
+    ) {
         fields.push(OptionField {
             key: "quality",
             label: "Quality",
-            description: "Lossy JPEG compression quality (1–100).",
+            description: "Lossy compression quality (1–100).",
             kind: OptionKind::IntRange {
                 min: 1,
                 max: 100,
@@ -145,6 +281,10 @@ fn image_convert_schema(target: FormatId, default_quality: i64) -> OptionSchema 
         visible_when: VisibilityCondition::Always,
         required: true,
     });
+    fields.extend(fit_fields());
+    if super::native_macos_available() {
+        fields.extend(native_fields(target));
+    }
     OptionSchema::new(fields)
 }
 
@@ -322,6 +462,88 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             schema: image_convert_schema(target, 85),
             summary: "Fallback decode/encode via FFmpeg when ImageIO is unavailable",
             provider: RouteProvider::PlannedOnly,
+        });
+    }
+
+    // --- Image: Tier 2 macOS ImageIO encoders (#628) ---
+    for (id, sources, target, summary) in [
+        (
+            "image.imageio.heic",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Heic,
+            "HEIC via macOS ImageIO",
+        ),
+        (
+            "image.imageio.avif",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Avif,
+            "AVIF via macOS ImageIO",
+        ),
+        (
+            "image.imageio.jp2",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Jpeg2000,
+            "JPEG 2000 via macOS ImageIO",
+        ),
+        (
+            "image.imageio.gif",
+            RASTER_BUILTIN_SOURCES,
+            FormatId::Gif,
+            "GIF via macOS ImageIO",
+        ),
+        (
+            "image.macos.heic",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Heic,
+            "HEIC via macOS ImageIO",
+        ),
+        (
+            "image.macos.avif",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Avif,
+            "AVIF via macOS ImageIO",
+        ),
+        (
+            "image.macos.jp2",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Jpeg2000,
+            "JPEG 2000 via macOS ImageIO",
+        ),
+        (
+            "image.macos.gif",
+            RASTER_NATIVE_SOURCES,
+            FormatId::Gif,
+            "GIF via macOS ImageIO",
+        ),
+    ] {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target,
+            engine: EngineTier::NativeMacOS,
+            required_encoders: &[],
+            schema: image_convert_schema(target, 85),
+            summary,
+            provider: RouteProvider::Image { target },
+        });
+    }
+
+    // --- Image: SVG raster at the drawing's own size (#628) ---
+    for (id, target) in [
+        ("image.svg.png", FormatId::Png),
+        ("image.svg.jpeg", FormatId::Jpeg),
+    ] {
+        routes.push(ConversionRoute {
+            id,
+            sources: SVG_SOURCES,
+            operation: OperationKind::Convert,
+            target,
+            engine: EngineTier::BuiltIn,
+            required_encoders: &[],
+            schema: image_convert_schema(target, 85),
+            summary: "Rasterize the SVG locally",
+            provider: RouteProvider::Image { target },
         });
     }
 

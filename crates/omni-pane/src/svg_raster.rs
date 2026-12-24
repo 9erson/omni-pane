@@ -120,11 +120,32 @@ fn render_tree(
     })
 }
 
-/// Shared RGBA-to-BGRA conversion helper: converts a `tiny_skia` premultiplied
-/// RGBA pixmap into a GPUI [`RenderImage`] frame off the main thread. Pixels
-/// are un-premultiplied, then the R and B channels are swapped to the BGRA
-/// layout GPUI expects (same swap as `viewer::rgba_to_bgra_frame`).
-pub(crate) fn pixmap_to_render_image(pixmap: tiny_skia::Pixmap) -> Arc<RenderImage> {
+/// Straight-alpha pixels of the SVG file at `path`, one pixel per SVG unit,
+/// for conversion to a raster file (#628).
+pub(crate) fn rasterize_rgba(path: &std::path::Path) -> Result<image::RgbaImage, String> {
+    let too_big = std::fs::metadata(path).map_err(|e| e.to_string())?.len()
+        > omni_core::viewer::MAX_SVG_INSPECT_BYTES as u64;
+    if too_big {
+        return Err("SVG file is too large to rasterize".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(&prepare_source(&text)?, &svg_usvg_options())
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size().to_int_size();
+    if omni_core::media_transforms::exceeds_pixel_cap(size.width().into(), size.height().into()) {
+        return Err(omni_core::image_encode::TOO_LARGE.into());
+    }
+    let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())
+        .ok_or_else(|| "Invalid SVG raster target".to_string())?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    Ok(unpremultiplied(pixmap))
+}
+
+fn unpremultiplied(pixmap: tiny_skia::Pixmap) -> image::RgbaImage {
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = image::RgbaImage::from_raw(width, height, pixmap.take())
         .expect("pixmap dimensions match the buffer");
@@ -144,6 +165,15 @@ pub(crate) fn pixmap_to_render_image(pixmap: tiny_skia::Pixmap) -> Arc<RenderIma
             pixel[2] = un(pixel[2]);
         }
     }
+    rgba
+}
+
+/// Shared RGBA-to-BGRA conversion helper: converts a `tiny_skia` premultiplied
+/// RGBA pixmap into a GPUI [`RenderImage`] frame off the main thread. Pixels
+/// are un-premultiplied, then the R and B channels are swapped to the BGRA
+/// layout GPUI expects (same swap as `viewer::rgba_to_bgra_frame`).
+pub(crate) fn pixmap_to_render_image(pixmap: tiny_skia::Pixmap) -> Arc<RenderImage> {
+    let rgba = unpremultiplied(pixmap);
     // The shared helper swaps premultiplied-free RGBA into the BGRA frame
     // GPUI expects (viewer::rgba_to_bgra_frame).
     crate::viewer::rgba_to_render_image(rgba)

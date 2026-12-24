@@ -389,7 +389,9 @@ fn validate_field(
             OptionKind::Dimensions { min, max, .. },
             OptionValue::Dimensions { width, height, .. },
         ) => {
-            if *width < min || *width > max || *height < min || *height > max {
+            if crate::media_transforms::exceeds_pixel_cap((*width).into(), (*height).into()) {
+                push(errors, format!("{} exceeds 50 megapixels", field.label));
+            } else if *width < min || *width > max || *height < min || *height > max {
                 push(
                     errors,
                     format!("{} must be between {min} and {max} px", field.label),

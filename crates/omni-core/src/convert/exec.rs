@@ -8,13 +8,19 @@ use crate::audio_edit::convert::{
     Conversion as AudioConversion, Stage as AudioStage, Target as AudioTarget,
 };
 use crate::export::Export;
-use crate::media_transforms::{
-    SourceImageFormat, decode_native_image, exceeds_pixel_cap, exif_orientation, oriented_rgba,
-    resize_rgba, source_format_for,
+use crate::image_encode::{
+    ColorSpace, EncodeOptions, FitMode, ImageEncoder, TOO_LARGE, TiffCompression, apply_fit,
+    platform_encoder,
 };
-use image::{DynamicImage, ImageFormat as ImgFmt, Rgba, RgbaImage};
-use std::io::{Cursor, Write};
+use crate::image_export::{ExportFormat, flatten};
+use crate::media_transforms::{
+    SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, resize_rgba,
+    source_format_for,
+};
+use image::{DynamicImage, ImageFormat as ImgFmt, RgbaImage};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn opt_int(values: &OptionValues, key: &str, default: i64) -> i64 {
     values
@@ -45,44 +51,117 @@ fn opt_matte(values: &OptionValues) -> [u8; 3] {
         .unwrap_or([255, 255, 255])
 }
 
-/// Convert or optimize a raster image at `source` into `staged` using the
-/// validated option values. Re-encodes decoded pixels, so EXIF/XMP/IPTC
-/// metadata are always stripped. Never modifies `source`.
+/// Renders an SVG file to straight-alpha pixels at its own size. The renderer
+/// lives in the app crate, which registers it here.
+pub type SvgRasterizer = fn(&Path) -> Result<RgbaImage, String>;
+
+static SVG_RASTERIZER: OnceLock<SvgRasterizer> = OnceLock::new();
+
+pub fn set_svg_rasterizer(rasterizer: SvgRasterizer) {
+    let _ = SVG_RASTERIZER.set(rasterizer);
+}
+
+/// Targets the built-in Rust encoders cannot write at all.
+fn needs_platform(target: FormatId) -> bool {
+    matches!(
+        target,
+        FormatId::Heic | FormatId::Avif | FormatId::Jpeg2000 | FormatId::Gif
+    )
+}
+
+fn encode_options(target: FormatId, values: &OptionValues) -> Option<EncodeOptions> {
+    let format = match target {
+        FormatId::Png => ExportFormat::Png,
+        FormatId::Jpeg => ExportFormat::Jpeg,
+        FormatId::Tiff => ExportFormat::Tiff,
+        FormatId::Heic => ExportFormat::Heic,
+        FormatId::Avif => ExportFormat::Avif,
+        FormatId::Jpeg2000 => ExportFormat::Jpeg2000,
+        FormatId::Gif => ExportFormat::Gif,
+        _ => return None,
+    };
+    let mut options = EncodeOptions::new(format);
+    options.quality = opt_int(values, "quality", 85).clamp(1, 100) as u8;
+    options.progressive = opt_bool(values, "progressive", false);
+    options.tiff_compression = match opt_choice(values, "tiff_compression", "none") {
+        "lzw" => TiffCompression::Lzw,
+        "deflate" => TiffCompression::Deflate,
+        _ => TiffCompression::None,
+    };
+    options.dpi = u32::try_from(opt_int(values, "dpi", 0))
+        .ok()
+        .filter(|&dpi| dpi > 0);
+    options.color_space = match opt_choice(values, "color_space", "srgb") {
+        "p3" => ColorSpace::DisplayP3,
+        "gray" => ColorSpace::Grayscale,
+        _ => ColorSpace::Srgb,
+    };
+    options.matte = opt_matte(values);
+    Some(options)
+}
+
+fn fit_request(values: &OptionValues) -> Option<((u32, u32), FitMode)> {
+    let mode = match opt_choice(values, "fit", "none") {
+        "max" => FitMode::Max,
+        "crop" => FitMode::Crop,
+        "scale" => FitMode::Scale,
+        "pad" => FitMode::Pad {
+            color: values
+                .get("pad_color")
+                .and_then(OptionValue::as_text)
+                .and_then(parse_color_hex)
+                .unwrap_or([255, 255, 255]),
+        },
+        _ => return None,
+    };
+    match values.get("fit_size") {
+        Some(&OptionValue::Dimensions { width, height, .. }) => Some(((width, height), mode)),
+        _ => None,
+    }
+}
+
+/// Convert or optimize an image at `source` into `staged` using the validated
+/// option values. Re-encodes decoded pixels, so EXIF/XMP/IPTC metadata are
+/// always stripped. Never modifies `source`.
 pub fn execute_image(
     source: &Path,
     staged: &Path,
     target: FormatId,
     values: &OptionValues,
 ) -> Result<(), String> {
+    execute_image_with(source, staged, target, values, platform_encoder())
+}
+
+/// [`execute_image`] with the platform encoder injected.
+pub fn execute_image_with(
+    source: &Path,
+    staged: &Path,
+    target: FormatId,
+    values: &OptionValues,
+    platform: Option<&dyn ImageEncoder>,
+) -> Result<(), String> {
     let quality = opt_int(values, "quality", 85).clamp(1, 100) as u8;
     let keep_alpha = opt_bool(values, "keep_alpha", true);
     let matte = opt_matte(values);
     let resize_percent = opt_int(values, "resize_percent", 100).clamp(10, 100) as f64 / 100.0;
 
-    let mut rgba =
-        if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
-            let decoded = decode_native_image(source, None)?;
-            decoded.into_rgba8()
-        } else {
-            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-            let reader = image::ImageReader::new(Cursor::new(&bytes))
-                .with_guessed_format()
-                .map_err(|e| e.to_string())?;
-            if let Ok((w, h)) = reader.into_dimensions()
-                && exceeds_pixel_cap(u64::from(w), u64::from(h))
-            {
-                return Err("Image exceeds the 50-megapixel limit".into());
-            }
-            let decoded = image::ImageReader::new(Cursor::new(&bytes))
-                .with_guessed_format()
-                .map_err(|e| e.to_string())?
-                .decode()
-                .map_err(|e| e.to_string())?;
-            oriented_rgba(decoded, exif_orientation(source))
-        };
+    let mut rgba = if FormatId::from_path(source) == Some(FormatId::Svg) {
+        let rasterize = SVG_RASTERIZER
+            .get()
+            .ok_or("SVG rendering is unavailable in this process")?;
+        rasterize(source)?
+    } else if source_format_for(source).is_some_and(SourceImageFormat::is_native_decode_only) {
+        decode_native_image(source, None)?.into_rgba8()
+    } else {
+        let (w, h) = image::image_dimensions(source).unwrap_or_default();
+        if exceeds_pixel_cap(u64::from(w), u64::from(h)) {
+            return Err(TOO_LARGE.into());
+        }
+        decode_upright(source)?
+    };
 
     if exceeds_pixel_cap(u64::from(rgba.width()), u64::from(rgba.height())) {
-        return Err("Image exceeds the 50-megapixel limit".into());
+        return Err(TOO_LARGE.into());
     }
 
     if resize_percent < 0.999 {
@@ -90,17 +169,35 @@ pub fn execute_image(
         let new_h = (f64::from(rgba.height()) * resize_percent).round().max(1.0) as u32;
         rgba = resize_rgba(rgba, new_w, new_h);
     }
+    if let Some((size, mode)) = fit_request(values) {
+        rgba = apply_fit(rgba, size, mode)?;
+    }
 
     let must_flatten = !target.supports_alpha() || !keep_alpha;
     if must_flatten {
-        let mut flat = RgbaImage::from_pixel(
-            rgba.width(),
-            rgba.height(),
-            Rgba([matte[0], matte[1], matte[2], 255]),
-        );
-        image::imageops::overlay(&mut flat, &rgba, 0, 0);
-        rgba = flat;
+        rgba = flatten(rgba, matte);
     }
+
+    // The built-in encoders stay in charge of PNG and JPEG unless an option
+    // only the platform honors is set.
+    let platform_options = encode_options(target, values).filter(|o| {
+        needs_platform(target)
+            || (target == FormatId::Tiff && platform.is_some())
+            || o.progressive
+            || o.dpi.is_some()
+            || o.color_space != ColorSpace::Srgb
+            || o.tiff_compression != TiffCompression::None
+    });
+    let platform_bytes = match platform_options {
+        Some(options) => {
+            let encoder = platform.ok_or("These output options need macOS ImageIO")?;
+            Some(encoder.encode(rgba.clone(), &options)?)
+        }
+        None if needs_platform(target) => {
+            return Err(format!("{} output needs macOS ImageIO", target.label()));
+        }
+        None => None,
+    };
 
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -109,6 +206,9 @@ pub fn execute_image(
         .map_err(|e| e.to_string())?;
     let mut writer = std::io::BufWriter::new(file);
     let encoded = match target {
+        _ if platform_bytes.is_some() => writer
+            .write_all(&platform_bytes.unwrap_or_default())
+            .map_err(|e| e.to_string()),
         FormatId::Jpeg => {
             let mut encoder =
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);

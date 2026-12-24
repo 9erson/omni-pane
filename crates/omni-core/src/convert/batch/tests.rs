@@ -112,7 +112,7 @@ fn applicability_needs_one_runnable_member() {
     let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
     let convert = |names: &[&str]| batch_applicable(&paths(names), OperationKind::Convert);
     assert!(convert(&["/x/a.png", "/x/b.bin"]));
-    assert!(!convert(&["/x/a.bin", "/x/b.pdf", "/x/c.svg"]));
+    assert!(!convert(&["/x/a.bin", "/x/b.pdf", "/x/c.icns"]));
     assert!(!batch_applicable(
         &paths(&["/x/a.pdf"]),
         OperationKind::Optimize
