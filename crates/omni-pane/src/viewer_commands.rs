@@ -309,6 +309,20 @@ pub(crate) enum EpubCommand {
     /// Copy the chapter text selection (#394) to the clipboard in reading
     /// order. Silent no-op with no selection; read-only.
     CopySelection,
+    /// Export the whole book as a bounded PDF (#384) to a new path.
+    ExportPdf,
+    /// Export as plain text (#398) to a new path.
+    ExportText(EpubExportScope),
+    /// Export as Markdown (#398) to a new path.
+    ExportMarkdown(EpubExportScope),
+}
+
+/// Scope of an EPUB text/Markdown export (#398): the whole book in reading
+/// order, or the chapter the reading surface is currently showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum EpubExportScope {
+    Book,
+    Chapter,
 }
 
 /// The wrapped viewer command: the payload names its owning viewer by type.

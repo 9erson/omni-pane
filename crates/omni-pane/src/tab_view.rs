@@ -428,7 +428,8 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx.new(|cx| EpubView::new(path, on_command, w, cx));
+        let workspace = cx.weak_entity();
+        let view = cx.new(|cx| EpubView::new(path, on_command, workspace, w, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
         Self::Epub(view)
     }
@@ -1035,7 +1036,7 @@ impl TabView {
             Self::Epub(view) => {
                 if let ViewerCommand::Epub(epub) = cmd {
                     let view = view.clone();
-                    view.update(cx, |view, cx| view.apply_epub_command(epub, cx));
+                    view.update(cx, |view, cx| view.apply_epub_command(epub, w, cx));
                     true
                 } else {
                     false

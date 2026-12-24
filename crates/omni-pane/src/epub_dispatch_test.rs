@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
-use crate::viewer_commands::{EpubCommand, ViewerCommand};
+use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -202,35 +202,6 @@ fn chapter_commands_apply_only_to_epub_viewer_tabs() {
     }
 }
 
-#[test]
-fn epub_commands_do_not_apply_without_a_live_reader() {
-    // Even for a `.epub` path, the scope gate must follow reader presence:
-    // with no reading surface attached (epub_reader_active = false) the
-    // commands must not apply — guarding against the old extension-only
-    // classification returning.
-    let epub =
-        std::env::temp_dir().join(format!("omni-epub-no-reader-{}.epub", std::process::id()));
-    write_epub(&epub);
-    let epub = epub.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
-        pinned: false,
-        preview: false,
-    });
-    for command in [Command::ExportEpubPdf] {
-        assert!(!crate::command_registry::command_applies(
-            epub_tab,
-            None,
-            None,
-            None,
-            false,
-            &[],
-            &command,
-            false
-        ));
-    }
-}
-
 #[gpui::test]
 fn next_and_previous_chapter_dispatch_move_the_reader_with_clamping(cx: &mut TestAppContext) {
     let (window, workspace) = workspace_on(cx, "epub-dispatch", |path| write_epub(path));
@@ -340,13 +311,21 @@ fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
         EpubCommand::PreviousChapter,
         EpubCommand::NextChapter,
         EpubCommand::CopySelection,
+        EpubCommand::ExportPdf,
+        EpubCommand::ExportText(EpubExportScope::Book),
+        EpubCommand::ExportMarkdown(EpubExportScope::Book),
+        EpubCommand::ExportText(EpubExportScope::Chapter),
+        EpubCommand::ExportMarkdown(EpubExportScope::Chapter),
     ];
     // Exhaustive: a new verb must join the list above.
     for verb in all {
         match verb {
             EpubCommand::PreviousChapter
             | EpubCommand::NextChapter
-            | EpubCommand::CopySelection => {}
+            | EpubCommand::CopySelection
+            | EpubCommand::ExportPdf
+            | EpubCommand::ExportText(_)
+            | EpubCommand::ExportMarkdown(_) => {}
         }
     }
     let palette: Vec<(&str, Command)> = PALETTE_COMMANDS

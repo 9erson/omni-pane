@@ -4,14 +4,15 @@
 //! lives in [`crate::epub_reader`]. The paged viewer is embedded only for the
 //! toolbar's Hex inspection and for a book whose package no longer parses.
 
+use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
-use crate::viewer_commands::{EpubCommand, ViewerCommand};
+use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, Window, div, prelude::*, px, rgba,
+    MouseUpEvent, Pixels, Point, Render, WeakEntity, Window, div, prelude::*, px, rgba,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -19,10 +20,10 @@ use gpui_component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use omni_core::epub_selection::{ChapterLineMap, ChapterSelectionModel};
-use omni_core::pager::{self, Preview, Request};
+use omni_core::pager::{self, EpubTextFormat, Preview, Request};
 use omni_core::{MediaState, Resource};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
@@ -36,6 +37,8 @@ struct Fallback {
 
 pub struct EpubView {
     shell: ViewerShell,
+    /// Where export summaries are reported.
+    workspace: WeakEntity<Workspace>,
     /// The resolved chapter list and reading state; `None` while loading or
     /// when the pager fallback stands in.
     reader: Option<ReaderState>,
@@ -67,11 +70,13 @@ impl EpubView {
     pub(crate) fn new(
         path: PathBuf,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut result = Self {
             shell: ViewerShell::new(&path, on_command, cx),
+            workspace,
             reader: None,
             preview: None,
             fallback: None,
@@ -204,12 +209,24 @@ impl EpubView {
     }
 
     /// Owning-tab dispatch of the EPUB viewer's registry verbs.
-    pub(crate) fn apply_epub_command(&mut self, cmd: EpubCommand, cx: &mut Context<Self>) {
+    pub(crate) fn apply_epub_command(
+        &mut self,
+        cmd: EpubCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match cmd {
             EpubCommand::PreviousChapter | EpubCommand::NextChapter => {
                 self.chapter_command(cmd, cx)
             }
             EpubCommand::CopySelection => self.copy_epub_selection(cx),
+            EpubCommand::ExportPdf => self.export_pdf(window, cx),
+            EpubCommand::ExportText(scope) => {
+                self.export_text(scope, EpubTextFormat::Text, window, cx)
+            }
+            EpubCommand::ExportMarkdown(scope) => {
+                self.export_text(scope, EpubTextFormat::Markdown, window, cx)
+            }
         }
     }
 
@@ -343,7 +360,10 @@ impl EpubView {
         match cmd {
             EpubCommand::NextChapter => reader.go_next(),
             EpubCommand::PreviousChapter => reader.go_previous(),
-            EpubCommand::CopySelection => return,
+            EpubCommand::CopySelection
+            | EpubCommand::ExportPdf
+            | EpubCommand::ExportText(_)
+            | EpubCommand::ExportMarkdown(_) => return,
         }
         // A chapter switch clears the text selection (#394).
         self.epub_sel.clear();
@@ -468,6 +488,116 @@ impl EpubView {
                     this.notice = Some(format!("Could not save reader preferences · {error}"));
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // --- Exports (#384/#398) ---
+
+    /// Export the book as a bounded PDF (#384). The completion summary
+    /// carries the page, skipped-chapter, replacement and truncation counts;
+    /// a book with zero readable chapters refuses and writes no file.
+    fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = self.epub_export_plan() else {
+            return;
+        };
+        let path = self.shell.watch.path().to_owned();
+        let suggested = format!("{}.pdf", file_stem(&path));
+        self.export_file(
+            suggested,
+            move |dest| {
+                let export = pager::export_book_pdf(&path, &plan, &AtomicBool::new(false))?;
+                omni_core::export::write_copy(&dest, &export.bytes)?;
+                Ok(omni_core::epub_pdf::export_summary(&export))
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Export the book or its current chapter as plain text or Markdown
+    /// (#398), straight from the pager seam's per-chapter extraction.
+    fn export_text(
+        &mut self,
+        scope: EpubExportScope,
+        format: EpubTextFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan) = self.epub_export_plan() else {
+            return;
+        };
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let path = self.shell.watch.path().to_owned();
+        let stem = file_stem(&path);
+        let ext = format.extension();
+        let (suggested, chapter) = match scope {
+            EpubExportScope::Book => (format!("{stem}.{ext}"), None),
+            EpubExportScope::Chapter => {
+                let title = reader
+                    .chapters
+                    .get(reader.current)
+                    .map_or("chapter", |ch| ch.title.as_str())
+                    .replace(['/', ':'], " ");
+                (format!("{stem} - {title}.{ext}"), Some(reader.current))
+            }
+        };
+        self.export_file(
+            suggested,
+            move |dest| {
+                let cancelled = AtomicBool::new(false);
+                let export = match chapter {
+                    Some(index) => {
+                        pager::export_chapter_text(&path, index, &plan, format, &cancelled)?
+                    }
+                    None => pager::export_book_text(&path, &plan, format, &cancelled)?,
+                };
+                omni_core::export::write_copy(&dest, &export.bytes)?;
+                Ok(pager::text_export_summary(&export))
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The save-dialog + no-clobber + background-write flow shared by every
+    /// EPUB export: the native save panel opens first, then `convert` runs on
+    /// the background executor with the chosen path and produces the
+    /// completion summary; only a successful conversion writes anything,
+    /// through the never-overwrite [`omni_core::export::write_copy`]. The
+    /// summary toasts on the workspace, so it survives a closed tab.
+    fn export_file(
+        &mut self,
+        suggested: String,
+        convert: impl FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self
+            .shell
+            .watch
+            .path()
+            .parent()
+            .map_or_else(crate::home, |parent| parent.to_owned());
+        let answer = cx.prompt_for_new_path(&directory, Some(suggested.as_str()));
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(dest))) = answer.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { convert(dest) })
+                .await;
+            let _ = workspace.update(cx, |workspace, cx| {
+                let message = match result {
+                    Ok(summary) => summary,
+                    Err(e) => format!("Export failed — {e:#}"),
+                };
+                workspace.report_toast(message, cx);
             });
         })
         .detach();
@@ -749,7 +879,11 @@ impl EpubView {
             // palette and context menu, so every entry point stays identical.
             nav = nav.child(
                 button("Export PDF", cx, |this, w, cx| {
-                    this.run(Command::ExportEpubPdf, w, cx)
+                    this.run(
+                        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
+                        w,
+                        cx,
+                    )
                 })
                 .disabled(!navigable),
             );
@@ -958,14 +1092,17 @@ impl EpubView {
 pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
     ViewerMenuBuilder::registry(|command| match command {
         Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
-        Command::Viewer(ViewerCommand::Epub(_))
-        | Command::ExportEpubPdf
-        | Command::ToggleFocusedReading
-        | Command::ExportEpubText(_)
-        | Command::ExportEpubMarkdown(_) => true,
+        Command::Viewer(ViewerCommand::Epub(_)) | Command::ToggleFocusedReading => true,
         _ => false,
     })
     .build()
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("book")
+        .to_owned()
 }
 
 impl Focusable for EpubView {

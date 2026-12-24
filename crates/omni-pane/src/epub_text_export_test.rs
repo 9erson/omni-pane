@@ -10,27 +10,37 @@ use omni_core::{Resource, Session, Store};
 use std::path::PathBuf;
 
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
-use crate::commands::{Command, EpubExportScope};
+use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
+use crate::viewer_commands::EpubExportScope;
+use crate::viewer_commands::{EpubCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 const EXPORT_ROWS: [(Command, &str); 4] = [
     (
-        Command::ExportEpubText(EpubExportScope::Book),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportText(
+            EpubExportScope::Book,
+        ))),
         "Export Book as Text…",
     ),
     (
-        Command::ExportEpubMarkdown(EpubExportScope::Book),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportMarkdown(
+            EpubExportScope::Book,
+        ))),
         "Export Book as Markdown…",
     ),
     (
-        Command::ExportEpubText(EpubExportScope::Chapter),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportText(
+            EpubExportScope::Chapter,
+        ))),
         "Export Chapter as Text…",
     ),
     (
-        Command::ExportEpubMarkdown(EpubExportScope::Chapter),
+        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportMarkdown(
+            EpubExportScope::Chapter,
+        ))),
         "Export Chapter as Markdown…",
     ),
 ];
@@ -83,8 +93,7 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
         );
     }
 
-    // Palette route: scope applies to paged EPUB tabs only, through the
-    // live reader gate (pager mimetype classification), never `.epub`.
+    // Palette route: scope applies to EPUB viewer tabs only.
     let epub = std::env::temp_dir().join(format!(
         "omni-epub-text-export-scope-{}.epub",
         std::process::id()
@@ -98,7 +107,10 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
     let epub = epub.canonicalize().unwrap();
     let text = text.canonicalize().unwrap();
     let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::File(epub),
+        resource: Resource::Media {
+            path: epub,
+            state: omni_core::MediaState::Epub {},
+        },
         pinned: false,
         preview: false,
     });
@@ -119,7 +131,7 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
                 &command,
                 true
             ),
-            "{label} must apply with a live reader"
+            "{label} must apply on a book tab"
         );
         assert!(
             !crate::command_registry::command_applies(
@@ -132,7 +144,7 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
                 &command,
                 false
             ),
-            "{label} must not apply without a live reader"
+            "{label} must not apply on a paged tab"
         );
     }
 }

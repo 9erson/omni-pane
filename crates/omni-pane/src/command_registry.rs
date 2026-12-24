@@ -3,10 +3,10 @@
 //! global default shortcuts, and viewer context bindings.
 
 use crate::browser::BrowserCommand;
-use crate::commands::{Command, EpubExportScope};
+use crate::commands::Command;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, EpubCommand, ImageViewCommand, PdfCommand, SheetCommand,
-    ViewerCommand,
+    AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
+    SheetCommand, ViewerCommand,
 };
 use omni_core::{MediaState, Resource, Tab, ViewerKind};
 use std::path::Path;
@@ -1106,8 +1106,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "Export Book as PDF…",
-        Command::ExportEpubPdf,
-        CommandScope::EpubReader,
+        epub(EpubCommand::ExportPdf),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     // #394: palette row gated additionally on a live chapter selection
     // (the workspace's palette gate), mirroring the PDF viewer's Copy
@@ -1127,23 +1127,23 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec(
         "Export Book as Text…",
-        Command::ExportEpubText(EpubExportScope::Book),
-        CommandScope::EpubReader,
+        epub(EpubCommand::ExportText(EpubExportScope::Book)),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Export Book as Markdown…",
-        Command::ExportEpubMarkdown(EpubExportScope::Book),
-        CommandScope::EpubReader,
+        epub(EpubCommand::ExportMarkdown(EpubExportScope::Book)),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Export Chapter as Text…",
-        Command::ExportEpubText(EpubExportScope::Chapter),
-        CommandScope::EpubReader,
+        epub(EpubCommand::ExportText(EpubExportScope::Chapter)),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
         "Export Chapter as Markdown…",
-        Command::ExportEpubMarkdown(EpubExportScope::Chapter),
-        CommandScope::EpubReader,
+        epub(EpubCommand::ExportMarkdown(EpubExportScope::Chapter)),
+        CommandScope::Viewer(ViewerKind::Epub),
     ),
     // #396: per-book reader preferences. Same EpubReader gate, no default
     // keybindings; the toolbar's preference controls dispatch these same
@@ -1547,7 +1547,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("pagedown", epub(EpubCommand::NextChapter), KEY_CTX_EPUB),
     // #384: Export Book as PDF under the reader's own key context so it
     // never shadows editor shortcuts.
-    ("cmd-shift-e", Command::ExportEpubPdf, KEY_CTX_EPUB),
+    ("cmd-shift-e", epub(EpubCommand::ExportPdf), KEY_CTX_EPUB),
     // #394: ⌘C copies the chapter text selection; the non-input context
     // keeps a focused edit input's own ⌘C, mirroring the PDF viewer.
     (
@@ -1609,11 +1609,9 @@ pub(crate) const fn label_context(command: &Command) -> Option<&'static str> {
         Command::Duplicate => Some(KEY_CTX_FILES),
         Command::GetInfo => Some(KEY_CTX_FILES),
         Command::BrowserNav(_) => Some(KEY_CTX_BROWSER),
-        Command::ExportEpubPdf => Some(KEY_CTX_EPUB),
         // #395: the toggle carries no default binding, so the context
         // lookup simply resolves to an empty shortcut label.
         Command::ToggleFocusedReading => Some(KEY_CTX_EPUB),
-        Command::ExportEpubText(_) | Command::ExportEpubMarkdown(_) => Some(KEY_CTX_EPUB),
 
         // #396: per-book reader preferences, same reader context.
         Command::IncreaseReaderFontSize
