@@ -164,7 +164,7 @@ fn multi_size_icns_lists_every_size_and_switches_live(cx: &mut TestAppContext) {
                 panic!("expected an image summary");
             };
             assert_eq!(dimensions, Some((512, 512)));
-            assert_eq!(representation.as_deref(), Some("512 × 512 · 8-bit"));
+            assert_eq!(representation.as_deref(), Some("512 × 512 · 8-bit/ch"));
             // Inspector exposes the live representation row.
             assert!(this.metadata().iter().any(|(k, _)| k == "Representation"));
         })
@@ -203,7 +203,7 @@ fn multi_size_icns_lists_every_size_and_switches_live(cx: &mut TestAppContext) {
                 panic!("expected an image summary");
             };
             assert_eq!(dimensions, Some((128, 128)));
-            assert_eq!(representation.as_deref(), Some("128 × 128 · 8-bit"));
+            assert_eq!(representation.as_deref(), Some("128 × 128 · 8-bit/ch"));
             assert!(this.footer_error().is_none());
         })
         .unwrap();

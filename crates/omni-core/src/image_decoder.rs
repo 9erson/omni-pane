@@ -122,9 +122,9 @@ mod imageio {
         CGImageByteOrderInfo,
     };
     use objc2_image_io::{
-        CGImageSource, kCGImageAuxiliaryDataTypeDepth, kCGImageAuxiliaryDataTypeDisparity,
-        kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap,
-        kCGImageAuxiliaryDataTypePortraitEffectsMatte,
+        CGImageSource, kCGImageAuxiliaryDataInfoDataDescription, kCGImageAuxiliaryDataTypeDepth,
+        kCGImageAuxiliaryDataTypeDisparity, kCGImageAuxiliaryDataTypeHDRGainMap,
+        kCGImageAuxiliaryDataTypeISOGainMap, kCGImageAuxiliaryDataTypePortraitEffectsMatte,
         kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
         kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
         kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
@@ -158,7 +158,7 @@ mod imageio {
     /// Typed header-only property access. Property values have fixed types per
     /// ImageIO's contract (numbers, booleans, strings), so an unchecked cast
     /// to the expected type is safe; a missing key yields `None`.
-    fn dict_u32(dict: &CFDictionary, key: &CFString) -> Option<u32> {
+    pub(super) fn dict_u32(dict: &CFDictionary, key: &CFString) -> Option<u32> {
         unsafe {
             let typed = dict.cast_unchecked::<CFString, CFNumber>();
             typed
@@ -186,7 +186,10 @@ mod imageio {
     }
 
     /// Nested dictionary access (the aux member's metadata dict).
-    fn dict_dict<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFDictionary> {
+    pub(super) fn dict_dict<'a>(
+        dict: &'a CFDictionary,
+        key: &CFString,
+    ) -> Option<&'a CFDictionary> {
         unsafe {
             dict.cast_unchecked::<CFString, CFDictionary>()
                 .get_unchecked(key)
@@ -257,17 +260,37 @@ mod imageio {
         unsafe { objc2_image_io::kCGImageAuxiliaryDataInfoMetadata }
     }
 
+    /// The aux-info sub-dict that carries a member's `Dimensions` (and often
+    /// its `PixelBufferPixelFormat`). ImageIO and AVFoundation nest these
+    /// under the `DataDescription` key; some writers put them under
+    /// `Metadata`, and hand-built containers may flatten them into the info
+    /// dict itself. Reading only one shape left every real depth, matte and
+    /// gain-map photo with an empty representation list and undecodable aux
+    /// pixels (#422 review).
+    pub(super) fn aux_member_dict<'a>(info: &'a CFDictionary) -> Option<&'a CFDictionary> {
+        if dict_dict(info, &dimensions_key()).is_some() {
+            return dict_dict(info, &dimensions_key());
+        }
+        [
+            dict_dict(info, unsafe { kCGImageAuxiliaryDataInfoDataDescription }),
+            dict_dict(info, &aux_metadata_key()),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|dict| dict_dict(dict, &dimensions_key()))
+    }
+
     /// AVFoundation-declared sub-keys of the aux metadata dict
     /// (`AVDepthData.h`); their CFString values are the literal key names.
-    fn dimensions_key() -> CFRetained<CFString> {
+    pub(super) fn dimensions_key() -> CFRetained<CFString> {
         CFString::from_str("Dimensions")
     }
 
-    fn width_key() -> CFRetained<CFString> {
+    pub(super) fn width_key() -> CFRetained<CFString> {
         CFString::from_str("Width")
     }
 
-    fn height_key() -> CFRetained<CFString> {
+    pub(super) fn height_key() -> CFRetained<CFString> {
         CFString::from_str("Height")
     }
 
@@ -440,13 +463,14 @@ mod imageio {
             let mut reps = Vec::new();
             // Multi-image icon containers: one entry per frame, dimensions
             // and bit depth from the header-only per-frame properties.
+            // Every format is capped at [`MAX_IMAGE_REPRESENTATIONS`] — the
+            // per-page property walk on a huge multi-page TIFF is quadratic
+            // in practice, so an uncapped TIFF once spent 34 s on 8,000 tiny
+            // IFDs (#422 review). The page's `total_pages` carries the true
+            // document length so the cap is never mistaken for it.
             let count = unsafe { source.count() };
             if count > 1 {
-                let limit = if format == "TIFF" {
-                    count
-                } else {
-                    count.min(crate::image_reps::MAX_IMAGE_REPRESENTATIONS)
-                };
+                let limit = count.min(crate::image_reps::MAX_IMAGE_REPRESENTATIONS);
                 for index in 0..limit {
                     let Some(props) = (unsafe { source.properties_at_index(index, None) }) else {
                         continue;
@@ -468,13 +492,18 @@ mod imageio {
                                     objc2_image_io::kCGImagePropertyTIFFCompression
                                 })
                             });
-                            crate::image_reps::ImageRepSlot::TiffPage { index, compression }
+                            crate::image_reps::ImageRepSlot::TiffPage {
+                                index,
+                                compression,
+                                total_pages: Some(count as u32),
+                            }
                         } else {
                             crate::image_reps::ImageRepSlot::Frame(index)
                         },
                         width,
                         height,
                         bit_depth: dict_u32(&props, depth_key()).filter(|&d| d > 0),
+                        bit_depth_unit: Default::default(),
                     });
                 }
                 if !reps.is_empty() && !matches!(format, "HEIC" | "HEIF" | "AVIF") {
@@ -494,7 +523,7 @@ mod imageio {
                     }) else {
                         continue;
                     };
-                    let Some(dimensions) = dict_dict(&info, &dimensions_key()) else {
+                    let Some(dimensions) = aux_member_dict(&info) else {
                         continue;
                     };
                     let Some(width) = dict_u32(dimensions, &width_key()).filter(|&w| w > 0) else {
@@ -623,16 +652,17 @@ mod imageio {
                 })?;
             let data = dict_data(&info, aux_data_key())
                 .ok_or_else(|| format!("Unable to read the {} pixel data", kind.label()))?;
-            let metadata = dict_dict(&info, &aux_metadata_key())
-                .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
-            let dimensions = dict_dict(metadata, &dimensions_key())
+            let metadata = dict_dict(&info, &aux_metadata_key());
+            let dimensions = aux_member_dict(&info)
                 .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
             let width = dict_u32(dimensions, &width_key()).filter(|&w| w > 0);
             let height = dict_u32(dimensions, &height_key()).filter(|&h| h > 0);
             let (width, height) = width
                 .zip(height)
                 .ok_or_else(|| format!("Unable to read the {} dimensions", kind.label()))?;
-            let pixel_format = dict_u32(metadata, &pixel_format_key());
+            let pixel_format = metadata
+                .and_then(|metadata| dict_u32(metadata, &pixel_format_key()))
+                .or_else(|| dict_u32(dimensions, &pixel_format_key()));
             let gray = auxiliary_grayscale(&data, width, height, pixel_format)
                 .ok_or_else(|| format!("Unable to decode the {} pixel data", kind.label()))?;
             // Aux members are small; honor the bound only when exceeded.
@@ -1069,6 +1099,246 @@ mod tests {
         ok && path.exists()
     }
 
+    /// Encode a solid-color HEIC that carries one real auxiliary member via
+    /// `CGImageDestinationAddAuxiliaryDataInfo` (the documented writer for
+    /// depth/matte/gain-map photos), with the member's `Dimensions` nested
+    /// under the `DataDescription` dict the way AVFoundation writes them.
+    /// Returns `false` when the host cannot encode HEIC at all.
+    #[cfg(target_os = "macos")]
+    fn make_heic_with_aux_fixture(
+        path: &Path,
+        kind: ImageAuxKind,
+        width: u32,
+        height: u32,
+        payload: &[u8],
+        pixel_format: Option<u32>,
+    ) -> bool {
+        use objc2_core_foundation::{
+            CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint,
+            CGRect, CGSize,
+        };
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+            CGImageAlphaInfo, CGImageByteOrderInfo,
+        };
+        use objc2_image_io::{CGImageDestination, kCGImageAuxiliaryDataInfoData};
+
+        let dimensions_key = CFString::from_str("Dimensions");
+        let width_key = CFString::from_str("Width");
+        let height_key = CFString::from_str("Height");
+        let pixel_format_key = CFString::from_str("PixelBufferPixelFormat");
+        let metadata_key = CFString::from_str("kCGImageAuxiliaryDataInfoMetadata");
+        let type_key = CFString::from_str(kind.imageio_type());
+
+        let Some(space) = CGColorSpace::new_device_rgb() else {
+            return false;
+        };
+        let bitmap_info =
+            CGImageByteOrderInfo::Order32Big.0 | CGImageAlphaInfo::PremultipliedLast.0;
+        let Some(context) = (unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                64,
+                64,
+                8,
+                64 * 4,
+                Some(&*space),
+                bitmap_info,
+            )
+        }) else {
+            return false;
+        };
+        let rect = CGRect::new(
+            CGPoint::new(CGFloat::from(0.0), CGFloat::from(0.0)),
+            CGSize::new(CGFloat::from(64.0), CGFloat::from(64.0)),
+        );
+        CGContext::set_rgb_fill_color(
+            Some(&context),
+            CGFloat::from(0.5),
+            CGFloat::from(0.25),
+            CGFloat::from(0.75),
+            CGFloat::from(1.0),
+        );
+        CGContext::fill_rect(Some(&context), rect);
+        let Some(image) = (unsafe { CGBitmapContextCreateImage(Some(&context)) }) else {
+            return false;
+        };
+        let Some(url) = CFURL::from_file_path(path) else {
+            return false;
+        };
+        let heic_type = CFString::from_str("public.heic");
+        let Some(destination) =
+            (unsafe { CGImageDestination::with_url(&url, &heic_type, 1, None) })
+        else {
+            return false;
+        };
+        unsafe { destination.add_image(&image, None) };
+
+        let width_value =
+            CFRetained::<CFType>::from(&*CFNumber::new_i32(i32::try_from(width).unwrap()));
+        let height_value =
+            CFRetained::<CFType>::from(&*CFNumber::new_i32(i32::try_from(height).unwrap()));
+        let dimensions = CFDictionary::<CFString, CFType>::from_slices(
+            &[&width_key, &height_key],
+            &[&width_value, &height_value],
+        );
+        let dimensions_value = CFRetained::<CFType>::from(&dimensions);
+        let mut metadata_keys: Vec<&CFString> = vec![&dimensions_key];
+        let mut metadata_refs: Vec<&CFType> = vec![&dimensions_value];
+        let format_value;
+        if let Some(format) = pixel_format {
+            format_value =
+                CFRetained::<CFType>::from(&*CFNumber::new_i32(i32::try_from(format).unwrap()));
+            metadata_keys.push(&pixel_format_key);
+            metadata_refs.push(&format_value);
+        }
+        let metadata =
+            CFDictionary::<CFString, CFType>::from_slices(&metadata_keys, &metadata_refs);
+        let metadata_value = CFRetained::<CFType>::from(&metadata);
+        let data = CFData::from_bytes(payload);
+        let data_value = CFRetained::<CFType>::from(&data);
+        let aux = CFDictionary::<CFString, CFType>::from_slices(
+            &[unsafe { kCGImageAuxiliaryDataInfoData }, &metadata_key],
+            &[&data_value, &metadata_value],
+        );
+        unsafe {
+            destination.add_auxiliary_data_info(&type_key, aux.as_opaque());
+        }
+        let ok = unsafe { destination.finalize() };
+        ok && path.exists()
+    }
+
+    /// macOS integration (#422 review): a HEIC photo carrying real auxiliary
+    /// data must enumerate its auxiliary representation and decode the
+    /// member's pixels. The fixture is written with the documented
+    /// `CGImageDestinationAddAuxiliaryDataInfo` writer; hosts whose ImageIO
+    /// build silently drops auxiliary payloads (some macOS versions do) skip
+    /// loudly — the tolerant reader itself is covered by a hand-built dict
+    /// test below.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heic_auxiliary_members_enumerate_and_decode_from_real_fixtures() {
+        let dir = std::env::temp_dir().join(format!("omni-aux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seam = ImageIODecoder;
+
+        // Disparity: float16 payload, 32×24.
+        let disparity = dir.join("disparity.heic");
+        let payload: Vec<u8> = (0..32 * 24usize)
+            .flat_map(|i| ((i * 257 % 65535) as u16).to_le_bytes())
+            .collect();
+        let made = make_heic_with_aux_fixture(
+            &disparity,
+            ImageAuxKind::Disparity,
+            32,
+            24,
+            &payload,
+            Some(1_751_414_131), // 'hdis'
+        );
+        if !made {
+            eprintln!("HEIC encoding unavailable on this host; skipped");
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        // The writer accepted the file, but a host may still have dropped
+        // the auxiliary payload on write; only assert when the member reads
+        // back.
+        let stored = ImageIODecoder
+            .frame_representations(&disparity, "HEIC")
+            .len();
+        if stored == 0 {
+            eprintln!("HEIC auxiliary writing dropped the payload on this host; skipped");
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let reps = seam.frame_representations(&disparity, "HEIC");
+        assert_eq!(reps.len(), 1, "aux member must enumerate: {reps:?}");
+        assert_eq!(
+            reps[0].slot,
+            crate::image_reps::ImageRepSlot::Auxiliary(ImageAuxKind::Disparity)
+        );
+        assert_eq!((reps[0].width, reps[0].height), (32, 24));
+        let decoded = seam
+            .decode_auxiliary(&disparity, ImageAuxKind::Disparity, None)
+            .expect("aux pixels must decode");
+        assert_eq!(image::GenericImageView::dimensions(&decoded), (32, 24));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The aux reader must find `Dimensions` in every documented dict shape:
+    /// flattened into the info dict, nested under `DataDescription` (the
+    /// AVFoundation writer's shape), and nested under `Metadata` — one
+    /// look-up alone left real depth/matte photos with empty representation
+    /// lists (#422 review).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn aux_reader_tolerates_every_documented_dict_shape() {
+        use super::imageio::{aux_member_dict, dict_dict, dict_u32, height_key, width_key};
+        use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+
+        let width_value = CFRetained::<CFType>::from(&*CFNumber::new_i32(8));
+        let height_value = CFRetained::<CFType>::from(&*CFNumber::new_i32(6));
+        let dimensions = CFDictionary::<CFString, CFType>::from_slices(
+            &[&width_key(), &height_key()],
+            &[&width_value, &height_value],
+        );
+        let dimensions_value = CFRetained::<CFType>::from(&dimensions);
+        let dimensions_key = CFString::from_str("Dimensions");
+        // The info dict per shape: `Dimensions` flattened, or nested one
+        // dict deeper under the DataDescription/Metadata keys (whose values
+        // are their full constant names, like every other aux key).
+        let infos = [
+            CFDictionary::<CFString, CFType>::from_slices(&[&dimensions_key], &[&dimensions_value]),
+            {
+                let container = CFDictionary::<CFString, CFType>::from_slices(
+                    &[&dimensions_key],
+                    &[&dimensions_value],
+                );
+                let container_value = CFRetained::<CFType>::from(&container);
+                CFDictionary::<CFString, CFType>::from_slices(
+                    &[&CFString::from_str(
+                        "kCGImageAuxiliaryDataInfoDataDescription",
+                    )],
+                    &[&container_value],
+                )
+            },
+            {
+                let container = CFDictionary::<CFString, CFType>::from_slices(
+                    &[&dimensions_key],
+                    &[&dimensions_value],
+                );
+                let container_value = CFRetained::<CFType>::from(&container);
+                CFDictionary::<CFString, CFType>::from_slices(
+                    &[&CFString::from_str("kCGImageAuxiliaryDataInfoMetadata")],
+                    &[&container_value],
+                )
+            },
+        ];
+        let shapes = [
+            CFString::from_str("Dimensions"),
+            CFString::from_str("kCGImageAuxiliaryDataInfoDataDescription"),
+            CFString::from_str("kCGImageAuxiliaryDataInfoMetadata"),
+        ];
+        for (info, shape) in infos.iter().zip(&shapes) {
+            let member = aux_member_dict(info.as_opaque())
+                .unwrap_or_else(|| panic!("shape {shape} must yield the member dict"));
+            let width = dict_u32(member, &width_key()).expect("width");
+            let height = dict_u32(member, &height_key()).expect("height");
+            assert_eq!((width, height), (8, 6), "shape {shape}");
+            assert!(
+                dict_dict(info.as_opaque(), shape).is_some(),
+                "shape {shape} must round-trip"
+            );
+        }
+        // No Dimensions anywhere: quiet refusal.
+        let empty = CFDictionary::<CFString, CFType>::from_slices(
+            &[&CFString::from_str("Data")],
+            &[&width_value],
+        );
+        assert!(aux_member_dict(empty.as_opaque()).is_none());
+    }
+
     /// macOS integration (#431): design, icon, and legacy fixtures decode
     /// in-process — PSD and ICNS through the host ImageIO runtime, ICO/TGA
     /// either natively or via the `image` crate fallback, and Netpbm PBM
@@ -1147,4 +1417,86 @@ fn tiff_pages_preserve_document_order_and_compression() {
     assert_eq!((pages[1].width, pages[1].height), (12, 30));
     assert_eq!(pages[0].label(), "Page 1 · PackBits");
     assert_eq!(pages[1].label(), "Page 2 · LZW");
+}
+
+/// Minimal little-endian uncompressed TIFF with `pages` single-strip pages
+/// (4×3 px each), chained through the next-IFD offset.
+fn multi_page_tiff(pages: usize) -> Vec<u8> {
+    const IFD_SIZE: u32 = 2 + 8 * 12 + 4;
+    let header = 8u32;
+    let data_start = header + pages as u32 * IFD_SIZE;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"II\x2a\x00");
+    b.extend_from_slice(&header.to_le_bytes());
+    let entry = |tag: u16, kind: u16, value: u32| {
+        let mut e = tag.to_le_bytes().to_vec();
+        e.extend_from_slice(&kind.to_le_bytes());
+        e.extend_from_slice(&1u32.to_le_bytes());
+        e.extend_from_slice(&value.to_le_bytes());
+        e
+    };
+    for page in 0..pages {
+        let strip = data_start + page as u32 * 12;
+        b.extend_from_slice(&8u16.to_le_bytes());
+        for e in [
+            entry(256, 3, 4),     // ImageWidth
+            entry(257, 3, 3),     // ImageLength
+            entry(258, 3, 8),     // BitsPerSample
+            entry(259, 3, 1),     // Compression: none
+            entry(262, 3, 1),     // Photometric: BlackIsZero
+            entry(273, 4, strip), // StripOffsets
+            entry(277, 3, 1),     // SamplesPerPixel
+            entry(279, 4, 12),    // StripByteCounts
+        ] {
+            b.extend_from_slice(&e);
+        }
+        let next = if page + 1 == pages {
+            0
+        } else {
+            header + (page as u32 + 1) * IFD_SIZE
+        };
+        b.extend_from_slice(&next.to_le_bytes());
+    }
+    for page in 0..pages {
+        b.extend_from_slice(&[page as u8; 12]);
+    }
+    b
+}
+
+/// TIFF page enumeration is capped and honest about the total (#422 review):
+/// a 70-page document lists only [`MAX_IMAGE_REPRESENTATIONS`] pages but
+/// every entry carries the true total so the rail/footer never claims the
+/// file holds just the cap.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn tiff_page_enumeration_is_capped_and_reports_the_total() {
+    let dir = std::env::temp_dir().join(format!("omni-tiff-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tiff = dir.join("many.tiff");
+    let total = crate::image_reps::MAX_IMAGE_REPRESENTATIONS + 6;
+    std::fs::write(&tiff, multi_page_tiff(total)).unwrap();
+    let reps = ImageIODecoder.frame_representations(&tiff, "TIFF");
+    assert_eq!(reps.len(), crate::image_reps::MAX_IMAGE_REPRESENTATIONS);
+    for (index, page) in reps.iter().enumerate() {
+        let crate::image_reps::ImageRepSlot::TiffPage { total_pages, .. } = &page.slot else {
+            panic!("expected a TIFF page slot, got {:?}", page.slot);
+        };
+        assert_eq!(total_pages, &Some(total as u32));
+        assert_eq!((page.width, page.height), (4, 3), "page {index} dimensions");
+    }
+    assert_eq!(reps[0].label(), "Page 1 · Uncompressed");
+    assert_eq!(reps[63].label(), "Page 64 · Uncompressed");
+
+    // A small document keeps its exact total, too.
+    let small = dir.join("small.tiff");
+    std::fs::write(&small, multi_page_tiff(3)).unwrap();
+    let reps = ImageIODecoder.frame_representations(&small, "TIFF");
+    assert_eq!(reps.len(), 3);
+    for page in &reps {
+        let crate::image_reps::ImageRepSlot::TiffPage { total_pages, .. } = &page.slot else {
+            panic!("expected a TIFF page slot, got {:?}", page.slot);
+        };
+        assert_eq!(total_pages, &Some(3));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -94,6 +94,10 @@ pub enum ImageRepSlot {
     TiffPage {
         index: usize,
         compression: Option<u32>,
+        /// The document's true total page count — kept even when enumeration
+        /// stops at [`MAX_IMAGE_REPRESENTATIONS`] so readers never mistake
+        /// the cap for the whole document (#422 review).
+        total_pages: Option<u32>,
     },
     Auxiliary(ImageAuxKind),
 }
@@ -116,6 +120,18 @@ pub fn tiff_compression(code: Option<u32>) -> String {
     .into()
 }
 
+/// Unit of a container-declared [`ImageRepresentation::bit_depth`]: the
+/// ImageIO seam reports bits per channel, the pure ICO header parser reports
+/// bits per pixel — distinct units the rail must not compare (#422 review).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BitDepthUnit {
+    /// Bits per channel (ImageIO seam: `Depth` property). Default.
+    #[default]
+    PerChannel,
+    /// Bits per pixel (pure ICO `ICONDIRENTRY` bit count).
+    PerPixel,
+}
+
 /// One selectable embedded representation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRepresentation {
@@ -124,6 +140,18 @@ pub struct ImageRepresentation {
     pub height: u32,
     /// Container-declared bit depth, when known (ICNS/ICO element depth).
     pub bit_depth: Option<u32>,
+    /// Which unit [`Self::bit_depth`] counts.
+    pub bit_depth_unit: BitDepthUnit,
+}
+
+/// The rail's depth suffix for a representation: `32 bpp` for bits per
+/// pixel, `8-bit/ch` for bits per channel — never a bare unitless number
+/// the rail could read as the other unit.
+fn depth_suffix(depth: u32, unit: BitDepthUnit) -> String {
+    match unit {
+        BitDepthUnit::PerPixel => format!("{depth} bpp"),
+        BitDepthUnit::PerChannel => format!("{depth}-bit/ch"),
+    }
 }
 
 impl ImageRepresentation {
@@ -134,6 +162,7 @@ impl ImageRepresentation {
             width,
             height,
             bit_depth: None,
+            bit_depth_unit: BitDepthUnit::default(),
         }
     }
 
@@ -144,6 +173,7 @@ impl ImageRepresentation {
             width,
             height,
             bit_depth: None,
+            bit_depth_unit: BitDepthUnit::default(),
         }
     }
 
@@ -154,6 +184,7 @@ impl ImageRepresentation {
             width,
             height,
             bit_depth: None,
+            bit_depth_unit: BitDepthUnit::default(),
         }
     }
 
@@ -161,14 +192,19 @@ impl ImageRepresentation {
     /// aux label plus dimensions.
     pub fn label(&self) -> String {
         match self.slot {
-            ImageRepSlot::TiffPage { index, compression } => {
+            ImageRepSlot::TiffPage {
+                index, compression, ..
+            } => {
                 format!("Page {} · {}", index + 1, tiff_compression(compression))
             }
             ImageRepSlot::Primary => "Primary".to_owned(),
             ImageRepSlot::Frame(_) => match self.bit_depth {
-                Some(depth) if depth > 0 => {
-                    format!("{} × {} · {}-bit", self.width, self.height, depth)
-                }
+                Some(depth) if depth > 0 => format!(
+                    "{} × {} · {}",
+                    self.width,
+                    self.height,
+                    depth_suffix(depth, self.bit_depth_unit)
+                ),
                 _ => format!("{} × {}", self.width, self.height),
             },
             ImageRepSlot::Auxiliary(kind) => {
@@ -322,6 +358,7 @@ pub fn parse_ico_representations(bytes: &[u8]) -> Vec<ImageRepresentation> {
             width: w,
             height: h,
             bit_depth: (bit_count > 0).then_some(bit_count),
+            bit_depth_unit: BitDepthUnit::PerPixel,
         });
     }
     reps
@@ -526,6 +563,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 bit_depth: Some(32),
+                bit_depth_unit: BitDepthUnit::PerPixel,
             }
         );
         assert_eq!(
@@ -535,6 +573,7 @@ mod tests {
                 width: 32,
                 height: 32,
                 bit_depth: Some(8),
+                bit_depth_unit: BitDepthUnit::PerPixel,
             }
         );
         // A zero width byte means 256; a PNG entry's depth comes from its
@@ -546,10 +585,41 @@ mod tests {
                 width: 256,
                 height: 256,
                 bit_depth: None,
+                bit_depth_unit: BitDepthUnit::PerPixel,
             }
         );
-        assert_eq!(reps[0].label(), "16 × 16 · 32-bit");
+        // Bits per pixel are labeled distinctly from the ImageIO seam's
+        // bits-per-channel depth so the rail never compares unlike units
+        // (#422 review).
+        assert_eq!(reps[0].label(), "16 × 16 · 32 bpp");
         assert_eq!(reps[2].label(), "256 × 256");
+    }
+
+    /// The same depth value labels differently per unit: `bpp` for the pure
+    /// ICO parser, `-bit/ch` for the ImageIO seam's per-channel depth.
+    #[test]
+    fn rail_labels_keep_bit_depth_units_distinct() {
+        let bpp = ImageRepresentation {
+            slot: ImageRepSlot::Frame(0),
+            width: 16,
+            height: 16,
+            bit_depth: Some(32),
+            bit_depth_unit: BitDepthUnit::PerPixel,
+        };
+        assert_eq!(bpp.label(), "16 × 16 · 32 bpp");
+        let per_channel = ImageRepresentation {
+            slot: ImageRepSlot::Frame(1),
+            width: 16,
+            height: 16,
+            bit_depth: Some(8),
+            bit_depth_unit: BitDepthUnit::PerChannel,
+        };
+        assert_eq!(per_channel.label(), "16 × 16 · 8-bit/ch");
+        // The seam constructors default to per-channel.
+        assert_eq!(
+            ImageRepresentation::frame(2, 8, 8).bit_depth_unit,
+            BitDepthUnit::PerChannel
+        );
     }
 
     #[test]

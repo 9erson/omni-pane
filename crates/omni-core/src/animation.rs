@@ -16,6 +16,13 @@ use std::path::{Path, PathBuf};
 pub const ANIMATION_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 /// Most frames one tab plays; the rest are reported as truncated.
 pub const MAX_ANIMATION_FRAMES: usize = 1000;
+/// Worst-case composite work one load may spend before an honest refusal:
+/// canvas area × declared frames, in pixels. The per-frame 50-megapixel cap
+/// (`MAX_INPUT_PIXELS`) bounds one frame; this bounds the whole sequence at
+/// eight times that, so a header claiming a huge canvas plus many frames
+/// (once 4.2 s of blank compositing on a 480-byte GIF) never starts
+/// decoding (#422 review).
+pub const MAX_COMPOSITE_PIXELS: u64 = 8 * crate::media_transforms::MAX_INPUT_PIXELS;
 
 /// Per-frame delays and loop count (0 = forever) of an image sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +172,19 @@ fn decode_with_budget(path: &Path, budget: usize) -> Result<Animation, String> {
         Source::Stream(_, size) if finish.orientation >= 5 => (size.1, size.0),
         Source::Stream(_, size) | Source::Sequence(_, size) => *size,
     };
+    // Refuse before any compositing: every frame materializes the full
+    // canvas, so canvas × declared frames is the time the load must spend
+    // whatever the held-byte budget shrinks the results to (#422 review).
+    let composite = u64::from(width) * u64::from(height) * declared as u64;
+    if composite > MAX_COMPOSITE_PIXELS {
+        return Err(format!(
+            "Animation exceeds the {}-megapixel composite budget ({} × {} across {} frames)",
+            MAX_COMPOSITE_PIXELS / 1_000_000,
+            width,
+            height,
+            declared
+        ));
+    }
     let full = f64::from(width) * f64::from(height) * 4.0 * declared as f64;
     let scale = (budget as f64 / full).sqrt().min(1.0);
     let fit = |side: u32| ((f64::from(side) * scale).floor() as u32).max(1);
@@ -418,4 +438,53 @@ mod tests {
         assert_eq!(effective_delay_ms(19), 100);
         assert_eq!(effective_delay_ms(20), 20);
     }
+}
+
+/// A 20-frame 1×1 GIF whose logical screen descriptor lies about a 7000×7000
+/// canvas: the header alone must refuse the load before any compositing
+/// (#422 review — this file once spent 4.2 s compositing blank frames).
+#[test]
+fn huge_canvas_header_with_many_frames_refuses_before_decoding() {
+    let canvas: u16 = 7000;
+    let mut gif = std::fs::File::create(
+        std::env::temp_dir().join(format!("omni-433-gif-{}-canvas.gif", std::process::id())),
+    )
+    .unwrap();
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+    for frame in 0..20 {
+        let image_frame = image::Frame::from_parts(
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([frame as u8, 0, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1000),
+        );
+        encoder.encode_frame(image_frame).unwrap();
+    }
+    drop(encoder);
+    let path = std::env::temp_dir().join(format!("omni-433-gif-{}-canvas.gif", std::process::id()));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&canvas.to_le_bytes());
+    bytes[8..10].copy_from_slice(&canvas.to_le_bytes());
+    let hostile =
+        std::env::temp_dir().join(format!("omni-433-gif-{}-hostile.gif", std::process::id()));
+    std::fs::write(&hostile, &bytes).unwrap();
+    let err = decode_animation(&hostile)
+        .err()
+        .expect("hostile canvas × frame count must refuse");
+    assert!(
+        err.contains("composite budget"),
+        "unexpected refusal: {err}"
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&hostile);
+    // The same frame count on a truthful tiny canvas still decodes: the
+    // budget counts composite work, not file size.
+    bytes[6..8].copy_from_slice(&8u16.to_le_bytes());
+    bytes[8..10].copy_from_slice(&8u16.to_le_bytes());
+    let honest =
+        std::env::temp_dir().join(format!("omni-433-gif-{}-honest.gif", std::process::id()));
+    std::fs::write(&honest, &bytes).unwrap();
+    let animation = decode_animation(&honest).expect("honest GIF must decode");
+    assert_eq!(animation.frames.len(), 20);
+    let _ = std::fs::remove_file(&honest);
 }

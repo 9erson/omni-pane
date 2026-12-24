@@ -553,16 +553,26 @@ impl MediaState {
 }
 
 /// Camera RAW subtype labels keyed by lowercase extension (#430): the
-/// ImageIO-decodable RAW subtypes the preview-parity slice enumerates.
+/// ImageIO-decodable RAW subtypes of the #422 spec list. Canon TIF RAW has
+/// no extension of its own — its `.tif` files keep the TIFF label and route
+/// through the same ImageIO seam.
 const RAW_EXTENSIONS: &[(&str, &str)] = &[
     ("dng", "DNG"),
     ("cr2", "CR2"),
     ("cr3", "CR3"),
+    ("crw", "CRW"),
     ("nef", "NEF"),
+    ("nrw", "NRW"),
+    ("nefx", "NEFX"),
     ("arw", "ARW"),
+    ("srf", "SRF"),
+    ("sr2", "SR2"),
+    ("axr", "AXR"),
     ("raf", "RAF"),
     ("orf", "ORF"),
     ("rw2", "RW2"),
+    ("raw", "RAW"),
+    ("rwl", "RWL"),
     ("pef", "PEF"),
     ("srw", "SRW"),
     ("fff", "FFF"),
@@ -732,6 +742,13 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
         "image/vnd.adobe.photoshop" => Some("PSD"),
         "image/vnd.microsoft.icon" => Some("ICO"),
         "image/x-icns" => Some("ICNS"),
+        // Canon CR2 (#422 review): `infer` sniffs the magic but had no
+        // mapping, so CR2 content routed to the editor. A recognized RAW
+        // extension refines the subtype; bare CR2 magic keeps CR2.
+        "image/x-canon-cr2" => Some(match ext_format {
+            Some(raw) if is_raw_image_format(raw) => raw,
+            _ => "CR2",
+        }),
         // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
         "text/xml" if ext_format == Some("SVG") => Some("SVG"),
         // Known non-image types (PDF, archives, executables, etc.) keep existing behavior.
@@ -856,11 +873,14 @@ fn detect_design_gpu_legacy_magic_format(buf: &[u8]) -> Option<&'static str> {
         return Some("SGI");
     }
     // Netpbm family: P1..P6 (PBM/PGM/PPM, ASCII and binary) and PFM float
-    // maps, each with a whitespace separator after the magic number.
+    // maps. The magic needs a whitespace separator and then actual digit
+    // content (dimensions) before any other prose, so text like
+    // `P1 incident: db down` stays out (#422 review).
     if buf.len() >= 3
         && buf[0] == b'P'
         && buf[2].is_ascii_whitespace()
         && matches!(buf[1], b'1'..=b'6' | b'F' | b'f')
+        && netpbm_header_has_dimensions(buf)
     {
         return match buf[1] {
             b'1' | b'4' => Some("PBM"),
@@ -878,12 +898,80 @@ fn detect_design_gpu_legacy_magic_format(buf: &[u8]) -> Option<&'static str> {
     if buf.len() >= 526 && &buf[512..514] == &[0x00, 0x11] && &buf[514..516] == &[0x02, 0xFF] {
         return Some("PICT");
     }
-    // X Bitmap: an ASCII `#define` naming the bitmap width. Checked after the
-    // binary magics so real image containers win.
-    if buf.starts_with(b"#define") && buf[..buf.len().min(256)].windows(6).any(|w| w == b"_width") {
+    // X Bitmap: an actual `#define <name>_width <digits>` line plus a
+    // matching `_height` define, the name a valid C identifier — so a C
+    // header like `#define MAX_width 80` stays out (#422 review). Checked
+    // after the binary magics so real image containers win.
+    if buf.starts_with(b"#define")
+        && xbm_has_define(buf, b"_width")
+        && xbm_has_define(buf, b"_height")
+    {
         return Some("XBM");
     }
     None
+}
+
+/// True when `buf`'s first 512 bytes hold a `#define <name><suffix> <digits>`
+/// line with `name` a non-empty C identifier ([A-Za-z_][A-Za-z0-9_]*).
+fn xbm_has_define(buf: &[u8], suffix: &[u8]) -> bool {
+    let head = &buf[..buf.len().min(512)];
+    head.split(|&b| b == b'\n').any(|line| {
+        if !line.starts_with(b"#define") {
+            return false;
+        }
+        let rest = &line[b"#define".len()..];
+        let mut words = rest
+            .split(u8::is_ascii_whitespace)
+            .filter(|word| !word.is_empty());
+        let Some(name) = words.next() else {
+            return false;
+        };
+        let Some(value) = words.next() else {
+            return false;
+        };
+        if words.next().is_some()
+            || !name.ends_with(suffix)
+            || name.len() == suffix.len()
+            || !value.iter().all(u8::is_ascii_digit)
+            || value.is_empty()
+        {
+            return false;
+        }
+        let ident = &name[..name.len() - suffix.len()];
+        if !(ident[0] == b'_' || ident[0].is_ascii_alphabetic()) {
+            return false;
+        }
+        ident
+            .iter()
+            .all(|&b| b == b'_' || b.is_ascii_alphanumeric())
+    })
+}
+
+/// True when a Netpbm header carries actual dimension digits within 4 KiB of
+/// the magic, skipping whitespace and `#` comment lines; any other text
+/// before the first digit disqualifies.
+fn netpbm_header_has_dimensions(buf: &[u8]) -> bool {
+    let end = buf.len().min(3 + 4096);
+    let mut at = 3;
+    while at < end {
+        let byte = buf[at];
+        if byte.is_ascii_digit() {
+            return true;
+        }
+        if byte == b'#' {
+            while at < end && buf[at] != b'\n' {
+                at += 1;
+            }
+            at += 1;
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 /// Magic-byte detection for ImageIO-seam formats `infer` does not know (#430):
@@ -926,6 +1014,13 @@ pub fn detect_imageio_magic_format(
         // Fujifilm RAF.
         if buf.starts_with(b"FUJIFILMCCD-RAW") {
             return Some("RAF");
+        }
+        // Canon CRW: `II*\0` followed by the `HEAPCCDR` heap marker (#422
+        // review). `infer` has no rule for it; ImageIO cannot decode legacy
+        // CRW, but it must still route to the Image viewer's honest error
+        // card instead of the editor.
+        if buf.starts_with(b"II\x2a\x00HEAPCCDR") {
+            return Some("CRW");
         }
         // Minolta MRW.
         if buf.starts_with(&[0x00, b'M', b'R', b'M']) {
@@ -3887,6 +3982,93 @@ mod tests {
         }
     }
 
+    /// Plain text must not hijack into the Image viewer (#422 review): a C
+    /// header whose `#define MAX_width 80` merely contains `_width` is not an
+    /// XBM, and prose after a Netpbm magic (`P1 incident: db down`) is not a
+    /// PBM. Real XBM and ASCII/binary Netpbm headers keep their labels.
+    #[test]
+    fn text_preambles_do_not_sniff_as_xbm_or_netpbm() {
+        // A C header is not an XBM: a stray `_width` mention (no define
+        // line, no matching `_height`) keeps it text (#422 review probe).
+        let c_header = b"/* config */ #define MAX_width 80\nint main(void) { return 0; }\n";
+        assert_eq!(sniff_kind_label_from_bytes(c_header), "Text");
+        // A genuine width+height define pair with identifier names does
+        // sniff XBM (the rule the reviewer set); the error card, not the
+        // editor, then reports the missing bitmap.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define MAX_width 80\n#define MAX_height 40\nint main(void) { return 0; }\n"
+            ),
+            "XBM"
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("config.h"), Some(c_header)),
+            None,
+            "a C header must not route to the Image viewer"
+        );
+        // Not an XBM: only a _width define, no matching _height.
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#define tile_width 16\nint x;\n"),
+            "Text"
+        );
+        // Not an XBM: a non-identifier name (`2fast_width`) or a non-numeric
+        // value.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define 2fast_width 8\n#define 2fast_height 8\nchar b[] = {};"
+            ),
+            "Text"
+        );
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#define wide_width auto\n#define wide_height 8\n"),
+            "Text"
+        );
+        // Real XBM keeps its label, with identifier shapes like `cursor1`
+        // and extra whitespace.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define cursor1_width 8\n#define  cursor1_height 8\nstatic char cursor1_bits[] = {0x00};"
+            ),
+            "XBM"
+        );
+        // Netpbm: the magic must be followed by whitespace and then actual
+        // digit content — prose stays out even 4 KiB before digits.
+        assert_eq!(sniff_kind_label_from_bytes(b"P1 incident: db down"), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(b"P4\ntitle frame\n"), "Text");
+        let padded_prose: Vec<u8> = b"P1\n"
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(b' ').take(4000))
+            .chain(b"too late 4 2\n".iter().copied())
+            .collect();
+        assert_eq!(
+            sniff_kind_label_from_bytes(&padded_prose),
+            "Text",
+            "digits beyond the 4 KiB look-ahead must not satisfy Netpbm"
+        );
+        // Real ASCII and binary Netpbm headers keep their labels, including
+        // a `#` comment between magic and dimensions.
+        assert_eq!(sniff_kind_label_from_bytes(b"P1\n4 2\n"), "PBM");
+        assert_eq!(sniff_kind_label_from_bytes(b"P4\n4 2\n\x00\x00"), "PBM");
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"P5\n# comment\n8 4\n255\n"),
+            "PGM"
+        );
+        // Route-level: prose files with these preambles never reach the
+        // Image viewer.
+        assert_eq!(
+            detect_kind_from_bytes(
+                Path::new("notes.txt"),
+                Some(b"P1 incident: db down".as_slice())
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("blob"), Some(c_header.as_slice())),
+            None
+        );
+    }
+
     /// #431 extension fallback: signature-less or damaged files keep their
     /// new-format label so Inspector/Kind stay accurate without content; the
     /// fallback never applies to formats outside the #431 set.
@@ -4704,6 +4886,57 @@ mod imageio_classification_tests {
             detect_image_format_from_bytes(Path::new("photo.hif"), Some(&ftyp(b"mif1"))),
             Some("HEIF")
         );
+    }
+
+    /// Canon RAW routes to the Image viewer, never the editor (#422 review):
+    /// CR2 by magic, CRW by its `HEAPCCDR` header, and the extension-only
+    /// RAW subtypes of the #422 spec list that ImageIO decodes.
+    #[test]
+    fn canon_and_extension_only_raw_routes_to_the_image_viewer() {
+        // CR2: little-endian TIFF magic with the CR2 version bytes at 8..11.
+        let cr2: &[u8] = &[
+            0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52, 0x02, 0x00,
+        ];
+        assert_eq!(labeled("photo.cr2", cr2), Some("CR2"));
+        assert_eq!(labeled("blob", cr2), Some("CR2"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("photo.cr2"), Some(cr2)),
+            Some(ViewerKind::Image)
+        );
+        // CRW: `II*\0` followed by the `HEAPCCDR` heap marker — `infer` has
+        // no rule for it, so the ImageIO magic set must own it.
+        let crw: &[u8] = b"II\x2a\x00HEAPCCDRrest-of-heap";
+        assert_eq!(labeled("photo.crw", crw), Some("CRW"));
+        assert_eq!(labeled("blob", crw), Some("CRW"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("blob"), Some(crw)),
+            Some(ViewerKind::Image)
+        );
+        // A corrupt CRW still routes to the Image viewer's error card, never
+        // the editor, purely by extension.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("broken.crw"), Some(b"not-a-raw".as_slice())),
+            Some(ViewerKind::Image)
+        );
+        // Extension-only TIFF-family subtypes from the spec list.
+        let tiff: &[u8] = &[0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+        for ext in ["nrw", "nefx", "srf", "sr2", "raw", "rwl", "axr"] {
+            assert_eq!(
+                labeled(&format!("photo.{ext}"), tiff),
+                Some(
+                    raw_format_from_extension(ext).expect("spec RAW extension must be recognized")
+                ),
+                "{ext} must route as a RAW subtype"
+            );
+            assert_eq!(
+                detect_kind_from_bytes(Path::new(&format!("photo.{ext}")), Some(tiff)),
+                Some(ViewerKind::Image),
+                "{ext} must route to the Image viewer"
+            );
+        }
+        // Plain TIFF keeps its label: adding spec extensions must not hijack
+        // ordinary .tif files into RAW labels.
+        assert_eq!(labeled("photo.tiff", tiff), Some("TIFF"));
     }
 
     #[test]

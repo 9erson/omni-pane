@@ -95,6 +95,31 @@ fn decode_pfm(bytes: &[u8]) -> Result<DynamicImage, String> {
     )))
 }
 
+/// True when the text before the pixel data declares the bits array over
+/// `short` — the X10 16-bit-word form (`short g_bits[]`, possibly with
+/// `static`). A mere mention of "short" elsewhere (a `short_width` define
+/// name, an unrelated constant) does not disqualify a byte array (#422
+/// review).
+fn x10_short_array(declaration: &str) -> bool {
+    // The tokens immediately before the `…_bits[]` array name: its type.
+    let words: Vec<&str> = declaration
+        .split(|c: char| c.is_whitespace() || c == '=')
+        .filter(|word| !word.is_empty())
+        .collect();
+    let Some(array_at) = words.iter().position(|word| {
+        word.strip_suffix("[]")
+            .or_else(|| word.strip_suffix("["))
+            .is_some_and(|name| name.ends_with("_bits") || name == "bits")
+    }) else {
+        return false;
+    };
+    words[..array_at]
+        .iter()
+        .rev()
+        .find(|word| !word.contains("_width") && !word.contains("_height"))
+        .is_some_and(|&word| word == "short")
+}
+
 /// XBM (X11): `#define …_width`/`…_height` and a byte array, one bit per
 /// pixel, least significant bit first, rows padded to bytes; 1 is black.
 fn decode_xbm(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -113,7 +138,7 @@ fn decode_xbm(bytes: &[u8]) -> Result<DynamicImage, String> {
     let (width, height) = (define("width")?, define("height")?);
     checked_size(width, height)?;
     let (declaration, body) = text.split_once('{').ok_or("XBM has no pixel data")?;
-    if declaration.contains("short") {
+    if x10_short_array(declaration) {
         return Err("X10 XBM files (16-bit words) are not supported".into());
     }
     let row = width.div_ceil(8) as usize;
@@ -204,6 +229,35 @@ mod tests {
         assert_eq!(image.get_pixel(0, 1).0, [255; 3]);
         let short = "#define g_width 8\n#define g_height 9\nchar g_bits[] = {0x00};";
         assert!(decode("xbm-short", "g.xbm", short.as_bytes()).is_err());
+    }
+
+    /// The X10 refusal keys off the bits declaration's actual type, not any
+    /// occurrence of the word "short" (#422 review): a valid 8-bit XBM whose
+    /// define names mention `short` must decode, while a genuine
+    /// `short <name>_bits[]` X10 array must still refuse.
+    #[test]
+    fn x10_refusal_parses_the_bits_declaration_not_substrings() {
+        // `short_width` is a plain define name for a byte-array bitmap.
+        let named_short = "#define short_width 8\n#define short_height 8\n\
+            static char short_bits[] = {0xff, 0x81, 0x81, 0xff, 0x81, 0x81, 0x81, 0xff};\n";
+        let image = decode("xbm-named-short", "s.xbm", named_short.as_bytes()).unwrap();
+        assert_eq!(image.dimensions(), (8, 8));
+        assert_eq!(image.get_pixel(0, 0).0, [0; 3], "0xff sets the first bit");
+        // An unrelated #define mentioning `short` does not taint a byte
+        // array either.
+        let mentions_short = "#define g_width 2\n#define g_height 1\n\
+            #define SHORT_NAME test\nstatic char g_bits[] = {0x01};\n";
+        let image = decode("xbm-mentions-short", "g.xbm", mentions_short.as_bytes()).unwrap();
+        assert_eq!(image.dimensions(), (2, 1));
+        // A genuine X10 short-array bits declaration refuses.
+        let x10 = "#define g_width 8\n#define g_height 8\nshort g_bits[] = {0x0001};";
+        assert!(
+            decode("xbm-x10", "g.xbm", x10.as_bytes()).is_err(),
+            "X10 short arrays must refuse"
+        );
+        let x10_static = "#define g_width 8\n#define g_height 8\n\
+            static short g_bits[] = {0x0001, 0x0002};";
+        assert!(decode("xbm-x10-static", "g.xbm", x10_static.as_bytes()).is_err());
     }
 
     #[test]

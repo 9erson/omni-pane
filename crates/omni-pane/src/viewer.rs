@@ -1973,11 +1973,24 @@ impl ImageView {
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
         }
         if let Some(page) = self.representations.get(self.selected_rep)
-            && let ImageRepSlot::TiffPage { compression, .. } = page.slot
+            && let ImageRepSlot::TiffPage {
+                compression,
+                total_pages,
+                ..
+            } = page.slot
         {
+            // The enumeration cap may truncate the rail; the true document
+            // total keeps the readout honest (#422 review).
+            let total = total_pages
+                .map(usize::try_from)
+                .transpose()
+                .ok()
+                .flatten()
+                .filter(|&total| total >= self.representations.len())
+                .unwrap_or(self.representations.len());
             rows.push((
                 "Page".into(),
-                format!("{}/{}", self.selected_rep + 1, self.representations.len()),
+                format!("{}/{}", self.selected_rep + 1, total),
             ));
             rows.push((
                 "Compression".into(),
