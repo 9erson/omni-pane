@@ -99,7 +99,7 @@ fn clipboard_holds_the_whole_selection_and_paste_transfers_it(cx: &mut TestAppCo
         .update(cx, |_, w, cx| {
             files.update(cx, |files, cx| {
                 files.select_paths_for_test(&[a.clone(), b.clone()]);
-                files.command_for_test(Command::Copy, a.clone(), w, cx);
+                files.run_verb(crate::commands::Command::CopyFiles, a.clone(), w, cx);
             });
         })
         .unwrap();
@@ -108,12 +108,12 @@ fn clipboard_holds_the_whole_selection_and_paste_transfers_it(cx: &mut TestAppCo
     assert!(!clip.1);
 
     // ⌘X marks the clipboard cut.
-    dispatch(&window, &files, Command::Cut, a.clone(), cx);
+    copy_or_cut(&window, &files, true, a.clone(), cx);
     let (paths, cut) = files::clipboard_for_test().unwrap();
     assert!(cut && paths == vec![a.clone(), b.clone()]);
 
     // ⌘V into the subfolder transfers the entire selection.
-    dispatch(&window, &files, Command::Paste, sub.clone(), cx);
+    paste(&window, &files, sub.clone(), cx);
     assert!(sub.join("a.txt").exists() && sub.join("b.txt").exists());
     assert!(!a.exists() && !b.exists());
     assert!(files::clipboard_for_test().is_none(), "consumed cut clears");
@@ -149,8 +149,8 @@ fn batch_duplicate_moves_and_trash_are_one_undoable_operation(cx: &mut TestAppCo
     assert!(!dir.join("a copy.txt").exists() && !dir.join("b copy.txt").exists());
 
     // Cut/Paste transfer both items into the subfolder, one undo restores.
-    dispatch(&window, &files, Command::Cut, a.clone(), cx);
-    dispatch(&window, &files, Command::Paste, sub.clone(), cx);
+    copy_or_cut(&window, &files, true, a.clone(), cx);
+    paste(&window, &files, sub.clone(), cx);
     assert!(sub.join("a.txt").exists() && sub.join("b.txt").exists());
     dispatch(&window, &files, Command::Undo, sub.clone(), cx);
     assert!(a.exists() && b.exists() && !sub.join("a.txt").exists());
@@ -239,4 +239,40 @@ fn protected_roots_stay_blocked(cx: &mut TestAppContext) {
     // The registered root was blocked: nothing was trashed.
     assert!(dir.exists() && nested.exists() && inside.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn paste(
+    window: &gpui::WindowHandle<Root>,
+    files: &Entity<files::Files>,
+    p: PathBuf,
+    cx: &mut TestAppContext,
+) {
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |files, cx| {
+                files.run_verb(crate::commands::Command::PasteFiles, p, w, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn copy_or_cut(
+    window: &gpui::WindowHandle<Root>,
+    files: &Entity<files::Files>,
+    cut: bool,
+    p: PathBuf,
+    cx: &mut TestAppContext,
+) {
+    let verb = if cut {
+        crate::commands::Command::CutFiles
+    } else {
+        crate::commands::Command::CopyFiles
+    };
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |files, cx| files.run_verb(verb, p, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
 }

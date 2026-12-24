@@ -6,7 +6,7 @@ use crate::browser::BrowserCommand;
 use crate::commands::Command;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
-    SheetCommand, ViewerCommand,
+    SheetCommand, VideoCommand, ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
@@ -22,7 +22,7 @@ pub(crate) const KEY_CTX_PDF_SEARCH: &str = "PdfSearch";
 pub(crate) const KEY_CTX_SHEET: &str = "SheetViewer";
 pub(crate) const KEY_CTX_AUDIO: &str = "AudioViewer";
 pub(crate) const KEY_CTX_DOC: &str = "DocViewer";
-/// #407: ready for later Video bindings and scope gating; no rows yet.
+/// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
 pub(crate) const KEY_CTX_EPUB: &str = "EpubReader";
@@ -73,6 +73,9 @@ pub(crate) enum CommandScope {
     MarkdownSource,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
+    /// Creation and Paste verbs (#494): a Files surface is present (visible
+    /// Explorer sidebar or active directory tab), no selection required.
+    FilesSurface,
     /// Copy Path / Copy POSIX Path: a copyable path target exists — the
     /// active tab exposes a filesystem path, or a visible Explorer holds a
     /// selection. Target resolution decides what actually copies.
@@ -91,6 +94,23 @@ pub(crate) enum CommandScope {
     /// carries the `.docx` extension, so review panels and Word exports stay
     /// off ODT tabs while shared doc rows remain.
     DocxDocument,
+}
+
+/// What the Files surfaces offer the applicability gate.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FilesGate {
+    pub(crate) selection: bool,
+    pub(crate) surface: bool,
+}
+
+/// A selection implies a surface to hold it.
+impl From<bool> for FilesGate {
+    fn from(selection: bool) -> Self {
+        Self {
+            selection,
+            surface: selection,
+        }
+    }
 }
 
 /// One declarative palette command entry.
@@ -112,6 +132,9 @@ const fn sheet(c: SheetCommand) -> Command {
 }
 const fn audio(c: AudioCommand) -> Command {
     Command::Viewer(ViewerCommand::Audio(c))
+}
+const fn video(c: VideoCommand) -> Command {
+    Command::Viewer(ViewerCommand::Video(c))
 }
 const fn doc(c: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(c))
@@ -155,6 +178,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Editor,
     ),
     spec("Save As", Command::SaveAs, CommandScope::Editor),
+    spec("Go Back", Command::DirectoryBack, CommandScope::Directory),
+    spec(
+        "Go Forward",
+        Command::DirectoryForward,
+        CommandScope::Directory,
+    ),
+    spec(
+        "Open Enclosing Folder",
+        Command::DirectoryUp,
+        CommandScope::Directory,
+    ),
     spec(
         "Export Folder Listing as CSV…",
         Command::FolderManifest(false),
@@ -267,6 +301,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::TrimTrailingWhitespace,
         CommandScope::Editor,
     ),
+    spec("Undo", Command::Undo, CommandScope::Editor),
+    spec("Redo", Command::Redo, CommandScope::Editor),
+    spec(
+        "Toggle Word Wrap",
+        Command::ToggleWordWrap,
+        CommandScope::Editor,
+    ),
     spec("Base64 Encode", Command::Base64Encode, CommandScope::Editor),
     spec("Base64 Decode", Command::Base64Decode, CommandScope::Editor),
     spec("URL Encode", Command::UrlEncode, CommandScope::Editor),
@@ -278,6 +319,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Close Tab", Command::Close, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
+    spec(
+        "Close Other Tabs",
+        Command::CloseOtherTabs,
+        CommandScope::Always,
+    ),
+    spec(
+        "Close Tabs to the Right",
+        Command::CloseTabsRight,
+        CommandScope::Always,
+    ),
     spec("Zen Mode", Command::Zen, CommandScope::Always),
     spec("Toggle Explorer", Command::Explorer, CommandScope::Always),
     spec(
@@ -289,6 +340,40 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         "Focus Explorer",
         Command::FocusExplorer,
         CommandScope::Always,
+    ),
+    spec("New File…", Command::NewFile, CommandScope::FilesSurface),
+    spec(
+        "New Folder…",
+        Command::NewFolder,
+        CommandScope::FilesSurface,
+    ),
+    spec("Paste", Command::PasteFiles, CommandScope::FilesSurface),
+    spec(
+        "Quick Look",
+        Command::QuickLook,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Rename…",
+        Command::RenameFile,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Move to Folder…",
+        Command::MoveToFolder,
+        CommandScope::ExplorerSelection,
+    ),
+    spec(
+        "Copy Name",
+        Command::CopyName,
+        CommandScope::ExplorerSelection,
+    ),
+    spec("Copy", Command::CopyFiles, CommandScope::ExplorerSelection),
+    spec("Cut", Command::CutFiles, CommandScope::ExplorerSelection),
+    spec(
+        "Terminal Here",
+        Command::TerminalHere,
+        CommandScope::ExplorerSelection,
     ),
     spec(
         "Delete File",
@@ -1027,6 +1112,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Audio),
     ),
     spec(
+        "Play/Pause Video",
+        video(VideoCommand::PlayPause),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Seek Backward",
+        video(VideoCommand::SeekBackward),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Seek Forward",
+        video(VideoCommand::SeekForward),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -1687,6 +1787,11 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
 ];
 
 pub(crate) fn requires_loaded_view(command: &Command) -> bool {
+    // Undo / Redo forward to whatever input holds focus, including one on a
+    // read-only large-file view.
+    if matches!(command, Command::Undo | Command::Redo) {
+        return false;
+    }
     PALETTE_COMMANDS.iter().any(|s| {
         s.command == *command
             && matches!(
@@ -1735,9 +1840,11 @@ pub(crate) fn scope_applies(
     sniffed_json_language: Option<&str>,
     _pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
-    explorer_selection: bool,
+    files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
 ) -> bool {
+    let files = files.into();
+    let explorer_selection = files.selection;
     let is_editor = matches!(
         tab,
         Some(Tab {
@@ -1775,6 +1882,7 @@ pub(crate) fn scope_applies(
                 })
         }
         CommandScope::ExplorerSelection => explorer_selection,
+        CommandScope::FilesSurface => files.surface,
         CommandScope::CopyPathTarget => {
             crate::copy_target::copy_target_applies(active_path, explorer_selection)
         }
@@ -1807,10 +1915,11 @@ pub(crate) fn command_applies(
     sniffed_json_language: Option<&str>,
     pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
-    explorer_selection: bool,
+    files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
     command: &Command,
 ) -> bool {
+    let files = files.into();
     if let Command::Export(target) = command {
         let ext = active_path
             .and_then(Path::extension)
@@ -1828,7 +1937,7 @@ pub(crate) fn command_applies(
             sniffed_json_language,
             pathed_json_language,
             active_path,
-            explorer_selection,
+            files,
             file_targets,
         ) {
             return false;
@@ -1845,7 +1954,7 @@ pub(crate) fn command_applies(
                 sniffed_json_language,
                 pathed_json_language,
                 active_path,
-                explorer_selection,
+                files,
                 file_targets,
             )
         {
@@ -1884,7 +1993,7 @@ pub(crate) fn command_applies(
                 sniffed_json_language,
                 pathed_json_language,
                 active_path,
-                explorer_selection,
+                files,
                 file_targets,
             )
         })
@@ -2964,6 +3073,141 @@ mod tests {
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod palette_parity_tests {
+    use super::*;
+
+    fn applies(command: &Command, files: FilesGate) -> bool {
+        command_applies(None, None, None, None, files, &[], command)
+    }
+
+    /// #494: creation and Paste need a Files surface, never a selection.
+    #[test]
+    fn creation_and_paste_gate_on_a_files_surface() {
+        let surface = FilesGate {
+            selection: false,
+            surface: true,
+        };
+        for (label, command) in [
+            ("New File…", Command::NewFile),
+            ("New Folder…", Command::NewFolder),
+            ("Paste", Command::PasteFiles),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, surface));
+            assert!(!applies(&command, FilesGate::default()));
+        }
+        assert!(!applies(&Command::DeleteFile, surface));
+    }
+
+    /// #497: history rows exist only on a directory tab.
+    #[test]
+    fn directory_navigation_rows_are_directory_scoped() {
+        for (label, command) in [
+            ("Go Back", Command::DirectoryBack),
+            ("Go Forward", Command::DirectoryForward),
+            ("Open Enclosing Folder", Command::DirectoryUp),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(!applies(&command, true.into()));
+        }
+    }
+
+    /// #498: the batch closes are always offered; the baked-in-target
+    /// forms stay menu-only.
+    #[test]
+    fn batch_close_rows_are_always_offered() {
+        for (label, command) in [
+            ("Close Other Tabs", Command::CloseOtherTabs),
+            ("Close Tabs to the Right", Command::CloseTabsRight),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, false.into()));
+        }
+        assert!(palette_iter().all(|(_, command)| !matches!(
+            command,
+            Command::CloseOthers(_) | Command::CloseTabsToRight(_)
+        )));
+    }
+
+    /// #499: video verbs show only on a video tab, dispatch the AVKit verb
+    /// set, and take no binding anywhere; absolute seek stays out.
+    #[test]
+    fn video_rows_gate_on_a_video_tab_without_bindings() {
+        let video_tab = Tab {
+            resource: Resource::Media {
+                path: "/a.mp4".into(),
+                state: MediaState::Video {},
+            },
+            pinned: false,
+            preview: false,
+        };
+        for (label, verb) in [
+            ("Play/Pause Video", VideoCommand::PlayPause),
+            ("Seek Backward", VideoCommand::SeekBackward),
+            ("Seek Forward", VideoCommand::SeekForward),
+        ] {
+            let command = video(verb);
+            assert_eq!(palette_label(&command), Some(label));
+            let on = |tab| command_applies(tab, None, None, None, false, &[], &command);
+            assert!(on(Some(&video_tab)));
+            assert!(!on(None));
+            assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
+            assert!(CONTEXT_BINDINGS.iter().all(|(_, c, _)| *c != command));
+        }
+        assert!(palette_iter().all(|(_, command)| !matches!(
+            command,
+            Command::Viewer(ViewerCommand::Video(VideoCommand::SeekTo(_)))
+        )));
+    }
+
+    /// #500: editor rows on the existing edit verbs and bindings.
+    #[test]
+    fn undo_and_redo_rows_are_editor_scoped_on_the_unified_verbs() {
+        for (label, command, key) in [
+            ("Undo", Command::Undo, "cmd-z"),
+            ("Redo", Command::Redo, "cmd-shift-z"),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(!applies(&command, true.into()));
+            assert!(!requires_loaded_view(&command));
+            assert!(
+                GLOBAL_SHORTCUTS
+                    .iter()
+                    .any(|(k, c, _)| *k == key && *c == command)
+            );
+        }
+    }
+
+    /// #501: an unbound editor row.
+    #[test]
+    fn toggle_word_wrap_is_an_unbound_editor_row() {
+        let command = Command::ToggleWordWrap;
+        assert_eq!(palette_label(&command), Some("Toggle Word Wrap"));
+        assert!(!applies(&command, true.into()));
+        assert!(requires_loaded_view(&command));
+        assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
+    }
+
+    /// #495: the selection verbs gate on an Explorer selection.
+    #[test]
+    fn selection_verbs_gate_on_an_explorer_selection() {
+        for (label, command) in [
+            ("Quick Look", Command::QuickLook),
+            ("Rename…", Command::RenameFile),
+            ("Move to Folder…", Command::MoveToFolder),
+            ("Copy Name", Command::CopyName),
+            ("Copy", Command::CopyFiles),
+            ("Cut", Command::CutFiles),
+            ("Terminal Here", Command::TerminalHere),
+        ] {
+            assert_eq!(palette_label(&command), Some(label));
+            assert!(applies(&command, true.into()));
+            assert!(!applies(&command, false.into()));
+        }
     }
 }
 

@@ -17,6 +17,8 @@ mod view;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+#[cfg(test)]
+pub(crate) use view::QUICK_LOOKED;
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -285,20 +287,31 @@ fn containing(p: &Path) -> PathBuf {
     .to_owned()
 }
 
+/// The kind of inline edit the shared input strip hosts (#494): the four
+/// create/rename/move flows keep one input entity and one submit path, but
+/// the unified New File / New Folder / Rename / Move to Folder commands no
+/// longer route through the Explorer-private `Command` enum.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Command {
+pub(crate) enum EditKind {
     NewFile,
     NewFolder,
     Rename,
     Move,
+}
+
+/// What a shared Explorer shortcut-table row dispatches (#494): a
+/// Files-private command, or a promoted unified command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TableCommand {
+    Private(Command),
+    Unified(crate::commands::Command),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Command {
     Location,
     Duplicate,
-    Copy,
-    Cut,
-    Paste,
     Undo,
-    Terminal,
-    QuickLook,
     Pin,
     Remove,
     Open,
@@ -306,7 +319,6 @@ pub(crate) enum Command {
     Back,
     Forward,
     Up,
-    Add,
 }
 
 pub struct Files {
@@ -330,7 +342,7 @@ pub struct Files {
     /// while the native popup is open, cleared the moment an item is
     /// selected or the menu is dismissed. Ephemeral; never persisted.
     creation_menu: CreationMenuHighlight,
-    edit: Option<(Command, PathBuf)>,
+    edit: Option<(EditKind, PathBuf)>,
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
     favorites: Favorites,
@@ -455,7 +467,7 @@ impl Files {
                     let rename = this
                         .edit
                         .as_ref()
-                        .is_some_and(|(cmd, _)| *cmd == Command::Rename);
+                        .is_some_and(|(kind, _)| *kind == EditKind::Rename);
                     if rename {
                         let value = input.read(cx).value().to_string();
                         this.submit(value, false, window, cx);
@@ -722,7 +734,7 @@ impl Files {
     }
     /// #374 windowed-test seam: the active inline edit (command + target).
     #[cfg(test)]
-    pub(crate) fn edit_for_test(&self) -> Option<(Command, PathBuf)> {
+    pub(crate) fn edit_for_test(&self) -> Option<(EditKind, PathBuf)> {
         self.edit.as_ref().map(|(cmd, p)| (*cmd, p.clone()))
     }
     /// #356 windowed-test seam: expand a folder through the same expansion
@@ -847,7 +859,7 @@ impl Files {
     /// the shared inline input entity, and the submit path including the
     /// blur variant's `refocus` flag.
     #[cfg(test)]
-    pub(crate) fn inline_edit_for_test(&self) -> Option<(Command, PathBuf)> {
+    pub(crate) fn inline_edit_for_test(&self) -> Option<(EditKind, PathBuf)> {
         self.edit.clone()
     }
     #[cfg(test)]
@@ -900,7 +912,7 @@ impl Files {
     /// Windowed-test seam for the `+` creation menu (#274): highlight state
     /// and the inline edit the last New File / New Folder dispatch opened.
     #[cfg(test)]
-    pub(crate) fn creation_menu_state_for_test(&self) -> (bool, Option<(Command, PathBuf)>) {
+    pub(crate) fn creation_menu_state_for_test(&self) -> (bool, Option<(EditKind, PathBuf)>) {
         (self.creation_menu.is_open(), self.edit.clone())
     }
     #[cfg(test)]
@@ -2343,10 +2355,26 @@ impl Files {
         let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
         let target = resolve_creation_target(selected, &self.roots, &home());
         match action {
-            CreationAction::NewFile => self.command(Command::NewFile, target, w, cx),
-            CreationAction::NewFolder => self.command(Command::NewFolder, target, w, cx),
+            CreationAction::NewFile => self.begin_edit(EditKind::NewFile, target, w, cx),
+            CreationAction::NewFolder => self.begin_edit(EditKind::NewFolder, target, w, cx),
             CreationAction::AddFolder => self.open_add_dialog(w, cx),
         }
+    }
+
+    /// The folder creation and Paste write into when no row names one
+    /// (#494): a directory tab's own folder; the sidebar tree follows the
+    /// `+` creation menu's selection-contextual resolution.
+    pub(crate) fn current_folder(&self) -> PathBuf {
+        self.directory().unwrap_or_else(|| {
+            let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
+            resolve_creation_target(selected, &self.roots, &home())
+        })
+    }
+
+    /// Whether the shared inline input is open and holds keyboard focus, so
+    /// palette dispatch must not pull focus back to the active tab.
+    pub(crate) fn inline_edit_focused(&self, w: &Window, cx: &App) -> bool {
+        self.edit.is_some() && self.input.read(cx).focus_handle(cx).is_focused(w)
     }
 
     /// Open the Add Folder dialog card (#273): pre-fill the focused input
@@ -2490,7 +2518,7 @@ impl Files {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use Command::*;
+        use EditKind::*;
         let Some((cmd, p)) = self.edit.clone() else {
             return;
         };
@@ -2503,20 +2531,6 @@ impl Files {
         };
         let result = (|| -> anyhow::Result<()> {
             match cmd {
-                Location | Add => {
-                    anyhow::ensure!(
-                        target.is_absolute() && target.exists(),
-                        "Enter an existing absolute path"
-                    );
-                    if cmd == Add {
-                        anyhow::ensure!(target.is_dir(), "Choose a folder");
-                        self.add_root(target, cx)
-                    } else if self.history.current().is_some() {
-                        self.navigate(target, cx)
-                    } else {
-                        self.reveal(target, cx)
-                    }
-                }
                 NewFile | NewFolder => self.run(
                     Operation::Create(child(&p, &value)?, cmd == NewFolder),
                     None,
@@ -2562,7 +2576,6 @@ impl Files {
                         self.transfer(p, target, true, false, false, false, cx)
                     }
                 }
-                _ => {}
             }
             Ok(())
         })();

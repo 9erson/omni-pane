@@ -46,6 +46,8 @@ pub struct VideoView {
     /// Host-policy inputs delivered by the workspace sync.
     tab_active: bool,
     pane_visible: bool,
+    /// A palette, dialog or popover needs the space the native view covers.
+    obscured: bool,
     /// Set when AVFoundation reports the player item failed (corrupt or
     /// truncated file): the surface swaps to the shared playback-failure
     /// card and the native view is torn down.
@@ -79,6 +81,7 @@ impl VideoView {
             host: NativeVideoHost::new(),
             tab_active: true,
             pane_visible: true,
+            obscured: false,
             playback_failed: None,
             last_bounds: None,
             _activation: Some(activation),
@@ -157,6 +160,15 @@ impl VideoView {
         }
     }
 
+    /// Hide the native surface while a GPUI overlay is open: AppKit layers
+    /// it above everything GPUI draws. Playback is left alone.
+    pub fn set_obscured(&mut self, obscured: bool) {
+        if self.obscured != obscured {
+            self.obscured = obscured;
+            self.host.set_hidden(obscured);
+        }
+    }
+
     /// Execute the omni-core host policy against the native host. Attach
     /// never resumes playback — resuming is a user action on the native
     /// controls — and Pause/Detach are idempotent.
@@ -189,7 +201,10 @@ impl VideoView {
             return;
         };
         match self.host.attach(&self.path, content) {
-            Ok(()) => self.schedule_failure_poll(cx),
+            Ok(()) => {
+                self.host.set_hidden(self.obscured);
+                self.schedule_failure_poll(cx)
+            }
             Err(reason) => self.playback_failed = Some(reason),
         }
     }
@@ -635,6 +650,12 @@ mod native {
             }
         }
 
+        pub(super) fn set_hidden(&self, hidden: bool) {
+            if let Some(view) = &self.view {
+                view.setHidden(hidden);
+            }
+        }
+
         pub(super) fn is_playing(&self) -> bool {
             let Some(player) = &self.player else {
                 return false;
@@ -674,7 +695,7 @@ mod native {
         fn seek_to_seconds(&self, player: &AnyObject, seconds: f64) {
             unsafe {
                 let time = CMTimeMake((seconds * 1000.0) as i64, 1000);
-                let _: () = msg_send![player, seekTo: time];
+                let _: () = msg_send![player, seekToTime: time];
             }
         }
 
@@ -744,7 +765,28 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use super::frame_in_content;
+        use super::*;
+
+        /// Every verb the palette dispatches must be a selector AVPlayer
+        /// answers: an unknown one raises and aborts the app.
+        #[test]
+        fn transport_verbs_reach_a_real_player() {
+            let url = objc2_foundation::NSURL::fileURLWithPath(
+                &objc2_foundation::NSString::from_str("/nonexistent/clip.mp4"),
+            );
+            // SAFETY: plain factory selector, `+0` autoreleased return.
+            let player = unsafe {
+                let ptr: *mut AnyObject = msg_send![class!(AVPlayer), playerWithURL: &*url];
+                retained_autoreleased(ptr)
+            };
+            assert!(player.is_some());
+            let host = NativeVideoHost { view: None, player };
+            host.toggle_play();
+            host.seek_by_seconds(10.0);
+            host.seek_by_seconds(-10.0);
+            host.seek_to_millis(1_000);
+            host.pause();
+        }
 
         #[test]
         fn frame_conversion_tracks_flippedness_and_content_origin() {
@@ -792,6 +834,7 @@ mod native {
             Err("Native playback is only available on macOS.".into())
         }
         pub(super) fn pause(&self) {}
+        pub(super) fn set_hidden(&self, _: bool) {}
         pub(super) fn is_playing(&self) -> bool {
             false
         }
