@@ -1,3 +1,4 @@
+mod crop;
 mod export;
 mod ocr;
 mod permissions;
@@ -20,6 +21,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use image::{Frame, RgbaImage};
+use omni_core::pdf_edit::{CropBox, CropSelection};
 use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
 use omni_core::pdf_permissions::PermissionPlan;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -288,6 +290,7 @@ struct DocumentInfo {
 
 #[derive(Default)]
 struct PageInfo {
+    rotation: u8,
     fields: Vec<(String, String)>,
     notes: Vec<String>,
     /// Media and crop boxes in PDF points `(l, b, r, t)` for the metrics
@@ -417,11 +420,29 @@ enum WorkerReq {
 /// while the worker still holds the old list.
 #[derive(Clone, Debug)]
 enum PageMutation {
-    Delete { indices: Vec<u32> },
-    Move { indices: Vec<u32>, to: usize },
-    Rotate { deltas: Vec<(u32, i32)> },
-    InsertBlank { at: usize, width: f64, height: f64 },
-    InsertFromFile { at: usize, path: PathBuf },
+    Crop {
+        indices: Vec<usize>,
+        bounds: CropBox,
+    },
+    Delete {
+        indices: Vec<u32>,
+    },
+    Move {
+        indices: Vec<u32>,
+        to: usize,
+    },
+    Rotate {
+        deltas: Vec<(u32, i32)>,
+    },
+    InsertBlank {
+        at: usize,
+        width: f64,
+        height: f64,
+    },
+    InsertFromFile {
+        at: usize,
+        path: PathBuf,
+    },
     Undo,
     Redo,
 }
@@ -830,6 +851,18 @@ fn mutate_document_in_worker<'a>(
     let before = doc
         .save_to_bytes()
         .map_err(|_| "Cannot snapshot the document for undo".to_owned())?;
+    // Stage a batch crop on an independent copy. A malformed or disjoint
+    // page must never leave earlier pages cropped after a failed edit.
+    if matches!(mutation, PageMutation::Crop { .. }) {
+        let mut staged = pdfium
+            .load_pdf_from_byte_vec(before.clone(), None)
+            .map_err(|_| "Cannot prepare PDF crop".to_owned())?;
+        apply_page_mutation(pdfium, &mut staged, &mutation)?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     apply_page_mutation(pdfium, doc, &mutation)?;
     history.entry(doc_id).or_default().record(before);
     layout_outcome(doc)
@@ -848,6 +881,30 @@ fn apply_page_mutation(
     mutation: &PageMutation,
 ) -> Result<(), String> {
     match mutation {
+        PageMutation::Crop { indices, bounds } => {
+            for &index in indices {
+                let mut page = doc
+                    .pages()
+                    .get(u16::try_from(index).map_err(|_| "Invalid crop page")?)
+                    .map_err(|_| "Cannot open crop page")?;
+                let media = page
+                    .boundaries()
+                    .media()
+                    .ok()
+                    .and_then(|m| CropBox::new(box_points(&m.bounds)))
+                    .ok_or_else(|| format!("Invalid Media Box on page {}", index + 1))?;
+                let (l, b, r, t) = bounds
+                    .clipped(media)
+                    .ok_or_else(|| format!("Crop misses page {}", index + 1))?
+                    .points();
+                page.boundaries_mut()
+                    .set_crop(PdfRect::new_from_values(
+                        b as f32, l as f32, t as f32, r as f32,
+                    ))
+                    .map_err(|_| format!("Cannot crop page {}", index + 1))?;
+            }
+            Ok(())
+        }
         PageMutation::Delete { indices } => {
             // Descending order so earlier deletions never shift later ones.
             for index in indices.iter().rev() {
@@ -1309,6 +1366,7 @@ fn page_info(doc: &PdfDocument<'_>, index: u32) -> Option<PageInfo> {
         info.crop_box = Some(box_points(&crop.bounds));
     }
     if let Ok(rotation) = page.rotation() {
+        info.rotation = rotation_quarters(rotation);
         info.fields
             .push(("Rotation".into(), format!("{}°", rotation.as_degrees())));
     }
@@ -1845,6 +1903,7 @@ pub struct PdfView {
     /// undo/redo wait until it settles so the session and the worker
     /// document stay in lockstep.
     page_mutation: bool,
+    crop: Option<CropSelection>,
     /// True while an atomic ⌘S save is in flight (double-save guard).
     saving_pdf: bool,
     /// The last page-edit status: honest refusal reasons and save/revert
@@ -1981,6 +2040,7 @@ impl PdfView {
             rail_did_drag: false,
             rail_bounds: Rc::new(Cell::new(Bounds::default())),
             page_mutation: false,
+            crop: None,
             saving_pdf: false,
             edit_status: None,
             tab_id,
@@ -2139,11 +2199,18 @@ impl PdfView {
             // selection, in the user-chosen unit. Selection coordinates are
             // measured from the selection's own page.
             let unit = self.metrics_unit;
-            if let Some(&(w, h)) = self.page_sizes.get(self.current_page as usize) {
+            let info = self.page_info.peek((self.current_page, 0));
+            if let Some((w, h)) = info
+                .and_then(|i| i.media_box)
+                .map(|(l, b, r, t)| (r - l, t - b))
+                .or_else(|| self.page_sizes.get(self.current_page as usize).copied())
+            {
                 rows.push(("Media Box".into(), unit.format_size(w, h)));
             }
-            if let Some(entry) = self.page_info.entries.get(&(self.current_page, 0))
-                && let Some((l, b, r, t)) = entry.value.crop_box
+            if let Some((l, b, r, t)) = self
+                .crop_bounds()
+                .map(CropBox::points)
+                .or_else(|| info.and_then(|i| i.crop_box))
             {
                 rows.push(("Crop Box".into(), unit.format_box(l, b, r, t)));
             }
@@ -2359,6 +2426,9 @@ impl PdfView {
     fn jump(&mut self, page: u32, strategy: ScrollStrategy) {
         if page as usize >= self.page_sizes.len() {
             return;
+        }
+        if self.current_page != page {
+            self.crop = None;
         }
         self.current_page = page;
         self.pinned_scroll_y = Some(None);
@@ -2652,6 +2722,9 @@ impl PdfView {
                     }
                     Err(reason) => {
                         this.session.restore_snapshot(&pre);
+                        if matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }) {
+                            this.rail = Some(Rail::Thumbnails);
+                        }
                         this.edit_status = Some(reason);
                         cx.notify();
                     }
@@ -2675,6 +2748,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.crop = None;
         let layout = outcome.layout;
         let count = layout.page_sizes.len();
         if count != self.session.page_count() {
@@ -2703,11 +2777,13 @@ impl PdfView {
             cx.drop_image(img, Some(window));
         }
         self.bump_raster_generation();
+        // Crop and rotation both change the page-to-screen transform.
+        self.page_info.clear();
+        self.text_cache.clear();
+        self.text_in_flight.clear();
+        self.link_cache.clear();
         if structural {
-            self.text_cache.clear();
-            self.text_in_flight.clear();
-            self.link_cache.clear();
-            self.page_info.clear();
+            self.clear_selection();
             self.rail_selection.retain_len(count);
             self.current_page = self.current_page.min(count.saturating_sub(1) as u32);
             if let Some(primary) = self.rail_selection.primary() {
@@ -3104,6 +3180,16 @@ impl PdfView {
             return;
         }
         match cmd {
+            PdfCommand::Crop => self.begin_crop(window, cx),
+            PdfCommand::CropPage | PdfCommand::CropPages => {
+                self.apply_crop(matches!(cmd, PdfCommand::CropPages), window, cx)
+            }
+            PdfCommand::CancelCrop | PdfCommand::CloseFind if self.crop.is_some() => {
+                self.crop = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PdfCommand::CancelCrop => {}
             PdfCommand::EditPermissions => self.edit_permissions(window, cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
@@ -3790,6 +3876,7 @@ impl PdfView {
         self.scans = None;
         self.export_format = None;
         self.next_batch = None;
+        self.crop = None;
         self.info = DocumentInfo::default();
         self.page_info.clear();
         self.title = None;
@@ -4012,6 +4099,7 @@ impl PdfView {
                         self.rail_scroll
                             .scroll_to_item(computed as usize, ScrollStrategy::Center);
                     }
+                    self.crop = None;
                     self.current_page = computed;
                     let view = window.current_view();
                     window.on_next_frame(move |_, cx| {
@@ -4352,9 +4440,15 @@ impl PdfView {
         if content_y < 0.0 && !clamp_to_card {
             return None;
         }
-        let row = (content_y.max(0.) / slot_h).floor() as usize;
+        let row = if clamp_to_card && self.crop.is_some() {
+            self.current_page as usize / self.columns()
+        } else {
+            (content_y.max(0.) / slot_h).floor() as usize
+        };
         let column = if clamp_to_card {
-            self.selection_drag? as usize % self.columns()
+            self.selection_drag
+                .or(self.crop.map(|_| self.current_page))? as usize
+                % self.columns()
         } else {
             ((x + scroll_left) / row_w).floor() as usize
         };
@@ -4463,11 +4557,18 @@ impl PdfView {
         if event.button != MouseButton::Left {
             return;
         }
-        self.selection_press(event.position, event.modifiers.shift);
+        if self.crop.is_some() {
+            self.crop_press(event.position);
+        } else {
+            self.selection_press(event.position, event.modifiers.shift);
+        }
         cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(crop) = &mut self.crop {
+            crop.release();
+        }
         self.selection_release();
         // #438: a thumbnail reorder drag drops at its last boundary.
         self.rail_drag_release(window, cx);
@@ -4533,6 +4634,13 @@ impl PdfView {
                 cx.notify();
                 return;
             }
+        }
+        if self.crop.is_some() {
+            if event.dragging() {
+                self.crop_drag(event.position);
+                cx.notify();
+            }
+            return;
         }
         self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
@@ -4659,7 +4767,9 @@ impl PdfView {
         // cursor plus the target hint; clicks dispatch internal jumps and
         // external in-app-browser opens through `activate_link`. The page's
         // global press handler skips selection over these rects.
-        if let Some(links) = self.link_cache.get(&page_u32) {
+        if let Some(crop) = self.crop.filter(|_| page_u32 == self.current_page) {
+            card = card.child(crop::overlay(crop, dw, dh));
+        } else if let Some(links) = self.link_cache.get(&page_u32) {
             for (link_idx, link) in links.iter().enumerate() {
                 let hint = omni_core::pdf_links::link_hint(&link.target);
                 let target = link.target.clone();
@@ -5655,6 +5765,10 @@ impl Render for PdfView {
                             | PdfCommand::DeletePages
                             | PdfCommand::RotatePagesLeft
                             | PdfCommand::RotatePagesRight
+                            | PdfCommand::Crop
+                            | PdfCommand::CropPage
+                            | PdfCommand::CropPages
+                            | PdfCommand::CancelCrop
                             | PdfCommand::InsertBlankPage
                             | PdfCommand::InsertPagesFromFile
                             | PdfCommand::SelectAllPages
@@ -5767,12 +5881,14 @@ impl Render for PdfView {
                     })
                     .child(page_area),
             )
+            .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))
             .when_some(self.permission_dialog.as_ref(), |el, dialog| {
                 el.child(self.permissions_panel(dialog, cx))
             })
-            .when(self.permission_dialog.is_none(), |el| {
-                el.child(self.render_hud_overlay(window, cx))
-            });
+            .when(
+                self.permission_dialog.is_none() && self.crop.is_none(),
+                |el| el.child(self.render_hud_overlay(window, cx)),
+            );
 
         div()
             .id("pdf-viewer-menu")
@@ -7508,6 +7624,161 @@ mod tests {
             worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_crop_current_and_all_preserve_media_through_save_and_copy() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-crop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.pdf");
+        fs::write(&source, build_searchable_test_pdf(&["first", "second"])).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4390, source.clone());
+        let bounds = CropBox::new((-10., 20., 500., 720.)).unwrap();
+        for (doc_id, indices) in [(4391, vec![0]), (4392, vec![0, 1])] {
+            let all = indices.len() == 2;
+            let before = mutate(&worker, 4390, PageMutation::Crop { indices, bounds });
+            assert_eq!(before.page_sizes[0], (500., 700.));
+            assert_eq!(
+                before.page_sizes[1],
+                if !all { (612., 792.) } else { (500., 700.) }
+            );
+            let undo = mutate(&worker, 4390, PageMutation::Undo);
+            assert_eq!(undo.page_sizes[1], (612., 792.));
+            assert_eq!(
+                mutate(&worker, 4390, PageMutation::Redo).page_sizes,
+                before.page_sizes
+            );
+            let path = if all {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::SaveDocument {
+                        doc_id: 4390,
+                        path: source.clone(),
+                        expected: Some(stamp),
+                        reply: tx,
+                    })
+                    .unwrap();
+                smol::block_on(rx).unwrap().unwrap();
+                source.clone()
+            } else {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::SaveCopy {
+                        doc_id: 4390,
+                        source: source.clone(),
+                        reply: tx,
+                    })
+                    .unwrap();
+                smol::block_on(rx).unwrap().unwrap()
+            };
+            open_for_edit(&worker, doc_id, path);
+            for page_index in 0..2 {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::ExtractText {
+                        doc_id,
+                        page_index,
+                        expected_gen: 1,
+                        active_gen: Arc::new(AtomicU64::new(1)),
+                        reply: tx,
+                    })
+                    .unwrap();
+                let info = smol::block_on(rx).unwrap().unwrap().info;
+                assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
+                if page_index == 0 || all {
+                    assert_eq!(info.crop_box, Some((0., 20., 500., 720.)));
+                } else {
+                    assert_eq!(info.crop_box, None);
+                }
+            }
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
+        worker.tx.send(WorkerReq::Close { doc_id: 4390 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn pdf_crop_commands_share_palette_and_menu_labels() {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry};
+        let menu =
+            ViewerMenuBuilder::registry(|c| matches!(c, Command::Viewer(ViewerCommand::Pdf(_))))
+                .build();
+        for verb in [
+            PdfCommand::Crop,
+            PdfCommand::CropPage,
+            PdfCommand::CropPages,
+            PdfCommand::CancelCrop,
+        ] {
+            let command = Command::Viewer(ViewerCommand::Pdf(verb));
+            let label = crate::command_registry::palette_label(&command).unwrap();
+            assert!(menu.iter().any(|entry| {
+                matches!(entry, ViewerMenuEntry::Row(row) if row.command == command && row.label == label)
+            }));
+        }
+    }
+
+    #[gpui::test]
+    fn crop_drag_updates_inspector_and_dispatches_one_document_edit(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_, window, dispatched) = edit_test_view(cx, "crop");
+        window
+            .update(cx, |this, w, cx| {
+                this.max_page_width = 612.;
+                this.max_page_height = 792.;
+                this.page_info.insert(
+                    (0, 0),
+                    256,
+                    1,
+                    PageInfo {
+                        media_box: Some((0., 0., 612., 792.)),
+                        ..Default::default()
+                    },
+                );
+                this.apply_pdf_command(PdfCommand::Crop, w, cx);
+                this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
+                assert!(!this.is_dirty() && !this.can_undo());
+                assert!(!this.metadata().iter().any(|(key, _)| key == "Crop Box"));
+                this.apply_pdf_command(PdfCommand::Crop, w, cx);
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                this.on_mouse_down(
+                    &MouseDownEvent {
+                        position: pos(153., 198.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                this.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: pos(459., 396.),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(
+                    this.metadata()
+                        .contains(&("Crop Box".into(), "153 × 396 → 459 × 594 pt".into()))
+                );
+                assert!(!this.is_dirty());
+                this.apply_pdf_command(PdfCommand::CropPages, w, cx);
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(this.session.pages().iter().all(|p| p.crop.is_some()));
+                assert!(matches!(
+                    dispatched.lock().unwrap().as_slice(),
+                    [Command::PromoteTab(_)]
+                ));
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

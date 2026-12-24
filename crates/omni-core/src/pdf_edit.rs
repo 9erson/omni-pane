@@ -9,9 +9,97 @@
 //! snapshots for undo; the two evolve in lockstep because every session op
 //! has a matching worker op and every worker failure rolls the session back
 //! through [`PdfEditSession::rollback`]. Page content never changes here —
-//! later tickets (#439 crop) extend the entry, not the shape of the stack.
+//! crop requests travel with the entry through reorders and history.
 
 use std::path::PathBuf;
+
+/// Finite, non-empty rectangle in unrotated PDF points (left, bottom, right, top).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropBox((f64, f64, f64, f64));
+
+// Construction excludes NaN.
+impl Eq for CropBox {}
+
+impl CropBox {
+    pub fn clipped(self, media: Self) -> Option<Self> {
+        let (l, b, r, t) = self.points();
+        let (ml, mb, mr, mt) = media.points();
+        Self::new((l.max(ml), b.max(mb), r.min(mr), t.min(mt)))
+    }
+
+    pub fn new(points: (f64, f64, f64, f64)) -> Option<Self> {
+        let (l, b, r, t) = points;
+        ([l, b, r, t].into_iter().all(f64::is_finite) && l < r && b < t).then_some(Self(points))
+    }
+
+    pub fn points(self) -> (f64, f64, f64, f64) {
+        self.0
+    }
+}
+
+/// Rectangle on the rendered page, normalized from the top left. A press
+/// near a corner keeps its opposite corner fixed; elsewhere it draws anew.
+#[derive(Clone, Copy, Debug)]
+pub struct CropSelection {
+    corners: [(f64, f64); 2],
+    anchor: Option<(f64, f64)>,
+}
+
+impl Default for CropSelection {
+    fn default() -> Self {
+        Self {
+            corners: [(0., 0.), (1., 1.)],
+            anchor: None,
+        }
+    }
+}
+
+impl CropSelection {
+    pub fn corners(self) -> [(f64, f64); 2] {
+        self.corners
+    }
+
+    pub fn press(&mut self, point: (f64, f64), tolerance: (f64, f64)) {
+        let [(l, t), (r, b)] = self.corners;
+        self.anchor = Some(
+            [(l, t), (l, b), (r, t), (r, b)]
+                .into_iter()
+                .find(|&(x, y)| {
+                    (point.0 - x).abs() <= tolerance.0 && (point.1 - y).abs() <= tolerance.1
+                })
+                .map_or(point, |(x, y)| {
+                    (if x == l { r } else { l }, if y == t { b } else { t })
+                }),
+        );
+    }
+
+    pub fn release(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn drag(&mut self, point: (f64, f64)) {
+        let Some((x, y)) = self.anchor else { return };
+        let (u, v) = (point.0.clamp(0., 1.), point.1.clamp(0., 1.));
+        if x != u && y != v && u.is_finite() && v.is_finite() {
+            self.corners = [(x.min(u), y.min(v)), (x.max(u), y.max(v))];
+        }
+    }
+
+    /// Undo the page's clockwise /Rotate and the screen's inverted Y axis.
+    pub fn bounds(self, visible: CropBox, quarters: u8) -> CropBox {
+        let (l, b, r, t) = visible.points();
+        let [(x, y), (u, v)] = self.corners.map(|(x, y)| {
+            let (x, y) = match quarters % 4 {
+                0 => (x, 1. - y),
+                1 => (y, x),
+                2 => (1. - x, y),
+                _ => (1. - y, 1. - x),
+            };
+            (l + x * (r - l), b + y * (t - b))
+        });
+        CropBox::new((x.min(u), y.min(v), x.max(u), y.max(v))).unwrap_or(visible)
+    }
+}
 
 /// Undo/redo entries are full page-list snapshots; evict the oldest past
 /// this bound, mirroring [`crate::audio_edit::MAX_HISTORY`].
@@ -75,6 +163,8 @@ pub enum PdfPageSource {
 pub struct PdfPageEntry {
     pub source: PdfPageSource,
     pub rotation: Rotation,
+    /// Requested box before per-page clipping by the worker.
+    pub crop: Option<CropBox>,
 }
 
 /// What an applied operation did, so the rail can follow the pages it
@@ -92,6 +182,10 @@ pub struct PdfEditOutcome {
 /// operation; indices are normalized (sorted, deduplicated) on apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdfEditOp {
+    CropPages {
+        indices: Vec<usize>,
+        bounds: CropBox,
+    },
     /// Remove the given pages. Deleting every page is refused: a PDF must
     /// keep at least one page.
     DeletePages { indices: Vec<usize> },
@@ -144,6 +238,7 @@ impl PdfEditSession {
                 .map(|i| PdfPageEntry {
                     source: PdfPageSource::Original(i as u32),
                     rotation: Rotation::default(),
+                    crop: None,
                 })
                 .collect(),
         )
@@ -176,6 +271,17 @@ impl PdfEditSession {
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
         let snapshot = self.pages.clone();
         let outcome = match op {
+            PdfEditOp::CropPages { indices, bounds } => {
+                let indices = normalized(indices, self.pages.len())?;
+                for &i in &indices {
+                    self.pages[i].crop = Some(*bounds);
+                }
+                let changed = self.pages != snapshot;
+                PdfEditOutcome {
+                    changed,
+                    affected_at: changed.then_some(indices),
+                }
+            }
             PdfEditOp::DeletePages { indices } => {
                 let indices = normalized(indices, self.pages.len())?;
                 if indices.len() == self.pages.len() {
@@ -252,6 +358,7 @@ impl PdfEditSession {
                     PdfPageEntry {
                         source: PdfPageSource::Blank,
                         rotation: Rotation::default(),
+                        crop: None,
                     },
                 );
                 PdfEditOutcome {
@@ -275,6 +382,7 @@ impl PdfEditSession {
                             },
                         },
                         rotation: Rotation::default(),
+                        crop: None,
                     })
                     .collect::<Vec<_>>();
                 self.pages.splice(*at..*at, entries);
@@ -937,4 +1045,75 @@ mod tests {
         assert_eq!(Rotation::default().apply_delta(2), Rotation(2));
         assert_eq!(Rotation(3).apply_delta(1), Rotation(0));
     }
+}
+
+#[test]
+fn crop_current_page_round_trips_through_history_and_saved_baseline() {
+    let mut session = PdfEditSession::original(2);
+    let bounds = CropBox::new((10., 20., 500.5, 700.)).unwrap();
+    let op = PdfEditOp::CropPages {
+        indices: vec![1],
+        bounds,
+    };
+    assert!(session.apply(&op).unwrap().changed);
+    assert!(session.is_dirty());
+    assert_eq!(session.pages()[0].crop, None);
+    assert_eq!(
+        session.pages()[1].crop.unwrap().points(),
+        (10., 20., 500.5, 700.)
+    );
+    session.commit_saved();
+    assert!(session.undo());
+    assert!(session.is_dirty());
+    assert_eq!(session.pages()[1].crop, None);
+    assert!(session.redo());
+    assert!(!session.is_dirty());
+    assert!(!session.apply(&op).unwrap().changed);
+}
+
+#[test]
+fn crop_all_is_one_step_and_clips_to_each_media_box() {
+    let mut session = PdfEditSession::original(3);
+    let bounds = CropBox::new((-20., 10., 500., 700.)).unwrap();
+    let op = PdfEditOp::CropPages {
+        indices: (0..3).collect(),
+        bounds,
+    };
+    session.apply(&op).unwrap();
+    assert!(session.pages().iter().all(|p| p.crop == Some(bounds)));
+    assert!(session.undo());
+    assert!(!session.can_undo() && !session.is_dirty());
+    let media = CropBox::new((0., 0., 400., 800.)).unwrap();
+    assert_eq!(
+        bounds.clipped(media).unwrap().points(),
+        (0., 10., 400., 700.)
+    );
+    assert!(
+        bounds
+            .clipped(CropBox::new((500., 0., 600., 800.)).unwrap())
+            .is_none()
+    );
+    assert!(CropBox::new((0., 0., f64::NAN, 10.)).is_none());
+}
+
+#[test]
+fn crop_drag_clamps_and_resizes_on_rotated_offset_page() {
+    let visible = CropBox::new((10., 20., 410., 820.)).unwrap();
+    let mut selection = CropSelection::default();
+    selection.press((0.75, 0.5), (0.01, 0.01));
+    selection.drag((-0.1, 0.25));
+    assert_eq!(
+        selection.bounds(visible, 1).points(),
+        (110., 20., 210., 620.)
+    );
+    selection.press((0.749, 0.251), (0.01, 0.01));
+    selection.drag((1., 0.));
+    assert_eq!(
+        selection.bounds(visible, 1).points(),
+        (10., 20., 210., 820.)
+    );
+    assert_eq!(
+        selection.bounds(visible, 0).points(),
+        (10., 420., 410., 820.)
+    );
 }

@@ -255,6 +255,10 @@ pub(crate) enum PdfCommand {
     RotatePagesLeft,
     /// Rotate the selection (or the current page) 90° clockwise.
     RotatePagesRight,
+    Crop,
+    CropPage,
+    CropPages,
+    CancelCrop,
     /// Insert a blank page after the selection's primary page (or after the
     /// current page).
     InsertBlankPage,

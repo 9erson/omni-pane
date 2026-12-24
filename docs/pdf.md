@@ -18,6 +18,14 @@ The Inspector also shows dimensions, rotation, text coverage, fonts, and annotat
 
 For a locked PDF, enter the password in the masked field. An explicit unlock reads up to 128 MiB and lasts only until the document reloads or closes. Protected documents remain view only for ordinary page edits, copying, exports, and OCR. Changing their security settings requires the current owner password, even when the PDF opens without a prompt.
 
+## Crop PDF
+
+Choose **Crop PDF** in the palette or PDF context menu. Drag across the page to draw a rectangle, then drag any corner to adjust it. The bar shows width and height in points as you drag. The Inspector previews the Crop Box coordinates in your chosen unit. Press Esc or choose **Cancel** to discard the draft.
+
+Choose **Current Page** to trim the displayed page or **Entire Document** to use the same PDF coordinates on every page. Each page clips the box to its own Media Box. If the rectangle misses any page, the entire edit fails. Both choices create one undo step. Save updates the original, and Save Copy writes a sibling while keeping pending edits in the tab.
+
+Cropping changes the visible area only. The original Media Box and hidden content remain in the file. Use a redaction tool to remove sensitive information.
+
 ## Edit Permissions
 
 Choose **Edit Permissions…** from the PDF context menu, palette, or Inspector. Set an open password to require it on every reopen. Set a separate owner password to restrict printing, copying text and graphics, adding annotations, inserting or deleting pages, or filling forms. Allowing annotations also permits form filling. Readers enforce these restrictions, so use an open password for confidentiality. An owner password alone lets anyone read the document.

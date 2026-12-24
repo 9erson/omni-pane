@@ -909,6 +909,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Crop PDF",
+        pdf(PdfCommand::Crop),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Crop Current Page",
+        pdf(PdfCommand::CropPage),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Crop Pages — Entire Document",
+        pdf(PdfCommand::CropPages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Cancel PDF Crop",
+        pdf(PdfCommand::CancelCrop),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Insert Blank Page",
         pdf(PdfCommand::InsertBlankPage),
         CommandScope::Viewer(ViewerKind::Pdf),
