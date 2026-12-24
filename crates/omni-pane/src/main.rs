@@ -120,6 +120,8 @@ mod jobs_test;
 mod json_tree;
 mod large_file;
 mod live_preview;
+#[cfg(test)]
+mod main_thread_test;
 mod markdown;
 mod media_inspector;
 #[cfg(test)]

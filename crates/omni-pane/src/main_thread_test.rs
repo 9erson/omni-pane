@@ -1,0 +1,62 @@
+//! Test bodies that need the process's main thread, where AppKit insists on
+//! living. The test harness gives every test a thread of its own, so such a
+//! test starts this binary again with its name in the environment; a static
+//! initializer sees the name and runs the body before the harness starts.
+
+use objc2::MainThreadMarker;
+use std::time::{Duration, Instant};
+
+const NAME: &str = "OMNI_MAIN_THREAD_TEST";
+const LIMIT: Duration = Duration::from_secs(60);
+
+type Body = fn(MainThreadMarker);
+
+const BODIES: &[(&str, Body)] = &[
+    ("print_layout", crate::print::tests::print_layout),
+    ("print_paper", crate::print::tests::print_paper),
+    ("print_accessory", crate::print::tests::print_accessory),
+    ("print_unreadable", crate::print::tests::print_unreadable),
+];
+
+/// Run the body listed as `name` in a child process and pass its verdict on.
+pub(crate) fn on_main_thread(name: &str) {
+    assert!(std::env::var_os(NAME).is_none(), "a child never gets here");
+    assert!(BODIES.iter().any(|(listed, _)| *listed == name));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(NAME, name)
+        // AppKit's print spooling fails when TMPDIR is not the user's own
+        // temp folder, which is where Rust looks once it is unset.
+        .env_remove("TMPDIR")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name} timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{name} failed: {status}");
+}
+
+extern "C" fn run_requested_body() {
+    let Ok(name) = std::env::var(NAME) else {
+        return;
+    };
+    let passed = std::panic::catch_unwind(|| {
+        let body = BODIES.iter().find(|(listed, _)| *listed == name).unwrap().1;
+        body(MainThreadMarker::new().unwrap());
+    })
+    .is_ok();
+    std::process::exit(if passed { 0 } else { 1 });
+}
+
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static RUN_REQUESTED_BODY: extern "C" fn() = run_requested_body;

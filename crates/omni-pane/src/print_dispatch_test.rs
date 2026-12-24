@@ -232,12 +232,79 @@ fn dispatching_print_on_an_image_tab_runs_the_pipeline(cx: &mut TestAppContext) 
         .unwrap();
     cx.run_until_parked();
 
-    // The pipeline built the print operation under cfg(test) (sheet launch
-    // suppressed); the run completing without a hang or crash is itself
-    // the dispatch assertion.
-    assert!(
-        crate::print::test_pipeline_runs() >= 1,
-        "the unified Print dispatch reached the print pipeline (stage {})",
-        crate::print::test_stage()
+    let printed = crate::print::take_printed();
+    let [crate::print::PrintContent::Image(pixels)] = printed.as_slice() else {
+        panic!("one image reaches the print sheet");
+    };
+    assert_eq!(pixels.dimensions(), (32, 16));
+
+    // Unsaved edits print too: what the canvas shows is what comes out.
+    let print = |cx: &mut TestAppContext, before: Option<ViewerCommand>| {
+        harness
+            .window
+            .update(cx, |_, window, cx| {
+                harness.workspace.update(cx, |ws, cx| {
+                    if let Some(edit) = before {
+                        ws.run(Command::Viewer(edit), window, cx);
+                    }
+                    ws.run(Command::Print, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    print(
+        cx,
+        Some(ViewerCommand::Image(
+            crate::viewer_commands::ImageViewCommand::RotateViewCw,
+        )),
     );
+    let printed = crate::print::take_printed();
+    let [crate::print::PrintContent::Image(pixels)] = printed.as_slice() else {
+        panic!("one image reaches the print sheet");
+    };
+    assert_eq!(pixels.dimensions(), (16, 32));
+
+    // A file that cannot be decoded any more says so.
+    std::fs::write(&open, b"no longer a png").unwrap();
+    print(cx, None);
+    assert!(crate::print::take_printed().is_empty());
+    harness.workspace.read_with(cx, |ws, _| {
+        assert!(
+            ws.toasts
+                .toasts()
+                .iter()
+                .any(|toast| toast.text.starts_with("Cannot print")),
+        );
+    });
+    std::fs::remove_dir_all(&harness.dir).unwrap();
+}
+
+#[test]
+fn file_print_is_disabled_without_a_printable_tab() {
+    use crate::menu_refresh::{enabled, refresh_printable};
+    refresh_printable(false);
+    assert!(!enabled(&Command::Print));
+    assert!(enabled(&Command::Save), "only Print is gated");
+    assert!(refresh_printable(true), "a change rebuilds the bar");
+    assert!(!refresh_printable(true), "an unchanged state does not");
+    assert!(enabled(&Command::Print));
+}
+
+#[gpui::test]
+fn the_disabled_menu_action_has_no_handler(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("omni-459-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let harness = harness(cx, &dir);
+    harness
+        .window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let (live, disabled) = crate::commands::menu_probe_actions();
+        assert!(cx.is_action_available(&*live));
+        assert!(!cx.is_action_available(&*disabled));
+    });
+    std::fs::remove_dir_all(&harness.dir).unwrap();
 }

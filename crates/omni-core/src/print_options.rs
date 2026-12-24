@@ -141,6 +141,51 @@ pub fn should_auto_rotate(paper_w: f64, paper_h: f64, content_w: f64, content_h:
     paper_landscape != content_landscape
 }
 
+/// The part of the paper inside its margins, in points from the paper's
+/// bottom-left corner. Recomputed whenever the print panel changes the paper
+/// or its orientation.
+pub fn printable_area(
+    (paper_w, paper_h): (f64, f64),
+    (left, right): (f64, f64),
+    (top, bottom): (f64, f64),
+) -> PrintRect {
+    PrintRect {
+        x: left,
+        y: bottom,
+        width: (paper_w - left - right).max(0.0),
+        height: (paper_h - top - bottom).max(0.0),
+    }
+}
+
+/// Where content lands on the paper. Drawing always moves the origin to
+/// `center`, turns a quarter left when `rotated`, then draws into `rect`,
+/// whose position is relative to that center.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub center: (f64, f64),
+    pub rotated: bool,
+    pub rect: PrintRect,
+}
+
+/// Place `content` (width, height) into `area` as the settings ask.
+pub fn place(area: PrintRect, content: (f64, f64), settings: &PrintSettings) -> Placement {
+    let rotated =
+        settings.auto_rotate && should_auto_rotate(area.width, area.height, content.0, content.1);
+    let (paper_w, paper_h) = if rotated {
+        (area.height, area.width)
+    } else {
+        (area.width, area.height)
+    };
+    let mut rect = fit_rect(paper_w, paper_h, content.0, content.1, settings.scale);
+    rect.x -= paper_w / 2.0;
+    rect.y -= paper_h / 2.0;
+    Placement {
+        center: (area.x + area.width / 2.0, area.y + area.height / 2.0),
+        rotated,
+        rect,
+    }
+}
+
 /// A parsed page-range failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRangeError {
@@ -300,6 +345,62 @@ mod tests {
         assert!(!should_auto_rotate(612.0, 792.0, 1000.0, 2000.0));
         assert!(!should_auto_rotate(612.0, 792.0, 1000.0, 1000.0));
         assert!(!should_auto_rotate(612.0, 792.0, 0.0, 0.0));
+    }
+
+    /// The rectangle a placement covers on the paper.
+    fn covered(placed: Placement) -> PrintRect {
+        let PrintRect {
+            x,
+            y,
+            width,
+            height,
+        } = placed.rect;
+        let (x, y, width, height) = if placed.rotated {
+            (-(y + height), x, height, width)
+        } else {
+            (x, y, width, height)
+        };
+        PrintRect {
+            x: x + placed.center.0,
+            y: y + placed.center.1,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn placed_content_is_centered_in_the_area_rotated_or_not() {
+        let area = printable_area((612.0, 792.0), (36.0, 72.0), (18.0, 54.0));
+        assert_eq!((area.x, area.y), (36.0, 54.0));
+        assert_eq!((area.width, area.height), (504.0, 720.0));
+        for auto_rotate in [false, true] {
+            for scale in [PrintScale::FitToPaper, PrintScale::FillPaper] {
+                for content in [(612.0, 792.0), (300.0, 100.0), (50.0, 50.0)] {
+                    let settings = PrintSettings {
+                        auto_rotate,
+                        scale,
+                        ..Default::default()
+                    };
+                    let on_paper = covered(place(area, content, &settings));
+                    let middle = (
+                        on_paper.x + on_paper.width / 2.0,
+                        on_paper.y + on_paper.height / 2.0,
+                    );
+                    assert!((middle.0 - (area.x + area.width / 2.0)).abs() < 1e-9);
+                    assert!((middle.1 - (area.y + area.height / 2.0)).abs() < 1e-9);
+                    if scale == PrintScale::FitToPaper {
+                        assert!(on_paper.width <= area.width + 1e-9);
+                        assert!(on_paper.height <= area.height + 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_margins_leave_an_empty_area() {
+        let area = printable_area((100.0, 100.0), (80.0, 80.0), (0.0, 0.0));
+        assert_eq!((area.width, area.height), (0.0, 100.0));
     }
 
     #[test]

@@ -91,6 +91,22 @@ pub(crate) fn cached_rows() -> Vec<SubmenuItem> {
         .unwrap_or_default()
 }
 
+/// Whether the active tab can print (#459), as last rendered.
+static PRINTABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when File > Print changed state and the native menu bar
+/// must be re-installed.
+pub(crate) fn refresh_printable(printable: bool) -> bool {
+    PRINTABLE.swap(printable, std::sync::atomic::Ordering::Relaxed) != printable
+}
+
+/// Whether a menu bar item applies right now. Only Print is gated; every
+/// other verb refuses at dispatch.
+pub(crate) fn enabled(command: &crate::commands::Command) -> bool {
+    !matches!(command, crate::commands::Command::Print)
+        || PRINTABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Most rows the File > Open Recent submenu shows (#508).
 pub(crate) const RECENT_ROWS: usize = 10;
 

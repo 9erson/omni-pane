@@ -707,6 +707,21 @@ pub(super) fn install(cx: &mut App) {
     });
 }
 
+/// The action of a menu item that does not apply right now. Nothing ever
+/// handles it, which is what makes AppKit gray the item out: GPUI enables a
+/// menu item when its action type has a handler, and every live item shares
+/// [`Run`]'s.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = omni_pane, no_json)]
+struct Unavailable;
+
+/// A live and a disabled Print item's actions, for the validation test.
+#[cfg(test)]
+pub(crate) fn menu_probe_actions() -> (Box<dyn gpui::Action>, Box<dyn gpui::Action>) {
+    let command = Command::Print;
+    (Box::new(Run { command }), Box::new(Unavailable))
+}
+
 /// Translate the GPUI-free [`crate::menu_bar`] descriptor into GPUI menus.
 /// Every item carries the shared `Run` action — the single dispatch path used
 /// by shortcuts, the palette and context menus — and GPUI fills each item's
@@ -744,6 +759,9 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                         OsEdit::SelectAll => OsAction::SelectAll,
                     },
                 ),
+                None if !crate::menu_refresh::enabled(command) => {
+                    MenuItem::action(gpui::SharedString::from(*label), Unavailable)
+                }
                 None => {
                     MenuItem::action(gpui::SharedString::from(*label), Run { command: *command })
                 }
@@ -2346,14 +2364,29 @@ impl Workspace {
                         if let Some(crate::tab_view::TabView::Image(view)) =
                             self.views.get(&current)
                         {
-                            let Some(job) = view.read(cx).pixel_job() else {
+                            let view = view.read(cx);
+                            let Some(job) = view.pixel_job() else {
+                                self.report_toast("Cannot print: the image is not loaded", cx);
                                 return;
                             };
-                            crate::print::print_image(w, cx, job);
+                            let edits = view.session_edits();
+                            let pixels = cx.background_executor().spawn(async move {
+                                let pixels = (job.decode)()?;
+                                Ok(crate::print::PrintContent::Image(
+                                    edits.apply_to_pixels(pixels, 1.0),
+                                ))
+                            });
+                            crate::print::print(w, cx, pixels);
                         }
                     }
-                    Some(crate::print::PrintTarget::Pdf(path)) => {
-                        crate::print::print_pdf(w, cx, path);
+                    Some(crate::print::PrintTarget::Pdf) => {
+                        if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current)
+                        {
+                            let source = view.update(cx, |view, cx| view.print_source(cx));
+                            crate::print::print(w, cx, async move {
+                                source.await.map(crate::print::PrintContent::Pdf)
+                            });
+                        }
                     }
                     None => {}
                 }

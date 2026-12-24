@@ -1005,7 +1005,12 @@ impl Render for Workspace {
         // take turns rebuilding the bar.
         let recents_changed =
             w.is_window_active() && crate::menu_refresh::refresh_recents(self.state.recents());
-        if targets_changed || recents_changed {
+        // #459: File > Print follows the active window's active tab.
+        let print_changed = w.is_window_active()
+            && crate::menu_refresh::refresh_printable(
+                crate::print::print_target(self.state.tab(self.state.current())).is_some(),
+            );
+        if targets_changed || recents_changed || print_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {

@@ -163,3 +163,53 @@ fn a_failed_import_save_keeps_the_edited_document(cx: &mut TestAppContext) {
     assert_eq!(rotation(&staged), 90, "holding the edited document");
     omni_core::clipboard_import::remove_staged(&staged);
 }
+
+#[gpui::test]
+fn printing_an_edited_pdf_prints_the_edits(cx: &mut TestAppContext) {
+    let Some(mut import) = Import::edited(cx) else {
+        return;
+    };
+    let staged = import.staged.clone();
+    import.run(Command::Print);
+    let mut printed = Vec::new();
+    import.wait(|_| {
+        printed = crate::print::take_printed();
+        !printed.is_empty()
+    });
+    let Some(crate::print::PrintContent::Pdf(crate::print::PdfSource::Bytes(bytes))) =
+        printed.pop()
+    else {
+        panic!("the live document prints, not the file");
+    };
+    let output = staged.with_extension("printed");
+    std::fs::write(&output, bytes).unwrap();
+    assert_eq!(rotation(&output), 90);
+    assert_eq!(rotation(&staged), 0, "printing saves nothing");
+    std::fs::remove_file(&output).unwrap();
+    omni_core::clipboard_import::remove_staged(&staged);
+}
+
+/// PDFKit gets no password, so a locked PDF prints from an unlocked copy.
+#[test]
+fn a_locked_pdf_prints_from_an_unlocked_copy() {
+    let Ok(worker) = ensure_engine() else {
+        return;
+    };
+    let plan =
+        omni_core::pdf_permissions::PermissionPlan::new("reader".into(), "admin".into(), [true; 5])
+            .unwrap();
+    let locked = plan.apply(&build_form_test_pdf(), None).unwrap();
+    let (reply, rx) = std::sync::mpsc::channel();
+    worker
+        .tx
+        .send(super::WorkerReq::OnEngine(Box::new(move |pdfium| {
+            let doc = pdfium
+                .load_pdf_from_byte_vec(locked, Some("reader"))
+                .unwrap();
+            let _ = reply.send(super::print_source::print_bytes(pdfium, &doc));
+        })))
+        .unwrap();
+    let copy = lopdf::Document::load_mem(&rx.recv().unwrap().unwrap()).unwrap();
+    assert!(!copy.is_encrypted() && !copy.was_encrypted());
+    assert_eq!(copy.get_pages().len(), 1);
+}

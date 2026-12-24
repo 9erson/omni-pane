@@ -14,6 +14,7 @@ mod markup;
 mod markup_window_tests;
 mod ocr;
 mod permissions;
+mod print_source;
 mod redact;
 mod shapes;
 mod signatures;
@@ -445,6 +446,11 @@ enum WorkerReq {
     /// sibling copy (#438); the original file is never touched. Pending
     /// redaction edits (#445) scrub the staged copy first, and the
     /// `suffix` names the copy kind (`copy` or `redacted`).
+    /// The live document for the print sheet (#459).
+    PrintBytes {
+        doc_id: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
     SaveCopy {
         doc_id: u64,
         source: PathBuf,
@@ -929,6 +935,13 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                             file_size: stamp.len,
                         })
                     });
+                let _ = reply.send(result);
+            }
+            WorkerReq::PrintBytes { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| print_source::print_bytes(pdfium, doc));
                 let _ = reply.send(result);
             }
             WorkerReq::SaveCopy {
@@ -7946,7 +7959,8 @@ impl Render for PdfView {
                 ) {
                     return page_editable;
                 }
-                matches!(c, Command::Viewer(ViewerCommand::Pdf(_)))
+                // #459: the unified Print row, as in the image menu.
+                matches!(c, Command::Print | Command::Viewer(ViewerCommand::Pdf(_)))
             })
             .row("Zoom In", pdf(PdfCommand::ZoomIn))
             .row("Zoom Out", pdf(PdfCommand::ZoomOut))

@@ -150,6 +150,11 @@ pub fn security_rows(input: &[u8]) -> Vec<(String, String)> {
     }
 }
 
+/// Whether the file's security settings let it be printed (#459).
+pub fn allows_printing(input: &[u8]) -> bool {
+    !security_rows(input).contains(&("Printing".into(), "Locked".into()))
+}
+
 fn restriction_rows(dictionary: &lopdf::Dictionary) -> Vec<(String, String)> {
     let number = |key: &[u8]| dictionary.get(key).and_then(Object::as_i64).ok();
     let version = number(b"V").unwrap_or(0);
@@ -211,6 +216,17 @@ mod tests {
         let xref = pdf.len();
         pdf.push_str(&format!("xref\n0 5\n0000000000 65535 f \n{offsets}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"));
         pdf.into_bytes()
+    }
+
+    #[test]
+    fn printing_follows_the_files_own_permissions() {
+        assert!(allows_printing(&fixture()));
+        for print in [true, false] {
+            let allowed = [print, true, true, true, true];
+            let plan = PermissionPlan::new("reader".into(), "admin".into(), allowed).unwrap();
+            let locked = plan.apply(&fixture(), None).unwrap();
+            assert_eq!(allows_printing(&locked), print);
+        }
     }
 
     #[test]
