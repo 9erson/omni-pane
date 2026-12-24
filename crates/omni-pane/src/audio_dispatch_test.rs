@@ -192,6 +192,7 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
         AudioCommand::ExportTaggedFlac,
         AudioCommand::ExportArtwork,
         AudioCommand::ConvertWithOptions,
+        AudioCommand::SplitByMarkers,
         AudioCommand::CopyDetails,
         AudioCommand::NextTrack,
         AudioCommand::NextChannel,
@@ -227,6 +228,16 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
             "missing context-menu row for {cmd:?}"
         );
     }
+}
+
+/// #640: merging is one palette command that the audio context menu repeats.
+#[test]
+fn merge_audio_is_registered_once_for_palette_and_menu() {
+    let rows = crate::command_registry::PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| spec.command == Command::MergeAudio)
+        .count();
+    assert_eq!(rows, 1);
 }
 
 /// The Shortcuts cheatsheet stays in registry parity: the #371 edit verbs and
@@ -625,4 +636,86 @@ fn convert_audio_prefills_the_trim_range_from_the_selection(cx: &mut TestAppCont
             end_ms: 500
         })
     );
+}
+
+/// #640: `Split Audio by Markers / Chapters…` previews the tracks, writes each
+/// as a new sibling and leaves the source byte-identical.
+#[gpui::test]
+fn split_by_markers_writes_numbered_siblings(cx: &mut TestAppContext) {
+    let (window, path, workspace) = wav_workspace_with(cx, "split-markers", 16000, 1);
+    let source = std::fs::read(&path).unwrap();
+    let split = audio_cmd(AudioCommand::SplitByMarkers);
+
+    run_audio_cmd(split, &workspace, &window, cx);
+    workspace.read_with(cx, |ws, _| assert!(ws.overlay.is_none(), "no markers yet"));
+
+    cx.update(|cx| {
+        let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+        audio.update(cx, |audio, _| audio.place_marker(500));
+    });
+    run_audio_cmd(split, &workspace, &window, cx);
+    let names = workspace.read_with(cx, |ws, _| match &ws.overlay {
+        Some(crate::commands::Overlay::AudioJoin(sheet)) => match &sheet.mode {
+            crate::audio_join::JoinMode::Split { plan, .. } => plan
+                .segments
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+            _ => panic!("not a split"),
+        },
+        _ => panic!("split sheet is not open"),
+    });
+    assert_eq!(names, ["01 - Intro", "02 - Track 2"]);
+    run_sheet(&workspace, &window, cx);
+    if omni_core::audio_edit::convert::available() {
+        for name in names {
+            assert!(path.with_file_name(format!("{name}.flac")).is_file());
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// #640: `Merge Audio Files…` keeps the chosen order and writes one new file.
+#[gpui::test]
+fn merge_audio_files_follows_the_reordered_list(cx: &mut TestAppContext) {
+    let (window, first, workspace) = wav_workspace(cx, "merge-audio");
+    let second = first.with_file_name("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let source = std::fs::read(&first).unwrap();
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_merge_sheet(Some(vec![first.clone(), second.clone()]), window, cx);
+                let sheet = ws.audio_join_sheet().expect("merge sheet");
+                sheet.move_track(1, -1);
+                sheet.join = omni_core::audio_edit::structure::Join::Gap(500);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    run_sheet(&workspace, &window, cx);
+    if omni_core::audio_edit::convert::available() {
+        // Named for the track now first; 0.5 s + 0.5 s gap + 0.5 s.
+        let merged = first.with_file_name("second-merged.flac");
+        let read = omni_core::audio_edit::structure::AudioInput::probe(&merged, &|| false).unwrap();
+        assert!(read.duration_ms.abs_diff(1_500) <= 5, "{read:?}");
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), source);
+    assert_eq!(std::fs::read(&second).unwrap(), source);
+    let _ = std::fs::remove_dir_all(first.parent().unwrap());
+}
+
+fn run_sheet(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run_audio_sheet(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
 }

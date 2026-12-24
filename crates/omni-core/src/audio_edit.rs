@@ -5,6 +5,7 @@
 pub mod convert;
 pub mod options;
 pub mod selection;
+pub mod structure;
 use anyhow::{Result, ensure};
 pub use selection::{AudioSelection, Handle, PressKind};
 use std::{

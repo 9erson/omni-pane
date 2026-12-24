@@ -14,6 +14,7 @@ use gpui_component::{
     input::{Input, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
+use omni_core::audio_edit::structure::{AudioSplitPlan, SplitMarker};
 use omni_core::audio_edit::{
     AudioBuffer, AudioSelection, BufferAnalysis, CLIP_THRESHOLD, Handle, MAX_EDIT_BYTES,
     MAX_EDIT_SAMPLES, PressKind, SPECTRUM_BANDS, WavInfo,
@@ -1642,6 +1643,38 @@ impl AudioView {
         (!self.is_dirty()).then(|| (start, end, self.timeline_ms().max(end)))
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_marker(&mut self, at_ms: u64) {
+        self.markers.push(at_ms);
+    }
+
+    /// Tracks between the file's cues or chapters and the user's markers.
+    pub(crate) fn split_plan(&self) -> Result<(PathBuf, AudioSplitPlan), String> {
+        if self.is_dirty() {
+            return Err("Save or undo your edits before splitting".into());
+        }
+        let from_file = self.meta.markers.iter().map(|(at_ms, title)| SplitMarker {
+            at_ms: *at_ms,
+            // Placeholder labels would only repeat the track number.
+            title: (!["Cue ", "Track "].iter().any(|p| title.starts_with(p)) && title != "Chapter")
+                .then(|| title.clone()),
+        });
+        let placed = self
+            .markers
+            .iter()
+            .map(|&at_ms| SplitMarker { at_ms, title: None });
+        let markers: Vec<_> = from_file.chain(placed).collect();
+        let duration = match self.meta.duration_ms {
+            0 => self.timeline_ms(),
+            known => known,
+        };
+        Ok((self.path.clone(), AudioSplitPlan::new(&markers, duration)?))
+    }
+
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
     /// Whether the probed source can serve `command`: stream copies need AAC
@@ -1653,6 +1686,9 @@ impl AudioView {
             AudioCommand::ExtractAac => aac_in("M4A"),
             AudioCommand::RemuxM4a => aac_in("AAC"),
             AudioCommand::ExportArtwork => self.meta.artwork,
+            AudioCommand::SplitByMarkers => {
+                !self.markers.is_empty() || !self.meta.markers.is_empty()
+            }
             _ => true,
         }
     }
@@ -1675,7 +1711,7 @@ impl AudioView {
             ExportOpus => self.export(Target::Opus, window, cx),
             ExportArtwork => self.export(Target::Artwork, window, cx),
             // Opens a workspace sheet, so `Workspace::run` handles it.
-            ConvertWithOptions => {}
+            ConvertWithOptions | SplitByMarkers => {}
             ExportTags => self.export(Target::Json, window, cx),
             EditTags | ExportTaggedFlac => {
                 if self.tag_fields.is_none() {
@@ -3593,6 +3629,7 @@ impl Render for AudioView {
             matches!(
                 c,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
+                    | Command::MergeAudio
             )
         })
         .build();

@@ -161,6 +161,7 @@ pub(super) enum Command {
     TraceImage,
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
+    MergeAudio,
     BatchOptimize,
     /// Run a saved or built-in conversion preset (#626), keyed by its id.
     RunPreset(u64),
@@ -480,6 +481,8 @@ pub(super) enum Overlay {
     Password(crate::password_sheet::PasswordSheet),
     /// #622: the runtime-only schema-driven Convert & Optimize sheet.
     Convert(crate::convert_sheet::ConvertSheet),
+    /// #640: split by markers or merge audio files.
+    AudioJoin(crate::audio_join::AudioJoinSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
 }
@@ -1615,6 +1618,7 @@ impl Workspace {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.open_batch_sheet(operation, paths, w, cx);
             }
+            Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
             Command::RunPreset(key) => self.run_preset(key, w, cx),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
@@ -2612,6 +2616,14 @@ impl Workspace {
                     self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
                     return;
                 }
+                if viewer_command
+                    == crate::viewer_commands::ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::SplitByMarkers,
+                    )
+                {
+                    self.open_split_sheet(w, cx);
+                    return;
+                }
                 if let crate::viewer_commands::ViewerCommand::Video(verb) = viewer_command
                     && self.run_video_edit(verb, w, cx)
                 {
@@ -3290,6 +3302,7 @@ impl Workspace {
             Overlay::Conflict { .. } => "Extraction Collisions",
             Overlay::Password { .. } => "Archive Password",
             Overlay::Convert(sheet) => sheet.operation.label(),
+            Overlay::AudioJoin(sheet) => sheet.label(),
             Overlay::Jobs(_) => "Background Jobs",
         };
         div()
@@ -3344,6 +3357,9 @@ impl Workspace {
                         el.child(crate::convert_sheet::render_overlay_convert(
                             self, overlay, w, cx,
                         ))
+                    })
+                    .when(matches!(overlay, Overlay::AudioJoin(_)), |el| {
+                        el.child(crate::audio_join::render_overlay_audio_join(overlay, cx))
                     })
                     .when(matches!(overlay, Overlay::Jobs(_)), |el| {
                         el.child(crate::jobs_popover::render_overlay_jobs(
@@ -3592,6 +3608,7 @@ impl CommandGate<'_> {
                 }
                 Command::Slideshow(_) => self.slideshow_active,
                 Command::ZoomAll(_) => self.has_media_tabs,
+                Command::MergeAudio => self.workspace.merge_audio_offered(self.cx),
                 Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
                 Command::ShowJobs => true,
                 Command::RetryLastFailedJob => self.has_retryable_failure,

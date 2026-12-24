@@ -898,6 +898,8 @@ pub(crate) enum AudioCommand {
     ExportArtwork,
     /// `ConvertSheet` with every encoding option, trimmed to the selection.
     ConvertWithOptions,
+    /// Export each marker, cue or chapter span as a numbered track (#640).
+    SplitByMarkers,
     CopyDetails,
     NextTrack,
     NextChannel,

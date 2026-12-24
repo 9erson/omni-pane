@@ -5,6 +5,7 @@ mod archive_selection_test;
 mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;
+mod audio_join;
 #[cfg(test)]
 mod batch_convert_test;
 mod browser;

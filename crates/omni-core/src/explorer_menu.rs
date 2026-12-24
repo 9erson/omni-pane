@@ -67,6 +67,8 @@ pub enum ExplorerMenuAction {
     /// #624: convert the selected files; only present when one applies.
     BatchConvert,
     BatchOptimize,
+    /// #640: join the selected audio files into one.
+    MergeAudio,
 }
 
 /// Everything the builder needs to know about the right-clicked target.
@@ -103,6 +105,7 @@ pub struct ExplorerMenuFlags {
     pub get_info_available: bool,
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
+    pub merge_audio_available: bool,
 }
 
 impl Default for ExplorerMenuFlags {
@@ -115,6 +118,7 @@ impl Default for ExplorerMenuFlags {
             get_info_available: false,
             batch_convert_available: false,
             batch_optimize_available: false,
+            merge_audio_available: false,
         }
     }
 }
@@ -170,6 +174,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::Undo => "Undo",
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
+        ExplorerMenuAction::MergeAudio => "Merge Audio Files…",
     }
 }
 
@@ -428,6 +433,9 @@ pub fn build_explorer_menu(
     if flags.batch_optimize_available {
         item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
     }
+    if flags.merge_audio_available && !single {
+        item(&mut entries, ExplorerMenuAction::MergeAudio, true, None);
+    }
     // #332: batch move/copy actions also disable on a protected member or
     // an unwritable parent anywhere in the slice.
     item(
@@ -587,6 +595,29 @@ mod tests {
                 build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        }
+    }
+
+    #[test]
+    fn merge_audio_needs_an_audio_multi_selection() {
+        let flags = ExplorerMenuFlags {
+            merge_audio_available: true,
+            ..Default::default()
+        };
+        for (count, offered) in [(1, false), (2, true)] {
+            let mut selection = target();
+            selection.selection_count = count;
+            let menu = build_explorer_menu_default(
+                ExplorerSurface::Sidebar,
+                &selection,
+                flags,
+                false,
+                &[],
+            );
+            assert_eq!(
+                actions(&menu).contains(&ExplorerMenuAction::MergeAudio),
+                offered
+            );
         }
     }
 

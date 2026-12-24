@@ -2014,6 +2014,8 @@ impl Files {
         let flags = ExplorerMenuFlags {
             batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
             batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
+            merge_audio_available: ordered.len() >= 2
+                && ordered.iter().all(|path| crate::audio_join::is_audio(path)),
             ..self.explorer_menu_flags()
         };
         let descriptor = build_explorer_menu_multi(
@@ -2273,6 +2275,12 @@ impl Files {
         match action {
             ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
                 crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::MergeAudio => self.dispatch_explicit(
+                crate::commands::Command::MergeAudio,
                 self.menu_targets(p),
                 w,
                 cx,

@@ -38,7 +38,7 @@ pub enum Target {
 }
 
 impl Target {
-    fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str {
         match self {
             Self::EditWav | Self::Wav(_) => "wav",
             Self::Flac | Self::TaggedFlac => "flac",
@@ -77,6 +77,10 @@ impl Stage {
         fs::write(&path, bytes)?;
         Ok(path)
     }
+    /// Where a tool writes a result inside this private directory.
+    pub(super) fn output(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
 }
 
 pub fn publish(staged: &Path, source: &Path, target: Target) -> Result<PathBuf> {
@@ -92,7 +96,7 @@ pub fn publish(staged: &Path, source: &Path, target: Target) -> Result<PathBuf> 
 }
 
 /// Demuxers audio jobs may open, which rules out playlists.
-const INPUT_FORMATS: &str = "wav,flac,mp3,ogg,mov,aac,aiff,caf,asf,ac3,amr";
+pub(super) const INPUT_FORMATS: &str = "wav,flac,mp3,ogg,mov,aac,aiff,caf,asf,ac3,amr";
 
 pub fn available() -> bool {
     tool(ToolId::Ffmpeg).is_ok()
@@ -213,7 +217,7 @@ pub fn classify_edit(
     }
 }
 
-fn tool(id: ToolId) -> Result<ToolCommand> {
+pub(super) fn tool(id: ToolId) -> Result<ToolCommand> {
     let command = tools::registry().command(id).map_err(|_| {
         anyhow::anyhow!(
             "{} unavailable. Install FFmpeg for this format.",
@@ -224,8 +228,16 @@ fn tool(id: ToolId) -> Result<ToolCommand> {
 }
 
 fn run(command: ToolCommand, max_bytes: u64, cancelled: &dyn Fn() -> bool) -> Result<ToolOutput> {
+    run_within(command, max_bytes, Duration::from_secs(120), cancelled)
+}
+pub(super) fn run_within(
+    command: ToolCommand,
+    max_bytes: u64,
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ToolOutput> {
     let limits = ToolLimits {
-        timeout: Duration::from_secs(120),
+        timeout,
         max_output_bytes: max_bytes,
     };
     command

@@ -495,6 +495,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::BatchConvert,
         CommandScope::Always,
     ),
+    // #640: gated on an audio tab or an audio multi-selection.
+    spec(
+        "Merge Audio Files…",
+        Command::MergeAudio,
+        CommandScope::Always,
+    ),
     spec(
         "Batch Optimize…",
         Command::BatchOptimize,
@@ -2083,6 +2089,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         audio(AudioCommand::ConvertWithOptions),
         CommandScope::Viewer(ViewerKind::Audio),
     ),
+    spec(
+        "Split Audio by Markers / Chapters…",
+        audio(AudioCommand::SplitByMarkers),
+        CommandScope::Viewer(ViewerKind::Audio),
+    ),
     export(
         "Extract AAC Stream",
         audio(AudioCommand::ExtractAac),
@@ -2774,6 +2785,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::TraceImage,
     Command::BatchConvert,
     Command::BatchOptimize,
+    Command::MergeAudio,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
