@@ -962,6 +962,7 @@ impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
+        self.sync_html_surfaces(w, cx);
         // #325: refresh the native File menu's Open With section only when
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild

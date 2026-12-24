@@ -452,6 +452,7 @@ impl Workspace {
             self.drag_target.is_some(),
             self.open_popovers.open_count(),
         );
+        self.sync_html_surfaces(w, cx);
         let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {

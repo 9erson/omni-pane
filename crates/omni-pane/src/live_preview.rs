@@ -1,7 +1,12 @@
 //! Linked views are presentation state. The editor remains mounted in the
 //! workspace, so saves, recovery, watcher conflicts, undo and close decisions
 //! always use the same document. Never load a second copy from disk.
-use crate::{Workspace, commands::Command, tab_view::TabView};
+use crate::{
+    Workspace,
+    commands::Command,
+    html_preview::{HtmlLoad, HtmlSurface},
+    tab_view::TabView,
+};
 use gpui::{
     AnyElement, Context, Focusable, ScrollHandle, ScrollStrategy, Subscription, Task,
     UniformListScrollHandle, Window, div, prelude::*,
@@ -12,7 +17,7 @@ use omni_core::{
     source_preview::{JsonIndex, MarkdownIndex},
     tab_footer::TabFooterInfo,
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -50,6 +55,12 @@ pub(super) struct Preview {
     pub follow: bool,
     pub records: bool,
     pub collapsed: std::collections::HashSet<usize>,
+    /// HTML only: what the web view should show, and a counter that moves
+    /// each time that changes.
+    pub html_load: Option<HtmlLoad>,
+    pub html_seq: u64,
+    html_key: Option<(PathBuf, u64, bool)>,
+    pub html: Option<HtmlSurface>,
 }
 
 impl Preview {
@@ -244,6 +255,12 @@ impl Workspace {
             .get(&tab)
             .is_some_and(|p| p.kind == Kind::Markdown && p.mode == Mode::Split)
     }
+    /// The tab currently renders an HTML page (Preview or Split).
+    pub(super) fn html_rendered(&self, tab: Id) -> bool {
+        self.previews
+            .get(&tab)
+            .is_some_and(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+    }
     pub(super) fn html_split(&self, tab: Id) -> bool {
         self.previews
             .get(&tab)
@@ -379,7 +396,8 @@ impl Workspace {
             let Some(buffer) = self.buffers.get(doc) else {
                 continue;
             };
-            let path = self.path(tab);
+            let path = self.path(tab).cloned();
+            let path = path.as_ref();
             let folder = path.and_then(|p| p.parent()).map(|p| p.to_owned());
             let json = if path.is_none() {
                 self.json_split(tab) || omni_core::buffers::json_content_sniffs(buffer.text())
@@ -405,6 +423,7 @@ impl Workspace {
             {
                 self.previews.remove(&tab);
             }
+            let dirty = self.buffers.is_dirty(doc);
             let preview = self.previews.entry(tab).or_insert_with(|| Preview {
                 doc,
                 kind,
@@ -421,6 +440,10 @@ impl Workspace {
                 follow: true,
                 records: false,
                 collapsed: Default::default(),
+                html_load: None,
+                html_seq: 0,
+                html_key: None,
+                html: None,
                 _cursor_observer: cx.observe(input, move |this, input, cx| {
                     if let Some(p) = this.previews.get_mut(&tab) {
                         let cursor = input.read(cx).cursor();
@@ -433,6 +456,38 @@ impl Workspace {
             });
             // HTML renders in the WebKit surface, not from a parsed model.
             if kind == Kind::Html {
+                let Some(path) = path.filter(|_| preview.mode != Mode::Source) else {
+                    continue;
+                };
+                let key = (path.clone(), buffer.revision(), dirty);
+                if preview.html_key.as_ref() == Some(&key) {
+                    continue;
+                }
+                preview.html_key = Some(key.clone());
+                // Dropping the old task cancels its delay.
+                preview.pending = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        let (path, revision, dirty) = &key;
+                        let Some(buffer) =
+                            this.buffers.get(doc).filter(|b| b.revision() == *revision)
+                        else {
+                            return;
+                        };
+                        let load = HtmlLoad::new(path, *dirty, buffer.text());
+                        if let Some(p) = this
+                            .previews
+                            .get_mut(&tab)
+                            .filter(|p| p.doc == doc && p.html_key.as_ref() == Some(&key))
+                        {
+                            p.html_load = load;
+                            p.html_seq += 1;
+                            cx.notify();
+                        }
+                    });
+                }));
                 continue;
             }
             let revision = buffer.revision();
@@ -543,15 +598,22 @@ impl Workspace {
         source: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(p) = self
-            .previews
-            .get(&tab)
-            .filter(|p| p.mode != Mode::Source && p.kind != Kind::Html)
-        else {
+        let Some(p) = self.previews.get(&tab).filter(|p| p.mode != Mode::Source) else {
             return source;
         };
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();
-        if !p.fresh() {
+        if p.kind == Kind::Html {
+            if let Some(error) = &p.error {
+                panel = panel.child(
+                    div()
+                        .px_2()
+                        .text_color(cx.theme().warning)
+                        .child(error.clone()),
+                );
+            } else if let Some(surface) = &p.html {
+                panel = panel.child(div().flex_1().min_h_0().child(surface.web.clone()));
+            }
+        } else if !p.fresh() {
             let message = p.error.clone().unwrap_or_else(|| "Updating…".into());
             panel = panel.child(div().px_2().text_color(cx.theme().warning).child(
                 if p.model.is_some() {
@@ -566,7 +628,9 @@ impl Workspace {
             Some(Model::Json(index)) => self.live_json(tab, p, index, cx),
             None => div().into_any_element(),
         };
-        panel = panel.child(content);
+        if p.kind != Kind::Html {
+            panel = panel.child(content);
+        }
         if p.mode == Mode::Preview {
             return panel.into_any_element();
         }
