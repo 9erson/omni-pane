@@ -1,6 +1,7 @@
 use super::{Command, name};
 
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use calamine::{Data, Reader, open_workbook_auto};
 use chrono::{Datelike, Timelike};
 use gpui::{
@@ -1000,8 +1001,6 @@ pub struct SheetView {
     edits: omni_core::sheet_edit::SheetEdits,
     edit_input: gpui::Entity<gpui_component::input::InputState>,
     save_status: Option<String>,
-    disk_source: Option<Arc<str>>,
-    saving: bool,
     edit_target: Option<(usize, usize)>,
     edit_subscription: Option<gpui::Subscription>,
     /// The in-flight inline cell edit (#417). `Some` exactly while the
@@ -1053,8 +1052,6 @@ impl SheetView {
             loaded_stamp: None,
             exporting: None,
             exported_revision: None,
-            disk_source: None,
-            saving: false,
             edit_target: None,
             edit_subscription: None,
             cell_edit: None,
@@ -1079,7 +1076,7 @@ impl SheetView {
             |this| &this.shell.watch,
             |this| &mut this.shell.watch,
             |this, w, cx| {
-                if this.edits.is_dirty() || this.saving {
+                if this.edits.is_dirty() || this.shell.flow.is_saving() {
                     this.save_status =
                         Some("File changed on disk · export a copy to retain edits".into());
                     cx.notify();
@@ -1669,7 +1666,7 @@ impl SheetView {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.saving || self.edits.is_dirty()
+        self.shell.flow.is_saving() || self.edits.is_dirty()
     }
 
     /// True while the spreadsheet shows its editable grid (View|Edit toolbar
@@ -1691,70 +1688,75 @@ impl SheetView {
                 cx,
             );
         };
-        if let Some(reason) = loaded.refusal(&self.path) {
-            return refuse(self, reason, cx);
-        }
-        if self.saving {
+        if self.shell.flow.is_saving() {
             return refuse(self, "Save already in progress".into(), cx);
         }
         if !self.edits.is_dirty() {
             return gpui::Task::ready(Ok(()));
         }
-        let Some(expected) = self.disk_source.clone() else {
+        let Some(expected) = self.loaded_stamp else {
             return refuse(self, "Original file unavailable".into(), cx);
         };
-        let path = self.path.clone();
         let snapshot = self.edits.snapshot();
         let revision = snapshot.revision();
         let sheet = self.sheet;
-        let generation = self.shell.watch.generation();
-        self.saving = true;
-        let work = cx.background_executor().spawn(async move {
-            let bytes = save_checked(&path, &loaded, &snapshot, sheet, &expected)?;
-            Ok::<_, SaveFailure>((bytes, crate::file_watch::Stamp::read(&path)))
-        });
-        cx.spawn(async move |weak, cx| {
-            let result = work.await;
-            weak.update(cx, |this, cx| {
-                this.saving = false;
-                cx.notify();
+        let path = self.path.clone();
+        let plan = SavePlan::new(
+            "Save already in progress".into(),
+            "Sheet changed while saving".into(),
+            "Spreadsheet closed while saving".into(),
+        );
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            Some(expected),
+            plan,
+            move || serialize_save(&path, &loaded, &snapshot, sheet),
+            move |this, _cx, result| {
                 let status = match result {
-                    Ok((bytes, stamp)) if this.shell.watch.fresh(generation) => {
-                        this.shell.watch.observe(stamp);
-                        this.file_size = bytes.len() as u64;
-                        this.disk_source = Some(bytes);
+                    Ok(outcome) => {
+                        this.file_size = outcome.bytes.len() as u64;
                         if this.edits.mark_saved(revision) {
                             Ok(())
                         } else {
                             Err("Earlier revision saved · newer changes remain".to_owned())
                         }
                     }
-                    Ok(_) => Err("Sheet changed while saving".into()),
                     Err(failure) => Err(failure.message()),
                 };
                 this.save_status = Some(status.clone().err().unwrap_or_else(|| "Saved".into()));
                 status
-            })
-            .unwrap_or_else(|_| Err("Spreadsheet closed while saving".into()))
-        })
+            },
+        )
     }
 }
 
-/// Why a save could not complete. Refusals keep the file byte-identical and
-/// report the same reason to both the view and the close prompt.
-#[derive(Debug)]
-enum SaveFailure {
-    Refused(String),
-    Io(anyhow::Error),
-}
-
-impl SaveFailure {
-    fn message(&self) -> String {
-        match self {
-            Self::Refused(reason) => reason.clone(),
-            Self::Io(err) => format!("Save failed: {err}"),
-        }
+/// The spreadsheet's serializer for the shared save flow: the per-format
+/// lossless-only refusal rules run here — before any byte or temp file
+/// exists — then the delimited text is rebuilt with the edited values.
+/// Everything after the bytes (conflict guard, temp publish, rename, watch
+/// re-observation) is the flow's job.
+fn serialize_save(
+    path: &Path,
+    loaded: &LoadedSheet,
+    edits: &omni_core::sheet_edit::SheetEdits,
+    sheet: u32,
+) -> Result<Vec<u8>, SaveFailure> {
+    if let Some(reason) = loaded.refusal(path) {
+        return Err(SaveFailure::Refused(reason));
     }
+    let data = loaded
+        .delimited
+        .as_ref()
+        .filter(|_| sheet == 0)
+        .ok_or_else(|| SaveFailure::Refused("Missing source for this sheet".into()))?;
+    let output = data.layout.serialize(
+        &data.source,
+        data.delimiter,
+        loaded.cols as usize,
+        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
+    );
+    Ok(output.into_bytes())
 }
 
 /// One pill-worthy reason a save must be refused, in priority order. A
@@ -1803,6 +1805,9 @@ fn save_refusal(
     }
 }
 
+/// Test driver over the shared save flow: serialize, then publish through
+/// the same atomic sequence production dispatches (`SheetView::save_edits`
+/// via the viewer shell).
 #[cfg(test)]
 fn perform_save(
     path: &Path,
@@ -1810,50 +1815,8 @@ fn perform_save(
     edits: &SheetEdits,
     sheet: u32,
 ) -> Result<(), SaveFailure> {
-    let expected = loaded.delimited.as_ref().map_or("", |d| d.source.as_ref());
-    save_checked(path, loaded, edits, sheet, expected).map(|_| ())
-}
-
-fn save_checked(
-    path: &Path,
-    loaded: &LoadedSheet,
-    edits: &SheetEdits,
-    sheet: u32,
-    expected: &str,
-) -> Result<Arc<str>, SaveFailure> {
-    if let Some(reason) = loaded.refusal(path) {
-        return Err(SaveFailure::Refused(reason));
-    }
-    let data = loaded
-        .delimited
-        .as_ref()
-        .filter(|_| sheet == 0)
-        .ok_or_else(|| SaveFailure::Refused("Missing source for this sheet".into()))?;
-    let output = data.layout.serialize(
-        &data.source,
-        data.delimiter,
-        loaded.cols as usize,
-        |r, c| (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c)),
-    );
-    // The watcher can advance while a dirty sheet declines reload. Compare
-    // every byte against the accepted revision just before replacement.
-    let tmp = write_sibling(path, output.as_bytes()).map_err(SaveFailure::Io)?;
-    let result = (|| -> anyhow::Result<()> {
-        let meta = fs::symlink_metadata(path)?;
-        anyhow::ensure!(meta.is_file(), "Cannot replace a link or non-regular file");
-        fs::set_permissions(&tmp, meta.permissions())?;
-        anyhow::ensure!(
-            fs::read(path)? == expected.as_bytes(),
-            "File changed on disk · export a copy instead"
-        );
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = result {
-        let _ = fs::remove_file(tmp);
-        return Err(SaveFailure::Io(err));
-    }
-    Ok(output.into())
+    let bytes = serialize_save(path, loaded, edits, sheet)?;
+    crate::save_flow::publish_bytes(path, bytes, Some(Stamp::read(path)), None).map(|_| ())
 }
 
 /// Unique per-invocation temp name beside the target (pid + serial, like
@@ -1950,7 +1913,6 @@ impl SheetView {
         }
         self.edits.reset();
         self.close_editor();
-        self.disk_source = None;
         self.filter.clear();
         self.sort = None;
         self.order = Arc::default();
@@ -1991,7 +1953,6 @@ impl SheetView {
                 match outcome.result {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
-                        this.disk_source = sheet_data.delimited.as_ref().map(|d| d.source.clone());
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.error = None;
@@ -3862,13 +3823,21 @@ mod tests {
         let copy =
             |edits: &SheetEdits| selection_tsv(&[1], 0..2, |r, c| sheet.value(edits, 0, r, c));
         assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
-        let saved = save_checked(&path, &sheet, &edits, 0, original).unwrap();
-        assert_eq!(&*saved, "\u{feff}Id;Text;Tag\r\n00123;\"x\ty\nz\"\r\nend");
+        let saved = serialize_save(&path, &sheet, &edits, 0).unwrap();
+        assert_eq!(
+            String::from_utf8(saved.clone()).unwrap(),
+            "\u{feff}Id;Text;Tag\r\n00123;\"x\ty\nz\"\r\nend"
+        );
+        crate::save_flow::publish_bytes(&path, saved.clone(), Some(Stamp::read(&path)), None)
+            .unwrap();
         edits.clear_dirty();
         assert_eq!(copy(&edits), "00123\t\"x\ty\nz\"");
         edits.undo();
+        let before_external = Stamp::read(&path);
         fs::write(&path, b"external").unwrap();
-        assert!(save_checked(&path, &sheet, &edits, 0, &saved).is_err());
+        assert!(
+            crate::save_flow::publish_bytes(&path, saved, Some(before_external), None).is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"external");
         assert!(edits.is_dirty());
         fs::remove_dir_all(dir).unwrap();
