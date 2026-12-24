@@ -442,6 +442,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::CancelAllJobs,
         CommandScope::Always,
     ),
+    // #622: `Workspace::palette_matches` gates these through `omni_core::convert`.
+    spec("Convert…", Command::Convert, CommandScope::Always),
+    spec(
+        "Optimize / Compress…",
+        Command::Optimize,
+        CommandScope::Always,
+    ),
     spec(
         "Zoom All In",
         Command::ZoomAll(crate::slideshow::ZoomAll::In),
@@ -2639,6 +2646,8 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::SpeakSlower,
     Command::CancelCurrentJob,
     Command::CancelAllJobs,
+    Command::Convert,
+    Command::Optimize,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

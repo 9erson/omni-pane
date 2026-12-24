@@ -1,0 +1,1069 @@
+//! Central Conversion Registry (#622): GPUI-free single source of truth for
+//! supported formats, operations, declarative option schemas, Tier 1/2/3 engine
+//! routing, dynamic fidelity disclosures, and collision-free sibling preview
+//! naming.
+
+pub mod exec;
+mod routes;
+pub mod schema;
+
+pub use schema::{
+    OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, ValidationError,
+    VisibilityCondition, parse_color_hex, parse_page_range, validate_options, validate_options_for,
+};
+
+use crate::audio_edit::convert::Target as AudioTarget;
+use crate::export::Export;
+use crate::tools::{Detection, ToolCapabilities, ToolId};
+use std::path::{Path, PathBuf};
+
+/// Coarse category grouping for formats in the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FormatCategory {
+    Image,
+    Video,
+    Audio,
+    Document,
+    Spreadsheet,
+    Presentation,
+    Ebook,
+    Archive,
+    Vector,
+    Font,
+    Cad3d,
+    DataText,
+    Web,
+}
+
+impl FormatCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Document => "Document",
+            Self::Spreadsheet => "Spreadsheet",
+            Self::Presentation => "Presentation",
+            Self::Ebook => "Ebook",
+            Self::Archive => "Archive",
+            Self::Vector => "Vector",
+            Self::Font => "Font",
+            Self::Cad3d => "3D / CAD",
+            Self::DataText => "Text / Data",
+            Self::Web => "Web",
+        }
+    }
+}
+
+/// Canonical format identifier across the Conversion Registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FormatId {
+    // Images
+    Png,
+    Jpeg,
+    WebP,
+    Bmp,
+    Tiff,
+    Gif,
+    Heic,
+    Heif,
+    Avif,
+    Ico,
+    Icns,
+    // Vector
+    Svg,
+    // Audio
+    Wav,
+    Flac,
+    Mp3,
+    M4a,
+    Aac,
+    Opus,
+    Ogg,
+    Aiff,
+    Caf,
+    // Text / Config / Markup / Web
+    Markdown,
+    Html,
+    PlainText,
+    Json,
+    JsonLines,
+    Yaml,
+    Toml,
+    Csv,
+    Tsv,
+    Plist,
+    Srt,
+    Vtt,
+    Python,
+    Notebook,
+    // Documents / Ebooks
+    Pdf,
+    Docx,
+    Odt,
+    Rtf,
+    Epub,
+}
+
+impl FormatId {
+    pub const ALL: &'static [Self] = &[
+        Self::Png,
+        Self::Jpeg,
+        Self::WebP,
+        Self::Bmp,
+        Self::Tiff,
+        Self::Gif,
+        Self::Heic,
+        Self::Heif,
+        Self::Avif,
+        Self::Ico,
+        Self::Icns,
+        Self::Svg,
+        Self::Wav,
+        Self::Flac,
+        Self::Mp3,
+        Self::M4a,
+        Self::Aac,
+        Self::Opus,
+        Self::Ogg,
+        Self::Aiff,
+        Self::Caf,
+        Self::Markdown,
+        Self::Html,
+        Self::PlainText,
+        Self::Json,
+        Self::JsonLines,
+        Self::Yaml,
+        Self::Toml,
+        Self::Csv,
+        Self::Tsv,
+        Self::Plist,
+        Self::Srt,
+        Self::Vtt,
+        Self::Python,
+        Self::Notebook,
+        Self::Pdf,
+        Self::Docx,
+        Self::Odt,
+        Self::Rtf,
+        Self::Epub,
+    ];
+
+    pub fn category(self) -> FormatCategory {
+        match self {
+            Self::Png
+            | Self::Jpeg
+            | Self::WebP
+            | Self::Bmp
+            | Self::Tiff
+            | Self::Gif
+            | Self::Heic
+            | Self::Heif
+            | Self::Avif
+            | Self::Ico
+            | Self::Icns => FormatCategory::Image,
+            Self::Svg => FormatCategory::Vector,
+            Self::Wav
+            | Self::Flac
+            | Self::Mp3
+            | Self::M4a
+            | Self::Aac
+            | Self::Opus
+            | Self::Ogg
+            | Self::Aiff
+            | Self::Caf => FormatCategory::Audio,
+            Self::Html => FormatCategory::Web,
+            Self::Markdown
+            | Self::PlainText
+            | Self::Json
+            | Self::JsonLines
+            | Self::Yaml
+            | Self::Toml
+            | Self::Csv
+            | Self::Tsv
+            | Self::Plist
+            | Self::Srt
+            | Self::Vtt
+            | Self::Python
+            | Self::Notebook => FormatCategory::DataText,
+            Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
+            Self::Epub => FormatCategory::Ebook,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::WebP => "WebP",
+            Self::Bmp => "BMP",
+            Self::Tiff => "TIFF",
+            Self::Gif => "GIF",
+            Self::Heic => "HEIC",
+            Self::Heif => "HEIF",
+            Self::Avif => "AVIF",
+            Self::Ico => "ICO",
+            Self::Icns => "ICNS",
+            Self::Svg => "SVG",
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A",
+            Self::Aac => "AAC",
+            Self::Opus => "Opus",
+            Self::Ogg => "OGG",
+            Self::Aiff => "AIFF",
+            Self::Caf => "CAF",
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::PlainText => "Plain Text",
+            Self::Json => "JSON",
+            Self::JsonLines => "JSON Lines",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Plist => "Plist",
+            Self::Srt => "SRT",
+            Self::Vtt => "VTT",
+            Self::Python => "Python",
+            Self::Notebook => "Jupyter Notebook",
+            Self::Pdf => "PDF",
+            Self::Docx => "DOCX",
+            Self::Odt => "ODT",
+            Self::Rtf => "RTF",
+            Self::Epub => "EPUB",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        self.extensions()[0]
+    }
+
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Png => &["png"],
+            Self::Jpeg => &["jpg", "jpeg"],
+            Self::WebP => &["webp"],
+            Self::Bmp => &["bmp"],
+            Self::Tiff => &["tiff", "tif"],
+            Self::Gif => &["gif"],
+            Self::Heic => &["heic"],
+            Self::Heif => &["heif"],
+            Self::Avif => &["avif"],
+            Self::Ico => &["ico"],
+            Self::Icns => &["icns"],
+            Self::Svg => &["svg"],
+            Self::Wav => &["wav"],
+            Self::Flac => &["flac"],
+            Self::Mp3 => &["mp3"],
+            Self::M4a => &["m4a"],
+            Self::Aac => &["aac"],
+            Self::Opus => &["opus"],
+            Self::Ogg => &["ogg"],
+            Self::Aiff => &["aiff", "aif"],
+            Self::Caf => &["caf"],
+            Self::Markdown => &["md", "markdown"],
+            Self::Html => &["html", "htm", "xhtml"],
+            Self::PlainText => &["txt"],
+            Self::Json => &["json"],
+            Self::JsonLines => &["jsonl", "ndjson"],
+            Self::Yaml => &["yaml", "yml"],
+            Self::Toml => &["toml"],
+            Self::Csv => &["csv"],
+            Self::Tsv => &["tsv"],
+            Self::Plist => &["plist"],
+            Self::Srt => &["srt"],
+            Self::Vtt => &["vtt"],
+            Self::Python => &["py"],
+            Self::Notebook => &["ipynb"],
+            Self::Pdf => &["pdf"],
+            Self::Docx => &["docx"],
+            Self::Odt => &["odt"],
+            Self::Rtf => &["rtf"],
+            Self::Epub => &["epub"],
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        let lower = ext.trim_start_matches('.').to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|fmt| fmt.extensions().contains(&lower.as_str()))
+    }
+
+    /// Content-first detection with extension fallback.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        if let Some(label) = crate::viewer::detect_image_format(path) {
+            return match label {
+                "PNG" => Some(Self::Png),
+                "JPEG" => Some(Self::Jpeg),
+                "WebP" => Some(Self::WebP),
+                "BMP" => Some(Self::Bmp),
+                "TIFF" => Some(Self::Tiff),
+                "GIF" => Some(Self::Gif),
+                "HEIC" => Some(Self::Heic),
+                "HEIF" => Some(Self::Heif),
+                "AVIF" => Some(Self::Avif),
+                "ICO" => Some(Self::Ico),
+                "ICNS" => Some(Self::Icns),
+                "SVG" => Some(Self::Svg),
+                _ => None,
+            };
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        Self::from_extension(ext)
+    }
+
+    pub fn supports_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Png
+                | Self::WebP
+                | Self::Tiff
+                | Self::Gif
+                | Self::Heic
+                | Self::Heif
+                | Self::Avif
+                | Self::Ico
+                | Self::Icns
+                | Self::Svg
+        )
+    }
+
+    pub fn is_lossy(self) -> bool {
+        matches!(
+            self,
+            Self::Jpeg
+                | Self::Heic
+                | Self::Heif
+                | Self::Avif
+                | Self::Mp3
+                | Self::M4a
+                | Self::Aac
+                | Self::Opus
+                | Self::Ogg
+        )
+    }
+
+    pub fn is_lossless_audio(self) -> bool {
+        matches!(self, Self::Wav | Self::Flac | Self::Aiff | Self::Caf)
+    }
+}
+
+/// Operations represented in the Conversion Registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OperationKind {
+    Convert,
+    Optimize,
+    Resize,
+    Watermark,
+    MergeToPdf,
+    ArchiveCreate,
+    ArchiveExtract,
+    CaptureWebsite,
+    Thumbnail,
+    MetadataRead,
+    MetadataWrite,
+}
+
+impl OperationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Convert => "Convert",
+            Self::Optimize => "Optimize / Compress",
+            Self::Resize => "Resize",
+            Self::Watermark => "Watermark",
+            Self::MergeToPdf => "Merge to PDF",
+            Self::ArchiveCreate => "Create Archive",
+            Self::ArchiveExtract => "Extract Archive",
+            Self::CaptureWebsite => "Capture Website",
+            Self::Thumbnail => "Thumbnail",
+            Self::MetadataRead => "Read Metadata",
+            Self::MetadataWrite => "Write Metadata",
+        }
+    }
+}
+
+/// Execution tier priority: Tier 1 Built-in -> Tier 2 Native macOS -> Tier 3 Optional CLI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EngineTier {
+    BuiltIn,
+    NativeMacOS,
+    OptionalCli(ToolId),
+}
+
+impl EngineTier {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::BuiltIn => 1,
+            Self::NativeMacOS => 2,
+            Self::OptionalCli(_) => 3,
+        }
+    }
+
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::BuiltIn => "Built-in".into(),
+            Self::NativeMacOS => "Native macOS".into(),
+            Self::OptionalCli(tool) => tool.name().into(),
+        }
+    }
+}
+
+/// Availability verdict for a route's engine under a given [`ToolCapabilities`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineAvailability {
+    Available,
+    MissingTool {
+        tool: ToolId,
+        reason: String,
+    },
+    BrokenTool {
+        tool: ToolId,
+        path: PathBuf,
+        reason: String,
+    },
+    MissingEncoder {
+        tool: ToolId,
+        encoder: &'static str,
+        reason: String,
+    },
+    PlatformUnavailable {
+        reason: String,
+    },
+}
+
+impl EngineAvailability {
+    pub fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Available => None,
+            Self::MissingTool { reason, .. }
+            | Self::BrokenTool { reason, .. }
+            | Self::MissingEncoder { reason, .. }
+            | Self::PlatformUnavailable { reason } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Metadata describing the source item for dynamic visibility and fidelity notes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub format: FormatId,
+    pub path: Option<PathBuf>,
+    pub has_alpha: bool,
+    pub is_animated: bool,
+    pub page_count: Option<usize>,
+    pub dimensions: Option<(u32, u32)>,
+    pub is_json_text: bool,
+}
+
+impl SourceInfo {
+    pub fn new(format: FormatId) -> Self {
+        Self {
+            format,
+            path: None,
+            has_alpha: false,
+            is_animated: false,
+            page_count: None,
+            dimensions: None,
+            is_json_text: format == FormatId::Json,
+        }
+    }
+
+    pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    pub fn with_alpha(mut self, has_alpha: bool) -> Self {
+        self.has_alpha = has_alpha;
+        self
+    }
+
+    pub fn with_animated(mut self, is_animated: bool) -> Self {
+        self.is_animated = is_animated;
+        self
+    }
+
+    pub fn with_dimensions(mut self, width: u32, height: u32) -> Self {
+        self.dimensions = Some((width, height));
+        self
+    }
+
+    pub fn with_json_text(mut self, is_json: bool) -> Self {
+        self.is_json_text = is_json;
+        self
+    }
+
+    /// Build a [`SourceInfo`] by inspecting the file at `path` lightly.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let format = FormatId::from_path(path)?;
+        let mut info = Self::new(format).with_path(path);
+        if format.category() == FormatCategory::Image {
+            if path.is_file() {
+                info.is_animated =
+                    crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated());
+                info.dimensions = crate::media_transforms::source_dimensions(path);
+                if let Some(native) = crate::media_transforms::probe_native_image_info(path) {
+                    info.has_alpha = native.has_alpha.unwrap_or(format.supports_alpha());
+                } else {
+                    info.has_alpha = format.supports_alpha() && probe_rgba_alpha(path);
+                }
+            } else {
+                info.has_alpha = format.supports_alpha();
+            }
+        }
+        Some(info)
+    }
+
+    /// Source metadata for an open text editor tab (including unsaved scratchpads).
+    pub fn for_editor(path: Option<&Path>, is_json_text: bool) -> Self {
+        let format = if is_json_text {
+            FormatId::Json
+        } else {
+            path.and_then(FormatId::from_path)
+                .unwrap_or(FormatId::PlainText)
+        };
+        let mut info = Self::new(format).with_json_text(is_json_text);
+        info.path = path.map(Path::to_path_buf);
+        info
+    }
+}
+
+fn probe_rgba_alpha(path: &Path) -> bool {
+    use image::ImageDecoder as _;
+    let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) else {
+        return false;
+    };
+    reader
+        .into_decoder()
+        .is_ok_and(|decoder| decoder.color_type().has_alpha())
+}
+
+/// Severity level for a [`FidelityNote`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FidelitySeverity {
+    Info,
+    Warning,
+}
+
+/// Honest disclosure explaining lossy transformations, flattening, or limitations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FidelityNote {
+    pub severity: FidelitySeverity,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Execution backend binding for a registered route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RouteProvider {
+    Image {
+        target: FormatId,
+    },
+    TextExport {
+        export: Export,
+    },
+    Audio {
+        target: AudioTarget,
+    },
+    /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
+    PlannedOnly,
+}
+
+/// One declarative conversion route in the registry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversionRoute {
+    pub id: &'static str,
+    pub sources: &'static [FormatId],
+    pub operation: OperationKind,
+    pub target: FormatId,
+    pub engine: EngineTier,
+    /// For FFmpeg routes, at least one listed encoder must be present.
+    pub required_encoders: &'static [&'static str],
+    pub schema: OptionSchema,
+    pub summary: &'static str,
+    pub provider: RouteProvider,
+}
+
+impl ConversionRoute {
+    pub fn supports_source(&self, source: &SourceInfo) -> bool {
+        if self.sources.contains(&source.format) {
+            return true;
+        }
+        // JSON-sniffed scratchpads and text files unlock JSON routes.
+        source.is_json_text && self.sources.contains(&FormatId::Json)
+    }
+
+    pub fn availability(&self, caps: &ToolCapabilities, native_macos: bool) -> EngineAvailability {
+        match self.engine {
+            EngineTier::BuiltIn => EngineAvailability::Available,
+            EngineTier::NativeMacOS => {
+                if native_macos {
+                    EngineAvailability::Available
+                } else {
+                    EngineAvailability::PlatformUnavailable {
+                        reason: "Requires macOS ImageIO (unavailable on this platform)".into(),
+                    }
+                }
+            }
+            EngineTier::OptionalCli(tool) => match caps.detection(tool) {
+                Detection::Missing => EngineAvailability::MissingTool {
+                    tool,
+                    reason: format!("Requires {} (not installed)", tool.name()),
+                },
+                Detection::Broken(path) => EngineAvailability::BrokenTool {
+                    tool,
+                    path: path.clone(),
+                    reason: format!(
+                        "Requires {} (found at {}, but does not run)",
+                        tool.name(),
+                        path.display()
+                    ),
+                },
+                Detection::Ready(info) => {
+                    if self.required_encoders.is_empty()
+                        || self
+                            .required_encoders
+                            .iter()
+                            .any(|enc| info.audio_encoders.has(enc))
+                    {
+                        EngineAvailability::Available
+                    } else {
+                        let encoder = self.required_encoders[0];
+                        EngineAvailability::MissingEncoder {
+                            tool,
+                            encoder,
+                            reason: format!(
+                                "{} is missing required encoder '{encoder}'",
+                                tool.name()
+                            ),
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Summary of one target format returned by [`available_targets_for`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetOption {
+    pub route_id: &'static str,
+    pub target: FormatId,
+    pub operation: OperationKind,
+    pub engine: EngineTier,
+    pub availability: EngineAvailability,
+    pub schema: OptionSchema,
+    pub notes: Vec<FidelityNote>,
+    pub summary: &'static str,
+    pub provider: RouteProvider,
+}
+
+impl TargetOption {
+    pub fn is_available(&self) -> bool {
+        self.availability.is_available()
+    }
+}
+
+/// Full route resolution result including alternate engines for the same target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedRoute {
+    pub route: ConversionRoute,
+    pub availability: EngineAvailability,
+    pub alternates: Vec<(EngineTier, EngineAvailability)>,
+    pub notes: Vec<FidelityNote>,
+}
+
+/// True when the current build runs on macOS (Tier 2 ImageIO available).
+pub const fn native_macos_available() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// All registered routes in the central Conversion Registry.
+pub fn registry_routes() -> Vec<ConversionRoute> {
+    routes::all_routes()
+}
+
+/// Whether `Convert…` has at least one registered target for `source`.
+pub fn supports_convert(source: &SourceInfo) -> bool {
+    registry_routes().iter().any(|route| {
+        route.operation == OperationKind::Convert
+            && route.supports_source(source)
+            && (route.target != source.format
+                || matches!(
+                    route.provider,
+                    RouteProvider::TextExport {
+                        export: Export::BinaryPlist
+                    }
+                ))
+    })
+}
+
+/// Whether `Optimize / Compress…` has at least one registered route for `source`.
+pub fn supports_optimize(source: &SourceInfo) -> bool {
+    registry_routes()
+        .iter()
+        .any(|route| route.operation == OperationKind::Optimize && route.supports_source(source))
+}
+
+/// Return all target formats compatible with `source` for `operation`, deduplicated
+/// by target format with the highest-priority engine selected (Tier 1 -> Tier 2 -> Tier 3).
+pub fn available_targets_for_source(
+    source: &SourceInfo,
+    operation: OperationKind,
+    caps: &ToolCapabilities,
+) -> Vec<TargetOption> {
+    available_targets_for_source_with_platform(source, operation, caps, native_macos_available())
+}
+
+pub fn available_targets_for_source_with_platform(
+    source: &SourceInfo,
+    operation: OperationKind,
+    caps: &ToolCapabilities,
+    native_macos: bool,
+) -> Vec<TargetOption> {
+    let mut targets: Vec<FormatId> = Vec::new();
+    for route in registry_routes() {
+        if route.operation != operation || !route.supports_source(source) {
+            continue;
+        }
+        // Skip convert-to-self unless it's a container rewrite like XML->binary plist.
+        if operation == OperationKind::Convert
+            && route.target == source.format
+            && !matches!(
+                route.provider,
+                RouteProvider::TextExport {
+                    export: Export::BinaryPlist
+                }
+            )
+        {
+            continue;
+        }
+        if !targets.contains(&route.target) {
+            targets.push(route.target);
+        }
+    }
+    let mut options = Vec::with_capacity(targets.len());
+    for target in targets {
+        if let Some(resolved) =
+            resolve_route_with_platform(source, operation, target, None, caps, native_macos)
+        {
+            options.push(TargetOption {
+                route_id: resolved.route.id,
+                target: resolved.route.target,
+                operation: resolved.route.operation,
+                engine: resolved.route.engine,
+                availability: resolved.availability,
+                schema: resolved.route.schema,
+                notes: resolved.notes,
+                summary: resolved.route.summary,
+                provider: resolved.route.provider,
+            });
+        }
+    }
+    // Present available targets before unavailable optional-CLI targets, preserving registry order within each group.
+    options.sort_by_key(|opt| (!opt.is_available(), opt.engine.rank()));
+    options
+}
+
+/// Return target formats for a slice of sources (single or batch). For multiple
+/// sources, returns targets supported by every source in the slice (empty if none).
+pub fn available_targets_for(sources: &[SourceInfo], caps: &ToolCapabilities) -> Vec<TargetOption> {
+    let Some((first, rest)) = sources.split_first() else {
+        return Vec::new();
+    };
+    let mut options = available_targets_for_source(first, OperationKind::Convert, caps);
+    for other in rest {
+        let allowed = available_targets_for_source(other, OperationKind::Convert, caps);
+        options.retain(|opt| {
+            allowed
+                .iter()
+                .any(|candidate| candidate.target == opt.target)
+        });
+    }
+    options
+}
+
+/// Resolve the winning route for `(source, operation, target)` under injected
+/// [`ToolCapabilities`]. Prefers Tier 1 (`BuiltIn`) -> Tier 2 (`NativeMacOS`) ->
+/// Tier 3 (`OptionalCli`) unless `preferred_engine` explicitly requests one.
+pub fn resolve_route(
+    source: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    preferred_engine: Option<EngineTier>,
+    caps: &ToolCapabilities,
+) -> Option<ResolvedRoute> {
+    resolve_route_with_platform(
+        source,
+        operation,
+        target,
+        preferred_engine,
+        caps,
+        native_macos_available(),
+    )
+}
+
+pub fn resolve_route_with_platform(
+    source: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    preferred_engine: Option<EngineTier>,
+    caps: &ToolCapabilities,
+    native_macos: bool,
+) -> Option<ResolvedRoute> {
+    let candidates: Vec<(ConversionRoute, EngineAvailability)> = registry_routes()
+        .into_iter()
+        .filter(|route| {
+            route.operation == operation && route.target == target && route.supports_source(source)
+        })
+        .map(|route| {
+            let availability = route.availability(caps, native_macos);
+            (route, availability)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let chosen_index = if let Some(preferred) = preferred_engine {
+        candidates
+            .iter()
+            .position(|(route, _)| route.engine == preferred)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (route, avail))| {
+                // Available always wins; among equally available routes, Tier 1 -> 2 -> 3.
+                (!avail.is_available(), route.engine.rank())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    });
+
+    let mut candidates = candidates;
+    let (route, availability) = candidates.remove(chosen_index);
+    let alternates = candidates.into_iter().map(|(r, a)| (r.engine, a)).collect();
+    let defaults = route.schema.defaults(source);
+    let notes = fidelity_notes(&route, source, &defaults);
+
+    Some(ResolvedRoute {
+        route,
+        availability,
+        alternates,
+        notes,
+    })
+}
+
+/// Derive honest, dynamic [`FidelityNote`] disclosures from the route, source
+/// metadata, and the user's current option values.
+pub fn fidelity_notes(
+    route: &ConversionRoute,
+    source: &SourceInfo,
+    values: &OptionValues,
+) -> Vec<FidelityNote> {
+    let mut notes = Vec::new();
+    let target = route.target;
+
+    // Image disclosures.
+    if source.format.category() == FormatCategory::Image
+        && target.category() == FormatCategory::Image
+    {
+        let keep_alpha = values
+            .get("keep_alpha")
+            .and_then(OptionValue::as_bool)
+            .unwrap_or(target.supports_alpha());
+        if source.has_alpha && (!target.supports_alpha() || !keep_alpha) {
+            let matte = values
+                .get("matte")
+                .and_then(OptionValue::as_text)
+                .unwrap_or("#FFFFFF");
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Transparency will be flattened".into(),
+                detail: format!(
+                    "{} output flattens alpha pixels onto matte {matte}.",
+                    target.label()
+                ),
+            });
+        }
+        if source.is_animated {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Animation will be flattened".into(),
+                detail: format!(
+                    "Only the first frame is written when converting to {}.",
+                    target.label()
+                ),
+            });
+        }
+        if target == FormatId::WebP && route.engine == EngineTier::BuiltIn {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Info,
+                title: "Lossless WebP".into(),
+                detail: "The built-in WebP encoder writes lossless pixels.".into(),
+            });
+        }
+        if target.is_lossy() && !source.format.is_lossy() {
+            let quality = values
+                .get("quality")
+                .and_then(OptionValue::as_int)
+                .unwrap_or(85);
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Lossy compression".into(),
+                detail: format!(
+                    "Converting {} to {} (quality {quality}%) discards detail.",
+                    source.format.label(),
+                    target.label()
+                ),
+            });
+        }
+        if values
+            .get("strip_metadata")
+            .and_then(OptionValue::as_bool)
+            .unwrap_or(false)
+        {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Info,
+                title: "Metadata stripped".into(),
+                detail: "EXIF, XMP, and IPTC metadata are omitted from the new copy.".into(),
+            });
+        }
+    }
+
+    // Audio disclosures.
+    if source.format.category() == FormatCategory::Audio
+        && target.category() == FormatCategory::Audio
+    {
+        if source.format.is_lossy() && target.is_lossless_audio() {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Lossy source to lossless format".into(),
+                detail: format!(
+                    "Converting {} to {} increases file size without restoring lost detail.",
+                    source.format.label(),
+                    target.label()
+                ),
+            });
+        } else if target.is_lossy() {
+            let bitrate = values
+                .get("bitrate")
+                .and_then(OptionValue::as_choice)
+                .unwrap_or("192");
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Lossy audio encoding".into(),
+                detail: format!(
+                    "{} output uses lossy compression (target {bitrate} kbps).",
+                    target.label()
+                ),
+            });
+        }
+    }
+
+    // Text / config disclosures.
+    if matches!(target, FormatId::Csv | FormatId::Tsv) {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Warning,
+            title: "Flat table required".into(),
+            detail: "Nested objects, arrays, or null cells are rejected to avoid silent loss."
+                .into(),
+        });
+    }
+    if target == FormatId::Html && source.format == FormatId::Markdown {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: "Sandboxed HTML output".into(),
+            detail:
+                "Raw HTML tags are escaped and a strict Content-Security-Policy header is added."
+                    .into(),
+        });
+    }
+
+    notes
+}
+
+/// First base output filename (before collision numbering) for `(source, operation, target)`.
+pub fn base_output_name(source: &Path, operation: OperationKind, target: FormatId) -> String {
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let ext = target.extension();
+    match operation {
+        OperationKind::Optimize => format!("{stem}-compressed.{ext}"),
+        OperationKind::Convert => {
+            let same_ext = source
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+            if same_ext {
+                format!("{stem}-converted.{ext}")
+            } else {
+                format!("{stem}.{ext}")
+            }
+        }
+        other => {
+            let slug = other.label().to_ascii_lowercase().replace(' ', "-");
+            format!("{stem}-{slug}.{ext}")
+        }
+    }
+}
+
+/// Wanted destination path before collision numbering (matches the `requested`
+/// argument passed to `JobContext::publish(&staged, &wanted, Collision::NumberFrom(1))`).
+pub fn wanted_output_path(source: &Path, operation: OperationKind, target: FormatId) -> PathBuf {
+    let name = base_output_name(source, operation, target);
+    let parent = source.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(name)
+}
+
+/// Collision-free sibling path matching [`crate::jobs::publish_no_clobber`] with
+/// `Collision::NumberFrom(1)`. Checks `symlink_metadata` so dangling symlinks
+/// and the source file itself are never overwritten.
+pub fn preview_output_path(source: &Path, operation: OperationKind, target: FormatId) -> PathBuf {
+    let wanted = wanted_output_path(source, operation, target);
+    if wanted != source && wanted.symlink_metadata().is_err() {
+        return wanted;
+    }
+    let stem = wanted
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let ext = target.extension();
+    let parent = wanted.parent().unwrap_or_else(|| Path::new(""));
+    for n in 1..10_000u32 {
+        let candidate = parent.join(format!("{stem}-{n}.{ext}"));
+        if candidate != source && candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+    wanted
+}
+
+/// Collision-free sibling filename (basename only) for display in `ConvertSheet`.
+pub fn preview_output_name(source: &Path, operation: OperationKind, target: FormatId) -> String {
+    preview_output_path(source, operation, target)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| base_output_name(source, operation, target))
+}
+
+#[cfg(test)]
+mod tests;

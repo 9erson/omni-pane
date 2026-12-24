@@ -1,0 +1,1185 @@
+//! Reusable, keyboard-first, runtime-only Convert & Optimize options sheet
+//! (#622). Renders any [`omni_core::convert::OptionSchema`] dynamically with
+//! fuzzy target-format filtering, live validation errors, engine availability
+//! badges, honest fidelity disclosures, and a never-overwrite sibling filename
+//! preview. Submitting dispatches a managed job onto [`crate::jobs::JobManager`].
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use gpui::{AnyElement, App, Context, Entity, FontWeight, Window, div, prelude::*, px};
+use gpui_component::{
+    ActiveTheme, Disableable as _, Sizable,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    input::{Input, InputEvent, InputState},
+};
+use omni_core::convert::{
+    self, EngineAvailability, FidelitySeverity, FormatId, OperationKind, OptionField, OptionKind,
+    OptionSchema, OptionValue, OptionValues, RouteProvider, SourceInfo, TargetOption,
+    ValidationError,
+};
+use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
+
+use crate::Workspace;
+use crate::commands::Overlay;
+use crate::jobs::JobManager;
+
+/// Source snapshot captured when `ConvertSheet` opens. Runtime-only; dropped
+/// with the overlay and never persisted.
+pub(crate) struct ConvertSource {
+    pub(crate) info: SourceInfo,
+    /// Display name shown in the sheet header.
+    pub(crate) display_name: String,
+    /// Directory + base path used for sibling naming (for unsaved scratchpads,
+    /// `<home>/Untitled.txt`).
+    pub(crate) base_path: PathBuf,
+    /// Live editor text snapshot for editor tabs so unsaved drafts convert
+    /// without touching the file on disk.
+    pub(crate) editor_snapshot: Option<(String, String)>,
+}
+
+/// Live `InputState` handles backing text/numeric option fields for the
+/// currently selected route.
+pub(crate) struct FieldInputs {
+    pub(crate) primary: Entity<InputState>,
+    pub(crate) secondary: Option<Entity<InputState>>,
+}
+
+/// Runtime-only state of an open `ConvertSheet` overlay.
+pub(crate) struct ConvertSheet {
+    pub(crate) operation: OperationKind,
+    pub(crate) source: ConvertSource,
+    pub(crate) filter: Entity<InputState>,
+    pub(crate) targets: Vec<TargetOption>,
+    pub(crate) selected_target: Option<FormatId>,
+    pub(crate) schema: OptionSchema,
+    pub(crate) values: OptionValues,
+    pub(crate) field_inputs: BTreeMap<&'static str, FieldInputs>,
+    pub(crate) errors: Vec<ValidationError>,
+}
+
+impl ConvertSheet {
+    pub(crate) fn filtered_targets(&self, cx: &App) -> Vec<&TargetOption> {
+        let query = self.filter.read(cx).value();
+        let query = query.trim();
+        self.targets
+            .iter()
+            .filter(|opt| {
+                query.is_empty()
+                    || crate::palette::fuzzy_matches(opt.target.label(), query)
+                    || crate::palette::fuzzy_matches(opt.target.extension(), query)
+            })
+            .collect()
+    }
+
+    pub(crate) fn selected_option(&self) -> Option<&TargetOption> {
+        let target = self.selected_target?;
+        self.targets.iter().find(|opt| opt.target == target)
+    }
+
+    pub(crate) fn error_for(&self, key: &str) -> Option<&str> {
+        self.errors
+            .iter()
+            .find(|err| err.key == key)
+            .map(|err| err.message.as_str())
+    }
+
+    pub(crate) fn can_run(&self) -> bool {
+        let Some(opt) = self.selected_option() else {
+            return false;
+        };
+        opt.is_available()
+            && !matches!(opt.provider, RouteProvider::PlannedOnly)
+            && self.errors.is_empty()
+    }
+
+    pub(crate) fn preview_name(&self) -> Option<String> {
+        let opt = self.selected_option()?;
+        Some(convert::preview_output_name(
+            &self.source.base_path,
+            self.operation,
+            opt.target,
+        ))
+    }
+
+    fn revalidate(&mut self) {
+        self.errors =
+            match convert::validate_options_for(&self.schema, &self.source.info, &self.values) {
+                Ok(()) => Vec::new(),
+                Err(errs) => errs,
+            };
+    }
+
+    pub(crate) fn select_target(
+        &mut self,
+        target: FormatId,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(opt) = self.targets.iter().find(|o| o.target == target).cloned() else {
+            return;
+        };
+        self.selected_target = Some(target);
+        self.schema = opt.schema;
+        self.values = self.schema.defaults(&self.source.info);
+        self.field_inputs = build_field_inputs(&self.schema, &self.values, window, cx);
+        self.revalidate();
+    }
+}
+
+fn build_field_inputs(
+    schema: &OptionSchema,
+    values: &OptionValues,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> BTreeMap<&'static str, FieldInputs> {
+    let mut map = BTreeMap::new();
+    for field in &schema.fields {
+        let value = values.get(field.key);
+        let key = field.key;
+        match field.kind {
+            OptionKind::IntRange { .. } => {
+                let text = value
+                    .and_then(OptionValue::as_int)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let primary = make_input(text, "", window, cx, move |ws, text, cx| {
+                    ws.convert_set_int_text(key, text, cx);
+                });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::FloatRange { .. } => {
+                let text = value
+                    .and_then(OptionValue::as_float)
+                    .map(|n| format!("{n}"))
+                    .unwrap_or_default();
+                let primary = make_input(text, "", window, cx, move |ws, text, cx| {
+                    ws.convert_set_float_text(key, text, cx);
+                });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::Text { placeholder, .. } => {
+                let text = value
+                    .and_then(OptionValue::as_text)
+                    .unwrap_or_default()
+                    .to_owned();
+                let primary = make_input(text, placeholder, window, cx, move |ws, text, cx| {
+                    ws.convert_set_value(key, OptionValue::Text(text), cx);
+                });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::ColorHex { .. } => {
+                let text = value
+                    .and_then(OptionValue::as_text)
+                    .unwrap_or("#FFFFFF")
+                    .to_owned();
+                let primary = make_input(text, "#RRGGBB", window, cx, move |ws, text, cx| {
+                    ws.convert_set_value(key, OptionValue::ColorHex(text), cx);
+                });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::PageRange { placeholder, .. } => {
+                let text = value
+                    .and_then(OptionValue::as_text)
+                    .unwrap_or_default()
+                    .to_owned();
+                let primary = make_input(text, placeholder, window, cx, move |ws, text, cx| {
+                    ws.convert_set_value(key, OptionValue::PageRange(text), cx);
+                });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: None,
+                    },
+                );
+            }
+            OptionKind::TimeRange { .. } => {
+                let (start, end) = match value {
+                    Some(OptionValue::TimeRange { start_ms, end_ms }) => (*start_ms, *end_ms),
+                    _ => (0, 0),
+                };
+                let primary = make_input(
+                    start.to_string(),
+                    "Start ms",
+                    window,
+                    cx,
+                    move |ws, text, cx| {
+                        ws.convert_set_time_text(key, true, text, cx);
+                    },
+                );
+                let secondary = make_input(
+                    end.to_string(),
+                    "End ms",
+                    window,
+                    cx,
+                    move |ws, text, cx| {
+                        ws.convert_set_time_text(key, false, text, cx);
+                    },
+                );
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: Some(secondary),
+                    },
+                );
+            }
+            OptionKind::Dimensions { .. } => {
+                let (w, h) = match value {
+                    Some(OptionValue::Dimensions { width, height, .. }) => (*width, *height),
+                    _ => (1, 1),
+                };
+                let primary =
+                    make_input(w.to_string(), "Width", window, cx, move |ws, text, cx| {
+                        ws.convert_set_dim_text(key, true, text, cx);
+                    });
+                let secondary =
+                    make_input(h.to_string(), "Height", window, cx, move |ws, text, cx| {
+                        ws.convert_set_dim_text(key, false, text, cx);
+                    });
+                map.insert(
+                    key,
+                    FieldInputs {
+                        primary,
+                        secondary: Some(secondary),
+                    },
+                );
+            }
+            OptionKind::Bool { .. } | OptionKind::EnumChoice { .. } => {}
+        }
+    }
+    map
+}
+
+fn make_input(
+    initial: String,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    on_change: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static,
+) -> Entity<InputState> {
+    let input = cx.new(|cx| {
+        let mut state = InputState::new(window, cx);
+        if !placeholder.is_empty() {
+            state = state.placeholder(placeholder);
+        }
+        state.set_value(initial, window, cx);
+        state
+    });
+    cx.subscribe_in(
+        &input,
+        window,
+        move |this, field, event: &InputEvent, w, cx| match event {
+            InputEvent::Change => {
+                let text = field.read(cx).value().to_string();
+                on_change(this, text, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                this.convert_sheet_run(w, cx);
+            }
+            InputEvent::Focus | InputEvent::Blur => {}
+        },
+    )
+    .detach();
+    input
+}
+
+impl Workspace {
+    /// Resolve the active conversion source (active editor, active media tab,
+    /// or single Explorer selection) for `Convert…` / `Optimize / Compress…`.
+    pub(crate) fn convert_source_info(&self, _cx: &App) -> Option<SourceInfo> {
+        let tab = self.state.tab(self.state.current())?;
+        match &tab.resource {
+            omni_core::Resource::Editor(doc) => {
+                let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
+                let (sniffed, pathed) = self.json_gate_languages(*doc);
+                let is_json = sniffed == "json" || pathed == "json";
+                Some(SourceInfo::for_editor(path, is_json))
+            }
+            omni_core::Resource::Media { path, .. } => SourceInfo::from_path(path),
+            _ => None,
+        }
+    }
+
+    /// Capture the full [`ConvertSource`] snapshot when opening `ConvertSheet`.
+    fn capture_convert_source(&self, _cx: &App) -> Option<ConvertSource> {
+        let tab = self.state.tab(self.state.current())?;
+        match &tab.resource {
+            omni_core::Resource::Editor(doc) => {
+                let path = self.state.docs().get(doc).and_then(|d| d.path.clone());
+                let (sniffed, pathed) = self.json_gate_languages(*doc);
+                let is_json = sniffed == "json" || pathed == "json";
+                let info = SourceInfo::for_editor(path.as_deref(), is_json);
+                let snapshot = self.editor_text(*doc)?;
+                let ext = path
+                    .as_deref()
+                    .and_then(Path::extension)
+                    .and_then(|e| e.to_str())
+                    .unwrap_or(if is_json { "json" } else { "txt" })
+                    .to_ascii_lowercase();
+                let display_name = path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.title(self.state.current(), _cx));
+                let base_path =
+                    path.unwrap_or_else(|| crate::home().join(format!("Untitled.{ext}")));
+                Some(ConvertSource {
+                    info,
+                    display_name,
+                    base_path,
+                    editor_snapshot: Some((ext, snapshot)),
+                })
+            }
+            omni_core::Resource::Media { path, .. } => {
+                let info = SourceInfo::from_path(path)?;
+                let display_name = crate::name(path);
+                Some(ConvertSource {
+                    info,
+                    display_name,
+                    base_path: path.clone(),
+                    editor_snapshot: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Open `ConvertSheet` for `operation` (`Convert` or `Optimize`).
+    pub(crate) fn open_convert_sheet(
+        &mut self,
+        operation: OperationKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.capture_convert_source(cx) else {
+            self.report_toast("No convertible file in the active tab", cx);
+            return;
+        };
+        let needs_scan = !crate::engines::has_scanned(cx);
+        let caps = crate::engines::capabilities(cx);
+        let targets = convert::available_targets_for_source(&source.info, operation, &caps);
+        if needs_scan {
+            let registry = crate::engines::current_registry(cx);
+            let scan = cx
+                .background_executor()
+                .spawn(async move { registry.rescan() });
+            cx.spawn_in(window, async move |weak, cx| {
+                let found = scan.await;
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    let Some(sheet) = this.convert_sheet_mut() else {
+                        return;
+                    };
+                    let targets = convert::available_targets_for_source(
+                        &sheet.source.info,
+                        sheet.operation,
+                        &found,
+                    );
+                    let keep = sheet.selected_target;
+                    sheet.targets = targets;
+                    if let Some(target) = keep
+                        .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
+                        .or_else(|| sheet.targets.first().map(|opt| opt.target))
+                    {
+                        sheet.select_target(target, w, cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if targets.is_empty() {
+            self.report_toast(
+                format!(
+                    "No {} targets available for {}",
+                    operation.label(),
+                    source.info.format.label()
+                ),
+                cx,
+            );
+            return;
+        }
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter target format…"));
+        cx.subscribe_in(
+            &filter,
+            window,
+            |this, _, event: &InputEvent, w, cx| match event {
+                InputEvent::Change => {
+                    this.convert_filter_changed(w, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.convert_sheet_run(w, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        )
+        .detach();
+        filter.update(cx, |input, cx| input.focus(window, cx));
+
+        let initial_target = targets
+            .iter()
+            .find(|t| t.is_available() && !matches!(t.provider, RouteProvider::PlannedOnly))
+            .or_else(|| targets.first())
+            .map(|t| t.target);
+        let mut sheet = ConvertSheet {
+            operation,
+            source,
+            filter,
+            targets,
+            selected_target: None,
+            schema: OptionSchema::empty(),
+            values: OptionValues::new(),
+            field_inputs: BTreeMap::new(),
+            errors: Vec::new(),
+        };
+        if let Some(target) = initial_target {
+            sheet.select_target(target, window, cx);
+        }
+        self.set_overlay(Overlay::Convert(sheet));
+        // Ensure embedded browser and video views hide immediately beneath the sheet.
+        self.ensure_visible(window, cx);
+        cx.notify();
+    }
+
+    fn convert_sheet_mut(&mut self) -> Option<&mut ConvertSheet> {
+        match &mut self.overlay {
+            Some(Overlay::Convert(sheet)) => Some(sheet),
+            _ => None,
+        }
+    }
+
+    fn convert_filter_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let filtered_target = {
+            let filtered = sheet.filtered_targets(cx);
+            let current = sheet.selected_target;
+            if current.is_some_and(|c| filtered.iter().any(|opt| opt.target == c)) {
+                None
+            } else {
+                filtered.first().map(|opt| opt.target)
+            }
+        };
+        if let Some(next) = filtered_target {
+            sheet.select_target(next, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn convert_step_target(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let filtered: Vec<FormatId> = sheet
+            .filtered_targets(cx)
+            .into_iter()
+            .map(|opt| opt.target)
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let current = sheet
+            .selected_target
+            .and_then(|t| filtered.iter().position(|f| *f == t))
+            .unwrap_or(0);
+        let len = filtered.len() as isize;
+        let next_idx = ((current as isize + delta).rem_euclid(len)) as usize;
+        let next = filtered[next_idx];
+        sheet.select_target(next, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn convert_select_target(
+        &mut self,
+        target: FormatId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        sheet.select_target(target, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn convert_set_value(
+        &mut self,
+        key: &'static str,
+        value: OptionValue,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        sheet.values.insert(key.to_owned(), value);
+        sheet.revalidate();
+        cx.notify();
+    }
+
+    fn convert_set_int_text(&mut self, key: &'static str, text: String, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        match text.trim().parse::<i64>() {
+            Ok(v) => {
+                sheet.values.insert(key.to_owned(), OptionValue::Int(v));
+                sheet.revalidate();
+            }
+            Err(_) => {
+                sheet.values.remove(key);
+                sheet.revalidate();
+                if !sheet.errors.iter().any(|e| e.key == key) {
+                    sheet.errors.push(ValidationError {
+                        key,
+                        message: "Enter a whole number".into(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn convert_set_float_text(&mut self, key: &'static str, text: String, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        match text.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() => {
+                sheet.values.insert(key.to_owned(), OptionValue::Float(v));
+                sheet.revalidate();
+            }
+            _ => {
+                sheet.values.remove(key);
+                sheet.revalidate();
+                if !sheet.errors.iter().any(|e| e.key == key) {
+                    sheet.errors.push(ValidationError {
+                        key,
+                        message: "Enter a valid number".into(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn convert_set_time_text(
+        &mut self,
+        key: &'static str,
+        is_start: bool,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let (mut start_ms, mut end_ms) = match sheet.values.get(key) {
+            Some(OptionValue::TimeRange { start_ms, end_ms }) => (*start_ms, *end_ms),
+            _ => (0, 0),
+        };
+        match text.trim().parse::<u64>() {
+            Ok(v) => {
+                if is_start {
+                    start_ms = v;
+                } else {
+                    end_ms = v;
+                }
+                sheet
+                    .values
+                    .insert(key.to_owned(), OptionValue::TimeRange { start_ms, end_ms });
+                sheet.revalidate();
+            }
+            Err(_) => {
+                sheet.revalidate();
+                if !sheet.errors.iter().any(|e| e.key == key) {
+                    sheet.errors.push(ValidationError {
+                        key,
+                        message: "Enter milliseconds (0 or higher)".into(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn convert_set_dim_text(
+        &mut self,
+        key: &'static str,
+        is_width: bool,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        let (mut width, mut height, lock_aspect) = match sheet.values.get(key) {
+            Some(OptionValue::Dimensions {
+                width,
+                height,
+                lock_aspect,
+            }) => (*width, *height, *lock_aspect),
+            _ => (1, 1, false),
+        };
+        match text.trim().parse::<u32>() {
+            Ok(v) => {
+                if is_width {
+                    width = v;
+                } else {
+                    height = v;
+                }
+                sheet.values.insert(
+                    key.to_owned(),
+                    OptionValue::Dimensions {
+                        width,
+                        height,
+                        lock_aspect,
+                    },
+                );
+                sheet.revalidate();
+            }
+            Err(_) => {
+                sheet.revalidate();
+                if !sheet.errors.iter().any(|e| e.key == key) {
+                    sheet.errors.push(ValidationError {
+                        key,
+                        message: "Enter pixel dimensions".into(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn convert_sheet_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.convert_sheet_mut().is_none() {
+            return;
+        }
+        self.dismiss_overlay();
+        self.ensure_visible(window, cx);
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn convert_sheet_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        if !sheet.can_run() {
+            cx.notify();
+            return;
+        }
+        let Some(opt) = sheet.selected_option().cloned() else {
+            return;
+        };
+        let operation = sheet.operation;
+        let base_path = sheet.source.base_path.clone();
+        let editor_snapshot = sheet.source.editor_snapshot.clone();
+        let values = sheet.values.clone();
+        let title = format!("{} to {}", operation.label(), opt.target.label());
+        let wanted = convert::wanted_output_path(&base_path, operation, opt.target);
+
+        let job = match opt.provider {
+            RouteProvider::Image { target } => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                    let name = wanted
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("output.{}", target.extension()));
+                    let staged = stage.file(&name);
+                    convert::exec::execute_image(source, &staged, target, &values)?;
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    Ok(())
+                },
+            ),
+            RouteProvider::TextExport { export } => {
+                let Some((ext, text)) = editor_snapshot else {
+                    self.report_toast("Missing text snapshot", cx);
+                    return;
+                };
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    title,
+                    vec![base_path],
+                    move |ctx, _source| {
+                        let bytes = convert::exec::execute_text(export, &ext, &text, &values)?;
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let name = wanted
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("output.{}", opt.target.extension()));
+                        let staged = stage.file(&name);
+                        std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
+            }
+            RouteProvider::Audio { target } => Job::new(
+                JobKind::AudioExport,
+                ConcurrencyClass::HeavyExclusive,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
+                    let (_stage, staged) =
+                        convert::exec::execute_audio(source, parent, target, &values, &|| {
+                            ctx.is_cancelled()
+                        })?;
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    Ok(())
+                },
+            ),
+            RouteProvider::PlannedOnly => return,
+        };
+
+        self.dismiss_overlay();
+        self.ensure_visible(window, cx);
+        JobManager::global(cx).update(cx, |jobs, cx| {
+            jobs.submit(job, cx);
+        });
+        self.focus_current(window, cx);
+        cx.notify();
+    }
+}
+
+pub(crate) fn render_overlay_convert(
+    _this: &Workspace,
+    overlay: &Overlay,
+    _w: &Window,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let Overlay::Convert(sheet) = overlay else {
+        return div().into_any_element();
+    };
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let filtered = sheet.filtered_targets(cx);
+    let selected = sheet.selected_option();
+    let can_run = sheet.can_run();
+    let preview = sheet.preview_name();
+
+    let target_chips: Vec<_> = filtered
+        .into_iter()
+        .map(|opt| {
+            let target = opt.target;
+            let is_selected = sheet.selected_target == Some(target);
+            let available =
+                opt.is_available() && !matches!(opt.provider, RouteProvider::PlannedOnly);
+            div()
+                .id(("convert-target", target as usize))
+                .debug_selector(move || format!("convert-target-{}", target.extension()))
+                .px_2()
+                .py(px(3.))
+                .rounded(px(5.))
+                .border_1()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .border_color(if is_selected {
+                    cx.theme().accent
+                } else {
+                    cx.theme().border
+                })
+                .bg(if is_selected {
+                    cx.theme().secondary
+                } else {
+                    cx.theme().background
+                })
+                .when(!available, |el| el.text_color(muted))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.convert_select_target(target, w, cx);
+                }))
+                .child(target.label())
+        })
+        .collect();
+
+    let engine_badge = selected.map(|opt| {
+        let (text, is_ok) = match &opt.availability {
+            EngineAvailability::Available if matches!(opt.provider, RouteProvider::PlannedOnly) => {
+                (format!("{} · Planned", opt.engine.badge_label()), false)
+            }
+            EngineAvailability::Available => (opt.engine.badge_label(), true),
+            other => (other.reason().unwrap_or("Unavailable").to_owned(), false),
+        };
+        div()
+            .id("convert-engine-badge")
+            .debug_selector(|| "convert-engine-badge".into())
+            .px_2()
+            .py(px(2.))
+            .rounded(px(4.))
+            .border_1()
+            .text_size(px(11.))
+            .border_color(if is_ok { cx.theme().border } else { danger })
+            .text_color(if is_ok { muted } else { danger })
+            .child(text)
+    });
+
+    let visible_fields: Vec<OptionField> = sheet
+        .schema
+        .visible_fields(&sheet.source.info, &sheet.values)
+        .into_iter()
+        .copied()
+        .collect();
+
+    let form_rows: Vec<_> = visible_fields
+        .into_iter()
+        .map(|field| render_option_field(field, sheet, cx))
+        .collect();
+
+    let fidelity_notes = selected.map(|opt| {
+        let route = convert::ConversionRoute {
+            id: opt.route_id,
+            sources: &[],
+            operation: sheet.operation,
+            target: opt.target,
+            engine: opt.engine,
+            required_encoders: &[],
+            schema: sheet.schema.clone(),
+            summary: opt.summary,
+            provider: opt.provider,
+        };
+        convert::fidelity_notes(&route, &sheet.source.info, &sheet.values)
+    });
+
+    div()
+        .w(px(520.))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_size(px(13.))
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    this.convert_sheet_cancel(w, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    this.convert_sheet_run(w, cx);
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    this.convert_step_target(1, w, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    this.convert_step_target(-1, w, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                    "{} · {}",
+                    sheet.source.display_name,
+                    sheet.source.info.format.label()
+                )))
+                .children(engine_badge),
+        )
+        .child(Input::new(&sheet.filter))
+        .child(div().flex().flex_wrap().gap_1().children(target_chips))
+        .when_some(selected, |el, opt| {
+            el.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(opt.summary),
+            )
+        })
+        .child(div().flex().flex_col().gap_2().children(form_rows))
+        .when_some(fidelity_notes.filter(|n| !n.is_empty()), |el, notes| {
+            el.child(
+                div()
+                    .id("convert-fidelity-notes")
+                    .debug_selector(|| "convert-fidelity-notes".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .children(notes.into_iter().map(|note| {
+                        let color = if note.severity == FidelitySeverity::Warning {
+                            cx.theme().warning
+                        } else {
+                            muted
+                        };
+                        div()
+                            .text_size(px(11.))
+                            .text_color(color)
+                            .child(format!("{}: {}", note.title, note.detail))
+                    })),
+            )
+        })
+        .when_some(preview, |el, name| {
+            el.child(
+                div()
+                    .id("convert-output-preview")
+                    .debug_selector(|| "convert-output-preview".into())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .child(div().text_color(muted).child("Output"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(name)),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("convert-cancel")
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.convert_sheet_cancel(w, cx);
+                        })),
+                )
+                .child(
+                    Button::new("convert-run")
+                        .small()
+                        .primary()
+                        .disabled(!can_run)
+                        .label(if sheet.operation == OperationKind::Optimize {
+                            "Optimize"
+                        } else {
+                            "Convert"
+                        })
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.convert_sheet_run(w, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_option_field(
+    field: OptionField,
+    sheet: &ConvertSheet,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let key = field.key;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let error = sheet.error_for(key).map(str::to_owned);
+    let value = sheet.values.get(key);
+    let inputs = sheet.field_inputs.get(key);
+
+    let control: AnyElement = match field.kind {
+        OptionKind::Bool { default } => {
+            let checked = value.and_then(OptionValue::as_bool).unwrap_or(default);
+            Checkbox::new(gpui::SharedString::from(format!("convert-opt-{key}")))
+                .label(field.label)
+                .checked(checked)
+                .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                    this.convert_set_value(key, OptionValue::Bool(*next), cx);
+                }))
+                .into_any_element()
+        }
+        OptionKind::EnumChoice { choices, default } => {
+            let current = value.and_then(OptionValue::as_choice).unwrap_or(default);
+            let choice_els: Vec<_> = choices
+                .iter()
+                .enumerate()
+                .map(|(idx, &(choice_id, label))| {
+                    let selected = current == choice_id;
+                    div()
+                        .id(("convert-choice", idx))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .border_color(if selected {
+                            cx.theme().accent
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if selected {
+                            cx.theme().secondary
+                        } else {
+                            cx.theme().background
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.convert_set_value(
+                                key,
+                                OptionValue::Choice(choice_id.to_owned()),
+                                cx,
+                            );
+                        }))
+                        .child(label)
+                })
+                .collect();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_size(px(12.)).child(field.label))
+                .child(div().flex().flex_wrap().gap_1().children(choice_els))
+                .into_any_element()
+        }
+        OptionKind::IntRange { unit, .. } | OptionKind::FloatRange { unit, .. } => {
+            let Some(inputs) = inputs else {
+                return div().into_any_element();
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_size(px(12.)).child(field.label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(140.))
+                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall()))
+                        .when(!unit.is_empty(), |el| {
+                            el.child(div().text_size(px(11.)).text_color(muted).child(unit))
+                        }),
+                )
+                .into_any_element()
+        }
+        OptionKind::ColorHex { .. } => {
+            let Some(inputs) = inputs else {
+                return div().into_any_element();
+            };
+            let swatch = value
+                .and_then(OptionValue::as_text)
+                .and_then(convert::parse_color_hex)
+                .map(|[r, g, b]| {
+                    gpui::rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+                });
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_size(px(12.)).child(field.label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(150.))
+                        .when_some(swatch, |el, color| {
+                            el.child(
+                                div()
+                                    .size(px(16.))
+                                    .rounded(px(3.))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(color),
+                            )
+                        })
+                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall())),
+                )
+                .into_any_element()
+        }
+        OptionKind::Text { .. } | OptionKind::PageRange { .. } => {
+            let Some(inputs) = inputs else {
+                return div().into_any_element();
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_size(px(12.)).child(field.label))
+                .child(
+                    div()
+                        .w(px(200.))
+                        .child(Input::new(&inputs.primary).xsmall()),
+                )
+                .into_any_element()
+        }
+        OptionKind::TimeRange { .. } | OptionKind::Dimensions { .. } => {
+            let Some(inputs) = inputs else {
+                return div().into_any_element();
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_size(px(12.)).child(field.label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w(px(200.))
+                        .child(div().flex_1().child(Input::new(&inputs.primary).xsmall()))
+                        .when_some(inputs.secondary.as_ref(), |el, sec| {
+                            el.child(div().text_color(muted).child("–"))
+                                .child(div().flex_1().child(Input::new(sec).xsmall()))
+                        }),
+                )
+                .into_any_element()
+        }
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(control)
+        .when_some(error, |el, message| {
+            el.child(
+                div()
+                    .debug_selector(move || format!("convert-error-{key}"))
+                    .text_size(px(11.))
+                    .text_color(danger)
+                    .child(message),
+            )
+        })
+        .into_any_element()
+}

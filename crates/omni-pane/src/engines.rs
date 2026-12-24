@@ -49,6 +49,33 @@ impl LocalEngines {
             scanning: false,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_capabilities(found: ToolCapabilities) -> Self {
+        Self {
+            registry: system_registry(),
+            found: Some(found),
+            scanning: false,
+        }
+    }
+}
+
+/// Last scanned capabilities, or empty while a scan has not yet completed.
+pub(crate) fn capabilities(cx: &App) -> ToolCapabilities {
+    cx.try_global::<LocalEngines>()
+        .and_then(|engines| engines.found.clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn has_scanned(cx: &App) -> bool {
+    cx.try_global::<LocalEngines>()
+        .is_some_and(|engines| engines.found.is_some())
+}
+
+pub(crate) fn current_registry(cx: &App) -> &'static ToolRegistry {
+    cx.try_global::<LocalEngines>()
+        .map(|engines| engines.registry)
+        .unwrap_or_else(system_registry)
 }
 
 /// Scan once, the first time Settings needs the answer.

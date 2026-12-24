@@ -145,6 +145,10 @@ pub(super) enum Command {
     CancelCurrentJob,
     /// Cancel every queued and running background job (#618).
     CancelAllJobs,
+    /// Open the schema-driven Convert sheet for the active tab (#622).
+    Convert,
+    /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
+    Optimize,
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -459,6 +463,8 @@ pub(super) enum Overlay {
     /// #416: the archive password recovery card over the active archive
     /// listing.
     Password(crate::password_sheet::PasswordSheet),
+    /// #622: the runtime-only schema-driven Convert & Optimize sheet.
+    Convert(crate::convert_sheet::ConvertSheet),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -1556,6 +1562,12 @@ impl Workspace {
             Command::ZoomAll(kind) => self.zoom_all(kind, w, cx),
             Command::CancelCurrentJob => self.jobs.update(cx, |jobs, cx| jobs.cancel_current(cx)),
             Command::CancelAllJobs => self.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx)),
+            Command::Convert => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
+            }
+            Command::Optimize => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
+            }
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
@@ -3069,6 +3081,7 @@ impl Workspace {
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
             Overlay::Conflict { .. } => "Extraction Collisions",
             Overlay::Password { .. } => "Archive Password",
+            Overlay::Convert(sheet) => sheet.operation.label(),
         };
         div()
             .absolute()
@@ -3118,6 +3131,11 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Convert { .. }), |el| {
+                        el.child(crate::convert_sheet::render_overlay_convert(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -3138,6 +3156,8 @@ impl Workspace {
                                     this.conflict_cancelled(w, cx);
                                 } else if matches!(this.overlay, Some(Overlay::Password { .. })) {
                                     this.password_cancelled(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Convert { .. })) {
+                                    this.convert_sheet_cancel(w, cx);
                                 } else {
                                     this.dismiss_overlay();
                                     this.focus_current(w, cx);
@@ -3212,6 +3232,12 @@ impl Workspace {
                     Command::CancelCurrentJob | Command::CancelAllJobs => {
                         self.jobs.read(cx).has_active()
                     }
+                    Command::Convert => self
+                        .convert_source_info(cx)
+                        .is_some_and(|info| omni_core::convert::supports_convert(&info)),
+                    Command::Optimize => self
+                        .convert_source_info(cx)
+                        .is_some_and(|info| omni_core::convert::supports_optimize(&info)),
                     _ => true,
                 }
                 && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)

@@ -11,6 +11,7 @@ pub mod buffers;
 pub mod bundles;
 pub mod checksum;
 pub mod clipboard_import;
+pub mod convert;
 pub mod copy_name;
 pub mod copy_path;
 pub mod creation_menu;

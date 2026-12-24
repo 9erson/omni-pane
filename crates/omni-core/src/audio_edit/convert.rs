@@ -298,6 +298,17 @@ impl Conversion {
         stage: &Stage,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
+        self.execute_with_options(source, stage, None, true, cancelled)
+    }
+
+    pub fn execute_with_options(
+        &self,
+        source: &Path,
+        stage: &Stage,
+        bitrate_kbps: Option<u32>,
+        strip_metadata: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf> {
         let ffmpeg = tool(ToolId::Ffmpeg)?;
         let mut cmd = Args::default();
         let output = stage.0.join(format!("audio.{}", self.target.extension()));
@@ -338,6 +349,14 @@ impl Conversion {
                 _ => bail!("Unsupported audio conversion"),
             };
             cmd.args(["-c:a", encoder]);
+            if let Some(kbps) = bitrate_kbps
+                && matches!(
+                    self.target,
+                    Target::Mp3 | Target::Aac | Target::Opus | Target::Vorbis
+                )
+            {
+                cmd.args(["-b:a"]).arg(format!("{kbps}k"));
+            }
             if self.target == Target::RemuxM4a {
                 cmd.args(["-bsf:a", "aac_adtstoasc"]);
             }
@@ -348,16 +367,12 @@ impl Conversion {
                 cmd.arg("-metadata").arg(format!("{key}={value}"));
             }
         }
-        cmd.args([
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-bitexact",
-            "-fs",
-        ])
-        .arg(limit.to_string())
-        .arg(&output);
+        if strip_metadata {
+            cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
+        }
+        cmd.args(["-bitexact", "-fs"])
+            .arg(limit.to_string())
+            .arg(&output);
         run(ffmpeg.args(cmd.0).output(&output), limit, cancelled)?;
         ensure!(
             (1..limit).contains(&fs::metadata(&output)?.len()),

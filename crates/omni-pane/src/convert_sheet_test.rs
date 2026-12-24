@@ -1,0 +1,368 @@
+//! Windowed GPUI tests for the central conversion registry integration and
+//! schema-driven `ConvertSheet` overlay (#622).
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui_component::Root;
+use omni_core::Store;
+use omni_core::convert::{FormatId, OperationKind, OptionValue};
+use omni_core::tools::{Encoders, Tool, ToolCapabilities, ToolId};
+
+use crate::commands::{Command, Overlay};
+use crate::engines::LocalEngines;
+use crate::jobs::JobManager;
+use crate::{Database, Preferences, Workspace};
+
+struct Harness {
+    window: gpui::WindowHandle<Root>,
+    workspace: Entity<Workspace>,
+    dir: tempfile::TempDir,
+}
+
+fn harness(cx: &mut TestAppContext, files: &[(&str, Vec<u8>)], caps: ToolCapabilities) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for (name, bytes) in files {
+        let path = dir.path().canonicalize().unwrap().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path);
+    }
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        cx.set_global(LocalEngines::with_capabilities(caps));
+        crate::commands::install(cx);
+    });
+    let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), paths, window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    Harness {
+        window,
+        workspace: slot.borrow().clone().unwrap(),
+        dir,
+    }
+}
+
+fn png_bytes() -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(12, 8, image::Rgba([255, 0, 0, 0]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn jpeg_bytes() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(12, 8, image::Rgb([40, 120, 220]));
+    let mut out = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut out),
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+    out
+}
+
+impl Harness {
+    fn run(&self, cx: &mut TestAppContext, command: Command) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .update(cx, |ws, cx| ws.run(command, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn offers(&self, cx: &mut TestAppContext, label: &str) -> bool {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .read(cx)
+                    .palette_matches(window, cx)
+                    .iter()
+                    .any(|(l, _)| l == label)
+            })
+            .unwrap()
+    }
+
+    fn dir_entries(&self) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(self.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[gpui::test]
+fn convert_sheet_validates_live_and_dispatches_image_job_matching_preview(cx: &mut TestAppContext) {
+    let orig = png_bytes();
+    let h = harness(
+        cx,
+        &[("photo.png", orig.clone())],
+        ToolCapabilities::default(),
+    );
+    // Pre-create an existing sibling to verify collision-free numbering preview.
+    std::fs::write(h.dir.path().join("photo.jpg"), b"existing").unwrap();
+
+    assert!(h.offers(cx, "Convert…"));
+    assert!(h.offers(cx, "Optimize / Compress…"));
+
+    h.run(cx, Command::Convert);
+    let preview = h
+        .window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, FormatId::Jpeg, window, cx);
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("ConvertSheet did not open");
+            };
+            assert_eq!(sheet.operation, OperationKind::Convert);
+            let preview = sheet.preview_name().unwrap();
+            assert_eq!(preview, "photo-1.jpg");
+            // Live validation: out-of-range quality blocks dispatch.
+            preview
+        })
+        .unwrap();
+    let _ = preview;
+
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("expected ConvertSheet");
+                };
+                let quality_input = sheet.field_inputs.get("quality").unwrap().primary.clone();
+                quality_input.update(cx, |input, cx| input.set_value("150", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Pressing run while invalid must keep the sheet open and submit zero jobs.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("expected ConvertSheet");
+                };
+                assert!(!sheet.can_run());
+                assert!(sheet.error_for("quality").is_some());
+                ws.convert_sheet_run(window, cx);
+                assert!(matches!(ws.overlay(), Some(Overlay::Convert(_))));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| JobManager::global(cx).read(cx).has_active()));
+
+    // Enter valid quality and matte color, then run.
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
+                    panic!("expected ConvertSheet");
+                };
+                let quality_input = sheet.field_inputs.get("quality").unwrap().primary.clone();
+                quality_input.update(cx, |input, cx| input.set_value("80", window, cx));
+                let matte_input = sheet.field_inputs.get("matte").unwrap().primary.clone();
+                matte_input.update(cx, |input, cx| input.set_value("#00FF00", window, cx));
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear());
+    assert!(visual.debug_bounds("convert-output-preview").is_some());
+    assert!(visual.debug_bounds("convert-fidelity-notes").is_some());
+    assert!(visual.debug_bounds("convert-engine-badge").is_some());
+
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .update(cx, |ws, cx| ws.convert_sheet_run(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Original preserved byte-identically, existing sibling untouched, preview written.
+    assert_eq!(std::fs::read(h.dir.path().join("photo.png")).unwrap(), orig);
+    assert_eq!(
+        std::fs::read(h.dir.path().join("photo.jpg")).unwrap(),
+        b"existing"
+    );
+    assert_eq!(h.dir_entries(), ["photo-1.jpg", "photo.jpg", "photo.png"]);
+    assert!(
+        h.workspace.read_with(cx, |ws, _| !ws.has_overlay()),
+        "ConvertSheet closes after submitting job"
+    );
+}
+
+#[gpui::test]
+fn convert_sheet_converts_text_and_config_end_to_end_via_job_manager(cx: &mut TestAppContext) {
+    let md_src = b"# Title\n\nHello **world**\n".to_vec();
+    let h = harness(
+        cx,
+        &[("notes.md", md_src.clone())],
+        ToolCapabilities::default(),
+    );
+    assert!(h.offers(cx, "Convert…"));
+    h.run(cx, Command::Convert);
+
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.convert_select_target(FormatId::Html, window, cx);
+                ws.convert_set_value("line_endings", OptionValue::Choice("crlf".into()), cx);
+                ws.convert_sheet_run(window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        std::fs::read(h.dir.path().join("notes.md")).unwrap(),
+        md_src
+    );
+    let html = std::fs::read_to_string(h.dir.path().join("notes.html")).unwrap();
+    assert!(html.contains("<h1>Title</h1>"));
+    assert!(html.contains("\r\n"));
+}
+
+#[gpui::test]
+fn optimize_command_opens_sheet_for_jpeg_and_escape_dismisses_cleanly(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("pic.jpg", jpeg_bytes())],
+        ToolCapabilities::default(),
+    );
+    assert!(h.offers(cx, "Optimize / Compress…"));
+    h.run(cx, Command::Optimize);
+
+    h.window
+        .update(cx, |_, window, cx| {
+            let Some(Overlay::Convert(sheet)) = h.workspace.read(cx).overlay() else {
+                panic!("expected Optimize ConvertSheet");
+            };
+            assert_eq!(sheet.operation, OperationKind::Optimize);
+            assert_eq!(sheet.preview_name().as_deref(), Some("pic-compressed.jpg"));
+            // Fuzzy filter keeps JPEG visible.
+            let filter = sheet.filter.clone();
+            filter.update(cx, |input, cx| input.set_value("jp", window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(h.window.into(), "escape");
+    cx.run_until_parked();
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    assert_eq!(h.dir_entries(), ["pic.jpg"]);
+}
+
+#[gpui::test]
+fn convert_sheet_supports_return_to_run_from_filter_input(cx: &mut TestAppContext) {
+    let md_src = b"# Keyboard\n".to_vec();
+    let h = harness(
+        cx,
+        &[("kb.md", md_src.clone())],
+        ToolCapabilities::default(),
+    );
+    h.run(cx, Command::Convert);
+    // Filter input starts focused; pressing Enter runs the selected target.
+    cx.simulate_keystrokes(h.window.into(), "enter");
+    cx.run_until_parked();
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    assert_eq!(std::fs::read(h.dir.path().join("kb.md")).unwrap(), md_src);
+    assert!(h.dir.path().join("kb.html").is_file());
+}
+
+#[gpui::test]
+fn convert_sheet_reports_missing_audio_encoder_and_blocks_dispatch(cx: &mut TestAppContext) {
+    let wav = omni_core::audio_edit::AudioBuffer::new(44100, 1, vec![0.0; 1024])
+        .encode_wav_pcm16()
+        .unwrap();
+    let partial_ffmpeg = ToolCapabilities::with([(
+        ToolId::Ffmpeg,
+        Tool {
+            path: PathBuf::from("/opt/homebrew/bin/ffmpeg"),
+            version: Some("7.1".into()),
+            audio_encoders: Encoders::from_names(["flac"]),
+            ..Tool::default()
+        },
+    )]);
+    let h = harness(cx, &[("tone.wav", wav)], partial_ffmpeg);
+    h.run(cx, Command::Convert);
+
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.convert_select_target(FormatId::Mp3, window, cx);
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("expected ConvertSheet");
+                };
+                assert!(!sheet.can_run());
+                let opt = sheet.selected_option().unwrap();
+                assert_eq!(
+                    opt.availability.reason(),
+                    Some("FFmpeg is missing required encoder 'libmp3lame'")
+                );
+                ws.convert_sheet_run(window, cx);
+                assert!(ws.has_overlay());
+            });
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn convert_sheet_hides_browser_and_video_surfaces_while_open(cx: &mut TestAppContext) {
+    let h = harness(
+        cx,
+        &[("pic.jpg", jpeg_bytes())],
+        ToolCapabilities::default(),
+    );
+    // Pure visibility predicate used by `Workspace::ensure_visible` for both
+    // native browser and AVKit video views.
+    assert!(omni_core::browser_visibility::browser_visible(
+        false, false, 0
+    ));
+    h.run(cx, Command::Convert);
+    assert!(h.workspace.read_with(cx, |ws, _| ws.has_overlay()));
+    assert!(!omni_core::browser_visibility::browser_visible(
+        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
+        false,
+        0
+    ));
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .update(cx, |ws, cx| ws.convert_sheet_cancel(window, cx));
+        })
+        .unwrap();
+    assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
+    assert!(omni_core::browser_visibility::browser_visible(
+        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
+        false,
+        0
+    ));
+}
+
+#[allow(dead_code)]
+fn workspace_select_target(
+    ws: &Entity<Workspace>,
+    target: FormatId,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    ws.update(cx, |ws, cx| ws.convert_select_target(target, window, cx));
+}

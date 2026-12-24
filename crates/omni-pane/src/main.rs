@@ -13,6 +13,9 @@ mod command_registry;
 mod commands;
 mod completions;
 mod conflict_sheet;
+mod convert_sheet;
+#[cfg(test)]
+mod convert_sheet_test;
 mod copy_target;
 #[cfg(test)]
 mod device_dispatch_test;
