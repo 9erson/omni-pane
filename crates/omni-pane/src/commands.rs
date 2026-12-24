@@ -3073,7 +3073,8 @@ impl Workspace {
         }
     }
 
-    /// Exports that depend on the loaded content of a PDF or audio tab.
+    /// Exports that depend on the active view's content: loaded pages, the
+    /// probed audio source, a terminal selection or a rendered model.
     fn export_offered(&self, command: &Command, cx: &App) -> bool {
         use crate::tab_view::TabView;
         match (self.views.get(&self.state.current()), command) {
@@ -3083,6 +3084,15 @@ impl Workspace {
             (Some(TabView::Audio(view)), Command::Viewer(ViewerCommand::Audio(command))) => {
                 view.read(cx).offers(*command)
             }
+            (Some(TabView::Terminal(view)), Command::TerminalExport(_)) => {
+                view.read(cx).has_selection()
+            }
+            (
+                Some(TabView::Model3d(view)),
+                Command::Viewer(ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
+                )),
+            ) => view.read(cx).snapshot_frame().is_some(),
             _ => true,
         }
     }

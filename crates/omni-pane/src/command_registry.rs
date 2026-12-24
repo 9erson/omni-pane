@@ -288,22 +288,22 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::DirectoryUp,
         CommandScope::Directory,
     ),
-    spec(
+    export(
         "Export Folder Listing as CSV…",
         Command::FolderManifest(false),
         CommandScope::Directory,
     ),
-    spec(
+    export(
         "Export Folder Listing as JSON…",
         Command::FolderManifest(true),
         CommandScope::Directory,
     ),
-    spec(
+    export(
         "Export Terminal Selection as Text…",
         Command::TerminalExport(false),
         CommandScope::Terminal,
     ),
-    spec(
+    export(
         "Export Terminal Selection as Markdown…",
         Command::TerminalExport(true),
         CommandScope::Terminal,
@@ -2421,7 +2421,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         model3d(Model3dCommand::ToggleSourceSplit),
         CommandScope::Viewer(ViewerKind::Model3d),
     ),
-    spec(
+    export(
         "Export Snapshot as PNG",
         model3d(Model3dCommand::ExportSnapshotPng),
         CommandScope::Viewer(ViewerKind::Model3d),
@@ -3949,18 +3949,6 @@ mod toggle_hidden_files_tests {
                 ]
             ]
             .concat()
-        );
-        let folder = Tab {
-            resource: Resource::Directory("/tmp".into()),
-            pinned: false,
-            preview: false,
-        };
-        assert!(
-            export_rows(|command| {
-                command_applies(Some(&folder), None, None, None, false, &[], command)
-            })
-            .is_empty(),
-            "nothing marked applies to a directory yet"
         );
         assert!(export_rows(|_| false).is_empty());
         // Saves, copies and in-place transforms are never listed.

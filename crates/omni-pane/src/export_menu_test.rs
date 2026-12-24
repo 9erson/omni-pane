@@ -446,3 +446,55 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
     open(&window, &workspace, dir.join("huge.txt"), cx);
     assert!(export_labels(&window, &workspace, cx).is_empty());
 }
+
+#[gpui::test]
+fn directory_terminal_and_model_rows_follow_their_state(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, workspace, dir) = setup(cx);
+    std::fs::write(dir.join("tri.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    std::fs::write(dir.join("broken.obj"), "f 1 2 3\n").unwrap();
+
+    open(&window, &workspace, dir.clone(), cx);
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        [
+            "Export Folder Listing as CSV…",
+            "Export Folder Listing as JSON…",
+        ]
+    );
+    assert!(inspector_labels(&workspace, cx).is_empty());
+
+    open(&window, &workspace, dir.join("broken.obj"), cx);
+    assert!(export_labels(&window, &workspace, cx).is_empty());
+    open(&window, &workspace, dir.join("tri.obj"), cx);
+    wait_for(cx, "the model frame", |cx| {
+        export_labels(&window, &workspace, cx) == ["Export Snapshot as PNG"]
+    });
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run(Command::Terminal, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(export_labels(&window, &workspace, cx).is_empty());
+    let terminal = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        ws.views[&ws.state.current()]
+            .as_terminal()
+            .expect("terminal tab")
+            .clone()
+    });
+    terminal.update(cx, |terminal, _| terminal.write_for_test("echo omni\n"));
+    wait_for(cx, "selected output", |cx| {
+        terminal.update(cx, |terminal, cx| terminal.select_all_for_test(cx));
+        !export_labels(&window, &workspace, cx).is_empty()
+    });
+    assert_eq!(
+        export_labels(&window, &workspace, cx),
+        [
+            "Export Terminal Selection as Text…",
+            "Export Terminal Selection as Markdown…",
+        ]
+    );
+}
