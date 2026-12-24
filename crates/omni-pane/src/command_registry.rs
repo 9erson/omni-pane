@@ -740,8 +740,13 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Resize…",
+        "Adjust Size…",
         img(ImageViewCommand::OpenResize),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Crop Aspect Lock",
+        img(ImageViewCommand::CycleCropAspect),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(

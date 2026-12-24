@@ -327,14 +327,24 @@ fn transport_pauses_and_steps_an_animation_without_persisting(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn resize_dialog_prefills_and_applying_writes_a_sibling(cx: &mut TestAppContext) {
+fn adjust_size_sheet_prefills_and_applying_records_an_undoable_resize(cx: &mut TestAppContext) {
     let h = harness(cx, "resize", "a.png", folder);
-    assert!(h.palette(cx).iter().any(|l| l == "Resize…"));
+    assert!(h.palette(cx).iter().any(|l| l == "Adjust Size…"));
     h.run(cx, ImageViewCommand::OpenResize);
     let view = h.view(cx);
     let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
-    // PNG is lossless, so no quality field.
-    assert_eq!(fields, ("40".into(), "30".into(), None, true));
+    // Prefilled with the current pixels, locked and resampling.
+    assert_eq!(
+        fields,
+        (
+            "40".into(),
+            "30".into(),
+            "px".into(),
+            "72".into(),
+            true,
+            true
+        )
+    );
 
     let source = std::fs::read(h.dir.join("a.png")).unwrap();
     h.run(
@@ -342,28 +352,83 @@ fn resize_dialog_prefills_and_applying_writes_a_sibling(cx: &mut TestAppContext)
         ImageViewCommand::ResizeTo {
             width: 12,
             height: 9,
-            quality: 75,
+            resample: true,
+            dpi: 72,
         },
     );
-    let written = h.dir.join("a-resized-12x9.png");
-    assert_eq!(image::image_dimensions(&written).unwrap(), (12, 9));
-    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
-    assert!(
-        h.toasts(cx)
-            .iter()
-            .any(|t| t.contains("a-resized-12x9.png"))
+    // The session holds the resize: dirty canvas at the new size, the file
+    // and its neighbors untouched — no sibling clutter.
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((12, 9)));
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
     );
+    assert!(!h.dir.join("a-resized-12x9.png").exists());
+
+    // One Undo restores the original dimensions in a single step.
+    h.run(cx, ImageViewCommand::Undo);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((40, 30)));
+    assert_eq!(std::fs::read(h.dir.join("a.png")).unwrap(), source);
 }
 
 #[gpui::test]
-fn resize_dialog_shows_quality_for_jpeg(cx: &mut TestAppContext) {
-    let h = harness(cx, "resize-jpeg", "a.jpg", |dir| {
-        image::RgbImage::new(16, 8).save(dir.join("a.jpg")).unwrap();
-    });
+fn adjust_size_converts_units_through_dpi_and_commits_resolution_only(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-units", "a.png", folder);
     h.run(cx, ImageViewCommand::OpenResize);
     let view = h.view(cx);
+    // Two unit cycles land on inches: 40 px at 72 dpi is 0.56 in shown.
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.resize_cycle_unit(window, cx);
+                view.resize_cycle_unit(window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
     let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
-    assert_eq!(fields.2.as_deref(), Some("75"));
+    assert_eq!(fields.2, "in");
+    assert_eq!(fields.0, "0.56", "40 px at 72 dpi");
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.resize_type_width(2.0, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // The locked height follows through pixels: 144 px wide is 108 px tall,
+    // i.e. 1.5 in at 72 dpi.
+    let fields = cx.update(|cx| view.read(cx).resize_fields(cx)).unwrap();
+    assert_eq!(fields.0, "2");
+    assert_eq!(fields.1, "1.50");
+
+    // A resolution-only commit keeps the pixels and bakes 144 dpi into the
+    // file on save.
+    h.run(
+        cx,
+        ImageViewCommand::ResizeTo {
+            width: 40,
+            height: 30,
+            resample: false,
+            dpi: 144,
+        },
+    );
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((40, 30)));
+    h.run(cx, ImageViewCommand::SaveEdits);
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    let bytes = std::fs::read(h.dir.join("a.png")).unwrap();
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"pHYs")
+        .expect("the saved PNG carries a pHYs chunk");
+    let meters = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+    assert_eq!(meters, 5669, "144 dpi ≈ 5669 px/m");
 }
 
 #[gpui::test]
@@ -497,17 +562,65 @@ fn crop_drag_maps_through_zoom_and_view_and_applies(cx: &mut TestAppContext) {
     h.run(cx, ImageViewCommand::ZoomActual);
     h.run(cx, ImageViewCommand::Crop);
     let view = h.view(cx);
-    // Displayed 30x40: the top-left 10x20 of the turned view is a 20x10
-    // rectangle at the bottom-left of the 40x30 file.
-    h.drag(cx, (0.0, 0.0), (10.0, 20.0));
+    // Entering crop selects the whole turned image: 30x40 on a 40x30 file.
+    let full = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
+    assert_eq!((full.x, full.y, full.width, full.height), (0, 0, 30, 40));
+
+    // Dragging the bottom-right handle in to (10, 20) keeps the opposite
+    // corner anchored: the displayed top-left 10x20 rectangle.
+    h.drag(cx, (30.0, 40.0), (10.0, 20.0));
     let rect = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
-    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 20, 20, 10));
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 10, 20));
 
     h.keys(cx, "enter");
     assert!(!cx.update(|cx| view.read(cx).cropping()));
-    let written = h.dir.join("a-cropped.png");
-    assert_eq!(image::image_dimensions(&written).unwrap(), (20, 10));
-    assert!(h.toasts(cx).iter().any(|t| t.contains("a-cropped.png")));
+    // The crop is an undoable session step: the canvas is 10x20 while the
+    // file keeps its pixels and no sibling is written.
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((10, 20)));
+    assert_eq!(
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
+    );
+    assert!(!h.dir.join("a-cropped.png").exists());
+
+    // Undo drops the crop in one step, back to the turned view. The test's
+    // setup rotation is still an unsaved edit, so the session stays dirty.
+    h.run(cx, ImageViewCommand::Undo);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((30, 40)));
+    h.run(cx, ImageViewCommand::Redo);
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((10, 20)));
+}
+
+#[gpui::test]
+fn crop_aspect_lock_holds_the_original_ratio(cx: &mut TestAppContext) {
+    let h = harness(cx, "crop-aspect", "a.png", |dir| {
+        png(&dir.join("a.png"), 80, 60);
+    });
+    h.run(cx, ImageViewCommand::Crop);
+    let view = h.view(cx);
+    assert_eq!(cx.update(|cx| view.read(cx).crop_aspect_label()), "Free");
+
+    h.run(cx, ImageViewCommand::CycleCropAspect);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).crop_aspect_label()),
+        "Original"
+    );
+
+    // Pulling the bottom-right handle straight up snaps to the 80:60 ratio:
+    // the pointer at (80, 40) is 40 px tall from the anchored corner, so the
+    // width clamps to 53.
+    h.drag(cx, (80.0, 60.0), (80.0, 40.0));
+    let rect = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 53, 40));
+
+    // Back to freeform in the same crop session: the handle goes where the
+    // pointer went.
+    h.run(cx, ImageViewCommand::CycleCropAspect);
+    assert_eq!(cx.update(|cx| view.read(cx).crop_aspect_label()), "Free");
+    h.drag(cx, (53.0, 40.0), (60.0, 40.0));
+    let rect = cx.update(|cx| view.read(cx).crop_selection()).unwrap();
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 60, 40));
 }
 
 #[gpui::test]
@@ -517,31 +630,44 @@ fn escape_cancels_crop_without_writing(cx: &mut TestAppContext) {
     let before = entries();
     h.run(cx, ImageViewCommand::Crop);
     h.drag(cx, (0.0, 0.0), (10.0, 10.0));
-    h.keys(cx, "escape");
     let view = h.view(cx);
+    assert!(
+        !cx.update(|cx| view.read(cx).is_dirty()),
+        "a drag alone never dirties"
+    );
+    h.keys(cx, "escape");
     assert!(!cx.update(|cx| view.read(cx).cropping()));
     h.keys(cx, "enter");
     assert_eq!(entries(), before);
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
 }
 
 #[gpui::test]
-fn crop_past_the_pixel_cap_is_refused(cx: &mut TestAppContext) {
-    let h = harness(cx, "crop-cap", "big.png", |dir| {
+fn resize_past_the_pixel_cap_is_refused(cx: &mut TestAppContext) {
+    let h = harness(cx, "resize-cap", "big.png", |dir| {
         image::GrayImage::new(10_000, 5_001)
             .save(dir.join("big.png"))
             .unwrap();
     });
+    let view = h.view(cx);
     h.run(
         cx,
-        ImageViewCommand::ApplyCrop {
-            x: 0,
-            y: 0,
-            width: 10,
-            height: 10,
+        ImageViewCommand::ResizeTo {
+            width: 20_000,
+            height: 20_000,
+            resample: true,
+            dpi: 72,
         },
     );
-    assert!(h.toasts(cx).iter().any(|t| t.contains("50-megapixel")));
-    assert!(!h.dir.join("big-cropped.png").exists());
+    assert!(
+        cx.update(|cx| view.read(cx).edit_notice_text())
+            .is_some_and(|notice| notice.contains("50-megapixel"))
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(
+        cx.update(|cx| view.read(cx).shown_size()),
+        Some((10_000, 5_001))
+    );
 }
 
 fn seconds(cx: &mut TestAppContext, seconds: u64) {
@@ -713,9 +839,14 @@ fn resize_dialog_opened_from_the_palette_takes_typing(cx: &mut TestAppContext) {
     // The aspect lock follows the typed width.
     assert_eq!((fields.0.as_str(), fields.1.as_str()), ("20", "15"));
     h.keys(cx, "enter");
+    // Apply is an undoable session step now: the canvas resizes, the file
+    // and its neighbors stay untouched.
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    assert_eq!(cx.update(|cx| view.read(cx).shown_size()), Some((20, 15)));
+    assert!(!h.dir.join("a-resized-20x15.png").exists());
     assert_eq!(
-        image::image_dimensions(h.dir.join("a-resized-20x15.png")).unwrap(),
-        (20, 15)
+        image::image_dimensions(h.dir.join("a.png")).unwrap(),
+        (40, 30)
     );
 }
 

@@ -4,9 +4,11 @@
 //! the file in place or must direct the user to a copy.
 
 use crate::image_view::ViewOrientation;
+use crate::media_transforms::CropRect;
 
-/// One recorded edit step. Every op is a whole-image orientation change;
-/// composing them reuses [`ViewOrientation`]'s tested algebra.
+/// One recorded edit step. Orientation ops are whole-image view changes
+/// composing through [`ViewOrientation`]'s tested algebra; crop and resize
+/// (#448) cut or resample the pixels themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageEditOp {
     RotateCw,
@@ -14,10 +16,24 @@ pub enum ImageEditOp {
     Rotate180,
     FlipHorizontal,
     FlipVertical,
+    /// Cut the pixels inside `rect` (in the image the op lands on).
+    Crop {
+        rect: CropRect,
+    },
+    /// Adjust the image's size. With `resample`, the pixels are resampled to
+    /// `width` x `height`; without it, the pixels stay and only the
+    /// resolution moves to `dpi` (#448).
+    Resize {
+        width: u32,
+        height: u32,
+        resample: bool,
+        dpi: u32,
+    },
 }
 
 impl ImageEditOp {
-    /// The view after this op is applied to `view`.
+    /// The view after this op is applied to `view`. Crops and resizes never
+    /// turn the view.
     pub fn apply_to(self, view: ViewOrientation) -> ViewOrientation {
         match self {
             Self::RotateCw => view.rotated_cw(),
@@ -25,6 +41,63 @@ impl ImageEditOp {
             Self::Rotate180 => view.rotated_cw().rotated_cw(),
             Self::FlipHorizontal => view.flipped_horizontal(),
             Self::FlipVertical => view.flipped_vertical(),
+            Self::Crop { .. } | Self::Resize { .. } => view,
+        }
+    }
+
+    /// The pixel dimensions after this op lands on a `size` image.
+    pub fn apply_size(self, size: (u32, u32)) -> (u32, u32) {
+        match self {
+            Self::Crop { rect } => {
+                let rect = clamp_crop(rect, size);
+                (rect.width.max(1), rect.height.max(1))
+            }
+            Self::Resize {
+                width,
+                height,
+                resample,
+                ..
+            } => {
+                if resample {
+                    (width.max(1), height.max(1))
+                } else {
+                    size
+                }
+            }
+            _ => self.apply_to(ViewOrientation::default()).display_size(size),
+        }
+    }
+
+    /// Whether recording this op would change nothing: a full-image crop,
+    /// a resample to the pixels it already has, or a resolution change to
+    /// the one already carried.
+    pub fn is_noop(self, size: (u32, u32), dpi: u32) -> bool {
+        match self {
+            Self::Crop { rect } => {
+                clamp_crop(rect, size)
+                    == clamp_crop(
+                        CropRect {
+                            x: 0,
+                            y: 0,
+                            width: size.0,
+                            height: size.1,
+                        },
+                        size,
+                    )
+            }
+            Self::Resize {
+                width,
+                height,
+                resample,
+                dpi: new_dpi,
+            } => {
+                if resample {
+                    (width.max(1), height.max(1)) == size
+                } else {
+                    new_dpi.max(1) == dpi.max(1)
+                }
+            }
+            _ => false,
         }
     }
 
@@ -36,6 +109,9 @@ impl ImageEditOp {
             Self::Rotate180 => "Rotate 180°",
             Self::FlipHorizontal => "Flip Horizontal",
             Self::FlipVertical => "Flip Vertical",
+            Self::Crop { .. } => "Crop",
+            Self::Resize { resample, .. } if resample => "Adjust Size",
+            Self::Resize { .. } => "Set Resolution",
         }
     }
 }
@@ -65,6 +141,11 @@ impl ImageEdits {
             done: Vec::new(),
             undone: Vec::new(),
         }
+    }
+
+    /// The on-disk baseline orientation the recorded ops compose over.
+    pub fn base_view(&self) -> ViewOrientation {
+        self.base
     }
 
     /// The orientation the canvas shows right now.
@@ -121,6 +202,86 @@ impl ImageEdits {
     pub fn revert(&mut self) {
         self.done.clear();
         self.undone.clear();
+    }
+
+    /// The pixel dimensions the canvas shows for a `base`-sized file: every
+    /// recorded op's geometry folded over the source size.
+    pub fn display_size(&self, base: (u32, u32)) -> (u32, u32) {
+        self.done
+            .iter()
+            .fold(self.base.display_size(base), |size, op| op.apply_size(size))
+    }
+
+    /// Fold the baseline turn and every recorded op over the file's decoded
+    /// pixels. `scale` maps full-resolution geometry onto a downscaled
+    /// display raster (< 1.0), so crops and resizes land in the right place;
+    /// pass 1.0 for the file's own pixels.
+    pub fn apply_to_pixels(&self, base: image::RgbaImage, scale: f64) -> image::RgbaImage {
+        let mut pixels = self.base.apply(base);
+        for op in &self.done {
+            pixels = match *op {
+                ImageEditOp::RotateCw
+                | ImageEditOp::RotateCcw
+                | ImageEditOp::Rotate180
+                | ImageEditOp::FlipHorizontal
+                | ImageEditOp::FlipVertical => {
+                    op.apply_to(ViewOrientation::default()).apply(pixels)
+                }
+                ImageEditOp::Crop { rect } => {
+                    let scaled = CropRect {
+                        x: (f64::from(rect.x) * scale).round() as u32,
+                        y: (f64::from(rect.y) * scale).round() as u32,
+                        width: ((f64::from(rect.width) * scale).round() as u32).max(1),
+                        height: ((f64::from(rect.height) * scale).round() as u32).max(1),
+                    };
+                    let scaled = clamp_crop(scaled, pixels.dimensions());
+                    image::imageops::crop_imm(
+                        &pixels,
+                        scaled.x,
+                        scaled.y,
+                        scaled.width,
+                        scaled.height,
+                    )
+                    .to_image()
+                }
+                ImageEditOp::Resize {
+                    width,
+                    height,
+                    resample,
+                    ..
+                } => {
+                    if resample {
+                        let (w, h) = (
+                            ((f64::from(width) * scale).round() as u32).max(1),
+                            ((f64::from(height) * scale).round() as u32).max(1),
+                        );
+                        crate::media_transforms::resize_rgba(pixels, w, h)
+                    } else {
+                        pixels
+                    }
+                }
+            };
+        }
+        pixels
+    }
+
+    /// The resolution override the session records, if any: the dpi of the
+    /// most recent non-resampling size change.
+    pub fn dpi_override(&self) -> Option<u32> {
+        self.done.iter().rev().find_map(|op| match op {
+            ImageEditOp::Resize {
+                dpi,
+                resample: false,
+                ..
+            } => Some((*dpi).max(1)),
+            _ => None,
+        })
+    }
+
+    /// Whether the canvas shows the file's own pixels exactly: no baseline
+    /// turn and no recorded ops.
+    pub fn is_untouched(&self) -> bool {
+        self.base.is_identity() && self.done.is_empty()
     }
 }
 
@@ -214,6 +375,618 @@ pub fn png_is_animated(bytes: &[u8]) -> bool {
         pos = pos.saturating_add(12 + length); // header + data + CRC
     }
     false
+}
+
+/// Which part of the crop rectangle a mouse press grabbed (#448): the four
+/// corners, the four edge midpoints, or the interior (a move of the whole
+/// rectangle). A press outside the rectangle draws a fresh one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    Move,
+}
+
+/// The crop rectangle's aspect constraint: freeform, or locked to a
+/// width/height ratio (the original image's, per #448).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CropAspect {
+    Free,
+    /// Locked to this width-over-height ratio.
+    Ratio(f64),
+}
+
+impl CropAspect {
+    /// The ratio constraint as a plain number, if any.
+    pub fn ratio(self) -> Option<f64> {
+        match self {
+            Self::Free => None,
+            Self::Ratio(ratio) if ratio > 0.0 => Some(ratio),
+            Self::Ratio(_) => None,
+        }
+    }
+
+    /// The label the crop toolbar's aspect button shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Ratio(_) => "Original",
+        }
+    }
+
+    /// Cycling the single aspect button: free ↔ original ratio.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Free => Self::Ratio(1.0),
+            Self::Ratio(_) => Self::Free,
+        }
+    }
+}
+
+/// `rect` clamped inside a `bounds` image, never larger than it.
+pub fn clamp_crop(mut rect: CropRect, bounds: (u32, u32)) -> CropRect {
+    rect.x = rect.x.min(bounds.0);
+    rect.y = rect.y.min(bounds.1);
+    rect.width = rect.width.min(bounds.0.saturating_sub(rect.x));
+    rect.height = rect.height.min(bounds.1.saturating_sub(rect.y));
+    rect
+}
+
+/// The handle at window point `at`, within `tolerance` image pixels.
+/// Corners win over edges, edges over the interior.
+pub fn hit_test_crop_handle(rect: CropRect, at: (f64, f64), tolerance: f64) -> Option<CropHandle> {
+    let tol = tolerance.max(0.0);
+    let near = |a: f64, b: f64| (a - b).abs() <= tol;
+    let right = f64::from(rect.x + rect.width);
+    let bottom = f64::from(rect.y + rect.height);
+    let corners = [
+        (f64::from(rect.x), f64::from(rect.y), CropHandle::TopLeft),
+        (right, f64::from(rect.y), CropHandle::TopRight),
+        (right, bottom, CropHandle::BottomRight),
+        (f64::from(rect.x), bottom, CropHandle::BottomLeft),
+    ];
+    if corners
+        .iter()
+        .any(|(cx, cy, _)| near(at.0, *cx) && near(at.1, *cy))
+    {
+        return corners
+            .into_iter()
+            .find(|(cx, cy, _)| near(at.0, *cx) && near(at.1, *cy))
+            .map(|(_, _, handle)| handle);
+    }
+    let within = |low: f64, high: f64, v: f64| v >= low - tol && v <= high + tol;
+    if near(at.0, f64::from(rect.x)) && within(f64::from(rect.y), bottom, at.1) {
+        return Some(CropHandle::Left);
+    }
+    if near(at.0, right) && within(f64::from(rect.y), bottom, at.1) {
+        return Some(CropHandle::Right);
+    }
+    if near(at.1, f64::from(rect.y)) && within(f64::from(rect.x), right, at.0) {
+        return Some(CropHandle::Top);
+    }
+    if near(at.1, bottom) && within(f64::from(rect.x), right, at.0) {
+        return Some(CropHandle::Bottom);
+    }
+    (at.0 >= f64::from(rect.x) && at.0 <= right && at.1 >= f64::from(rect.y) && at.1 <= bottom)
+        .then_some(CropHandle::Move)
+}
+
+/// The point `to` clamped into a `bounds` image.
+fn clamped_point(to: (f64, f64), bounds: (u32, u32)) -> (f64, f64) {
+    (
+        to.0.clamp(0.0, f64::from(bounds.0)),
+        to.1.clamp(0.0, f64::from(bounds.1)),
+    )
+}
+
+/// The rectangle between a fixed `anchor` and `to`, aspect-locked to
+/// `ratio` (width over height) when given, clamped to `bounds`.
+fn anchored_rect(
+    anchor: (f64, f64),
+    to: (f64, f64),
+    ratio: Option<f64>,
+    bounds: (u32, u32),
+) -> Option<CropRect> {
+    let (x, y) = clamped_point(to, bounds);
+    let (dx, dy) = (x - anchor.0, y - anchor.1);
+    let (sx, sy) = (
+        if dx < 0.0 { -1.0 } else { 1.0 },
+        if dy < 0.0 { -1.0 } else { 1.0 },
+    );
+    let avail_w = (if sx > 0.0 {
+        f64::from(bounds.0) - anchor.0
+    } else {
+        anchor.0
+    })
+    .max(1.0);
+    let avail_h = (if sy > 0.0 {
+        f64::from(bounds.1) - anchor.1
+    } else {
+        anchor.1
+    })
+    .max(1.0);
+    let (mut w, mut h) = (dx.abs(), dy.abs());
+    if let Some(ratio) = ratio {
+        // Snap inside the pointer's box: the shorter pull wins, then the
+        // available box clamps whichever axis overshoots, keeping the ratio.
+        w = w.min(h * ratio);
+        h = w / ratio;
+        if w > avail_w {
+            w = avail_w;
+            h = w / ratio;
+        }
+        if h > avail_h {
+            h = avail_h;
+            w = h * ratio;
+        }
+    }
+    let (w, h) = (w.min(avail_w), h.min(avail_h));
+    let rect = CropRect {
+        x: anchor.0.min(anchor.0 + sx * w).round() as u32,
+        y: anchor.1.min(anchor.1 + sy * h).round() as u32,
+        width: w.round() as u32,
+        height: h.round() as u32,
+    };
+    (rect.width > 0 && rect.height > 0).then_some(clamp_crop(rect, bounds))
+}
+
+/// A fresh rectangle drawn between two drag corners over the canvas,
+/// aspect-locked when `aspect` says so. `None` when it covers no pixel.
+pub fn drag_new_crop(
+    anchor: (f64, f64),
+    corner: (f64, f64),
+    aspect: CropAspect,
+    bounds: (u32, u32),
+) -> Option<CropRect> {
+    anchored_rect(anchor, corner, aspect.ratio(), bounds)
+}
+
+/// Drag `handle` of `rect` so the moving corner/edge lands on `to`, keeping
+/// the opposite side anchored and honoring `aspect` (width over height).
+/// Edge drags with a locked ratio re-center the perpendicular axis.
+pub fn drag_crop_handle(
+    rect: CropRect,
+    handle: CropHandle,
+    to: (f64, f64),
+    aspect: CropAspect,
+    bounds: (u32, u32),
+) -> Option<CropRect> {
+    let right = f64::from(rect.x + rect.width);
+    let bottom = f64::from(rect.y + rect.height);
+    match handle {
+        CropHandle::Move => None, // moves go through `translate_crop`
+        CropHandle::TopLeft => anchored_rect((right, bottom), to, aspect.ratio(), bounds),
+        CropHandle::TopRight => {
+            anchored_rect((f64::from(rect.x), bottom), to, aspect.ratio(), bounds)
+        }
+        CropHandle::BottomRight => anchored_rect(
+            (f64::from(rect.x), f64::from(rect.y)),
+            to,
+            aspect.ratio(),
+            bounds,
+        ),
+        CropHandle::BottomLeft => {
+            anchored_rect((right, f64::from(rect.y)), to, aspect.ratio(), bounds)
+        }
+        CropHandle::Left | CropHandle::Right => {
+            let edge_x = if handle == CropHandle::Left {
+                right
+            } else {
+                f64::from(rect.x)
+            };
+            let (x, _) = clamped_point(to, bounds);
+            let width = (edge_x - x).abs().round().max(1.0).min(f64::from(bounds.0));
+            let x = width.min(edge_x);
+            let height = f64::from(rect.height);
+            match aspect.ratio() {
+                None => Some(clamp_crop(
+                    CropRect {
+                        x: x.round() as u32,
+                        y: rect.y,
+                        width: width.round() as u32,
+                        height: rect.height,
+                    },
+                    bounds,
+                )),
+                Some(ratio) => {
+                    // The dragged edge sets the width; the height follows the
+                    // ratio around the rectangle's vertical center.
+                    let new_h = (width / ratio).round().max(1.0).min(f64::from(bounds.1));
+                    let center = f64::from(rect.y) + height / 2.0;
+                    let y = (center - new_h / 2.0)
+                        .clamp(0.0, f64::from(bounds.1) - new_h)
+                        .round() as u32;
+                    Some(clamp_crop(
+                        CropRect {
+                            x: x.round() as u32,
+                            y,
+                            width: width.round() as u32,
+                            height: new_h as u32,
+                        },
+                        bounds,
+                    ))
+                }
+            }
+        }
+        CropHandle::Top | CropHandle::Bottom => {
+            let edge_y = if handle == CropHandle::Top {
+                bottom
+            } else {
+                f64::from(rect.y)
+            };
+            let (_, y) = clamped_point(to, bounds);
+            let height = (edge_y - y).abs().round().max(1.0).min(f64::from(bounds.1));
+            let y = height.min(edge_y);
+            let width = f64::from(rect.width);
+            match aspect.ratio() {
+                None => Some(clamp_crop(
+                    CropRect {
+                        x: rect.x,
+                        y: y.round() as u32,
+                        width: rect.width,
+                        height: height.round() as u32,
+                    },
+                    bounds,
+                )),
+                Some(ratio) => {
+                    let new_w = (height * ratio).round().max(1.0).min(f64::from(bounds.0));
+                    let center = f64::from(rect.x) + width / 2.0;
+                    let x = (center - new_w / 2.0)
+                        .clamp(0.0, f64::from(bounds.0) - new_w)
+                        .round() as u32;
+                    Some(clamp_crop(
+                        CropRect {
+                            x,
+                            y: y.round() as u32,
+                            width: new_w as u32,
+                            height: height.round() as u32,
+                        },
+                        bounds,
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Translate `rect` by the drag from `from` to `to`, clamped to `bounds`.
+pub fn translate_crop(
+    rect: CropRect,
+    from: (f64, f64),
+    to: (f64, f64),
+    bounds: (u32, u32),
+) -> CropRect {
+    let max_x = bounds.0.saturating_sub(rect.width);
+    let max_y = bounds.1.saturating_sub(rect.height);
+    let x = (f64::from(rect.x) + (to.0 - from.0).round()).clamp(0.0, f64::from(max_x)) as u32;
+    let y = (f64::from(rect.y) + (to.1 - from.1).round()).clamp(0.0, f64::from(max_y)) as u32;
+    CropRect { x, y, ..rect }
+}
+
+/// Resolution assumed when a source carries none.
+pub const DEFAULT_IMAGE_DPI: u32 = 72;
+
+/// The unit a dimension field is expressed in (#448).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSizeUnit {
+    Pixels,
+    Percent,
+    Inches,
+    Centimeters,
+    Millimeters,
+    Points,
+}
+
+impl ImageSizeUnit {
+    /// The compact label the unit button shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pixels => "px",
+            Self::Percent => "%",
+            Self::Inches => "in",
+            Self::Centimeters => "cm",
+            Self::Millimeters => "mm",
+            Self::Points => "pt",
+        }
+    }
+
+    /// The next unit the single cycle button walks to.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Pixels => Self::Percent,
+            Self::Percent => Self::Inches,
+            Self::Inches => Self::Centimeters,
+            Self::Centimeters => Self::Millimeters,
+            Self::Millimeters => Self::Points,
+            Self::Points => Self::Pixels,
+        }
+    }
+}
+
+/// `value` in `unit` along an axis whose full extent is `base` pixels,
+/// converted through `dpi`.
+pub fn unit_to_pixels(value: f64, unit: ImageSizeUnit, dpi: u32, base: u32) -> f64 {
+    let dpi = f64::from(dpi.max(1));
+    match unit {
+        ImageSizeUnit::Pixels => value,
+        ImageSizeUnit::Percent => value * f64::from(base) / 100.0,
+        ImageSizeUnit::Inches => value * dpi,
+        ImageSizeUnit::Centimeters => value * dpi / 2.54,
+        ImageSizeUnit::Millimeters => value * dpi / 25.4,
+        ImageSizeUnit::Points => value * dpi / 72.0,
+    }
+}
+
+/// The inverse of [`unit_to_pixels`]: `pixels` shown in `unit`.
+pub fn pixels_to_unit(pixels: u32, unit: ImageSizeUnit, dpi: u32, base: u32) -> f64 {
+    let dpi = f64::from(dpi.max(1));
+    match unit {
+        ImageSizeUnit::Pixels => f64::from(pixels),
+        ImageSizeUnit::Percent => f64::from(pixels) * 100.0 / f64::from(base.max(1)),
+        ImageSizeUnit::Inches => f64::from(pixels) / dpi,
+        ImageSizeUnit::Centimeters => f64::from(pixels) / dpi * 2.54,
+        ImageSizeUnit::Millimeters => f64::from(pixels) / dpi * 25.4,
+        ImageSizeUnit::Points => f64::from(pixels) / dpi * 72.0,
+    }
+}
+
+/// What committing the Adjust Size sheet would produce (#448).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeOutcome {
+    /// Target pixel dimensions: the current ones when resampling is off.
+    pub width: u32,
+    pub height: u32,
+    /// The resolution the output carries.
+    pub dpi: u32,
+    pub resample: bool,
+}
+
+/// The Adjust Size sheet's pure state (#448): two dimension fields in a
+/// chosen unit, the resolution, proportional lock and the Resample toggle.
+/// With resampling on, the fields are pixel targets; with it off, they are
+/// physical sizes and committing changes only the resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdjustSize {
+    width: f64,
+    height: f64,
+    unit: ImageSizeUnit,
+    dpi: u32,
+    locked: bool,
+    resample: bool,
+    base: (u32, u32),
+    base_dpi: u32,
+}
+
+impl AdjustSize {
+    /// A sheet over an image of `base` pixels at `base_dpi`, prefilled with
+    /// the current dimensions in pixels.
+    pub fn new(base: (u32, u32), base_dpi: u32) -> Self {
+        Self {
+            width: f64::from(base.0),
+            height: f64::from(base.1),
+            unit: ImageSizeUnit::Pixels,
+            dpi: base_dpi.max(1),
+            locked: true,
+            resample: true,
+            base,
+            base_dpi: base_dpi.max(1),
+        }
+    }
+
+    pub fn unit(&self) -> ImageSizeUnit {
+        self.unit
+    }
+
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn resample(&self) -> bool {
+        self.resample
+    }
+
+    /// The fields as typed: `(width, height)` in the chosen unit.
+    pub fn fields(&self) -> (f64, f64) {
+        (self.width, self.height)
+    }
+
+    /// Switch the unit, converting the typed fields along.
+    pub fn set_unit(&mut self, unit: ImageSizeUnit) {
+        let convert = |value: f64, base: u32| {
+            let pixels = unit_to_pixels(value, self.unit, self.dpi, base);
+            pixels_to_unit(pixels.round() as u32, unit, self.dpi, base)
+        };
+        self.width = convert(self.width, self.base.0);
+        self.height = convert(self.height, self.base.1);
+        self.unit = unit;
+    }
+
+    pub fn set_dpi(&mut self, dpi: u32) {
+        let old = self.dpi;
+        self.dpi = dpi.max(1);
+        if self.dpi != old {
+            // Physical field values keep their printed size: re-derive them
+            // from the pixel base at the new resolution.
+            if self.unit != ImageSizeUnit::Pixels && self.unit != ImageSizeUnit::Percent {
+                self.set_unit(self.unit);
+            }
+        }
+    }
+
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+    }
+
+    pub fn set_resample(&mut self, resample: bool) {
+        self.resample = resample;
+        if !resample {
+            // The fields become the current physical size.
+            self.set_unit(self.unit);
+        }
+    }
+
+    /// The other dimension that keeps the base aspect when one edited
+    /// dimension becomes `pixels` wide/tall.
+    fn follow(&self, pixels: u32, edited_width: bool) -> u32 {
+        let (from, to) = if edited_width {
+            (self.base.0, self.base.1)
+        } else {
+            (self.base.1, self.base.0)
+        };
+        let scaled = f64::from(pixels) * f64::from(to) / f64::from(from.max(1));
+        scaled.round().clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+
+    /// Type into the width field; with the lock on, the height follows in
+    /// the sheet's current unit.
+    pub fn set_width(&mut self, value: f64) {
+        self.width = value;
+        if self.locked {
+            let pixels = unit_to_pixels(value, self.unit, self.dpi, self.base.0);
+            let other = self.follow(pixels.round().max(1.0) as u32, true);
+            self.height = pixels_to_unit(other, self.unit, self.dpi, self.base.1);
+        }
+    }
+
+    /// Type into the height field; with the lock on, the width follows.
+    pub fn set_height(&mut self, value: f64) {
+        self.height = value;
+        if self.locked {
+            let pixels = unit_to_pixels(value, self.unit, self.dpi, self.base.1);
+            let other = self.follow(pixels.round().max(1.0) as u32, false);
+            self.width = pixels_to_unit(other, self.unit, self.dpi, self.base.0);
+        }
+    }
+
+    /// What Apply would commit: pixel dimensions plus the resolution.
+    /// Resampling off requires a physical unit, since only that says how
+    /// big the print is; pixel units cannot move the DPI.
+    pub fn outcome(&self) -> Result<SizeOutcome, &'static str> {
+        if !(self.width.is_finite() && self.height.is_finite())
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return Err("Enter sizes greater than zero");
+        }
+        if self.resample {
+            let width = unit_to_pixels(self.width, self.unit, self.dpi, self.base.0)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32;
+            let height = unit_to_pixels(self.height, self.unit, self.dpi, self.base.1)
+                .round()
+                .clamp(1.0, f64::from(u32::MAX)) as u32;
+            Ok(SizeOutcome {
+                width,
+                height,
+                dpi: self.dpi,
+                resample: true,
+            })
+        } else {
+            let inches = match self.unit {
+                ImageSizeUnit::Inches => self.width,
+                ImageSizeUnit::Centimeters => self.width / 2.54,
+                ImageSizeUnit::Millimeters => self.width / 25.4,
+                ImageSizeUnit::Points => self.width / 72.0,
+                ImageSizeUnit::Pixels | ImageSizeUnit::Percent => {
+                    return Err(
+                        "Resample off keeps the pixels: type a physical size (in, cm, mm, pt)",
+                    );
+                }
+            };
+            if inches <= 0.0 {
+                return Err("Enter sizes greater than zero");
+            }
+            Ok(SizeOutcome {
+                width: self.base.0,
+                height: self.base.1,
+                dpi: (f64::from(self.base.0) / inches).round().max(1.0) as u32,
+                resample: false,
+            })
+        }
+    }
+
+    /// The current dimensions shown in the sheet's unit — what the fields
+    /// are refilled with when the user reopens or resets.
+    pub fn base_fields(&self) -> (f64, f64) {
+        (
+            pixels_to_unit(self.base.0, self.unit, self.dpi, self.base.0),
+            pixels_to_unit(self.base.1, self.unit, self.dpi, self.base.1),
+        )
+    }
+}
+
+/// Whether a source labeled `format_label` can carry a resolution in its
+/// bytes: only the formats whose encoders this build drives expose DPI
+/// metadata (PNG's pHYs chunk, JPEG's JFIF density).
+pub fn resolution_writable(format_label: &str) -> bool {
+    matches!(format_label, "PNG" | "JPEG")
+}
+
+/// Rewrite PNG `bytes` so the `pHYs` chunk carries `dpi` (pixels per inch,
+/// stored as pixels per meter). The chunk is inserted after IHDR, or
+/// replaced in place when present. `None` when the bytes are not a PNG or
+/// lack an IHDR.
+pub fn png_set_dpi(bytes: &[u8], dpi: u32) -> Option<Vec<u8>> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if !bytes.starts_with(&SIGNATURE) || bytes.len() < 33 {
+        return None;
+    }
+    let meters = ((f64::from(dpi) / 0.0254).round() as u32).max(1);
+    let mut data = Vec::with_capacity(9);
+    data.extend_from_slice(&meters.to_be_bytes());
+    data.extend_from_slice(&meters.to_be_bytes());
+    data.push(1); // unit: meter
+    let mut phys = 9u32.to_be_bytes().to_vec(); // length: 9 data bytes
+    phys.extend_from_slice(b"pHYs");
+    phys.extend_from_slice(&data);
+    phys.extend_from_slice(&crc32fast::hash(&data).to_be_bytes());
+    let ihdr_end = 8 + 12 + 13; // signature + IHDR chunk
+    let mut out = Vec::with_capacity(bytes.len() + phys.len());
+    out.extend_from_slice(&bytes[..ihdr_end]);
+    out.extend_from_slice(&phys);
+    // Copy every following chunk, dropping any pHYs already present so a
+    // second resolution never stacks behind the inserted one.
+    let mut pos = ihdr_end;
+    while pos + 8 <= bytes.len() {
+        let length =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let chunk_end = (pos + 12 + length).min(bytes.len());
+        if &bytes[pos + 4..pos + 8] != b"pHYs" {
+            out.extend_from_slice(&bytes[pos..chunk_end]);
+        }
+        pos = chunk_end;
+    }
+    out.extend_from_slice(&bytes[pos.min(bytes.len())..]);
+    Some(out)
+}
+
+/// Rewrite JPEG `bytes` so the JFIF APP0 header carries `dpi` as its
+/// density. `None` when the bytes carry no recognizable JFIF APP0.
+pub fn jpeg_set_dpi(bytes: &[u8], dpi: u32) -> Option<Vec<u8>> {
+    // SOI, then APP0: FF E0, length 16, "JFIF\0", version, units, xd, yd.
+    if bytes.len() < 21 || bytes[0..2] != [0xFF, 0xD8] || bytes[2..4] != [0xFF, 0xE0] {
+        return None;
+    }
+    if &bytes[6..11] != b"JFIF\0" {
+        return None;
+    }
+    let mut out = bytes.to_vec();
+    out[11] = 1; // density units: dots per inch
+    let dpi16 = dpi.clamp(1, u16::MAX as u32) as u16;
+    out[12..14].copy_from_slice(&dpi16.to_be_bytes());
+    out[14..16].copy_from_slice(&dpi16.to_be_bytes());
+    Some(out)
 }
 
 #[cfg(test)]
@@ -373,5 +1146,448 @@ mod tests {
 
         assert!(!png_is_animated(&[]));
         assert!(!png_is_animated(b"GIF89a whatever"));
+    }
+
+    // --- #448: crop geometry ---
+
+    const CANVAS: (u32, u32) = (100, 80);
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+        CropRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn clamping_keeps_the_rectangle_inside_the_image() {
+        let clamped = clamp_crop(rect(60, 70, 100, 100), CANVAS);
+        assert_eq!(clamped, rect(60, 70, 40, 10));
+        assert_eq!(
+            clamp_crop(rect(200, 0, 10, 10), CANVAS),
+            rect(100, 0, 0, 10)
+        );
+    }
+
+    #[test]
+    fn handles_hit_corners_before_edges_before_the_interior() {
+        let r = rect(10, 10, 40, 30);
+        assert_eq!(
+            hit_test_crop_handle(r, (10.0, 10.0), 5.0),
+            Some(CropHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_crop_handle(r, (50.0, 40.0), 5.0),
+            Some(CropHandle::BottomRight)
+        );
+        assert_eq!(
+            hit_test_crop_handle(r, (30.0, 10.0), 5.0),
+            Some(CropHandle::Top),
+            "an edge midpoint away from the corners"
+        );
+        assert_eq!(
+            hit_test_crop_handle(r, (50.0, 25.0), 5.0),
+            Some(CropHandle::Right)
+        );
+        assert_eq!(
+            hit_test_crop_handle(r, (30.0, 25.0), 5.0),
+            Some(CropHandle::Move)
+        );
+        assert_eq!(
+            hit_test_crop_handle(r, (80.0, 70.0), 5.0),
+            None,
+            "far outside"
+        );
+    }
+
+    #[test]
+    fn corner_drags_keep_the_opposite_corner_anchored() {
+        let r = rect(10, 10, 40, 30);
+        let dragged = drag_crop_handle(
+            r,
+            CropHandle::BottomRight,
+            (60.0, 60.0),
+            CropAspect::Free,
+            CANVAS,
+        )
+        .unwrap();
+        assert_eq!(dragged, rect(10, 10, 50, 50));
+        // Dragging past the image edge clamps instead of escaping it.
+        let clamped = drag_crop_handle(
+            r,
+            CropHandle::TopLeft,
+            (-20.0, -20.0),
+            CropAspect::Free,
+            CANVAS,
+        )
+        .unwrap();
+        assert_eq!(clamped, rect(0, 0, 50, 40));
+    }
+
+    #[test]
+    fn aspect_locked_corner_drags_hold_the_ratio() {
+        let r = rect(0, 0, 20, 10);
+        let dragged = drag_crop_handle(
+            r,
+            CropHandle::BottomRight,
+            (80.0, 50.0),
+            CropAspect::Ratio(2.0),
+            CANVAS,
+        )
+        .unwrap();
+        assert_eq!(
+            (dragged.width, dragged.height),
+            (80, 40),
+            "the pointer's taller pull snaps back to the 2:1 ratio"
+        );
+        // Ratio survives when the pull would leave the image: it clamps
+        // while staying 2:1.
+        let clamped = drag_crop_handle(
+            r,
+            CropHandle::BottomRight,
+            (500.0, 500.0),
+            CropAspect::Ratio(2.0),
+            (60, 40),
+        )
+        .unwrap();
+        assert_eq!(clamped.width, clamped.height * 2);
+        assert!(clamped.x + clamped.width <= 60 && clamped.y + clamped.height <= 40);
+    }
+
+    #[test]
+    fn edge_drags_move_one_side_and_lock_the_ratio_through_the_center() {
+        let r = rect(20, 20, 40, 20);
+        let free =
+            drag_crop_handle(r, CropHandle::Right, (80.0, 0.0), CropAspect::Free, CANVAS).unwrap();
+        assert_eq!(free, rect(20, 20, 60, 20), "the top and bottom stay");
+
+        let locked = drag_crop_handle(
+            r,
+            CropHandle::Right,
+            (80.0, 0.0),
+            CropAspect::Ratio(3.0),
+            CANVAS,
+        )
+        .unwrap();
+        assert_eq!((locked.width, locked.height), (60, 20));
+        assert_eq!(
+            locked.y + locked.height / 2,
+            30,
+            "the height re-centers on the old middle"
+        );
+    }
+
+    #[test]
+    fn moving_translates_and_new_drags_draw() {
+        let r = rect(10, 10, 40, 30);
+        assert_eq!(
+            translate_crop(r, (20.0, 20.0), (30.0, 25.0), CANVAS),
+            rect(20, 15, 40, 30)
+        );
+        assert_eq!(
+            translate_crop(r, (20.0, 20.0), (-50.0, -50.0), CANVAS),
+            rect(0, 0, 40, 30),
+            "a big pull pins the rectangle to the corner"
+        );
+        assert_eq!(
+            drag_new_crop((5.0, 5.0), (25.0, 15.0), CropAspect::Free, CANVAS),
+            Some(rect(5, 5, 20, 10))
+        );
+        let locked =
+            drag_new_crop((0.0, 0.0), (40.0, 10.0), CropAspect::Ratio(4.0), CANVAS).unwrap();
+        assert_eq!(locked, rect(0, 0, 40, 10));
+        assert_eq!(
+            drag_new_crop((5.0, 5.0), (5.4, 5.2), CropAspect::Free, CANVAS),
+            None
+        );
+    }
+
+    // --- #448: crop and resize as session ops ---
+
+    fn sample(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(y * w + x) as u8, 0, 0, 255]))
+    }
+
+    #[test]
+    fn crop_and_resize_ops_change_the_shown_dimensions() {
+        let mut edits = ImageEdits::default();
+        assert_eq!(edits.display_size((100, 80)), (100, 80));
+        edits.apply(ImageEditOp::Crop {
+            rect: rect(10, 10, 40, 30),
+        });
+        assert_eq!(edits.display_size((100, 80)), (40, 30));
+        edits.apply(ImageEditOp::Resize {
+            width: 20,
+            height: 15,
+            resample: true,
+            dpi: 72,
+        });
+        assert_eq!(edits.display_size((100, 80)), (20, 15));
+        edits.undo();
+        assert_eq!(
+            edits.display_size((100, 80)),
+            (40, 30),
+            "undo drops one step"
+        );
+        edits.undo();
+        assert_eq!(edits.display_size((100, 80)), (100, 80));
+        edits.redo();
+        assert_eq!(edits.display_size((100, 80)), (40, 30));
+    }
+
+    #[test]
+    fn ops_fold_over_pixels_exactly() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::RotateCw);
+        edits.apply(ImageEditOp::Crop {
+            rect: rect(0, 0, 4, 3),
+        });
+        let folded = edits.apply_to_pixels(sample(6, 4), 1.0);
+        assert_eq!(folded.dimensions(), (4, 3));
+        // The 4x3 top strip of the turned image, checked against a plain
+        // crop of an independently turned copy.
+        let turned = ViewOrientation::default().rotated_cw().apply(sample(6, 4));
+        assert_eq!(
+            folded,
+            image::imageops::crop_imm(&turned, 0, 0, 4, 3).to_image()
+        );
+    }
+
+    #[test]
+    fn resample_off_moves_only_the_resolution() {
+        let mut edits = ImageEdits::default();
+        edits.apply(ImageEditOp::Resize {
+            width: 100,
+            height: 80,
+            resample: false,
+            dpi: 300,
+        });
+        assert_eq!(edits.display_size((100, 80)), (100, 80), "pixels stay");
+        let pixels = sample(6, 4);
+        assert_eq!(edits.apply_to_pixels(pixels.clone(), 1.0), pixels);
+        assert_eq!(edits.dpi_override(), Some(300));
+        assert!(edits.is_dirty());
+
+        edits.apply(ImageEditOp::Resize {
+            width: 3,
+            height: 2,
+            resample: true,
+            dpi: 300,
+        });
+        assert_eq!(
+            edits.dpi_override(),
+            Some(300),
+            "the resolution choice survives a later resample"
+        );
+    }
+
+    #[test]
+    fn noop_edits_are_recognized_before_recording() {
+        let full = rect(0, 0, 100, 80);
+        assert!(ImageEditOp::Crop { rect: full }.is_noop((100, 80), 72));
+        assert!(
+            !ImageEditOp::Crop {
+                rect: rect(0, 0, 50, 80)
+            }
+            .is_noop((100, 80), 72)
+        );
+        assert!(
+            ImageEditOp::Resize {
+                width: 100,
+                height: 80,
+                resample: true,
+                dpi: 72
+            }
+            .is_noop((100, 80), 72)
+        );
+        assert!(
+            ImageEditOp::Resize {
+                width: 100,
+                height: 80,
+                resample: false,
+                dpi: 72
+            }
+            .is_noop((100, 80), 72)
+        );
+        assert!(
+            !ImageEditOp::Resize {
+                width: 100,
+                height: 80,
+                resample: false,
+                dpi: 300
+            }
+            .is_noop((100, 80), 72)
+        );
+        assert!(!ImageEditOp::RotateCw.is_noop((100, 80), 72));
+    }
+
+    #[test]
+    fn untouched_sessions_report_a_plain_view() {
+        let mut edits = ImageEdits::new(ViewOrientation::default().rotated_cw());
+        assert!(
+            !edits.is_untouched(),
+            "the baseline turn already shows edited pixels"
+        );
+        assert!(ImageEdits::default().is_untouched());
+        edits.apply(ImageEditOp::Crop {
+            rect: rect(0, 0, 4, 4),
+        });
+        assert!(!edits.is_untouched());
+        edits.mark_saved();
+        assert!(edits.is_untouched(), "a baked save is the new file");
+    }
+
+    // --- #448: Adjust Size unit/DPI math ---
+
+    #[test]
+    fn every_physical_unit_converts_through_dpi() {
+        // 100 px at 200 dpi is exactly half an inch.
+        let px = |value, unit| unit_to_pixels(value, unit, 200, 100);
+        assert_eq!(px(100.0, ImageSizeUnit::Pixels), 100.0);
+        assert_eq!(px(50.0, ImageSizeUnit::Percent), 50.0);
+        assert_eq!(px(0.5, ImageSizeUnit::Inches), 100.0);
+        assert!((px(1.27, ImageSizeUnit::Centimeters) - 100.0).abs() < 1e-9);
+        assert!((px(12.7, ImageSizeUnit::Millimeters) - 100.0).abs() < 1e-9);
+        assert!((px(36.0, ImageSizeUnit::Points) - 100.0).abs() < 1e-9);
+        // And back again.
+        for unit in [
+            ImageSizeUnit::Pixels,
+            ImageSizeUnit::Percent,
+            ImageSizeUnit::Inches,
+            ImageSizeUnit::Centimeters,
+            ImageSizeUnit::Millimeters,
+            ImageSizeUnit::Points,
+        ] {
+            let round_trip = pixels_to_unit(100, unit, 200, 100);
+            assert!(
+                (unit_to_pixels(round_trip, unit, 200, 100) - 100.0).abs() < 1e-9,
+                "{unit:?} round trip"
+            );
+        }
+        assert_eq!(ImageSizeUnit::Points.label(), "pt");
+        assert_eq!(
+            ImageSizeUnit::Pixels
+                .cycle()
+                .cycle()
+                .cycle()
+                .cycle()
+                .cycle()
+                .cycle(),
+            ImageSizeUnit::Pixels
+        );
+    }
+
+    #[test]
+    fn resampled_sheets_convert_units_and_follow_the_lock() {
+        let mut sheet = AdjustSize::new((400, 200), 72);
+        sheet.set_unit(ImageSizeUnit::Inches);
+        // 400 px at 72 dpi is 5.555… in; the field rounds through px.
+        assert!(
+            (sheet.fields().0 - pixels_to_unit(400, ImageSizeUnit::Inches, 72, 400)).abs() < 1e-9
+        );
+
+        sheet.set_unit(ImageSizeUnit::Pixels);
+        sheet.set_width(200.0);
+        assert_eq!(
+            sheet.fields().1,
+            100.0,
+            "the locked height follows the aspect"
+        );
+        assert_eq!(
+            sheet.outcome().unwrap(),
+            SizeOutcome {
+                width: 200,
+                height: 100,
+                dpi: 72,
+                resample: true
+            }
+        );
+
+        sheet.set_unit(ImageSizeUnit::Centimeters);
+        sheet.set_width(10.0);
+        let outcome = sheet.outcome().unwrap();
+        // 10 cm at 72 dpi ≈ 283 px wide, height locked to half.
+        assert_eq!(outcome.width, 283);
+        assert_eq!(outcome.height, 142);
+        assert_eq!(outcome.dpi, 72, "resampling keeps the resolution");
+    }
+
+    #[test]
+    fn resample_off_keeps_pixels_and_moves_the_dpi() {
+        let mut sheet = AdjustSize::new((400, 200), 72);
+        sheet.set_unit(ImageSizeUnit::Inches);
+        sheet.set_width(2.0);
+        assert_eq!(sheet.fields().1, 1.0, "locked to the 2:1 aspect");
+        sheet.set_resample(false);
+        let outcome = sheet.outcome().unwrap();
+        assert_eq!(
+            outcome,
+            SizeOutcome {
+                width: 400,
+                height: 200,
+                dpi: 200,
+                resample: false
+            },
+            "400 px over 2 in prints at 200 dpi; pixels unchanged"
+        );
+
+        // Pixel units cannot move the resolution: that is an honest refusal.
+        let mut pixels_only = AdjustSize::new((100, 50), 72);
+        pixels_only.set_resample(false);
+        assert!(pixels_only.outcome().is_err());
+        // Zero and garbage sizes refuse too.
+        pixels_only.set_resample(true);
+        pixels_only.set_width(0.0);
+        assert!(pixels_only.outcome().is_err());
+    }
+
+    // --- #448: resolution metadata in the bytes ---
+
+    #[test]
+    fn png_bytes_carry_the_resolution_after_injection() {
+        use image::GenericImageView;
+        use std::io::Cursor;
+        let png = |w, h| {
+            let mut out = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::new(w, h))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let bytes = png(4, 4);
+        let injected = png_set_dpi(&bytes, 144).unwrap();
+        // The image crate still decodes it (real CRC), and the pHYs chunk
+        // now says 144 dpi ≈ 5669 px/m.
+        let decoded = image::load_from_memory(&injected).unwrap();
+        assert_eq!(decoded.dimensions(), (4, 4));
+        let find_phys = |haystack: &[u8]| haystack.windows(4).position(|w| w == b"pHYs");
+        let at = find_phys(&injected).unwrap();
+        let meters = u32::from_be_bytes(injected[at + 4..at + 8].try_into().unwrap());
+        assert_eq!(meters, 5669);
+        // Injecting again never stacks a second chunk.
+        let twice = png_set_dpi(&injected, 72).unwrap();
+        assert_eq!(find_phys(&twice).unwrap(), at);
+        assert!(find_phys(&twice[at + 4..]).is_none());
+        assert!(png_set_dpi(b"not a png", 72).is_none());
+    }
+
+    #[test]
+    fn jpeg_bytes_carry_the_jfif_density_after_injection() {
+        use std::io::Cursor;
+        let mut out = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = out.into_inner();
+        assert_eq!(&bytes[6..11], b"JFIF\0", "the encoder writes a JFIF header");
+        let injected = jpeg_set_dpi(&bytes, 300).unwrap();
+        assert_eq!(injected[11], 1, "density units become inches");
+        assert_eq!(&injected[12..14], &300u16.to_be_bytes());
+        assert_eq!(&injected[14..16], &300u16.to_be_bytes());
+        assert!(image::load_from_memory(&injected).is_ok());
+        assert!(jpeg_set_dpi(b"nope", 72).is_none());
+        assert!(resolution_writable("PNG") && resolution_writable("JPEG"));
+        assert!(!resolution_writable("WebP") && !resolution_writable("BMP"));
     }
 }

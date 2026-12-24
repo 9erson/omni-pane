@@ -46,22 +46,27 @@ pub(crate) enum ImageViewCommand {
     CycleSlideshowInterval,
     /// Enter in-canvas crop mode on a croppable source.
     Crop,
-    /// Write the drawn rectangle (upright image pixels) to a sibling.
-    /// Dispatched by the crop overlay; no palette row.
+    /// Cycle the crop rectangle's aspect constraint between freeform and the
+    /// original ratio (#448). Only offered while crop mode is open.
+    CycleCropAspect,
+    /// Commit the drawn rectangle (displayed image pixels) as one undoable
+    /// crop edit (#448). Dispatched by the crop overlay; no palette row.
     ApplyCrop {
         x: u32,
         y: u32,
         width: u32,
         height: u32,
     },
-    /// Open the Resize… dialog on a resizable source.
+    /// Open the Adjust Size sheet on a resizable source (#448).
     OpenResize,
-    /// Write a sibling at exactly these dimensions. Dispatched by the resize
-    /// dialog; no palette row.
+    /// Commit one undoable size edit: resampled pixel dimensions, or (with
+    /// `resample` off) a resolution-only change to `dpi`. Dispatched by the
+    /// sheet; no palette row.
     ResizeTo {
         width: u32,
         height: u32,
-        quality: u8,
+        resample: bool,
+        dpi: u32,
     },
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
@@ -122,6 +127,7 @@ impl ImageViewCommand {
             || matches!(
                 self,
                 Self::Crop
+                    | Self::CycleCropAspect
                     | Self::OpenResize
                     | Self::ApplyCrop { .. }
                     | Self::ResizeTo { .. }
@@ -192,6 +198,7 @@ impl ImageViewCommand {
             | Self::StopSlideshow
             | Self::CycleSlideshowInterval
             | Self::Crop
+            | Self::CycleCropAspect
             | Self::ApplyCrop { .. }
             | Self::OpenResize
             | Self::ResizeTo { .. }

@@ -1,6 +1,8 @@
-//! In-canvas crop: drag a rectangle of any aspect on the image, then apply it
-//! through the shell's sibling-writing transform runner. The selection is held
-//! in displayed image pixels, so zooming and panning keep it on the image.
+//! In-canvas crop (#448): a rectangle with draggable corner and edge
+//! handles over the canvas, optionally aspect-locked to the original image.
+//! The rectangle lives in displayed image pixels — the same space the crop
+//! op lands in — so zooming and panning keep it on the image, and commit
+//! records one undoable edit-session step like a view turn.
 
 use super::{ImageView, px_f64};
 use crate::commands::Command;
@@ -10,32 +12,74 @@ use gpui_component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants as _},
 };
-use omni_core::image_view::drag_rect;
-use omni_core::media_transforms::{CropRect, MediaPreset, convert_preset_applies};
+use omni_core::image_edit::{
+    CropAspect, CropHandle, SavePlan, drag_crop_handle, drag_new_crop, hit_test_crop_handle,
+    save_plan, translate_crop,
+};
+use omni_core::media_transforms::CropRect;
 
-/// Crop mode: the drag corners in displayed image pixels.
-#[derive(Clone, Copy, Debug, Default)]
+/// How close a press must land on a handle to grab it, in image pixels.
+const GRAB_TOLERANCE_PX: f64 = 10.0;
+
+/// What an active drag is doing to the rectangle.
+#[derive(Clone, Copy, Debug)]
+enum CropDrag {
+    /// Drawing a fresh rectangle from a press outside the current one.
+    New { anchor: (f64, f64) },
+    /// Resizing from a grabbed corner or edge handle.
+    Handle(CropHandle),
+    /// Moving the whole rectangle from a grab point.
+    Move { from: (f64, f64) },
+}
+
+/// Crop mode: the rectangle in displayed image pixels, plus the aspect
+/// constraint its drags honor.
 pub(crate) struct Crop {
-    anchor: Option<(f64, f64)>,
-    corner: Option<(f64, f64)>,
-    dragging: bool,
+    rect: Option<CropRect>,
+    drag: Option<CropDrag>,
+    aspect: CropAspect,
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Self {
+            rect: None,
+            drag: None,
+            aspect: CropAspect::Free,
+        }
+    }
+}
+
+impl Crop {
+    /// The live rectangle.
+    fn rect(&self) -> Option<CropRect> {
+        self.rect
+    }
 }
 
 impl ImageView {
-    /// Whether this source can be cropped: the same rule as the presets.
+    /// Whether this source can be cropped: a static raster the edit session
+    /// can save in place, so the recorded op always has an honest save path.
     pub(super) fn can_crop(&self) -> bool {
-        self.probed
-            && self.error.is_none()
-            && self.dimensions.is_some()
-            && !self.svg_split
-            && convert_preset_applies(&self.path, MediaPreset::CropSquare)
+        self.can_edit_pixels()
     }
 
     pub(super) fn start_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_crop() {
+            // The rectangle starts as the whole image: every handle sits on
+            // an edge, and dragging any of them cuts inward.
+            self.crop = self.display_dimensions().map(|(w, h)| Crop {
+                rect: Some(CropRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                }),
+                drag: None,
+                aspect: CropAspect::Free,
+            });
             // Return and Esc must have one owner.
             self.close_resize_dialog(window, cx);
-            self.crop = Some(Crop::default());
             self.drag_last = None;
             window.focus(&self.shell.focus);
             cx.notify();
@@ -63,50 +107,66 @@ impl ImageView {
     }
 
     pub(super) fn crop_drag_start(&mut self, point: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = self.image_point(point);
+        let Some(at) = self.image_point(point) else {
+            return;
+        };
         if let Some(crop) = &mut self.crop {
-            *crop = Crop {
-                anchor: at,
-                corner: at,
-                dragging: true,
+            let grabbed = crop
+                .rect
+                .and_then(|rect| hit_test_crop_handle(rect, at, GRAB_TOLERANCE_PX));
+            crop.drag = match grabbed {
+                Some(CropHandle::Move) => Some(CropDrag::Move { from: at }),
+                Some(handle) => Some(CropDrag::Handle(handle)),
+                None => Some(CropDrag::New { anchor: at }),
             };
             cx.notify();
         }
     }
 
     pub(super) fn crop_drag_move(&mut self, point: Point<Pixels>, cx: &mut Context<Self>) {
-        let at = self.image_point(point);
-        if let Some(crop) = &mut self.crop
-            && crop.dragging
-        {
-            crop.corner = at;
+        let Some(at) = self.image_point(point) else {
+            return;
+        };
+        let Some(dims) = self.display_dimensions() else {
+            return;
+        };
+        if let Some(crop) = &mut self.crop {
+            match crop.drag {
+                Some(CropDrag::New { anchor }) => {
+                    crop.rect = drag_new_crop(anchor, at, crop.aspect, dims);
+                }
+                Some(CropDrag::Handle(handle)) => {
+                    if let Some(rect) = crop.rect {
+                        crop.rect = drag_crop_handle(rect, handle, at, crop.aspect, dims);
+                    }
+                }
+                Some(CropDrag::Move { from }) => {
+                    if let Some(rect) = crop.rect {
+                        crop.rect = Some(translate_crop(rect, from, at, dims));
+                    }
+                }
+                None => {}
+            }
             cx.notify();
         }
     }
 
     pub(super) fn crop_drag_end(&mut self) {
         if let Some(crop) = &mut self.crop {
-            crop.dragging = false;
+            crop.drag = None;
         }
     }
 
-    /// The selection in displayed pixels.
-    fn shown_selection(&self) -> Option<CropRect> {
-        let crop = self.crop?;
-        drag_rect(crop.anchor?, crop.corner?, self.display_dimensions()?)
-    }
-
-    /// The selection in the file's upright pixels, which Apply writes.
+    /// The live crop rectangle in displayed pixels — the space the crop op
+    /// records, so this is both the overlay's geometry and the commit's.
     pub(crate) fn crop_selection(&self) -> Option<CropRect> {
-        let shown = self.shown_selection()?;
-        Some(self.orientation.source_rect(shown, self.dimensions?))
+        self.crop.as_ref().and_then(Crop::rect)
     }
 
     pub(super) fn apply_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rect) = self.crop_selection() else {
             return;
         };
-        self.cancel_crop(cx);
         let command = Command::Viewer(ViewerCommand::Image(ImageViewCommand::ApplyCrop {
             x: rect.x,
             y: rect.y,
@@ -116,6 +176,25 @@ impl ImageView {
         if let Some(run) = self.shell.workspace_run.clone() {
             window.defer(cx, move |window, cx| run(command, window, cx));
         }
+    }
+
+    /// Cycle the open crop rectangle between freeform and the original
+    /// image's aspect ratio (#448).
+    pub(super) fn cycle_crop_aspect(&mut self, cx: &mut Context<Self>) {
+        let lock = self
+            .crop
+            .as_ref()
+            .map(|crop| crop.aspect.ratio().is_none())
+            .unwrap_or(false);
+        if lock
+            && let Some((w, h)) = self.display_dimensions()
+            && let Some(crop) = &mut self.crop
+        {
+            crop.aspect = CropAspect::Ratio(f64::from(w) / f64::from(h));
+        } else if let Some(crop) = &mut self.crop {
+            crop.aspect = CropAspect::Free;
+        }
+        cx.notify();
     }
 
     /// The window point over the displayed image pixel `at`.
@@ -136,30 +215,71 @@ impl ImageView {
         self.crop.is_some()
     }
 
-    /// The selection outline, the live size readout and Apply / Cancel.
+    #[cfg(test)]
+    pub(crate) fn crop_aspect_label(&self) -> &'static str {
+        self.crop
+            .as_ref()
+            .map(|crop| crop.aspect.label())
+            .unwrap_or("")
+    }
+
+    /// The rectangle outline, its eight drag handles, the live size readout
+    /// and the aspect / Apply / Cancel controls.
     pub(super) fn crop_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.crop?;
-        let selection = self.crop_selection();
-        let outline =
-            self.shown_selection()
-                .zip(self.display_dimensions())
-                .map(|(rect, (width, height))| {
-                    let (iw, ih, vw, vh) = self.image_and_view_size();
-                    let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
-                    let (sx, sy) = (dw / f64::from(width), dh / f64::from(height));
-                    div()
-                        .absolute()
-                        .left(px((x + f64::from(rect.x) * sx) as f32))
-                        .top(px((y + f64::from(rect.y) * sy) as f32))
-                        .w(px((f64::from(rect.width) * sx) as f32))
-                        .h(px((f64::from(rect.height) * sy) as f32))
-                        .border_2()
-                        .border_color(cx.theme().primary)
-                });
-        let readout = selection.map_or_else(
+        let crop = self.crop.as_ref()?;
+        let dims = self.display_dimensions()?;
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        let (sx, sy) = (dw / f64::from(dims.0), dh / f64::from(dims.1));
+        let to_window = |at: (f64, f64)| (px((x + at.0 * sx) as f32), px((y + at.1 * sy) as f32));
+        let rect = crop.rect;
+        let outline = rect.map(|rect| {
+            let (left, top) = to_window((f64::from(rect.x), f64::from(rect.y)));
+            div()
+                .absolute()
+                .left(left)
+                .top(top)
+                .w(px((f64::from(rect.width) * sx) as f32))
+                .h(px((f64::from(rect.height) * sy) as f32))
+                .border_2()
+                .border_color(cx.theme().primary)
+        });
+        let handles = rect
+            .map(|rect| {
+                let right = f64::from(rect.x + rect.width);
+                let bottom = f64::from(rect.y + rect.height);
+                [
+                    (f64::from(rect.x), f64::from(rect.y)),
+                    ((f64::from(rect.x) + right) / 2.0, f64::from(rect.y)),
+                    (right, f64::from(rect.y)),
+                    (right, (f64::from(rect.y) + bottom) / 2.0),
+                    (right, bottom),
+                    ((f64::from(rect.x) + right) / 2.0, bottom),
+                    (f64::from(rect.x), bottom),
+                    (f64::from(rect.x), (f64::from(rect.y) + bottom) / 2.0),
+                ]
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(hx, hy)| {
+                let (left, top) = to_window((hx, hy));
+                div()
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .size(px(8.))
+                    .ml(px(-4.))
+                    .mt(px(-4.))
+                    .rounded_sm()
+                    .bg(cx.theme().primary)
+                    .border_1()
+                    .border_color(cx.theme().background)
+            });
+        let readout = rect.map_or_else(
             || "Drag to select".to_owned(),
             |rect| format!("{} × {} px", rect.width, rect.height),
         );
+        let aspect_label = crop.aspect.label();
         let bar = div()
             .id("image-crop-bar")
             .occlude()
@@ -175,6 +295,14 @@ impl ImageView {
             .bg(cx.theme().popover)
             .text_size(px(13.))
             .child(readout)
+            .child(
+                Button::new("image-crop-aspect")
+                    .xsmall()
+                    .label(aspect_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cycle_crop_aspect(cx);
+                    })),
+            )
             .child(
                 Button::new("image-crop-apply")
                     .xsmall()
@@ -196,6 +324,7 @@ impl ImageView {
                 .inset_0()
                 .cursor_crosshair()
                 .children(outline)
+                .children(handles)
                 .child(
                     div()
                         .absolute()

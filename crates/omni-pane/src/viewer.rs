@@ -27,7 +27,10 @@ use image::{
 };
 use omni_core::{
     Id, MediaState, Resource, ZoomState,
-    image_edit::{ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_is_animated, save_plan},
+    image_edit::{
+        DEFAULT_IMAGE_DPI, ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_is_animated,
+        save_plan,
+    },
     image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
@@ -363,6 +366,21 @@ fn encode_image_bytes(
         }
     }
     Ok(out.into_inner())
+}
+
+/// Rewrite encoded `bytes` so they carry `dpi` as their resolution, for the
+/// formats that can hold one (#448). Other formats pass through unchanged —
+/// the sheet refuses a resolution-only commit for them up front.
+fn inject_resolution(bytes: Vec<u8>, format: &str, dpi: u32) -> Result<Vec<u8>, String> {
+    let inject = |bytes: &[u8]| -> Option<Vec<u8>> {
+        match format {
+            "PNG" => omni_core::image_edit::png_set_dpi(bytes, dpi),
+            "JPEG" => omni_core::image_edit::jpeg_set_dpi(bytes, dpi),
+            _ => Some(bytes.to_vec()),
+        }
+    };
+    inject(&bytes)
+        .ok_or_else(|| format!("Could not write a {dpi} dpi resolution into the {format} bytes"))
 }
 
 fn load_oriented_render_image(
@@ -988,9 +1006,9 @@ pub struct ImageView {
     /// The owning tab's id, for the preview-tab promotion the first edit
     /// triggers (#447); `None` only in tests that build a view bare.
     tab_id: Option<Id>,
-    /// The edit session (#447): recorded rotate/flip ops with undo/redo,
-    /// composing into [`Self::orientation`]; empty means the view matches
-    /// the file's pixels.
+    /// The edit session (#447, #448): recorded rotate/flip/crop/resize ops
+    /// with undo/redo, composing the whole displayed image; empty means the
+    /// view matches the file's pixels.
     edits: ImageEdits,
     /// Whether the compact contextual Edit toolbar is revealed.
     editing: bool,
@@ -998,8 +1016,6 @@ pub struct ImageView {
     backdrop: ImageBackdrop,
     /// The last session notice (saved, refusal reason); shown in the footer.
     edit_notice: Option<String>,
-    /// How the image is turned for display; persisted with the tab.
-    orientation: ViewOrientation,
     turned: Option<orientation::Turned>,
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     cache: Entity<BoundedTabImageCache>,
@@ -1076,7 +1092,6 @@ impl ImageView {
             editing: false,
             backdrop: ImageBackdrop::default(),
             edit_notice: None,
-            orientation: ViewOrientation::default(),
             turned: None,
             shell,
             cache,
@@ -1170,6 +1185,7 @@ impl ImageView {
             ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
             ImageViewCommand::OpenResize => self.can_resize(),
             ImageViewCommand::Crop => self.can_crop(),
+            ImageViewCommand::CycleCropAspect => self.crop.is_some(),
             ImageViewCommand::StartSlideshow => {
                 !self.slideshow_running() && self.has_folder_neighbor(cx)
             }
@@ -1439,7 +1455,7 @@ impl ImageView {
             window.focus(&self.shell.focus);
         }
         self.zoom = ZoomState::default();
-        self.orientation = ViewOrientation::default();
+        self.edits = ImageEdits::default();
         self.drag_last = None;
         self.selected_rep = 0;
         self.tiff.collapsed = false;
@@ -1472,7 +1488,7 @@ impl ImageView {
             path: self.path.clone(),
             state: MediaState::Image {
                 zoom: self.zoom,
-                view: self.orientation,
+                view: self.edits.view(),
                 page: if self.format == "TIFF" {
                     self.selected_rep
                 } else {
@@ -1619,6 +1635,8 @@ impl ImageView {
             ("Format".into(), self.format.clone()),
         ];
         if let Some((w, h)) = self.dimensions {
+            // The canvas's dimensions: the session's crop/size ops count.
+            let (w, h) = self.edits.display_size((w, h));
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
         }
         if let Some(page) = self.representations.get(self.selected_rep)
@@ -1783,13 +1801,13 @@ impl ImageView {
                 self.editing = !self.editing;
             }
             ImageViewCommand::Undo => {
-                if let Some(view) = self.edits.undo() {
-                    self.set_orientation(view);
+                if self.edits.undo().is_some() {
+                    self.after_history_change();
                 }
             }
             ImageViewCommand::Redo => {
-                if let Some(view) = self.edits.redo() {
-                    self.set_orientation(view);
+                if self.edits.redo().is_some() {
+                    self.after_history_change();
                 }
             }
             ImageViewCommand::CycleImageBackground => self.backdrop = self.backdrop.cycle(),
@@ -1809,6 +1827,27 @@ impl ImageView {
                 self.stop_slideshow(cx);
                 self.start_crop(window, cx)
             }
+            // Crop and size commits (#448): each records one undoable step
+            // in the edit session, exactly like the view turns above.
+            ImageViewCommand::ApplyCrop { x, y, width, height } => {
+                self.commit_crop(
+                    omni_core::media_transforms::CropRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ImageViewCommand::ResizeTo {
+                width,
+                height,
+                resample,
+                dpi,
+            } => self.commit_resize(width, height, resample, dpi, window, cx),
+            ImageViewCommand::CycleCropAspect => self.cycle_crop_aspect(cx),
             ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
             ImageViewCommand::StopSlideshow => {
                 self.stop_slideshow(cx);
@@ -1826,8 +1865,6 @@ impl ImageView {
             | ImageViewCommand::ExportCurrentPage
             | ImageViewCommand::ExportAllPages
             | ImageViewCommand::Export
-            | ImageViewCommand::ResizeTo { .. }
-            | ImageViewCommand::ApplyCrop { .. }
             // Save Image rides `Workspace::save`'s TabEdits path; the shell
             // intercepts it before this view surface ever sees it.
             | ImageViewCommand::SaveEdits => return,
@@ -1862,6 +1899,26 @@ impl ImageView {
         self.edits.is_dirty()
     }
 
+    /// The last session notice, for tests and the footer.
+    #[cfg(test)]
+    pub(crate) fn edit_notice_text(&self) -> Option<String> {
+        self.edit_notice.clone()
+    }
+
+    /// Whether interactive pixel edits (crop, Adjust Size) apply: a loaded
+    /// static raster in a format the session can save in place, so a
+    /// recorded op always has an honest save path. The cheap probe covers
+    /// the animated GIF/WebP case; the save path re-checks APNG bytes.
+    fn can_edit_pixels(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            && self.dimensions.is_some()
+            && !self.svg_split
+            && !self.is_multipage_tiff()
+            && !self.is_animated()
+            && matches!(save_plan(&self.format, false), SavePlan::InPlace)
+    }
+
     /// Whether edit history exists to undo (the global ⌘Z mapping gates on
     /// this, so a viewer without edits keeps the ordinary editor dispatch).
     pub fn can_undo(&self) -> bool {
@@ -1873,15 +1930,26 @@ impl ImageView {
         self.edits.can_redo()
     }
 
-    /// Record one rotate/flip edit: reveal the Edit toolbar, update the
-    /// canvas in place, and promote a preview tab on the first edit so
-    /// opening another file never silently discards it.
+    /// Record one edit (turn, crop or size change): reveal the Edit toolbar,
+    /// update the canvas in place, and promote a preview tab on the first
+    /// edit so opening another file never silently discards it. No-op edits
+    /// (a full-image crop, a resample to the current pixels) are never
+    /// recorded, so the session only dirties for real work.
     fn apply_edit(&mut self, op: ImageEditOp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = self.dimensions else {
+            return;
+        };
+        // The op lands on the image as currently shown, so the no-op check
+        // runs against the displayed size and carried resolution.
+        let size = self.edits.display_size(base);
+        if op.is_noop(size, self.edits.dpi_override().unwrap_or(DEFAULT_IMAGE_DPI)) {
+            return;
+        }
         let was_dirty = self.edits.is_dirty();
         self.editing = true;
         self.edit_notice = None;
-        let view = self.edits.apply(op);
-        self.set_orientation(view);
+        self.edits.apply(op);
+        self.after_history_change();
         if !was_dirty
             && let Some(id) = self.tab_id
             && let Some(run) = self.shell.workspace_run.clone()
@@ -1892,6 +1960,58 @@ impl ImageView {
                 run(Command::PromoteTab(id), window, cx)
             });
         }
+    }
+
+    /// Commit a crop drawn on the canvas (#448): the rectangle is in the
+    /// displayed image's own pixels, which is exactly the space the op
+    /// lands in, so it records as-is.
+    fn commit_crop(
+        &mut self,
+        rect: omni_core::media_transforms::CropRect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_crop(cx);
+        self.apply_edit(ImageEditOp::Crop { rect }, window, cx);
+    }
+
+    /// Commit an Adjust Size sheet (#448): a resample to the given pixel
+    /// dimensions, or — when the sheet said pixels stay — a resolution-only
+    /// change the file's format must be able to carry.
+    fn commit_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        resample: bool,
+        dpi: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_resize_dialog(window, cx);
+        if !resample && !omni_core::image_edit::resolution_writable(&self.format) {
+            self.edit_notice = Some(
+                "This format can't carry a resolution — turn Resample on to change the pixels"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.edit_notice =
+                Some("Image exceeds the 50-megapixel transform limit; not resized".into());
+            cx.notify();
+            return;
+        }
+        self.apply_edit(
+            ImageEditOp::Resize {
+                width,
+                height,
+                resample,
+                dpi,
+            },
+            window,
+            cx,
+        );
     }
 
     /// The honest refusal for an in-place save, or `None` when the source
@@ -1924,7 +2044,8 @@ impl ImageView {
     }
 
     /// Explicit save (⌘S / Save Image, #447): decode the file's current
-    /// pixels off the main thread, apply the session's orientation, and
+    /// pixels off the main thread, fold the session's edits in (turns, crop,
+    /// size, plus a resolution override when the format can carry one), and
     /// publish the bytes through the shared save flow — conflict-checked
     /// against the opened stamp, staged to a no-clobber temp, re-checked,
     /// then renamed atomically, so an external change is never overwritten.
@@ -1941,7 +2062,7 @@ impl ImageView {
         }
         let expected = self.shell.watch.observed();
         let path = self.path.clone();
-        let orientation = self.orientation;
+        let edits = self.edits.clone();
         let format = self.format.clone();
         let plan = crate::save_flow::SavePlan::new(
             "Saving image…".into(),
@@ -1956,8 +2077,18 @@ impl ImageView {
             move || {
                 let source = omni_core::media_transforms::decode_upright(&path)
                     .map_err(crate::save_flow::SaveFailure::failed)?;
-                let oriented = orientation.apply(source);
-                encode_image_bytes(oriented, &format)
+                let edited = edits.apply_to_pixels(source, 1.0);
+                let bytes = encode_image_bytes(edited, &format)?;
+                match edits.dpi_override() {
+                    // A resolution-only edit rides along in the bytes when
+                    // the format can carry it; otherwise the pixels already
+                    // tell the whole story.
+                    Some(dpi) if omni_core::image_edit::resolution_writable(&format) => {
+                        inject_resolution(bytes, &format, dpi)
+                            .map_err(crate::save_flow::SaveFailure::failed)
+                    }
+                    _ => Ok(bytes),
+                }
             },
             |this, cx, result| match result {
                 Ok(outcome) => {
@@ -1974,19 +2105,22 @@ impl ImageView {
     }
 
     /// Adopt a completed in-place save: the written pixels are the new
-    /// baseline, so the orientation composes away, dimensions swap when the
-    /// turns did, and every stale decoded cache is dropped (the save runs
-    /// outside a window, so the drops carry no window either).
+    /// baseline, so the session composes away and the dimensions become
+    /// exactly what the canvas showed at save time, and every stale decoded
+    /// cache is dropped (the save runs outside a window, so the drops carry
+    /// no window either).
     fn finish_in_place_save(
         &mut self,
         outcome: crate::save_flow::SaveOutcome,
         cx: &mut Context<Self>,
     ) {
         self.file_size = outcome.stamp.len;
+        let saved = self.dimensions.map(|dims| self.edits.display_size(dims));
         self.edits.mark_saved();
-        self.orientation = ViewOrientation::default();
         self.crop = None;
-        self.dimensions = self.dimensions.map(|(w, h)| (h, w));
+        if let Some(saved) = saved {
+            self.dimensions = Some(saved);
+        }
         self.edit_notice = Some("Saved".into());
         self.cache.update(cx, |cache, cx| cache.clear(None, cx));
         if let Some(old) = self.large_image.take() {
@@ -1999,7 +2133,7 @@ impl ImageView {
         self.clamp_current_pan();
     }
 
-    /// Save Copy (#447): the oriented pixels into a never-overwriting
+    /// Save Copy (#447): the session's pixels into a never-overwriting
     /// `-edited` sibling in the source's own format. The original file and
     /// the session's dirty state stay untouched.
     pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
@@ -2023,11 +2157,11 @@ impl ImageView {
         self.edit_notice = Some("Saving copy…".into());
         cx.notify();
         let path = self.path.clone();
-        let orientation = self.orientation;
+        let edits = self.edits.clone();
         let work = cx.background_executor().spawn(async move {
             let source = omni_core::media_transforms::decode_upright(&path)?;
-            let oriented = orientation.apply(source);
-            omni_core::media_transforms::export_rgba(oriented, &destination)?;
+            let edited = edits.apply_to_pixels(source, 1.0);
+            omni_core::media_transforms::export_rgba(edited, &destination)?;
             Ok(destination)
         });
         cx.spawn(async move |weak, cx| {
@@ -2064,8 +2198,7 @@ impl ImageView {
                 let _ = weak.update_in(cx, |this, w, cx| {
                     if this.shell.watch.fresh(generation) {
                         this.edits.revert();
-                        let view = this.edits.view();
-                        this.set_orientation(view);
+                        this.after_history_change();
                         this.edit_notice = None;
                         this.reload(w, cx);
                     }
@@ -3129,7 +3262,7 @@ impl Render for ImageView {
                 .and_then(Result::ok);
         }
         self.sync_cache_result(cx);
-        let turned = if self.orientation.is_identity() {
+        let turned = if self.edits.is_untouched() {
             None
         } else {
             let base = if self.svg_split {

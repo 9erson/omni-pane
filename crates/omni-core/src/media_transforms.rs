@@ -725,7 +725,11 @@ fn halve_rgba(src: &image::RgbaImage) -> image::RgbaImage {
 /// 4x integer downscales (the Resize50/Resize25 presets on evenly divisible
 /// sources) take the integer area-average fast path; every other scale keeps
 /// Lanczos3.
-fn resize_rgba(rgba: image::RgbaImage, new_width: u32, new_height: u32) -> image::RgbaImage {
+pub(crate) fn resize_rgba(
+    rgba: image::RgbaImage,
+    new_width: u32,
+    new_height: u32,
+) -> image::RgbaImage {
     let (width, height) = (rgba.width(), rgba.height());
     if new_width.checked_mul(2) == Some(width) && new_height.checked_mul(2) == Some(height) {
         return halve_rgba(&rgba);

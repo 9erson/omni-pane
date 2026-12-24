@@ -37,6 +37,7 @@ sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256
 unrar = "0.5"
 tempfile = "3"
 jsonschema = { version = "0.37", default-features = false }
+crc32fast = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Quartz filter registry parity test (#441): the QuartzFilterManager class is

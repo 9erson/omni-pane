@@ -1,23 +1,26 @@
-//! The non-destructive view orientation: rotated copies of the decoded
-//! frames, derived off the main thread and painted in place of the originals.
+//! The non-destructive display derivation: turned, cropped and resampled
+//! copies of the decoded frames (#447, #448), derived off the main thread
+//! and painted in place of the originals.
 
 use super::ImageView;
 use gpui::{Context, RenderImage, Window};
 use image::{Frame, RgbaImage};
+use omni_core::image_edit::ImageEdits;
 use omni_core::image_view::ViewOrientation;
 use std::sync::Arc;
 
-/// Decoded frames turned for display, keyed by what they were made from.
+/// Decoded frames derived for display, keyed by what they were made from.
 pub(crate) struct Turned {
     source: gpui::ImageId,
-    orientation: ViewOrientation,
-    /// `None` while the background turn runs.
+    edits: ImageEdits,
+    /// `None` while the background derivation runs.
     pub(crate) image: Option<Arc<RenderImage>>,
 }
 
-/// Every frame of `source` turned by `orientation`. Channel order does not
-/// matter to geometry, so the BGRA buffers are turned as they are.
-fn turn_frames(source: &RenderImage, orientation: ViewOrientation) -> Option<Arc<RenderImage>> {
+/// Every frame of `source` derived through `edits`. `scale` maps the
+/// session's full-resolution geometry onto a downscaled display raster, so
+/// crops and resizes land where the full pixels would.
+fn derive_frames(source: &RenderImage, edits: &ImageEdits, scale: f64) -> Option<Arc<RenderImage>> {
     let mut frames = Vec::with_capacity(source.frame_count());
     for index in 0..source.frame_count() {
         let size = source.size(index);
@@ -27,7 +30,7 @@ fn turn_frames(source: &RenderImage, orientation: ViewOrientation) -> Option<Arc
             source.as_bytes(index)?.to_vec(),
         )?;
         frames.push(Frame::from_parts(
-            orientation.apply(pixels),
+            edits.apply_to_pixels(pixels, scale),
             0,
             0,
             source.delay(index),
@@ -38,10 +41,9 @@ fn turn_frames(source: &RenderImage, orientation: ViewOrientation) -> Option<Arc
 
 impl ImageView {
     pub(crate) fn with_orientation(mut self, orientation: ViewOrientation) -> Self {
-        self.orientation = orientation;
         // The restored view is the session's on-disk baseline: display state
         // from a previous visit, never an unsaved edit of this one.
-        self.edits = omni_core::image_edit::ImageEdits::new(orientation);
+        self.edits = ImageEdits::new(orientation);
         self
     }
 
@@ -57,15 +59,15 @@ impl ImageView {
         self.display_dimensions()
     }
 
-    /// The size the image has on screen, which zoom and pan are relative to.
+    /// The size the image has on screen, which zoom and pan are relative to:
+    /// every recorded op's geometry folded over the file's dimensions.
     pub(super) fn display_dimensions(&self) -> Option<(u32, u32)> {
-        self.dimensions
-            .map(|size| self.orientation.display_size(size))
+        self.dimensions.map(|size| self.edits.display_size(size))
     }
 
-    pub(super) fn set_orientation(&mut self, orientation: ViewOrientation) {
-        self.orientation = orientation;
-        // A selection drawn on the previous view no longer lines up.
+    /// A history change re-derived the canvas: a selection drawn on the
+    /// previous pixels no longer lines up, and pan clamps to the new size.
+    pub(super) fn after_history_change(&mut self) {
         if self.crop.is_some() {
             self.crop = Some(Default::default());
         }
@@ -78,18 +80,27 @@ impl ImageView {
         }
     }
 
-    /// The turned copy of `source`, starting the background turn when the
-    /// source or orientation changed.
+    /// The derived copy of `source`, starting the background derivation when
+    /// the source or the edit session changed.
     pub(super) fn turned_image(
         &mut self,
         source: Arc<RenderImage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
-        let orientation = self.orientation;
+        let edits = self.edits.clone();
+        // The display raster is the file's pixels thumbnailed: one uniform
+        // scale maps full-resolution crop/resize geometry onto it.
+        let scale = self
+            .dimensions
+            .map(|dims| {
+                let base_w = f64::from(edits.base_view().display_size(dims).0.max(1));
+                f64::from(source.size(0).width.0.max(1)) / base_w
+            })
+            .unwrap_or(1.0);
         if let Some(turned) = &self.turned
             && turned.source == source.id
-            && turned.orientation == orientation
+            && turned.edits == edits
         {
             return turned.image.clone();
         }
@@ -97,18 +108,19 @@ impl ImageView {
         let id = source.id;
         self.turned = Some(Turned {
             source: id,
-            orientation,
+            edits: edits.clone(),
             image: None,
         });
+        let work_edits = edits.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { turn_frames(&source, orientation) });
+            .spawn(async move { derive_frames(&source, &work_edits, scale) });
         cx.spawn(async move |this, cx| {
             let image = work.await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(turned) = &mut this.turned
                     && turned.source == id
-                    && turned.orientation == orientation
+                    && turned.edits == edits
                 {
                     turned.image = image;
                     cx.notify();
