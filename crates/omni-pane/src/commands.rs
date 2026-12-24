@@ -139,6 +139,7 @@ pub(super) enum Command {
     /// target with a chosen application. Registered under `FileTarget`
     /// with no default shortcut; the picker lands in #322+.
     OpenWith,
+    OpenInDefaultBrowser,
     /// #325: launch the single resolved file target with the application
     /// chosen from the native File menu's `Open With` submenu. The argument
     /// indexes the cached discovery rows (`crate::menu_refresh`), mirroring
@@ -1591,6 +1592,21 @@ impl Workspace {
                 if !crate::finder_reveal::reveal_in_finder(&targets) {
                     let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
                     self.report_toast(crate::finder_reveal::reveal_failure_message(existing), cx);
+                }
+            }
+            Command::OpenInDefaultBrowser => {
+                let targets = match explicit {
+                    Some(paths) => crate::file_target::probe_paths(&paths),
+                    None => self.resolve_file_targets(w, cx),
+                };
+                if !crate::file_target::file_target_applies(&targets) {
+                    return;
+                }
+                for target in &targets {
+                    if let Err(err) = omni_core::external_open::open_with_default(&target.path) {
+                        let name = target.path.display();
+                        self.report_toast(format!("Couldn't open {name}: {err}"), cx);
+                    }
                 }
             }
             Command::OpenWith => {

@@ -1,17 +1,20 @@
 //! Classify browser address-bar input into direct navigation or an
-//! immediate Google search. Pure model logic, GPUI-free.
+//! immediate Google search. Local paths and `file:` URLs load as local
+//! pages. Pure model logic, GPUI-free.
 
-/// Local validation error shown when input carries a non-HTTP(S) scheme.
-pub const REJECTED_ADDRESS_ERROR: &str = "Enter a valid HTTP or HTTPS address";
+use std::path::Path;
+
+/// Local validation error shown when input carries an unsupported scheme.
+pub const REJECTED_ADDRESS_ERROR: &str = "Enter a valid HTTP, HTTPS or file address";
 
 /// Outcome of classifying an explicit address-bar submission.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddressBarInput {
     /// Empty or whitespace-only input: do nothing.
     Noop,
-    /// Explicit non-HTTP(S) scheme: show [`REJECTED_ADDRESS_ERROR`].
+    /// Explicit unsupported scheme: show [`REJECTED_ADDRESS_ERROR`].
     Reject,
-    /// Load this absolute HTTP/HTTPS URL directly.
+    /// Load this absolute HTTP/HTTPS/file URL directly.
     Navigate(String),
     /// Load Google search results for the encoded query.
     Search(String),
@@ -88,10 +91,41 @@ fn navigate_url(value: &str) -> Option<String> {
     }
 }
 
+/// A bare absolute or `~` path as a `file:` URL.
+fn path_url(value: &str, home: Option<&Path>) -> Option<String> {
+    let path = if value == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        home?.join(rest)
+    } else if value.starts_with('/') {
+        value.into()
+    } else {
+        return None;
+    };
+    url::Url::from_file_path(path).ok().map(String::from)
+}
+
 pub fn classify_address_bar_input(input: &str) -> AddressBarInput {
+    classify_with_home(input, std::env::home_dir().as_deref())
+}
+
+fn classify_with_home(input: &str, home: Option<&Path>) -> AddressBarInput {
     let value = input.trim();
     if value.is_empty() {
         return AddressBarInput::Noop;
+    }
+    // Paths and file URLs may contain spaces, so they come first.
+    if let Some(url) = path_url(value, home) {
+        return AddressBarInput::Navigate(url);
+    }
+    if value
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
+        return match url::Url::parse(value) {
+            Ok(url) if url.to_file_path().is_ok() => AddressBarInput::Navigate(url.into()),
+            _ => AddressBarInput::Reject,
+        };
     }
     // Multi-word phrases are always searches; URLs and hosts never contain
     // whitespace.
@@ -195,9 +229,31 @@ mod tests {
     }
 
     #[test]
+    fn local_paths_and_file_urls_navigate() {
+        let home = Path::new("/Users/me");
+        for (input, url) in [
+            ("file:///etc/hosts", "file:///etc/hosts"),
+            ("FILE:///tmp/a b.html", "file:///tmp/a%20b.html"),
+            ("  /tmp/my page.html ", "file:///tmp/my%20page.html"),
+            ("~", "file:///Users/me"),
+            ("~/site/a#1.html", "file:///Users/me/site/a%231.html"),
+        ] {
+            assert_eq!(
+                classify_with_home(input, Some(home)),
+                AddressBarInput::Navigate(url.into()),
+                "{input}"
+            );
+        }
+        assert!(matches!(
+            classify_with_home("~user/x", Some(home)),
+            AddressBarInput::Search(_)
+        ));
+    }
+
+    #[test]
     fn explicit_schemes_are_rejected() {
         for input in [
-            "file:///etc/passwd",
+            "file://elsewhere/share",
             "javascript:alert(1)",
             "ftp://example.com/pub",
             "data:text/html,<h1>hi</h1>",

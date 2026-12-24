@@ -2195,6 +2195,12 @@ impl Files {
                     cx,
                 )
             }
+            ExplorerMenuAction::OpenInDefaultBrowser => self.dispatch_explicit(
+                crate::commands::Command::OpenInDefaultBrowser,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
             ExplorerMenuAction::CopyPath => {
                 // #319/#335: the whole menu-target slice — a single row or a
                 // preserved multi-selection — rides the unified dispatch, so

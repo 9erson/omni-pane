@@ -222,7 +222,7 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
         );
         assert_eq!(
             ViewerMenuBuilder::registry(|c| *c == command).build().len(),
-            4, // one row, one separator, two tail rows
+            5, // one row, one separator, three tail rows
             "missing context-menu row for {cmd:?}"
         );
     }

@@ -223,9 +223,16 @@ pub enum PageLoadOutcome {
 #[derive(Debug, PartialEq, Eq)]
 pub enum NavigationFailureOutcome {
     /// No fallback is armed; the failure surfaces without a redirect.
+    /// A local path or `file:` URL did not load; report it, never search.
+    LocalFailure {
+        query: String,
+    },
     NoPendingFallback,
     /// The original typed address should be retried once as a Google search.
-    FallbackSearch { query: String, url: String },
+    FallbackSearch {
+        query: String,
+        url: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -267,8 +274,10 @@ impl BrowserTabNav {
     /// Navigate. Arms the one-shot Google-search fallback with the original
     /// typed string unless the fallback has already fired on this tab.
     pub fn submit_navigate(&mut self, typed: &str, url: String) {
+        // A local path always arms: its failure is only reported.
+        let local = url.starts_with("file:");
         self.navigate(url);
-        if !self.fallback_spent {
+        if local || !self.fallback_spent {
             self.pending_fallback = Some(typed.trim().to_string());
         }
     }
@@ -286,6 +295,10 @@ impl BrowserTabNav {
         let Some(query) = self.pending_fallback.take() else {
             return NavigationFailureOutcome::NoPendingFallback;
         };
+        // Never send a local path to a search engine.
+        if self.loaded_url.starts_with("file:") {
+            return NavigationFailureOutcome::LocalFailure { query };
+        }
         self.fallback_spent = true;
         NavigationFailureOutcome::FallbackSearch {
             url: crate::address_bar::search_url(&query),
@@ -357,4 +370,27 @@ fn matches_google_query(url: &str, query: &str) -> bool {
         .query_pairs()
         .into_iter()
         .any(|(key, value)| key == "q" && value == query)
+}
+
+#[cfg(test)]
+mod local_load_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_local_load_is_reported_and_never_searched() {
+        let mut nav = BrowserTabNav::new();
+        nav.submit_navigate("example.invalid", "https://example.invalid/".into());
+        assert!(matches!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::FallbackSearch { .. }
+        ));
+        // Even after the one-shot search fallback is spent.
+        nav.submit_navigate("/nope.html", "file:///nope.html".into());
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::LocalFailure {
+                query: "/nope.html".into()
+            }
+        );
+    }
 }

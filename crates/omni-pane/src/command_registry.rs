@@ -418,6 +418,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::FileOrFolderTarget,
     ),
     spec("Open With…", Command::OpenWith, CommandScope::FileTarget),
+    spec(
+        "Open in Default Browser",
+        Command::OpenInDefaultBrowser,
+        CommandScope::FileTarget,
+    ),
     spec("Toggle Inspector", Command::Inspector, CommandScope::Always),
     spec("Settings", Command::Settings, CommandScope::Always),
     spec(
