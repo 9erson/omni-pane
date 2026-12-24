@@ -2,6 +2,7 @@ use super::name;
 use crate::docx_edit::{self, EditMode};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use crate::viewer_commands::DocCommand;
 use gpui::{
     App, Context, FocusHandle, Focusable, FontStyle, FontWeight, Hsla, ObjectFit, Render,
@@ -2586,6 +2587,22 @@ impl DocxView {
     }
 }
 
+impl TabCapabilities for gpui::Entity<DocxView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+}
+
+impl TabEdits for gpui::Entity<DocxView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty(cx)
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
+
 impl Focusable for DocxView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.shell.focus.clone()
@@ -3513,6 +3530,7 @@ mod tests {
         cx.update(|cx| {
             let v = view.read(cx);
             assert!(v.is_dirty(cx));
+            assert!(TabEdits::is_dirty(&view, cx), "the capability agrees");
             assert_eq!(v.editor.read(cx).value().as_ref(), "newer draft");
             assert!(v.save_status.as_deref().unwrap().contains("still unsaved"));
         });

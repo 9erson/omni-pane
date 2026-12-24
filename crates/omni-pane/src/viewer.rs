@@ -1,4 +1,5 @@
 use super::{Command, name};
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 
 use crate::tab_view::InspectorPreview;
 
@@ -1867,6 +1868,12 @@ impl ImageView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl TabCapabilities for gpui::Entity<ImageView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
     }
 }
 

@@ -2,6 +2,7 @@ mod export;
 mod ocr;
 use super::{Command, name};
 use crate::file_watch::Stamp;
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -5415,6 +5416,22 @@ impl PdfView {
     }
 }
 
+impl TabCapabilities for gpui::Entity<PdfView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+}
+
+impl TabEdits for gpui::Entity<PdfView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
+
 impl Focusable for PdfView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.shell.focus.clone()
@@ -7647,6 +7664,11 @@ mod tests {
                 );
             })
             .unwrap();
+        let view = window.root(cx).unwrap();
+        assert!(
+            cx.update(|cx| TabEdits::is_dirty(&view, cx)),
+            "the edit reaches the tab's dirty capability"
+        );
 
         // A permission-restricted document refuses destructive edits with
         // the honest explanation and reveals the rail that carries it.

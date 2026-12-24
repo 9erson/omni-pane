@@ -1,4 +1,5 @@
 use super::name;
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
@@ -254,6 +255,12 @@ impl JsonTreeView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+impl TabCapabilities for gpui::Entity<JsonTreeView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
     }
 }
 

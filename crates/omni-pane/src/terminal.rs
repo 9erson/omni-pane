@@ -2,6 +2,7 @@ mod input;
 mod paint;
 mod session;
 
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use std::{env, path::PathBuf, time::Duration};
 
 use alacritty_terminal::{
@@ -433,6 +434,12 @@ impl Terminal {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+}
+
+impl TabCapabilities for gpui::Entity<Terminal> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
     }
 }
 

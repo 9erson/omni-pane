@@ -8,6 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
 use gpui::{
@@ -1150,6 +1151,12 @@ fn file_stem(path: &Path) -> String {
         .and_then(|stem| stem.to_str())
         .unwrap_or("book")
         .to_owned()
+}
+
+impl TabCapabilities for gpui::Entity<EpubView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
 }
 
 impl Focusable for EpubView {

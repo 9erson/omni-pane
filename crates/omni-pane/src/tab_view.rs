@@ -1,3 +1,4 @@
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use crate::{
     Workspace, audio::AudioView, browser::Browser, commands::Command, docx::DocxView,
     epub::EpubView, files::Files, json_tree::JsonTreeView, large_file::LargeFile,
@@ -233,9 +234,18 @@ impl InspectorPreview {
     }
 }
 
-/// Exhaustive closed enum owning every tab view kind, its construction helpers,
-/// live-resource projection, metadata, rendering, rename propagation, and
-/// viewer command dispatch.
+/// A tab whose content could not be loaded; carries the message it shows.
+pub(super) struct ErrorTab(pub(super) String);
+
+impl TabCapabilities for ErrorTab {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+}
+
+/// Exhaustive closed enum owning every tab view kind and its construction
+/// helpers. Questions about a tab delegate through [`TabView::capabilities`]
+/// to the view that owns the answer.
 pub(super) enum TabView {
     Large(Entity<LargeFile>),
     Image(Entity<ImageView>),
@@ -251,7 +261,7 @@ pub(super) enum TabView {
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
     Browser(Entity<Browser>),
-    Error(String),
+    Error(ErrorTab),
 }
 
 /// The command dispatcher every viewer surface holds (context menus, HUD
@@ -456,7 +466,44 @@ impl TabView {
         }
     }
 
-    // --- Exhaustive operations across all 13 variants ---
+    // --- Capability queries, answered by the active view ---
+
+    /// The one variant-to-view delegation point: every capability query goes
+    /// through here, so a new kind adds a single arm.
+    pub(super) fn capabilities(&self) -> &dyn TabCapabilities {
+        match self {
+            Self::Large(view) => view,
+            Self::Image(view) => view,
+            Self::Pdf(view) => view,
+            Self::Sheet(view) => view,
+            Self::Audio(view) => view,
+            Self::Doc(view) => view,
+            Self::Markdown(view) => view,
+            Self::JsonTree(view) => view,
+            Self::Video(view) => view,
+            Self::Epub(view) => view,
+            Self::Editor(view) => view,
+            Self::Directory(view) => view,
+            Self::Terminal(view) => view,
+            Self::Browser(view) => view,
+            Self::Error(view) => view,
+        }
+    }
+
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.capabilities()
+            .edits()
+            .is_some_and(|edits| edits.is_dirty(cx))
+    }
+
+    /// Save the view's own edits; `None` when the view never owns any.
+    pub(super) fn save_edits(&self, cx: &mut App) -> Option<gpui::Task<Result<(), String>>> {
+        self.capabilities()
+            .edits()
+            .map(|edits| edits.save_edits(cx))
+    }
+
+    // --- Exhaustive operations across all variants ---
 
     /// Project the live view's current resource (unflushed terminal cwd,
     /// browser url, directory path, or viewer zoom/page/sheet/audio state).
@@ -565,50 +612,6 @@ impl TabView {
             | Self::Video(_)
             | Self::Editor(_)
             | Self::Directory(_)
-            | Self::Error(_) => None,
-        }
-    }
-
-    pub(super) fn is_dirty(&self, cx: &App) -> bool {
-        match self {
-            Self::Doc(view) => view.read(cx).is_dirty(cx),
-            Self::Sheet(view) => view.read(cx).is_dirty(),
-            Self::Audio(view) => view.read(cx).is_dirty(),
-            // #438: an edited PDF participates in every dirty path —
-            // tab-strip dot, close prompts, preview replacement.
-            Self::Pdf(view) => view.read(cx).is_dirty(),
-            Self::Editor(_)
-            | Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
-            | Self::Error(_) => false,
-        }
-    }
-
-    pub(super) fn save_edits(&self, cx: &mut App) -> Option<gpui::Task<Result<(), String>>> {
-        match self {
-            Self::Doc(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Sheet(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Audio(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            // #438: ⌘S and the close prompt's Save route through the same
-            // atomic in-place save the palette command uses.
-            Self::Pdf(view) => Some(view.update(cx, |v, cx| v.save_edits(cx))),
-            Self::Editor(_)
-            | Self::Large(_)
-            | Self::Epub(_)
-            | Self::Image(_)
-            | Self::Markdown(_)
-            | Self::JsonTree(_)
-            | Self::Video(_)
-            | Self::Directory(_)
-            | Self::Terminal(_)
-            | Self::Browser(_)
             | Self::Error(_) => None,
         }
     }
@@ -935,7 +938,7 @@ impl TabView {
                 }
                 None
             }
-            Self::Error(message) => Some(message.as_str()),
+            Self::Error(error) => Some(error.0.as_str()),
             Self::Markdown(_) | Self::Editor(_) | Self::Directory(_) | Self::Video(_) => None,
         };
         if let Some(message) = error {
@@ -964,7 +967,7 @@ impl TabView {
             Self::Video(view) => view.clone().into_any_element(),
             Self::Large(view) => view.clone().into_any_element(),
             Self::Epub(view) => view.clone().into_any_element(),
-            Self::Error(error) => div().p_4().child(error.clone()).into_any_element(),
+            Self::Error(error) => div().p_4().child(error.0.clone()).into_any_element(),
         }
     }
 

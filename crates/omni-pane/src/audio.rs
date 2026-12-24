@@ -1,6 +1,7 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
@@ -3393,6 +3394,22 @@ fn paint_seek_bar(
 }
 
 use crate::viewer::px_f64;
+
+impl TabCapabilities for gpui::Entity<AudioView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+}
+
+impl TabEdits for gpui::Entity<AudioView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
+    }
+}
 
 impl Focusable for AudioView {
     fn focus_handle(&self, _: &App) -> FocusHandle {

@@ -1,3 +1,4 @@
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
     prelude::*,
@@ -368,6 +369,12 @@ impl Browser {
         }
     }
 }
+impl TabCapabilities for gpui::Entity<Browser> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+}
+
 impl Focusable for Browser {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.address.read(cx).focus_handle(cx)

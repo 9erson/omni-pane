@@ -180,7 +180,7 @@ impl Workspace {
         this
     }
 
-    fn files(
+    pub(super) fn files(
         roots: Vec<PathBuf>,
         directory: Option<PathBuf>,
         w: &mut Window,

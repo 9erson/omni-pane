@@ -1,6 +1,8 @@
 mod watch;
 // Targeted imports (replacing the crate-root glob).
 use super::{TabView, Workspace, home};
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
+use crate::tab_view::ErrorTab;
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window};
 use gpui_component::input::{InputEvent, InputState, TabSize};
 use omni_core::buffers::Buffer;
@@ -11,6 +13,12 @@ use std::path::{Path, PathBuf};
 /// `omni_core::languages::current_language`.
 pub(super) fn language_for_path(path: Option<&Path>) -> std::borrow::Cow<'static, str> {
     omni_core::languages::current_language(path)
+}
+
+impl TabCapabilities for gpui::Entity<InputState> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
 }
 
 impl Workspace {
@@ -70,10 +78,10 @@ impl Workspace {
                     Some(path) => match omni_core::read_text(path) {
                         Ok(text) => text,
                         Err(error) => {
-                            return TabView::Error(format!(
+                            return TabView::Error(ErrorTab(format!(
                                 "Cannot open {}: {error}",
                                 path.display()
-                            ));
+                            )));
                         }
                     },
                     None => String::new(),

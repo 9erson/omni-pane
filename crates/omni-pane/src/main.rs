@@ -121,6 +121,9 @@ mod sidebar_open_test;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;
+mod tab_capabilities;
+#[cfg(test)]
+mod tab_capabilities_test;
 #[cfg(test)]
 mod tab_dispatch_test;
 #[cfg(test)]

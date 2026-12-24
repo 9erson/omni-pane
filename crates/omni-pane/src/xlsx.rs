@@ -1,4 +1,5 @@
 use super::{Command, name};
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -2856,6 +2857,22 @@ impl SheetView {
             );
         }
         strip.into_any_element()
+    }
+}
+
+impl TabCapabilities for gpui::Entity<SheetView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        Some(self)
+    }
+}
+
+impl TabEdits for gpui::Entity<SheetView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -286,6 +287,12 @@ impl VideoView {
             VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
         }
         cx.notify();
+    }
+}
+
+impl TabCapabilities for gpui::Entity<VideoView> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
     }
 }
 

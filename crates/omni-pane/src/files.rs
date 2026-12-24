@@ -15,6 +15,7 @@ mod row_style_test;
 mod tree_selection_test;
 mod view;
 use crate::icons;
+use crate::tab_capabilities::{TabCapabilities, TabEdits};
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
 /// the shortcut resolved live from the window keymap (Settings overrides
@@ -100,6 +101,12 @@ pub enum FileEvent {
     FavoritesChanged(Vec<PathBuf>),
 }
 impl EventEmitter<FileEvent> for Files {}
+impl TabCapabilities for gpui::Entity<Files> {
+    fn edits(&self) -> Option<&dyn TabEdits> {
+        None
+    }
+}
+
 impl Focusable for Files {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
