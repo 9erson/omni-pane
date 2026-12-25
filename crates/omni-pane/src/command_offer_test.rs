@@ -124,6 +124,7 @@ impl Harness {
         let offered = self.offered(cx, tab);
         if tab == self.current(cx) {
             self.assert_runner_accepts(cx, &offered);
+            self.assert_export_menu_matches(cx);
         }
         let menu = self.menu(cx, tab);
         let expected: Vec<_> = offered.iter().copied().filter(|c| own(c)).collect();
@@ -133,6 +134,32 @@ impl Harness {
             assert!(offered.contains(command), "menu alone offers {command:?}");
         }
         menu
+    }
+
+    /// File > Export lists exactly the palette's export rows.
+    #[track_caller]
+    pub(crate) fn assert_export_menu_matches(&self, cx: &mut TestAppContext) {
+        let (menu_bar, palette) = self
+            .window
+            .update(cx, |_, window, cx| {
+                let workspace = self.workspace.read(cx);
+                let mut menu_bar: Vec<String> = workspace
+                    .export_rows(window, cx)
+                    .into_iter()
+                    .map(|(label, _)| label.to_owned())
+                    .collect();
+                let mut palette: Vec<String> = workspace
+                    .palette_matches(window, cx)
+                    .into_iter()
+                    .filter(|(_, command)| crate::command_registry::is_export(command))
+                    .map(|(label, _)| label)
+                    .collect();
+                menu_bar.sort();
+                palette.sort();
+                (menu_bar, palette)
+            })
+            .unwrap();
+        assert_eq!(menu_bar, palette, "File > Export and the palette differ");
     }
 
     #[track_caller]
@@ -232,7 +259,7 @@ fn wav_bytes() -> Vec<u8> {
 }
 
 #[gpui::test]
-fn audio_exports_and_markers_follow_the_file(cx: &mut TestAppContext) {
+fn regression_audio_artwork_and_source_exports_follow_the_file(cx: &mut TestAppContext) {
     let dir = folder("audio", &[("a.wav", &wav_bytes())]);
     cx.executor().allow_parking();
     let h = open(cx, vec![dir.join("a.wav")]);
@@ -412,7 +439,9 @@ fn image_menu_follows_the_images_format_and_pages(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn every_document_format_offers_convert_and_edits_only_in_edit_mode(cx: &mut TestAppContext) {
+fn regression_convert_is_offered_for_odt_and_rtf_and_edits_only_in_edit_mode(
+    cx: &mut TestAppContext,
+) {
     let dir = folder("doc", &[("bad.docx", b"nope")]);
     cx.executor().allow_parking();
     let bold = Command::Viewer(ViewerCommand::Doc(DocCommand::Bold));
@@ -609,7 +638,7 @@ fn book_copy_selection_needs_a_live_selection_everywhere(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn pdf_text_markup_needs_a_selection_everywhere(cx: &mut TestAppContext) {
+fn regression_pdf_text_markup_needs_a_selection_everywhere(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "markup") else {
         return;
     };
@@ -665,6 +694,130 @@ fn protected_pdf_hides_page_edits_and_a_shortcut_says_why(cx: &mut TestAppContex
             Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
         );
     });
+}
+
+#[gpui::test]
+fn pdf_menus_match_while_loading_and_after_a_failure(cx: &mut TestAppContext) {
+    let dir = folder(
+        "pdf-states",
+        &[("a.pdf", &pdf_bytes()), ("bad.pdf", b"%PDF-1.7")],
+    );
+    cx.executor().allow_parking();
+    let h = open_unparked(cx, vec![dir.join("a.pdf")]);
+    let tab = h.current(cx);
+    let loading = h.assert_menu_matches(cx, tab, is_pdf);
+    assert!(!loading.contains(&pdf(PdfCommand::DeletePages)));
+    assert!(!loading.contains(&pdf(PdfCommand::ExportText)));
+
+    if !crate::pdf::engine_available_for_test() {
+        eprintln!("skipped: no PDFium library");
+        return;
+    }
+    let h = open(cx, vec![dir.join("bad.pdf")]);
+    let tab = h.current(cx);
+    let view = h.pdf(cx);
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).has_failed_for_test()));
+    let failed = h.assert_menu_matches(cx, tab, is_pdf);
+    assert!(!failed.contains(&pdf(PdfCommand::DeletePages)));
+}
+
+#[gpui::test]
+fn compare_menu_matches(cx: &mut TestAppContext) {
+    if !crate::pdf::engine_available_for_test() {
+        eprintln!("skipped: no PDFium library");
+        return;
+    }
+    let dir = folder(
+        "compare",
+        &[
+            ("a.pdf", &pdf_bytes()),
+            ("b.pdf", &pdf_bytes()),
+            ("c.txt", b"c"),
+        ],
+    );
+    let h = open(cx, vec![dir.join("c.txt")]);
+    let pair = vec![dir.join("a.pdf"), dir.join("b.pdf")];
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                workspace.run_with_targets(Command::ComparePdfs, Some(pair), window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tab = h.current(cx);
+    let menu = h.assert_menu_matches(cx, tab, |command| {
+        matches!(command, Command::Viewer(ViewerCommand::Compare(_)))
+    });
+    assert!(!menu.is_empty());
+}
+
+#[gpui::test]
+fn media_menus_match_before_loading_and_after_a_failure(cx: &mut TestAppContext) {
+    let wav = wav_bytes();
+    let clip = include_bytes!("../../omni-core/src/video_convert/testdata/clip.mp4");
+    let dir = folder(
+        "early",
+        &[
+            ("a.wav", &wav),
+            ("bad.wav", b"nope"),
+            ("clip.mp4", clip),
+            ("bad.png", b"nope"),
+            ("bad.docx", b"nope"),
+            ("a.pdf", &pdf_bytes()),
+            ("bad.pdf", b"%PDF-1.7"),
+            ("c.txt", b"c"),
+        ],
+    );
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+        .save(dir.join("still.png"))
+        .unwrap();
+    crate::doc_edit_test::write_document(&dir.join("a.docx"), &["alpha"]);
+    cx.executor().allow_parking();
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..50 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    type Own = fn(&Command) -> bool;
+    let video: Own = |c| matches!(c, Command::Viewer(ViewerCommand::Video(_)));
+    for (name, own) in [
+        ("a.wav", is_audio as Own),
+        ("bad.wav", is_audio),
+        ("clip.mp4", video),
+        ("still.png", is_image),
+        ("bad.png", is_image),
+        ("a.docx", is_doc),
+        ("bad.docx", is_doc),
+    ] {
+        let h = open_unparked(cx, vec![dir.join(name)]);
+        let tab = h.current(cx);
+        h.assert_menu_matches(cx, tab, own);
+        settle(cx);
+        h.assert_menu_matches(cx, tab, own);
+    }
+
+    if !crate::pdf::engine_available_for_test() {
+        eprintln!("skipped: no PDFium library");
+        return;
+    }
+    let compare: Own = |c| matches!(c, Command::Viewer(ViewerCommand::Compare(_)));
+    for second in ["a.pdf", "bad.pdf"] {
+        let h = open(cx, vec![dir.join("c.txt")]);
+        let pair = vec![dir.join("a.pdf"), dir.join(second)];
+        h.window
+            .update(cx, |_, window, cx| {
+                h.workspace.update(cx, |workspace, cx| {
+                    workspace.run_with_targets(Command::ComparePdfs, Some(pair), window, cx)
+                })
+            })
+            .unwrap();
+        let tab = h.current(cx);
+        h.assert_menu_matches(cx, tab, compare);
+        settle(cx);
+        h.assert_menu_matches(cx, tab, compare);
+    }
 }
 
 #[gpui::test]
@@ -724,7 +877,7 @@ fn inspector_actions_follow_the_gate(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_background_pane_menu_reflects_its_own_tab(cx: &mut TestAppContext) {
+fn regression_a_background_pane_menu_reflects_its_own_tab(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "background") else {
         return;
     };
