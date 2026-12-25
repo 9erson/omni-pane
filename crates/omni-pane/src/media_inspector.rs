@@ -3,6 +3,7 @@
 //! count as unsaved content until an explicit Save or safe copy.
 
 use crate::commands::Command;
+use crate::text_input::SetText as _;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, Subscription,
     Window, div, prelude::*, px,
@@ -60,7 +61,7 @@ pub(crate) fn keyword_input<V: KeywordHost>(
         if matches!(event, InputEvent::PressEnter { .. }) {
             let typed = input.read(cx).value().to_string();
             if view.add_keyword(&typed, cx) {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
+                input.update(cx, |input, cx| input.set_text("", window, cx));
             }
         }
     });
@@ -178,12 +179,14 @@ pub(crate) fn render(
                 let toggles = part.toggles.into_iter().enumerate().map(|(at, toggle)| {
                     let run = run.clone();
                     let id = format!("inspector-part-{index}-{at}");
-                    Button::new(gpui::SharedString::from(id))
-                        .label(toggle.label)
-                        .xsmall()
-                        .selected(toggle.on)
-                        .tooltip(format!("{} {}", toggle.tooltip, part.name))
-                        .on_click(move |_, window, cx| run(toggle.command, window, cx))
+                    crate::ui::labeled_button(
+                        gpui::SharedString::from(id),
+                        gpui_component::Size::XSmall,
+                    )
+                    .label(toggle.label)
+                    .selected(toggle.on)
+                    .tooltip(format!("{} {}", toggle.tooltip, part.name))
+                    .on_click(move |_, window, cx| run(toggle.command, window, cx))
                 });
                 let toggles: Vec<_> = toggles.collect();
                 div()
@@ -211,10 +214,12 @@ pub(crate) fn render(
                 .children(media.actions.into_iter().enumerate().map(
                     |(index, (label, command))| {
                         let run = run.clone();
-                        Button::new(("inspector-media-action", index))
-                            .label(label)
-                            .xsmall()
-                            .on_click(move |_, window, cx| run(command, window, cx))
+                        crate::ui::labeled_button(
+                            ("inspector-media-action", index),
+                            gpui_component::Size::XSmall,
+                        )
+                        .label(label)
+                        .on_click(move |_, window, cx| run(command, window, cx))
                     },
                 )),
         )

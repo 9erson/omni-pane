@@ -6,7 +6,7 @@
 //! window cannot provide.
 
 use gpui::{AppContext, Context, Entity, TestAppContext, Window};
-use gpui_component::{Root, input::InputState};
+use gpui_component::{Root, input::EditorState};
 use omni_core::{MediaState, Store, ViewerKind};
 use std::path::{Path, PathBuf};
 
@@ -98,7 +98,7 @@ fn every_kind(
     views.push(("large", TabView::paged(blob, 950, w, cx)));
     views.push((
         "editor",
-        TabView::Editor(cx.new(|cx| InputState::new(w, cx))),
+        TabView::Editor(cx.new(|cx| EditorState::new(w, cx))),
     ));
     views.push((
         "directory",

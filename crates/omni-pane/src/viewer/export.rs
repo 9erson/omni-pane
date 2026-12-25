@@ -6,6 +6,7 @@
 
 use super::ImageView;
 use crate::commands::Command;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, KeyBinding,
@@ -13,7 +14,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Disableable as _, Selectable as _, Sizable,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Escape, Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
@@ -167,7 +168,7 @@ impl ImageView {
         });
         let matte = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
-            state.set_value(hex(settings.matte), window, cx);
+            state.set_text(hex(settings.matte), window, cx);
             state
         });
         let subscriptions = vec![
@@ -205,7 +206,7 @@ impl ImageView {
             });
         });
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.export_dialog = Some(ExportDialog {
             settings,
             source,
@@ -225,7 +226,7 @@ impl ImageView {
 
     pub(super) fn close_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.export_dialog.take().is_some() {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -273,7 +274,7 @@ impl ImageView {
         if let Some(dialog) = &self.export_dialog {
             dialog
                 .matte
-                .update(cx, |state, cx| state.set_value(hex(color), window, cx));
+                .update(cx, |state, cx| state.set_text(hex(color), window, cx));
         }
         self.change_export(|s| s.matte = color, cx);
     }
@@ -363,8 +364,7 @@ impl ImageView {
                 .child(div().w(px(72.)).flex_shrink_0().child(label))
         };
         let choice = |id: (&'static str, usize), label: String, selected: bool| {
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .selected(selected)
                 .when(selected, |b| b.primary())
@@ -518,21 +518,25 @@ impl ImageView {
                     .flex()
                     .gap_1()
                     .child(
-                        Button::new("image-export-confirm")
-                            .small()
-                            .primary()
-                            .label("Export…")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.confirm_export(window, cx)),
-                            ),
+                        crate::ui::labeled_button(
+                            "image-export-confirm",
+                            gpui_component::Size::Small,
+                        )
+                        .primary()
+                        .label("Export…")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.confirm_export(window, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("image-export-cancel")
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_export_dialog(window, cx)
-                            })),
+                        crate::ui::labeled_button(
+                            "image-export-cancel",
+                            gpui_component::Size::Small,
+                        )
+                        .label("Cancel")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_export_dialog(window, cx)),
+                        ),
                     ),
             );
         Some(

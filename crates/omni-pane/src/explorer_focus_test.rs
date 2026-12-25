@@ -68,7 +68,7 @@ fn toggle_explorer_hands_focus_between_sidebar_and_active_view(cx: &mut TestAppC
                 .read(cx)
                 .active_view_focus(cx)
                 .expect("editor focus handle");
-            window.focus(&active_focus);
+            window.focus(&active_focus, cx);
             assert!(!workspace.read(cx).state.explorer());
 
             // Hidden → visible: focus moves into the Explorer immediately.
@@ -113,7 +113,7 @@ fn focus_explorer_reveals_when_hidden_and_refocuses_when_visible(cx: &mut TestAp
                 .read(cx)
                 .active_view_focus(cx)
                 .expect("editor focus handle");
-            window.focus(&active_focus);
+            window.focus(&active_focus, cx);
 
             // Hidden: Focus Explorer reveals it and takes focus.
             workspace.update(cx, |ws, cx| {
@@ -131,7 +131,7 @@ fn focus_explorer_reveals_when_hidden_and_refocuses_when_visible(cx: &mut TestAp
                 .read(cx)
                 .active_view_focus(cx)
                 .expect("editor focus handle");
-            window.focus(&active_focus);
+            window.focus(&active_focus, cx);
             workspace.update(cx, |ws, cx| {
                 ws.run(Command::FocusExplorer, window, cx);
             });

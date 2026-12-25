@@ -172,7 +172,7 @@ impl PdfView {
                 || fs::metadata(&self.path).is_ok_and(|m| m.permissions().readonly()),
             error: None,
         };
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.sign_panel = Some(panel);
         cx.notify();
     }
@@ -182,7 +182,7 @@ impl PdfView {
             return;
         }
         self.sign_panel = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -357,24 +357,23 @@ impl PdfView {
         };
         let file = panel.file.as_deref().map_or("No file chosen".into(), name);
         let mut identities = div().flex().flex_wrap().gap_2().child(
-            Button::new("pdf-sign-keychain")
-                .small()
+            crate::ui::labeled_button("pdf-sign-keychain", gpui_component::Size::Small)
                 .disabled(busy)
                 .label("Use Keychain…")
                 .on_click(cx.listener(|this, _, _, cx| this.list_keychain_identities(cx))),
         );
         for (i, identity) in panel.identities.iter().flatten().enumerate() {
-            let button = Button::new(("pdf-sign-identity", i))
-                .small()
-                .disabled(busy)
-                .label(identity.label.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(panel) = &mut this.sign_panel {
-                        panel.chosen = Some(i);
-                        panel.error = None;
-                        cx.notify();
-                    }
-                }));
+            let button =
+                crate::ui::labeled_button(("pdf-sign-identity", i), gpui_component::Size::Small)
+                    .disabled(busy)
+                    .label(identity.label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(panel) = &mut this.sign_panel {
+                            panel.chosen = Some(i);
+                            panel.error = None;
+                            cx.notify();
+                        }
+                    }));
             identities = identities.child(if panel.chosen == Some(i) {
                 button.primary()
             } else {
@@ -383,16 +382,16 @@ impl PdfView {
         }
         let mut corners = div().flex().flex_wrap().gap_2();
         for (i, (label, _)) in CORNERS.into_iter().enumerate() {
-            let button = Button::new(("pdf-sign-corner", i))
-                .small()
-                .disabled(busy)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(panel) = &mut this.sign_panel {
-                        panel.corner = i;
-                        cx.notify();
-                    }
-                }));
+            let button =
+                crate::ui::labeled_button(("pdf-sign-corner", i), gpui_component::Size::Small)
+                    .disabled(busy)
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(panel) = &mut this.sign_panel {
+                            panel.corner = i;
+                            cx.notify();
+                        }
+                    }));
             corners = corners.child(if panel.corner == i {
                 button.primary()
             } else {
@@ -422,8 +421,7 @@ impl PdfView {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("pdf-sign-file")
-                            .small()
+                        crate::ui::labeled_button("pdf-sign-file", gpui_component::Size::Small)
                             .disabled(busy)
                             .label("Choose .p12 / .pfx…")
                             .on_click(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
@@ -450,23 +448,20 @@ impl PdfView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("pdf-sign-save")
-                            .small()
+                        crate::ui::labeled_button("pdf-sign-save", gpui_component::Size::Small)
                             .primary()
                             .disabled(busy || panel.read_only)
                             .label(if busy { "Signing…" } else { "Sign and Save" })
                             .on_click(cx.listener(|this, _, w, cx| this.sign_pdf(false, w, cx))),
                     )
                     .child(
-                        Button::new("pdf-sign-copy")
-                            .small()
+                        crate::ui::labeled_button("pdf-sign-copy", gpui_component::Size::Small)
                             .disabled(busy)
                             .label("Sign a Copy")
                             .on_click(cx.listener(|this, _, w, cx| this.sign_pdf(true, w, cx))),
                     )
                     .child(
-                        Button::new("pdf-sign-cancel")
-                            .small()
+                        crate::ui::labeled_button("pdf-sign-cancel", gpui_component::Size::Small)
                             .disabled(busy)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, w, cx| this.close_sign_panel(w, cx))),

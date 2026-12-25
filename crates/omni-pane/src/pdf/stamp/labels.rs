@@ -119,65 +119,66 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
         "Each range numbers pages from its start page to the next. No ranges removes the labels.",
     );
     for (index, row) in rows.iter().enumerate() {
-        list =
-            list.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(field("From page", &row.start, 60.))
-                    .child(
-                        Button::new(("pdf-label-style", index))
-                            .small()
-                            .label(style_label(row.style))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(row) =
-                                    this.label_rows().and_then(|rows| rows.get_mut(index))
-                                {
-                                    let at = LabelStyle::ALL
-                                        .iter()
-                                        .position(|s| *s == row.style)
-                                        .unwrap_or(0);
-                                    row.style = LabelStyle::ALL[(at + 1) % LabelStyle::ALL.len()];
-                                    cx.notify();
-                                }
-                            })),
+        list = list.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(field("From page", &row.start, 60.))
+                .child(
+                    crate::ui::labeled_button(
+                        ("pdf-label-style", index),
+                        gpui_component::Size::Small,
                     )
-                    .child(field("Prefix", &row.prefix, 90.))
-                    .child(field("Start at", &row.value, 60.))
-                    .child(
-                        Button::new(("pdf-label-up", index))
-                            .small()
-                            .label("↑")
-                            .disabled(index == 0)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                    .label(style_label(row.style))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(row) = this.label_rows().and_then(|rows| rows.get_mut(index)) {
+                            let at = LabelStyle::ALL
+                                .iter()
+                                .position(|s| *s == row.style)
+                                .unwrap_or(0);
+                            row.style = LabelStyle::ALL[(at + 1) % LabelStyle::ALL.len()];
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(field("Prefix", &row.prefix, 90.))
+                .child(field("Start at", &row.value, 60.))
+                .child(
+                    crate::ui::labeled_button(("pdf-label-up", index), gpui_component::Size::Small)
+                        .label("↑")
+                        .disabled(index == 0)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.move_label_row(index, false, cx)
-                            })),
+                            }),
+                        ),
+                )
+                .child(
+                    crate::ui::labeled_button(
+                        ("pdf-label-down", index),
+                        gpui_component::Size::Small,
                     )
-                    .child(
-                        Button::new(("pdf-label-down", index))
-                            .small()
-                            .label("↓")
-                            .disabled(index + 1 == rows.len())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.move_label_row(index, true, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("pdf-label-remove", index))
-                            .small()
-                            .label("Remove")
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_label_row(index, cx)),
-                            ),
+                    .label("↓")
+                    .disabled(index + 1 == rows.len())
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.move_label_row(index, true, cx)),
                     ),
-            );
+                )
+                .child(
+                    crate::ui::labeled_button(
+                        ("pdf-label-remove", index),
+                        gpui_component::Size::Small,
+                    )
+                    .label("Remove")
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_label_row(index, cx))),
+                ),
+        );
     }
     list.child(
-        div().child(
-            Button::new("pdf-label-add")
-                .small()
+        div().flex().child(
+            crate::ui::labeled_button("pdf-label-add", gpui_component::Size::Small)
                 .label("Add Range")
                 .on_click(cx.listener(|this, _, w, cx| this.add_label_row(w, cx))),
         ),

@@ -1,4 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
+use crate::text_input::SetText as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -7,8 +8,8 @@ use super::{
     Browser, Database, FileEvent, Files, Preferences, TabView, Terminal, Workspace, browser, home,
     name,
 };
-use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, Timer, Window};
-use gpui_component::input::InputState;
+use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, Window};
+use gpui_component::input::EditorState;
 use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
 /// Focus policy for a path open (#228): what happens to keyboard focus
@@ -255,7 +256,7 @@ impl Workspace {
         let position = input.read(cx).text().offset_to_position(byte_offset);
         input.update(cx, |input, cx| input.set_cursor_position(position, w, cx));
         let handle = input.read(cx).focus_handle(cx);
-        w.focus(&handle);
+        w.focus(&handle, cx);
         true
     }
 
@@ -405,6 +406,8 @@ impl Workspace {
             scores: HashMap::new(),
             find_bars: HashMap::new(),
             auto_pairs: HashMap::new(),
+            editor_positions: HashMap::new(),
+            editor_indents: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -619,7 +622,9 @@ impl Workspace {
         self.refresh_find_bars(cx);
         if self.pending.is_none() {
             self.pending = Some(cx.spawn(async |weak, cx| {
-                Timer::after(Duration::from_millis(400)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.persist(cx);
                     this.pending = None;
@@ -819,7 +824,7 @@ impl Workspace {
         let current_name = name(&path);
         let input = cx.new(|cx| gpui_component::input::InputState::new(w, cx));
         input.update(cx, |input, cx| {
-            input.set_value(current_name, w, cx);
+            input.set_text(current_name, w, cx);
             input.focus(w, cx);
         });
         let sub = cx.subscribe_in(&input, w, |this, _input, event, w, cx| match event {
@@ -963,7 +968,7 @@ impl Workspace {
                 .and_then(|v| v.focus_handle(cx))
                 .or_else(|| self.score_pages_focus(self.state.current(), cx))
                 .unwrap_or_else(|| self.focus.clone());
-            w.focus(&handle);
+            w.focus(&handle, cx);
         }
         self.changed(cx);
     }
@@ -1095,6 +1100,8 @@ impl Workspace {
             self.previews.remove(&tab);
             self.scores.remove(&tab);
             self.auto_pairs.remove(&tab);
+            self.editor_positions.remove(&tab);
+            self.editor_indents.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
             self.buffers.remove(doc);
@@ -1317,7 +1324,7 @@ impl Workspace {
         if keep_explorer_focus {
             let explorer_handle = gpui::Focusable::focus_handle(self.explorer.read(cx), cx);
             if !explorer_handle.is_focused(w) {
-                w.focus(&explorer_handle);
+                w.focus(&explorer_handle, cx);
             }
         }
     }
@@ -1647,7 +1654,7 @@ impl Workspace {
 
     /// Every open editor view of this document, regardless of which pane
     /// or split hosts it — the one document-view scan in the codebase.
-    pub(super) fn editor_views_of(&self, doc: Id) -> Vec<Entity<InputState>> {
+    pub(super) fn editor_views_of(&self, doc: Id) -> Vec<Entity<EditorState>> {
         self.views
             .iter()
             .filter_map(|(&id, view)| {
@@ -2085,7 +2092,7 @@ impl Workspace {
     fn arm_toast_expiry(&self, lifetime_ms: u64, cx: &mut Context<Self>) {
         let lifetime = Duration::from_millis(lifetime_ms);
         cx.spawn(async move |weak, cx| {
-            Timer::after(lifetime).await;
+            cx.background_executor().timer(lifetime).await;
             let _ = weak.update(cx, |this, cx| {
                 this.toasts.expire(crate::epoch_ms());
                 cx.notify();
@@ -2891,14 +2898,13 @@ impl Workspace {
             const POLL_MS: u64 = 25;
             const MAX_WAIT_MS: u64 = 1_500;
             let mut waited = 0u64;
-            while waited < MAX_WAIT_MS && jobs.read_with(cx, |j, _| j.has_active()).unwrap_or(false)
-            {
+            while waited < MAX_WAIT_MS && jobs.read_with(cx, |j, _| j.has_active()) {
                 cx.background_executor()
                     .timer(Duration::from_millis(POLL_MS))
                     .await;
                 waited += POLL_MS;
             }
-            let _ = cx.update(|cx| cx.quit());
+            cx.update(|cx| cx.quit());
         })
         .detach();
     }

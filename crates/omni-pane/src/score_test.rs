@@ -279,9 +279,9 @@ impl Harness {
 
     pub(crate) fn keys(&self, cx: &mut TestAppContext, keys: &str) -> Shown {
         for key in keys.split(' ') {
-            self.window
+            crate::untyped(self.window)
                 .update(cx, |_, window, cx| {
-                    window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                    window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
                 })
                 .unwrap();
             cx.run_until_parked();
@@ -293,7 +293,7 @@ impl Harness {
         let view = self.view(cx);
         self.window
             .update(cx, |_, window, cx| {
-                window.focus(&gpui::Focusable::focus_handle(&view, cx));
+                window.focus(&gpui::Focusable::focus_handle(&view, cx), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -415,7 +415,7 @@ fn scrolling_moves_the_footer_and_drops_the_mark(cx: &mut TestAppContext) {
         let position = gpui::point(gpui::px(300.), gpui::px(300.));
         let mut window = gpui::VisualTestContext::from_window(h.window.into(), cx);
         window.simulate_mouse_move(position, None, gpui::Modifiers::default());
-        window.simulate_event(gpui::ScrollWheelEvent {
+        window.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(y))),
             ..Default::default()

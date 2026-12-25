@@ -313,13 +313,15 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                         .child("Presets"),
                 )
                 .children(chips.into_iter().enumerate().map(|(index, (id, name))| {
-                    Button::new(("convert-preset", index))
-                        .xsmall()
-                        .tab_index(700 + index as isize)
-                        .label(name)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.convert_load_preset(&id, w, cx);
-                        }))
+                    crate::ui::labeled_button(
+                        ("convert-preset", index),
+                        gpui_component::Size::XSmall,
+                    )
+                    .tab_index(700 + index as isize)
+                    .label(name)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.convert_load_preset(&id, w, cx);
+                    }))
                 }))
                 .child(
                     Button::new("convert-save-preset")
@@ -352,11 +354,13 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                     .gap_1()
                     .child(div().flex_1().child(Input::new(input).xsmall()))
                     .child(
-                        Button::new("convert-save-preset-confirm")
-                            .xsmall()
-                            .primary()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| this.convert_save_preset(cx))),
+                        crate::ui::labeled_button(
+                            "convert-save-preset-confirm",
+                            gpui_component::Size::XSmall,
+                        )
+                        .primary()
+                        .label("Save")
+                        .on_click(cx.listener(|this, _, _, cx| this.convert_save_preset(cx))),
                     ),
             )
         })

@@ -220,7 +220,7 @@ fn hex(c: u32) -> String {
 
 fn build_config(p: &Palette) -> Rc<ThemeConfig> {
     let mode = if p.dark { "dark" } else { "light" };
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "name": p.name,
         "mode": mode,
         "colors": {
@@ -278,6 +278,17 @@ fn build_config(p: &Palette) -> Rc<ThemeConfig> {
             }
         }
     });
+    // Status colors (danger, warning, success, info) derive from these.
+    for (name, color) in [
+        ("base.red", "#ef4444"),
+        ("base.yellow", "#eab308"),
+        ("base.green", "#22c55e"),
+        ("base.cyan", "#06b6d4"),
+        ("base.blue", "#3b82f6"),
+        ("base.magenta", "#9333ea"),
+    ] {
+        json["colors"][name] = color.into();
+    }
     Rc::new(serde_json::from_value(json).expect("valid built-in theme config"))
 }
 
@@ -304,6 +315,8 @@ pub fn apply(settings: &Settings, cx: &mut App) {
         let theme = Theme::global_mut(cx);
         theme.light_theme = light_cfg;
         theme.dark_theme = dark_cfg;
+        // A focused control tints its border and draws no halo around it.
+        theme.focus_ring = false;
     }
     let mode: ThemeMode = match settings.appearance {
         Appearance::System => cx.window_appearance().into(),

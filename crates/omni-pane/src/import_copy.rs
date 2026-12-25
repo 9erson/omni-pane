@@ -21,14 +21,7 @@ pub(crate) async fn place_copy(
     }
     let name = crate::name(&copy);
     let answer = cx.update(|cx| cx.prompt_for_new_path(&crate::home(), Some(&name)));
-    let picked = match answer {
-        Ok(answer) => answer.await,
-        Err(error) => {
-            remove_staged(&copy);
-            return Err(error.to_string());
-        }
-    };
-    let result = match picked {
+    let result = match answer.await {
         Ok(Ok(Some(destination))) => {
             let from = copy.clone();
             cx.background_executor()

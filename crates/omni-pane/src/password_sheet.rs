@@ -11,6 +11,7 @@ use crate::Workspace;
 use crate::commands::Overlay;
 use crate::large_file::LargeFile;
 use crate::tab_view::TabView;
+use crate::text_input::SetText as _;
 use gpui::{Context, Window, prelude::*, px};
 use gpui_component::{ActiveTheme, input::Input, input::InputState};
 use omni_core::pager;
@@ -142,7 +143,7 @@ impl Workspace {
                         sheet.attempts += 1;
                         sheet
                             .input
-                            .update(cx, |input, cx| input.set_value("", w, cx));
+                            .update(cx, |input, cx| input.set_text("", w, cx));
                         cx.notify();
                     }
                     Err(error) => {

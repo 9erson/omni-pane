@@ -2,11 +2,12 @@
 //! runtime-only, and recomputed from the live buffer; the literal matcher is
 //! the find-across-roots engine's.
 
+use crate::text_input::{MatchHighlights, SetText as _, reveal_offset};
 use std::ops::Range;
 
 use gpui::{AnyElement, AppContext as _, Context, Entity, Subscription, Window, prelude::*};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, IconName, Sizable as _, button::Button};
+use gpui_component::input::{EditorState, Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, IconName, Sizable as _};
 use omni_core::{Id, Resource};
 
 use crate::Workspace;
@@ -35,6 +36,7 @@ pub(crate) struct FindBar {
     pub(crate) current: usize,
     /// The query text and buffer the matches were computed from.
     seen: (String, bool, String),
+    pub(crate) highlights: MatchHighlights,
     _subscription: Subscription,
 }
 
@@ -80,7 +82,7 @@ impl FindBar {
 
 impl Workspace {
     /// The editor tab's input and document.
-    pub(crate) fn editor_tab(&self, tab: Id) -> Option<(Entity<InputState>, Id)> {
+    pub(crate) fn editor_tab(&self, tab: Id) -> Option<(Entity<EditorState>, Id)> {
         let input = self.views.get(&tab)?.as_editor()?.clone();
         match self.state.tab(tab)?.resource {
             Resource::Editor(doc) => Some((input, doc)),
@@ -123,11 +125,9 @@ impl Workspace {
                 }
             }
             FindVerb::Close => {
-                if self.find_bars.remove(&tab).is_some() {
-                    input.update(cx, |input, cx| {
-                        input.set_match_highlights(Vec::new(), None, cx);
-                        input.focus(w, cx);
-                    });
+                if let Some(bar) = self.find_bars.remove(&tab) {
+                    bar.highlights.remove(cx);
+                    input.update(cx, |input, cx| input.focus(w, cx));
                     cx.notify();
                 }
             }
@@ -170,6 +170,7 @@ impl Workspace {
                     matches: Vec::new(),
                     current: 0,
                     seen: Default::default(),
+                    highlights: MatchHighlights::new(&input, cx),
                     _subscription: subscription,
                 },
             );
@@ -177,7 +178,7 @@ impl Workspace {
         let query = self.find_bars[&tab].query.clone();
         query.update(cx, |field, cx| {
             if let Some(selected) = selected {
-                field.set_value(selected, w, cx);
+                field.set_text(selected, w, cx);
             }
             field.focus(w, cx);
         });
@@ -260,17 +261,15 @@ impl Workspace {
         let Some((input, _)) = self.editor_tab(tab) else {
             return;
         };
-        let Some(bar) = self.find_bars.get(&tab) else {
+        let Some(bar) = self.find_bars.get_mut(&tab) else {
             return;
         };
         let ranges = bar.ranges();
         let active = (!ranges.is_empty()).then_some(bar.current);
-        input.update(cx, |input, cx| {
-            if reveal && let Some(range) = active.and_then(|i| ranges.get(i)) {
-                input.reveal_offset(range.end, cx);
-            }
-            input.set_match_highlights(ranges, active, cx);
-        });
+        if reveal && let Some(range) = active.and_then(|i| ranges.get(i)) {
+            input.update(cx, |input, cx| reveal_offset(input, range.end, cx));
+        }
+        bar.highlights.set(&input, ranges, active, cx);
         cx.notify();
     }
 
@@ -278,7 +277,7 @@ impl Workspace {
     pub(crate) fn find_bar(&self, tab: Id, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = self.find_bars.get(&tab)?;
         let button = |id: &'static str, verb: FindVerb, cx: &mut Context<Self>| {
-            Button::new(id)
+            crate::ui::button(id)
                 .xsmall()
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.activate(tab, w, cx);

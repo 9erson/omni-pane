@@ -127,8 +127,9 @@ fn selected_paths(files: &Entity<Files>, cx: &TestAppContext) -> Vec<PathBuf> {
 fn key(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, keystroke: &str) {
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     vtc.simulate_event(gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
+        keystroke: crate::commands::parse_keystroke(keystroke).unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
 }
@@ -199,7 +200,7 @@ fn return_on_a_multi_selection_opens_the_whole_batch(cx: &mut TestAppContext) {
     window
         .update(cx, |_, window, cx| {
             let handle = files.read(cx).focus.clone();
-            window.focus(&handle);
+            window.focus(&handle, cx);
         })
         .unwrap();
     key(&window, cx, "enter");

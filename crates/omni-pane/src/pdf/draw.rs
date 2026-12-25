@@ -12,6 +12,7 @@
 //! appears the instant a drag commits, before the raster lands.
 
 use super::*;
+use crate::text_input::SetText as _;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_markup::{
     CanvasShape, MAX_INK_POINTS, PLACEHOLDER_TEXT, ShapeDraft, ShapeGeometry, ShapeKind,
@@ -317,7 +318,7 @@ impl PdfView {
         self.selected_shape = Some((page, index));
         self.shape_text_editing = Some((page, index));
         self.shape_text_input.update(cx, |input, cx| {
-            input.set_value(&words, window, cx);
+            input.set_text(&words, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -676,8 +677,8 @@ impl PdfView {
                     .h(px(((h * height) as f32).max(56.)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        gpui_component::input::Input::new(&self.shape_text_input)
-                            .h_full()
+                        gpui_component::input::Textarea::new(&self.shape_text_input)
+                            .h(gpui::relative(1.))
                             .small(),
                     ),
             );

@@ -3,6 +3,7 @@
 //! managed job that either swaps each file for a checked private copy (`Save`)
 //! or publishes a new sibling (`Save Copy`).
 
+use crate::text_input::SetText as _;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use gpui::{
     ParentElement, Styled, Window, div, img, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable,
+    button::ButtonVariants,
     input::{Input, InputState},
 };
 use omni_core::audio_tags::{self, AudioTags, Cover, Field, TagEdit, TagPatch};
@@ -210,7 +211,7 @@ impl Workspace {
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         let inputs = Field::ALL
             .map(|field| cx.new(|cx| InputState::new(window, cx).placeholder(field.label())))
             .to_vec();
@@ -248,7 +249,7 @@ impl Workspace {
                             let input = sheet.inputs[index].clone();
                             input.update(cx, |input, cx| {
                                 if common {
-                                    input.set_value(first, window, cx);
+                                    input.set_text(first, window, cx);
                                 } else {
                                     input.set_placeholder(
                                         "Multiple values · kept unless edited",
@@ -447,23 +448,20 @@ fn cover_row(sheet: &AudioTagSheet, cx: &mut Context<Workspace>) -> AnyElement {
         })
         .child(note)
         .child(
-            Button::new("audio-tags-cover")
-                .xsmall()
+            crate::ui::labeled_button("audio-tags-cover", gpui_component::Size::XSmall)
                 .label("Choose Image…")
                 .disabled(!sheet.loaded())
                 .on_click(cx.listener(|this, _, w, cx| this.choose_audio_cover(w, cx))),
         )
         .child(
-            Button::new("audio-tags-cover-remove")
-                .xsmall()
+            crate::ui::labeled_button("audio-tags-cover-remove", gpui_component::Size::XSmall)
                 .label("Remove")
                 .disabled(!sheet.loaded())
                 .on_click(cx.listener(|this, _, _, cx| this.set_audio_cover(TagEdit::Clear, cx))),
         )
         .when(sheet.cover != TagEdit::KeepExisting, |el| {
             el.child(
-                Button::new("audio-tags-cover-keep")
-                    .xsmall()
+                crate::ui::labeled_button("audio-tags-cover-keep", gpui_component::Size::XSmall)
                     .label("Undo")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_audio_cover(TagEdit::KeepExisting, cx)
@@ -497,17 +495,19 @@ pub(crate) fn render_overlay_audio_tags(
                 )
                 .when(sheet.mixed(index), |el| {
                     el.child(
-                        Button::new(("audio-tags-clear", index))
-                            .xsmall()
-                            .label(if cleared { "Keep" } else { "Clear all" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(sheet) = this.audio_tag_sheet() {
-                                    if !sheet.cleared.remove(&field) {
-                                        sheet.cleared.insert(field);
-                                    }
-                                    cx.notify();
+                        crate::ui::labeled_button(
+                            ("audio-tags-clear", index),
+                            gpui_component::Size::XSmall,
+                        )
+                        .label(if cleared { "Keep" } else { "Clear all" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(sheet) = this.audio_tag_sheet() {
+                                if !sheet.cleared.remove(&field) {
+                                    sheet.cleared.insert(field);
                                 }
-                            })),
+                                cx.notify();
+                            }
+                        })),
                     )
                 })
                 .into_any_element()
@@ -546,21 +546,18 @@ pub(crate) fn render_overlay_audio_tags(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("audio-tags-cancel")
-                        .small()
+                    crate::ui::labeled_button("audio-tags-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.close_audio_tag_sheet(w, cx))),
                 )
                 .child(
-                    Button::new("audio-tags-copy")
-                        .small()
+                    crate::ui::labeled_button("audio-tags-copy", gpui_component::Size::Small)
                         .label("Save Copy")
                         .disabled(blocked)
                         .on_click(cx.listener(|this, _, w, cx| this.save_audio_tags(true, w, cx))),
                 )
                 .child(
-                    Button::new("audio-tags-save")
-                        .small()
+                    crate::ui::labeled_button("audio-tags-save", gpui_component::Size::Small)
                         .primary()
                         .label("Save")
                         .disabled(blocked)

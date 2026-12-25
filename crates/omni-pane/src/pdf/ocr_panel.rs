@@ -1,6 +1,7 @@
 //! The OCR panel: page scope, languages, the bounded review and its actions.
 use super::export::Format;
 use super::*;
+use crate::text_input::SetText as _;
 use omni_core::pdf_ocr::{OcrPageMode, language_name};
 
 /// Most recognized pages, and characters of each, the review draws. The
@@ -40,7 +41,7 @@ impl PdfView {
             "1".into()
         };
         self.range_input
-            .update(cx, |input, cx| input.set_value(all, w, cx));
+            .update(cx, |input, cx| input.set_text(all, w, cx));
         if self.ocr.supported.is_none() {
             let query = cx
                 .background_executor()
@@ -128,8 +129,7 @@ impl PdfView {
     pub(super) fn ocr_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let row = || div().flex().items_center().gap_1().flex_wrap();
         let choice = |id: gpui::ElementId, label: String, on: bool| {
-            Button::new(id)
-                .small()
+            crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
                 .when(on, |b| b.primary())
         };
@@ -280,8 +280,7 @@ impl PdfView {
         ]
         .into_iter()
         .map(|(id, label, format)| {
-            Button::new(id)
-                .small()
+            crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if let Some(review) = &this.ocr.review {
@@ -292,8 +291,7 @@ impl PdfView {
         })
         .collect();
         buttons.push(
-            Button::new("pdf-ocr-apply")
-                .small()
+            crate::ui::labeled_button("pdf-ocr-apply", gpui_component::Size::Small)
                 .label("Apply to Document")
                 .on_click(cx.listener(|this, _, w, cx| this.apply_ocr(w, cx))),
         );

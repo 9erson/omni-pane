@@ -70,9 +70,9 @@ fn sheet_view(
 }
 
 fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -109,7 +109,7 @@ fn find_counts_steps_both_ways_and_wraps(cx: &mut TestAppContext) {
     // With the grid focused the backward bindings still step.
     window
         .update(cx, |_, window, cx| {
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();

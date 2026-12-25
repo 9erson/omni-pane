@@ -158,7 +158,7 @@ impl PdfView {
             if let Some((_, image)) = panel.preview {
                 cx.drop_image(image, Some(w));
             }
-            w.focus(&self.shell.focus);
+            w.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -452,17 +452,18 @@ impl PdfView {
                     .gap_2()
                     .when(panel.batch.is_none(), |el| {
                         el.child(
-                            Button::new("pdf-stamp-apply")
-                                .small()
-                                .primary()
-                                .disabled(busy)
-                                .label("Apply to Document")
-                                .on_click(cx.listener(|this, _, w, cx| this.apply_stamp(w, cx))),
+                            crate::ui::labeled_button(
+                                "pdf-stamp-apply",
+                                gpui_component::Size::Small,
+                            )
+                            .primary()
+                            .disabled(busy)
+                            .label("Apply to Document")
+                            .on_click(cx.listener(|this, _, w, cx| this.apply_stamp(w, cx))),
                         )
                     })
                     .child(
-                        Button::new("pdf-stamp-export")
-                            .small()
+                        crate::ui::labeled_button("pdf-stamp-export", gpui_component::Size::Small)
                             .disabled(busy)
                             .label(match &panel.batch {
                                 Some(paths) => format!("Number {} PDFs", paths.len()),
@@ -471,8 +472,7 @@ impl PdfView {
                             .on_click(cx.listener(|this, _, w, cx| this.export_stamp(w, cx))),
                     )
                     .child(
-                        Button::new("pdf-stamp-cancel")
-                            .small()
+                        crate::ui::labeled_button("pdf-stamp-cancel", gpui_component::Size::Small)
                             .disabled(busy)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, w, cx| this.close_stamp(w, cx))),

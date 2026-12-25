@@ -7,13 +7,14 @@
 //! dispatch-layer regressions (binding shadowing, context mismatch, focus
 //! loss); it does not cover the app's buffer sync on Change events.
 
+use crate::text_input::SetText as _;
 use gpui::{
-    Context, Entity, Focusable, IntoElement, Keystroke, ParentElement, Render, Styled,
-    TestAppContext, Window, div, prelude::*,
+    Context, Entity, Focusable, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
+    div, prelude::*,
 };
 use gpui_component::{
     ActiveTheme, Root,
-    input::{Input, InputState, TabSize},
+    input::{Editor, EditorState, TabSize},
 };
 use lsp_types::Position;
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use crate::{Preferences, commands};
 /// Mirrors the app shell: the component Root wrapping a Workspace-style
 /// container (tracked focus handle, capture Undo/Redo, global Run listener)
 /// whose pane content is the editor, rendered exactly as ui.rs renders it.
-struct Shell(Entity<InputState>, gpui::FocusHandle);
+struct Shell(Entity<EditorState>, gpui::FocusHandle);
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -39,8 +40,8 @@ impl Render for Shell {
             .capture_action(cx.listener(|_: &mut Self, _: &gpui_component::input::Redo, _, _| {}))
             .child(
                 div().flex_1().min_h_0().child(
-                    Input::new(&self.0)
-                        .h_full()
+                    Editor::new(&self.0)
+                        .h(gpui::relative(1.))
                         .appearance(false)
                         .bordered(false),
                 ),
@@ -48,18 +49,18 @@ impl Render for Shell {
     }
 }
 
-fn editor_window(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<InputState>) {
+fn editor_window(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<EditorState>) {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
         commands::install(cx);
     });
-    let input_slot: Rc<std::cell::RefCell<Option<Entity<InputState>>>> = Rc::default();
+    let input_slot: Rc<std::cell::RefCell<Option<Entity<EditorState>>>> = Rc::default();
     let slot = input_slot.clone();
     let window = cx.add_window(|window, cx| {
         let input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx)
-                .code_editor("python")
+            let mut input = EditorState::new(window, cx)
+                .language("python")
                 .searchable(true)
                 .line_number(true)
                 .soft_wrap(false)
@@ -68,11 +69,11 @@ fn editor_window(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<I
                     hard_tabs: false,
                 });
             // Python buffers carry the in-buffer completion provider.
-            input.lsp.completion_provider = Some(crate::completions::provider());
+            input.lsp_mut().completion_provider = Some(crate::completions::provider());
             input
         });
         input.update(cx, |input, cx| {
-            input.set_value("def f():\npass\n", window, cx);
+            input.set_text("def f():\npass\n", window, cx);
             // Caret at the start of the second line.
             input.set_cursor_position(
                 Position {
@@ -82,7 +83,7 @@ fn editor_window(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<I
                 window,
                 cx,
             );
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
         });
         *slot.borrow_mut() = Some(input.clone());
         let shell = cx.new(|cx| Shell(input.clone(), cx.focus_handle()));
@@ -94,11 +95,14 @@ fn editor_window(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<I
 }
 
 fn dispatch(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, key: &str) {
-    cx.dispatch_keystroke(window.clone().into(), Keystroke::parse(key).unwrap());
+    cx.dispatch_keystroke(
+        window.clone().into(),
+        crate::commands::parse_keystroke(key).unwrap(),
+    );
     cx.run_until_parked();
 }
 
-fn value(input: &Entity<InputState>, cx: &TestAppContext) -> String {
+fn value(input: &Entity<EditorState>, cx: &TestAppContext) -> String {
     cx.read(|cx| input.read(cx).value().to_string())
 }
 
@@ -109,7 +113,10 @@ fn tab_indents_current_line_by_tab_size(cx: &mut TestAppContext) {
     // Mirror the reported scenario: type enough to open the completion popup,
     // dismiss it with Escape, then press Tab on the line.
     for key in ["p", "a", "s"] {
-        cx.dispatch_keystroke(window.clone().into(), Keystroke::parse(key).unwrap());
+        cx.dispatch_keystroke(
+            window.clone().into(),
+            crate::commands::parse_keystroke(key).unwrap(),
+        );
     }
     cx.run_until_parked();
     dispatch(&window, cx, "escape");
@@ -141,7 +148,10 @@ fn tab_indents_current_line_by_tab_size(cx: &mut TestAppContext) {
 fn enter_dispatches_cleanly_while_the_completion_flow_is_live(cx: &mut TestAppContext) {
     let (window, input) = editor_window(cx);
     for key in ["p", "a", "s"] {
-        cx.dispatch_keystroke(window.clone().into(), Keystroke::parse(key).unwrap());
+        cx.dispatch_keystroke(
+            window.clone().into(),
+            crate::commands::parse_keystroke(key).unwrap(),
+        );
         cx.run_until_parked();
     }
     let with_query = value(&input, cx);

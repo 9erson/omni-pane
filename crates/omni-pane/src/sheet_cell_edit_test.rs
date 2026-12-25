@@ -92,7 +92,7 @@ fn focus_and_select(
                 let id = ws.state.current();
                 let sheet = ws.views[&id].as_sheet().expect("sheet view").clone();
                 let focus = sheet.read(cx).grid_focus_for_test();
-                window.focus(&focus);
+                window.focus(&focus, cx);
             });
         })
         .unwrap();
@@ -131,9 +131,9 @@ fn sheet_view(
 fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
     // Each keystroke in its own update: key events draw synchronously and
     // drawing inside an update double-leases the Root (path-bar prior art).
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -667,7 +667,7 @@ fn xlsx_overlay_tracks_zoom_and_scroll_then_commits_when_hidden(cx: &mut TestApp
     type_key(cx, &window, "z");
     let scroll = |cx: &mut TestAppContext, dy: f32| {
         let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
             ..Default::default()

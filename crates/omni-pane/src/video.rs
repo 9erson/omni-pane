@@ -19,8 +19,7 @@ use crate::file_watch;
 use crate::viewer_commands::{VideoCommand, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, render_error_card};
 use gpui_component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     menu::{ContextMenuExt, PopupMenu},
 };
 
@@ -596,8 +595,7 @@ impl Render for VideoView {
                 .flex()
                 .justify_center()
                 .child(
-                    Button::new("video-convert-to-mp4")
-                        .small()
+                    crate::ui::labeled_button("video-convert-to-mp4", gpui_component::Size::Small)
                         .primary()
                         .label("Convert to MP4…")
                         // Not a view listener: the command reads this view.
@@ -762,10 +760,16 @@ mod native {
             };
             // init consumes the allocation. Keep a single owner when the
             // player view is retained by both the host and the menu monitor.
+            // The view starts at the content's size, out of sight beside it,
+            // until the first paint places it. Starting at zero size makes
+            // AppKit grow the window: the resizing mask ties the player's
+            // width to the content's, and the player has a minimum width.
+            let size = content.bounds().size;
+            let waiting = NSRect::new(NSPoint::new(size.width, 0.), size);
             let allocated: objc2::rc::Allocated<AnyObject> =
                 unsafe { msg_send![class!(AVPlayerView), alloc] };
             let initialized: Option<Retained<AnyObject>> =
-                unsafe { msg_send![allocated, initWithFrame: NSRect::ZERO] };
+                unsafe { msg_send![allocated, initWithFrame: waiting] };
             let Some(initialized) = initialized else {
                 return Err("The native video surface is unavailable.".into());
             };

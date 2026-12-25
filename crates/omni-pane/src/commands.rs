@@ -1,4 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
+use crate::text_input::SetText as _;
 use std::cell::OnceCell;
 use std::path::PathBuf;
 
@@ -603,7 +604,7 @@ fn bind_shortcuts(cx: &mut App) {
         let custom = shortcuts.get(&name).filter(|key| valid_shortcut(key));
         let key = custom.map_or(default, String::as_str);
         installed.push((key.to_owned(), None, command));
-        let binding = KeyBinding::new(key, Run { command }, None);
+        let binding = key_binding(key, Run { command }, None, cx);
         // GPUI prefers later bindings. Low-precedence defaults must not shadow existing overrides.
         if custom.is_none() && low_precedence {
             new_defaults.push(binding);
@@ -624,6 +625,20 @@ fn bind_shortcuts(cx: &mut App) {
         gpui::NoAction,
         Some(KEY_CTX_EDITOR_INPUT),
     )];
+    // ⌘Return breaks the line like Return; the component only reports it.
+    for ctx in [
+        KEY_CTX_EDITOR_INPUT,
+        crate::command_registry::KEY_CTX_DOC_EDIT_INPUT,
+    ] {
+        editor_defaults.push(KeyBinding::new(
+            "cmd-enter",
+            gpui_component::input::Enter {
+                secondary: false,
+                shift: false,
+            },
+            Some(ctx),
+        ));
+    }
     let mut editor_overrides = Vec::new();
     for (key, command) in editor_keys(&shortcuts) {
         if key.is_empty() {
@@ -643,14 +658,14 @@ fn bind_shortcuts(cx: &mut App) {
             KEY_CTX_EDITOR_REPLACE_INPUT,
         ] {
             installed.push((key.clone(), Some(ctx), command));
-            rows.push(KeyBinding::new(&key, Run { command }, Some(ctx)));
+            rows.push(key_binding(&key, Run { command }, Some(ctx), cx));
         }
     }
     for &command in UNBOUND_SHORTCUTS {
         let custom = shortcuts.get(&format!("{command:?}"));
         if let Some(key) = custom.filter(|key| valid_shortcut(key)) {
             installed.push((key.clone(), None, command));
-            bindings.push(KeyBinding::new(key, Run { command }, None));
+            bindings.push(key_binding(key, Run { command }, None, cx));
         }
     }
     // A key another command now holds needs no mask: the newer binding wins.
@@ -659,11 +674,11 @@ fn bind_shortcuts(cx: &mut App) {
         .into_iter()
         .flat_map(|previous| &previous.bindings)
         .filter(|(key, ctx, _)| !installed.iter().any(|(k, c, _)| k == key && c == ctx))
-        .map(|(key, ctx, _)| KeyBinding::new(key, gpui::NoAction, *ctx))
+        .map(|(key, ctx, _)| key_binding(key, gpui::NoAction, *ctx, cx))
         .collect();
     let components = match cx.try_global::<InstalledShortcuts>() {
         Some(previous) => previous.components.clone(),
-        None => std::rc::Rc::new(cx.key_bindings().borrow().bindings().cloned().collect()),
+        None => std::rc::Rc::new(component_bindings(cx)),
     };
     let restored: Vec<KeyBinding> = components
         .iter()
@@ -757,10 +772,10 @@ pub(super) fn watch_settings(cx: &mut App) {
         SettingsWatch::new(std::fs::read_to_string(settings_file()).unwrap_or_default());
     cx.spawn(async move |cx| {
         loop {
-            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
-            if cx.update(|cx| reload_settings(&mut watch, cx)).is_err() {
-                break;
-            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            cx.update(|cx| reload_settings(&mut watch, cx));
         }
     })
     .detach();
@@ -842,6 +857,7 @@ fn build_menus() -> Vec<Menu> {
     crate::menu_bar::menu_bar()
         .iter()
         .map(|menu| Menu {
+            disabled: false,
             name: menu.label.into(),
             items: render_menu_entries(menu.items),
         })
@@ -884,11 +900,13 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 SystemMenuType::Services,
             ),
             MenuEntry::Submenu { label, items } => MenuItem::submenu(Menu {
+                disabled: false,
                 name: (*label).into(),
                 items: render_menu_entries(items),
             }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
             MenuEntry::ExportMenu => MenuItem::submenu(Menu {
+                disabled: false,
                 name: "Export".into(),
                 items: exports
                     .iter()
@@ -896,6 +914,7 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                     .collect(),
             }),
             MenuEntry::OpenRecentMenu => MenuItem::submenu(Menu {
+                disabled: false,
                 name: "Open Recent".into(),
                 items: crate::menu_refresh::recent_rows()
                     .into_iter()
@@ -925,6 +944,7 @@ fn open_with_menu_item() -> MenuItem {
     #[cfg(target_os = "macos")]
     {
         MenuItem::submenu(Menu {
+            disabled: false,
             name: "Open With".into(),
             items: crate::menu_refresh::cached_rows()
                 .into_iter()
@@ -969,7 +989,66 @@ pub(super) fn valid_shortcut(key: &str) -> bool {
     !key.trim().is_empty()
         && key
             .split_whitespace()
-            .all(|part| Keystroke::parse(part).is_ok())
+            .all(|part| parse_keystroke(part).is_ok())
+}
+
+pub(super) fn parse_keystroke(part: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(part, gpui::OperatingSystem::Mac)
+}
+
+/// [`KeyBinding::new`] for a key that is not a literal, such as a user's
+/// override. The key has already passed [`valid_shortcut`].
+fn key_binding(key: &str, action: impl gpui::Action, ctx: Option<&str>, cx: &App) -> KeyBinding {
+    let context = ctx.map(|ctx| {
+        gpui::KeyBindingContextPredicate::parse(ctx)
+            .expect("valid context")
+            .into()
+    });
+    KeyBinding::load(key, Box::new(action), context, false, None, cx).expect("valid shortcut")
+}
+
+/// Keys the component library binds in every text field but the app does not
+/// offer there. `⌘⇧F` and `⌘⌥↑`/`⌘⌥↓` would hide the app's own shortcuts, and
+/// the rest edit or add carets in ways its editors do not support.
+const DROPPED_INPUT_KEYS: &[&str] = &[
+    "cmd-shift-f",
+    "cmd-alt-up",
+    "cmd-alt-down",
+    "ctrl-alt-up",
+    "ctrl-alt-down",
+    "ctrl-b",
+    "ctrl-f",
+    "ctrl-h",
+    "ctrl-k",
+    "ctrl-backspace",
+    "shift-backspace",
+    "shift-delete",
+];
+
+/// The component library's bindings without [`DROPPED_INPUT_KEYS`], which
+/// also leave the keymap. Runs before the app binds anything.
+fn component_bindings(cx: &mut App) -> Vec<KeyBinding> {
+    let input = gpui::KeyBindingContextPredicate::parse("Input").expect("valid context");
+    let dropped: Vec<Keystroke> = DROPPED_INPUT_KEYS
+        .iter()
+        .map(|key| parse_keystroke(key).expect("valid key"))
+        .collect();
+    let kept: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| {
+            let in_input = binding.predicate().is_some_and(|ctx| *ctx == input);
+            let [key] = binding.keystrokes() else {
+                return true;
+            };
+            !(in_input && dropped.contains(key.inner()))
+        })
+        .cloned()
+        .collect();
+    cx.clear_key_bindings();
+    cx.bind_keys(kept.iter().cloned());
+    kept
 }
 
 /// The shared Explorer shortcut-table row that carries a promoted command's
@@ -1292,7 +1371,7 @@ impl Workspace {
                     self.changed(cx);
                 }
             }
-            Command::NewWindow => open_window(None, vec![], cx),
+            Command::NewWindow => open_window(None, vec![], cx).detach(),
             // Closing the window deletes clean sessions. Quit instead lets each
             // workspace persist its layout through its on_app_quit callback.
             // #620: guard against quitting silently while background jobs run.
@@ -1793,7 +1872,7 @@ impl Workspace {
                 let opening = !self.state.explorer();
                 self.state.toggle_explorer();
                 if opening {
-                    w.focus(&self.explorer_focus(cx));
+                    w.focus(&self.explorer_focus(cx), cx);
                 } else {
                     self.focus_current(w, cx);
                 }
@@ -1804,7 +1883,7 @@ impl Workspace {
                 if !self.state.explorer() {
                     self.state.set_explorer(true);
                 }
-                w.focus(&self.explorer_focus(cx));
+                w.focus(&self.explorer_focus(cx), cx);
                 self.changed(cx);
             }
             Command::Inspector => {
@@ -2208,7 +2287,7 @@ impl Workspace {
                         let mut field =
                             InputState::new(w, cx).placeholder("Commands, @ tabs, / files, : line");
                         if matches!(cmd, Command::FindFile) {
-                            field.set_value("/", w, cx);
+                            field.set_text("/", w, cx);
                         }
                         field
                     });
@@ -2290,7 +2369,7 @@ impl Workspace {
                                 .unwrap_or_else(|| default.to_owned());
                             let input = cx.new(|cx| {
                                 let mut input = InputState::new(w, cx);
-                                input.set_value(value, w, cx);
+                                input.set_text(value, w, cx);
                                 input
                             });
                             cx.subscribe_in(&input, w, |_, _, _: &InputEvent, _, cx| cx.notify())
@@ -2304,7 +2383,7 @@ impl Workspace {
                     // carries the new name.
                     let pdf_author = cx.new(|cx| {
                         let mut input = InputState::new(w, cx);
-                        input.set_value(cx.global::<Preferences>().0.pdf_author.clone(), w, cx);
+                        input.set_text(cx.global::<Preferences>().0.pdf_author.clone(), w, cx);
                         input
                     });
                     cx.subscribe_in(&pdf_author, w, |this, field, event, _w, cx| {
@@ -3559,7 +3638,7 @@ impl Workspace {
             // one focused before the palette took over.
             if matches!(cmd, Command::Undo | Command::Redo) {
                 match self.palette_prior_focus.take() {
-                    Some(focus) => w.focus(&focus),
+                    Some(focus) => w.focus(&focus, cx),
                     None => self.focus_current(w, cx),
                 }
             }
@@ -3580,7 +3659,7 @@ impl Workspace {
         self.run(Command::Palette, w, cx);
         if let Some(Overlay::Palette { input, palette, .. }) = &mut self.overlay {
             palette.set_query(prompt);
-            input.update(cx, |input, cx| input.set_value(prompt, w, cx));
+            input.update(cx, |input, cx| input.set_text(prompt, w, cx));
         }
     }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {

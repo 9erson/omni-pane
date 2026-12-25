@@ -186,7 +186,7 @@ pub(crate) fn display_metrics(window: &Window, cx: &App) -> DisplayMetrics {
         .display(cx)
         .and_then(|display| {
             presentation::screen_points_per_inch(
-                u32::from(display.id()),
+                u64::from(display.id()) as u32,
                 f64::from(display.bounds().size.width),
             )
         })
@@ -426,7 +426,7 @@ impl Workspace {
             focus: cx.focus_handle(),
         };
         self.slideshow.tick = Some(self.spawn_slideshow_tick(w, cx));
-        w.focus(&self.slideshow.focus);
+        w.focus(&self.slideshow.focus, cx);
         cx.notify();
         true
     }

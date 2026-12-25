@@ -70,9 +70,9 @@ fn sheet_view(
 }
 
 fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -112,7 +112,7 @@ fn edge_jumps_and_go_to_navigate_the_grid(cx: &mut TestAppContext) {
     let sheet = sheet_view(cx, &workspace);
     window
         .update(cx, |_, window, cx| {
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -164,7 +164,7 @@ fn detail_strip_follows_the_selection_with_full_content(cx: &mut TestAppContext)
     let sheet = sheet_view(cx, &workspace);
     window
         .update(cx, |_, window, cx| {
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -188,7 +188,7 @@ fn leading_column_stays_pinned_while_panning_a_wide_sheet(cx: &mut TestAppContex
     let sheet = sheet_view(cx, &workspace);
     window
         .update(cx, |_, window, cx| {
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();

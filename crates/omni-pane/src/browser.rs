@@ -1,4 +1,5 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::text_input::SetText as _;
 use crate::webview::WebView;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
@@ -6,7 +7,6 @@ use gpui::{
 };
 use gpui_component::{
     Sizable,
-    button::Button,
     input::{Input, InputEvent, InputState},
 };
 use objc2::rc::Retained;
@@ -102,7 +102,7 @@ impl Browser {
                                 PageLoadOutcome::Synced => url.clone(),
                             };
                             this.address
-                                .update(cx, |input, cx| input.set_value(display, window, cx));
+                                .update(cx, |input, cx| input.set_text(display, window, cx));
                         }
                         Message::Title(title) => this.title = title,
                         Message::NewTab(url) => cx.emit(NewTab(url)),
@@ -202,7 +202,7 @@ impl Browser {
             let target = url.clone();
             this.navigate(&target, Some(url), window, cx);
         } else {
-            this.address.read(cx).focus_handle(cx).focus(window);
+            this.address.read(cx).focus_handle(cx).focus(window, cx);
         }
         this
     }
@@ -274,14 +274,14 @@ impl Browser {
             self.error = Some(format!("Couldn't open \u{201c}{query}\u{201d}."));
             let typed = query.clone();
             self.address
-                .update(cx, |input, cx| input.set_value(typed, window, cx));
+                .update(cx, |input, cx| input.set_text(typed, window, cx));
         }
         if let NavigationFailureOutcome::FallbackSearch { query, url } = outcome {
             self.error = Some(format!(
                 "Couldn't reach the address. Searching Google for \u{201c}{query}\u{201d}\u{2026}"
             ));
             self.address
-                .update(cx, |input, cx| input.set_value(query, window, cx));
+                .update(cx, |input, cx| input.set_text(query, window, cx));
             let target = url.clone();
             if let Some(web) = &self.web {
                 let _ = web.read(cx).raw().load_url(&target);
@@ -310,7 +310,7 @@ impl Browser {
                 self.error = None;
                 if let Some(display) = display {
                     self.address
-                        .update(cx, |input, cx| input.set_value(display, window, cx));
+                        .update(cx, |input, cx| input.set_text(display, window, cx));
                 }
             }
         }
@@ -500,8 +500,7 @@ impl Render for Browser {
                     .child(
                         // #302: browser toolbar tooltips through the shared
                         // #299 formatter (no bound shortcuts, bare labels).
-                        Button::new("back")
-                            .small()
+                        crate::ui::labeled_button("back", gpui_component::Size::Small)
                             .label("←")
                             .tooltip(crate::tooltip::format_tooltip("Back", None))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -511,8 +510,7 @@ impl Render for Browser {
                             })),
                     )
                     .child(
-                        Button::new("forward")
-                            .small()
+                        crate::ui::labeled_button("forward", gpui_component::Size::Small)
                             .label("→")
                             .tooltip(crate::tooltip::format_tooltip("Forward", None))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -522,8 +520,7 @@ impl Render for Browser {
                             })),
                     )
                     .child(
-                        Button::new("reload")
-                            .small()
+                        crate::ui::labeled_button("reload", gpui_component::Size::Small)
                             .label("↻")
                             .tooltip(crate::tooltip::format_tooltip("Reload", None))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -587,7 +584,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             let address = browser.read(cx).address.clone();
-            address.update(cx, |input, cx| input.set_value(URL, window, cx));
+            address.update(cx, |input, cx| input.set_text(URL, window, cx));
         });
         cx.run_until_parked();
         (workspace, browser, cx)
@@ -609,7 +606,7 @@ mod tests {
     #[gpui::test]
     fn cmd_l_in_the_address_bar_selects_the_url(cx: &mut TestAppContext) {
         let (_, browser, cx) = browser_tab(cx);
-        cx.update(|window, cx| browser.focus_handle(cx).focus(window));
+        cx.update(|window, cx| browser.focus_handle(cx).focus(window, cx));
         cx.run_until_parked();
 
         cx.simulate_keystrokes("cmd-l");
@@ -620,7 +617,7 @@ mod tests {
     #[gpui::test]
     fn focus_address_bar_from_elsewhere_selects_the_url(cx: &mut TestAppContext) {
         let (workspace, browser, cx) = browser_tab(cx);
-        cx.update(|window, _| window.blur());
+        cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
 
         cx.update(|window, cx| {

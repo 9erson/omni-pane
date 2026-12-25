@@ -73,7 +73,7 @@ fn implicit_open_keeps_explorer_focus_for_media_and_focuses_editor(cx: &mut Test
     window
         .update(cx, |_, window, cx| {
             let explorer_focus = workspace.read(cx).explorer_focus(cx);
-            window.focus(&explorer_focus);
+            window.focus(&explorer_focus, cx);
             assert!(explorer_focus.is_focused(window));
             workspace.update(cx, |ws, cx| {
                 ws.open_path(img.clone(), true, window, cx);
@@ -128,7 +128,7 @@ fn explicit_navigation_always_focuses_activated_viewer_and_editor(cx: &mut TestA
                 ("JumpToTab(1) before last", Command::JumpToTab(1)),
                 ("JumpToLastTab image", Command::JumpToLastTab),
             ] {
-                window.focus(&explorer_focus);
+                window.focus(&explorer_focus, cx);
                 workspace.update(cx, |ws, cx| {
                     ws.run(cmd, window, cx);
                 });
@@ -143,7 +143,7 @@ fn explicit_navigation_always_focuses_activated_viewer_and_editor(cx: &mut TestA
             }
 
             // Split the image tab into a second pane and verify directional/cyclic pane focus.
-            window.focus(&explorer_focus);
+            window.focus(&explorer_focus, cx);
             workspace.update(cx, |ws, cx| {
                 ws.run(Command::SplitRight, window, cx);
             });
@@ -162,7 +162,7 @@ fn explicit_navigation_always_focuses_activated_viewer_and_editor(cx: &mut TestA
                 ("FocusPreviousPane", Command::FocusPreviousPane),
                 ("FocusNextPane", Command::FocusNextPane),
             ] {
-                window.focus(&explorer_focus);
+                window.focus(&explorer_focus, cx);
                 workspace.update(cx, |ws, cx| {
                     ws.run(cmd, window, cx);
                 });
@@ -192,7 +192,7 @@ fn reopen_closed_keeps_focus_for_media_and_focuses_editor(cx: &mut TestAppContex
                 ws.open_path(txt.clone(), false, window, cx);
                 ws.run(Command::Close, window, cx);
             });
-            window.focus(&explorer_focus);
+            window.focus(&explorer_focus, cx);
             workspace.update(cx, |ws, cx| {
                 ws.run(Command::ReopenClosedTab, window, cx);
             });
@@ -215,7 +215,7 @@ fn reopen_closed_keeps_focus_for_media_and_focuses_editor(cx: &mut TestAppContex
                 ws.open_path(img.clone(), false, window, cx);
                 ws.run(Command::Close, window, cx);
             });
-            window.focus(&explorer_focus);
+            window.focus(&explorer_focus, cx);
             workspace.update(cx, |ws, cx| {
                 ws.run(Command::ReopenClosedTab, window, cx);
             });

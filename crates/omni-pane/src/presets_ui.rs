@@ -2,12 +2,13 @@
 //! hot-reload, the `Run Preset:` rows shared by ⌘K and the Inspector, and the
 //! Settings management list.
 
+use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme, Sizable,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     input::{Input, InputEvent, InputState},
 };
 use omni_core::convert::SourceInfo;
@@ -76,10 +77,10 @@ pub(crate) fn watch(cx: &mut App) {
     let mut watch = PresetWatch::new();
     cx.spawn(async move |cx| {
         loop {
-            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
-            if cx.update(|cx| watch.poll(cx)).is_err() {
-                break;
-            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            cx.update(|cx| watch.poll(cx));
         }
     })
     .detach();
@@ -221,7 +222,7 @@ impl Workspace {
         };
         let input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_value(name, window, cx);
+            input.set_text(name, window, cx);
             input
         });
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| {
@@ -331,19 +332,20 @@ pub(crate) fn render_section(
                     .gap_2()
                     .text_color(muted)
                     .child(
-                        Button::new("presets-open")
-                            .xsmall()
+                        crate::ui::labeled_button("presets-open", gpui_component::Size::XSmall)
                             .label("Open presets.toml")
                             .on_click(cx.listener(|this, _, w, cx| this.open_presets_file(w, cx))),
                     )
                     .when(!library.hidden_builtins.is_empty(), |el| {
                         el.child(
-                            Button::new("presets-restore")
-                                .xsmall()
-                                .label("Restore Built-ins")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.edit_presets(presets::restore_builtins, cx);
-                                })),
+                            crate::ui::labeled_button(
+                                "presets-restore",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Restore Built-ins")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.edit_presets(presets::restore_builtins, cx);
+                            })),
                         )
                     }),
             )
@@ -382,17 +384,18 @@ fn render_row(
         })
         .when(renaming.is_some(), |el| {
             el.child(
-                Button::new(("preset-rename-save", index))
-                    .xsmall()
-                    .primary()
-                    .label("Save")
-                    .on_click(cx.listener(|this, _, _, cx| this.preset_commit_rename(cx))),
+                crate::ui::labeled_button(
+                    ("preset-rename-save", index),
+                    gpui_component::Size::XSmall,
+                )
+                .primary()
+                .label("Save")
+                .on_click(cx.listener(|this, _, _, cx| this.preset_commit_rename(cx))),
             )
         })
         .when(!builtin && renaming.is_none(), |el| {
             el.child(
-                Button::new(("preset-rename", index))
-                    .xsmall()
+                crate::ui::labeled_button(("preset-rename", index), gpui_component::Size::XSmall)
                     .label("Rename")
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.preset_start_rename(rename_id.clone(), w, cx);
@@ -400,16 +403,14 @@ fn render_row(
             )
         })
         .child(
-            Button::new(("preset-duplicate", index))
-                .xsmall()
+            crate::ui::labeled_button(("preset-duplicate", index), gpui_component::Size::XSmall)
                 .label("Duplicate")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.preset_duplicate(&copy_id, cx);
                 })),
         )
         .child(
-            Button::new(("preset-delete", index))
-                .xsmall()
+            crate::ui::labeled_button(("preset-delete", index), gpui_component::Size::XSmall)
                 .label(match (builtin, confirming) {
                     (true, _) => "Hide",
                     (false, true) => "Confirm Delete",

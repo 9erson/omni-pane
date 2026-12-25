@@ -9,6 +9,7 @@
 //! classification live in `omni_core::pdf_forms`.
 
 use super::*;
+use crate::text_input::SetText as _;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_forms::{
     self, FormField, FormFieldKind, FormFieldValue, MAX_FORM_OVERLAYS_PER_PAGE,
@@ -437,7 +438,7 @@ impl PdfView {
             self.begin_form_edit(index, window, cx);
             return;
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         match kind {
             FormFieldKind::CheckBox => {
                 self.set_form_value(index, FormFieldValue::Checked(!checked), window, cx);
@@ -467,7 +468,7 @@ impl PdfView {
         }
         self.form_editing = Some(index);
         self.form_input.update(cx, |input, cx| {
-            input.set_value(&value, window, cx);
+            input.set_text(&value, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -628,7 +629,7 @@ impl PdfView {
         if kind == FormFieldKind::Text && self.form_fill_blocker().is_none() {
             self.begin_form_edit(index, window, cx);
         } else {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
         }
         cx.notify();
     }
@@ -715,7 +716,7 @@ impl PdfView {
         } else {
             self.form_focus.clear();
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -750,7 +751,7 @@ impl PdfView {
         self.form_overlay_editing = Some((page, index));
         self.form_last_overlay = Some((page, index));
         self.form_input.update(cx, |input, cx| {
-            input.set_value(&text, window, cx);
+            input.set_text(&text, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -764,7 +765,7 @@ impl PdfView {
         };
         self.form_last_overlay = None;
         self.close_form_editor(cx);
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.queue_form_op(
             PdfEditOp::DeleteFormOverlay {
                 page: page as usize,
@@ -974,9 +975,9 @@ impl PdfView {
             return;
         }
         self.form_input
-            .update(cx, |input, cx| input.set_value(&value, window, cx));
+            .update(cx, |input, cx| input.set_text(&value, window, cx));
         if self.commit_form_editor(window, cx) {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
         }
     }
 }

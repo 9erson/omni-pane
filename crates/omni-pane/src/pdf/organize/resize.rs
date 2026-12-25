@@ -243,15 +243,13 @@ impl PdfView {
         .child(
             row()
                 .child(
-                    Button::new("pdf-resize-run")
-                        .small()
+                    crate::ui::labeled_button("pdf-resize-run", gpui_component::Size::Small)
                         .primary()
                         .label("Apply")
                         .on_click(cx.listener(|this, _, w, cx| this.submit_resize(w, cx))),
                 )
                 .child(
-                    Button::new("pdf-resize-cancel")
-                        .small()
+                    crate::ui::labeled_button("pdf-resize-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
                 ),

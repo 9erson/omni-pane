@@ -1,5 +1,6 @@
 //! Windowed tests for the editor find bar (#502/#511).
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -116,12 +117,10 @@ fn cmd_f_opens_the_app_bar_counts_cycles_and_clears(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(status(&workspace, tab, cx).unwrap().ends_with("of 4"));
 
+    let highlights = workspace.read_with(cx, |ws, _| ws.find_bars[&tab].highlights.clone());
     keys(&window, "escape", cx);
     assert_eq!(status(&workspace, tab, cx), None);
-    workspace.read_with(cx, |ws, cx| {
-        let (input, _) = ws.editor_tab(tab).unwrap();
-        assert!(input.read(cx).match_highlights().0.is_empty());
-    });
+    cx.update(|cx| assert!(highlights.get(cx).0.is_empty()));
 }
 
 #[gpui::test]
@@ -138,7 +137,7 @@ fn replace_advances_and_replace_all_is_one_undo_step(cx: &mut TestAppContext) {
         .update(cx, |_, w, cx| {
             workspace.update(cx, |ws, cx| {
                 let replacement = ws.find_bars[&tab].replacement.clone();
-                replacement.update(cx, |field, cx| field.set_value("aa", w, cx));
+                replacement.update(cx, |field, cx| field.set_text("aa", w, cx));
             })
         })
         .unwrap();
@@ -260,7 +259,7 @@ fn typed_pairs_are_one_undo_step_wrap_and_skip(cx: &mut TestAppContext) {
                 let (input, _) = ws.editor_tab(tab).unwrap();
                 input.update(cx, |input, cx| {
                     input.focus(w, cx);
-                    input.restore_selection(3..6, cx);
+                    input.set_selected_range(3..6, cx);
                 });
             })
         })
@@ -299,11 +298,7 @@ fn two_needles() -> String {
 fn every_match_is_highlighted_and_next_moves_the_active_one(cx: &mut TestAppContext) {
     let (window, workspace, tab, _) = setup(&two_needles(), cx);
     let highlights = |cx: &mut TestAppContext| {
-        workspace.read_with(cx, |ws, cx| {
-            let (input, _) = ws.editor_tab(tab).unwrap();
-            let (ranges, active) = input.read(cx).match_highlights();
-            (ranges.to_vec(), active)
-        })
+        workspace.read_with(cx, |ws, cx| ws.find_bars[&tab].highlights.get(cx))
     };
     keys(&window, "cmd-f n e e d l e", cx);
     assert_eq!(highlights(cx), (vec![1050..1056, 1260..1266], Some(0)));

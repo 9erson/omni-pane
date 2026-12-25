@@ -16,7 +16,7 @@ use gpui::{
     MouseUpEvent, Pixels, Point, Render, WeakEntity, Window, div, prelude::*, px, rgba,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable,
     button::Button,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
@@ -190,7 +190,7 @@ impl EpubView {
                 this.load(window, cx);
                 // A book recovering in a background pane never takes focus.
                 if refocus {
-                    window.focus(&this.shell.focus);
+                    window.focus(&this.shell.focus, cx);
                 }
             }
             cx.notify();
@@ -200,7 +200,7 @@ impl EpubView {
         // passes on focus this view already held; its own handle is not
         // rendered while the pager stands in.
         if hex || self.shell.focus.is_focused(window) {
-            window.focus(&view.focus_handle(cx));
+            window.focus(&view.focus_handle(cx), cx);
         }
         self.fallback = Some(Fallback { view, hex });
         cx.notify();
@@ -915,14 +915,13 @@ impl EpubView {
         // list, disabled when there is nothing to navigate.
         let weak = cx.weak_entity();
         let entries = reader.chapters.clone();
-        let picker = Button::new("chapter-picker")
+        let picker = crate::ui::labeled_button("chapter-picker", gpui_component::Size::Small)
             .label(format!(
                 "{} / {} · {}",
                 reader.current + 1,
                 entries.len(),
                 current_title
             ))
-            .small()
             .disabled(!navigable)
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
@@ -1046,9 +1045,8 @@ impl EpubView {
                     )
                 }))
                 .child(
-                    Button::new("reader-font")
+                    crate::ui::labeled_button("reader-font", gpui_component::Size::Small)
                         .label(format!("Font: {}", prefs.font_family))
-                        .small()
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.run(
                                 Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
@@ -1058,9 +1056,8 @@ impl EpubView {
                         })),
                 )
                 .child(
-                    Button::new("reader-appearance")
+                    crate::ui::labeled_button("reader-appearance", gpui_component::Size::Small)
                         .label(format!("Appearance: {}", prefs.appearance.label()))
-                        .small()
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.run(
                                 Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
@@ -1103,7 +1100,7 @@ impl EpubView {
             // position dirty for the debounced save. GPUI's own handler
             // applies the delta to the tracked scroll handle; the save reads
             // the settled offset at wake time, so this listener only marks.
-            .on_scroll_wheel(cx.listener(|this, _: &gpui::ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, _: &gpui::ScrollEvent, _, cx| {
                 if let Some(reader) = &mut this.reader
                     && matches!(reader.content, ReaderContent::Available(_))
                 {
@@ -1366,9 +1363,8 @@ fn button(
     cx: &Context<EpubView>,
     run: impl Fn(&mut EpubView, &mut Window, &mut Context<EpubView>) + 'static,
 ) -> Button {
-    Button::new(label)
+    crate::ui::labeled_button(label, gpui_component::Size::Small)
         .label(label)
-        .small()
         .on_click(cx.listener(move |this, _, w, cx| run(this, w, cx)))
 }
 

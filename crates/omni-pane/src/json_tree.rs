@@ -4,8 +4,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
-    button::Button,
+    ActiveTheme,
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tree::{TreeItem, TreeState, tree},
 };
@@ -249,8 +248,7 @@ impl JsonTreeView {
                     )
                     .child(div().text_color(cx.theme().danger).child(reason.to_owned()))
                     .child(
-                        Button::new("json-tree-retry")
-                            .small()
+                        crate::ui::labeled_button("json-tree-retry", gpui_component::Size::Small)
                             .label("Retry")
                             .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
                     ),
@@ -663,7 +661,7 @@ impl crate::Workspace {
                     })
                     .collect()
             })
-            .track_scroll(preview.tree_scroll.clone())
+            .track_scroll(&preview.tree_scroll)
             .flex_1()
             .min_h_0();
             panel = panel.child(list);

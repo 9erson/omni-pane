@@ -108,7 +108,7 @@ impl ImageView {
                             .collect()
                     }),
                 )
-                .track_scroll(self.rail.scroll.clone())
+                .track_scroll(&self.rail.scroll)
                 .size_full(),
             )
             .into_any_element()
@@ -129,9 +129,14 @@ impl ImageView {
                     bounds.origin.y + (bounds.size.height - fitted.height) / 2.,
                 );
                 let target = Bounds::new(origin, fitted);
-                if let Err(error) =
-                    window.paint_image(target, Default::default(), frames.clone(), index, false)
-                {
+                if let Err(error) = window.paint_image(
+                    target,
+                    target,
+                    Default::default(),
+                    frames.clone(),
+                    index,
+                    false,
+                ) {
                     omni_core::observability::error(
                         "omni_pane::viewer",
                         "frame_thumbnail_paint_failed",
@@ -201,7 +206,7 @@ impl ImageView {
                             .collect()
                     }),
                 )
-                .track_scroll(self.rail.scroll.clone())
+                .track_scroll(&self.rail.scroll)
                 .size_full(),
             )
             .into_any_element()

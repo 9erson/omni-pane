@@ -161,7 +161,7 @@ impl Harness {
         let mut harness = Self { cx, view, path };
         harness.settle(|view| view.probed && (!view.page_sizes.is_empty() || view.error.is_some()));
         let focus = harness.read(|view| view.shell.focus.clone());
-        harness.cx.update(|window, _| window.focus(&focus));
+        harness.cx.update(|window, cx| window.focus(&focus, cx));
         harness.cx.run_until_parked();
         Some(harness)
     }

@@ -72,7 +72,7 @@ impl Workspace {
             return;
         }
         let focus = cx.focus_handle();
-        w.focus(&focus);
+        w.focus(&focus, cx);
         self.set_overlay(Overlay::Jobs(JobsPopover::new(focus, cx)));
         self.ensure_visible(w, cx);
         cx.notify();

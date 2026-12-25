@@ -2,6 +2,7 @@
 //! moving SATB between two staves and four (#672). The music itself is
 //! tested in `omni_core::score`.
 
+use crate::text_input::SetText as _;
 use gpui::TestAppContext;
 use omni_core::score::{read, source_of};
 
@@ -34,7 +35,7 @@ fn choose(h: &Harness, cx: &mut TestAppContext, text: &str) -> String {
             let input = input.clone();
             input.update(cx, |input, cx| {
                 let value = format!("{}{text}", input.value());
-                input.set_value(value, window, cx);
+                input.set_text(value, window, cx);
             });
         })
         .unwrap();

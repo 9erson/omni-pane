@@ -17,7 +17,7 @@ use super::px_f64;
 use crate::Workspace;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{AnyElement, ClipboardItem, Context, Pixels, Window, div, prelude::*, px};
-use gpui_component::{ActiveTheme, Sizable as _};
+use gpui_component::ActiveTheme;
 use image::RgbaImage;
 use omni_core::image_edit::{ImageEditOp, ImageEdits};
 use omni_core::image_vision::{AlphaMask, LiveText, TextRegion};
@@ -485,7 +485,7 @@ impl ImageView {
             area: None,
             anchor: None,
         });
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         notice
     }
 
@@ -623,8 +623,7 @@ impl ImageView {
         let run = self.shell.workspace_run.clone();
         let button = |id: &'static str, label: &'static str, command: ImageViewCommand| {
             let run = run.clone();
-            gpui_component::button::Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .on_click(move |_, window, cx| {
                     if let Some(run) = run.clone() {

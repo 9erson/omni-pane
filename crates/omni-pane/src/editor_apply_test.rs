@@ -5,20 +5,21 @@
 //! text and cursor untouched (undo is the component's edit path and is not
 //! asserted here).
 
+use crate::text_input::SetText as _;
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, TestAppContext, Window, div,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Editor, EditorState};
 use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::{Preferences, commands, editor};
 
-struct Shell(Entity<InputState>);
+struct Shell(Entity<EditorState>);
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().child(Input::new(&self.0))
+        div().child(Editor::new(&self.0))
     }
 }
 
@@ -30,7 +31,7 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
         commands::install(cx);
     });
     let window = cx.add_window(|window, cx| {
-        let input = cx.new(|cx| InputState::new(window, cx).code_editor("python"));
+        let input = cx.new(|cx| EditorState::new(window, cx).language("python"));
         Shell(input)
     });
     let _ = window.update(cx, |shell, w, cx| {
@@ -41,11 +42,11 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
         // Construction path: python applies the provider.
         editor::apply_language(&view, "python", cx);
         assert!(
-            view.read(cx).lsp.completion_provider.is_some(),
+            view.read(cx).lsp().completion_provider.is_some(),
             "python attaches the completion provider"
         );
         view.update(cx, |input, cx| {
-            input.set_value(text, w, cx);
+            input.set_text(text, w, cx);
         });
         let cursor_before = view.read(cx).cursor_position();
 
@@ -53,7 +54,7 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
         // cursor survive.
         editor::apply_language(&view, "markdown", cx);
         assert!(
-            view.read(cx).lsp.completion_provider.is_none(),
+            view.read(cx).lsp().completion_provider.is_none(),
             "non-Python detaches the provider"
         );
         assert_eq!(view.entity_id(), entity_id, "no view recreation");
@@ -62,7 +63,7 @@ fn apply_language_flips_a_view_in_place(cx: &mut TestAppContext) {
 
         // Flip back: the provider re-attaches on the same view.
         editor::apply_language(&view, "python", cx);
-        assert!(view.read(cx).lsp.completion_provider.is_some());
+        assert!(view.read(cx).lsp().completion_provider.is_some());
         assert_eq!(view.read(cx).value().to_string(), text);
         assert_eq!(view.entity_id(), entity_id);
     });
@@ -78,7 +79,7 @@ fn provider_results_resume_from_the_executor(cx: &mut TestAppContext) {
     });
     let ran = Rc::new(Cell::new(false));
     let window = cx.add_window(|window, cx| {
-        let input = cx.new(|cx| InputState::new(window, cx).code_editor("python"));
+        let input = cx.new(|cx| EditorState::new(window, cx).language("python"));
         Shell(input)
     });
     {
@@ -86,7 +87,7 @@ fn provider_results_resume_from_the_executor(cx: &mut TestAppContext) {
         window
             .update(cx, |shell, window, cx| {
                 shell.0.update(cx, |input, cx| {
-                    input.set_value("def f():\n    passwords\npassword", window, cx);
+                    input.set_text("def f():\n    passwords\npassword", window, cx);
                     let provider = crate::completions::provider();
                     let rope = ropey::Rope::from("def f():\n    passwords\npassword");
                     let task = provider.completions(

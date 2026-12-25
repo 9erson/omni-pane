@@ -170,14 +170,15 @@ fn keyboard_navigation_skips_section_headers(cx: &mut TestAppContext) {
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     let press = |vtc: &mut gpui::VisualTestContext, key: &str| {
         vtc.simulate_event(gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            keystroke: crate::commands::parse_keystroke(key).unwrap(),
             is_held: false,
+            prefer_character_input: false,
         });
     };
     // End lands on the last selectable entry (the collapsed root), never on
@@ -228,7 +229,7 @@ fn f2_press_is_a_no_op_on_a_selected_file(cx: &mut TestAppContext) {
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     // Select a.txt via plain Down steps (keyboard surface unchanged), then
@@ -239,6 +240,7 @@ fn f2_press_is_a_no_op_on_a_selected_file(cx: &mut TestAppContext) {
         vtc.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("down").unwrap(),
             is_held: false,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
         selected = cx.update(|cx| files.read(cx).selected().map(Path::to_path_buf));
@@ -251,6 +253,7 @@ fn f2_press_is_a_no_op_on_a_selected_file(cx: &mut TestAppContext) {
     vtc.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("f2").unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert!(

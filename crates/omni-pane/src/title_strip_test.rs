@@ -178,9 +178,7 @@ fn fullscreen_double_click_is_a_no_op(cx: &mut TestAppContext) {
 fn toggle_clicks_do_not_reach_the_strip(cx: &mut TestAppContext) {
     let (window, recorder) = strip_window(false, cx);
     let width = window
-        .update(cx, |_, window, _| {
-            gpui_component::PixelsExt::as_f32(&window.bounds().size.width)
-        })
+        .update(cx, |_, window, _| f32::from(window.bounds().size.width))
         .unwrap();
     // Rapidly toggling either sidebar (double-click-speed on the buttons):
     // both toggles must fire and no strip gesture may dispatch.

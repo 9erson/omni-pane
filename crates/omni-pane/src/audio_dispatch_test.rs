@@ -8,6 +8,7 @@
 //! inside a focused inline tag input, and one keymap row under the audio
 //! non-input context feeding the play pill's tooltip hint.
 
+use crate::text_input::SetText as _;
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
@@ -27,8 +28,8 @@ fn dispatch_key(
     cx: &mut TestAppContext,
     key: &str,
 ) {
-    let _ = window.update(cx, |_, window, cx| {
-        window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+    let _ = crate::untyped(window).update(cx, |_, window, cx| {
+        window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
     });
     cx.run_until_parked();
 }
@@ -44,7 +45,7 @@ fn focus_audio(
         window.activate_window();
         let audio = workspace.read(cx).active_audio_view().expect("audio tab");
         let focus = gpui::Focusable::focus_handle(audio.read(cx), cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
     });
     cx.run_until_parked();
 }
@@ -275,10 +276,13 @@ fn standard_edit_and_save_verbs_route_to_the_audio_view(cx: &mut TestAppContext)
 
     // Play mode: the standard verbs must not touch the edit buffer.
     let _ = window.update(cx, |_, window, cx| {
-        window.focus(&{
-            let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-            gpui::Focusable::focus_handle(audio.read(cx), cx)
-        });
+        window.focus(
+            &{
+                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+                gpui::Focusable::focus_handle(audio.read(cx), cx)
+            },
+            cx,
+        );
         workspace.update(cx, |ws, cx| {
             ws.run(Command::Copy, window, cx);
         });
@@ -301,7 +305,7 @@ fn standard_edit_and_save_verbs_route_to_the_audio_view(cx: &mut TestAppContext)
     let _ = window.update(cx, |_, window, cx| {
         let audio = workspace.read(cx).active_audio_view().expect("audio tab");
         let focus = gpui::Focusable::focus_handle(audio.read(cx), cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         workspace.update(cx, |ws, cx| {
             ws.run(Command::SelectAll, window, cx);
             ws.run(Command::Copy, window, cx);
@@ -678,7 +682,7 @@ fn type_tag(
             let input = workspace.update(cx, |ws, _| {
                 ws.audio_tag_sheet().expect("tag sheet").inputs[index].clone()
             });
-            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+            input.update(cx, |input, cx| input.set_text(text.to_owned(), window, cx));
         })
         .unwrap();
 }

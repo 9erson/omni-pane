@@ -14,7 +14,6 @@ use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
     SheetCommand, ViewerCommand,
 };
-use gpui::Keystroke;
 use gpui_component::kbd::Kbd;
 use std::collections::BTreeMap;
 
@@ -357,7 +356,7 @@ pub(crate) struct ShortcutSection {
 /// Unparseable parts pass through unchanged rather than dropping rows.
 pub(crate) fn format_key(key: &str) -> String {
     key.split_whitespace()
-        .map(|part| match Keystroke::parse(part) {
+        .map(|part| match crate::commands::parse_keystroke(part) {
             Ok(stroke) => Kbd::format(&stroke),
             Err(_) => part.to_owned(),
         })

@@ -280,7 +280,7 @@ fn escape_and_cancel_close_without_mutating_roots(cx: &mut TestAppContext) {
             // Route Escape through the dialog input's real focus path: the
             // opened dialog keeps the add input focused.
             let focus = files.read(cx).add_input_focus_handle_for_test(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     // Dispatch outside the window update so the draw it triggers never

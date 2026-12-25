@@ -8,6 +8,7 @@ mod visual;
 
 use super::*;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use crate::text_input::SetText as _;
 use crate::viewer_commands::{CompareCommand, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu};
 use gpui::{ScrollHandle, Subscription};
@@ -109,6 +110,8 @@ impl CompareView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(test)]
+        crate::allow_foreign_threads(cx);
         cx.on_release(|this, cx| {
             for side in &mut this.sides {
                 for (_, (_, image)) in side.rasters.drain() {
@@ -152,7 +155,9 @@ impl CompareView {
                 .default_value(0.5)
         });
         let blend_changed = cx.subscribe(&blend, |this, _, event, cx| {
-            let SliderEvent::Change(value) = event;
+            let SliderEvent::Change(value) = event else {
+                return;
+            };
             this.set_blend(
                 match *value {
                     SliderValue::Single(value) => value,
@@ -213,7 +218,7 @@ impl CompareView {
     fn unlock(&mut self, side: usize, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.sides[side].password.clone();
         let password = input.read(cx).value().to_string();
-        input.update(cx, |input, cx| input.set_value("", window, cx));
+        input.update(cx, |input, cx| input.set_text("", window, cx));
         if !password.is_empty() {
             self.load(side, Some(password), cx);
         }
@@ -645,11 +650,16 @@ impl CompareView {
                         .gap_2()
                         .child(div().w(px(220.)).child(Input::new(&this.password)))
                         .child(
-                            Button::new(("compare-unlock", side))
-                                .label("Unlock")
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            crate::ui::labeled_button(
+                                ("compare-unlock", side),
+                                gpui_component::Size::Medium,
+                            )
+                            .label("Unlock")
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| {
                                     this.unlock(side, window, cx)
-                                })),
+                                }),
+                            ),
                         ),
                 ),
         };
@@ -916,8 +926,7 @@ impl CompareView {
         mode: Mode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        Button::new(id)
-            .xsmall()
+        crate::ui::labeled_button(id, gpui_component::Size::XSmall)
             .label(label)
             .when(self.mode == mode, |b| b.primary())
             .on_click(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
@@ -927,8 +936,7 @@ impl CompareView {
     /// The controls only one mode has.
     fn mode_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let button = |id: &'static str, label: String, command: CompareCommand| {
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
                 .into_any_element()
@@ -980,8 +988,7 @@ impl CompareView {
         ];
         let controls = self.mode_controls(cx);
         let button = |id: &'static str, label: &'static str, command: CompareCommand| {
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
         };
@@ -1095,7 +1102,7 @@ impl CompareView {
     ) {
         let input = self.sides[side].password.clone();
         input.update(cx, |input, cx| {
-            input.set_value(password.to_owned(), window, cx)
+            input.set_text(password.to_owned(), window, cx)
         });
         self.unlock(side, window, cx);
     }

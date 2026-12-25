@@ -396,9 +396,9 @@ impl Workspace {
         };
         preview.track_cursor(preview.cursor, true);
         if preview.mode == Mode::Preview {
-            w.focus(&self.focus);
+            w.focus(&self.focus, cx);
         } else if let Some(input) = self.views.get(&tab).and_then(TabView::as_editor) {
-            w.focus(&input.focus_handle(cx));
+            w.focus(&input.focus_handle(cx), cx);
         }
         cx.notify();
     }

@@ -3,6 +3,7 @@
 
 use super::super::form_window_tests::{Harness, build_form_test_pdf};
 use super::*;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
 use gpui::TestAppContext;
 use lopdf::{Document, Object, dictionary};
@@ -159,7 +160,7 @@ fn protect_then_unlock_round_trips_a_utf8_password(cx: &mut TestAppContext) {
             ];
             for (field, text) in fields.into_iter().zip(texts) {
                 if let Some(field) = field {
-                    field.update(cx, |input, cx| input.set_value(text, window, cx));
+                    field.update(cx, |input, cx| input.set_text(text, window, cx));
                 }
             }
         })
@@ -195,7 +196,7 @@ fn an_open_password_typed_decomposed_still_opens(cx: &mut TestAppContext) {
     };
     h.update(|view, window, cx| {
         view.password_input
-            .update(cx, |input, cx| input.set_value("Cafe\u{301}", window, cx));
+            .update(cx, |input, cx| input.set_text("Cafe\u{301}", window, cx));
         view.unlock(window, cx);
     });
     h.settle(|view| view.doc.is_some() && view.error.is_none());

@@ -120,9 +120,9 @@ fn focus_opens_prefilled_edit_and_invalid_submit_keeps_it(cx: &mut TestAppContex
     // dispatched in its own update: a key event draws synchronously, and
     // drawing inside an update double-leases the Root.
     for key in ["a", "b", "c"] {
-        window
+        crate::untyped(window)
             .update(cx, |_, window, cx| {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();

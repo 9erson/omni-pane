@@ -4,6 +4,7 @@
 use super::super::form_window_tests::Harness;
 use super::super::stamp::tests::{rotated_pages, text_of};
 use super::Organize;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
 use gpui::TestAppContext;
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ fn split_panel_writes_pdfium_readable_parts_for_each_mode(cx: &mut TestAppContex
             panel.folder = true;
             panel
                 .value
-                .update(cx, |input, cx| input.set_value(value, window, cx));
+                .update(cx, |input, cx| input.set_text(value, window, cx));
         });
         h.update(|view, window, cx| view.submit_split(window, cx));
     };
@@ -135,7 +136,7 @@ fn merge_panel_refuses_bad_inputs_then_merges_in_the_chosen_order(cx: &mut TestA
         panel.shift(1, false);
         panel.rows[0]
             .range
-            .update(cx, |input, cx| input.set_value("2-3", window, cx));
+            .update(cx, |input, cx| input.set_text("2-3", window, cx));
         view.submit_merge(window, cx);
         assert!(view.organize.is_none());
     });

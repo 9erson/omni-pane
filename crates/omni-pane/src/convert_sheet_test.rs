@@ -1,6 +1,7 @@
 //! Windowed GPUI tests for the central conversion registry integration and
 //! schema-driven `ConvertSheet` overlay (#622).
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -140,7 +141,7 @@ fn convert_sheet_validates_live_and_dispatches_image_job_matching_preview(cx: &m
                     panic!("expected ConvertSheet");
                 };
                 let quality_input = sheet.field_inputs.get("quality").unwrap().primary.clone();
-                quality_input.update(cx, |input, cx| input.set_value("150", window, cx));
+                quality_input.update(cx, |input, cx| input.set_text("150", window, cx));
             });
         })
         .unwrap();
@@ -171,16 +172,16 @@ fn convert_sheet_validates_live_and_dispatches_image_job_matching_preview(cx: &m
                     panic!("expected ConvertSheet");
                 };
                 let quality_input = sheet.field_inputs.get("quality").unwrap().primary.clone();
-                quality_input.update(cx, |input, cx| input.set_value("80", window, cx));
+                quality_input.update(cx, |input, cx| input.set_text("80", window, cx));
                 let matte_input = sheet.field_inputs.get("matte").unwrap().primary.clone();
-                matte_input.update(cx, |input, cx| input.set_value("#00FF00", window, cx));
+                matte_input.update(cx, |input, cx| input.set_text("#00FF00", window, cx));
             });
         })
         .unwrap();
     cx.run_until_parked();
 
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
-    visual.update(|window, cx| window.draw(cx).clear());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("convert-output-preview").is_some());
     assert!(visual.debug_bounds("convert-fidelity-notes").is_some());
     assert!(visual.debug_bounds("convert-engine-badge").is_some());
@@ -256,7 +257,7 @@ fn optimize_command_opens_sheet_for_jpeg_and_escape_dismisses_cleanly(cx: &mut T
             assert_eq!(sheet.preview_name(), Some("pic-compressed.jpg"));
             // Fuzzy filter keeps JPEG visible.
             let filter = sheet.filter.clone();
-            filter.update(cx, |input, cx| input.set_value("jp", window, cx));
+            filter.update(cx, |input, cx| input.set_text("jp", window, cx));
         })
         .unwrap();
     cx.run_until_parked();
@@ -433,8 +434,8 @@ fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
                     .secondary
                     .clone()
                     .unwrap();
-                start.update(cx, |input, cx| input.set_value("abc", window, cx));
-                end.update(cx, |input, cx| input.set_value("500", window, cx));
+                start.update(cx, |input, cx| input.set_text("abc", window, cx));
+                end.update(cx, |input, cx| input.set_text("500", window, cx));
             });
         })
         .unwrap();
@@ -457,7 +458,7 @@ fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
                     panic!("expected ConvertSheet");
                 };
                 let start = sheet.field_inputs.get("trim").unwrap().primary.clone();
-                start.update(cx, |input, cx| input.set_value("100", window, cx));
+                start.update(cx, |input, cx| input.set_text("100", window, cx));
             });
         })
         .unwrap();
@@ -486,8 +487,8 @@ fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
                     .secondary
                     .clone()
                     .unwrap();
-                w.update(cx, |input, cx| input.set_value("bad", window, cx));
-                ht.update(cx, |input, cx| input.set_value("200", window, cx));
+                w.update(cx, |input, cx| input.set_text("bad", window, cx));
+                ht.update(cx, |input, cx| input.set_text("200", window, cx));
             });
         })
         .unwrap();
@@ -576,7 +577,7 @@ fn convert_sheet_renders_multiple_enum_choice_fields_without_id_collision(cx: &m
         .unwrap();
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
-    visual.update(|window, cx| window.draw(cx).clear());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("convert-output-preview").is_some());
 }
 
@@ -602,9 +603,7 @@ fn run_sheet(h: &Harness, cx: &mut TestAppContext, target: FormatId, inputs: &[(
                 };
                 for (key, text) in inputs {
                     let input = sheet.field_inputs.get(key).unwrap().primary.clone();
-                    input.update(cx, |input, cx| {
-                        input.set_value(text.to_string(), window, cx)
-                    });
+                    input.update(cx, |input, cx| input.set_text(text.to_string(), window, cx));
                 }
             });
         })
@@ -1130,7 +1129,7 @@ fn the_sheet_offers_a_manual_engine_choice_when_two_can_run(cx: &mut TestAppCont
         })
         .unwrap();
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
-    visual.update(|window, cx| window.draw(cx).clear());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("convert-engine-row").is_some());
     let engine = |cx: &mut TestAppContext| {
         h.workspace.read_with(cx, |ws, _| {

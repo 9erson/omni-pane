@@ -103,7 +103,7 @@ fn focus_explorer(f: &Fixture, cx: &mut TestAppContext) {
     f.window
         .update(cx, |_, window, cx| {
             let handle = f.workspace.read(cx).explorer_focus(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         })
         .unwrap();
 }

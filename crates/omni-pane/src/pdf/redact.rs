@@ -641,38 +641,44 @@ impl PdfView {
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                Button::new("pdf-redaction-save")
-                                    .small()
-                                    .primary()
-                                    .disabled(self.saving_pdf || self.page_mutation)
-                                    .label(if self.saving_pdf {
-                                        "Saving…"
-                                    } else {
-                                        "Redact and Save"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                crate::ui::labeled_button(
+                                    "pdf-redaction-save",
+                                    gpui_component::Size::Small,
+                                )
+                                .primary()
+                                .disabled(self.saving_pdf || self.page_mutation)
+                                .label(if self.saving_pdf {
+                                    "Saving…"
+                                } else {
+                                    "Redact and Save"
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         let _ = this.save_edits_redacted(cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                Button::new("pdf-redaction-copy")
-                                    .small()
-                                    .disabled(self.saving_pdf || self.page_mutation)
-                                    .label("Save Redacted Copy")
-                                    .on_click(
-                                        cx.listener(|this, _, w, cx| {
-                                            this.save_redacted_copy(w, cx)
-                                        }),
-                                    ),
+                                crate::ui::labeled_button(
+                                    "pdf-redaction-copy",
+                                    gpui_component::Size::Small,
+                                )
+                                .disabled(self.saving_pdf || self.page_mutation)
+                                .label("Save Redacted Copy")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
+                                ),
                             )
                             .child(
-                                Button::new("pdf-redaction-cancel")
-                                    .small()
-                                    .disabled(self.saving_pdf)
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_redaction_confirmation(cx)
-                                    })),
+                                crate::ui::labeled_button(
+                                    "pdf-redaction-cancel",
+                                    gpui_component::Size::Small,
+                                )
+                                .disabled(self.saving_pdf)
+                                .label("Cancel")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.cancel_redaction_confirmation(cx),
+                                )),
                             ),
                     ),
             )

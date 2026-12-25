@@ -14,7 +14,7 @@ use gpui::prelude::{
 use gpui::{
     AnyElement, AppContext as _, Bounds, Context, DispatchPhase, Div, DragMoveEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, Stateful, Subscription,
-    Task, Timer, Window, canvas, div, point, px,
+    Task, Window, canvas, div, point, px,
 };
 use gpui_component::{ActiveTheme, IconName};
 use omni_core::{Id, Layout};
@@ -657,7 +657,7 @@ impl Workspace {
             tab_bounds.size.width.into(),
             viewport.size.width.into(),
             offset.x.into(),
-            scroll.max_offset().width.into(),
+            scroll.max_offset().x.into(),
         ) {
             scroll.set_offset(point(px(new_x), offset.y));
         }
@@ -727,7 +727,7 @@ impl Workspace {
             state.auto_scroll_task = None;
             state.pending_press.set(None);
         }
-        w.focus(&self.focus);
+        w.focus(&self.focus, cx);
         self.ensure_visible(w, cx);
         cx.notify();
     }
@@ -818,7 +818,7 @@ impl Workspace {
                 return false;
             };
             let bounds = scroll.bounds();
-            let max_w: f32 = scroll.max_offset().width.into();
+            let max_w: f32 = scroll.max_offset().x.into();
             let offset_x = scroll.offset().x;
             let cursor = w.mouse_position();
             let pos = if bounds.contains(&cursor) {
@@ -839,7 +839,7 @@ impl Workspace {
                 state.auto_scroll_task = None;
                 return false;
             }
-            let new_x = (offset_x + px(step)).clamp(-scroll.max_offset().width, px(0.));
+            let new_x = (offset_x + px(step)).clamp(-scroll.max_offset().x, px(0.));
             scroll.set_offset(point(new_x, px(0.)));
             Some((pane, pos))
         };
@@ -926,7 +926,7 @@ impl Workspace {
                         event.bounds.origin.x.into(),
                         event.bounds.size.width.into(),
                         scroll.offset().x.into(),
-                        scroll.max_offset().width.into(),
+                        scroll.max_offset().x.into(),
                     );
                     if scroll_delta != 0. {
                         let needs_spawn = {
@@ -937,7 +937,9 @@ impl Workspace {
                         if needs_spawn {
                             let task = cx.spawn_in(w, async move |weak, cx| {
                                 loop {
-                                    Timer::after(Duration::from_millis(16)).await;
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
                                     let keep_going = weak
                                         .update_in(cx, |this, w, cx| {
                                             this.tick_tab_auto_scroll(w, cx)

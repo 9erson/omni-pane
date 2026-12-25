@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, FocusHandle, Window, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme, Selectable as _, Sizable,
+    ActiveTheme, Selectable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -80,7 +80,7 @@ impl Workspace {
                     .is_some_and(|path| inputs.iter().any(|input| path.starts_with(input)))
         });
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         self.set_overlay(Overlay::Archive(ArchiveSheet {
             inputs,
             options: CreateOptions::new(ArchiveFormat::Zip(ZipMethod::Deflate)),
@@ -143,8 +143,7 @@ fn choice(
     change: impl Fn(&mut CreateOptions) + 'static,
     cx: &mut Context<Workspace>,
 ) -> Button {
-    Button::new(id)
-        .xsmall()
+    crate::ui::labeled_button(id, gpui_component::Size::XSmall)
         .label(label)
         .selected(selected)
         .when(selected, |b| b.primary())
@@ -289,14 +288,12 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("archive-cancel")
-                        .small()
+                    crate::ui::labeled_button("archive-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.archive_sheet_cancel(w, cx))),
                 )
                 .child(
-                    Button::new("archive-create")
-                        .small()
+                    crate::ui::labeled_button("archive-create", gpui_component::Size::Small)
                         .primary()
                         .label("Create")
                         .on_click(cx.listener(|this, _, w, cx| this.archive_sheet_run(w, cx))),

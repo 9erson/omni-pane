@@ -189,7 +189,7 @@ impl PdfView {
             self.reload(w, cx);
             self.export_message = message;
         }
-        w.focus(&self.shell.focus);
+        w.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -292,7 +292,7 @@ impl PdfView {
                             this.export_message = Some(format!("Saved copy · {}", name(&path)));
                         } else {
                             this.session.commit_saved();
-                            w.focus(&this.shell.focus);
+                            w.focus(&this.shell.focus, cx);
                             this.reload(w, cx);
                         }
                     }
@@ -412,33 +412,39 @@ impl PdfView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("pdf-permissions-save")
-                            .small()
-                            .primary()
-                            .disabled(disabled || dialog.read_only)
-                            .when(dialog.read_only, |b| {
-                                b.tooltip("Read-only PDF · export a copy instead")
-                            })
-                            .label(if busy { "Saving…" } else { "Save PDF" })
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),
-                            ),
+                        crate::ui::labeled_button(
+                            "pdf-permissions-save",
+                            gpui_component::Size::Small,
+                        )
+                        .primary()
+                        .disabled(disabled || dialog.read_only)
+                        .when(dialog.read_only, |b| {
+                            b.tooltip("Read-only PDF · export a copy instead")
+                        })
+                        .label(if busy { "Saving…" } else { "Save PDF" })
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("pdf-permissions-copy")
-                            .small()
-                            .disabled(disabled)
-                            .label("Export Copy")
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.write_permissions(true, w, cx)),
-                            ),
+                        crate::ui::labeled_button(
+                            "pdf-permissions-copy",
+                            gpui_component::Size::Small,
+                        )
+                        .disabled(disabled)
+                        .label("Export Copy")
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.write_permissions(true, w, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("pdf-permissions-cancel")
-                            .small()
-                            .disabled(busy)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_permissions(w, cx))),
+                        crate::ui::labeled_button(
+                            "pdf-permissions-cancel",
+                            gpui_component::Size::Small,
+                        )
+                        .disabled(busy)
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, w, cx| this.close_permissions(w, cx))),
                     ),
             )
             .into_any_element()

@@ -4,6 +4,7 @@
 use super::PdfView;
 use super::form_window_tests::{Harness, build_form_test_pdf};
 use crate::Workspace;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
 use gpui::{Entity, TestAppContext};
 use omni_core::metadata_io::EditField;
@@ -67,7 +68,7 @@ fn edit_saves_in_place_and_pdfium_reads_it_back_live(cx: &mut TestAppContext) {
             for (field, text) in typed {
                 let index = sheet.fields.iter().position(|f| f.field == field);
                 let input = sheet.inputs[index.unwrap()].clone();
-                input.update(cx, |input, cx| input.set_value(text, window, cx));
+                input.update(cx, |input, cx| input.set_text(text, window, cx));
             }
             ws.save_metadata(false, window, cx);
         })

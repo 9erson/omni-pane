@@ -15,10 +15,10 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Size, Task, Timer, Window,
-    canvas, div, font, prelude::*, px, size,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, Size, Task, Window, canvas, div,
+    font, prelude::*, px, size,
 };
-use gpui_component::{ActiveTheme, Sizable, button::Button};
+use gpui_component::ActiveTheme;
 use session::{Session, Size as GridSize};
 
 pub struct Terminal {
@@ -217,12 +217,16 @@ impl Terminal {
                 if !running.unwrap_or(false) {
                     break;
                 }
-                Timer::after(Duration::from_millis(8)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
             }
         }));
         self.monitor = Some(cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(500)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 if !this
                     .update(cx, |this, cx| {
                         let Some(session) = &this.session else {
@@ -262,7 +266,9 @@ impl Terminal {
             // Wait for the shell's prompt (its first output); a bounded
             // fallback keeps a silent shell from swallowing the seed.
             for _ in 0..50 {
-                Timer::after(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 if this.update(cx, |this, _| this.prompt_seen).unwrap_or(true) {
                     break;
                 }
@@ -420,7 +426,7 @@ impl Terminal {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         let Some(session) = &self.session else { return };
         let mut grid = session.grid.lock();
         let (point, side) = self.position(event.position, grid.grid().display_offset());
@@ -446,7 +452,7 @@ impl Terminal {
         }
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         self.scroll += event.delta.pixel_delta(self.cell.height).y / self.cell.height;
         let lines = self.scroll.trunc() as i32;
@@ -567,7 +573,7 @@ impl Render for Terminal {
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
                     .on_mouse_move(cx.listener(Self::mouse_move))
-                    .on_scroll_wheel(cx.listener(Self::scroll))
+                    .on_scroll(cx.listener(Self::scroll))
                     .child(
                         canvas(
                             move |bounds, window, cx| {
@@ -592,13 +598,15 @@ impl Render for Terminal {
                         .border_color(cx.theme().border)
                         .text_sm()
                         .child(exit)
-                        .child(Button::new("restart").small().label("Restart").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.start(cx);
-                                this.focus.focus(window);
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            crate::ui::labeled_button("restart", gpui_component::Size::Small)
+                                .label("Restart")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start(cx);
+                                    this.focus.focus(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
     }

@@ -1,6 +1,7 @@
 //! Palette model and overlay: query state, mode enum, fuzzy matching,
 //! keyboard semantics (`set_query`/`handle_key`), and overlay rendering.
 
+use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
 /// The palette's mode. Prefix characters (`@`, `:`, `/`) switch modes at
@@ -612,7 +613,7 @@ pub(crate) fn render_overlay_palette(
                 KeyOutcome::ClearQuery => {
                     if let Some(crate::commands::Overlay::Palette { input, .. }) = this.overlay() {
                         let input = input.clone();
-                        input.update(cx, |input, cx| input.set_value("", w, cx));
+                        input.update(cx, |input, cx| input.set_text("", w, cx));
                     }
                     cx.stop_propagation();
                     cx.notify();

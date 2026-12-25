@@ -13,8 +13,8 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable as _, Sizable,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme, Disableable as _,
+    button::ButtonVariants as _,
     slider::{Slider, SliderEvent, SliderState, SliderValue},
 };
 use omni_core::image_adjust::{ColorAdjustments, Histogram, auto_levels};
@@ -210,7 +210,7 @@ impl ImageView {
 
     pub(super) fn close_adjust_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.adjust.take().is_some() {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -507,20 +507,22 @@ impl ImageView {
                     .flex_wrap()
                     .gap_1()
                     .child(
-                        Button::new("image-adjust-auto")
-                            .xsmall()
-                            .label("Auto Levels")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.adjust_auto_levels(window, cx)
-                            })),
+                        crate::ui::labeled_button(
+                            "image-adjust-auto",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Auto Levels")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.adjust_auto_levels(window, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("image-adjust-reset")
-                            .xsmall()
-                            .label("Reset All")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.adjust_reset(window, cx)),
-                            ),
+                        crate::ui::labeled_button(
+                            "image-adjust-reset",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Reset All")
+                        .on_click(cx.listener(|this, _, window, cx| this.adjust_reset(window, cx))),
                     ),
             )
             .child(
@@ -528,22 +530,24 @@ impl ImageView {
                     .flex()
                     .gap_1()
                     .child(
-                        Button::new("image-adjust-apply")
-                            .small()
-                            .primary()
-                            .label("Apply")
-                            .disabled(panel.draft.is_neutral())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.adjust_apply(window, cx)),
-                            ),
+                        crate::ui::labeled_button(
+                            "image-adjust-apply",
+                            gpui_component::Size::Small,
+                        )
+                        .primary()
+                        .label("Apply")
+                        .disabled(panel.draft.is_neutral())
+                        .on_click(cx.listener(|this, _, window, cx| this.adjust_apply(window, cx))),
                     )
                     .child(
-                        Button::new("image-adjust-cancel")
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_adjust_panel(window, cx)
-                            })),
+                        crate::ui::labeled_button(
+                            "image-adjust-cancel",
+                            gpui_component::Size::Small,
+                        )
+                        .label("Cancel")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_adjust_panel(window, cx)),
+                        ),
                     ),
             );
         Some(

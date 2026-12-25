@@ -192,7 +192,8 @@ impl PdfView {
             Some(Err(reason)) => reason.clone(),
         };
         let button = |id: &'static str, label: &'static str| {
-            Button::new((id, row.key as usize)).small().label(label)
+            crate::ui::labeled_button((id, row.key as usize), gpui_component::Size::Small)
+                .label(label)
         };
         self::row()
             .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -260,21 +261,18 @@ impl PdfView {
             .child(
                 row()
                     .child(
-                        Button::new("pdf-merge-add")
-                            .small()
+                        crate::ui::labeled_button("pdf-merge-add", gpui_component::Size::Small)
                             .label("Add PDFs…")
                             .on_click(cx.listener(|this, _, w, cx| this.pick_merge_files(w, cx))),
                     )
                     .child(
-                        Button::new("pdf-merge-run")
-                            .small()
+                        crate::ui::labeled_button("pdf-merge-run", gpui_component::Size::Small)
                             .primary()
                             .label("Merge")
                             .on_click(cx.listener(|this, _, w, cx| this.submit_merge(w, cx))),
                     )
                     .child(
-                        Button::new("pdf-merge-cancel")
-                            .small()
+                        crate::ui::labeled_button("pdf-merge-cancel", gpui_component::Size::Small)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
                     ),

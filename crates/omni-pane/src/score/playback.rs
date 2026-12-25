@@ -12,7 +12,7 @@ use crate::commands::tooltip_text;
 use crate::media_inspector::PartToggle;
 use crate::viewer_commands::PlaybackCommand;
 use gpui::{ClickEvent, Subscription};
-use gpui_component::{Selectable, Sizable, button::Button};
+use gpui_component::Selectable;
 use omni_core::{
     score::{MeasureBox, NoteSpot, Performance, Sequencer},
     video_host_policy::{VideoPlaybackAction, video_playback_policy},
@@ -472,8 +472,7 @@ impl ScoreView {
         let sequencer = deck.lock();
         let button = |id: &'static str, label: String, tip: &'static str, to| {
             let run = self.shell.workspace_run.clone();
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .tooltip(tooltip_text(tip, command(to), window))
                 .on_click(move |_, window, cx| {

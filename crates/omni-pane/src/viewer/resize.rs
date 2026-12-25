@@ -6,6 +6,7 @@
 
 use super::{ImageView, encode_image_bytes};
 use crate::commands::Command;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
@@ -13,7 +14,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Sizable,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Escape, Input, InputEvent, InputState},
 };
@@ -59,7 +60,7 @@ impl ImageView {
         let field = |value: String, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx);
-                state.set_value(value, window, cx);
+                state.set_text(value, window, cx);
                 state
             })
         };
@@ -88,7 +89,7 @@ impl ImageView {
             },
         ));
         self.cancel_crop(cx);
-        window.focus(&width.read(cx).focus_handle(cx));
+        window.focus(&width.read(cx).focus_handle(cx), cx);
         self.resize_dialog = Some(ResizeDialog {
             sheet,
             width,
@@ -121,7 +122,7 @@ impl ImageView {
 
     pub(super) fn close_resize_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.resize_dialog.take().is_some() {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -161,7 +162,7 @@ impl ImageView {
             dialog.sheet.fields().0
         };
         other.update(cx, |state, cx| {
-            state.set_value(format_number(followed), window, cx)
+            state.set_text(format_number(followed), window, cx)
         });
         drop(dialog);
         self.schedule_estimate(window, cx);
@@ -321,10 +322,10 @@ impl ImageView {
         };
         if let Some(dialog) = &self.resize_dialog {
             dialog.width.update(cx, |state, cx| {
-                state.set_value(format_number(typed), window, cx)
+                state.set_text(format_number(typed), window, cx)
             });
             dialog.height.update(cx, |state, cx| {
-                state.set_value(format_number(followed), window, cx)
+                state.set_text(format_number(followed), window, cx)
             });
         }
         self.schedule_estimate(window, cx);
@@ -393,14 +394,14 @@ impl ImageView {
                     .child(div().w(px(72.)).child("Width"))
                     .child(div().flex_1().child(Input::new(&dialog.width).small()))
                     .child(
-                        Button::new("image-resize-unit")
-                            .xsmall()
-                            .label(dialog.sheet.unit().label())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.cycle_sheet_unit(window, cx)
-                                }),
-                            ),
+                        crate::ui::labeled_button(
+                            "image-resize-unit",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label(dialog.sheet.unit().label())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.cycle_sheet_unit(window, cx)),
+                        ),
                     ),
             )
             .child(row("Height", &dialog.height))
@@ -439,21 +440,25 @@ impl ImageView {
                     .flex()
                     .gap_1()
                     .child(
-                        Button::new("image-resize-apply")
-                            .small()
-                            .primary()
-                            .label("Resize")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_resize_dialog(window, cx)
-                            })),
+                        crate::ui::labeled_button(
+                            "image-resize-apply",
+                            gpui_component::Size::Small,
+                        )
+                        .primary()
+                        .label("Resize")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.apply_resize_dialog(window, cx)),
+                        ),
                     )
                     .child(
-                        Button::new("image-resize-cancel")
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_resize_dialog(window, cx)
-                            })),
+                        crate::ui::labeled_button(
+                            "image-resize-cancel",
+                            gpui_component::Size::Small,
+                        )
+                        .label("Cancel")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.close_resize_dialog(window, cx)),
+                        ),
                     ),
             );
         Some(
@@ -476,10 +481,10 @@ impl ResizeDialog {
     fn refresh_fields(&mut self, window: &mut Window, cx: &mut gpui::App) {
         let (width, height) = self.sheet.fields();
         self.width.update(cx, |state, cx| {
-            state.set_value(format_number(width), window, cx)
+            state.set_text(format_number(width), window, cx)
         });
         self.height.update(cx, |state, cx| {
-            state.set_value(format_number(height), window, cx)
+            state.set_text(format_number(height), window, cx)
         });
     }
 }

@@ -52,19 +52,20 @@ mod stamp;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use crate::text_input::SetText as _;
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, PromptLevel, Render, RenderImage, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Task, Timer, UniformListDecoration, UniformListScrollHandle,
-    WeakEntity, Window, canvas, div, ease_out_quint, img, point, prelude::*, px, uniform_list,
+    MouseUpEvent, ObjectFit, Pixels, Point, PromptLevel, Render, RenderImage, ScrollEvent,
+    ScrollStrategy, SharedString, Task, UniformListDecoration, UniformListScrollHandle, WeakEntity,
+    Window, canvas, div, ease_out_quint, img, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::{Escape, Input, InputEvent, InputState},
+    input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenu},
 };
 use image::{Frame, RgbaImage};
@@ -2614,7 +2615,7 @@ pub struct PdfView {
     last_press_point: Option<(u32, f32, f32)>,
     /// The sidebar's shared inline note editor; shown while `note_editing`
     /// matches a row.
-    note_input: Entity<InputState>,
+    note_input: Entity<TextareaState>,
     /// The active canvas drawing tool (#443); `None` reads and annotates
     /// as before, keeping default tabs toolbar-free.
     draw_tool: Option<omni_core::pdf_markup::ShapeKind>,
@@ -2624,7 +2625,7 @@ pub struct PdfView {
     poly_points: Vec<(u32, (f64, f64))>,
     /// The text box being typed in, as `(page, shape index)`.
     shape_text_editing: Option<(u32, usize)>,
-    shape_text_input: Entity<InputState>,
+    shape_text_input: Entity<TextareaState>,
     shape_text_draft: bool,
     /// The redact tool (#445): dragging a rectangle on the page marks a
     /// pending region — an opaque preview box over intact text until the
@@ -2722,6 +2723,8 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(test)]
+        crate::allow_foreign_threads(cx);
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF…"));
         cx.subscribe_in(&search_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
@@ -2752,11 +2755,7 @@ impl PdfView {
         // The Highlights & Notes sidebar's shared inline note editor (#442):
         // Enter commits through the shared markup edit session, blur
         // cancels without touching the annotation.
-        let note_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Write a note…")
-                .multi_line(true)
-        });
+        let note_input = cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a note…"));
         cx.subscribe_in(&note_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.commit_note_edit(window, cx);
@@ -2770,7 +2769,7 @@ impl PdfView {
         cx.subscribe_in(&bookmark_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.finish_bookmark_rename(true, cx);
-                window.focus(&this.shell.focus);
+                window.focus(&this.shell.focus, cx);
             } else if matches!(event, InputEvent::Blur) {
                 this.finish_bookmark_rename(true, cx);
             }
@@ -2779,19 +2778,18 @@ impl PdfView {
 
         // The free-text box editor (#443): ⌘↩ or leaving it commits, Enter
         // breaks the line, Esc cancels.
-        let shape_text_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Type, then ⌘↩")
-                .multi_line(true)
-        });
+        let shape_text_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Type, then ⌘↩"));
         cx.subscribe_in(
             &shape_text_input,
             window,
             |this, _, event, window, cx| match event {
                 InputEvent::Change => this.shape_text_changed(window, cx),
-                InputEvent::PressEnter { secondary: true } => {
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
                     if this.commit_shape_text(window, cx) {
-                        window.focus(&this.shell.focus);
+                        window.focus(&this.shell.focus, cx);
                     }
                 }
                 InputEvent::Blur => {
@@ -2814,7 +2812,7 @@ impl PdfView {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     let entered = matches!(event, InputEvent::PressEnter { .. });
                     if this.commit_form_editor(window, cx) && entered {
-                        window.focus(&this.shell.focus);
+                        window.focus(&this.shell.focus, cx);
                     }
                 }
                 _ => {}
@@ -3099,7 +3097,7 @@ impl PdfView {
         self.bookmark_editing = Some(page);
         let name = self.bookmarks.name(page).unwrap_or_default().to_owned();
         self.bookmark_input.update(cx, |input, cx| {
-            input.set_value(&name, w, cx);
+            input.set_text(&name, w, cx);
             input.focus(w, cx);
         });
         cx.notify();
@@ -3384,7 +3382,9 @@ impl PdfView {
         self.bump_raster_generation();
         let generation = self.shell.watch.generation();
         self.zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
-            Timer::after(Duration::from_millis(ZOOM_DEBOUNCE_MS)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(ZOOM_DEBOUNCE_MS))
+                .await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -3416,7 +3416,9 @@ impl PdfView {
         }
         self.hud_hide_task = Some(cx.spawn(async move |weak, cx| {
             loop {
-                Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(HUD_FADE_DELAY_MS))
+                    .await;
                 let done = weak
                     .update(cx, |this, cx| {
                         if this.hud_fade_epoch != epoch || this.search_open || this.hud_frozen() {
@@ -3490,7 +3492,7 @@ impl PdfView {
         let pct =
             (self.current_effective_scale() / self.print_unit.max(0.001) * 100.0).round() as i64;
         self.zoom_input.update(cx, |input, cx| {
-            input.set_value(&pct.to_string(), window, cx);
+            input.set_text(&pct.to_string(), window, cx);
             input.focus(window, cx);
         });
         self.zoom_editing = true;
@@ -3519,7 +3521,7 @@ impl PdfView {
             self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
             self.schedule_zoom_reraster(window, cx);
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -3530,7 +3532,7 @@ impl PdfView {
             return;
         }
         self.zoom_editing = false;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -3548,7 +3550,7 @@ impl PdfView {
         self.page_input.update(cx, |input, cx| {
             // Seed with the logical label (#437): under logical numbering the
             // draft shows e.g. `iv`, matching what the HUD displays.
-            input.set_value(&self.labels().label_for(page_num as usize), window, cx);
+            input.set_text(&self.labels().label_for(page_num as usize), window, cx);
             input.focus(window, cx);
         });
         self.page_editing = true;
@@ -3571,7 +3573,7 @@ impl PdfView {
                 self.jump(page, ScrollStrategy::Top);
             }
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -3582,7 +3584,7 @@ impl PdfView {
             return;
         }
         self.page_editing = false;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -4521,7 +4523,7 @@ impl PdfView {
         self.note_editing = Some((page, index));
         let contents = info.contents.clone();
         self.note_input.update(cx, |input, cx| {
-            input.set_value(contents, window, cx);
+            input.set_text(contents, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -4539,7 +4541,7 @@ impl PdfView {
             return;
         }
         let author = self.default_author(cx);
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.apply_markup_op(
             omni_core::pdf_edit::PdfEditOp::EditMarkupText {
                 page: page as usize,
@@ -4665,7 +4667,7 @@ impl PdfView {
                             let contents = info.contents.clone();
                             this.note_editing = Some((page, index));
                             this.note_input.update(cx, |input, cx| {
-                                input.set_value(contents, window, cx);
+                                input.set_text(contents, window, cx);
                             });
                         }
                     }
@@ -4951,7 +4953,7 @@ impl PdfView {
             PdfCommand::ToggleFocusedFormField => self.activate_focused_form_field(window, cx),
             PdfCommand::CommitFormField => {
                 if self.commit_form_editor(window, cx) {
-                    window.focus(&self.shell.focus);
+                    window.focus(&self.shell.focus, cx);
                 }
             }
             PdfCommand::CancelFormField => self.cancel_form(window, cx),
@@ -5098,7 +5100,7 @@ impl PdfView {
             PdfCommand::CloseFind => {
                 if self.shape_text_editing.is_some() {
                     self.close_shape_text(cx);
-                    window.focus(&self.shell.focus);
+                    window.focus(&self.shell.focus, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -5265,7 +5267,7 @@ impl PdfView {
             batch_range(first, self.page_sizes.len())
         };
         self.range_input.update(cx, |input, cx| {
-            input.set_value(range, w, cx);
+            input.set_text(range, w, cx);
             input.focus(w, cx);
         });
         cx.notify();
@@ -5496,7 +5498,7 @@ impl PdfView {
         } else {
             format!("Exporting {range}…")
         });
-        w.focus(&self.shell.focus);
+        w.focus(&self.shell.focus, cx);
         cx.notify();
         let generation = self.shell.watch.generation();
         if format == Format::Recognize {
@@ -5549,7 +5551,7 @@ impl PdfView {
             self.export_format = None;
             self.next_batch = None;
         }
-        w.focus(&self.shell.focus);
+        w.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -5590,8 +5592,7 @@ impl PdfView {
                         .child(Input::new(&self.range_input).small()),
                 )
                 .child(
-                    Button::new("pdf-save-copy")
-                        .small()
+                    crate::ui::labeled_button("pdf-save-copy", gpui_component::Size::Small)
                         .label(if format == Format::Recognize {
                             "Recognize"
                         } else if format == Format::Merge {
@@ -5608,31 +5609,35 @@ impl PdfView {
                     .child("Quartz filter · restyles a copy, original untouched")
                     .child(
                         div().flex().items_center().gap_1().flex_wrap().child(
-                            Button::new("pdf-quartz-none")
-                                .small()
-                                .label("None")
-                                .when(self.selected_quartz.is_none(), |b| b.primary())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_quartz = None;
-                                    cx.notify();
-                                })),
+                            crate::ui::labeled_button(
+                                "pdf-quartz-none",
+                                gpui_component::Size::Small,
+                            )
+                            .label("None")
+                            .when(self.selected_quartz.is_none(), |b| b.primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_quartz = None;
+                                cx.notify();
+                            })),
                         ),
                     );
                 let mut options = div().flex().items_center().gap_1().flex_wrap();
                 for (index, filter) in self.quartz_filters.iter().enumerate() {
                     let selected = self.selected_quartz.as_deref() == Some(filter.name.as_str());
                     options = options.child(
-                        Button::new(("pdf-quartz", index))
-                            .small()
-                            .label(filter.name.clone())
-                            .when(selected, |b| b.primary())
-                            .on_click(cx.listener({
-                                let name = filter.name.clone();
-                                move |this, _, _, cx| {
-                                    this.selected_quartz = Some(name.clone());
-                                    cx.notify();
-                                }
-                            })),
+                        crate::ui::labeled_button(
+                            ("pdf-quartz", index),
+                            gpui_component::Size::Small,
+                        )
+                        .label(filter.name.clone())
+                        .when(selected, |b| b.primary())
+                        .on_click(cx.listener({
+                            let name = filter.name.clone();
+                            move |this, _, _, cx| {
+                                this.selected_quartz = Some(name.clone());
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
                 panel = panel.child(options);
@@ -5650,8 +5655,7 @@ impl PdfView {
         }
         if let Some((format, first)) = self.next_batch {
             controls = controls.child(
-                Button::new("pdf-next-batch")
-                    .small()
+                crate::ui::labeled_button("pdf-next-batch", gpui_component::Size::Small)
                     .label(format!(
                         "Pages {}…",
                         batch_range(first, self.page_sizes.len())
@@ -5664,8 +5668,7 @@ impl PdfView {
         panel
             .child(
                 controls.child(
-                    Button::new("pdf-dismiss-export")
-                        .small()
+                    crate::ui::labeled_button("pdf-dismiss-export", gpui_component::Size::Small)
                         .label(
                             if self.export_format.is_some() || self.exporting.is_some() {
                                 "Cancel"
@@ -5706,7 +5709,7 @@ impl PdfView {
         self.search_matches.clear();
         self.matches_by_page.clear();
         self.active_match = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(window, cx);
         cx.notify();
     }
@@ -5831,7 +5834,7 @@ impl PdfView {
     fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.password_input.read(cx).value().to_string();
         self.reload_with_password(Some(password), window, cx);
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
     }
 
     /// Whether the document has opened and reported its pages.
@@ -5904,8 +5907,8 @@ impl PdfView {
         if self.search_open {
             self.search_open = false;
             self.search_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            window.focus(&self.shell.focus);
+                .update(cx, |input, cx| input.set_text("", window, cx));
+            window.focus(&self.shell.focus, cx);
         }
 
         for img in self.page_cache.clear() {
@@ -6459,7 +6462,7 @@ impl PdfView {
                 self.jump(*page, ScrollStrategy::Top);
                 self.reveal_hud(w, cx);
                 cx.notify();
-                w.focus(&self.shell.focus);
+                w.focus(&self.shell.focus, cx);
             }
             omni_core::pdf_links::PdfLinkTarget::External(url) => {
                 (self.open_url)(url, w, cx);
@@ -6694,7 +6697,7 @@ impl PdfView {
 
     fn on_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7130,7 +7133,7 @@ impl PdfView {
                     this.jump_history.visit(page);
                 }
                 this.jump(page, ScrollStrategy::Top);
-                w.focus(&this.shell.focus);
+                w.focus(&this.shell.focus, cx);
                 this.reveal_hud(w, cx);
                 cx.notify();
             }));
@@ -7163,17 +7166,19 @@ impl PdfView {
             return row
                 .child(div().flex_1().min_w_0().truncate().child(text))
                 .child(
-                    Button::new(("pdf-bookmark-rename", index))
-                        .xsmall()
-                        .label("✎")
-                        .tooltip("Rename Bookmark")
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.begin_bookmark_rename(page, w, cx);
-                        })),
+                    crate::ui::labeled_button(
+                        ("pdf-bookmark-rename", index),
+                        gpui_component::Size::XSmall,
+                    )
+                    .label("✎")
+                    .tooltip("Rename Bookmark")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.begin_bookmark_rename(page, w, cx);
+                    })),
                 )
                 .child(
-                    Button::new(("pdf-bookmark-remove", index))
+                    crate::ui::button(("pdf-bookmark-remove", index))
                         .xsmall()
                         .icon(IconName::Delete)
                         .tooltip("Remove Bookmark")
@@ -7222,7 +7227,7 @@ impl PdfView {
             self.rail_selection.toggle(index, len);
             self.rail_drag = None;
             self.rail_did_drag = false;
-            w.focus(&self.shell.focus);
+            w.focus(&self.shell.focus, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7231,7 +7236,7 @@ impl PdfView {
             self.rail_selection.extend_to(index, len);
             self.rail_drag = None;
             self.rail_did_drag = false;
-            w.focus(&self.shell.focus);
+            w.focus(&self.shell.focus, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -7247,7 +7252,7 @@ impl PdfView {
             active: false,
             press_y: px_f64(event.position.y),
         });
-        w.focus(&self.shell.focus);
+        w.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -7407,7 +7412,7 @@ impl PdfView {
                       action: &'static str,
                       command: Command,
                       disabled: bool| {
-            let mut b = Button::new(id).xsmall();
+            let mut b = crate::ui::button(id).xsmall();
             b = match icon {
                 Some(icon) => b.icon(Icon::new(icon)),
                 None => b.label(label),
@@ -7553,13 +7558,15 @@ impl PdfView {
             MarkupFilter::Shapes,
         ] {
             let active = self.markup_filter == filter;
-            let mut chip = Button::new(("pdf-markup-filter", filter as usize))
-                .xsmall()
-                .label(filter.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.markup_filter = filter;
-                    cx.notify();
-                }));
+            let mut chip = crate::ui::labeled_button(
+                ("pdf-markup-filter", filter as usize),
+                gpui_component::Size::XSmall,
+            )
+            .label(filter.label())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.markup_filter = filter;
+                cx.notify();
+            }));
             if active {
                 chip = chip.primary();
             }
@@ -7569,20 +7576,20 @@ impl PdfView {
         // the active one is ringed. Cycling is also a command so the
         // palette stays at parity.
         for (i, color) in PALETTE.iter().enumerate() {
-            let mut swatch = Button::new(("pdf-markup-color", i))
-                .xsmall()
-                .child(dot(*color))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.markup_color = *color;
-                    cx.notify();
-                }));
+            let mut swatch =
+                crate::ui::labeled_button(("pdf-markup-color", i), gpui_component::Size::XSmall)
+                    .child(dot(*color))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.markup_color = *color;
+                        cx.notify();
+                    }));
             if self.markup_color == *color {
                 swatch = swatch.primary();
             }
             toolbar = toolbar.child(swatch);
         }
         toolbar = toolbar.child(
-            Button::new("pdf-markup-add-note")
+            crate::ui::button("pdf-markup-add-note")
                 .xsmall()
                 .icon(IconName::Plus)
                 .tooltip("Add Sticky Note · click the page first to place it")
@@ -7634,11 +7641,10 @@ impl PdfView {
             };
             let run = self.shell.workspace_run.clone();
             let command = Command::Viewer(ViewerCommand::Pdf(command));
-            let mut button = Button::new(SharedString::from(format!(
-                "pdf-markup-tool-{}",
-                tip.replace(' ', "-")
-            )))
-            .xsmall()
+            let mut button = crate::ui::labeled_button(
+                SharedString::from(format!("pdf-markup-tool-{}", tip.replace(' ', "-"))),
+                gpui_component::Size::XSmall,
+            )
             .label(glyph)
             .tooltip(tip)
             .on_click(move |_, w, cx| {
@@ -7748,7 +7754,7 @@ impl PdfView {
                         page_u32, index,
                     )));
                     signature_row = signature_row.child(
-                        Button::new(SharedString::from(format!(
+                        crate::ui::button(SharedString::from(format!(
                             "pdf-signature-delete-{page}-{index}"
                         )))
                         .xsmall()
@@ -7800,7 +7806,7 @@ impl PdfView {
                         page_u32, index,
                     )));
                     redaction_row = redaction_row.child(
-                        Button::new(SharedString::from(format!(
+                        crate::ui::button(SharedString::from(format!(
                             "pdf-redaction-delete-{page}-{index}"
                         )))
                         .xsmall()
@@ -7859,7 +7865,7 @@ impl PdfView {
                 let delete =
                     Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteShape(page_u32, index)));
                 let mut actions = div().flex().items_center().gap_0p5();
-                let mut recolor_button = Button::new(SharedString::from(format!(
+                let mut recolor_button = crate::ui::button(SharedString::from(format!(
                     "pdf-shape-recolor-{page}-{index}"
                 )))
                 .xsmall()
@@ -7874,7 +7880,7 @@ impl PdfView {
                     recolor_button = recolor_button.primary();
                 }
                 actions = actions.child(recolor_button).child(
-                    Button::new(SharedString::from(format!(
+                    crate::ui::button(SharedString::from(format!(
                         "pdf-shape-delete-{page}-{index}"
                     )))
                     .xsmall()
@@ -7926,7 +7932,7 @@ impl PdfView {
                 .border_color(cx.theme().border)
                 .child(head);
             if editing {
-                row = row.child(Input::new(&self.note_input).small()).child(
+                row = row.child(Textarea::new(&self.note_input).small()).child(
                     div()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
@@ -7949,10 +7955,10 @@ impl PdfView {
             let mut actions = div().flex().items_center().gap_0p5();
             if is_note {
                 actions = actions.child(
-                    Button::new(SharedString::from(format!(
-                        "pdf-markup-edit-{page}-{index}"
-                    )))
-                    .xsmall()
+                    crate::ui::labeled_button(
+                        SharedString::from(format!("pdf-markup-edit-{page}-{index}")),
+                        gpui_component::Size::XSmall,
+                    )
                     .label("Edit")
                     .tooltip("Edit note text")
                     .on_click(
@@ -7962,7 +7968,7 @@ impl PdfView {
             }
             actions = actions
                 .child(
-                    Button::new(SharedString::from(format!(
+                    crate::ui::button(SharedString::from(format!(
                         "pdf-markup-recolor-{page}-{index}"
                     )))
                     .xsmall()
@@ -7979,7 +7985,7 @@ impl PdfView {
                     })),
                 )
                 .child(
-                    Button::new(SharedString::from(format!(
+                    crate::ui::button(SharedString::from(format!(
                         "pdf-markup-delete-{page}-{index}"
                     )))
                     .xsmall()
@@ -8028,8 +8034,7 @@ impl PdfView {
             )
             .size_full();
             if rail == Rail::Thumbnails {
-                list.track_scroll(self.rail_scroll.clone())
-                    .into_any_element()
+                list.track_scroll(&self.rail_scroll).into_any_element()
             } else {
                 list.into_any_element()
             }
@@ -8066,8 +8071,7 @@ impl PdfView {
                     .p_1()
                     .child(heading)
                     .child(
-                        Button::new("pdf-close-rail")
-                            .xsmall()
+                        crate::ui::labeled_button("pdf-close-rail", gpui_component::Size::XSmall)
                             .label("×")
                             .tooltip("Close Sidebar")
                             .on_click(
@@ -8081,7 +8085,7 @@ impl PdfView {
         if rail == Rail::Marks {
             container = container.on_action(cx.listener(|this, _: &Escape, w, cx| {
                 this.finish_bookmark_rename(false, cx);
-                w.focus(&this.shell.focus);
+                w.focus(&this.shell.focus, cx);
             }));
         }
         if matches!(rail, Rail::Thumbnails | Rail::Notes | Rail::Marks) {
@@ -8165,8 +8169,7 @@ impl PdfView {
             .shadow_md()
             .text_size(px(12.))
             .child(
-                Button::new("pdf-prev-page")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-prev-page", gpui_component::Size::XSmall)
                     .label("‹")
                     .disabled(at_first)
                     .tooltip(prev_page_tip)
@@ -8193,8 +8196,7 @@ impl PdfView {
                     .into_any_element()
             })
             .child(
-                Button::new("pdf-next-page")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-next-page", gpui_component::Size::XSmall)
                     .label("›")
                     .disabled(at_last)
                     .tooltip(next_page_tip)
@@ -8202,8 +8204,7 @@ impl PdfView {
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
-                Button::new("pdf-zoom-out")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-zoom-out", gpui_component::Size::XSmall)
                     .label("-")
                     .on_click(run(cmd(PdfCommand::ZoomOut))),
             )
@@ -8224,28 +8225,24 @@ impl PdfView {
                     .into_any_element()
             })
             .child(
-                Button::new("pdf-zoom-in")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-zoom-in", gpui_component::Size::XSmall)
                     .label("+")
                     .on_click(run(cmd(PdfCommand::ZoomIn))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
-                Button::new("pdf-fit-width")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-fit-width", gpui_component::Size::XSmall)
                     .label("Fit Width")
                     .on_click(run(cmd(PdfCommand::ZoomFit))),
             )
             .child(
-                Button::new("pdf-fit-page")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-fit-page", gpui_component::Size::XSmall)
                     .label("Fit Page")
                     .on_click(run(cmd(PdfCommand::ZoomFitPage))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
-                Button::new("pdf-open-preview")
-                    .xsmall()
+                crate::ui::labeled_button("pdf-open-preview", gpui_component::Size::XSmall)
                     .label("Open in Preview")
                     .on_click(run(cmd(PdfCommand::OpenInPreview))),
             );
@@ -8284,8 +8281,7 @@ impl PdfView {
                     )
                 })
                 .child(
-                    Button::new("pdf-match-prev")
-                        .xsmall()
+                    crate::ui::labeled_button("pdf-match-prev", gpui_component::Size::XSmall)
                         .label("‹")
                         .disabled(!has_matches)
                         .tooltip(match_prev_tip)
@@ -8304,8 +8300,7 @@ impl PdfView {
                         }),
                 )
                 .child(
-                    Button::new("pdf-match-next")
-                        .xsmall()
+                    crate::ui::labeled_button("pdf-match-next", gpui_component::Size::XSmall)
                         .label("›")
                         .disabled(!has_matches)
                         .tooltip(match_next_tip)
@@ -8324,8 +8319,7 @@ impl PdfView {
                         }),
                 )
                 .child(
-                    Button::new("pdf-search-close")
-                        .xsmall()
+                    crate::ui::labeled_button("pdf-search-close", gpui_component::Size::XSmall)
                         .label("×")
                         .tooltip(find_close_tip)
                         .on_click(move |_, w, cx| {
@@ -8632,8 +8626,7 @@ impl Render for PdfView {
                     .gap_2()
                     .child(Input::new(&self.password_input).small())
                     .child(
-                        Button::new("pdf-unlock")
-                            .small()
+                        crate::ui::labeled_button("pdf-unlock", gpui_component::Size::Small)
                             .label("Unlock for Viewing")
                             .on_click(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
                     )
@@ -8642,10 +8635,10 @@ impl Render for PdfView {
             // #588: a file that is there but will not open may be repairable.
             let repair_extra = self.offers_repair().then(|| {
                 div()
+                    .flex()
                     .child(
-                        Button::new("pdf-repair")
+                        crate::ui::labeled_button("pdf-repair", gpui_component::Size::Small)
                             .debug_selector(|| "pdf-repair".into())
-                            .small()
                             .label("Attempt Repair Copy…")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.apply_pdf_command(
@@ -8684,7 +8677,7 @@ impl Render for PdfView {
                         .collect()
                 }),
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .with_decoration(VisibilityTracker { weak })
             .size_full()
@@ -8727,7 +8720,7 @@ impl Render for PdfView {
                 crate::slideshow::viewer_settings(cx),
                 cx,
             ))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -9723,7 +9716,7 @@ mod tests {
                 this.apply_pdf_command(PdfCommand::RenameBookmark, window, cx);
                 assert_eq!(this.rail, Some(Rail::Marks));
                 this.bookmark_input
-                    .update(cx, |input, cx| input.set_value("Preface", window, cx));
+                    .update(cx, |input, cx| input.set_text("Preface", window, cx));
                 this.finish_bookmark_rename(true, cx);
                 assert_eq!(this.bookmarks.name(0), Some("Preface"));
 
@@ -9899,7 +9892,7 @@ mod tests {
                 // Go to Page accepts labels through the HUD edit path.
                 this.page_editing = true;
                 this.page_input.update(cx, |input, cx| {
-                    input.set_value("ii", window, cx);
+                    input.set_text("ii", window, cx);
                 });
                 this.commit_page_edit(window, cx);
                 assert_eq!(this.current_page, 2, "label `ii` jumps to page 3");
@@ -9908,7 +9901,7 @@ mod tests {
                 // Decimal input keeps its old clamping behavior.
                 this.page_editing = true;
                 this.page_input.update(cx, |input, cx| {
-                    input.set_value("9999", window, cx);
+                    input.set_text("9999", window, cx);
                 });
                 this.commit_page_edit(window, cx);
                 assert_eq!(this.current_page, 4);
@@ -9916,7 +9909,7 @@ mod tests {
                 // Digits that name a label jump to that page, not the first.
                 this.page_editing = true;
                 this.page_input.update(cx, |input, cx| {
-                    input.set_value("1", window, cx);
+                    input.set_text("1", window, cx);
                 });
                 this.commit_page_edit(window, cx);
                 assert_eq!(this.current_page, 3, "label `1` is physical page 4");

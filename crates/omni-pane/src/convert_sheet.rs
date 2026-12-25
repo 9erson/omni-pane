@@ -4,13 +4,14 @@
 //! badges, honest fidelity disclosures, and a never-overwrite sibling filename
 //! preview. Submitting dispatches a managed job onto [`crate::jobs::JobManager`].
 
+use crate::text_input::SetText as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme, Disableable as _, Sizable,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
 };
@@ -673,7 +674,7 @@ fn make_input(
         if !placeholder.is_empty() {
             state = state.placeholder(placeholder);
         }
-        state.set_value(initial, window, cx);
+        state.set_text(initial, window, cx);
         state
     });
     cx.subscribe_in(
@@ -978,7 +979,7 @@ impl Workspace {
         if let Some(inputs) = sheet.field_inputs.get(key) {
             inputs
                 .primary
-                .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                .update(cx, |input, cx| input.set_text(text.clone(), window, cx));
             self.convert_set_value(key, OptionValue::Text(text), cx);
         }
     }
@@ -1030,7 +1031,7 @@ impl Workspace {
                     };
                     if let Some(inputs) = sheet.field_inputs.get(key) {
                         inputs.primary.update(cx, |input, cx| {
-                            input.set_value(path.clone(), window, cx);
+                            input.set_text(path.clone(), window, cx);
                         });
                     }
                     this.convert_set_value(key, OptionValue::Text(path), cx);
@@ -1305,7 +1306,7 @@ impl Workspace {
                     OperationKind::Optimize | OperationKind::Watermark
                 ) =>
             {
-                batch.focus.focus(window);
+                batch.focus.focus(window, cx);
             }
             _ => filter.update(cx, |input, cx| input.focus(window, cx)),
         }
@@ -2493,8 +2494,7 @@ pub(crate) fn render_overlay_convert(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("convert-cancel")
-                        .small()
+                    crate::ui::labeled_button("convert-cancel", gpui_component::Size::Small)
                         .tab_index(900)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| {
@@ -2502,8 +2502,7 @@ pub(crate) fn render_overlay_convert(
                         })),
                 )
                 .child(
-                    Button::new("convert-run")
-                        .small()
+                    crate::ui::labeled_button("convert-run", gpui_component::Size::Small)
                         .primary()
                         .tab_index(901)
                         .disabled(!can_run)
@@ -2572,21 +2571,27 @@ fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyE
                         .gap_1()
                         .when(batch.output != OutputPolicy::Sibling, |el| {
                             el.child(
-                                Button::new("convert-beside")
-                                    .xsmall()
-                                    .label("Beside Originals")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                crate::ui::labeled_button(
+                                    "convert-beside",
+                                    gpui_component::Size::XSmall,
+                                )
+                                .label("Beside Originals")
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.convert_set_destination(None, cx);
-                                    })),
+                                    },
+                                )),
                             )
                         })
                         .child(
-                            Button::new("convert-choose-folder")
-                                .xsmall()
-                                .label("Choose Folder…")
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.convert_choose_folder(w, cx);
-                                })),
+                            crate::ui::labeled_button(
+                                "convert-choose-folder",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Choose Folder…")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.convert_choose_folder(w, cx);
+                            })),
                         ),
                 ),
         )
@@ -2775,13 +2780,17 @@ fn render_option_field(
                         )
                         .when(matches!(key, "wm_logo" | "cover" | "subtitle_file"), |el| {
                             el.child(
-                                Button::new("convert-choose-logo")
-                                    .label("Choose…")
-                                    .xsmall()
-                                    .tab_index(base_tab_index + 1)
-                                    .on_click(cx.listener(|this, _, w, cx| {
+                                crate::ui::labeled_button(
+                                    "convert-choose-logo",
+                                    gpui_component::Size::XSmall,
+                                )
+                                .label("Choose…")
+                                .tab_index(base_tab_index + 1)
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| {
                                         this.convert_choose_image(key, w, cx);
-                                    })),
+                                    },
+                                )),
                             )
                         }),
                 )

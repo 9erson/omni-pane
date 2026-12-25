@@ -12,6 +12,7 @@
 //! encrypted store the PDF viewer writes, never a second copy.
 
 use super::ImageView;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{AnyElement, App, Context, Pixels, Window, canvas, div, point, prelude::*, px};
 use gpui_component::{ActiveTheme, Sizable as _, input::InputState};
@@ -216,7 +217,7 @@ impl ImageView {
         self.editing = true;
         self.edit_notice = None;
         self.drag_last = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -491,7 +492,7 @@ impl ImageView {
             gpui_component::input::InputState::new(window, cx).placeholder("Callout text…")
         });
         input.update(cx, |input, cx| {
-            input.set_value(&current, window, cx);
+            input.set_text(&current, window, cx);
             input.focus(window, cx);
         });
         // Enter commits the typed text; a blur (clicking elsewhere or
@@ -515,7 +516,7 @@ impl ImageView {
             return;
         };
         let text = editor.input.read(cx).value().to_string();
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         if let Some(item) = self.markup_items().get(editor.index).cloned()
             && let Some(updated) = item.with_text(text.trim())
             && updated != item
@@ -540,7 +541,7 @@ impl ImageView {
         if editor.index < self.markup_items().len() {
             self.apply_edit(ImageEditOp::RemoveMarkup(editor.index), window, cx);
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 

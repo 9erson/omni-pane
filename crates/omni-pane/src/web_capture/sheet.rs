@@ -77,7 +77,7 @@ impl Workspace {
         if let Some(crate::commands::Overlay::Convert(sheet)) = self.overlay()
             && let Some(url) = sheet.field_inputs.get("url")
         {
-            url.primary.focus_handle(cx).focus(window);
+            url.primary.focus_handle(cx).focus(window, cx);
         }
     }
 

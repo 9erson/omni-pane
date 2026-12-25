@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use gpui::{Context, Timer, Window};
+use gpui::{Context, Window};
 
 /// The file stamp: modification time plus byte size plus a bounded content
 /// fingerprint. `None` time means the file's metadata has no readable
@@ -313,7 +313,7 @@ pub fn poll_loop<V: 'static>(
 ) {
     cx.spawn_in(window, async move |weak, cx| {
         loop {
-            Timer::after(Duration::from_secs(1)).await;
+            cx.background_executor().timer(Duration::from_secs(1)).await;
             let Ok((path, previous, generation)) = weak.update(cx, |this, _| {
                 (
                     watch(this).path().to_path_buf(),

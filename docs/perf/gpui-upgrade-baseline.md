@@ -57,3 +57,30 @@ Limits: one capture takes about 176 ms, so differences under that are noise, and
 the palette figure only says it was open within about one capture. The machine
 was shared with other builds (load average 6 to 10). Compare by running old and
 new builds back to back.
+
+## Result of the upgrade (#676)
+
+gpui 0.3.0 and gpui-component 1.1.0 against a build of the commit before, both
+debug, run alternately on 2026-12-25 with the method above (load average 4).
+
+| Measure | Before | After | Runs each |
+|---|---:|---:|---:|
+| Startup with one `.py` file | 484 ms | 530 ms | 14 |
+| Palette open (⌘K) | 180 ms | 198 ms | 5 |
+| Launch into a 10,000-entry directory | 660 ms | 703 ms | 5 |
+
+All three differences are below what one capture resolves. The window itself
+appears 15 ms later (502 against 517 ms, 10 runs).
+
+What looks different, comparing the scenes above and other viewers side by side:
+
+- The editor's line numbers sit about 5 px further right and the current-line
+  band starts 6 px further left. The text itself has not moved.
+- Text fields inset their text by 10 px instead of 12.
+- The editor's right-click menu is a native menu, no longer painted.
+- Indent guides in a file with tab characters follow the tabs, eight columns
+  apart.
+- Tab characters outside editors, as in a Word preview, span four columns
+  instead of eight.
+- Checkbox labels are slightly smaller.
+- New windows open 11 px higher.

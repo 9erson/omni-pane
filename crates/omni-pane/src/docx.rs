@@ -1,4 +1,5 @@
 use super::name;
+use crate::text_input::SetText as _;
 mod print;
 #[cfg(test)]
 pub(crate) use print::print_document;
@@ -15,7 +16,6 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
-    button::Button,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use omni_core::document_draft::DocumentDraft;
@@ -2337,7 +2337,7 @@ pub struct DocxView {
     doc: Option<Arc<DocxDocument>>,
     images: Vec<Arc<gpui::RenderImage>>,
     editing: bool,
-    editor: gpui::Entity<gpui_component::input::InputState>,
+    editor: gpui::Entity<gpui_component::input::TextareaState>,
     edit_loaded: bool,
     /// The document edits started from. Saves always patch this original,
     /// so sources and undo history stay valid across saves.
@@ -2363,13 +2363,15 @@ impl DocxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (
-        gpui::Entity<gpui_component::input::InputState>,
+        gpui::Entity<gpui_component::input::TextareaState>,
         gpui::Subscription,
     ) {
-        let editor =
-            cx.new(|cx| gpui_component::input::InputState::new(window, cx).multi_line(true));
-        let _editor_sub = cx.subscribe(&editor, |this, _, event, cx| {
+        let editor = cx.new(|cx| gpui_component::input::TextareaState::new(window, cx));
+        let _editor_sub = cx.subscribe(&editor, |this, editor, event, cx| {
             if matches!(event, gpui_component::input::InputEvent::Change) {
+                editor.update(cx, |state, cx| {
+                    crate::text_input::fit_tabs(state, crate::text_input::DEFAULT_INDENT, cx)
+                });
                 if this.save_status.as_deref() == Some("Saved") {
                     this.save_status = None;
                 }
@@ -2500,7 +2502,7 @@ impl DocxView {
             let into = bounds.size.height * (f32::from(within.min(1000)) / 1000.);
             self.scroll.bounds().top() - bounds.top() - into
         };
-        let y = y.clamp(-self.scroll.max_offset().height, px(0.));
+        let y = y.clamp(-self.scroll.max_offset().y, px(0.));
         self.scroll.set_offset(gpui::point(px(0.), y));
         cx.notify();
     }
@@ -2632,7 +2634,7 @@ impl DocxView {
 
     fn on_scroll_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2693,11 +2695,11 @@ impl DocxView {
             let selected = selected.to_owned();
             self.find
                 .query
-                .update(cx, |input, cx| input.set_value(selected, window, cx));
+                .update(cx, |input, cx| input.set_text(selected, window, cx));
         }
         self.refresh_matches(cx);
         self.save_status = None;
-        window.focus(&self.find.query.read(cx).focus_handle(cx));
+        window.focus(&self.find.query.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -2706,7 +2708,7 @@ impl DocxView {
         self.find.matches.clear();
         self.save_status = None;
         if let Some(focus) = self.edit_focus(cx) {
-            window.focus(&focus);
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -2717,7 +2719,7 @@ impl DocxView {
         let range = self.find.matches[index].clone();
         self.show_draft(range, window, cx);
         if let Some(focused) = focused {
-            window.focus(&focused);
+            window.focus(&focused, cx);
         }
         self.status(
             format!("Match {} of {}.", index + 1, self.find.matches.len()),
@@ -2777,7 +2779,7 @@ impl DocxView {
                 let focused = window.focused(cx);
                 self.show_draft(after..after, window, cx);
                 if let Some(focused) = focused {
-                    window.focus(&focused);
+                    window.focus(&focused, cx);
                 }
                 self.step_match(true, window, cx);
             }
@@ -2804,7 +2806,7 @@ impl DocxView {
                 let focused = window.focused(cx);
                 self.show_draft(caret..caret, window, cx);
                 if let Some(focused) = focused {
-                    window.focus(&focused);
+                    window.focus(&focused, cx);
                 }
                 match matches.len() {
                     1 => "Replaced 1 match.".to_owned(),
@@ -2830,9 +2832,8 @@ impl DocxView {
             let run = run.clone();
             let command = Command::Viewer(ViewerCommand::Doc(command));
             let name = crate::command_registry::palette_label(&command).unwrap_or(label);
-            Button::new(id)
+            crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
-                .small()
                 .disabled(disabled)
                 .tooltip(crate::commands::tooltip_text(name, command, window))
                 .on_click(move |_, window, cx| {
@@ -2857,9 +2858,8 @@ impl DocxView {
                         )
                     })
                     .collect();
-                Button::new(id)
+                crate::ui::labeled_button(id, gpui_component::Size::Small)
                     .label(label)
-                    .small()
                     .disabled(disabled)
                     .dropdown_caret(true)
                     .dropdown_menu(move |menu, _, _| {
@@ -2908,9 +2908,8 @@ impl DocxView {
             let run = self.shell.workspace_run.clone();
             let command = Command::Viewer(ViewerCommand::Doc(command));
             let name = crate::command_registry::palette_label(&command).unwrap_or(label);
-            Button::new(id)
+            crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
-                .small()
                 .tooltip(crate::commands::tooltip_text(name, command, window))
                 .on_click(move |_, window, cx| {
                     if let Some(run) = &run {
@@ -2992,28 +2991,13 @@ impl DocxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use gpui::EntityInputHandler as _;
-        use gpui_component::input::RopeExt as _;
         let text = self.draft.text().to_owned();
         self.editor.update(cx, |input, cx| {
             if input.value().as_ref() != text {
-                input.set_value(text.clone(), window, cx);
+                input.set_text(text, window, cx);
             }
-            let caret = input.text().offset_to_position(selection.end);
-            input.set_cursor_position(caret, window, cx);
-            if !selection.is_empty() {
-                // The input's only public way to select a range: mark the
-                // same text as if composed, then end the composition.
-                let units = |end: usize| text[..end].encode_utf16().count();
-                input.replace_and_mark_text_in_range(
-                    Some(units(selection.start)..units(selection.end)),
-                    &text[selection.clone()],
-                    Some(0..0),
-                    window,
-                    cx,
-                );
-                input.unmark_text(window, cx);
-            }
+            input.set_selected_range(selection, cx);
+            input.focus(window, cx);
         });
         cx.notify();
     }
@@ -3313,7 +3297,7 @@ impl DocxView {
             (&self.find.replacement, replacement),
         ] {
             let text = text.to_owned();
-            input.update(cx, |input, cx| input.set_value(text, window, cx));
+            input.update(cx, |input, cx| input.set_text(text, window, cx));
         }
     }
 
@@ -3470,7 +3454,7 @@ impl DocxView {
             // which stays the save baseline.
             let value = document_text::plain_text(&doc.model);
             self.editor
-                .update(cx, |input, cx| input.set_value(value, window, cx));
+                .update(cx, |input, cx| input.set_text(value, window, cx));
             if self.editor.read(cx).value().as_ref() != doc.text.as_str() {
                 self.status("Could not load the complete text into the editor.", cx);
                 return;
@@ -3482,8 +3466,8 @@ impl DocxView {
         }
         self.editing = !self.editing;
         match self.edit_focus(cx) {
-            Some(focus) => window.focus(&focus),
-            None => window.focus(&self.shell.focus),
+            Some(focus) => window.focus(&focus, cx),
+            None => window.focus(&self.shell.focus, cx),
         }
         self.save_status = None;
         cx.notify();
@@ -3835,14 +3819,12 @@ impl DocxView {
             if !matches!(answer.await, Ok(0)) {
                 return;
             }
-            let Ok(choice) = cx.update(|cx| {
+            let choice = cx.update(|cx| {
                 cx.prompt_for_new_path(source.parent().unwrap_or(Path::new(".")), Some(&suggested))
-            }) else {
-                return;
-            };
+            });
             let result = match choice.await {
                 Ok(Ok(Some(path))) => {
-                    let Ok(rx) = cx.update(|cx| {
+                    let rx = cx.update(|cx| {
                         let dest = path.clone();
                         let title = format!("Export as .{extension}");
                         let managed = omni_core::jobs::Job::new(
@@ -3988,9 +3970,8 @@ impl DocxView {
             .flex()
             .flex_col()
             .child(
-                Button::new("docx-back")
+                crate::ui::labeled_button("docx-back", gpui_component::Size::Small)
                     .label("Back to Document")
-                    .small()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.panel = None;
                         cx.notify();
@@ -4049,7 +4030,10 @@ impl DocxView {
             let size = run_size(&word, size);
             line = line.child(self.styled_runs(
                 &[word],
-                gpui::ElementId::NamedChild(Box::new(id.clone()), index.to_string().into()),
+                gpui::ElementId::NamedChild(
+                    std::sync::Arc::new(id.clone()),
+                    index.to_string().into(),
+                ),
                 size,
                 line_height,
                 bold,
@@ -4388,12 +4372,14 @@ impl Render for DocxView {
                     .flex_1()
                     .min_h_0()
                     .key_context(crate::command_registry::KEY_CTX_DOC_EDIT)
-                    .child(
-                        gpui_component::input::Input::new(&self.editor)
-                            .h_full()
+                    .child(crate::text_input::frame(
+                        &self.editor,
+                        crate::text_input::DEFAULT_INDENT,
+                        gpui_component::input::Textarea::new(&self.editor)
+                            .h(gpui::relative(1.))
                             .appearance(false)
                             .bordered(false),
-                    );
+                    ));
                 div()
                     .size_full()
                     .flex()
@@ -4585,7 +4571,7 @@ impl Render for DocxView {
             .surface("docx-viewer-surface", crate::command_registry::KEY_CTX_DOC)
             .overflow_hidden()
             .bg(cx.theme().background)
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .text_size(px(BODY_SIZE * self.zoom_scale() as f32))
             .child(body);
 
@@ -5363,11 +5349,11 @@ mod tests {
             v.toggle_edit(w, cx);
             assert!(v.edit_loaded);
             v.editor
-                .update(cx, |input, cx| input.set_value("rich draft", w, cx));
+                .update(cx, |input, cx| input.set_text("rich draft", w, cx));
             v.apply_doc_command(DocCommand::SaveEdits, w, cx);
             assert!(v.is_dirty(cx));
             v.editor.update(cx, |input, cx| {
-                input.set_value(v.doc.as_ref().unwrap().text.clone(), w, cx)
+                input.set_text(v.doc.as_ref().unwrap().text.clone(), w, cx)
             });
         });
         assert_eq!(fs::read(&path).unwrap(), rich);
@@ -5391,10 +5377,10 @@ mod tests {
             v.toggle_edit(w, cx);
             assert_eq!(v.editor.read(cx).value().as_ref(), "new");
             v.editor
-                .update(cx, |input, cx| input.set_value("draft", w, cx));
+                .update(cx, |input, cx| input.set_text("draft", w, cx));
             v.apply_doc_command(DocCommand::SaveEdits, w, cx);
             v.editor
-                .update(cx, |input, cx| input.set_value("newer draft", w, cx));
+                .update(cx, |input, cx| input.set_text("newer draft", w, cx));
         });
         assert_eq!(load_ok(&path).text, "draft");
         cx.update(|cx| {

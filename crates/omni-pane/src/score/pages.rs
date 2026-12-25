@@ -7,7 +7,7 @@ use crate::pdf::{
 };
 use crate::viewer::px_f64;
 use gpui::{
-    ListHorizontalSizingBehavior, ObjectFit, Point, ScrollDelta, ScrollWheelEvent,
+    ListHorizontalSizingBehavior, ObjectFit, Point, ScrollDelta, ScrollEvent,
     UniformListDecoration, WeakEntity, img, point, uniform_list,
 };
 use std::{ops::Range, time::Duration};
@@ -336,12 +336,7 @@ impl ScoreView {
         }
     }
 
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(factor) = crate::viewer::scroll_zoom_factor(event) {
             let anchor = px_f64(event.position.y - self.viewport.origin.y).max(0.);
             self.rescale(Some(anchor), cx, |zoom, now, _| {
@@ -389,13 +384,13 @@ impl ScoreView {
                 range.map(|row| this.render_row(row, cx)).collect()
             }),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .with_decoration(LayoutProbe { view })
         .size_full();
         div()
             .size_full()
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(|this, _, _, cx| this.reveal_hud(cx)))
             .child(list)
             .into_any_element()

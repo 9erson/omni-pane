@@ -107,7 +107,7 @@ fn focus_and_select(
                 let id = ws.state.current();
                 let sheet = ws.views[&id].as_sheet().expect("sheet view").clone();
                 let focus = sheet.read(cx).grid_focus_for_test();
-                window.focus(&focus);
+                window.focus(&focus, cx);
             });
         })
         .unwrap();
@@ -133,9 +133,9 @@ fn sheet_view(
 }
 
 fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -145,9 +145,9 @@ fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
 /// keystroke can deterministically land *while* a save is in flight (the
 /// background write only runs at the next park).
 fn type_key_in_flight(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
 }
@@ -342,6 +342,7 @@ async fn a_declined_reload_keeps_the_draft_and_the_next_save_refuses_to_clobber(
     let mut declined = false;
     for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(1100));
+        cx.executor().advance_clock(Duration::from_millis(1100));
         cx.run_until_parked();
         if cx.update(|cx| sheet.read(cx).save_status_for_test())
             == Some("File changed on disk · export a copy to retain edits".to_owned())

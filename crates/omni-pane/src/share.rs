@@ -56,11 +56,13 @@ fn share_files_deferred<E: 'static>(
     let Some(window_ns) = crate::ui::native_window_view(w).and_then(|v| v.window()) else {
         return;
     };
-    cx.spawn(async move |_, _| {
+    cx.spawn(async move |_, cx| {
         // One-tick yield so this poll is a fresh main-queue block: the
         // presenting update's borrow is already released (the #274/#337
         // hygiene shared with the native menu presenter).
-        gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(1))
+            .await;
         unsafe {
             present_picker_main_thread(&files, &window_ns);
         }

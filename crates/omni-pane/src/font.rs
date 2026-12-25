@@ -1,6 +1,7 @@
 //! Read-only font viewer (#636): a specimen waterfall and character set drawn
 //! from the file's own outlines. The font is never registered with the system.
 
+use crate::text_input::SetText as _;
 use crate::{
     commands::Command,
     file_watch,
@@ -222,7 +223,7 @@ impl FontView {
             }
             FontCommand::ResetPreview => {
                 self.preview
-                    .update(cx, |input, cx| input.set_value("", window, cx));
+                    .update(cx, |input, cx| input.set_text("", window, cx));
             }
             _ => return,
         }

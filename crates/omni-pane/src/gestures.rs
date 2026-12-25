@@ -1,6 +1,7 @@
 //! macOS AppKit local event monitor bridging trackpad magnify (pinch) gestures
-//! into Omni Pane's viewer command dispatch. gpui 0.2.2 does not translate
-//! `NSEventTypeMagnify` or `NSEventTypeSmartMagnify` into GPUI events.
+//! into Omni Pane's viewer command dispatch. GPUI reports pinches
+//! too, but not smart magnify; nothing in the app listens to GPUI's, so each
+//! gesture applies once.
 
 use crate::Workspace;
 use crate::commands::Command;
