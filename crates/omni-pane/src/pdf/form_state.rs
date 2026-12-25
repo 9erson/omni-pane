@@ -86,6 +86,28 @@ impl FormState {
         self.last_overlay = None;
     }
 
+    /// Keep the overlay editor on its overlay after a rollback, asking
+    /// `place` where it is now. Returns whether typed text was lost with an
+    /// overlay that has no place.
+    pub(super) fn follow_overlay(
+        &mut self,
+        place: impl Fn(u32, usize) -> Option<(u32, usize)>,
+    ) -> bool {
+        self.last_overlay = self
+            .last_overlay
+            .and_then(|(page, index)| place(page, index));
+        let Some(Editing::Overlay(page, index)) = self.editing else {
+            return false;
+        };
+        if let Some((page, index)) = place(page, index) {
+            self.editing = Some(Editing::Overlay(page, index));
+            return false;
+        }
+        let lost = self.draft;
+        self.close_editor();
+        lost
+    }
+
     // --- Fields ---
 
     pub(super) fn fields(&self) -> &[FormField] {
@@ -315,8 +337,10 @@ mod tests {
     use super::super::tests::{apply_held_edit, edit_test_view};
     use super::super::{PageMutation, PdfView};
     use super::*;
+    use crate::text_input::SetText as _;
     use crate::viewer_commands::PdfCommand;
     use gpui::{TestAppContext, WindowHandle};
+    use omni_core::pdf_edit::PdfEditOp;
 
     fn text_field(name: &str) -> FormField {
         FormField {
@@ -404,6 +428,132 @@ mod tests {
                 assert!(!view.is_dirty());
             })
             .unwrap();
+    }
+
+    /// Two blanks on each of the five pages, already in the document.
+    fn flat_form(cx: &mut TestAppContext, tag: &str) -> (WindowHandle<PdfView>, FakeWorker) {
+        let (window, worker) = form(cx, tag);
+        for page in 0..5 {
+            let overlays = [0.2, 0.4]
+                .map(|y| omni_core::pdf_forms::FormFieldOverlay::new((0.1, y, 0.3, 0.05)).unwrap())
+                .to_vec();
+            window
+                .update(cx, |view, w, cx| {
+                    view.queue_form_op(PdfEditOp::AddFormOverlays { page, overlays }, w, cx)
+                })
+                .unwrap();
+            apply_held_edit(cx, window, &worker);
+        }
+        (window, worker)
+    }
+
+    fn run(cx: &mut TestAppContext, window: WindowHandle<PdfView>, command: PdfCommand) {
+        window
+            .update(cx, |view, w, cx| view.apply_pdf_command(command, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Type into an overlay without leaving it.
+    fn type_over(cx: &mut TestAppContext, window: WindowHandle<PdfView>, page: u32, text: &str) {
+        window
+            .update(cx, |view, w, cx| {
+                view.begin_overlay_edit(page, 0, w, cx);
+                let input = view.forms.input().clone();
+                input.update(cx, |input, cx| input.set_text(text, w, cx));
+                view.form_draft_changed(w, cx);
+                assert!(view.forms.has_draft());
+            })
+            .unwrap();
+    }
+
+    fn refuse(cx: &mut TestAppContext, worker: &FakeWorker) {
+        worker.next_edit().expect("the edit").refuse("No room");
+        cx.run_until_parked();
+    }
+
+    fn status(cx: &mut TestAppContext, window: WindowHandle<PdfView>) -> Option<String> {
+        window
+            .update(cx, |view, _, _| view.edit_status.clone())
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn an_open_overlay_editor_follows_its_page_when_a_page_edit_fails(cx: &mut TestAppContext) {
+        let (window, worker) = flat_form(cx, "overlay-follow");
+        run(cx, window, PdfCommand::DeletePages);
+        type_over(cx, window, 0, "Ada");
+        refuse(cx, &worker);
+        window
+            .update(cx, |view, w, cx| {
+                assert_eq!(view.forms.editing(), Some(Editing::Overlay(1, 0)));
+                assert_eq!(view.edit_status.as_deref(), Some("No room"));
+                assert!(view.commit_form_editor(w, cx));
+                let texts: Vec<_> = (view.session.pages().iter())
+                    .map(|page| page.form_overlays[0].text.as_str())
+                    .collect();
+                assert_eq!(texts, ["", "Ada", "", "", ""]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn typed_text_that_has_no_page_left_is_reported(cx: &mut TestAppContext) {
+        let (window, worker) = flat_form(cx, "overlay-lost");
+        run(cx, window, PdfCommand::DeletePages);
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |view, w, cx| view.page_undo(false, w, cx))
+            .unwrap();
+        type_over(cx, window, 0, "Ada");
+        refuse(cx, &worker);
+        assert_eq!(
+            status(cx, window).as_deref(),
+            Some("No room · 1 waiting form change was discarded")
+        );
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.forms.editing(), None);
+                assert!(!view.form_busy());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_old_rollback_reason_does_not_come_back(cx: &mut TestAppContext) {
+        let (window, worker) = flat_form(cx, "reason-stale");
+        run(cx, window, PdfCommand::RotatePagesRight);
+        window
+            .update(cx, |view, w, cx| {
+                // The overlay is empty already, so this writes nothing.
+                let op = PdfEditOp::SetFormOverlayText {
+                    page: 0,
+                    index: 0,
+                    text: String::new(),
+                };
+                view.queue_form_op(op, w, cx);
+            })
+            .unwrap();
+        refuse(cx, &worker);
+        assert_eq!(status(cx, window).as_deref(), Some("No room"));
+        assert!(worker.next_edit().is_none());
+        run(cx, window, PdfCommand::RotatePagesRight);
+        apply_held_edit(cx, window, &worker);
+        assert_eq!(status(cx, window), None);
+    }
+
+    #[gpui::test]
+    fn entries_dropped_with_a_page_reset_are_reported(cx: &mut TestAppContext) {
+        let (window, worker) = form(cx, "diverged-entries");
+        run(cx, window, PdfCommand::RotatePagesRight);
+        fill(cx, window, 0, "Ada");
+        fill(cx, window, 1, "London");
+        worker.next_edit().expect("the rotation").apply(4);
+        cx.run_until_parked();
+        assert_eq!(
+            status(cx, window).as_deref(),
+            Some("Pages were reset to the document · 2 waiting form changes were discarded")
+        );
     }
 
     #[gpui::test]

@@ -243,6 +243,15 @@ pub(super) fn detect_blank_overlays_in_worker(
 /// How long a deferred save or export waits for queued form writes.
 const FORM_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// What to say about form changes that could not be kept.
+pub(super) fn discarded_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 waiting form change was discarded".to_owned()),
+        n => Some(format!("{n} waiting form changes were discarded")),
+    }
+}
+
 impl PdfView {
     /// Why forms cannot be filled right now, if they cannot.
     pub(super) fn form_fill_blocker(&self) -> Option<String> {
@@ -524,6 +533,10 @@ impl PdfView {
                 }
                 op => self.apply_baked_markup_op(op, window, cx),
             }
+        }
+        if !self.session.form_writes_pending() {
+            // Nothing is left to hide the reason, which is on screen.
+            self.kept_reason = None;
         }
     }
 

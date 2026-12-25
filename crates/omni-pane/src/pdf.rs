@@ -3731,10 +3731,31 @@ impl PdfView {
         use omni_core::pdf_edit::PdfEditOp;
         match self.session.finish(answer) {
             session::EditEnd::Superseded => {}
-            session::EditEnd::Applied { layout, diverged } => {
-                self.show_layout(layout, diverged, after, window, cx)
+            session::EditEnd::Applied {
+                layout,
+                diverged,
+                discarded,
+            } => {
+                self.show_layout(layout, diverged, after, window, cx);
+                if let Some(note) = forms::discarded_note(discarded) {
+                    self.edit_status = Some(format!("Pages were reset to the document · {note}"));
+                }
             }
-            session::EditEnd::RolledBack { reason, form_write } => {
+            session::EditEnd::RolledBack {
+                reason,
+                form_write,
+                discarded,
+                undone,
+            } => {
+                let pages = self.session.pages();
+                let lost = self.forms.follow_overlay(|page, index| {
+                    let (page, index) = undone.overlay(pages, page as usize, index)?;
+                    Some((page as u32, index))
+                });
+                let reason = match forms::discarded_note(discarded + usize::from(lost)) {
+                    Some(note) => format!("{reason} · {note}"),
+                    None => reason,
+                };
                 match after.op {
                     Some(PdfEditOp::CropPages { .. }) => self.rail = Some(Rail::Thumbnails),
                     Some(PdfEditOp::MovePages { .. }) => self.rail_selection = after.selection,

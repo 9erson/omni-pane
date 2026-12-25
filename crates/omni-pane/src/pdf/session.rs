@@ -36,6 +36,7 @@ pub(super) struct DocumentSession {
 pub(super) struct RunningEdit {
     pub(super) outcome: PdfEditOutcome,
     epoch: u64,
+    undone: Undone,
     before: PdfEditSession,
     reply: Reply<Result<MutationOutcome, String>>,
 }
@@ -43,6 +44,7 @@ pub(super) struct RunningEdit {
 /// The worker's answer to an edit, ready for [`DocumentSession::finish`].
 pub(super) struct AnsweredEdit {
     epoch: u64,
+    undone: Undone,
     before: PdfEditSession,
     result: Result<MutationOutcome, String>,
 }
@@ -51,22 +53,87 @@ impl RunningEdit {
     pub(super) async fn answer(self) -> AnsweredEdit {
         AnsweredEdit {
             epoch: self.epoch,
+            undone: self.undone,
             before: self.before,
             result: self.reply.await,
         }
     }
 }
 
-/// How an edit ended.
+/// The edit a rollback takes back: `None` for undo and redo, which do not
+/// say how pages moved.
+pub(super) struct Undone(Option<PdfEditOp>);
+
+impl Undone {
+    /// Where the page shown at `page` during the edit is among the
+    /// `restored` pages. `None` when it is gone or cannot be told.
+    fn page(&self, restored: &[PdfPageEntry], page: usize) -> Option<usize> {
+        let op = self.0.as_ref()?;
+        let count = restored.len();
+        (0..count).find(|&old| op.map_page_index(old, count) == Some(page))
+    }
+
+    /// The same for the flat-form overlay at `index` on that page.
+    pub(super) fn overlay(
+        &self,
+        restored: &[PdfPageEntry],
+        page: usize,
+        index: usize,
+    ) -> Option<(usize, usize)> {
+        let index = match self.0 {
+            Some(PdfEditOp::DeleteFormOverlay { page: p, index: i }) if p == page && i <= index => {
+                index + 1
+            }
+            _ => index,
+        };
+        let page = self.page(restored, page)?;
+        (index < restored[page].form_overlays.len()).then_some((page, index))
+    }
+
+    /// Point a waiting form write at the restored pages. `None` when what
+    /// it was meant for cannot be found there.
+    fn readdress(&self, restored: &[PdfPageEntry], op: PdfEditOp) -> Option<PdfEditOp> {
+        Some(match op {
+            PdfEditOp::SetFormOverlayText { page, index, text } => {
+                let (page, index) = self.overlay(restored, page, index)?;
+                PdfEditOp::SetFormOverlayText { page, index, text }
+            }
+            PdfEditOp::DeleteFormOverlay { page, index } => {
+                let (page, index) = self.overlay(restored, page, index)?;
+                PdfEditOp::DeleteFormOverlay { page, index }
+            }
+            // Detection may have numbered the pages before or after the
+            // edit, so only a page that never moved is certain.
+            PdfEditOp::AddFormOverlays { page, overlays } => {
+                if self.page(restored, page) != Some(page) {
+                    return None;
+                }
+                PdfEditOp::AddFormOverlays { page, overlays }
+            }
+            // AcroForm fields are found by key.
+            other => other,
+        })
+    }
+}
+
+/// How an edit ended. `discarded` counts the waiting form writes dropped
+/// with it.
 pub(super) enum EditEnd {
     /// `diverged`: the worker's page count disagreed with the model, which
     /// now holds the worker's pages and no history.
     Applied {
         layout: LayoutSnapshot,
         diverged: bool,
+        discarded: usize,
     },
-    /// The model is as it was before the edit.
-    RolledBack { reason: String, form_write: bool },
+    /// The model is as it was before the edit, and the form writes still
+    /// waiting are addressed to it.
+    RolledBack {
+        reason: String,
+        form_write: bool,
+        discarded: usize,
+        undone: Undone,
+    },
     /// The document was replaced meanwhile; nothing changed.
     Superseded,
 }
@@ -200,7 +267,13 @@ impl DocumentSession {
             self.model = before;
             return Ok(None);
         }
-        Ok(Some(self.send(&doc, before, outcome, mutation)))
+        Ok(Some(self.send(
+            &doc,
+            before,
+            outcome,
+            mutation,
+            Undone(Some(op.clone())),
+        )))
     }
 
     /// Undo, or redo when `forward`. `None` when there is nothing to step to.
@@ -216,7 +289,7 @@ impl DocumentSession {
             changed: moved,
             affected_at: None,
         };
-        Ok(moved.then(|| self.send(&doc, before, outcome, mutation)))
+        Ok(moved.then(|| self.send(&doc, before, outcome, mutation, Undone(None))))
     }
 
     fn send(
@@ -225,12 +298,14 @@ impl DocumentSession {
         before: PdfEditSession,
         outcome: PdfEditOutcome,
         mutation: PageMutation,
+        undone: Undone,
     ) -> RunningEdit {
         let marked = self.pages().iter().any(|page| !page.redactions.is_empty());
         self.activity = Activity::Editing;
         RunningEdit {
             outcome,
             epoch: self.epoch,
+            undone,
             before,
             reply: doc.mutate(mutation, marked),
         }
@@ -248,15 +323,23 @@ impl DocumentSession {
             Ok(outcome) => outcome.layout,
             Err(reason) => {
                 self.model = edit.before;
-                if form_write {
+                let discarded = if form_write {
                     // Later entries were typed over a value that never landed.
-                    self.drop_form_writes();
-                }
-                return EditEnd::RolledBack { reason, form_write };
+                    self.drop_form_writes()
+                } else {
+                    self.readdress_form_writes(&edit.undone)
+                };
+                return EditEnd::RolledBack {
+                    reason,
+                    form_write,
+                    discarded,
+                    undone: edit.undone,
+                };
             }
         };
         let pages = layout.page_sizes.len();
         let diverged = pages != self.model.page_count();
+        let mut discarded = 0;
         if diverged {
             omni_core::observability::warn(
                 "omni_pane::pdf",
@@ -268,9 +351,13 @@ impl DocumentSession {
                 })),
             );
             self.model = PdfEditSession::original(pages);
-            self.drop_form_writes();
+            discarded = self.drop_form_writes();
         }
-        EditEnd::Applied { layout, diverged }
+        EditEnd::Applied {
+            layout,
+            diverged,
+            discarded,
+        }
     }
 
     /// Measure the ink on `indices`. Edits wait until it finishes.
@@ -318,8 +405,22 @@ impl DocumentSession {
         self.form_writing || !self.form_queue.is_empty()
     }
 
-    fn drop_form_writes(&mut self) {
-        self.form_queue.clear();
+    /// Returns how many were waiting.
+    fn drop_form_writes(&mut self) -> usize {
         self.form_writing = false;
+        self.form_queue.drain(..).count()
+    }
+
+    /// Point the waiting form writes at the restored pages, dropping those
+    /// that have no certain place there. Returns how many were dropped.
+    fn readdress_form_writes(&mut self, undone: &Undone) -> usize {
+        let waiting = std::mem::take(&mut self.form_queue);
+        let before = waiting.len();
+        let pages = self.model.pages();
+        self.form_queue = waiting
+            .into_iter()
+            .filter_map(|op| undone.readdress(pages, op))
+            .collect();
+        before - self.form_queue.len()
     }
 }
