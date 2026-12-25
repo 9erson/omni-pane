@@ -32,10 +32,10 @@ fn palette_row(command: &Command) -> Option<(usize, &'static str, CommandScope)>
 
 #[test]
 fn the_registry_carries_the_speech_and_share_utility_rows() {
-    let device_index = PALETTE_COMMANDS
+    let camera_index = PALETTE_COMMANDS
         .iter()
-        .position(|spec| matches!(spec.command, Command::ImportFromDevice))
-        .expect("Import from iPhone or iPad row");
+        .position(|spec| matches!(spec.command, Command::ImportFromCamera))
+        .expect("Import from Camera row");
     for (offset, command, label) in [
         (1, Command::Share, "Share…"),
         (2, Command::Speak, "Start Speaking"),
@@ -45,7 +45,7 @@ fn the_registry_carries_the_speech_and_share_utility_rows() {
     ] {
         let (index, spec_label, scope) =
             palette_row(&command).unwrap_or_else(|| panic!("palette row for {label}"));
-        assert_eq!(index, device_index + offset, "{label} sits with Utilities");
+        assert_eq!(index, camera_index + offset, "{label} sits with Utilities");
         assert_eq!(spec_label, label);
         match command {
             Command::Share => assert!(

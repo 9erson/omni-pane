@@ -15,6 +15,8 @@ mod audio_tag_sheet;
 #[cfg(test)]
 mod batch_convert_test;
 mod browser;
+#[cfg(not(test))]
+mod camera_native;
 #[cfg(test)]
 mod clipboard_dispatch_test;
 mod clipboard_import;

@@ -3144,6 +3144,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ImportFromDevice,
         CommandScope::Always,
     ),
+    spec(
+        "Import from Camera…",
+        Command::ImportFromCamera,
+        CommandScope::Always,
+    ),
     // Utilities — native Share Sheet (#464). The system
     // NSSharingServicePicker owns the actual sharing; the row gates on the
     // resolved file targets (the #321 `FileTarget` scope), so pathless
@@ -3317,6 +3322,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
     Command::ImportFromScanner,
     Command::ImportFromDevice,
+    Command::ImportFromCamera,
     // #464: Share and the speech verbs ship unbound and rebindable.
     Command::Share,
     Command::Speak,

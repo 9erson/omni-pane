@@ -216,6 +216,40 @@ pub enum DeviceSource {
     Scanner,
     /// An iPhone or iPad through Continuity Camera.
     Device,
+    /// The Mac's own (or an attached) camera.
+    Camera,
+}
+
+/// Whether the app may use the camera, as TCC sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraAccess {
+    NotDetermined,
+    Authorized,
+    Denied,
+    Restricted,
+}
+
+/// What a camera command does before any capture session exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraGate {
+    Open,
+    Ask,
+    Refused,
+}
+
+/// Only an authorized camera opens; only an undecided one raises the system
+/// prompt, and only because the user invoked a camera command.
+pub fn camera_gate(access: CameraAccess) -> CameraGate {
+    match access {
+        CameraAccess::Authorized => CameraGate::Open,
+        CameraAccess::NotDetermined => CameraGate::Ask,
+        CameraAccess::Denied | CameraAccess::Restricted => CameraGate::Refused,
+    }
+}
+
+/// The pill for a refused camera: names the permission and where to grant it.
+pub fn camera_permission_notice() -> &'static str {
+    "Camera permission is required — allow Omni Pane in System Settings › Privacy & Security › Camera"
 }
 
 impl DeviceSource {
@@ -228,6 +262,7 @@ impl DeviceSource {
             Self::Device => {
                 "No iPhone or iPad available — Continuity Camera needs a nearby device on the same Apple Account with Wi-Fi and Bluetooth on"
             }
+            Self::Camera => "No camera found — connect one or use Import from iPhone or iPad",
         }
     }
 }
@@ -490,6 +525,18 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn only_an_authorized_camera_opens_and_only_an_undecided_one_asks() {
+        use CameraAccess::*;
+        assert_eq!(camera_gate(Authorized), CameraGate::Open);
+        assert_eq!(camera_gate(NotDetermined), CameraGate::Ask);
+        for refused in [Denied, Restricted] {
+            assert_eq!(camera_gate(refused), CameraGate::Refused);
+        }
+        assert!(camera_permission_notice().contains("Privacy & Security › Camera"));
+        assert!(DeviceSource::Camera.unavailable_notice().contains("camera"));
     }
 
     #[test]

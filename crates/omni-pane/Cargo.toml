@@ -45,6 +45,10 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 # (#461). Zlib/Apache-2.0/MIT, same icrate pipeline.
 objc2-image-capture-core = "0.3"
 objc2-quartz = { version = "0.3", default-features = false, features = ["std", "objc2-image-capture-core", "ImageKit", "IKScannerDeviceView"] }
+# The Mac's own camera for import and signature capture (#461, #444): a
+# capture session, preview layer and one still photo. Zlib/Apache-2.0/MIT.
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCapturePhotoOutput", "AVCaptureSession", "AVCaptureVideoPreviewLayer", "AVMediaFormat", "AVVideoSettings", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer"] }
 # PDF document loading and page drawing for native printing (#459).
 objc2-pdf-kit = "0.3"
 # Opt-in local Contacts AutoFill (#446): reads the local Contacts store

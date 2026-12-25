@@ -9,7 +9,7 @@
 //! Under `cfg(test)` the process and the permission calls are never
 //! [`request`] is the one door to scanner and iPhone/iPad hardware for every
 //! consumer (new tabs, PDF page insert, signature capture); the native half
-//! is [`crate::device_native`].
+//! is [`crate::device_native`], and `camera_native` for the Mac's camera.
 //!
 //! Under `cfg(test)` no hardware is ever touched, and install the [`capture_fixture`] and
 //! [`permission_fixture`] stubs, so dispatch tests are deterministic and
@@ -85,6 +85,17 @@ pub(crate) fn request<E: 'static>(
                 DeviceSource::Device => {
                     crate::device_native::start_device_import(&host, accepts_pdf, reply);
                 }
+                DeviceSource::Camera => match crate::camera_native::request_access().await {
+                    Ok(Ok(())) => {
+                        if let Some(window) = host.window() {
+                            crate::camera_native::start(&window, reply);
+                        }
+                    }
+                    Ok(Err(notice)) => {
+                        let _ = reply.send(DeviceOutcome::Unavailable(notice));
+                    }
+                    Err(_) => {}
+                },
             }
         })
         .detach();

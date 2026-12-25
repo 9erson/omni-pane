@@ -36,7 +36,7 @@ fn palette_row(command: &Command) -> Option<(usize, &'static str, CommandScope)>
 }
 
 #[test]
-fn the_registry_carries_the_five_utility_rows() {
+fn the_registry_carries_the_six_utility_rows() {
     let clipboard_index = PALETTE_COMMANDS
         .iter()
         .position(|spec| matches!(spec.command, Command::NewFromClipboard))
@@ -61,6 +61,7 @@ fn the_registry_carries_the_five_utility_rows() {
         ),
         (4, Command::ImportFromScanner, "Import from Scanner…"),
         (5, Command::ImportFromDevice, "Import from iPhone or iPad…"),
+        (6, Command::ImportFromCamera, "Import from Camera…"),
     ] {
         let (index, label, scope) =
             palette_row(&command).unwrap_or_else(|| panic!("palette row for {label}"));
@@ -86,6 +87,7 @@ fn command_label(command: &Command) -> &'static str {
         }
         Command::ImportFromScanner => "Import from Scanner…",
         Command::ImportFromDevice => "Import from iPhone or iPad…",
+        Command::ImportFromCamera => "Import from Camera…",
         _ => panic!("not an import command"),
     }
 }
@@ -98,6 +100,7 @@ fn the_import_commands_have_no_default_binding_but_are_rebindable() {
         Command::TakeScreenshot(CaptureTarget::EntireScreen),
         Command::ImportFromScanner,
         Command::ImportFromDevice,
+        Command::ImportFromCamera,
     ];
     for command in commands {
         assert!(
@@ -125,6 +128,7 @@ fn the_file_menu_offers_the_import_commands() {
         Command::TakeScreenshot(CaptureTarget::EntireScreen),
         Command::ImportFromScanner,
         Command::ImportFromDevice,
+        Command::ImportFromCamera,
     ] {
         assert!(
             file.items.iter().any(|entry| matches!(
@@ -145,6 +149,7 @@ fn the_screenshot_rows_apply_regardless_of_the_active_tab() {
         Command::TakeScreenshot(CaptureTarget::EntireScreen),
         Command::ImportFromScanner,
         Command::ImportFromDevice,
+        Command::ImportFromCamera,
     ] {
         assert!(
             command_applies(none, None, None, None, false, &[], &command),
@@ -411,6 +416,7 @@ fn each_import_command_opens_delivered_pages_as_tabs(cx: &mut TestAppContext) {
     for (command, source) in [
         (Command::ImportFromScanner, DeviceSource::Scanner),
         (Command::ImportFromDevice, DeviceSource::Device),
+        (Command::ImportFromCamera, DeviceSource::Camera),
     ] {
         let delivered = new_delivery_dir().unwrap().join("Scan.png");
         std::fs::write(&delivered, PNG_BYTES).unwrap();

@@ -33,6 +33,8 @@
 		<string>_uscan._tcp</string>
 		<string>_uscans._tcp</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Omni Pane uses the camera only when you take a photo to import or to capture a signature.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Omni Pane suggests your own name, email, phone and address while you fill PDF forms. Nothing leaves this Mac.</string>
   <key>NSAppTransportSecurity</key>

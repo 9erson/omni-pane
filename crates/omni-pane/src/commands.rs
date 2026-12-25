@@ -64,6 +64,8 @@ pub(super) enum Command {
     /// PDFs and land them in new untitled, saveable tabs like clipboard
     /// imports.
     ImportFromDevice,
+    /// Take a photo with the Mac's camera into a new tab (#461).
+    ImportFromCamera,
     /// Start Speaking (#464): read the active tab's text aloud through the
     /// local macOS `AVSpeechSynthesizer` — the editor selection or buffer,
     /// the active PDF page, the current document or EPUB chapter. Gated by
@@ -2495,6 +2497,9 @@ impl Workspace {
             }
             Command::ImportFromDevice => {
                 self.import_from_device(omni_core::device_import::DeviceSource::Device, w, cx)
+            }
+            Command::ImportFromCamera => {
+                self.import_from_device(omni_core::device_import::DeviceSource::Camera, w, cx)
             }
             // #464: local speech and the native Share Sheet. Every arm
             // gates the same way its registry scope does — the speakable
