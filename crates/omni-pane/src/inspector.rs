@@ -797,14 +797,14 @@ impl crate::Workspace {
     }
 }
 
-/// A PDF, spreadsheet, Word or EPUB tab.
+/// A PDF, Word or EPUB tab (spreadsheets moved to the toolbar's Convert menu in #726).
 fn converts_from_viewer(tab: &Tab) -> bool {
     matches!(
         &tab.resource,
         omni_core::Resource::Media { path, .. }
             if omni_core::convert::SourceInfo::from_path_hint(path).is_some_and(|info| {
-                use omni_core::convert::FormatId::{Csv, Docx, Epub, Ods, Pdf, Tsv, Xlsx};
-                matches!(info.format, Pdf | Docx | Epub | Csv | Tsv | Ods | Xlsx)
+                use omni_core::convert::FormatId::{Docx, Epub, Pdf};
+                matches!(info.format, Pdf | Docx | Epub)
             })
     )
 }

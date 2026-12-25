@@ -50,6 +50,8 @@ pub(crate) mod row;
 pub(crate) mod score;
 pub(crate) mod sheet;
 #[cfg(test)]
+mod sheet_test;
+#[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod text;
 #[cfg(test)]
