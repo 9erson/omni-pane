@@ -283,3 +283,23 @@ fn typing_timings(cx: &mut TestAppContext) {
         }
     }
 }
+
+/// A long outline scrolls. Its rows once shrank to their padding instead.
+#[gpui::test]
+fn a_long_markdown_outline_keeps_its_row_height(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "# Heading\n\n- [ ] task\n\n".repeat(60);
+    let (window, workspace) = open_workspace(vec![file(&dir, "long.md", &text)], cx);
+    run(window, &workspace, Command::SplitMarkdown, cx);
+    // The preview parses a moment after the text settles.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
+    workspace.update(cx, |ws, cx| ws.toggle_markdown_outline(cx));
+    cx.run_until_parked();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    for row in ["md-heading-row", "md-task-row"] {
+        let height = visual.debug_bounds(row).expect(row).size.height;
+        assert!(height > gpui::px(15.), "{row} is {height:?} high");
+    }
+}
