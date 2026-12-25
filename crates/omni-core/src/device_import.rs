@@ -233,13 +233,37 @@ impl DeviceSource {
 }
 
 /// What a device import came back with. Delivered files are temporary
-/// copies the consumer owns.
+/// copies the consumer owns. An iPhone or iPad delivery stays in memory, so
+/// a consumer that must not leave plain copies (signatures) never does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceOutcome {
     Files(Vec<std::path::PathBuf>),
+    Data {
+        bytes: Vec<u8>,
+        extension: &'static str,
+    },
     Unavailable(&'static str),
     Failed(String),
     Cancelled,
+}
+
+impl DeviceOutcome {
+    /// Write an in-memory delivery to a temporary file, for consumers that
+    /// open files. Other outcomes pass through.
+    pub fn into_files(self) -> Self {
+        let Self::Data { bytes, extension } = self else {
+            return self;
+        };
+        let written = new_delivery_dir().and_then(|dir| {
+            let path = dir.join(format!("Import.{extension}"));
+            std::fs::write(&path, bytes)?;
+            Ok(path)
+        });
+        match written {
+            Ok(path) => Self::Files(vec![path]),
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
 }
 
 /// A fresh temporary folder for one delivery, so concurrent imports never

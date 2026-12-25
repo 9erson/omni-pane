@@ -12,6 +12,7 @@
 //! first-class undoable markup objects that survive ⌘S and bake into
 //! Flatten PDF Copy as page content.
 
+use super::device;
 use super::*;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_markup::baked_object_count;
@@ -37,6 +38,9 @@ pub(super) enum CaptureMode {
 pub(super) struct SignaturePanel {
     pub mode: CaptureMode,
     pub capture: SignatureCapture,
+    /// Strokes traced from an iPhone or iPad photo; they replace the drawn
+    /// ink until the box is drawn in or cleared.
+    pub imported: Option<SignatureContent>,
     pub font: SignatureFont,
     /// The panel's last status (save refusals), shown under the buttons.
     pub status: Option<String>,
@@ -47,6 +51,7 @@ impl Default for SignaturePanel {
         Self {
             mode: CaptureMode::Draw,
             capture: SignatureCapture::new(),
+            imported: None,
             font: SignatureFont::default(),
             status: None,
         }
@@ -214,6 +219,7 @@ impl PdfView {
     pub(super) fn clear_capture(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.signature_capture {
             panel.capture.clear();
+            panel.imported = None;
             panel.status = None;
             cx.notify();
         }
@@ -234,6 +240,7 @@ impl PdfView {
             return;
         };
         if let Some(panel) = &mut self.signature_capture {
+            panel.imported = None;
             panel.capture.press(point);
             self.signature_capture_drawing = true;
         }
@@ -291,7 +298,10 @@ impl PdfView {
             return;
         };
         let content = match panel.mode {
-            CaptureMode::Draw => panel.capture.finish_ink(),
+            CaptureMode::Draw => panel
+                .imported
+                .clone()
+                .or_else(|| panel.capture.finish_ink()),
             CaptureMode::Type => {
                 let text = self
                     .signature_typed_input
@@ -1017,8 +1027,10 @@ impl PdfView {
         let mode = panel.mode;
         let font_label = SharedString::from(panel.font.label().to_owned());
         let stroke_color = gpui::rgb(0x111111);
-        let strokes: Vec<Vec<(f64, f64)>> =
-            panel.capture.strokes().iter().map(|s| s.to_vec()).collect();
+        let strokes: Vec<Vec<(f64, f64)>> = match &panel.imported {
+            Some(imported) => device::preview_strokes(imported, CAPTURE_BOX_W / CAPTURE_BOX_H),
+            None => panel.capture.strokes().iter().map(|s| s.to_vec()).collect(),
+        };
         let current: Vec<(f64, f64)> = panel
             .capture
             .current()
@@ -1126,12 +1138,23 @@ impl PdfView {
                     }),
                 );
             card = card.child(draw_box).child(
-                div().flex().gap_2().child(
-                    Button::new("sig-clear")
-                        .small()
-                        .label("Clear")
-                        .on_click(cx.listener(|this, _, _, cx| this.clear_capture(cx))),
-                ),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("sig-clear")
+                            .small()
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_capture(cx))),
+                    )
+                    .child(
+                        Button::new("sig-device")
+                            .small()
+                            .label("From iPhone or iPad…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.capture_signature_from_device(window, cx);
+                            })),
+                    ),
             );
         } else {
             // The typed tab: a text field and the font cycler.

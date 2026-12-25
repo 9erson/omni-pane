@@ -19,8 +19,7 @@ use objc2_app_kit::{
     NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSData, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL,
+    MainThreadMarker, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use objc2_image_capture_core::{
     ICDevice, ICDeviceBrowser, ICDeviceBrowserDelegate, ICDeviceLocationTypeMask, ICDeviceTypeMask,
@@ -343,28 +342,19 @@ define_class!(
                         .map(|data| (data, "tiff"))
                 });
             let outcome = match found {
-                Some((data, extension)) => save(&data, extension),
+                Some((data, extension)) => DeviceOutcome::Data {
+                    bytes: data.to_vec(),
+                    extension,
+                },
                 None => DeviceOutcome::Failed("The device sent nothing readable".to_owned()),
             };
-            let delivered = matches!(outcome, DeviceOutcome::Files(_));
+            let delivered = matches!(outcome, DeviceOutcome::Data { .. });
             answer(&self.ivars().reply, outcome);
             self.removeFromSuperview();
             delivered
         }
     }
 );
-
-fn save(data: &NSData, extension: &str) -> DeviceOutcome {
-    let written = new_delivery_dir().and_then(|dir| {
-        let path = dir.join(format!("Import.{extension}"));
-        std::fs::write(&path, data.to_vec())?;
-        Ok(path)
-    });
-    match written {
-        Ok(path) => DeviceOutcome::Files(vec![path]),
-        Err(error) => DeviceOutcome::Failed(error.to_string()),
-    }
-}
 
 /// Offer the system's "Import from iPhone or iPad" menu over `host`. The
 /// photo arrives later through the requestor; a newer request replaces an

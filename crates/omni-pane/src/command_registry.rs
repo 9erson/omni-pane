@@ -2005,6 +2005,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Capture Signature from iPhone or iPad…",
+        pdf(PdfCommand::CaptureSignatureFromDevice),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Sheet),

@@ -740,6 +740,8 @@ pub(crate) enum PdfCommand {
     /// name, save into the encrypted local library, and list, place or
     /// delete saved signatures.
     CaptureSignature,
+    /// Capture a signature from an iPhone or iPad photo (#444).
+    CaptureSignatureFromDevice,
     /// Place saved signature `index` from the library at the center of the
     /// page being viewed (#444), as an undoable markup object.
     PlaceSavedSignature(usize),

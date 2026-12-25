@@ -2524,7 +2524,7 @@ impl Workspace {
             let Ok(outcome) = outcome.await else {
                 return;
             };
-            let _ = weak.update_in(cx, |this, w, cx| match outcome {
+            let _ = weak.update_in(cx, |this, w, cx| match outcome.into_files() {
                 DeviceOutcome::Files(files) => {
                     this.import_device_files(files.clone(), w, cx);
                     // The tabs hold their own staged copies.
@@ -2536,7 +2536,7 @@ impl Workspace {
                 DeviceOutcome::Failed(reason) => {
                     this.report_toast(format!("Import failed: {reason}"), cx)
                 }
-                DeviceOutcome::Cancelled => {}
+                DeviceOutcome::Cancelled | DeviceOutcome::Data { .. } => {}
             });
         })
         .detach();

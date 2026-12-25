@@ -140,6 +140,7 @@ pub mod settings;
 pub mod sheet_convert;
 pub mod sheet_edit;
 pub mod sidebar;
+pub mod signature_photo;
 pub mod signature_store;
 pub mod slides;
 pub mod smart_lasso;
