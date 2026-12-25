@@ -118,6 +118,9 @@ fn audio_transport_and_timeline_are_reachable_without_a_pointer(cx: &mut TestApp
 
 #[gpui::test]
 fn score_controls_are_named_with_their_states(cx: &mut TestAppContext) {
+    if !crate::score_test::engine() {
+        return;
+    }
     let (_dir, window, _) = open("a.musicxml", cx);
     let tree = AccessibilityTree::connect(window, cx);
     tree.node(Role::Group, "a.musicxml, score");
