@@ -567,6 +567,8 @@ pub(crate) enum PdfCommand {
     ExtractEmbeddedImages,
     /// The document body as Markdown (#593), not its annotation notes.
     ExportMarkdown,
+    /// An archival PDF/A-2b copy (#596).
+    ExportPdfA,
     ExportText,
     ExportNotes,
     RecognizeText,

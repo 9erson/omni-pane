@@ -1508,6 +1508,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     export(
+        "Export as PDF/A-2b…",
+        pdf(PdfCommand::ExportPdfA),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    export(
         "Export PDF Text as TXT…",
         pdf(PdfCommand::ExportText),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -5158,6 +5163,7 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportTiff)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExtractEmbeddedImages)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportMarkdown)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdfA)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportText)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportNotes)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),

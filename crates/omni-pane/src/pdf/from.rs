@@ -25,6 +25,7 @@ pub(crate) enum PdfConvert {
     Tiff,
     Images,
     Markdown,
+    PdfA,
 }
 
 impl PdfConvert {
@@ -36,12 +37,13 @@ impl PdfConvert {
             PdfCommand::ExportTiff => Self::Tiff,
             PdfCommand::ExtractEmbeddedImages => Self::Images,
             PdfCommand::ExportMarkdown => Self::Markdown,
+            PdfCommand::ExportPdfA => Self::PdfA,
             _ => return None,
         })
     }
 
     fn target(self) -> (OperationKind, FormatId) {
-        use OperationKind::{Convert, ExtractImages};
+        use OperationKind::{ArchivePdf, Convert, ExtractImages};
         match self {
             Self::Png => (Convert, FormatId::Png),
             Self::Jpeg => (Convert, FormatId::Jpeg),
@@ -49,6 +51,7 @@ impl PdfConvert {
             Self::Tiff => (Convert, FormatId::Tiff),
             Self::Images => (ExtractImages, FormatId::Png),
             Self::Markdown => (Convert, FormatId::Markdown),
+            Self::PdfA => (ArchivePdf, FormatId::Pdf),
         }
     }
 }
@@ -135,7 +138,30 @@ fn run(
             publish(ctx, source, ".md", text.as_bytes())?;
             Ok(())
         }
+        PdfExportKind::PdfA => archive(ctx, source),
     }
+}
+
+/// `<stem>-pdfa.pdf`, after the checklist and a reopen in pdfium.
+fn archive(ctx: &JobContext, source: &Path) -> Result<(), String> {
+    let input = omni_core::pdf_compress::load_file(source)?;
+    ctx.step("Converting to PDF/A-2b");
+    let (bytes, report) =
+        omni_core::pdf_archive::convert(&input, &omni_core::pdf_archive::system_font, &|| {
+            ctx.check()
+        })?;
+    let check = bytes.clone();
+    let pages = on_engine(move |pdfium| {
+        repair::verified_pages(pdfium, &check)
+            .ok_or_else(|| "The PDF/A copy does not reopen; nothing was saved".to_owned())
+    })?;
+    let before = EnginePages(Arc::new(input)).page_sizes()?.len();
+    if pages != before {
+        return Err("The PDF/A copy lost pages; nothing was saved".into());
+    }
+    publish(ctx, source, "-pdfa.pdf", &bytes)?;
+    ctx.completion_message(report.message());
+    Ok(())
 }
 
 /// The chosen pages' text and tables, reconstructed.

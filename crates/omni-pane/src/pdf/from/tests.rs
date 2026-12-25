@@ -175,6 +175,29 @@ pub(crate) fn report() -> Vec<u8> {
 }
 
 #[test]
+fn pdfa_copy_passes_the_checklist_reopens_and_leaves_the_source() {
+    if !engine() || omni_core::pdf_archive::system_font("Helvetica").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("report.pdf");
+    let input = report();
+    fs::write(&source, &input).unwrap();
+    let (files, error) = export(&source, PdfExportKind::PdfA, OptionValues::new());
+    assert_eq!(files, [dir.path().join("report-pdfa.pdf")], "{error:?}");
+    let out = fs::read(&files[0]).unwrap();
+    assert_eq!(omni_core::pdf_archive::verify(&out), Ok(()));
+    let text = on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_byte_slice(&out, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        Ok(page.text().unwrap().all())
+    })
+    .unwrap();
+    assert!(text.contains("Quarterly Report"), "{text}");
+    assert_eq!(fs::read(&source).unwrap(), input);
+}
+
+#[test]
 fn raster_and_embedded_images_round_trip_through_pdfium() {
     if !engine() {
         return;

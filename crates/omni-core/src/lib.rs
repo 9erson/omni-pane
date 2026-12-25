@@ -89,6 +89,7 @@ pub mod office_convert;
 pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
+pub mod pdf_archive;
 pub mod pdf_assembly;
 pub mod pdf_autocrop;
 pub mod pdf_compress;

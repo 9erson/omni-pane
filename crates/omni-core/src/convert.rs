@@ -725,6 +725,8 @@ pub enum OperationKind {
     Subtitles,
     /// Pull embedded images out of a PDF (#587).
     ExtractImages,
+    /// An archival PDF/A-2b copy (#596).
+    ArchivePdf,
 }
 
 impl OperationKind {
@@ -745,6 +747,7 @@ impl OperationKind {
             Self::Trim => "Trim",
             Self::Subtitles => "Subtitles",
             Self::ExtractImages => "Extract Images",
+            Self::ArchivePdf => "PDF/A-2b",
         }
     }
 }

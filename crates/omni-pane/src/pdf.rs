@@ -5037,7 +5037,8 @@ impl PdfView {
             | PdfCommand::ExportWebp
             | PdfCommand::ExportTiff
             | PdfCommand::ExtractEmbeddedImages
-            | PdfCommand::ExportMarkdown => self.convert_from_pdf(cmd, window, cx),
+            | PdfCommand::ExportMarkdown
+            | PdfCommand::ExportPdfA => self.convert_from_pdf(cmd, window, cx),
             PdfCommand::ExportText => self.edit_export(Format::Text, 1, window, cx),
             PdfCommand::ExportNotes => self.edit_export(Format::Notes, 1, window, cx),
             PdfCommand::RecognizeText => self.open_ocr(window, cx),

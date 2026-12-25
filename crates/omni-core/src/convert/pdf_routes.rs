@@ -9,6 +9,7 @@ pub enum PdfExportKind {
     Raster(RasterFormat),
     Images,
     Markdown,
+    PdfA,
 }
 
 const PDF: &[FormatId] = &[FormatId::Pdf];
@@ -189,6 +190,14 @@ pub(super) fn add(routes: &mut Vec<ConversionRoute>) {
         OptionSchema::new(vec![pages()]),
         "Headings, lists, links and tables as Markdown",
     );
+    push(
+        "pdf.pdfa",
+        OperationKind::ArchivePdf,
+        FormatId::Pdf,
+        PdfExportKind::PdfA,
+        OptionSchema::empty(),
+        "Archival PDF/A-2b copy, checked before it is saved",
+    );
 }
 
 pub(super) fn note(kind: PdfExportKind) -> (&'static str, &'static str) {
@@ -197,6 +206,10 @@ pub(super) fn note(kind: PdfExportKind) -> (&'static str, &'static str) {
         PdfExportKind::Markdown => (
             "Reflowed text",
             "Structure is inferred from the layout; images and page design are left out.",
+        ),
+        PdfExportKind::PdfA => (
+            "Structurally checked",
+            "Scripts, multimedia and attachments are removed; this is not a full ISO validation.",
         ),
         PdfExportKind::Images => (
             "Images only",
