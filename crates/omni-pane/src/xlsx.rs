@@ -71,6 +71,16 @@ pub(crate) struct SheetCell {
 }
 
 impl SheetCell {
+    /// The loaded value with its type, for writing another workbook.
+    fn typed(&self) -> omni_core::ods_write::Cell {
+        use omni_core::ods_write::Cell;
+        match self.kind {
+            CellKind::Number(n) => Cell::Number(n),
+            CellKind::Bool(b) => Cell::Bool(b),
+            _ => Cell::Text(self.text.clone()),
+        }
+    }
+
     fn blank() -> Self {
         Self {
             text: String::new(),
@@ -304,6 +314,30 @@ fn format_duration(value: f64) -> String {
     let total = (value * 86_400.0).round() as i64;
     let (hours, rem) = (total / 3600, total % 3600);
     format!("{}:{:02}:{:02}", hours, rem / 60, rem % 60)
+}
+
+/// Every sheet of a workbook as typed values (#645 merge).
+pub(crate) fn workbook_cells(path: &Path) -> Result<Vec<omni_core::ods_write::Sheet>, String> {
+    let mut sheets = Vec::new();
+    let mut index = 0;
+    loop {
+        let (_, sheet) = load_workbook_sheet(path, index)
+            .result
+            .map_err(|e| e.reason())?;
+        let count = sheet.sheet_names.len() as u32;
+        sheets.push(omni_core::ods_write::Sheet {
+            name: sheet.sheet_names[index as usize].clone(),
+            rows: sheet
+                .grid
+                .iter()
+                .map(|row| row.iter().map(SheetCell::typed).collect())
+                .collect(),
+        });
+        index += 1;
+        if index >= count {
+            return Ok(sheets);
+        }
+    }
 }
 
 /// Cached cell values as calamine returns them (formula results, never
@@ -691,6 +725,7 @@ enum Format {
     Markdown,
     Html,
     Xlsx,
+    Ods,
 }
 
 impl Format {
@@ -703,6 +738,7 @@ impl Format {
             Self::Markdown => "md",
             Self::Html => "html",
             Self::Xlsx => "xlsx",
+            Self::Ods => "ods",
         }
     }
 }
@@ -809,9 +845,33 @@ impl ExportData<'_> {
             }
             return Ok(book.save_to_buffer()?);
         }
+        if options.format == Format::Ods && !preview {
+            use omni_core::ods_write::{self, Cell};
+            let cell = |r: usize, c: usize| {
+                let cell = &self.sheet.grid[r][c];
+                let text = self.value(r, c);
+                if options.all_text || text != cell.text {
+                    Cell::Text(text.to_owned())
+                } else {
+                    cell.typed()
+                }
+            };
+            return ods_write::write(&[ods_write::Sheet {
+                name: self
+                    .sheet
+                    .sheet_names
+                    .get(self.index as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+                rows: rows
+                    .iter()
+                    .map(|&r| self.cols.clone().map(|c| cell(r, c)).collect())
+                    .collect(),
+            }]);
+        }
         let mut out = String::new();
         match options.format {
-            Format::Csv | Format::Tsv | Format::Xlsx => {
+            Format::Csv | Format::Tsv | Format::Xlsx | Format::Ods => {
                 let delimiter = if options.format == Format::Csv {
                     ','
                 } else {
@@ -3582,7 +3642,8 @@ impl SheetView {
                     Format::Jsonl => Format::Markdown,
                     Format::Markdown => Format::Html,
                     Format::Html => Format::Xlsx,
-                    Format::Xlsx => Format::Csv,
+                    Format::Xlsx => Format::Ods,
+                    Format::Ods => Format::Csv,
                 }
             }
             A::Nulls => self.export.nulls = !self.export.nulls,
@@ -3964,7 +4025,7 @@ impl SheetView {
                             A::Keys,
                         ));
                 }
-                if e.format == Format::Xlsx {
+                if matches!(e.format, Format::Xlsx | Format::Ods) {
                     options = options.child(button(
                         "sheet-types",
                         if e.all_text {
@@ -5251,6 +5312,43 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"external");
         assert!(edits.is_dirty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_ods_workbook_opens_read_only_and_its_ods_export_reopens() {
+        use omni_core::ods_write::{Cell, Sheet, write};
+        let dir = std::env::temp_dir().join(format!("omni-ods-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.ods");
+        let bytes = write(&[Sheet {
+            name: "Data".into(),
+            rows: vec![vec![Cell::Text("007".into()), Cell::Number(2.0)]],
+        }])
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let (_, sheet) = load_workbook_sheet(&path, 0).result.ok().unwrap();
+        let edits = SheetEdits::new();
+        let data = ExportData {
+            sheet: &sheet,
+            edits: &edits,
+            index: 0,
+            rows: &[0],
+            cols: 0..2,
+            header: false,
+        };
+        assert_eq!(data.value(0, 0), "007");
+        let refusal = sheet.refusal(&path).unwrap();
+        assert!(refusal.contains("OpenDocument"), "{refusal}");
+        let options = Export {
+            format: Format::Ods,
+            ..Export::default()
+        };
+        let bytes = data.encode(options, false).unwrap();
+        let out = publish_export(&path, 0, Format::Ods, &bytes).unwrap();
+        let (_, again) = load_workbook_sheet(&out, 0).result.ok().unwrap();
+        assert_eq!(again.sheet_names, ["Data"]);
+        assert_eq!(again.grid[0][1].text, "2");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[::core::prelude::v1::test]

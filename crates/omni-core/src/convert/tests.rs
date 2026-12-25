@@ -467,3 +467,51 @@ fn path_hints_avoid_disk_io_and_image_exec_strips_jpeg_comment() {
             .any(|w| w == comment)
     );
 }
+
+#[test]
+fn document_cross_conversion_gates_on_the_installed_engine() {
+    use crate::tools::{Tool, ToolCapabilities, ToolId};
+    let odt = SourceInfo::new(FormatId::Odt);
+    let engine = |caps: &ToolCapabilities, target| {
+        let found = resolve_route(&odt, OperationKind::Convert, target, None, caps).unwrap();
+        (found.route.engine, found.availability.is_available())
+    };
+    let none = ToolCapabilities::default();
+    assert!(!engine(&none, FormatId::Docx).1);
+    let office = ToolCapabilities::with([(ToolId::LibreOffice, Tool::default())]);
+    assert_eq!(
+        engine(&office, FormatId::Docx),
+        (EngineTier::OptionalCli(ToolId::LibreOffice), true)
+    );
+    assert!(!engine(&office, FormatId::Latex).1);
+    let both = ToolCapabilities::with([
+        (ToolId::Pandoc, Tool::default()),
+        (ToolId::LibreOffice, Tool::default()),
+    ]);
+    assert_eq!(
+        engine(&both, FormatId::Rtf),
+        (EngineTier::OptionalCli(ToolId::Pandoc), true)
+    );
+}
+
+#[test]
+fn a_csv_batch_rewrites_its_own_format_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.csv");
+    std::fs::write(&source, "a;b\n007;2\n").unwrap();
+    let plan = plan_batch(
+        &[BatchSource::probe(&source)],
+        &BatchRequest {
+            operation: OperationKind::Convert,
+            target: Some(FormatId::Csv),
+            values: OptionValues::new(),
+            output: OutputPolicy::Sibling,
+        },
+        &crate::tools::ToolCapabilities::default(),
+    );
+    assert_eq!(plan.runnable(), 1);
+    assert_eq!(
+        plan.preview_outputs(1)[0].1,
+        dir.path().join("a-converted.csv")
+    );
+}

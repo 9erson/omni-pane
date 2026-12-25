@@ -131,6 +131,9 @@ pub enum FormatId {
     Odt,
     Rtf,
     Epub,
+    Latex,
+    Rst,
+    Ods,
     // Video
     Mp4,
     Mov,
@@ -219,6 +222,9 @@ impl FormatId {
         Self::Odt,
         Self::Rtf,
         Self::Epub,
+        Self::Latex,
+        Self::Rst,
+        Self::Ods,
         Self::Mp4,
         Self::Mov,
         Self::M4v,
@@ -298,6 +304,8 @@ impl FormatId {
             | Self::Python
             | Self::Notebook => FormatCategory::DataText,
             Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
+            Self::Latex | Self::Rst => FormatCategory::DataText,
+            Self::Ods => FormatCategory::Spreadsheet,
             Self::Epub => FormatCategory::Ebook,
             Self::Mp4
             | Self::Mov
@@ -386,6 +394,9 @@ impl FormatId {
             Self::Odt => "ODT",
             Self::Rtf => "RTF",
             Self::Epub => "EPUB",
+            Self::Latex => "LaTeX",
+            Self::Rst => "reStructuredText",
+            Self::Ods => "ODS",
             Self::Mp4 => "MP4",
             Self::Mov => "MOV",
             Self::M4v => "M4V",
@@ -478,6 +489,9 @@ impl FormatId {
             Self::Odt => &["odt"],
             Self::Rtf => &["rtf"],
             Self::Epub => &["epub"],
+            Self::Latex => &["tex"],
+            Self::Rst => &["rst"],
+            Self::Ods => &["ods"],
             Self::Mp4 => &["mp4"],
             Self::Mov => &["mov"],
             Self::M4v => &["m4v"],
@@ -865,6 +879,15 @@ pub enum RouteProvider {
     Video {
         target: FormatId,
     },
+    /// CSV/TSV dialect, encoding and ODS output (#645).
+    Table {
+        target: FormatId,
+    },
+    /// Document cross-conversion by Pandoc or LibreOffice (#645).
+    Office {
+        engine: ToolId,
+        target: FormatId,
+    },
     /// Local FFmpeg video transcode, remux and audio extraction (#638).
     Ffmpeg {
         target: FormatId,
@@ -1106,7 +1129,9 @@ pub fn available_targets_for_source_with_platform(
             && route.target == source.format
             && !matches!(
                 route.provider,
-                RouteProvider::Video { .. } | RouteProvider::Ffmpeg { .. }
+                RouteProvider::Video { .. }
+                    | RouteProvider::Ffmpeg { .. }
+                    | RouteProvider::Table { .. }
             )
             && !matches!(
                 route.provider,
@@ -1488,7 +1513,22 @@ pub fn fidelity_notes(
     }
 
     // Text / config disclosures.
-    if matches!(target, FormatId::Csv | FormatId::Tsv) {
+    if let RouteProvider::Office { .. } = route.provider {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Warning,
+            title: "Layout may change".into(),
+            detail: "Page layout, fonts and some features differ between formats. Linked files are not fetched."
+                .into(),
+        });
+    }
+    if let RouteProvider::Table { .. } = route.provider {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: "Values stay text".into(),
+            detail: "Leading zeros and line breaks are kept. No number or date types are guessed."
+                .into(),
+        });
+    } else if matches!(target, FormatId::Csv | FormatId::Tsv) {
         notes.push(FidelityNote {
             severity: FidelitySeverity::Warning,
             title: "Flat table required".into(),

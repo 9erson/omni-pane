@@ -661,6 +661,13 @@ impl Workspace {
         ) {
             self.report_toast("Unsaved image edits are not included; save them first", cx);
         }
+        if match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Doc(view)) => view.read(cx).is_dirty(cx),
+            Some(crate::tab_view::TabView::Sheet(view)) => view.read(cx).is_dirty(),
+            _ => false,
+        } {
+            self.report_toast("Unsaved edits are not included; save them first", cx);
+        }
         let caps = crate::engines::capabilities(cx);
         let targets = convert::available_targets_for_source(&source.info, operation, &caps);
         self.rescan_engines_for_sheet(window, cx);
@@ -1359,6 +1366,10 @@ impl Workspace {
         .map(|(label, command, _)| (label, command))
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
+            omni_core::sheet_convert::merge_applicable(&paths)
+                .then_some(("Merge CSVs / Sheets into Workbook…", Command::MergeSheets)),
+        )
+        .chain(
             (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
                 .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
         )
@@ -1464,7 +1475,12 @@ impl Workspace {
             return;
         }
         let draft = editor_snapshot.clone().filter(|_| {
-            sheet_format.category() == FormatCategory::Vector || sheet_format == FormatId::Dxf
+            sheet_format.category() == FormatCategory::Vector
+                || sheet_format == FormatId::Dxf
+                || matches!(
+                    opt.provider,
+                    RouteProvider::Table { .. } | RouteProvider::Office { .. }
+                )
         });
 
         let job = match opt.provider {
@@ -1509,6 +1525,54 @@ impl Workspace {
                             .unwrap_or_else(|| format!("output.{}", opt.target.extension()));
                         let staged = stage.file(&name);
                         std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
+            }
+            RouteProvider::Table { target } => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                    let input = draft_source(&draft, &stage, source)?;
+                    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+                    let name = source.file_stem().unwrap_or_default().to_string_lossy();
+                    let out = omni_core::sheet_convert::convert(
+                        &bytes,
+                        sheet_format,
+                        target,
+                        &name,
+                        &values,
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                    let staged = stage.file(&crate::name(&wanted));
+                    std::fs::write(&staged, out).map_err(|e| e.to_string())?;
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    Ok(())
+                },
+            ),
+            RouteProvider::Office { engine, target } => {
+                let engines = crate::engines::current_registry(cx);
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::HeavyExclusive,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let input = draft_source(&draft, &stage, source)?;
+                        let staged = stage.file(&crate::name(&wanted));
+                        omni_core::office_convert::execute(
+                            engines,
+                            engine,
+                            &input,
+                            target,
+                            &staged,
+                            &|| ctx.is_cancelled(),
+                        )?;
                         ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
                         Ok(())
                     },

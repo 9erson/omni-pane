@@ -71,7 +71,7 @@ pub fn batch_applicable(paths: &[PathBuf], operation: OperationKind) -> bool {
 /// Converting to the source's own format only makes sense for plist rewrites.
 fn converts(info: &SourceInfo, target: FormatId) -> bool {
     target != info.format
-        || info.format == FormatId::Plist
+        || matches!(info.format, FormatId::Csv | FormatId::Tsv | FormatId::Plist)
         || info.format.category() == FormatCategory::Video
 }
 
@@ -373,7 +373,8 @@ impl BatchPlan {
                 ItemPlan::Run {
                     provider: RouteProvider::Audio { .. }
                         | RouteProvider::Video { .. }
-                        | RouteProvider::Ffmpeg { .. },
+                        | RouteProvider::Ffmpeg { .. }
+                        | RouteProvider::Office { .. },
                     ..
                 }
             )
@@ -621,6 +622,19 @@ pub(crate) fn produce(
             let ext = source.extension().unwrap_or_default().to_string_lossy();
             let bytes = exec::execute_text(export, &ext, &text, values)?;
             std::fs::write(staged, bytes).map_err(|e| e.to_string())
+        }
+        RouteProvider::Table { target } => {
+            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+            let format = FormatId::from_path(source).ok_or("Unsupported source format")?;
+            let name = source.file_stem().unwrap_or_default().to_string_lossy();
+            let out = crate::sheet_convert::convert(&bytes, format, target, &name, values)
+                .map_err(|e| format!("{e:#}"))?;
+            std::fs::write(staged, out).map_err(|e| e.to_string())
+        }
+        RouteProvider::Office { engine, target } => {
+            crate::office_convert::execute(tools, engine, source, target, staged, &|| {
+                ctx.is_cancelled()
+            })
         }
         RouteProvider::Audio { target } => {
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));

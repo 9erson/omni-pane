@@ -499,6 +499,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::BatchConvert,
         CommandScope::Always,
     ),
+    spec(
+        "Merge CSVs / Sheets into Workbook…",
+        Command::MergeSheets,
+        CommandScope::Always,
+    ),
     // #640: gated on an audio tab or an audio multi-selection.
     spec(
         "Merge Audio Files…",
@@ -1986,9 +1991,9 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         CommandScope::Viewer(ViewerKind::Doc),
     ),
-    // #402: the other review panels and Word exports are DOCX-only verbs; the
-    // `DocxDocument` scope keeps them off ODT tabs while the shared rows
-    // above stay format-neutral.
+    // #402: the other review panels, the simplified copy and the media ZIP are
+    // DOCX-only verbs; `DocxDocument` keeps them off ODT tabs while the
+    // shared rows and text exports (#645) stay format-neutral.
     spec(
         "Word Comments",
         doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
@@ -2010,9 +2015,9 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::DocxDocument,
     ),
     export(
-        "Extract Text from Word…",
+        "Extract Document Text…",
         doc(DocCommand::Export(crate::docx::DocExport::Text)),
-        CommandScope::DocxDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     export(
         "Save Simplified Copy of Word Document…",
@@ -2020,19 +2025,19 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::DocxDocument,
     ),
     export(
-        "Export Word as Markdown…",
+        "Export Document as Markdown…",
         doc(DocCommand::Export(crate::docx::DocExport::Markdown)),
-        CommandScope::DocxDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     export(
-        "Export Word as HTML…",
+        "Export Document as HTML…",
         doc(DocCommand::Export(crate::docx::DocExport::Html)),
-        CommandScope::DocxDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     export(
-        "Export Word Tables as CSV…",
+        "Export Document Tables as CSV…",
         doc(DocCommand::Export(crate::docx::DocExport::Csv)),
-        CommandScope::DocxDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     export(
         "Export Word Media as ZIP…",
@@ -2897,6 +2902,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportMetadata,
     Command::ExportSelectionMetadata(false),
     Command::ExportSelectionMetadata(true),
+    Command::MergeSheets,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like
@@ -4701,7 +4707,7 @@ mod tests {
         }
         for cmd in [
             doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
-            doc(DocCommand::Export(crate::docx::DocExport::Text)),
+            doc(DocCommand::Export(crate::docx::DocExport::Media)),
         ] {
             assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
             assert!(!applies(Some(&odt_tab), cmd), "{cmd:?} on odt");

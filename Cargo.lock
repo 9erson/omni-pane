@@ -5733,6 +5733,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "bzip2",
+ "calamine",
  "cbc 0.1.2",
  "chrono",
  "color_quant",

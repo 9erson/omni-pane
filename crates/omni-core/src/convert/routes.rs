@@ -45,6 +45,8 @@ const TEXT_TOML_SOURCES: &[FormatId] = &[FormatId::Toml];
 const TEXT_PYTHON_SOURCES: &[FormatId] = &[FormatId::Python];
 const TEXT_PLIST_SOURCES: &[FormatId] = &[FormatId::Plist];
 const TEXT_ANY_NON_MD: &[FormatId] = &[
+    FormatId::Latex,
+    FormatId::Rst,
     FormatId::PlainText,
     FormatId::Json,
     FormatId::JsonLines,
@@ -59,6 +61,8 @@ const TEXT_ANY_NON_MD: &[FormatId] = &[
     FormatId::Notebook,
 ];
 const TEXT_ALL_SOURCES: &[FormatId] = &[
+    FormatId::Latex,
+    FormatId::Rst,
     FormatId::Markdown,
     FormatId::Html,
     FormatId::PlainText,
@@ -75,6 +79,8 @@ const TEXT_ALL_SOURCES: &[FormatId] = &[
 ];
 /// Everything a code editor holds that has no richer export.
 const WEB_TEXT_SOURCES: &[FormatId] = &[
+    FormatId::Latex,
+    FormatId::Rst,
     FormatId::PlainText,
     FormatId::Json,
     FormatId::JsonLines,
@@ -1666,6 +1672,8 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             FormatId::Srt => &[FormatId::Srt],
             FormatId::Vtt => &[FormatId::Vtt],
             FormatId::Python => &[FormatId::Python],
+            FormatId::Latex => &[FormatId::Latex],
+            FormatId::Rst => &[FormatId::Rst],
             _ => continue,
         };
         let (id, export, summary) = if format == FormatId::Json {
@@ -1694,41 +1702,19 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
-    // --- Text / Document: Tier 3 Pandoc routes ---
-    for (id, target, summary) in [
-        (
-            "doc.pandoc.docx",
-            FormatId::Docx,
-            "Export Markdown to Word (.docx) via Pandoc",
-        ),
-        (
-            "doc.pandoc.rtf",
-            FormatId::Rtf,
-            "Export Markdown to RTF via Pandoc",
-        ),
-        (
-            "doc.pandoc.pdf",
-            FormatId::Pdf,
-            "Export Markdown to PDF via Pandoc",
-        ),
-        (
-            "doc.pandoc.html",
-            FormatId::Html,
-            "Alternate HTML export via Pandoc",
-        ),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources: TEXT_MARKDOWN_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Pandoc),
-            required_encoders: &[],
-            schema: OptionSchema::empty(),
-            summary,
-            provider: RouteProvider::PlannedOnly,
-        });
-    }
+    routes.push(ConversionRoute {
+        id: "doc.pandoc.pdf",
+        sources: TEXT_MARKDOWN_SOURCES,
+        operation: OperationKind::Convert,
+        target: FormatId::Pdf,
+        engine: EngineTier::OptionalCli(ToolId::Pandoc),
+        required_encoders: &[],
+        schema: OptionSchema::empty(),
+        summary: "Export Markdown to PDF via Pandoc",
+        provider: RouteProvider::PlannedOnly,
+    });
+    office_routes(&mut routes);
+    table_routes(&mut routes);
 
     // --- Export as PDF through WebKit (#595) ---
     for (id, sources, viewport, summary) in [
@@ -1929,6 +1915,142 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
 
     routes.extend(archive_routes());
     routes
+}
+
+/// Pandoc first: at equal tier the first registered engine wins.
+fn office_routes(routes: &mut Vec<ConversionRoute>) {
+    const PANDOC: &[FormatId] = &[
+        FormatId::Docx,
+        FormatId::Odt,
+        FormatId::Rtf,
+        FormatId::Markdown,
+        FormatId::Html,
+        FormatId::Latex,
+        FormatId::Rst,
+    ];
+    const OFFICE: &[FormatId] = &[FormatId::Docx, FormatId::Odt, FormatId::Rtf, FormatId::Html];
+    for (engine, formats, summary) in [
+        (ToolId::Pandoc, PANDOC, "Convert the document via Pandoc"),
+        (
+            ToolId::LibreOffice,
+            OFFICE,
+            "Convert the document via LibreOffice",
+        ),
+    ] {
+        for &target in formats {
+            let id = match (engine, target) {
+                (ToolId::Pandoc, FormatId::Docx) => "doc.pandoc.docx",
+                (ToolId::Pandoc, FormatId::Odt) => "doc.pandoc.odt",
+                (ToolId::Pandoc, FormatId::Rtf) => "doc.pandoc.rtf",
+                (ToolId::Pandoc, FormatId::Markdown) => "doc.pandoc.md",
+                (ToolId::Pandoc, FormatId::Html) => "doc.pandoc.html",
+                (ToolId::Pandoc, FormatId::Latex) => "doc.pandoc.latex",
+                (ToolId::Pandoc, _) => "doc.pandoc.rst",
+                (_, FormatId::Docx) => "doc.office.docx",
+                (_, FormatId::Odt) => "doc.office.odt",
+                (_, FormatId::Rtf) => "doc.office.rtf",
+                _ => "doc.office.html",
+            };
+            routes.push(ConversionRoute {
+                id,
+                sources: formats,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::OptionalCli(engine),
+                required_encoders: &[],
+                schema: OptionSchema::empty(),
+                summary,
+                provider: RouteProvider::Office { engine, target },
+            });
+        }
+    }
+}
+
+const DELIMITERS: &[(&str, &str)] = &[
+    ("comma", "Comma ,"),
+    ("semicolon", "Semicolon ;"),
+    ("tab", "Tab"),
+    ("pipe", "Pipe |"),
+];
+
+const TAB_FIRST: &[(&str, &str)] = &[
+    ("tab", "Tab"),
+    ("comma", "Comma ,"),
+    ("semicolon", "Semicolon ;"),
+    ("pipe", "Pipe |"),
+];
+
+/// CSV/TSV dialect and encoding conversion, and ODS output (#645).
+fn table_routes(routes: &mut Vec<ConversionRoute>) {
+    const SOURCES: &[FormatId] = &[FormatId::Csv, FormatId::Tsv];
+    let pick = |key, label, choices| choice(key, label, "", choices);
+    let source = || {
+        pick(
+            "source_delimiter",
+            "Source Delimiter",
+            &[
+                ("auto", "Detect"),
+                ("comma", "Comma ,"),
+                ("semicolon", "Semicolon ;"),
+                ("tab", "Tab"),
+                ("pipe", "Pipe |"),
+            ],
+        )
+    };
+    let header = || toggle("header", "Keep First Row", "Off drops the header row", true);
+    for (id, target, delimiters) in [
+        ("sheet.dialect.csv", FormatId::Csv, DELIMITERS),
+        ("sheet.dialect.tsv", FormatId::Tsv, TAB_FIRST),
+    ] {
+        routes.push(ConversionRoute {
+            id,
+            sources: SOURCES,
+            operation: OperationKind::Convert,
+            target,
+            engine: EngineTier::BuiltIn,
+            required_encoders: &[],
+            schema: OptionSchema::new(vec![
+                source(),
+                pick("delimiter", "Delimiter", delimiters),
+                pick(
+                    "quote",
+                    "Quoting",
+                    &[("minimal", "When Needed"), ("all", "Every Field")],
+                ),
+                pick(
+                    "csv_line_endings",
+                    "Line Endings",
+                    &[("lf", "LF (\\n)"), ("crlf", "CRLF (\\r\\n)")],
+                ),
+                pick(
+                    "csv_encoding",
+                    "Encoding",
+                    &[
+                        ("utf8", "UTF-8"),
+                        ("utf8bom", "UTF-8 with BOM"),
+                        ("utf16le", "UTF-16 LE"),
+                        ("windows1252", "Windows-1252"),
+                    ],
+                ),
+                header(),
+            ]),
+            summary: "Rewrite with another delimiter, quoting, line ending or encoding",
+            provider: RouteProvider::Table { target },
+        });
+    }
+    routes.push(ConversionRoute {
+        id: "sheet.ods",
+        sources: SOURCES,
+        operation: OperationKind::Convert,
+        target: FormatId::Ods,
+        engine: EngineTier::BuiltIn,
+        required_encoders: &[],
+        schema: OptionSchema::new(vec![source(), header()]),
+        summary: "OpenDocument Spreadsheet, every value kept as text",
+        provider: RouteProvider::Table {
+            target: FormatId::Ods,
+        },
+    });
 }
 
 /// Archive repack (#649): every readable archive into every writable one.

@@ -2032,6 +2032,7 @@ impl Files {
             batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
             watermark_available: applies(omni_core::convert::OperationKind::Watermark),
             stills_available: omni_core::thumbnail::applicable(&ordered),
+            merge_sheets_available: omni_core::sheet_convert::merge_applicable(&ordered),
             audio_tags_available: ordered
                 .iter()
                 .all(|path| omni_core::audio_tags::is_taggable(path)),
@@ -2319,6 +2320,12 @@ impl Files {
             ),
             ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
                 crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::MergeSheets => self.dispatch_explicit(
+                crate::commands::Command::MergeSheets,
                 self.menu_targets(p),
                 w,
                 cx,

@@ -212,6 +212,10 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
     };
     match cmd {
         DocCommand::Review(DocPanel::Outline) => true,
+        // #645: text, Markdown, HTML and table CSV come from the shared model.
+        DocCommand::Export(
+            DocExport::Text | DocExport::Markdown | DocExport::Html | DocExport::Csv,
+        ) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
         // #405: the title level only appears where a format can store it
         // (the cycle hides it on ODT for the same reason).
@@ -1960,7 +1964,7 @@ impl DocExport {
             ));
         }
         if doc.truncated {
-            return Err("Cannot export text from a truncated Word preview.");
+            return Err("Cannot export text from a truncated preview.");
         }
         if self == Self::Csv && doc.tables == 0 {
             return Err("No tables to export.");
@@ -2080,7 +2084,7 @@ impl DocxDocument {
         use std::fmt::Write as _;
         let mut out = String::new();
         if html {
-            out.push_str("<!doctype html><meta charset=\"utf-8\"><title>Word export</title>\n");
+            out.push_str("<!doctype html><meta charset=\"utf-8\"><title>Document export</title>\n");
         }
         // Escape user text before adding any generated markup. Markdown
         // supports inline HTML and HTML tables, even with uneven rows.
@@ -3686,7 +3690,7 @@ impl DocxView {
 
     fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(doc), Some(revision)) = (self.doc.clone(), self.loaded) else {
-            self.status("Wait for the Word document to load before exporting.", cx);
+            self.status("Wait for the document to load before exporting.", cx);
             return;
         };
         let dirty = self.is_dirty(cx);
@@ -4546,6 +4550,59 @@ mod tests {
     }
 
     #[test]
+    fn odt_and_rtf_tables_and_text_export_through_the_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let rtf = dir.path().join("t.rtf");
+        fs::write(
+            &rtf,
+            br"{\rtf1 {\b Head}\par\trowd\cellx1000\cellx2000 007\cell =x\cell\row\pard tail\par}",
+        )
+        .unwrap();
+        let odt = dir.path().join("t.odt");
+        fs::write(
+            &odt,
+            omni_core_odt_fixture(
+                "<text:p>Head</text:p><table:table><table:table-row><table:table-cell><text:p>007</text:p></table:table-cell><table:table-cell><text:p>=x</text:p></table:table-cell></table:table-row></table:table>",
+            ),
+        )
+        .unwrap();
+        for path in [rtf, odt] {
+            let (doc, revision) = load_doc(&path).unwrap();
+            assert_eq!(doc.csv(), "\"007\",\"'=x\"\r\n", "{path:?}");
+            for format in [
+                DocExport::Text,
+                DocExport::Markdown,
+                DocExport::Html,
+                DocExport::Csv,
+            ] {
+                assert!(format.warning(&doc, false).is_ok());
+                let out = dir.path().join("out");
+                let mut file = fs::File::create(&out).unwrap();
+                format
+                    .write(&mut file, &doc, None, &path, revision)
+                    .unwrap();
+                assert!(fs::read_to_string(out).unwrap().contains("007"));
+            }
+        }
+    }
+
+    fn omni_core_odt_fixture(body: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("mimetype", options).unwrap();
+        zip.write_all(omni_core::odt::ODT_MIMETYPE.as_bytes())
+            .unwrap();
+        zip.start_file("content.xml", options).unwrap();
+        write!(
+            zip,
+            "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:text>{body}</office:text></office:body></office:document-content>"
+        )
+        .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
     fn the_shared_document_text_model_mirrors_the_parsed_document() {
         use omni_core::document_text as dtext;
         let cell_text = |cell: &dtext::Cell| -> String {
@@ -5343,7 +5400,7 @@ mod tests {
         // stay out of the doc context menu entirely.
         for command in [
             cmd(DocCommand::Review(DocPanel::Comments)),
-            cmd(DocCommand::Export(DocExport::Text)),
+            cmd(DocCommand::Export(DocExport::Media)),
         ] {
             assert!(!doc_menu_row_applies(DocFormat::Odt, &command));
             assert!(doc_menu_row_applies(DocFormat::Docx, &command));

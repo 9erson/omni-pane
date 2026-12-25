@@ -1572,6 +1572,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
         {
             Some(ViewerKind::Sheet)
         }
+        // ODS and XLSB are ZIP packages whose first member may not give the
+        // type away; calamine reads them and reports anything else.
+        Some(ty)
+            if ty.mime_type() == "application/zip"
+                && (extension_is(path, "ods") || extension_is(path, "xlsb")) =>
+        {
+            Some(ViewerKind::Sheet)
+        }
         Some(ty) if is_audio_mime(ty.mime_type()) => Some(ViewerKind::Audio),
         Some(ty) if is_doc_mime(ty.mime_type()) => Some(ViewerKind::Doc),
         // RTF routes by extension (#542); RTF text under another name keeps

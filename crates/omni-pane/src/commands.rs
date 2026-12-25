@@ -179,6 +179,8 @@ pub(super) enum Command {
     /// #641: pack the selection into a new archive.
     CreateArchive,
     BatchOptimize,
+    /// #645: merge a CSV / spreadsheet selection into one workbook.
+    MergeSheets,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
     /// A thumbnail per file of the tab or selection (#643).
@@ -1680,6 +1682,10 @@ impl Workspace {
                 self.open_still_sheet(operation, explicit, w, cx);
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
+            Command::MergeSheets => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.merge_sheets(paths, w, cx);
+            }
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
             Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
             Command::ExportMetadata => self.export_metadata(explicit, w, cx),
@@ -3795,7 +3801,7 @@ impl CommandGate<'_> {
                             .iter()
                             .any(|(_, offered)| offered == command)
                 }
-                Command::BatchConvert | Command::BatchOptimize => self
+                Command::BatchConvert | Command::BatchOptimize | Command::MergeSheets => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

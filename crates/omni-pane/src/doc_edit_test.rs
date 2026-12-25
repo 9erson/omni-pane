@@ -632,8 +632,10 @@ fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) 
     ] {
         assert!(!palette.contains(&doc(verb)), "{verb:?} waits for Edit");
     }
+    // #645: the shared-model text export applies; DOCX-package verbs do not.
+    assert!(palette.contains(&doc(DocCommand::Export(crate::docx::DocExport::Text))));
     for verb in [
-        DocCommand::Export(crate::docx::DocExport::Text),
+        DocCommand::Export(crate::docx::DocExport::Media),
         DocCommand::Review(crate::docx::DocPanel::Comments),
         DocCommand::Review(crate::docx::DocPanel::Revisions),
         DocCommand::Review(crate::docx::DocPanel::Assets),
@@ -722,7 +724,7 @@ fn rtf_reports_dropped_features_and_refuses_their_saves(cx: &mut TestAppContext)
     // The DOCX-only export rows stay off the RTF tab even in Edit mode.
     assert!(
         !f.palette(cx)
-            .contains(&doc(DocCommand::Export(crate::docx::DocExport::Text)))
+            .contains(&doc(DocCommand::Export(crate::docx::DocExport::Media)))
     );
 }
 

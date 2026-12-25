@@ -271,7 +271,7 @@ pub fn parse_with_delimiter(text: &str, max_cells: u64, delimiter: Option<char>)
     let bytes = text.as_bytes();
     let mut pos = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let delimiter = delimiter
-        .filter(|d| CANDIDATES.contains(d))
+        .filter(|d| CANDIDATES.contains(d) || *d == '|')
         .unwrap_or_else(|| sniff(&text[pos..]));
     let mut rows = Vec::new();
     let mut layout = CsvLayout::default();

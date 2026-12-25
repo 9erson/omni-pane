@@ -1,0 +1,242 @@
+//! Delimited-text dialect and encoding conversion, ODS output and CSV merging
+//! (#645). Every cell stays text, so leading zeros and embedded newlines
+//! survive.
+
+use crate::convert::{FormatId, OptionValue, OptionValues};
+use crate::csv::{CsvParse, parse_with_delimiter};
+use anyhow::{Result, bail, ensure};
+
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CELLS: u64 = 2_000_000;
+
+pub type Rows = Vec<Vec<String>>;
+
+/// BOM first, then strict UTF-8, then Windows-1252 (every byte maps).
+pub fn decode(bytes: &[u8]) -> Result<String> {
+    if let Some((encoding, bom)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, broken) = encoding.decode_without_bom_handling(&bytes[bom..]);
+        ensure!(!broken, "The file is not valid {}", encoding.name());
+        return Ok(text.into_owned());
+    }
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding_rs::WINDOWS_1252
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned(),
+    })
+}
+
+/// A pipe-separated header is not one the sniffer knows.
+fn sniff_pipe(text: &str) -> Option<char> {
+    let first = text.lines().next()?;
+    let count = |d| first.matches(d).count();
+    let pipes = count('|');
+    (pipes > 0 && [',', ';', '\t'].into_iter().all(|d| count(d) < pipes)).then_some('|')
+}
+
+/// Records at their own width: the grid's display padding is removed.
+pub fn read_table(text: &str, delimiter: Option<char>) -> Result<Rows> {
+    let delimiter = delimiter.or_else(|| sniff_pipe(text));
+    let table = match parse_with_delimiter(text, MAX_CELLS, delimiter) {
+        CsvParse::Table(table) => table,
+        CsvParse::TooLarge { .. } => bail!("Table is too large (over 2,000,000 cells)"),
+    };
+    ensure!(
+        table.layout.malformed == 0,
+        "{} records have broken quoting; nothing was converted",
+        table.layout.malformed
+    );
+    let mut rows = table.rows;
+    for (row, fields) in rows.iter_mut().zip(&table.layout.fields) {
+        row.truncate(fields.len());
+    }
+    Ok(rows)
+}
+
+pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, ending: &str) -> String {
+    let mut out = String::new();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter);
+            }
+            // A lone empty cell would otherwise read back as a blank line.
+            if quote_all
+                || (row.len() == 1 && cell.is_empty())
+                || cell.contains([delimiter, '"', '\n', '\r'])
+            {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+        out.push_str(ending);
+    }
+    out
+}
+
+pub fn encode(text: &str, encoding: &str) -> Result<Vec<u8>> {
+    Ok(match encoding {
+        "utf8bom" => [b"\xef\xbb\xbf", text.as_bytes()].concat(),
+        "utf16le" => std::iter::once(0xfeffu16)
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+        "windows1252" => {
+            let (bytes, _, unmappable) = encoding_rs::WINDOWS_1252.encode(text);
+            ensure!(
+                !unmappable,
+                "Some characters do not exist in Windows-1252. Choose a Unicode encoding"
+            );
+            bytes.into_owned()
+        }
+        _ => text.as_bytes().to_vec(),
+    })
+}
+
+fn delimiter_of(name: &str) -> Option<char> {
+    match name {
+        "comma" => Some(','),
+        "semicolon" => Some(';'),
+        "tab" => Some('\t'),
+        "pipe" => Some('|'),
+        _ => None,
+    }
+}
+
+/// Convert the bytes of a delimited file to `target` (CSV, TSV or ODS) under
+/// the form's `values`.
+pub fn convert(
+    bytes: &[u8],
+    source: FormatId,
+    target: FormatId,
+    sheet_name: &str,
+    values: &OptionValues,
+) -> Result<Vec<u8>> {
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "File exceeds 64 MiB");
+    let text = decode(bytes)?;
+    let choice = |key: &str| values.get(key).and_then(OptionValue::as_choice);
+    let delimiter = choice("source_delimiter")
+        .and_then(delimiter_of)
+        .or((source == FormatId::Tsv).then_some('\t'));
+    let mut rows = read_table(&text, delimiter)?;
+    if values.get("header").and_then(OptionValue::as_bool) == Some(false) && !rows.is_empty() {
+        rows.remove(0);
+    }
+    if target == FormatId::Ods {
+        return crate::ods_write::write(&[crate::ods_write::Sheet {
+            name: sheet_name.to_owned(),
+            rows: rows
+                .into_iter()
+                .map(|row| row.into_iter().map(crate::ods_write::Cell::Text).collect())
+                .collect(),
+        }]);
+    }
+    let fallback = if target == FormatId::Tsv { '\t' } else { ',' };
+    let out = write_table(
+        &rows,
+        choice("delimiter")
+            .and_then(delimiter_of)
+            .unwrap_or(fallback),
+        choice("quote") == Some("all"),
+        if choice("csv_line_endings") == Some("crlf") {
+            "\r\n"
+        } else {
+            "\n"
+        },
+    );
+    encode(&out, choice("csv_encoding").unwrap_or("utf8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn values(pairs: &[(&str, &str)]) -> OptionValues {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).into(), OptionValue::Choice((*v).to_owned())))
+            .collect()
+    }
+
+    #[test]
+    fn dialects_keep_leading_zeros_newlines_and_encodings() {
+        let source = "id;note\r\n007;\"a\nb, c\"\r\n008;é\r\n".as_bytes();
+        let csv =
+            |pairs| convert(source, FormatId::Csv, FormatId::Csv, "s", &values(pairs)).unwrap();
+        assert_eq!(csv(&[]), "id,note\n007,\"a\nb, c\"\n008,é\n".as_bytes());
+        assert_eq!(
+            csv(&[
+                ("delimiter", "pipe"),
+                ("quote", "all"),
+                ("csv_line_endings", "crlf")
+            ]),
+            "\"id\"|\"note\"\r\n\"007\"|\"a\nb, c\"\r\n\"008\"|\"é\"\r\n".as_bytes()
+        );
+        assert!(csv(&[("csv_encoding", "utf8bom")]).starts_with(b"\xef\xbb\xbfid,"));
+        let latin = csv(&[("csv_encoding", "windows1252")]);
+        assert!(latin.ends_with(b"008,\xe9\n"));
+        let wide = csv(&[("csv_encoding", "utf16le")]);
+        assert!(wide.starts_with(b"\xff\xfei\0"));
+        // Both legacy encodings read back.
+        for bytes in [latin, wide] {
+            assert_eq!(
+                convert(&bytes, FormatId::Csv, FormatId::Csv, "s", &values(&[])).unwrap(),
+                csv(&[])
+            );
+        }
+    }
+
+    #[test]
+    fn short_rows_pipes_and_header_removal() {
+        let out = convert(
+            b"h|i\n1\n2|3\n",
+            FormatId::Csv,
+            FormatId::Tsv,
+            "s",
+            &[("header".to_owned(), OptionValue::Bool(false))]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v))
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(out, b"1\n2\t3\n");
+    }
+
+    #[test]
+    fn unmappable_characters_and_broken_quoting_are_refused() {
+        let none = OptionValues::new();
+        let latin = values(&[("csv_encoding", "windows1252")]);
+        assert!(convert("a,日".as_bytes(), FormatId::Csv, FormatId::Csv, "s", &latin).is_err());
+        assert!(convert(b"a,\"b\n", FormatId::Csv, FormatId::Csv, "s", &none).is_err());
+    }
+}
+
+/// Whether `paths` can be merged into one workbook: two or more delimited
+/// files or spreadsheets. Extension-only, so menus can call it freely.
+pub fn merge_applicable(paths: &[std::path::PathBuf]) -> bool {
+    paths.len() >= 2
+        && paths.iter().all(|path| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ["csv", "tsv", "xlsx", "xlsm", "xls", "xlsb", "ods"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                })
+        })
+}
+
+#[cfg(test)]
+mod merge_tests {
+    #[test]
+    fn merging_needs_two_tables() {
+        let paths = |names: &[&str]| names.iter().map(Into::into).collect::<Vec<_>>();
+        assert!(super::merge_applicable(&paths(&["a.csv", "b.XLSX"])));
+        assert!(!super::merge_applicable(&paths(&["a.csv"])));
+        assert!(!super::merge_applicable(&paths(&["a.csv", "b.txt"])));
+    }
+}
