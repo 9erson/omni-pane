@@ -217,6 +217,54 @@ fn other_encodings_become_utf_8() {
     }
 }
 
+/// A draft is recognized as the file it is saved to would be.
+#[test]
+fn drafts_are_recognized_like_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("<!--{}-->{}", "é".repeat(40_000), partwise());
+    for (name, text, expected) in [
+        ("a.musicxml", partwise(), true),
+        ("a.XML", format!("\u{feff}{}", timewise()), true),
+        ("typing.musicxml", "<score-par".into(), true),
+        ("typing.xml", "<score-par".into(), false),
+        ("blank.musicxml", " \n".into(), false),
+        ("pom.xml", "<project/>".into(), false),
+        ("long.xml", long, false),
+        ("notes.txt", partwise(), false),
+    ] {
+        let path = write(&dir, name, text.as_bytes());
+        assert_eq!(is_source(&path, &text), expected, "{name}");
+        assert_eq!(detect(&path).is_some(), expected, "{name}");
+    }
+    // A package name never holds text to edit, whatever is inside.
+    let path = write(&dir, "plain.mxl", partwise().as_bytes());
+    assert!(!has_source_name(&path) && !is_source(&path, &partwise()));
+}
+
+#[test]
+fn extraction_writes_a_numbered_sibling_and_leaves_the_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = package(&[
+        ("META-INF/container.xml", &container("score.xml")),
+        ("score.xml", &partwise()),
+    ]);
+    let path = write(&dir, "hymn.mxl", &bytes);
+    write(&dir, "hymn.musicxml", b"mine");
+    let (written, error) = crate::pdf_extract::tests::execute(extract_job(path.clone()), false);
+    assert_eq!(error, None);
+    assert_eq!(written, [dir.path().join("hymn-1.musicxml")]);
+    assert_eq!(std::fs::read_to_string(&written[0]).unwrap(), partwise());
+    let taken = dir.path().join("hymn.musicxml");
+    assert_eq!(std::fs::read(taken).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let broken = write(&dir, "bad.mxl", b"PK\x03\x04truncated");
+    let (written, error) = crate::pdf_extract::tests::execute(extract_job(broken), false);
+    assert!(written.is_empty() && error.is_some());
+    let files = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(files, 4, "nothing half-written");
+}
+
 // --- Reading ---
 
 #[test]

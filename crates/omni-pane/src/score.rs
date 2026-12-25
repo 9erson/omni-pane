@@ -1,12 +1,14 @@
 //! Score tab (#668): a MusicXML file as engraved pages. `omni_core::score`
 //! reads the file, [`crate::score_engine`] lays it out, and this view shows
-//! the pages with the PDF viewer's layouts, zoom and keys. The file is never
-//! changed.
+//! the pages with the PDF viewer's layouts, zoom and keys. It never changes the
+//! file: editing is the workspace's (`score_source`), which gives the text of
+//! an open document to the same view (`live`).
 //!
 //! Measures are named by their index in [`Score::measures`] throughout;
 //! [`PageMap`] says where each one is on the pages.
 
 mod hud;
+mod live;
 mod pages;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -16,7 +18,7 @@ use crate::{
     commands::Command,
     file_watch,
     pdf::PageBitmapLru,
-    score_engine::{EngraveOptions, Engraver},
+    score_engine::{EngraveOptions, Engraver, Stop},
     tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture},
     viewer_commands::{ScoreCommand, ViewerCommand},
     viewer_shell::{
@@ -59,15 +61,17 @@ pub(crate) fn show_measure(measure: usize) -> Command {
 }
 
 /// A score read and laid out, or the reason it was not.
-struct Engraved {
+pub(crate) struct Engraved {
     score: Score,
     engraver: Result<Engraver, String>,
     /// Paper width and height in points.
     page_size: (f64, f64),
 }
 
-/// Read and engrave MusicXML text. Blocks for as long as the engraver takes.
-fn engrave_source(source: &str) -> Engraved {
+/// Read and engrave MusicXML text. Blocks for as long as the engraver takes,
+/// or until `stop`.
+pub(crate) fn engrave_source(source: &str, stop: &Stop) -> Engraved {
+    let source = source.trim_start_matches('\u{feff}');
     let reading = score::read(source);
     let paper = reading.score.page;
     let mut options = EngraveOptions {
@@ -78,7 +82,7 @@ fn engrave_source(source: &str) -> Engraved {
         options.staff_mm = staff;
     }
     let engraver = match &reading.engravable {
-        Some(text) => Engraver::new(score::tag_measures(text), options),
+        Some(text) => Engraver::new(score::tag_measures(text), options, stop),
         None => Err("There is no music in this score".into()),
     };
     let (width, height) = options.page_mm;
@@ -93,7 +97,9 @@ fn engrave_source(source: &str) -> Engraved {
 #[derive(Clone, Debug, PartialEq)]
 struct Problem {
     label: String,
-    /// Where the row jumps to.
+    /// One-based line in the source, for a problem the reader found.
+    line: Option<usize>,
+    /// Where the row jumps to in a score without editable source.
     measure: Option<usize>,
 }
 
@@ -104,6 +110,7 @@ fn problems(score: &Score, warnings: &[String]) -> Vec<Problem> {
         .iter()
         .map(|problem| Problem {
             label: problem_label(problem),
+            line: Some(problem.line),
             measure: problem.index,
         })
         .collect();
@@ -115,6 +122,7 @@ fn problems(score: &Score, warnings: &[String]) -> Vec<Problem> {
         if !known && seen.insert(text) && seen.len() <= MAX_ROWS {
             rows.push(Problem {
                 label: format!("Engraving: {text}"),
+                line: None,
                 measure: None,
             });
         }
@@ -139,6 +147,12 @@ enum GoTo {
 
 pub(crate) struct ScoreView {
     shell: ViewerShell,
+    /// The pages come from an open document's text, not from the file.
+    hosted: bool,
+    /// Why the pages are older than the text.
+    stale: Option<String>,
+    /// The place to return to once a draft has that many pages again.
+    resume: Option<live::Resume>,
     format: ScoreFormat,
     score: Option<Arc<Score>>,
     problems: Vec<Problem>,
@@ -198,6 +212,27 @@ impl ScoreView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::build(path, zoom, page, layout, run, window, cx);
+        this.reload(window, cx);
+        file_watch::poll_loop(
+            window,
+            cx,
+            |this| &this.shell.watch,
+            |this| &mut this.shell.watch,
+            Self::reload,
+        );
+        this
+    }
+
+    fn build(
+        path: PathBuf,
+        zoom: ZoomState,
+        page: u32,
+        layout: PdfLayoutMode,
+        run: Arc<dyn Fn(Command, &mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.on_release(|this, cx| {
             for image in this.rasters.clear() {
                 cx.drop_image(image, None);
@@ -211,8 +246,11 @@ impl ScoreView {
             }
         })
         .detach();
-        let mut this = Self {
+        Self {
             shell: ViewerShell::new(&path, run, cx),
+            hosted: false,
+            stale: None,
+            resume: None,
             format: ScoreFormat::MusicXml,
             score: None,
             problems: Vec::new(),
@@ -246,20 +284,15 @@ impl ScoreView {
             go_to: None,
             go_to_input,
             go_to_error: None,
-        };
-        this.reload(window, cx);
-        file_watch::poll_loop(
-            window,
-            cx,
-            |this| &this.shell.watch,
-            |this| &mut this.shell.watch,
-            Self::reload,
-        );
-        this
+        }
     }
 
     /// Read the file again. Pages on screen stay until new ones are ready.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The document notices changes on disk and settles conflicts.
+        if self.hosted {
+            return;
+        }
         self.shell.watch.bump();
         self.shell.load.error = None;
         let generation = self.shell.watch.generation();
@@ -268,7 +301,8 @@ impl ScoreView {
         let work = cx.background_executor().spawn(async move {
             let stamp = file_watch::Stamp::read(&path);
             let format = score::detect(&path).unwrap_or(ScoreFormat::MusicXml);
-            let engraved = score::source_of(&path).map(|source| engrave_source(&source));
+            let engraved =
+                score::source_of(&path).map(|source| engrave_source(&source, &Stop::default()));
             (stamp, format, engraved)
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -443,7 +477,10 @@ impl ScoreView {
 
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
         let (pages, problems) = (self.pages(), !self.problems.is_empty());
+        let (source, packed) = (self.has_source(), self.is_packed());
         ViewerMenuBuilder::registry(|command| match command {
+            Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => source,
+            Command::ExtractScore => packed,
             Command::Viewer(ViewerCommand::Score(ScoreCommand::ToggleProblems)) => problems,
             Command::Viewer(ViewerCommand::Score(
                 ScoreCommand::NextPage | ScoreCommand::PreviousPage | ScoreCommand::GoToPage,
@@ -598,6 +635,7 @@ impl Render for ScoreView {
                     .child(content)
                     .when(engraved, |area| area.children(self.render_hud(window, cx))),
             )
+            .children(self.render_stale(cx))
             .when(self.problems_open, |surface| {
                 surface.child(self.render_problems(cx))
             })
@@ -740,9 +778,10 @@ impl TabCapabilities for Entity<ScoreView> {
     }
     fn toolbar_state(
         &self,
-        _: &App,
+        cx: &App,
     ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        None
+        let kind = omni_core::tab_toolbar::ToolbarViewKind::Score;
+        self.read(cx).has_source().then_some((kind, false, false))
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.read(cx).focus_handle(cx))

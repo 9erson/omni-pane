@@ -203,6 +203,9 @@ mod save_flow;
 mod score;
 #[cfg_attr(not(test), allow(dead_code))]
 mod score_engine;
+mod score_source;
+#[cfg(test)]
+mod score_source_test;
 #[cfg(test)]
 mod score_test;
 mod settings_panel;
@@ -363,6 +366,8 @@ struct Workspace {
     settings: Settings,
     pending: Option<Task<()>>,
     previews: HashMap<Id, live_preview::Preview>,
+    /// The pages of tabs whose score is an editor document (#671).
+    scores: HashMap<Id, Entity<score::ScoreView>>,
     /// Open editor find bars by tab. Runtime-only.
     find_bars: HashMap<Id, editor_find::FindBar>,
     /// Skippable auto-inserted closers by editor tab (#507).

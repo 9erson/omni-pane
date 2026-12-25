@@ -11,7 +11,9 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-pub use file::{MAX_SOURCE_BYTES, ScoreFormat, detect, source_of};
+pub use file::{
+    MAX_SOURCE_BYTES, ScoreFormat, detect, extract_job, has_source_name, is_source, source_of,
+};
 pub use pages::{MeasureBox, PageMap, measure_boxes, tag_measures};
 pub use read::{MAX_DIAGNOSTICS, Reading, read};
 

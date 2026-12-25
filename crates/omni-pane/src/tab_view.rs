@@ -401,6 +401,20 @@ pub(super) fn browser_opener(
     })
 }
 
+/// The footer a view derives from its own summary.
+pub(super) fn viewer_footer(
+    view: &dyn TabCapabilities,
+    path: Option<&std::path::Path>,
+    cx: &App,
+) -> omni_core::tab_footer::TabFooterInfo {
+    let summary = view.summary(path, cx);
+    let mut info = TabFooterInfo::from_summary(&summary);
+    if let Some(message) = view.footer_detail(&summary, &mut info, cx) {
+        info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
+    }
+    info
+}
+
 fn observe_changed<T: 'static>(view: &Entity<T>, cx: &mut Context<Workspace>) {
     cx.observe(view, |this, _, cx| this.changed(cx)).detach();
 }
@@ -852,13 +866,7 @@ impl TabView {
             return info;
         }
 
-        let summary = self.summary(path, cx);
-        let mut info = TabFooterInfo::from_summary(&summary);
-        let error = self.capabilities().footer_detail(&summary, &mut info, cx);
-        if let Some(message) = error {
-            info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
-        }
-        info
+        viewer_footer(self.capabilities(), path, cx)
     }
 
     // --- Minimal typed accessors for callers that legitimately need the entity ---
@@ -929,6 +937,9 @@ impl TabView {
             ToolbarAction::HtmlEdit => Command::EditHtmlSource,
             ToolbarAction::HtmlSplit => Command::SplitHtml,
             ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
+            ToolbarAction::ScorePreview => Command::PreviewScore,
+            ToolbarAction::ScoreEdit => Command::EditScoreSource,
+            ToolbarAction::ScoreSplit => Command::SplitScore,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }

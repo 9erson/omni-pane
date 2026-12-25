@@ -17,7 +17,7 @@ use crate::tab_view::TabView;
 use crate::viewer_commands::{ScoreCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
-const SCORE: &str = r#"<score-partwise version="4.0">
+pub(crate) const SCORE: &str = r#"<score-partwise version="4.0">
 <work><work-title>Evening Hymn</work-title></work>
 <identification><creator type="composer">A. Composer</creator></identification>
 <part-list><score-part id="P1"><part-name>Soprano</part-name></score-part></part-list>
@@ -28,7 +28,7 @@ const SCORE: &str = r#"<score-partwise version="4.0">
 <note><pitch><step>H</step><octave>4</octave></pitch><duration>4</duration></note></measure></part>
 </score-partwise>"#;
 
-fn packed() -> Vec<u8> {
+pub(crate) fn packed() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     zip.start_file("score.xml", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -36,18 +36,18 @@ fn packed() -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
-struct Harness {
-    window: gpui::WindowHandle<Root>,
-    workspace: Entity<Workspace>,
-    path: PathBuf,
+pub(crate) struct Harness {
+    pub(crate) window: gpui::WindowHandle<Root>,
+    pub(crate) workspace: Entity<Workspace>,
+    pub(crate) path: PathBuf,
     _dir: tempfile::TempDir,
 }
 
-fn open(cx: &mut TestAppContext, name: &str, bytes: &[u8]) -> Harness {
+pub(crate) fn open(cx: &mut TestAppContext, name: &str, bytes: &[u8]) -> Harness {
     open_with(cx, name, bytes, |_| omni_core::Session::default(), true)
 }
 
-fn open_with(
+pub(crate) fn open_with(
     cx: &mut TestAppContext,
     name: &str,
     bytes: &[u8],
@@ -80,7 +80,7 @@ fn open_with(
     }
 }
 
-fn engine() -> bool {
+pub(crate) fn engine() -> bool {
     let found = omni_core::engraving_assets::installed().is_some();
     if !found {
         eprintln!("skipped: run scripts/fetch-verovio.sh");
@@ -199,7 +199,7 @@ fn a_session_that_listed_a_packed_score_reopens_it_as_music(cx: &mut TestAppCont
 
 /// A four-voice hymn of four pages of ten measures, broken by the file, with
 /// marks in measures 11 and 25 and a bad note in the bass of measure 30.
-fn hymn() -> String {
+pub(crate) fn hymn() -> String {
     const PARTS: [&str; 4] = ["Soprano", "Alto", "Tenor", "Bass"];
     let list: String = (0..4)
         .map(|p| {
@@ -243,27 +243,26 @@ fn hymn() -> String {
     )
 }
 
-fn score_command(command: ScoreCommand) -> Command {
+pub(crate) fn score_command(command: ScoreCommand) -> Command {
     Command::Viewer(ViewerCommand::Score(command))
 }
 
 impl Harness {
-    fn view(&self, cx: &mut TestAppContext) -> Entity<crate::score::ScoreView> {
+    pub(crate) fn view(&self, cx: &mut TestAppContext) -> Entity<crate::score::ScoreView> {
         cx.update(|cx| {
             let ws = self.workspace.read(cx);
-            match &ws.views[&ws.state.current()] {
-                TabView::Score(view) => view.clone(),
-                _ => panic!("not a Score tab"),
-            }
+            ws.score_view(ws.state.current())
+                .expect("no pages shown")
+                .clone()
         })
     }
 
-    fn state(&self, cx: &mut TestAppContext) -> Shown {
+    pub(crate) fn state(&self, cx: &mut TestAppContext) -> Shown {
         let view = self.view(cx);
         cx.update(|cx| view.read(cx).shown_for_test())
     }
 
-    fn run(&self, cx: &mut TestAppContext, command: Command) {
+    pub(crate) fn run(&self, cx: &mut TestAppContext, command: Command) {
         self.window
             .update(cx, |_, window, cx| {
                 self.workspace
@@ -273,12 +272,12 @@ impl Harness {
         cx.run_until_parked();
     }
 
-    fn score(&self, cx: &mut TestAppContext, command: ScoreCommand) -> Shown {
+    pub(crate) fn score(&self, cx: &mut TestAppContext, command: ScoreCommand) -> Shown {
         self.run(cx, score_command(command));
         self.state(cx)
     }
 
-    fn keys(&self, cx: &mut TestAppContext, keys: &str) -> Shown {
+    pub(crate) fn keys(&self, cx: &mut TestAppContext, keys: &str) -> Shown {
         for key in keys.split(' ') {
             self.window
                 .update(cx, |_, window, cx| {
@@ -290,7 +289,7 @@ impl Harness {
         self.state(cx)
     }
 
-    fn focus(&self, cx: &mut TestAppContext) {
+    pub(crate) fn focus(&self, cx: &mut TestAppContext) {
         let view = self.view(cx);
         self.window
             .update(cx, |_, window, cx| {

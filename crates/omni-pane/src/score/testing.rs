@@ -15,6 +15,7 @@ pub(crate) struct Shown {
     pub(crate) indexed: bool,
     pub(crate) problems_open: bool,
     pub(crate) go_to_error: Option<String>,
+    pub(crate) stale: bool,
 }
 
 impl ScoreView {
@@ -33,6 +34,7 @@ impl ScoreView {
             indexed: self.pages() > 0 && self.map.is_complete(),
             problems_open: self.problems_open,
             go_to_error: self.go_to_error.clone(),
+            stale: self.stale.is_some(),
         }
     }
 
@@ -40,6 +42,12 @@ impl ScoreView {
     pub(crate) fn problems_for_test(&self) -> Vec<(String, Option<usize>)> {
         let rows = self.problems.iter();
         rows.map(|p| (p.label.clone(), p.measure)).collect()
+    }
+
+    /// What a click on each row of the problem list runs.
+    pub(crate) fn problem_targets_for_test(&self) -> Vec<Option<Command>> {
+        let rows = self.problems.iter();
+        rows.map(|p| self.problem_target(p)).collect()
     }
 
     pub(crate) fn menu_for_test(&self) -> Vec<ViewerMenuEntry> {

@@ -2,8 +2,9 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use crate::pager::archive::is_zip;
 
 /// Largest MusicXML document read, unpacked.
@@ -52,12 +53,53 @@ pub fn detect(path: &Path) -> Option<ScoreFormat> {
         let packed = ext != "xml" && packed_head(path).is_some_and(|h| is_score(&h));
         return packed.then_some(ScoreFormat::Mxl);
     }
-    let text = decode(&head);
-    let score = match root_name(&text) {
+    is_score_text(&ext, &decode(&head)).then_some(ScoreFormat::MusicXml)
+}
+
+fn is_score_text(ext: &str, text: &str) -> bool {
+    match root_name(text) {
         Some(root) => is_score_root(root),
         None => ext == "musicxml" && !text.trim().is_empty() && !text.contains('\0'),
-    };
-    score.then_some(ScoreFormat::MusicXml)
+    }
+}
+
+/// Whether files of this name can hold MusicXML as plain text, which the
+/// editor can change. An `.mxl` package never does.
+pub fn has_source_name(path: &Path) -> bool {
+    source_extension(path).is_some()
+}
+
+fn source_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(ext.as_str(), "musicxml" | "xml").then_some(ext)
+}
+
+/// [`detect`] for text in memory, such as an unsaved draft of `path`. Cheap
+/// enough to ask on every frame.
+pub fn is_source(path: &Path, text: &str) -> bool {
+    let head = &text[..text.floor_char_boundary(text.len().min(HEAD_BYTES as usize))];
+    source_extension(path).is_some_and(|ext| is_score_text(&ext, head))
+}
+
+/// Write the score inside a package as `<name>.musicxml` beside it, numbered
+/// when that name is taken. The package stays as it is.
+pub fn extract_job(package: PathBuf) -> Job {
+    Job::new(
+        JobKind::ArchiveExtract,
+        ConcurrencyClass::CpuBounded,
+        "Extract to .musicxml",
+        vec![package],
+        |ctx, package| {
+            let text = source_of(package)?;
+            ctx.check()?;
+            let wanted = package.with_extension("musicxml");
+            let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+            let staged = stage.file("score.musicxml");
+            std::fs::write(&staged, text).map_err(|e| e.to_string())?;
+            ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+            Ok(())
+        },
+    )
 }
 
 fn is_score_root(name: &str) -> bool {

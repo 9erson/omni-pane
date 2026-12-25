@@ -75,10 +75,13 @@ fn dispatch_gesture(
     if !w.is_window_active() {
         return;
     }
-    let Some(cmd) = this
-        .active_view()
-        .and_then(|view| view.zoom_command(gesture))
-    else {
+    let cmd = match this.score_view(this.state.current()) {
+        Some(pages) => crate::tab_capabilities::ViewerVerbs::zoom_command(pages, gesture),
+        None => this
+            .active_view()
+            .and_then(|view| view.zoom_command(gesture)),
+    };
+    let Some(cmd) = cmd else {
         return;
     };
     this.run(Command::Viewer(cmd), w, cx);

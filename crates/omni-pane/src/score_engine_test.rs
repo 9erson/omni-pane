@@ -263,10 +263,11 @@ fn unusable_input_is_an_error_not_a_crash() {
 /// Ends the engraving's worker with `signal` and waits until it is gone, or
 /// it could still answer.
 fn kill(engraving: &Engraving, signal: c_int) {
-    let mut worker = engraving.worker.lock().unwrap();
+    let worker = engraving.worker.lock().unwrap();
+    let mut child = worker.child.lock().unwrap();
     // SAFETY: signals the child the calling test just started.
-    unsafe { libc::kill(worker.child.id() as i32, signal) };
-    worker.child.wait().unwrap();
+    unsafe { libc::kill(child.id() as i32, signal) };
+    child.wait().unwrap();
 }
 
 /// A dead worker is an error for its own score and nobody else's.
@@ -295,7 +296,7 @@ fn an_engraver_starts_over_when_its_worker_dies() {
     if !available() {
         return;
     }
-    let engraver = Engraver::new(score(""), EngraveOptions::default()).unwrap();
+    let engraver = Engraver::new(score(""), EngraveOptions::default(), &Stop::default()).unwrap();
     let kill = |signal| kill(&engraver.engraving.lock().unwrap().0, signal);
     let first = engraver.page_svg(0).unwrap();
     for _ in 1..MAX_RESTARTS {
@@ -352,10 +353,46 @@ fn dropping_an_engraving_stops_its_worker() {
         return;
     }
     let engraving = engrave(&score(""), &EngraveOptions::default()).unwrap();
-    let pid = engraving.worker.lock().unwrap().child.id() as i32;
+    let pid = engraving.worker.lock().unwrap().child.lock().unwrap().id() as i32;
     drop(engraving);
     // SAFETY: signal 0 only asks whether the process exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+/// A draft typed over must not keep an engraver busy, or wait for a hung one.
+#[test]
+fn an_abandoned_engraving_ends_at_once() {
+    if !available() {
+        return;
+    }
+    let guard = StopOnDrop::default();
+    let stop = guard.token();
+    let work = std::thread::spawn({
+        let stop = stop.clone();
+        move || Engraver::new(score(""), EngraveOptions::default(), &stop).map(drop)
+    });
+    let pid = loop {
+        if let Some(child) = &lock(&stop.0).child {
+            let pid = lock(child).id() as i32;
+            // Hung, as the engine is on some damaged scores.
+            // SAFETY: signals the child this test just started.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+            break pid;
+        }
+        std::thread::yield_now();
+    };
+    drop(guard);
+    assert_eq!(work.join().unwrap(), Err(ENGINE_FAILED.into()));
+    // SAFETY: signal 0 only asks whether the process exists.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    // Stopped before it began: no worker is left behind either.
+    assert!(Engraver::new(score(""), EngraveOptions::default(), &stop).is_err());
+
+    // One that is kept outlives its guard.
+    let guard = StopOnDrop::default();
+    let kept = Engraver::new(score(""), EngraveOptions::default(), &guard.token()).unwrap();
+    guard.keep();
+    assert!(kept.page_svg(0).is_ok());
 }
 
 #[test]

@@ -55,17 +55,17 @@ impl ScoreView {
         }
     }
 
-    fn scroll_position(&self) -> (f64, f64) {
+    pub(super) fn scroll_position(&self) -> (f64, f64) {
         let offset = self.scroll.0.borrow().base_handle.offset();
         (-px_f64(offset.x), -px_f64(offset.y))
     }
 
-    fn scroll_to(&self, (x, y): (f64, f64)) {
+    pub(super) fn scroll_to(&self, (x, y): (f64, f64)) {
         let handle = self.scroll.0.borrow().base_handle.clone();
         handle.set_offset(point(px(-x as f32), px(-y as f32)));
     }
 
-    fn is_laid_out(&self) -> bool {
+    pub(super) fn is_laid_out(&self) -> bool {
         self.pages() > 0 && px_f64(self.viewport.size.width) > 1.
     }
 

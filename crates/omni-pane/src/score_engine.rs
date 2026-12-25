@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shown when the library is absent or does not load.
 pub(crate) const ENGINE_MISSING: &str = "The score engraving engine is not available";
@@ -124,6 +124,48 @@ enum Reply {
     Failed(String),
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Ends an engraving nobody waits for any more: a draft that was typed over
+/// may take the engine seconds, or hang it. Dropping this stops the worker
+/// unless [`StopOnDrop::keep`] came first.
+#[derive(Default)]
+pub(crate) struct StopOnDrop(Stop);
+
+/// The engraver's side of a [`StopOnDrop`].
+#[derive(Clone, Default)]
+pub(crate) struct Stop(Arc<Mutex<StopState>>);
+
+#[derive(Default)]
+struct StopState {
+    stopped: bool,
+    child: Option<Arc<Mutex<Child>>>,
+}
+
+impl StopOnDrop {
+    pub(crate) fn token(&self) -> Stop {
+        self.0.clone()
+    }
+
+    /// The engraving is wanted: its worker now lives as long as it does.
+    pub(crate) fn keep(self) {
+        lock(&self.0.0).child = None;
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.0);
+        state.stopped = true;
+        if let Some(child) = state.child.take() {
+            // The engraver reads the end of the output and reaps the worker.
+            let _ = lock(&child).kill();
+        }
+    }
+}
+
 /// A laid-out score. Drop it to stop its worker.
 pub(crate) struct Engraving {
     worker: Mutex<Worker>,
@@ -134,11 +176,19 @@ pub(crate) struct Engraving {
 /// Lay out `musicxml`, which must be a well-formed `score-partwise` document:
 /// see `omni_core::score::read`.
 pub(crate) fn engrave(musicxml: &str, options: &EngraveOptions) -> Result<Engraving, String> {
+    engrave_until(&Stop::default(), musicxml, options)
+}
+
+fn engrave_until(
+    stop: &Stop,
+    musicxml: &str,
+    options: &EngraveOptions,
+) -> Result<Engraving, String> {
     // Verovio makes a blank page out of nothing.
     if !musicxml.contains("<measure") {
         return Err("There is no music in this score".into());
     }
-    let mut worker = Worker::start()?;
+    let mut worker = Worker::start(stop)?;
     let request = Request::Load {
         options: options.json(musicxml),
         source: musicxml.to_owned(),
@@ -201,9 +251,13 @@ pub(crate) struct Engraver {
 }
 
 impl Engraver {
-    /// As [`engrave`].
-    pub(crate) fn new(source: String, options: EngraveOptions) -> Result<Self, String> {
-        let engraving = engrave(&source, &options)?;
+    /// As [`engrave`], failing early once `stop` says so.
+    pub(crate) fn new(
+        source: String,
+        options: EngraveOptions,
+        stop: &Stop,
+    ) -> Result<Self, String> {
+        let engraving = engrave_until(stop, &source, &options)?;
         Ok(Self {
             pages: engraving.page_count(),
             warnings: engraving.warnings().to_vec(),
@@ -266,13 +320,13 @@ fn without_tooltips(svg: String) -> String {
 }
 
 struct Worker {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Worker {
-    fn start() -> Result<Self, String> {
+    fn start(stop: &Stop) -> Result<Self, String> {
         if engraving_assets::installed().is_none() {
             return Err(ENGINE_MISSING.into());
         }
@@ -297,11 +351,19 @@ impl Worker {
             .spawn()
             .map_err(|e| e.to_string())?;
         let (input, output) = child.stdin.take().zip(child.stdout.take()).unwrap();
+        let child = Arc::new(Mutex::new(child));
         let mut worker = Self {
-            child,
+            child: child.clone(),
             input,
             output: BufReader::new(output),
         };
+        {
+            let mut state = lock(&stop.0);
+            if state.stopped {
+                return Err(ENGINE_FAILED.into());
+            }
+            state.child = Some(child);
+        }
         while worker.line()?.trim_end() != READY {}
         Ok(worker)
     }
@@ -321,9 +383,9 @@ impl Worker {
             Ok(read) if read > 0 => Ok(line),
             _ => {
                 // The output only ends when the worker does.
-                let _ = self.child.kill();
-                let timeout = self
-                    .child
+                let mut child = lock(&self.child);
+                let _ = child.kill();
+                let timeout = child
                     .wait()
                     .is_ok_and(|status| status.code() == Some(EXIT_TIMEOUT));
                 Err(if timeout {
@@ -339,8 +401,9 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 

@@ -100,12 +100,26 @@ impl ScoreView {
     }
 
     fn runs(&self, to: ScoreCommand) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        self.runs_command(command(to))
+    }
+
+    fn runs_command(&self, to: Command) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let run = self.shell.workspace_run.clone();
         move |_, window, cx| {
             if let Some(run) = &run {
-                run(command(to), window, cx);
+                run(to, window, cx);
             }
         }
+    }
+
+    /// Where a row of the problem list leads: the line to correct, or the
+    /// measure on the page when the text cannot be edited here.
+    pub(super) fn problem_target(&self, problem: &Problem) -> Option<Command> {
+        if self.has_source() {
+            return problem.line.map(Command::ShowScoreSource);
+        }
+        let measure = problem.measure.filter(|_| self.engraver.is_some())?;
+        Some(command(ScoreCommand::ShowMeasure(measure)))
     }
 
     pub(super) fn render_hud(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -227,18 +241,17 @@ impl ScoreView {
     pub(super) fn render_problems(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, hover) = (theme.muted_foreground, theme.muted);
-        let jumps = self.engraver.is_some();
         let rows = self.problems.iter().enumerate().map(|(index, problem)| {
             let row = div()
                 .id(("score-problem", index))
                 .px_3()
                 .py_0p5()
                 .child(problem.label.clone());
-            match problem.measure.filter(|_| jumps) {
-                Some(measure) => row
+            match self.problem_target(problem) {
+                Some(target) => row
                     .cursor_pointer()
                     .hover(move |row| row.bg(hover))
-                    .on_click(self.runs(ScoreCommand::ShowMeasure(measure))),
+                    .on_click(self.runs_command(target)),
                 None => row,
             }
         });

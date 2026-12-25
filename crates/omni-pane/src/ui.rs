@@ -2,6 +2,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use super::commands::Command;
+use super::tab_capabilities::TabCapabilities;
 use super::{Workspace, commands, drag};
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -719,10 +720,23 @@ impl Workspace {
             let info = self
                 .previews
                 .get(&pane.active)
-                .and_then(|p| p.footer(self.dirty(pane.active, cx)))
-                .unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx));
-            let action = view
-                .capabilities()
+                .and_then(|p| p.footer(self.dirty(pane.active, cx)));
+            // A score document's pages carry their own footer, and in Split
+            // their problem button beside the editor's.
+            let pages = self.score_view(pane.active).cloned();
+            let pages = pages.as_ref().map(|p| p as &dyn TabCapabilities);
+            let info = match pages.filter(|_| self.preview_only(pane.active)) {
+                Some(pages) => {
+                    let mut info = crate::tab_view::viewer_footer(pages, active_path, cx);
+                    if self.dirty(pane.active, cx) {
+                        info.prepend("Draft");
+                    }
+                    info
+                }
+                None => info.unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx)),
+            };
+            let action = pages
+                .unwrap_or_else(|| view.capabilities())
                 .footer_action(cx)
                 .map(|(label, command)| {
                     let run = crate::tab_view::command_callback(cx.weak_entity(), pane.active);
@@ -1013,6 +1027,7 @@ impl Render for Workspace {
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
+        self.sync_score_views(w, cx);
         // #658: Mounted Volumes follows the system only while the sidebar shows.
         let explorer_visible = self.state.explorer();
         self.explorer.update(cx, |files, cx| {
@@ -1076,10 +1091,11 @@ impl Render for Workspace {
             if let Some(tab) = self.state.tab(current) {
                 match &tab.resource {
                     Resource::Editor(id)
-                        if self
-                            .views
-                            .get(&current)
-                            .is_some_and(|v| v.as_editor().is_some()) =>
+                        if self.score_view(current).is_none()
+                            && self
+                                .views
+                                .get(&current)
+                                .is_some_and(|v| v.as_editor().is_some()) =>
                     {
                         if let Some(buffer) = self.buffers.get(*id) {
                             let language = self.editor_language(*id);
@@ -1100,9 +1116,7 @@ impl Render for Workspace {
                                 outline_doc_target = Some(current);
                             }
                         }
-                        if let Some(crate::tab_view::TabView::Score(score)) =
-                            self.views.get(&current)
-                        {
+                        if let Some(score) = self.score_view(current) {
                             outline_data = score.read(cx).inspector_outline();
                         }
                     }
@@ -1147,6 +1161,12 @@ impl Render for Workspace {
                     media = view.inspector_media(w, cx);
                     if let Some(preview) = self.previews.get(&current) {
                         metadata.extend(preview.metadata());
+                    }
+                    if view.as_editor().is_some()
+                        && let Some(pages) = self.score_view(current).cloned()
+                    {
+                        metadata.extend(pages.inspector_metadata(cx));
+                        media = pages.inspector_media(w, cx);
                     }
                     if let Some(files) = view.as_directory() {
                         let files = files.read(cx);
@@ -2343,6 +2363,13 @@ impl Workspace {
                     // editors stay chrome-free (issue #340).
                     let html_source =
                         is_editor && path.is_some_and(|p| omni_core::viewer::is_html_path(p));
+                    if let Some((preview, split)) = self.score_mode(tab) {
+                        let dirty = self.dirty(tab, cx);
+                        return Some(
+                            build_tab_toolbar(ToolbarViewKind::Score, dirty || !preview, dirty)
+                                .view_mode(preview, split),
+                        );
+                    }
                     if is_editor && !markdown_source && !html_source {
                         if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
                             path.map(|p| p.as_path()),

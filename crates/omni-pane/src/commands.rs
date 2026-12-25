@@ -352,6 +352,14 @@ pub(super) enum Command {
     HtmlEntityDecode,
     EditHtmlSource,
     SplitHtml,
+    PreviewScore,
+    EditScoreSource,
+    SplitScore,
+    /// Go to a one-based line of the active score's MusicXML. No palette
+    /// row; the problem list dispatches it.
+    ShowScoreSource(usize),
+    /// Unpack the active `.mxl` beside itself.
+    ExtractScore,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -2134,6 +2142,11 @@ impl Workspace {
             | Command::SplitHtml
             | Command::EditJsonSource
             | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
+            Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => {
+                self.switch_score(cmd, w, cx)
+            }
+            Command::ShowScoreSource(line) => self.show_score_source(line, w, cx),
+            Command::ExtractScore => self.extract_score(cx),
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
@@ -2821,7 +2834,10 @@ impl Workspace {
                     None,
                     None,
                     None,
-                    false,
+                    crate::command_registry::FilesGate {
+                        score: self.score_gate(current, cx),
+                        ..Default::default()
+                    },
                     &[],
                     &Command::Viewer(viewer_command),
                 ) {
@@ -2956,6 +2972,20 @@ impl Workspace {
                     .detach();
                     return;
                 }
+                if matches!(
+                    viewer_command,
+                    crate::viewer_commands::ViewerCommand::Score(_)
+                ) {
+                    if let Some(view) = self.score_view(current).cloned() {
+                        crate::tab_capabilities::ViewerVerbs::dispatch(
+                            &view,
+                            viewer_command,
+                            w,
+                            cx,
+                        );
+                    }
+                    return;
+                }
                 if let Some(view) = self.views.get(&current) {
                     view.dispatch_viewer_command(viewer_command, w, cx);
                 }
@@ -3061,6 +3091,18 @@ impl Workspace {
         let mut touched = false;
         let ids: Vec<_> = self.state.tabs().keys().copied().collect();
         for id in ids {
+            if let Some(view) = self.score_view(id).cloned() {
+                use crate::viewer_commands::ScoreCommand;
+                let command = match kind {
+                    ZoomAll::In => ScoreCommand::ZoomIn,
+                    ZoomAll::Out => ScoreCommand::ZoomOut,
+                    ZoomAll::Fit => ScoreCommand::ZoomFit,
+                    ZoomAll::Actual => ScoreCommand::ZoomActual,
+                };
+                view.update(cx, |view, cx| view.apply(command, w, cx));
+                touched = true;
+                continue;
+            }
             let Some(tab) = self.state.tab(id) else {
                 continue;
             };
@@ -3098,22 +3140,7 @@ impl Workspace {
                         _ => self.stored_media_zoom(id, kind, cx),
                     }
                 }
-                (omni_core::MediaState::Score { .. }, _) => {
-                    use crate::viewer_commands::ScoreCommand;
-                    let command = match kind {
-                        ZoomAll::In => ScoreCommand::ZoomIn,
-                        ZoomAll::Out => ScoreCommand::ZoomOut,
-                        ZoomAll::Fit => ScoreCommand::ZoomFit,
-                        ZoomAll::Actual => ScoreCommand::ZoomActual,
-                    };
-                    match self.views.get(&id) {
-                        Some(crate::tab_view::TabView::Score(view)) => {
-                            view.update(cx, |view, cx| view.apply(command, w, cx));
-                            true
-                        }
-                        _ => self.stored_media_zoom(id, kind, cx),
-                    }
-                }
+                (omni_core::MediaState::Score { .. }, _) => self.stored_media_zoom(id, kind, cx),
                 (omni_core::MediaState::Sheet { .. } | omni_core::MediaState::Doc { .. }, kind) => {
                     // These viewers have no fit mode: Fit lands on the
                     // resting 100%, same as Actual.
@@ -3710,6 +3737,7 @@ impl Workspace {
             archive_listing: self.archive_listing_active(cx).is_some(),
             selection: explorer_selection,
             surface: self.files_surface(w, cx).is_some(),
+            score: self.score_gate(current, cx),
         };
         let paged = self.views.get(&current).is_some_and(|v| v.is_large());
         let md_toolbar = self.markdown_toolbar_state(current);

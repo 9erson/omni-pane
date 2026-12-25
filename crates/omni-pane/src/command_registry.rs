@@ -125,6 +125,10 @@ pub(crate) enum CommandScope {
     /// HTML mode and source verbs: editor documents whose path-derived
     /// language is HTML.
     HtmlEditor,
+    /// Preview, Edit and Split of a score whose MusicXML is plain text.
+    ScoreSource,
+    /// A score inside an `.mxl` package.
+    PackedScore,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
     /// Creation and Paste verbs (#494): a Files surface is present (visible
@@ -172,12 +176,13 @@ pub(crate) enum CommandScope {
     Speakable,
 }
 
-/// What the Files surfaces offer the applicability gate.
+/// What the Files surfaces and score documents offer the applicability gate.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct FilesGate {
     pub(crate) archive_listing: bool,
     pub(crate) selection: bool,
     pub(crate) surface: bool,
+    pub(crate) score: crate::score_source::ScoreGate,
 }
 
 /// A selection implies a surface to hold it.
@@ -187,6 +192,7 @@ impl From<bool> for FilesGate {
             selection,
             surface: selection,
             archive_listing: false,
+            score: Default::default(),
         }
     }
 }
@@ -2837,6 +2843,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::HtmlEditor,
     ),
     spec(
+        "Preview Score",
+        Command::PreviewScore,
+        CommandScope::ScoreSource,
+    ),
+    spec(
+        "Edit Score Source",
+        Command::EditScoreSource,
+        CommandScope::ScoreSource,
+    ),
+    spec(
+        "Split Score Source and Preview",
+        Command::SplitScore,
+        CommandScope::ScoreSource,
+    ),
+    export(
+        "Extract to .musicxml",
+        Command::ExtractScore,
+        CommandScope::PackedScore,
+    ),
+    spec(
         "Run Python Script",
         Command::RunPythonScript,
         CommandScope::PythonEditor,
@@ -4435,7 +4461,12 @@ pub(crate) fn scope_applies(
             }
             _ => false,
         },
-        CommandScope::Viewer(kind) => viewer.is_some_and(|(owner, _)| owner == kind),
+        CommandScope::ScoreSource => files.score.source,
+        CommandScope::PackedScore => files.score.packed,
+        CommandScope::Viewer(kind) => {
+            viewer.is_some_and(|(owner, _)| owner == kind)
+                || kind == ViewerKind::Score && files.score.hosted
+        }
         CommandScope::EditableDocument => viewer.is_some_and(|(kind, _)| kind == ViewerKind::Doc),
         // #464: speech rides the text-bearing surfaces — the omni-core
         // `speech_applies` model is the documented gate; this arm mirrors
@@ -5975,9 +6006,8 @@ mod palette_parity_tests {
     #[test]
     fn creation_and_paste_gate_on_a_files_surface() {
         let surface = FilesGate {
-            archive_listing: false,
-            selection: false,
             surface: true,
+            ..Default::default()
         };
         for (label, command) in [
             ("New File…", Command::NewFile),

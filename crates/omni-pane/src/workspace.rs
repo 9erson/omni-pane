@@ -79,7 +79,11 @@ impl Workspace {
                 .get(&self.state.current())
                 .and_then(|v| v.as_editor())
             && (input.focus_handle(cx).is_focused(w)
-                || (self.preview_only(self.state.current()) && self.focus.is_focused(w)))
+                || (self.preview_only(self.state.current())
+                    && (self.focus.is_focused(w)
+                        || self
+                            .score_pages_focus(self.state.current(), cx)
+                            .is_some_and(|pages| pages.is_focused(w)))))
         {
             cx.stop_propagation();
             self.editor_history(redo, w, cx);
@@ -398,6 +402,7 @@ impl Workspace {
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             previews: HashMap::new(),
+            scores: HashMap::new(),
             find_bars: HashMap::new(),
             auto_pairs: HashMap::new(),
             visible: vec![],
@@ -733,6 +738,16 @@ impl Workspace {
                     TabView::Browser(b)
                 }
             };
+            // A score document that was restored or reopened shows its pages.
+            if let Resource::Editor(doc) = self.state.tabs()[&id].resource
+                && view.as_editor().is_some()
+                && !self.previews.contains_key(&id)
+                && self
+                    .path(id)
+                    .is_some_and(|path| self.is_score_document(id, doc, path))
+            {
+                linked.push(id);
+            }
             self.views.insert(id, view);
         }
         if !linked.is_empty() {
@@ -749,6 +764,7 @@ impl Workspace {
             self.open_popovers.open_count(),
         );
         self.sync_html_surfaces(w, cx);
+        self.sync_score_views(w, cx);
         let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
@@ -945,6 +961,7 @@ impl Workspace {
                 .get(&self.state.current())
                 .filter(|_| !self.preview_only(self.state.current()))
                 .and_then(|v| v.focus_handle(cx))
+                .or_else(|| self.score_pages_focus(self.state.current(), cx))
                 .unwrap_or_else(|| self.focus.clone());
             w.focus(&handle);
         }
@@ -1076,6 +1093,7 @@ impl Workspace {
             self.readings.remove(&tab);
             self.views.remove(&tab);
             self.previews.remove(&tab);
+            self.scores.remove(&tab);
             self.auto_pairs.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
