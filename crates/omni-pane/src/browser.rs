@@ -1,4 +1,5 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::webview::WebView;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
     prelude::*,
@@ -7,7 +8,6 @@ use gpui_component::{
     Sizable,
     button::Button,
     input::{Input, InputEvent, InputState},
-    webview::WebView,
 };
 use objc2::rc::Retained;
 use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
@@ -173,7 +173,7 @@ impl Browser {
             });
         let built = builder.build_as_child(window);
         let (web, error) = match built {
-            Ok(web) => (Some(cx.new(|cx| WebView::new(web, window, cx))), None),
+            Ok(web) => (Some(cx.new(|cx| WebView::new(web, cx))), None),
             Err(err) => (None, Some(err.to_string())),
         };
         let mut this = Self {

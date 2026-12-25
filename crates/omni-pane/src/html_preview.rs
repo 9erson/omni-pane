@@ -11,8 +11,8 @@
 //! folders), so that draft renders without its local assets.
 
 use crate::Workspace;
+use crate::webview::WebView;
 use gpui::{AppContext, Context, Entity, Task, Window};
-use gpui_component::webview::WebView;
 use omni_core::{Id, Resource};
 use std::{cell::Cell, path::Path, rc::Rc};
 use url::Url;
@@ -179,7 +179,7 @@ impl HtmlSurface {
             .build_as_child(window)
             .map_err(|err| err.to_string())?;
         Ok(Self {
-            web: cx.new(|cx| WebView::new(web, window, cx)),
+            web: cx.new(|cx| WebView::new(web, cx)),
             applied: 0,
             granted: false,
             from_disk: false,

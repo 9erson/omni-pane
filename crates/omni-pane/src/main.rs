@@ -285,6 +285,7 @@ mod viewer_shell;
 mod viewer_tooltip_test;
 mod web_capture;
 mod web_pdf;
+mod webview;
 mod workspace;
 mod xlsx;
 
