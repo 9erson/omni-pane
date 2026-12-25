@@ -24,6 +24,7 @@ const BODIES: &[(&str, Body)] = &[
     ("web_pdf_job", crate::web_pdf::tests::job_publishes),
     ("web_pdf_epub", crate::web_pdf::tests::epub_book),
     ("images_pdf_pdfium", crate::images_pdf_test::reopened),
+    ("export_pdf_render", crate::export_pdf_test::rendered),
     ("website_job", crate::web_capture::tests::website_job),
     (
         "website_screenshots",

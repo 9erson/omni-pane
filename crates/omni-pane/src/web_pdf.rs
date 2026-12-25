@@ -67,6 +67,8 @@ pub(crate) struct Document {
     pub(crate) utf8: bool,
     /// The folder relative pictures and stylesheets may be read from.
     pub(crate) root: Option<PathBuf>,
+    /// A page the document chose for itself, over the job's.
+    pub(crate) setup: Option<PageSetup>,
 }
 
 /// What a job renders.
@@ -175,6 +177,7 @@ pub(crate) fn build_document(
             html: html.into_bytes(),
             utf8: true,
             root: None,
+            setup: None,
         });
     }
     let bytes = match draft {
@@ -204,6 +207,7 @@ pub(crate) fn build_document(
             .is_file()
             .then(|| path.parent().map(Path::to_path_buf))
             .flatten(),
+        setup: None,
     })
 }
 
@@ -303,7 +307,13 @@ async fn answer<F: Future>(
 ) {
     let started = MainThreadMarker::new()
         .ok_or_else(|| "WebKit needs the main thread".to_owned())
-        .and_then(|mtm| Render::open(request.page, setup, live, mtm));
+        .and_then(|mtm| {
+            let setup = match &request.page {
+                Page::Document(document) => document.setup.unwrap_or(setup),
+                _ => setup,
+            };
+            Render::open(request.page, setup, live, mtm)
+        });
     let result = match started {
         Err(reason) => Err(reason),
         Ok(mut render) => loop {

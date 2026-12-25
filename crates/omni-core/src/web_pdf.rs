@@ -208,6 +208,16 @@ th,td{border:1px solid #bbb;padding:3pt 6pt;text-align:left}\
 blockquote{margin-left:0;padding-left:10pt;border-left:3px solid #ccc;color:#555}\
 img{max-width:100%}";
 
+/// `pixels` as an inline PNG address for a print document.
+pub fn png_data_uri(pixels: &image::RgbaImage) -> Result<String, String> {
+    use base64::Engine as _;
+    let png = crate::media_transforms::encode_png(pixels.clone())?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ))
+}
+
 /// A self-contained offline document around trusted-markup `body`: the one
 /// template every generated export (Markdown, text, and later documents and
 /// spreadsheets) goes through.

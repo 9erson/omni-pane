@@ -1,4 +1,8 @@
 use super::name;
+mod print;
+#[cfg(test)]
+pub(crate) use print::print_document;
+
 use crate::docx_edit::{self, EditMode};
 use crate::docx_patch;
 use crate::file_watch::Revision;
@@ -87,7 +91,7 @@ impl Heading {
 }
 
 /// A styled run of text; `link` carries the external URL for hyperlink runs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Run {
     pub text: String,
     pub bold: bool,
@@ -103,7 +107,7 @@ pub(crate) struct Run {
     pub source: Source,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Paragraph {
     pub runs: Vec<Run>,
     pub heading: Option<Heading>,
@@ -214,7 +218,11 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
         DocCommand::Review(DocPanel::Outline) => true,
         // #645: text, Markdown, HTML and table CSV come from the shared model.
         DocCommand::Export(
-            DocExport::Text | DocExport::Markdown | DocExport::Html | DocExport::Csv,
+            DocExport::Pdf
+            | DocExport::Text
+            | DocExport::Markdown
+            | DocExport::Html
+            | DocExport::Csv,
         ) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
         // #405: the title level only appears where a format can store it
@@ -1930,6 +1938,7 @@ pub(crate) enum DocPanel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum DocExport {
+    Pdf,
     Text,
     Simplified,
     Markdown,
@@ -1953,6 +1962,7 @@ impl EditMode {
 impl DocExport {
     fn extension(self) -> &'static str {
         match self {
+            Self::Pdf => "pdf",
             Self::Text => "txt",
             Self::Simplified => "docx",
             Self::Markdown => "md",
@@ -2015,6 +2025,7 @@ impl DocExport {
     ) -> anyhow::Result<()> {
         let text = draft.unwrap_or(&doc.text);
         match self {
+            Self::Pdf => anyhow::bail!("PDF export renders through WebKit"),
             Self::Text => file.write_all(text.as_bytes())?,
             Self::Simplified => docx_edit::simplified_copy(file, text)?,
             Self::Csv => file.write_all(doc.csv().as_bytes())?,
@@ -3719,6 +3730,10 @@ impl DocxView {
     }
 
     fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
+        if format == DocExport::Pdf {
+            self.export_pdf(None, window, cx);
+            return;
+        }
         let (Some(doc), Some(revision)) = (self.doc.clone(), self.loaded) else {
             self.status("Wait for the document to load before exporting.", cx);
             return;

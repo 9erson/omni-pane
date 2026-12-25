@@ -43,11 +43,18 @@ const EXPORTS: &[(&str, &[FormatId], FormatId, &str)] = &[
         FormatId::Ods,
         "OpenDocument Spreadsheet",
     ),
+    ("sheet.pdf", TABLES, FormatId::Pdf, "Paginated table"),
     ("word.md", WORD, FormatId::Markdown, "Approximate Markdown"),
     ("word.html", WORD, FormatId::Html, "Approximate HTML"),
     ("word.txt", WORD, FormatId::PlainText, "Text only"),
     ("word.csv", WORD, FormatId::Csv, "Every table as CSV"),
     ("word.media", WORD, FormatId::Zip, "Embedded media as a ZIP"),
+    (
+        "word.pdf",
+        &[FormatId::Docx, FormatId::Odt, FormatId::Rtf],
+        FormatId::Pdf,
+        "Paginated PDF with selectable text",
+    ),
 ];
 
 const PDF: &[FormatId] = &[FormatId::Pdf];
@@ -94,6 +101,14 @@ pub(super) fn note(source: FormatId, target: FormatId) -> (&'static str, &'stati
             "Layout and images are omitted; scanned pages need Recognize Text first.",
         ),
         (FormatId::Pdf, _) => ("No searchable text", "Each page becomes a picture."),
+        (FormatId::Docx | FormatId::Odt | FormatId::Rtf, FormatId::Pdf) => (
+            "Supported content only",
+            "Page layout, headers, footers, footnotes and comments are excluded.",
+        ),
+        (_, FormatId::Pdf) => (
+            "Values only",
+            "Formulas, macros, formatting and charts are omitted.",
+        ),
         (FormatId::Docx, FormatId::Zip) => (
             "Original media files",
             "Includes unused or hidden media, which may carry private metadata.",

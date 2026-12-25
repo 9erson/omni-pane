@@ -36,6 +36,18 @@ impl Workspace {
             view.update(cx, |view, cx| view.export_pages(target, &range, window, cx));
             return;
         }
+        if target == FormatId::Pdf {
+            let view = self.views.get(&id);
+            let doc = view.and_then(|v| v.as_doc()).cloned();
+            let grid = view.and_then(|v| v.as_sheet()).cloned();
+            self.convert_sheet_cancel(window, cx);
+            if let Some(view) = doc {
+                view.update(cx, |view, cx| view.export_pdf(Some(wanted), window, cx));
+            } else if let Some(view) = grid {
+                view.update(cx, |view, cx| view.export_pdf(Some(wanted), cx));
+            }
+            return;
+        }
         // The active worksheet and its header row; other files use the first.
         let (sheet, header) = self
             .views

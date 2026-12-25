@@ -772,6 +772,13 @@ impl TabView {
     }
 
     /// The spreadsheet view, for #417 windowed tests and dispatch seams.
+    pub(super) fn as_doc(&self) -> Option<&Entity<DocxView>> {
+        match self {
+            Self::Doc(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_sheet(&self) -> Option<&Entity<crate::xlsx::SheetView>> {
         match self {
             Self::Sheet(view) => Some(view),

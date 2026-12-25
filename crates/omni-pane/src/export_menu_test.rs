@@ -132,7 +132,7 @@ fn export_rows_follow_the_active_tab(cx: &mut TestAppContext) {
 
     std::fs::write(dir.join("memo.rtf"), "{\\rtf1 Hello}").unwrap();
     open(&window, &workspace, dir.join("memo.rtf"), cx);
-    assert_eq!(export_labels(&window, &workspace, cx).len(), 4);
+    assert_eq!(export_labels(&window, &workspace, cx).len(), 5);
 }
 
 #[gpui::test]
@@ -366,6 +366,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export as EPUB…",
             "Extract Document Text…",
             "Save Simplified Copy of Word Document…",
+            "Export Document as PDF…",
             "Export Document as Markdown…",
             "Export Document as HTML…",
             "Export Document Tables as CSV…",
@@ -378,6 +379,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
         export_labels(&window, &workspace, cx),
         [
             "Extract Document Text…",
+            "Export Document as PDF…",
             "Export Document as Markdown…",
             "Export Document as HTML…",
             "Export Document Tables as CSV…",

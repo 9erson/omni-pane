@@ -1,6 +1,8 @@
 use super::{Command, name};
+mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use omni_core::table_pdf::Orientation;
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -726,6 +728,7 @@ enum Format {
     Html,
     Xlsx,
     Ods,
+    Pdf,
 }
 
 impl Format {
@@ -739,6 +742,7 @@ impl Format {
             Self::Html => "html",
             Self::Xlsx => "xlsx",
             Self::Ods => "ods",
+            Self::Pdf => "pdf",
         }
     }
 }
@@ -750,6 +754,10 @@ struct Export {
     nulls: bool,
     letters: bool,
     all_text: bool,
+    /// PDF only.
+    orientation: Orientation,
+    /// PDF only: wide tables continue on more pages instead of shrinking.
+    split_columns: bool,
 }
 
 struct ExportData<'a> {
@@ -871,8 +879,12 @@ impl ExportData<'_> {
         }
         let mut out = String::new();
         match options.format {
-            Format::Csv | Format::Tsv | Format::Xlsx | Format::Ods => {
-                let delimiter = if options.format == Format::Csv {
+            Format::Csv | Format::Tsv | Format::Xlsx | Format::Ods | Format::Pdf => {
+                anyhow::ensure!(
+                    preview || options.format != Format::Pdf,
+                    "PDF renders in WebKit"
+                );
+                let delimiter = if matches!(options.format, Format::Csv | Format::Pdf) {
                     ','
                 } else {
                     '\t'
@@ -1031,6 +1043,9 @@ impl SheetView {
     }
 
     fn export_copy(&mut self, cx: &mut Context<Self>) {
+        if self.export.format == Format::Pdf {
+            return self.write_pdf(None, cx);
+        }
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
@@ -3448,6 +3463,8 @@ enum SheetAction {
     Keys,
     Types,
     Export,
+    Orientation,
+    Fit,
 }
 
 fn visible_text(text: &str) -> String {
@@ -3690,12 +3707,21 @@ impl SheetView {
                     Format::Markdown => Format::Html,
                     Format::Html => Format::Xlsx,
                     Format::Xlsx => Format::Ods,
-                    Format::Ods => Format::Csv,
+                    Format::Ods => Format::Pdf,
+                    Format::Pdf => Format::Csv,
                 }
             }
             A::Nulls => self.export.nulls = !self.export.nulls,
             A::Keys => self.export.letters = !self.export.letters,
             A::Types => self.export.all_text = !self.export.all_text,
+            A::Orientation => {
+                self.export.orientation = match self.export.orientation {
+                    Orientation::Auto => Orientation::Portrait,
+                    Orientation::Portrait => Orientation::Landscape,
+                    Orientation::Landscape => Orientation::Auto,
+                }
+            }
+            A::Fit => self.export.split_columns = !self.export.split_columns,
             A::Export => {
                 if let Some(job_id) = self.shell.load.exporting {
                     crate::jobs::JobManager::global(cx)
@@ -4083,6 +4109,29 @@ impl SheetView {
                         .into(),
                         A::Types,
                     ));
+                }
+                if e.format == Format::Pdf {
+                    options = options
+                        .child(button(
+                            "sheet-pdf-orientation",
+                            match e.orientation {
+                                Orientation::Auto => "Auto orientation",
+                                Orientation::Portrait => "Portrait",
+                                Orientation::Landscape => "Landscape",
+                            }
+                            .into(),
+                            A::Orientation,
+                        ))
+                        .child(button(
+                            "sheet-pdf-fit",
+                            if e.split_columns {
+                                "Continue columns on more pages"
+                            } else {
+                                "Fit all columns on one page"
+                            }
+                            .into(),
+                            A::Fit,
+                        ));
                 }
                 surface = surface.child(options);
                 if let Some((rows, cols)) = self.export_bounds() {

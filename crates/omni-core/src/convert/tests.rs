@@ -537,10 +537,18 @@ fn viewer_exports_cover_saved_pdf_spreadsheet_and_word_files() {
         (
             "a.xlsx",
             Xlsx,
-            vec![Markdown, Json, JsonLines, Html, Csv, Tsv, Ods],
+            vec![Markdown, Json, JsonLines, Html, Csv, Tsv, Ods, Pdf],
         ),
-        ("a.csv", Csv, vec![Markdown, Json, JsonLines, Html, Xlsx]),
-        ("a.docx", Docx, vec![Markdown, Html, PlainText, Csv, Zip]),
+        (
+            "a.csv",
+            Csv,
+            vec![Markdown, Json, JsonLines, Html, Xlsx, Pdf],
+        ),
+        (
+            "a.docx",
+            Docx,
+            vec![Markdown, Html, PlainText, Csv, Zip, Pdf],
+        ),
     ] {
         let info = file(name);
         assert_eq!(info.format, format);

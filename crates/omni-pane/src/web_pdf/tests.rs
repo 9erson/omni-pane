@@ -23,14 +23,14 @@ fn finish(mut render: Render, setup: PageSetup) -> Vec<u8> {
     }
 }
 
-fn render(document: Document, setup: PageSetup, mtm: MainThreadMarker) -> Vec<u8> {
+pub(crate) fn render(document: Document, setup: PageSetup, mtm: MainThreadMarker) -> Vec<u8> {
     finish(Render::document(document, setup, mtm).unwrap(), setup)
 }
 
-struct Page {
-    width: f32,
-    height: f32,
-    text: String,
+pub(crate) struct Page {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) text: String,
     /// The leftmost and topmost ink of the text, from the page's left and top.
     left: f32,
     top: f32,
@@ -51,7 +51,7 @@ pub(crate) fn pdfium() -> Option<&'static Pdfium> {
 }
 
 /// `None` without the PDFium library, which `scripts/fetch-pdfium.sh` fetches.
-fn pages(pdf: &[u8]) -> Option<Vec<Page>> {
+pub(crate) fn pages(pdf: &[u8]) -> Option<Vec<Page>> {
     let pdfium = pdfium()?;
     let document = pdfium.load_pdf_from_byte_slice(pdf, None).unwrap();
     Some(

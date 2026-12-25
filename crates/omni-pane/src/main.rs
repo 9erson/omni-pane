@@ -74,6 +74,8 @@ mod epub_text_export_test;
 #[cfg(test)]
 mod export_menu_test;
 #[cfg(test)]
+mod export_pdf_test;
+#[cfg(test)]
 mod odt_dispatch_test;
 mod odt_edit;
 

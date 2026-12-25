@@ -138,6 +138,7 @@ pub mod tab_footer;
 pub mod tab_reveal;
 pub mod tab_title;
 pub mod tab_toolbar;
+pub mod table_pdf;
 pub mod thumbnail;
 pub mod tools;
 pub mod transforms;

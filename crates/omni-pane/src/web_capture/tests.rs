@@ -67,6 +67,7 @@ pub(crate) fn document_shots(mtm: MainThreadMarker) {
         html: PAGE.into(),
         utf8: true,
         root: None,
+        setup: None,
     };
     let shot = finish(Capture::document(document(), setup(Area::Viewport, 1), mtm).unwrap());
     assert_eq!(shot.dimensions(), (400, 300));
@@ -199,6 +200,7 @@ pub(crate) fn job_publishes(mtm: MainThreadMarker) {
                 html: PAGE.into(),
                 utf8: true,
                 root: None,
+                setup: None,
             })
         }));
         let (job, requests) = capture_job(

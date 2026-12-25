@@ -2113,6 +2113,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::DocxDocument,
     ),
     export(
+        "Export Document as PDF…",
+        doc(DocCommand::Export(crate::docx::DocExport::Pdf)),
+        CommandScope::Viewer(ViewerKind::Doc),
+    ),
+    export(
         "Export Document as Markdown…",
         doc(DocCommand::Export(crate::docx::DocExport::Markdown)),
         CommandScope::Viewer(ViewerKind::Doc),
