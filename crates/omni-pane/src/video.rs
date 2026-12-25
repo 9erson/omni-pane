@@ -413,8 +413,24 @@ impl TabCapabilities for gpui::Entity<VideoView> {
         None
     }
 
-    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
-        true
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        match command {
+            Command::Viewer(ViewerCommand::Video(VideoCommand::ClearTrim)) => {
+                self.read(cx).trim_markers() != (None, None)
+            }
+            _ => true,
+        }
+    }
+
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        match command {
+            Command::Viewer(ViewerCommand::Video(VideoCommand::ClearTrim))
+                if self.read(cx).trim_markers() == (None, None) =>
+            {
+                Some("No trim range set".into())
+            }
+            _ => None,
+        }
     }
 
     fn activity(&self, cx: &gpui::App) -> Activity {

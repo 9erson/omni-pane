@@ -29,6 +29,8 @@ use crate::Workspace;
 use crate::commands::{Answer, Command, CommandGate};
 
 pub(crate) mod audio;
+#[cfg(test)]
+mod audio_video_test;
 mod convert;
 #[cfg(test)]
 mod convert_test;

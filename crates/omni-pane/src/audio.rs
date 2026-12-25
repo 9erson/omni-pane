@@ -85,18 +85,12 @@ const AUDIO_OUTPUT_UNAVAILABLE: &str = "Audio output unavailable";
 // descriptor and dispatches each entry through the command-button helper.
 // Presentational only: no new commands, no registry/palette/shortcut change.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AudioMode {
-    Play,
-    Edit,
-}
+const FIXED_TIMELINE_REASON: &str = "Length locked (extra chunks or cues)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlGroupKind {
     Selection,
     Playback,
-    /// Edit-mode buffer verbs (#371) plus Export selection.
-    Editing,
     File,
 }
 
@@ -131,8 +125,6 @@ pub(crate) struct ControlGating {
     artwork: bool,
     exporting: bool,
     spectrum: bool,
-    /// Fixed-timeline lock hides Cut/Trim/Paste (#371).
-    fixed_timeline: bool,
 }
 
 impl ControlGating {
@@ -175,11 +167,6 @@ impl ControlGating {
         self.spectrum = on;
         self
     }
-
-    pub(crate) fn fixed_timeline(mut self, locked: bool) -> Self {
-        self.fixed_timeline = locked;
-        self
-    }
 }
 
 fn entry(
@@ -196,124 +183,73 @@ fn entry(
     }
 }
 
-/// Labeled control groups for one mode (#429). Play returns Selection,
-/// Playback and File; Edit returns the Editing verbs plus File. The
-/// play/pause transport pill belongs to no group — it stays its own surface.
-pub(crate) fn control_groups(mode: AudioMode, gating: ControlGating) -> Vec<ControlGroup> {
+/// Labeled control groups for Play mode (#429). Editing verbs live in the
+/// docked toolbar (#725), while Selection, Playback and File keep transport,
+/// loop, marker, spectrogram and WAV-copy controls at hand.
+pub(crate) fn control_groups(gating: ControlGating) -> Vec<ControlGroup> {
     let mut groups = Vec::new();
 
-    if mode == AudioMode::Play {
-        let loop_label = if gating.loop_active {
-            "Clear loop"
-        } else if gating.selection_active {
-            "Set B"
-        } else {
-            "Set A"
-        };
-        groups.push(ControlGroup {
-            kind: ControlGroupKind::Selection,
-            title: "Selection",
-            controls: vec![
-                entry("audio-loop", loop_label, AudioCommand::SetLoop, true),
-                entry(
-                    "audio-clear",
-                    "Clear selection",
-                    AudioCommand::ClearSelection,
-                    gating.selection_active,
-                ),
-                entry("audio-marker", "Add marker", AudioCommand::AddMarker, true),
-                entry(
-                    "audio-next-marker",
-                    "Next marker",
-                    AudioCommand::NextMarker,
-                    gating.markers,
-                ),
-                entry(
-                    "audio-chapter",
-                    "Loop chapter",
-                    AudioCommand::LoopChapter,
-                    gating.markers,
-                ),
-            ],
-        });
-        groups.push(ControlGroup {
-            kind: ControlGroupKind::Playback,
-            title: "Playback",
-            controls: vec![
-                entry(
-                    "audio-track",
-                    "Next stream",
-                    AudioCommand::NextTrack,
-                    gating.multi_stream,
-                ),
-                entry(
-                    "audio-solo",
-                    "Cycle solo",
-                    AudioCommand::NextChannel,
-                    gating.multi_channel,
-                ),
-                entry(
-                    "audio-spectrum",
-                    if gating.spectrum {
-                        "Waveform"
-                    } else {
-                        "Spectrogram"
-                    },
-                    AudioCommand::ToggleSpectrum,
-                    true,
-                ),
-            ],
-        });
+    let loop_label = if gating.loop_active {
+        "Clear loop"
+    } else if gating.selection_active {
+        "Set B"
     } else {
-        groups.push(ControlGroup {
-            kind: ControlGroupKind::Editing,
-            title: "Editing",
-            controls: vec![
-                entry(
-                    "audio-cut",
-                    "Cut",
-                    AudioCommand::Cut,
-                    !gating.fixed_timeline,
-                ),
-                entry("audio-copy", "Copy", AudioCommand::Copy, true),
-                entry(
-                    "audio-paste",
-                    "Paste",
-                    AudioCommand::Paste,
-                    !gating.fixed_timeline,
-                ),
-                entry(
-                    "audio-trim",
-                    "Trim",
-                    AudioCommand::Trim,
-                    !gating.fixed_timeline,
-                ),
-                entry(
-                    "audio-normalize",
-                    "Normalize",
-                    AudioCommand::Normalize,
-                    true,
-                ),
-                entry("fade-in", "Fade In", AudioCommand::FadeIn, true),
-                entry("fade-out", "Fade Out", AudioCommand::FadeOut, true),
-                entry("audio-undo", "Undo", AudioCommand::Undo, true),
-                entry("audio-redo", "Redo", AudioCommand::Redo, true),
-                entry(
-                    "audio-select-all",
-                    "Select All",
-                    AudioCommand::SelectAll,
-                    true,
-                ),
-                entry(
-                    "audio-clip",
-                    "Export selection to WAV",
-                    AudioCommand::ExportWav,
-                    true,
-                ),
-            ],
-        });
-    }
-
+        "Set A"
+    };
+    groups.push(ControlGroup {
+        kind: ControlGroupKind::Selection,
+        title: "Selection",
+        controls: vec![
+            entry("audio-loop", loop_label, AudioCommand::SetLoop, true),
+            entry(
+                "audio-clear",
+                "Clear selection",
+                AudioCommand::ClearSelection,
+                gating.selection_active,
+            ),
+            entry("audio-marker", "Add marker", AudioCommand::AddMarker, true),
+            entry(
+                "audio-next-marker",
+                "Next marker",
+                AudioCommand::NextMarker,
+                gating.markers,
+            ),
+            entry(
+                "audio-chapter",
+                "Loop chapter",
+                AudioCommand::LoopChapter,
+                gating.markers,
+            ),
+        ],
+    });
+    groups.push(ControlGroup {
+        kind: ControlGroupKind::Playback,
+        title: "Playback",
+        controls: vec![
+            entry(
+                "audio-track",
+                "Next stream",
+                AudioCommand::NextTrack,
+                gating.multi_stream,
+            ),
+            entry(
+                "audio-solo",
+                "Cycle solo",
+                AudioCommand::NextChannel,
+                gating.multi_channel,
+            ),
+            entry(
+                "audio-spectrum",
+                if gating.spectrum {
+                    "Waveform"
+                } else {
+                    "Spectrogram"
+                },
+                AudioCommand::ToggleSpectrum,
+                true,
+            ),
+        ],
+    });
     groups.push(ControlGroup {
         kind: ControlGroupKind::File,
         title: "File",
@@ -323,18 +259,6 @@ pub(crate) fn control_groups(mode: AudioMode, gating: ControlGating) -> Vec<Cont
                 "Edit a WAV Copy",
                 AudioCommand::EditWavCopy,
                 true,
-            ),
-            entry(
-                "audio-report",
-                "Copy details",
-                AudioCommand::CopyDetails,
-                true,
-            ),
-            entry(
-                "audio-cover",
-                "Export cover PNG",
-                AudioCommand::ExportArtwork,
-                gating.artwork,
             ),
             entry(
                 "audio-cancel",
@@ -1708,8 +1632,25 @@ impl AudioView {
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
     /// Whether the probed source can serve `command`: stream copies need AAC
     /// in the matching container and cover export needs a cover.
+    fn fixed_timeline_blocks(&self, command: AudioCommand) -> bool {
+        self.edit_buffer
+            .as_ref()
+            .is_some_and(AudioBuffer::fixed_timeline)
+            && matches!(
+                command,
+                AudioCommand::Cut
+                    | AudioCommand::Paste
+                    | AudioCommand::Trim
+                    | AudioCommand::FadeIn
+                    | AudioCommand::FadeOut
+            )
+    }
+
     pub(crate) fn offers(&self, command: crate::viewer_commands::AudioCommand) -> bool {
         use crate::viewer_commands::AudioCommand;
+        if self.fixed_timeline_blocks(command) {
+            return false;
+        }
         let aac_in = |format| self.meta.codec.as_deref() == Some("AAC") && self.format == format;
         match command {
             AudioCommand::ExtractAac => aac_in("M4A"),
@@ -1900,18 +1841,10 @@ impl AudioView {
             AudioCommand::SelectAll => ("Select All", None),
             _ => return,
         };
-        let fixed = self
-            .edit_buffer
-            .as_ref()
-            .is_some_and(AudioBuffer::fixed_timeline);
-        if fixed
-            && matches!(
-                cmd,
-                AudioCommand::Cut | AudioCommand::Trim | AudioCommand::Paste
-            )
-        {
+        if self.fixed_timeline_blocks(cmd) {
             self.edit_status = Some(format!(
-                "{label} unavailable · length locked (extra chunks or cues)"
+                "{label} unavailable · {}",
+                FIXED_TIMELINE_REASON.to_ascii_lowercase()
             ));
             cx.notify();
             return;
@@ -2333,18 +2266,6 @@ impl AudioView {
             })
     }
 
-    /// #632: opens the workspace tag and cover sheet for this file.
-    fn edit_metadata_button(&self) -> Button {
-        let run = self.shell.workspace_run.clone();
-        crate::ui::labeled_button("audio-tags", gpui_component::Size::Small)
-            .label("Edit Audio Metadata…")
-            .on_click(move |_, w, cx| {
-                if let Some(run) = &run {
-                    run(Command::EditAudioMetadata, w, cx);
-                }
-            })
-    }
-
     /// Live gating for the Play-mode descriptor — the same flags the flat
     /// rows read before the grouped regrouping (#429).
     fn play_gating(&self) -> ControlGating {
@@ -2357,15 +2278,6 @@ impl AudioView {
             .artwork(self.meta.artwork)
             .exporting(self.shell.load.exporting.is_some())
             .spectrum(self.spectrum)
-    }
-
-    /// Edit mode adds the fixed-timeline lock that hides Cut/Trim/Paste.
-    fn edit_gating(&self) -> ControlGating {
-        self.play_gating().fixed_timeline(
-            self.edit_buffer
-                .as_ref()
-                .is_some_and(AudioBuffer::fixed_timeline),
-        )
     }
 
     /// Labeled group rows laid out from the GPUI-free descriptor; each
@@ -2471,12 +2383,6 @@ impl AudioView {
             .edit_buffer
             .as_ref()
             .is_some_and(AudioBuffer::fixed_timeline);
-        // #371/#429: the toolbar rows are the registry's Edit verbs, laid out
-        // from the GPUI-free `control_groups()` descriptor — buttons,
-        // palette, shortcuts, Inspector and context menus dispatch one
-        // `AudioCommand` truth. Cancel export lives in the File group.
-        let controls =
-            self.render_control_groups(&control_groups(AudioMode::Edit, self.edit_gating()), cx);
         let lock_reason =
             "Length locked to preserve cues or extra chunks. Export a selection to change length.";
         div()
@@ -2488,7 +2394,6 @@ impl AudioView {
             .flex_col()
             .gap_3()
             .child(self.render_selection_bar(cx))
-            .child(controls)
             .when(fixed, |el| el.child(lock_reason))
             .child("[ pins start · ] pins end · Shift+Click extends · drag a handle to adjust")
             .child(self.render_analysis(cx))
@@ -3283,8 +3188,7 @@ impl AudioView {
         // #429: Selection / Playback / File rows laid out from the GPUI-free
         // `control_groups()` descriptor; the transport pill stays the
         // play/pause home and belongs to no group.
-        let controls =
-            self.render_control_groups(&control_groups(AudioMode::Play, self.play_gating()), cx);
+        let controls = self.render_control_groups(&control_groups(self.play_gating()), cx);
         let export_note = "Copies use the current stream or A/B range. Edit copies use 16-bit PCM. Audio exports omit original tags, cues and artwork. Lossless conversion cannot recover lost detail.";
         div()
             .id("audio-summary")
@@ -3310,7 +3214,6 @@ impl AudioView {
             .child(self.render_selection_bar(cx))
             .child(self.render_analysis(cx))
             .child(controls)
-            .child(div().child(self.edit_metadata_button()))
             .when_some(self.meta.edit_refusal.clone(), |el, reason| {
                 el.child(
                     div()
@@ -3538,6 +3441,15 @@ impl TabCapabilities for gpui::Entity<AudioView> {
         self.read(cx).offers_command(command)
     }
 
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        let Command::Viewer(ViewerCommand::Audio(command)) = command else {
+            return None;
+        };
+        self.read(cx)
+            .fixed_timeline_blocks(*command)
+            .then(|| FIXED_TIMELINE_REASON.to_owned())
+    }
+
     fn activity(&self, cx: &gpui::App) -> Activity {
         if self.read(cx).is_playing() {
             Activity::Playing
@@ -3599,9 +3511,14 @@ impl TabCapabilities for gpui::Entity<AudioView> {
     }
 
     fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        let editing = self.read(cx).is_editing();
+        let view = self.read(cx);
+        let editing = view.is_editing();
+        let buffer = view.edit_buffer.as_ref();
         Some(crate::toolbar::ToolbarLive {
+            shown: view.shell.load.error.is_none(),
             editing,
+            can_undo: buffer.is_some_and(AudioBuffer::can_undo),
+            can_redo: buffer.is_some_and(AudioBuffer::can_redo),
             view: editing.into(),
             ..crate::toolbar::ToolbarLive::new(&crate::toolbar::audio::DECL)
         })
@@ -4582,7 +4499,6 @@ mod tests {
         artwork: bool,
         exporting: bool,
         spectrum: bool,
-        fixed_timeline: bool,
     ) -> ControlGating {
         ControlGating {
             selection_active,
@@ -4593,7 +4509,6 @@ mod tests {
             artwork,
             exporting,
             spectrum,
-            fixed_timeline,
         }
     }
 
@@ -4601,8 +4516,8 @@ mod tests {
     /// membership is per group, in the spec's order, one group per button.
     #[test]
     fn control_groups_pin_play_mode_membership_and_ordering() {
-        let state = gating(true, true, true, true, true, true, true, true, false);
-        let groups = control_groups(AudioMode::Play, state);
+        let state = gating(true, true, true, true, true, true, true, true);
+        let groups = control_groups(state);
         let names = |g: &ControlGroup| -> Vec<(&'static str, AudioCommand)> {
             g.controls
                 .iter()
@@ -4640,8 +4555,6 @@ mod tests {
             names(&groups[2]),
             vec![
                 ("Edit a WAV Copy", AudioCommand::EditWavCopy),
-                ("Copy details", AudioCommand::CopyDetails),
-                ("Export cover PNG", AudioCommand::ExportArtwork),
                 ("Cancel export", AudioCommand::CancelExport),
             ]
         );
@@ -4655,60 +4568,9 @@ mod tests {
     }
 
     #[test]
-    fn control_groups_pin_edit_mode_membership_and_ordering() {
-        let state = gating(true, true, true, true, true, true, true, false, false);
-        let groups = control_groups(AudioMode::Edit, state);
-        assert_eq!(
-            groups.iter().map(|g| (g.title, g.kind)).collect::<Vec<_>>(),
-            vec![
-                ("Editing", ControlGroupKind::Editing),
-                ("File", ControlGroupKind::File),
-            ],
-            "Edit mode shows the Editing group plus its File entries"
-        );
-        let editing: Vec<(&'static str, AudioCommand)> = groups[0]
-            .controls
-            .iter()
-            .filter(|c| c.visible)
-            .map(|c| (c.label, c.command))
-            .collect();
-        assert_eq!(
-            editing,
-            vec![
-                ("Cut", AudioCommand::Cut),
-                ("Copy", AudioCommand::Copy),
-                ("Paste", AudioCommand::Paste),
-                ("Trim", AudioCommand::Trim),
-                ("Normalize", AudioCommand::Normalize),
-                ("Fade In", AudioCommand::FadeIn),
-                ("Fade Out", AudioCommand::FadeOut),
-                ("Undo", AudioCommand::Undo),
-                ("Redo", AudioCommand::Redo),
-                ("Select All", AudioCommand::SelectAll),
-                ("Export selection to WAV", AudioCommand::ExportWav),
-            ]
-        );
-    }
-
-    #[test]
-    fn control_groups_hide_cut_trim_paste_on_a_fixed_timeline() {
-        let locked = gating(false, false, false, false, false, false, false, false, true);
-        let groups = control_groups(AudioMode::Edit, locked);
-        let hidden: Vec<&str> = groups[0]
-            .controls
-            .iter()
-            .filter(|c| !c.visible)
-            .map(|c| c.label)
-            .collect();
-        // Descriptor order: Cut, Copy, Paste, Trim — the lock hides the
-        // length-changing three of the four buffer-mutating verbs.
-        assert_eq!(hidden, vec!["Cut", "Paste", "Trim"]);
-    }
-
-    #[test]
     fn control_groups_resolve_conditional_entries_and_state_labels() {
         // Nothing is gated in: only the always-visible buttons survive.
-        let bare = control_groups(AudioMode::Play, ControlGating::default());
+        let bare = control_groups(ControlGating::default());
         let visible: Vec<&str> = bare
             .iter()
             .flat_map(|g| g.controls.iter())
@@ -4717,16 +4579,10 @@ mod tests {
             .collect();
         assert_eq!(
             visible,
-            vec![
-                "Set A",
-                "Add marker",
-                "Spectrogram",
-                "Edit a WAV Copy",
-                "Copy details",
-            ]
+            vec!["Set A", "Add marker", "Spectrogram", "Edit a WAV Copy"]
         );
         // Marker buttons need markers; streams and solo need the media to
-        // offer them; cover export needs artwork; cancel needs an export.
+        // offer them; cancel needs an export.
         let needs_media: Vec<&str> = bare
             .iter()
             .flat_map(|g| g.controls.iter())
@@ -4741,24 +4597,21 @@ mod tests {
                 "Loop chapter",
                 "Next stream",
                 "Cycle solo",
-                "Export cover PNG",
                 "Cancel export",
             ]
         );
 
         // State labels resolve from the same live flags the flat rows used:
         // loop state and spectrogram toggle.
-        let set_b = control_groups(
-            AudioMode::Play,
-            gating(true, false, false, false, false, false, false, false, false),
-        );
+        let set_b = control_groups(gating(
+            true, false, false, false, false, false, false, false,
+        ));
         assert_eq!(set_b[0].controls[0].label, "Set B");
         assert!(set_b[0].controls[0].visible);
 
-        let spectrum_on = control_groups(
-            AudioMode::Play,
-            gating(false, false, false, false, false, false, false, true, false),
-        );
+        let spectrum_on = control_groups(gating(
+            false, false, false, false, false, false, false, true,
+        ));
         let playback = &spectrum_on[1];
         assert_eq!(playback.controls[2].label, "Waveform");
         assert_eq!(playback.controls[2].command, AudioCommand::ToggleSpectrum);
