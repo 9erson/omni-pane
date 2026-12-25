@@ -84,6 +84,10 @@ symphonia = { version = "0.5", default-features = false, features = [
     "opt-simd",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keychain signing identities (#598); already in the tree. MIT/Apache-2.0.
+security-framework = "3"
+
 [dev-dependencies]
 tempfile = "3"
 lopdf = { version = "0.48", default-features = false }

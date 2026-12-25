@@ -826,6 +826,7 @@ pub(crate) fn inspector_transforms(
                         | crate::viewer_commands::PdfCommand::UnlockPdf
                         | crate::viewer_commands::PdfCommand::SaveFlattenedCopy
                         | crate::viewer_commands::PdfCommand::SearchAndRedact
+                        | crate::viewer_commands::PdfCommand::SignWithCertificate
                         | crate::viewer_commands::PdfCommand::AddWatermark
                         | crate::viewer_commands::PdfCommand::EditPageLabels
                         | crate::viewer_commands::PdfCommand::AddPageNumbers
@@ -1143,6 +1144,7 @@ mod tests {
                 "Add Page Numbers / Headers & Footers…",
                 "Edit Page Labels…",
                 "Protect PDF…",
+                "Sign PDF with Certificate…",
                 "Unlock PDF…",
                 "Edit Permissions…",
                 "Edit PDF Metadata…",

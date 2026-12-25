@@ -695,6 +695,8 @@ pub(crate) enum PdfCommand {
     RedactSelection,
     /// #594: find patterns on every page and mark the reviewed hits.
     SearchAndRedact,
+    /// #598: a cryptographic signature from a certificate.
+    SignWithCertificate,
     /// Open the explicit redaction confirmation (#445), naming the
     /// pending regions and pages and what a confirmed save destroys.
     /// Nothing is scrubbed until one of its save buttons runs.

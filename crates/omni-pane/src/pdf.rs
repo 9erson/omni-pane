@@ -32,6 +32,7 @@ mod repair;
 mod search_redact;
 mod shapes;
 mod signatures;
+mod signing;
 mod slides;
 mod stamp;
 use super::{Command, name};
@@ -2603,6 +2604,7 @@ pub struct PdfView {
     /// either confirmed save path.
     redaction_confirm: Option<redact::RedactionConfirm>,
     search_panel: Option<search_redact::SearchPanel>,
+    sign_panel: Option<signing::SignPanel>,
     redaction_queue: search_redact::Queued,
     /// The in-progress shape drag (#443): the page it started on and the
     /// pure draft growing with the pointer.
@@ -2906,6 +2908,7 @@ impl PdfView {
             redact_tool: false,
             redaction_confirm: None,
             search_panel: None,
+            sign_panel: None,
             redaction_queue: Default::default(),
             draw_draft: None,
             selected_shape: None,
@@ -4691,6 +4694,11 @@ impl PdfView {
         {
             return self.close_organize(window, cx);
         }
+        if self.sign_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_sign_panel(window, cx);
+        }
         if self.search_panel.is_some()
             && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
         {
@@ -4863,6 +4871,7 @@ impl PdfView {
             // save makes it permanent — never a removable overlay.
             PdfCommand::RedactRegion => self.toggle_redact_tool(window, cx),
             PdfCommand::SearchAndRedact => self.open_search_redact(window, cx),
+            PdfCommand::SignWithCertificate => self.open_sign_panel(window, cx),
             PdfCommand::RedactSelection => self.redact_selection(window, cx),
             PdfCommand::ApplyRedactions => self.begin_redaction_confirmation(cx),
             PdfCommand::SaveRedactedCopy => {
@@ -5763,6 +5772,7 @@ impl PdfView {
         self.permission_dialog = None;
         self.stamp_panel = None;
         self.organize = None;
+        self.sign_panel = None;
         self.search_panel = None;
         self.redaction_queue = Default::default();
         self.bookmark_editing = None;
@@ -8498,6 +8508,7 @@ impl Render for PdfView {
                             | PdfCommand::CaptureSignature
                             | PdfCommand::RedactRegion
                             | PdfCommand::SearchAndRedact
+                            | PdfCommand::SignWithCertificate
                             | PdfCommand::ApplyRedactions
                             | PdfCommand::SaveRedactedCopy
                     ))
@@ -8647,6 +8658,9 @@ impl Render for PdfView {
             })
             .when_some(self.organize.as_ref(), |el, panel| {
                 el.child(self.render_organize_panel(panel, cx))
+            })
+            .when_some(self.sign_panel.as_ref(), |el, panel| {
+                el.child(self.sign_panel_view(panel, cx))
             })
             .when_some(self.search_panel.as_ref(), |el, panel| {
                 el.child(self.search_redact_panel(panel, cx))

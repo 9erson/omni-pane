@@ -16,6 +16,8 @@ const INSPECT_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) struct Inspect {
     pub(super) keywords: KeywordState,
     security: Vec<(String, String)>,
+    /// Digital signatures and their offline verification (#598).
+    signatures: Vec<(String, String)>,
     /// Unprotected and readable, so keywords can be rewritten.
     editable: bool,
 }
@@ -52,6 +54,7 @@ impl PdfView {
     /// Read the security dictionary and keywords off the main thread.
     pub(super) fn load_inspector_metadata(&mut self, cx: &mut Context<Self>) {
         self.inspect.security.clear();
+        self.inspect.signatures.clear();
         self.inspect.editable = false;
         let path = self.path.clone();
         let generation = self.shell.watch.generation();
@@ -61,15 +64,18 @@ impl PdfView {
             let security = pdf_permissions::security_rows(&bytes);
             let open = security.first().is_some_and(|(_, level)| level == "None");
             let keywords = pdf_keywords::read_keywords(&bytes);
-            Some((security, open, keywords))
+            let signatures =
+                omni_core::pdf_signing::signature_rows(&bytes, std::time::SystemTime::now());
+            Some((security, open, keywords, signatures))
         });
         cx.spawn(async move |weak, cx| {
-            let Some((security, open, keywords)) = work.await else {
+            let Some((security, open, keywords, signatures)) = work.await else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
                 if this.shell.watch.fresh(generation) {
                     this.inspect.security = security;
+                    this.inspect.signatures = signatures;
                     this.inspect.editable = open;
                     this.inspect.keywords.draft.load(keywords);
                     cx.notify();
@@ -88,6 +94,10 @@ impl PdfView {
         let words = self.inspect.keywords.draft.list();
         if !self.inspect.editable && !words.is_empty() {
             rows.push(("Keywords".into(), words.join(", ")));
+        }
+        if !self.inspect.signatures.is_empty() {
+            rows.push(("Signatures".into(), String::new()));
+            rows.extend(self.inspect.signatures.iter().cloned());
         }
         rows
     }

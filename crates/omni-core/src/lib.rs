@@ -112,6 +112,7 @@ pub mod pdf_redact_patterns;
 pub mod pdf_repair;
 pub mod pdf_selection;
 pub mod pdf_signature;
+pub mod pdf_signing;
 pub mod pdf_split;
 pub mod pdf_stamp;
 pub mod pipeline;

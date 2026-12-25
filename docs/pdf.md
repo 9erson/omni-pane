@@ -93,6 +93,14 @@ New settings replace the entire security configuration. Enter any passwords you 
 
 **Protect PDF…** opens the same settings ready for new passwords and needs at least one. **Unlock PDF…** asks only for the current owner password and removes all protection with **Save PDF** or **Export Copy**. A file with an open password has to be opened first.
 
+## Digital signatures
+
+The Inspector's **Signatures** section lists each signature in a signed PDF: signer, signing time (the signer's own clock), integrity, and the certificate's validity dates and issuer. Integrity reads as valid, valid for its revision and followed by a later signing, modified after signing, or altered. Verification is local. Certificate trust and revocation are **not** checked, so a valid signature shows the document is unchanged, not who to believe.
+
+**Sign PDF with Certificate…** takes a `.p12`/`.pfx` file and its passphrase, or a Keychain signing identity (RSA 2048 bits or more, P-256 or P-384). Reason and location are optional. Enter a page number for a visible box in one of four corners, or leave it blank for an invisible signature. **Sign and Save** or **Sign a Copy** (`name-signed.pdf`) appends a new revision, so earlier signatures stay intact. Save or revert edits and remove password protection first. Editing and saving a signed PDF afterwards rewrites it and breaks its signatures.
+
+Signing is offline. Only if you type a timestamp authority address is a hash of the signature sent there (RFC 3161) for that one signature; the address is not remembered. Passphrases are never stored or logged. Keychain signing includes only the signing certificate, not its chain.
+
 ## Flatten a copy
 
 **Flatten PDF Copy…** writes `name-flattened.pdf` with annotations and form fields baked into fixed page content, using PDFium's page flatten. **Display** keeps what is shown on screen; **Print** keeps only what is marked for printing. Links, the form and pop-up note windows are removed. Unsaved edits are included, existing files are never overwritten and the original is untouched. Locked PDFs and pending redactions are refused.

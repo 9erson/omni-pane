@@ -44,6 +44,13 @@ bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 memchr = "2"
+# PDF signatures (#598): CMS, X.509 and PKCS#12 in pure Rust (MIT/Apache-2.0),
+# with `ring` (ISC-style, already linked) for hashing and signing.
+cms = "0.2"
+x509-cert = "0.2"
+der = { version = "0.7", features = ["std"] }
+p12-keystore = "0.1"
+ring = "0.17"
 # Redaction search patterns (#594), linear-time; already linked. MIT/Apache-2.0.
 regex = "1"
 tar = { version = "0.4", default-features = false }

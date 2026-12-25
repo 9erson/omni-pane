@@ -1596,6 +1596,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Sign PDF with Certificate…",
+        pdf(PdfCommand::SignWithCertificate),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Unlock PDF…",
         pdf(PdfCommand::UnlockPdf),
         CommandScope::Viewer(ViewerKind::Pdf),
