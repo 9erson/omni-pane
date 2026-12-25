@@ -74,7 +74,7 @@ fn run(
 }
 
 /// A minimal 16-bit mono PCM WAV fixture (no external writer needed).
-fn write_wav(path: &std::path::Path) {
+pub(crate) fn write_wav(path: &std::path::Path) {
     use std::io::Write as _;
     let sample_rate: u32 = 8000;
     let samples: Vec<i16> = (0..800)

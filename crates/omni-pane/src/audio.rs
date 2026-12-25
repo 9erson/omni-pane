@@ -1,8 +1,12 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
+use crate::surface_a11y::spoken_time;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
+use gpui::AccessibleAction;
+use gpui::Role;
+use gpui::accesskit::ActionData;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Render, Task, Window, canvas, div, ease_out_quint,
@@ -2347,6 +2351,56 @@ impl AudioView {
         column
     }
 
+    /// A painted track, described as a slider over the file's time.
+    fn position_slider(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        const STEP_MS: u64 = 5_000;
+        let duration = self.duration_ms();
+        let seek = |to: fn(u64, Option<&ActionData>) -> Option<u64>| {
+            let view = cx.weak_entity();
+            move |data: Option<&ActionData>, window: &mut Window, cx: &mut App| {
+                let _ = view.update(cx, |this, cx| {
+                    if let Some(target) = to(this.position_ms, data) {
+                        this.seek_to_ms(target, window, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        };
+        div()
+            .id(id)
+            .role(Role::Slider)
+            .aria_label(name)
+            .aria_value(format!(
+                "{} of {}",
+                spoken_time(self.position_ms),
+                spoken_time(duration)
+            ))
+            .aria_numeric_value((self.position_ms / 1000) as f64)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value((duration / 1000) as f64)
+            .aria_numeric_value_step((STEP_MS / 1000) as f64)
+            .on_a11y_action(
+                AccessibleAction::Increment,
+                seek(|at, _| Some(at + STEP_MS)),
+            )
+            .on_a11y_action(
+                AccessibleAction::Decrement,
+                seek(|at, _| Some(at.saturating_sub(STEP_MS))),
+            )
+            .on_a11y_action(
+                AccessibleAction::SetValue,
+                seek(|_, data| match data {
+                    Some(ActionData::NumericValue(seconds)) => Some((seconds * 1000.) as u64),
+                    _ => None,
+                }),
+            )
+    }
+
     fn selection_fraction(&self, x: Pixels) -> f32 {
         let bounds = self.edit_bounds.get();
         ((px_f64(x) - px_f64(bounds.origin.x)) / px_f64(bounds.size.width).max(1.)).clamp(0., 1.)
@@ -2979,8 +3033,7 @@ impl AudioView {
         )
         .absolute()
         .inset_0();
-        div()
-            .id("audio-timeline")
+        self.position_slider("audio-timeline", "Waveform timeline", cx)
             .relative()
             .w_full()
             .h(px(132.))
@@ -3105,8 +3158,17 @@ impl AudioView {
                 "click to seek · drag to select",
             )
         };
+        let spoken = self.selection.is_active().then(|| {
+            format!(
+                "Selection start {}, end {}, length {}",
+                spoken_time(self.selection.start_ms()),
+                spoken_time(self.selection.end_ms()),
+                spoken_time(self.selected_ms())
+            )
+        });
         div()
             .id("audio-selection-bar")
+            .when_some(spoken, |el, spoken| el.role(Role::Group).aria_label(spoken))
             .flex()
             .items_center()
             .gap_2()
@@ -3223,7 +3285,10 @@ impl AudioView {
         }
         // Deliberate exception to the 2s fade: while playing the transport
         // stays visible so pause remains one click away.
-        if !self.playing && !self.hud_visible {
+        // A screen reader reaches it without a pointer: it is then built
+        // while hidden, and painted clear.
+        let shown = self.playing || self.hud_visible;
+        if !shown && !w.is_a11y_active() {
             return div().into_any_element();
         }
 
@@ -3295,9 +3360,11 @@ impl AudioView {
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
             .text_size(px(12.))
+            .when(!shown, |el| el.opacity(0.))
             .child(
                 crate::ui::labeled_button("audio-play-pause", gpui_component::Size::XSmall)
                     .label(if playing { "⏸" } else { "▶" })
+                    .accessibility_label(play_action)
                     .tooltip(play_tip)
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_play {
@@ -3320,8 +3387,7 @@ impl AudioView {
                     .child(time_text),
             )
             .child(
-                div()
-                    .id("audio-seek")
+                self.position_slider("audio-seek", "Playback position", cx)
                     .relative()
                     .flex_1()
                     .min_w(px(28.))
@@ -3332,19 +3398,21 @@ impl AudioView {
             .child(
                 crate::ui::labeled_button("audio-speed", gpui_component::Size::XSmall)
                     .label(speed_label(self.speed))
+                    .accessibility_label(format!("Playback Speed {}", speed_label(self.speed)))
                     .tooltip(speed_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_speed(w, cx))),
             )
             .child(
                 crate::ui::labeled_button("audio-volume", gpui_component::Size::XSmall)
                     .label(volume_label(self.volume))
+                    .accessibility_label(format!("Volume {}", volume_label(self.volume)))
                     .tooltip(volume_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_volume(w, cx))),
             )
             .with_animation(
                 "audio-transport-in",
                 Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.25 + 0.75 * delta),
+                move |el, delta| el.opacity(if shown { 0.25 + 0.75 * delta } else { 0. }),
             )
             .into_any_element()
     }

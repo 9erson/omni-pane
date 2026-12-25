@@ -474,6 +474,7 @@ impl ScoreView {
             let run = self.shell.workspace_run.clone();
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
+                .accessibility_label(tip)
                 .tooltip(tooltip_text(tip, command(to), window))
                 .on_click(move |_, window, cx| {
                     if let Some(run) = &run {
@@ -533,7 +534,8 @@ impl ScoreView {
                     "Count In One Bar",
                     PlaybackCommand::ToggleCountIn,
                 )
-                .selected(sequencer.counts_in()),
+                .selected(sequencer.counts_in())
+                .toggled(sequencer.counts_in()),
             )
             .child(
                 button(
@@ -542,7 +544,8 @@ impl ScoreView {
                     "Loop from This Measure",
                     PlaybackCommand::LoopStart,
                 )
-                .selected(sequencer.marks().0.is_some()),
+                .selected(sequencer.marks().0.is_some())
+                .toggled(sequencer.marks().0.is_some()),
             )
             .child(
                 button(
@@ -551,7 +554,8 @@ impl ScoreView {
                     "Loop to This Measure",
                     PlaybackCommand::LoopEnd,
                 )
-                .selected(sequencer.marks().1.is_some()),
+                .selected(sequencer.marks().1.is_some())
+                .toggled(sequencer.marks().1.is_some()),
             )
             .children(loop_label(&sequencer, score).map(|label| {
                 button(

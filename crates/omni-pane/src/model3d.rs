@@ -7,6 +7,7 @@ use crate::{
     viewer_commands::{Model3dCommand, ViewerCommand},
     viewer_shell::{ViewerMenuBuilder, ViewerShell, fill_popup_menu, render_error_card},
 };
+use gpui::Role;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, Window, div,
@@ -706,7 +707,7 @@ impl ModelView {
                     )
                     .into_any_element(),
             });
-        let status_row = |text: String, warn: bool, cx: &Context<Self>| {
+        let status_row = |id: &'static str, text: String, warn: bool, cx: &Context<Self>| {
             div()
                 .px_2()
                 .py_1()
@@ -717,7 +718,7 @@ impl ModelView {
                     cx.theme().muted_foreground
                 })
                 .truncate()
-                .child(text)
+                .child(gpui::Text::new(id.into(), text.into()))
         };
         let canvas_column = div()
             .flex_1()
@@ -726,9 +727,10 @@ impl ModelView {
             .flex()
             .flex_col()
             .child(canvas)
-            .child(status_row(status, false, cx))
+            .child(status_row("model3d-status", status, false, cx))
             .children(self.compare.as_ref().map(|c| {
                 status_row(
+                    "model3d-compare",
                     format!("Compare {} · {}", c.name, c.comparison.summary()),
                     false,
                     cx,
@@ -736,6 +738,7 @@ impl ModelView {
             }))
             .children(self.annotation_status.as_deref().map(|text| {
                 status_row(
+                    "model3d-annotation-status",
                     text.to_string(),
                     text.starts_with("No ")
                         || text.starts_with("Save failed")
@@ -1079,6 +1082,9 @@ impl ModelView {
             let distance = format!("{:.3}", a.distance);
             let mut row = div()
                 .id(id as usize)
+                .role(Role::ListBoxOption)
+                .aria_label(format!("{}, {distance} from camera", a.label))
+                .aria_selected(selected)
                 .px_2()
                 .py_1()
                 .flex()
@@ -1114,7 +1120,12 @@ impl ModelView {
                 );
             if selected {
                 if let Some(editor) = &self.annotation_editor {
-                    row = row.child(Input::new(editor).xsmall().appearance(false));
+                    row = row.child(
+                        Input::new(editor)
+                            .aria_label("Annotation")
+                            .xsmall()
+                            .appearance(false),
+                    );
                 }
                 row = row.child(
                     div()

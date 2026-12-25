@@ -2,9 +2,12 @@
 //! Go to field and the problem list.
 
 use super::*;
+use crate::command_registry::palette_label;
 use crate::commands::tooltip_text;
 use crate::text_input::SetText as _;
 use gpui::ClickEvent;
+use gpui::Role;
+use gpui::StatefulInteractiveElement as _;
 use gpui_component::{Disableable, Sizable, input::Input};
 use std::time::Duration;
 
@@ -124,7 +127,10 @@ impl ScoreView {
     }
 
     pub(super) fn render_hud(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.hud_visible && self.go_to.is_none() {
+        // A screen reader reaches the controls without a pointer: they are
+        // then built while hidden, and painted clear.
+        let shown = self.hud_visible || self.go_to.is_some();
+        if !shown && !window.is_a11y_active() {
             return None;
         }
         let transport = self.render_transport(window, cx);
@@ -133,6 +139,7 @@ impl ScoreView {
         let button = |id: &'static str, label: &'static str, tip: &'static str, to| {
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
+                .accessibility_label(tip)
                 .tooltip(tooltip_text(tip, command(to), window))
                 .on_click(self.runs(to))
         };
@@ -140,6 +147,12 @@ impl ScoreView {
         let field = |id: &'static str, label: String, to| {
             div()
                 .id(id)
+                .role(Role::Button)
+                // What it opens, then what it shows.
+                .aria_label(match palette_label(&command(to)) {
+                    Some(name) => format!("{name} {label}"),
+                    None => label.clone(),
+                })
                 .cursor_pointer()
                 .on_click(self.runs(to))
                 .child(label)
@@ -152,7 +165,7 @@ impl ScoreView {
             div()
                 .key_context(crate::command_registry::KEY_CTX_SCORE_GOTO)
                 .w(px(130.))
-                .child(Input::new(&self.go_to_input).xsmall())
+                .child(Input::new(&self.go_to_input).aria_label("Go to").xsmall())
         });
         let pill = div()
             .id("score-hud")
@@ -233,6 +246,7 @@ impl ScoreView {
                 .left_0()
                 .right_0()
                 .bottom(px(14.))
+                .when(!shown, |el| el.opacity(0.))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -249,6 +263,8 @@ impl ScoreView {
         let rows = self.problems.iter().enumerate().map(|(index, problem)| {
             let row = div()
                 .id(("score-problem", index))
+                .role(Role::Button)
+                .aria_label(problem.label.clone())
                 .px_3()
                 .py_0p5()
                 .child(problem.label.clone());

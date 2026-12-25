@@ -166,6 +166,8 @@ mod live_preview;
 #[cfg(test)]
 mod main_thread_test;
 mod markdown;
+#[cfg(test)]
+mod media_a11y_test;
 mod media_inspector;
 #[cfg(test)]
 mod media_inspector_test;

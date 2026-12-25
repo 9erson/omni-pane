@@ -185,6 +185,8 @@ pub(crate) fn render(
                     )
                     .label(toggle.label)
                     .selected(toggle.on)
+                    .toggled(toggle.on)
+                    .accessibility_label(format!("{} {}", toggle.tooltip, part.name))
                     .tooltip(format!("{} {}", toggle.tooltip, part.name))
                     .on_click(move |_, window, cx| run(toggle.command, window, cx))
                 });
