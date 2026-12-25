@@ -4,19 +4,24 @@
 use std::collections::BTreeMap;
 
 use super::super::*;
+use super::labels::Row;
 use omni_core::convert::parse_color_hex;
-use omni_core::pdf_stamp::{FontChoice, FontFamily, ImageWidth, Layer, Mark, Rewrite, Watermark};
+use omni_core::pdf_stamp::{
+    FontChoice, FontFamily, ImageWidth, LabelStyle, Layer, Mark, Rewrite, Watermark,
+};
 use omni_core::watermark::{Anchor, Placement};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Kind {
     Watermark,
+    Labels,
 }
 
 impl Kind {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Watermark => "Add Watermark",
+            Self::Labels => "Edit Page Labels",
         }
     }
 }
@@ -48,6 +53,19 @@ struct Field {
 pub(in super::super) struct Form {
     pub(super) kind: Kind,
     fields: Vec<Field>,
+    /// The page-label ranges; `None` until the document's are read.
+    pub(super) rows: Option<Vec<Row>>,
+}
+
+pub(super) fn style_label(style: LabelStyle) -> &'static str {
+    match style {
+        LabelStyle::Decimal => "1, 2, 3",
+        LabelStyle::RomanLower => "i, ii, iii",
+        LabelStyle::RomanUpper => "I, II, III",
+        LabelStyle::LettersLower => "a, b, c",
+        LabelStyle::LettersUpper => "A, B, C",
+        LabelStyle::PrefixOnly => "Prefix only",
+    }
 }
 
 const POSITIONS: &[(&str, &str)] = &[
@@ -116,6 +134,7 @@ impl Form {
             cx,
         };
         match kind {
+            Kind::Labels => {}
             Kind::Watermark => {
                 b.choice("type", "Watermark", &[("text", "Text"), ("image", "Image")]);
                 b.text("text", "Text", "CONFIDENTIAL");
@@ -158,6 +177,7 @@ impl Form {
         Self {
             kind,
             fields: b.fields,
+            rows: None,
         }
     }
 
@@ -195,6 +215,12 @@ impl Form {
     }
 
     pub(super) fn render(&self, cx: &mut gpui::Context<PdfView>) -> AnyElement {
+        if self.kind == Kind::Labels {
+            return match &self.rows {
+                Some(rows) => super::labels::render(rows, cx),
+                None => div().child("Reading page labels…").into_any_element(),
+            };
+        }
         let values = self.values(cx);
         let mut list = div().flex().flex_col().gap_1();
         for (index, field) in self.fields.iter().enumerate() {
@@ -345,5 +371,7 @@ fn watermark(values: &Values) -> Result<Watermark, String> {
 pub(super) fn rewrite(kind: Kind, values: &Values, _context: &Context) -> Result<Rewrite, String> {
     match kind {
         Kind::Watermark => watermark(values).map(Rewrite::Watermark),
+        // Read from the rows by the panel.
+        Kind::Labels => Err("Page labels come from their rows".into()),
     }
 }

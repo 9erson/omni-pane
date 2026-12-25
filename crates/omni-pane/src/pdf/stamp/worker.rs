@@ -1,7 +1,9 @@
 //! The worker's half of stamping: previews and exported copies.
 
 use super::super::*;
-use omni_core::pdf_stamp::{AsPage, Rewrite, apply, apply_preview};
+use omni_core::pdf_stamp::{
+    AsPage, PageLabelRange, Rewrite, apply, apply_preview, read_page_labels,
+};
 
 pub(in super::super) enum Request {
     /// Page `page` of `count` as it would look stamped, rendered alone.
@@ -12,6 +14,10 @@ pub(in super::super) enum Request {
         size: (u32, u32),
         rewrite: Rewrite,
         reply: oneshot::Sender<Result<RasterBitmap, String>>,
+    },
+    ReadLabels {
+        doc_id: u64,
+        reply: oneshot::Sender<Result<Vec<PageLabelRange>, String>>,
     },
     Copy {
         doc_id: u64,
@@ -42,6 +48,15 @@ impl Request {
                 }
                 let result =
                     open(doc_id).and_then(|doc| preview(pdfium, doc, page, count, size, &rewrite));
+                let _ = reply.send(result);
+            }
+            Self::ReadLabels { doc_id, reply } => {
+                let result = open(doc_id).and_then(|doc| {
+                    let bytes = doc
+                        .save_to_bytes()
+                        .map_err(|_| "Cannot serialize the PDF")?;
+                    read_page_labels(&bytes)
+                });
                 let _ = reply.send(result);
             }
             Self::Copy {

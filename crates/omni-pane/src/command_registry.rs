@@ -1521,6 +1521,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Edit Page Labels…",
+        pdf(PdfCommand::EditPageLabels),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Edit Permissions…",
         pdf(PdfCommand::EditPermissions),
         CommandScope::Viewer(ViewerKind::Pdf),

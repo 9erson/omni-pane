@@ -2,6 +2,7 @@
 //! the real stamped page, Apply to Document and Export Copy.
 
 mod form;
+mod labels;
 mod worker;
 
 #[cfg(test)]
@@ -59,7 +60,55 @@ impl PdfView {
             requested: None,
             preview: None,
         });
+        if kind == Kind::Labels {
+            self.read_label_rows(w, cx);
+        }
         cx.notify();
+    }
+
+    /// Fill the label rows from the open document, unsaved edits included.
+    fn read_label_rows(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let (reply, rx) = oneshot::channel();
+        let sent = doc
+            .tx
+            .send(WorkerReq::Stamp(Request::ReadLabels {
+                doc_id: doc.id,
+                reply,
+            }))
+            .is_ok();
+        let generation = self.shell.watch.generation();
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = if sent {
+                rx.await
+                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
+            } else {
+                Err("PDF engine unavailable".into())
+            };
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                match result {
+                    Ok(ranges) => {
+                        let rows = ranges
+                            .iter()
+                            .map(|range| labels::Row::new(range, w, cx))
+                            .collect();
+                        if let Some(panel) = &mut this.stamp_panel
+                            && panel.form.kind == Kind::Labels
+                        {
+                            panel.form.rows = Some(rows);
+                        }
+                        cx.notify();
+                    }
+                    Err(reason) => this.fail_stamp(reason, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -80,6 +129,15 @@ impl PdfView {
 
     fn stamp_rewrite(&self, cx: &App) -> Result<Rewrite, String> {
         let panel = self.stamp_panel.as_ref().ok_or("No stamp panel is open")?;
+        if panel.form.kind == Kind::Labels {
+            let rows = panel.form.rows.as_ref().ok_or("Reading page labels…")?;
+            let ranges = rows
+                .iter()
+                .map(|row| row.read(cx))
+                .collect::<Result<Vec<_>, _>>()?;
+            omni_core::pdf_stamp::validate(&ranges, self.page_sizes.len())?;
+            return Ok(Rewrite::Labels(ranges));
+        }
         let values: Values = panel.form.values(cx);
         form::rewrite(panel.form.kind, &values, &form::Context::of(&self.path))
     }
@@ -104,6 +162,10 @@ impl PdfView {
                     }
                 }
             }
+            return;
+        }
+        // Labels change no page content.
+        if panel.form.kind == Kind::Labels {
             return;
         }
         let page = self.current_page;

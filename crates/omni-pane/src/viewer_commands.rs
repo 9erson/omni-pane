@@ -536,6 +536,7 @@ pub(crate) enum PdfCommand {
     CycleMetricsUnit,
     EditPermissions,
     AddWatermark,
+    EditPageLabels,
     ExportPdf,
     ExportRotated,
     MergePdf,

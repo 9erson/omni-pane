@@ -4498,6 +4498,7 @@ impl PdfView {
         }
         match cmd {
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
+            PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
             PdfCommand::ToggleLoupe => self.toggle_loupe(window, cx),
             PdfCommand::Crop => self.begin_crop(window, cx),
             PdfCommand::CropPage | PdfCommand::CropPages => {
@@ -8204,6 +8205,7 @@ impl Render for PdfView {
                             | PdfCommand::InsertBlankPage
                             | PdfCommand::InsertPagesFromFile
                             | PdfCommand::AddWatermark
+                            | PdfCommand::EditPageLabels
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved

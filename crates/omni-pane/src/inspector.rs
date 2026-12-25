@@ -823,6 +823,7 @@ pub(crate) fn inspector_transforms(
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                     crate::viewer_commands::PdfCommand::EditPermissions
                         | crate::viewer_commands::PdfCommand::AddWatermark
+                        | crate::viewer_commands::PdfCommand::EditPageLabels
                         | crate::viewer_commands::PdfCommand::EditMetadata
                         | crate::viewer_commands::PdfCommand::StripMetadata
                         | crate::viewer_commands::PdfCommand::CompressPdf
@@ -1116,6 +1117,7 @@ mod tests {
                 "Merge PDF Copies…",
                 "Review PDF OCR…",
                 "Add Watermark…",
+                "Edit Page Labels…",
                 "Edit Permissions…",
                 "Edit PDF Metadata…",
                 "Strip PDF Metadata Copy",

@@ -5,6 +5,7 @@
 mod font;
 mod geometry;
 mod image;
+mod labels;
 mod watermark;
 mod write;
 
@@ -13,6 +14,7 @@ mod tests;
 
 pub use font::{FontChoice, FontFamily};
 pub use geometry::{PageFrame, Placed, place};
+pub use labels::{LabelStyle, PageLabelRange, read as read_page_labels, validate};
 pub use watermark::{ImageWidth, Layer, Mark, Watermark};
 
 use lopdf::Document;
@@ -28,6 +30,8 @@ pub struct AsPage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rewrite {
     Watermark(Watermark),
+    /// The whole `/PageLabels` tree; no page content changes.
+    Labels(Vec<PageLabelRange>),
 }
 
 impl Rewrite {
@@ -35,6 +39,7 @@ impl Rewrite {
     pub fn suffix(&self) -> &'static str {
         match self {
             Self::Watermark(_) => "watermarked",
+            Self::Labels(_) => "labeled",
         }
     }
 
@@ -42,6 +47,7 @@ impl Rewrite {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Watermark(_) => "Watermark",
+            Self::Labels(_) => "Page labels",
         }
     }
 
@@ -49,6 +55,7 @@ impl Rewrite {
     pub fn pages(&self, page_count: usize) -> Result<Vec<usize>, String> {
         match self {
             Self::Watermark(spec) => select_pages(&spec.pages, page_count),
+            Self::Labels(ranges) => validate(ranges, page_count).map(|()| Vec::new()),
         }
     }
 }
@@ -94,11 +101,12 @@ fn run(bytes: &[u8], rewrite: &Rewrite, preview: Option<AsPage>) -> Result<Vec<u
             None => ids.get(index).map(|&id| (index, id)),
         })
         .collect();
-    if targets.is_empty() && preview.is_none() {
+    if targets.is_empty() && preview.is_none() && !matches!(rewrite, Rewrite::Labels(_)) {
         return Err("No page is in the range".into());
     }
     match rewrite {
         Rewrite::Watermark(spec) => watermark::stamp(&mut doc, &targets, spec)?,
+        Rewrite::Labels(ranges) => labels::write(&mut doc, count, ranges)?,
     }
     let mut out = Vec::new();
     doc.save_to(&mut out)

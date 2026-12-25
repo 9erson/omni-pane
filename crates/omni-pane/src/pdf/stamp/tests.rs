@@ -193,3 +193,63 @@ fn stamps_stay_upright_in_the_visible_box_of_turned_pages(cx: &mut TestAppContex
         );
     }
 }
+
+#[gpui::test]
+fn page_labels_reorder_apply_to_the_hud_undo_and_save(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "page-labels", &rotated_pages(&[0, 0, 0])) else {
+        return;
+    };
+    let labels = |view: &PdfView| -> Vec<String> {
+        (0..3)
+            .map(|page| view.page_labels.label_for(page))
+            .collect()
+    };
+    let rows = |view: &PdfView| {
+        view.stamp_panel
+            .as_ref()
+            .and_then(|p| p.form.rows.as_ref())
+            .map(Vec::len)
+    };
+    let apply = |h: &mut Harness| {
+        h.update(|view, window, cx| view.apply_stamp(window, cx));
+        h.settle(|view| idle(view) && view.stamp_panel.is_none());
+    };
+
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::EditPageLabels, window, cx));
+    h.settle(move |view| rows(view) == Some(0));
+    h.update(|view, window, cx| {
+        view.add_label_row(window, cx);
+        view.current_page = 1;
+        view.add_label_row(window, cx);
+        let rows = view
+            .stamp_panel
+            .as_mut()
+            .unwrap()
+            .form
+            .rows
+            .as_mut()
+            .unwrap();
+        rows[1].style = omni_core::pdf_stamp::LabelStyle::RomanLower;
+        // Roman numbering moves to the first range.
+        view.move_label_row(1, false, cx);
+    });
+    apply(&mut h);
+    assert_eq!(h.read(|view| labels(view)), ["i", "1", "2"]);
+    assert_eq!(h.read(|view| view.page_labels.parse_input("i", 3)), Some(0));
+    assert!(h.read(|view| view.is_dirty()));
+
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    h.settle(|view| idle(view) && !view.is_dirty());
+    assert_eq!(h.read(|view| labels(view)), ["1", "2", "3"]);
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Redo, window, cx));
+    h.settle(|view| idle(view) && view.is_dirty());
+    h.update(|view, _, cx| view.save_edits(cx).detach());
+    h.settle(|view| idle(view) && !view.is_dirty());
+    h.update(|view, window, cx| view.reload(window, cx));
+    h.settle(|view| view.probed && view.doc.is_some() && !view.page_sizes.is_empty());
+    assert_eq!(h.read(|view| labels(view)), ["i", "1", "2"]);
+
+    // Reopening the dialog starts from the document's ranges.
+    open(&mut h, Kind::Labels);
+    h.settle(move |view| rows(view) == Some(2));
+}

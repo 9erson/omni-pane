@@ -228,3 +228,37 @@ fn the_batch_watermark_route_accepts_pdfs() {
     assert!(matches!(&plan.items[0].plan, ItemPlan::Run { wanted, .. }
         if wanted.extension().is_some_and(|e| e == "pdf") && *wanted != file));
 }
+
+#[test]
+fn page_labels_round_trip_and_fill_the_first_page() {
+    let input = sample(&[(0, None), (0, None), (0, None)]);
+    let appendix = PageLabelRange {
+        start: 1,
+        style: LabelStyle::LettersUpper,
+        prefix: "Anhang–".into(),
+        value: 3,
+    };
+    let out = apply(&input, &Rewrite::Labels(vec![appendix.clone()])).unwrap();
+    assert_eq!(
+        read_page_labels(&out).unwrap(),
+        [PageLabelRange::default(), appendix.clone()]
+    );
+    let cleared = apply(&out, &Rewrite::Labels(Vec::new())).unwrap();
+    assert!(read_page_labels(&cleared).unwrap().is_empty());
+}
+
+#[test]
+fn page_labels_refuse_shared_or_missing_start_pages() {
+    let at = |start| PageLabelRange {
+        start,
+        ..Default::default()
+    };
+    assert!(validate(&[at(0), at(2)], 3).is_ok());
+    assert!(validate(&[at(0), at(0)], 3).is_err());
+    assert!(validate(&[at(3)], 3).is_err());
+    let zero = PageLabelRange {
+        value: 0,
+        ..Default::default()
+    };
+    assert!(validate(&[zero], 3).is_err());
+}
