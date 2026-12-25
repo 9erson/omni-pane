@@ -202,10 +202,9 @@ impl TabCapabilities for gpui::Entity<Files> {
         self.update(cx, |files, cx| files.navigate(path, cx));
     }
 
-    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        Some(crate::toolbar::ToolbarLive::new(
-            &crate::toolbar::directory::DECL,
-        ))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let shown = self.read(cx).selected_paths().len() >= 2;
+        shown.then(|| crate::toolbar::ToolbarLive::new(&crate::toolbar::directory::DECL))
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {

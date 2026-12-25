@@ -1717,6 +1717,7 @@ impl Workspace {
     }
 
     /// Inspector `Transforms` rows for a multi-selection.
+    #[cfg(test)]
     pub(crate) fn batch_transforms(&self, cx: &App) -> Vec<(&'static str, Command)> {
         batch_rows(&self.multi_selection(cx))
     }
