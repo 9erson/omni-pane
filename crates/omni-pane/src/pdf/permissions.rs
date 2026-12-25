@@ -19,14 +19,50 @@ fn is_read_only_path(path: &Path) -> bool {
 }
 
 impl SavePermissions {
-    pub(super) fn run(self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<PathBuf, String> {
+    /// The file written, and its stamp.
+    pub(super) fn run(
+        self,
+        pdfium: &Pdfium,
+        doc: &PdfDocument<'_>,
+    ) -> Result<(PathBuf, Stamp), SaveFailure> {
         let check = || crate::file_watch::check_save_conflict(&self.path, Some(self.expected));
-        check()?;
-        if !self.copy && super::read_only_source(&self.path) {
-            return Err(
-                "Illustrator files and localized bundles are read only · export a PDF copy instead"
-                    .into(),
-            );
+        check().map_err(SaveFailure::Conflict)?;
+        let output = self.output(pdfium, doc).map_err(SaveFailure::Refused)?;
+        if !self.copy {
+            let stamp = crate::save_flow::publish(&self.path, &output, Some(self.expected), None)?;
+            return Ok((self.path, stamp));
+        }
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SaveFailure::failed("Missing file name"))?;
+        let copy = publish_copy(
+            &self.path.with_file_name(format!("{stem}-copy.pdf")),
+            |file| {
+                io::Write::write_all(file, &output).map_err(|e| e.to_string())?;
+                check()
+            },
+        )
+        .map_err(SaveFailure::Failed)?;
+        let stamp = Stamp::read(&copy);
+        Ok((copy, stamp))
+    }
+
+    /// The bytes to write, checked in the actual viewer. Nothing is written
+    /// when this refuses.
+    fn output(&self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<Vec<u8>, String> {
+        if !self.copy {
+            if super::read_only_source(&self.path) {
+                return Err(
+                    "Illustrator files and localized bundles are read only · export a PDF copy instead"
+                        .into(),
+                );
+            }
+            let source = fs::metadata(&self.path).map_err(|e| e.to_string())?;
+            if source.permissions().readonly() {
+                return Err("Read-only PDF · export a copy instead".into());
+            }
         }
         if self.expected.len > MAX_PERMISSIONS_BYTES {
             return Err("PDF exceeds the 128 MiB permissions limit".into());
@@ -49,38 +85,14 @@ impl SavePermissions {
             .plan
             .apply(&bytes, protected.then_some(self.current_owner.as_str()))?;
         // Verify with the actual viewer before either publication path.
-        {
-            let reopened = pdfium
-                .load_pdf_from_byte_slice(&output, self.plan.open_password())
-                .map_err(|_| "Cannot reopen the updated PDF")?;
-            if reopened.pages().len() != doc.pages().len() {
-                return Err("PDF page count changed while writing permissions".into());
-            }
+        let reopened = pdfium
+            .load_pdf_from_byte_slice(&output, self.plan.open_password())
+            .map_err(|_| "Cannot reopen the updated PDF")?;
+        if reopened.pages().len() != doc.pages().len() {
+            return Err("PDF page count changed while writing permissions".into());
         }
-        if self.copy {
-            let stem = self
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or("Missing file name")?;
-            publish_copy(
-                &self.path.with_file_name(format!("{stem}-copy.pdf")),
-                |file| {
-                    io::Write::write_all(file, &output).map_err(|e| e.to_string())?;
-                    check()
-                },
-            )
-        } else {
-            if fs::metadata(&self.path)
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .readonly()
-            {
-                return Err("Read-only PDF · export a copy instead".into());
-            }
-            save_pdf_atomic(&self.path, &output, Some(self.expected))?;
-            Ok(self.path)
-        }
+        drop(reopened);
+        Ok(output)
     }
 }
 
@@ -99,7 +111,7 @@ pub(super) struct PermissionDialog {
     pub(super) owner: Entity<InputState>,
     allowed: [bool; 5],
     pub(super) read_only: bool,
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 impl PdfView {
@@ -254,59 +266,73 @@ impl PdfView {
             current_owner,
             plan,
         };
-        let (reply, rx) = oneshot::channel();
-        if doc
-            .tx
-            .send(WorkerReq::SetPermissions {
-                doc_id: doc.id,
-                request,
-                reply,
-            })
-            .is_err()
-        {
-            dialog.error = Some("PDF worker unavailable".into());
-            cx.notify();
-            return;
-        }
-        self.saving_pdf = true;
         dialog.error = None;
-        let generation = self.shell.watch.generation();
-        cx.notify();
-        cx.spawn_in(w, async move |weak, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
-            let result = if copy {
-                crate::import_copy::place_copy(result, cx).await
-            } else {
-                result
-            };
-            let _ = weak.update_in(cx, |this, w, cx| {
-                this.saving_pdf = false;
-                if !this.shell.watch.fresh(generation) {
-                    return;
-                }
-                match result {
-                    Ok(path) => {
-                        if copy {
-                            this.close_permissions(w, cx);
-                            this.export_message = Some(format!("Saved copy · {}", name(&path)));
-                        } else {
-                            this.session.commit_saved();
-                            w.focus(&this.shell.focus, cx);
-                            this.reload(w, cx);
-                        }
-                    }
-                    Err(reason) => {
-                        if let Some(dialog) = &mut this.permission_dialog {
-                            dialog.error = Some(reason);
-                        }
-                    }
-                }
-                cx.notify();
-            });
+        let (reply, rx) = oneshot::channel();
+        let worker = doc.tx.clone();
+        let request = WorkerReq::SetPermissions {
+            doc_id: doc.id,
+            request,
+            reply,
+        };
+        // Sent at once, so a refresh cannot close the document first. A
+        // request nobody takes drops its reply channel.
+        let write = move || {
+            let _ = worker.send(request);
+            crate::save_flow::worker_reply(rx, "PDF worker unavailable")
+        };
+        let task = if copy {
+            self.shell.run_copy(
+                cx,
+                |this| &mut this.shell,
+                Self::copy_plan(),
+                |cx| Self::place_written(write(), cx),
+                |this, cx, result| {
+                    let path = this.permissions_result(result, cx)?;
+                    this.in_window(cx, move |this, w, cx| {
+                        this.close_permissions(w, cx);
+                        this.export_message = Some(format!("Saved copy · {}", name(&path)));
+                    });
+                    Ok(())
+                },
+            )
+        } else {
+            self.shell.run_save_reply(
+                cx,
+                |this| &mut this.shell,
+                Self::save_plan(),
+                |_| write(),
+                |this, cx, result| {
+                    let (_, stamp) = this.permissions_result(result, cx)?;
+                    this.info.stamp = stamp;
+                    this.session.commit_saved();
+                    this.permission_dialog = None;
+                    this.in_window(cx, |this, w, cx| {
+                        w.focus(&this.shell.focus, cx);
+                        this.reload(w, cx);
+                    });
+                    Ok(())
+                },
+            )
+        };
+        task.detach();
+    }
+
+    /// A failure keeps the dialog open with its reason.
+    fn permissions_result<T>(
+        &mut self,
+        result: Result<T, SaveFailure>,
+        cx: &mut Context<Self>,
+    ) -> Result<T, String> {
+        result.map_err(|failure| {
+            let reason = failure.reason();
+            match &mut self.permission_dialog {
+                Some(dialog) => dialog.error = Some(reason.clone()),
+                // The tab moved to another file, which closed the dialog.
+                None => self.edit_status = Some(reason.clone()),
+            }
+            cx.notify();
+            reason
         })
-        .detach();
     }
 
     pub(super) fn permissions_panel(

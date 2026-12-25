@@ -182,6 +182,26 @@ pub(crate) fn judge_completion<T>(
     }
 }
 
+/// [`judge_completion`] for a copy written beside the document. It held
+/// the saving flag so nothing else could write meanwhile, but the open file
+/// did not change: the watch, and with it the next save's baseline, stay
+/// as they are.
+pub(crate) fn judge_copy<T>(
+    flow: &mut SaveFlow,
+    watch: &FileWatch,
+    target: u64,
+    stale: &str,
+    result: Result<T, SaveFailure>,
+) -> Result<T, SaveFailure> {
+    flow.finish();
+    let copy = result?;
+    if watch.target() == target {
+        Ok(copy)
+    } else {
+        Err(SaveFailure::Failed(stale.to_owned()))
+    }
+}
+
 /// The atomic publish the flow owns: conflict guard against the viewer's
 /// load/save baseline before any byte is written, a unique no-clobber temp
 /// file beside the target (pid + serial, like `omni_core::store::save_text`,
@@ -533,6 +553,29 @@ mod tests {
         );
         assert_ne!(watch.observed(), observed_before);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_holds_the_flag_but_never_moves_the_baseline() {
+        let mut flow = SaveFlow::default();
+        let mut watch = FileWatch::for_path("book.csv".into());
+        watch.observe(stamp(4));
+        for result in [Ok("copy"), Err(SaveFailure::failed("disk full"))] {
+            flow.try_begin("busy").unwrap();
+            assert!(flow.try_begin("busy").is_err());
+            let succeeded = result.is_ok();
+            let judged = judge_copy(&mut flow, &watch, watch.target(), "moved", result);
+            assert_eq!(judged.is_ok(), succeeded);
+            assert!(!flow.is_saving());
+            assert_eq!(watch.observed(), Some(stamp(4)));
+        }
+
+        flow.try_begin("busy").unwrap();
+        let target = watch.target();
+        watch.set_path("other.csv".into());
+        let moved = judge_copy(&mut flow, &watch, target, "moved", Ok("copy"));
+        assert_eq!(moved.unwrap_err().message(), "moved");
+        assert!(!flow.is_saving());
     }
 
     #[test]

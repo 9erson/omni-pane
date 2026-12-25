@@ -489,7 +489,7 @@ enum WorkerReq {
     SetPermissions {
         doc_id: u64,
         request: permissions::SavePermissions,
-        reply: oneshot::Sender<Result<PathBuf, String>>,
+        reply: oneshot::Sender<Result<(PathBuf, Stamp), SaveFailure>>,
     },
     #[cfg(test)]
     InspectPermissions {
@@ -1038,7 +1038,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             } => {
                 let result = docs
                     .get(&doc_id)
-                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .ok_or_else(|| SaveFailure::failed("PDF document closed"))
                     .and_then(|doc| request.run(pdfium, doc));
                 let _ = reply.send(result);
             }
@@ -3022,6 +3022,7 @@ impl PdfView {
         if self.path != path {
             self.shell.watch.set_path(path.clone());
             self.path = path;
+            self.permission_dialog = None;
             self.reload(window, cx);
         }
     }
@@ -3624,7 +3625,7 @@ impl PdfView {
     }
 
     /// Whether this PDF is being written: the shared save flow's flag, or
-    /// a permission change or signing, which still keep their own.
+    /// a signing, which still keeps its own.
     pub(super) fn is_saving(&self) -> bool {
         self.saving_pdf || self.shell.flow.is_saving()
     }
@@ -4139,6 +4140,54 @@ impl PdfView {
         self.save_edits_inner(edits, Some(check), "Redacted PDF saved", cx)
     }
 
+    /// The shared save flow's wording for a write that replaces this PDF.
+    fn save_plan() -> SavePlan {
+        SavePlan::new(
+            "PDF save already in progress".into(),
+            "The PDF tab moved while saving".into(),
+            "The PDF tab closed while saving".into(),
+        )
+    }
+
+    /// The same for a copy, which is complete even if the tab moved on.
+    fn copy_plan() -> SavePlan {
+        SavePlan::new(
+            "PDF save already in progress".into(),
+            "Saved the copy, but this tab moved to another file".into(),
+            "The PDF tab closed while saving a copy".into(),
+        )
+    }
+
+    /// Wait for a copy, then let `import_copy` move it if it belongs to an
+    /// unsaved import.
+    fn place_written(
+        written: impl Future<Output = Result<(PathBuf, Stamp), SaveFailure>> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PathBuf, SaveFailure>> {
+        cx.spawn(async move |_, cx| {
+            let (path, _) = written.await?;
+            crate::import_copy::place_copy(Ok(path), cx)
+                .await
+                .map_err(SaveFailure::Failed)
+        })
+    }
+
+    /// Finish what a save's completion needs the window for, as soon as
+    /// the current update ends.
+    fn in_window(
+        &self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.window_handle;
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| then(this, window, cx))
+            });
+        });
+    }
+
     fn save_edits_inner(
         &mut self,
         redactions: Vec<PageRedaction>,
@@ -4187,15 +4236,10 @@ impl PdfView {
             reply,
         };
         let generation = self.shell.watch.generation();
-        let plan = SavePlan::new(
-            "PDF save already in progress".into(),
-            "The PDF tab moved while saving".into(),
-            "The PDF tab closed while saving".into(),
-        );
         self.shell.run_save_reply(
             cx,
             |this| &mut this.shell,
-            plan,
+            Self::save_plan(),
             move |_| {
                 // A request nobody takes drops its reply channel.
                 let _ = worker.send(request);
@@ -5872,7 +5916,10 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.permission_dialog = None;
+        // A dialog whose write is running has to stay to show the result.
+        if !self.is_saving() {
+            self.permission_dialog = None;
+        }
         self.stamp_panel = None;
         self.organize = None;
         self.sign_panel = None;
@@ -10631,7 +10678,7 @@ mod tests {
             [false, false, false, true, true],
         )
         .unwrap();
-        let copy = write(4480, &path, stamp, true, "", plan).unwrap();
+        let (copy, _) = write(4480, &path, stamp, true, "", plan).unwrap();
         assert_eq!(fs::read(&path).unwrap(), source);
         let open = |password: Option<&str>| {
             let (reply, rx) = oneshot::channel();
@@ -10654,12 +10701,14 @@ mod tests {
         assert_eq!(page_of_needle(&worker, 4481, "retained"), Some(0));
         let clear = || PermissionPlan::new(String::new(), String::new(), [true; 5]).unwrap();
         let stamp = loaded.info.stamp;
-        assert!(write(4481, &copy, stamp, false, "reader", clear()).is_err());
+        let wrong = write(4481, &copy, stamp, false, "reader", clear());
+        assert!(matches!(wrong, Err(SaveFailure::Refused(_))));
         write(4481, &copy, stamp, false, "admin", clear()).unwrap();
         let cleared = open(None).unwrap();
         assert!(!cleared.info.protected);
         fs::write(&copy, &source).unwrap();
-        assert!(write(4481, &copy, cleared.info.stamp, false, "", clear()).is_err());
+        let stale = write(4481, &copy, cleared.info.stamp, false, "", clear());
+        assert!(matches!(stale, Err(SaveFailure::Conflict(_))));
         assert_eq!(fs::read(&copy).unwrap(), source);
         for doc_id in [4480, 4481] {
             worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
@@ -10697,7 +10746,7 @@ mod tests {
                 reply,
             })
             .unwrap();
-        let copy = smol::block_on(rx).unwrap().unwrap();
+        let (copy, _) = smol::block_on(rx).unwrap().unwrap();
         let (opened_stamp, _) = open_for_edit(&worker, 4491, copy.clone());
         assert!(opened_stamp.exists);
         let (reply, rx) = oneshot::channel();
