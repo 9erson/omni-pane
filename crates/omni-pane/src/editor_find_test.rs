@@ -287,3 +287,75 @@ fn clicking_the_replace_field_focuses_it(cx: &mut TestAppContext) {
         assert_eq!(ws.buffers.text(doc), Some("a\n"));
     });
 }
+
+/// Byte offsets: 150 lines of `filler\n` are 1050 bytes, `needle\n` is 7 more,
+/// then 29 more filler lines (203 bytes) precede the second needle.
+fn two_needles() -> String {
+    let filler = |lines| "filler\n".repeat(lines);
+    format!("{}needle\n{}needle\n", filler(150), filler(29))
+}
+
+#[gpui::test]
+fn every_match_is_highlighted_and_next_moves_the_active_one(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup(&two_needles(), cx);
+    let highlights = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, cx| {
+            let (input, _) = ws.editor_tab(tab).unwrap();
+            let (ranges, active) = input.read(cx).match_highlights();
+            (ranges.to_vec(), active)
+        })
+    };
+    keys(&window, "cmd-f n e e d l e", cx);
+    assert_eq!(highlights(cx), (vec![1050..1056, 1260..1266], Some(0)));
+    keys(&window, "enter", cx);
+    assert_eq!(highlights(cx), (vec![1050..1056, 1260..1266], Some(1)));
+}
+
+#[gpui::test]
+fn moving_to_a_match_scrolls_without_moving_the_cursor_or_focus(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup(&two_needles(), cx);
+    keys(&window, "cmd-f n e e d l e enter", cx);
+    window
+        .update(cx, |_, w, cx| {
+            let ws = workspace.read(cx);
+            let (input, _) = ws.editor_tab(tab).unwrap();
+            let view = crate::editor::view_of(input.read(cx));
+            assert!(view.scroll_y < 0.0, "scrolled to the match: {view:?}");
+            assert_eq!(view.cursor, 0, "the caret stays put");
+            let query = ws.find_bars[&tab].query.read(cx);
+            assert!(gpui::Focusable::focus_handle(query, cx).is_focused(w));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn restoring_a_view_takes_no_focus_and_does_not_chase_the_cursor(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup(&two_needles(), cx);
+    keys(&window, "cmd-f", cx);
+    // Line 180 is far below the fold; the saved scroll is only 40px down.
+    let saved = omni_core::EditorView {
+        cursor: 1260,
+        scroll_x: 0.0,
+        scroll_y: -40.0,
+    };
+    window
+        .update(cx, |_, _, cx| {
+            let (input, _) = workspace.read(cx).editor_tab(tab).unwrap();
+            input.update(cx, |input, cx| {
+                crate::editor::restore_view(input, saved, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window.update(cx, |_, w, _| w.refresh()).unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, cx| {
+            let ws = workspace.read(cx);
+            let (input, _) = ws.editor_tab(tab).unwrap();
+            assert_eq!(crate::editor::view_of(input.read(cx)), saved);
+            let query = ws.find_bars[&tab].query.read(cx);
+            assert!(gpui::Focusable::focus_handle(query, cx).is_focused(w));
+        })
+        .unwrap();
+}

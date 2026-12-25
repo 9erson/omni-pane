@@ -56,6 +56,8 @@ mod editor_find;
 #[cfg(test)]
 mod editor_find_test;
 #[cfg(test)]
+mod editor_pin_test;
+#[cfg(test)]
 mod editor_token_test;
 #[cfg(test)]
 mod editor_view_test;

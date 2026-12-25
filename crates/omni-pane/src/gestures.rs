@@ -18,7 +18,7 @@ thread_local! {
     static MONITOR: RefCell<Option<MonitorState>> = const { RefCell::new(None) };
 }
 
-fn broadcast(gesture: ZoomGesture) {
+pub(crate) fn broadcast(gesture: ZoomGesture) {
     MONITOR.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             state

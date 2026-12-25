@@ -3,6 +3,7 @@
 //! image tab is active produces the expected zoom effect; the applicability
 //! guard makes the same command a no-op with a non-matching or absent tab.
 
+use crate::tab_capabilities::ZoomGesture;
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
@@ -432,4 +433,24 @@ fn sheet_doc_zoom_commands_are_noops_on_non_matching_tabs(cx: &mut TestAppContex
     let text = std::fs::read_to_string(&txt).unwrap();
     assert_eq!(text, "hello world", "no-op on an editor tab");
     std::fs::remove_dir_all(dir).ok();
+}
+
+/// One AppKit pinch event is one zoom step: 100% × 1.25, not 156% (#675).
+#[gpui::test]
+fn one_pinch_event_zooms_once_and_smart_magnify_resets(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = media_workspace(cx, "one-pinch.csv", |path| {
+        std::fs::write(path, "a,b\n1,2\n").unwrap();
+    });
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    crate::gestures::broadcast(ZoomGesture::Magnify(1.25));
+    cx.run_until_parked();
+    assert_eq!(zoom_label_of(cx, &window, &workspace), "125%");
+
+    crate::gestures::broadcast(ZoomGesture::SmartMagnify);
+    cx.run_until_parked();
+    assert_eq!(zoom_label_of(cx, &window, &workspace), "100% (1:1)");
 }
