@@ -15,7 +15,7 @@ pub use pdf_routes::PdfExportKind;
 
 pub use batch::{
     BatchItem, BatchPlan, BatchRequest, BatchSource, ItemPlan, OutputPolicy, batch_applicable,
-    batch_targets, claim_free, plan_batch,
+    batch_targets, claim_free, plan_batch, plan_batch_with_engine,
 };
 pub use schema::{
     OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, Secret, ValidationError,
@@ -1195,6 +1195,62 @@ impl TargetOption {
     }
 }
 
+impl From<ResolvedRoute> for TargetOption {
+    fn from(resolved: ResolvedRoute) -> Self {
+        Self {
+            route_id: resolved.route.id,
+            target: resolved.route.target,
+            operation: resolved.route.operation,
+            engine: resolved.route.engine,
+            availability: resolved.availability,
+            schema: resolved.route.schema,
+            notes: resolved.notes,
+            summary: resolved.route.summary,
+            provider: resolved.route.provider,
+        }
+    }
+}
+
+/// The engines that can run this conversion here, for the manual picker: the
+/// default first, then by tier.
+pub fn engine_choices(
+    source: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    caps: &ToolCapabilities,
+) -> Vec<EngineTier> {
+    let native_macos = native_macos_available();
+    let Some(default) = resolve_route(source, operation, target, None, caps) else {
+        return Vec::new();
+    };
+    let mut engines: Vec<EngineTier> = registry_routes()
+        .into_iter()
+        .filter(|route| {
+            route.operation == operation
+                && route.target == target
+                && route.provider != RouteProvider::PlannedOnly
+                && route.supports_source(source)
+                && route.availability(caps, native_macos).is_available()
+        })
+        .map(|route| route.engine)
+        .collect();
+    engines.sort_by_key(|engine| (*engine != default.route.engine, engine.rank()));
+    let mut seen = std::collections::HashSet::new();
+    engines.retain(|engine| seen.insert(*engine));
+    engines
+}
+
+/// The sheet's entry for `target`, run by `engine` when the user picked one.
+pub fn target_option(
+    source: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    engine: Option<EngineTier>,
+    caps: &ToolCapabilities,
+) -> Option<TargetOption> {
+    resolve_route(source, operation, target, engine, caps).map(Into::into)
+}
+
 /// Full route resolution result including alternate engines for the same target.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRoute {
@@ -1295,22 +1351,12 @@ pub fn available_targets_for_source_with_platform(
             targets.push(route.target);
         }
     }
-    let mut options = Vec::with_capacity(targets.len());
+    let mut options: Vec<TargetOption> = Vec::with_capacity(targets.len());
     for target in targets {
         if let Some(resolved) =
             resolve_route_with_platform(source, operation, target, None, caps, native_macos)
         {
-            options.push(TargetOption {
-                route_id: resolved.route.id,
-                target: resolved.route.target,
-                operation: resolved.route.operation,
-                engine: resolved.route.engine,
-                availability: resolved.availability,
-                schema: resolved.route.schema,
-                notes: resolved.notes,
-                summary: resolved.route.summary,
-                provider: resolved.route.provider,
-            });
+            options.push(resolved.into());
         }
     }
     // Present available targets before unavailable optional-CLI targets, preserving registry order within each group.

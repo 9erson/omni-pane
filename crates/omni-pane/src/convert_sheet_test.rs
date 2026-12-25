@@ -8,7 +8,9 @@ use std::rc::Rc;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use omni_core::Store;
-use omni_core::convert::{FormatId, OperationKind, OptionValue};
+use omni_core::convert::{
+    EngineTier, FormatId, ItemPlan, OperationKind, OptionValue, RouteProvider,
+};
 use omni_core::tools::{Encoders, Tool, ToolCapabilities, ToolId};
 
 use crate::commands::{Command, Overlay};
@@ -1114,4 +1116,107 @@ fn convert_sheet_exports_a_spreadsheet_tab_from_its_file(cx: &mut TestAppContext
 fn convert_sheet_exports_a_word_tab_from_its_file(cx: &mut TestAppContext) {
     let text = convert_viewer_tab(cx, "d.docx", docx_bytes(), FormatId::PlainText, "d.txt");
     assert_eq!(text.trim(), "Hello");
+}
+
+#[gpui::test]
+fn the_sheet_offers_a_manual_engine_choice_when_two_can_run(cx: &mut TestAppContext) {
+    let pandoc = EngineTier::OptionalCli(ToolId::Pandoc);
+    let caps = ToolCapabilities::with([(ToolId::Pandoc, Tool::default())]);
+    let h = harness(cx, &[("d.docx", docx_bytes())], caps);
+    h.run(cx, Command::Convert);
+    h.window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, FormatId::Html, window, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear());
+    assert!(visual.debug_bounds("convert-engine-row").is_some());
+    let engine = |cx: &mut TestAppContext| {
+        h.workspace.read_with(cx, |ws, _| {
+            let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                panic!("ConvertSheet did not open");
+            };
+            assert!(sheet.can_run());
+            sheet.selected_option().unwrap().engine
+        })
+    };
+    assert_eq!(engine(cx), EngineTier::BuiltIn, "the default leads");
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .update(cx, |ws, cx| ws.convert_select_engine(pandoc, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(engine(cx), pandoc);
+    // The pick stays with its target while the user looks at others.
+    h.window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, FormatId::PlainText, window, cx);
+        })
+        .unwrap();
+    h.workspace.read_with(cx, |ws, _| {
+        let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+            panic!("ConvertSheet did not open");
+        };
+        assert!(sheet.engines.is_empty(), "one engine needs no picker");
+    });
+    h.window
+        .update(cx, |_, window, cx| {
+            workspace_select_target(&h.workspace, FormatId::Html, window, cx);
+        })
+        .unwrap();
+    assert_eq!(engine(cx), pandoc);
+}
+
+#[gpui::test]
+fn a_batch_engine_pick_applies_to_every_file(cx: &mut TestAppContext) {
+    let pandoc = EngineTier::OptionalCli(ToolId::Pandoc);
+    let caps = ToolCapabilities::with([(ToolId::Pandoc, Tool::default())]);
+    let h = harness(cx, &[], caps);
+    let paths: Vec<PathBuf> = ["a.html", "b.html"]
+        .into_iter()
+        .map(|name| {
+            let path = h.dir.path().canonicalize().unwrap().join(name);
+            std::fs::write(&path, "<h1>Hi</h1>").unwrap();
+            path
+        })
+        .collect();
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.open_batch_sheet(OperationKind::Convert, paths, window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.convert_select_target(FormatId::Markdown, window, cx);
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("ConvertSheet did not open");
+                };
+                let offered: Vec<EngineTier> = sheet.engines.iter().map(|e| e.0).collect();
+                assert_eq!(offered, [EngineTier::BuiltIn, pandoc]);
+                ws.convert_select_engine(pandoc, window, cx);
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("ConvertSheet did not open");
+                };
+                let plan = &sheet.batch.as_ref().unwrap().plan;
+                assert_eq!(plan.runnable(), 2);
+                assert!(plan.items.iter().all(|item| matches!(
+                    item.plan,
+                    ItemPlan::Run {
+                        provider: RouteProvider::Office {
+                            engine: ToolId::Pandoc,
+                            ..
+                        },
+                        ..
+                    }
+                )));
+            });
+        })
+        .unwrap();
 }

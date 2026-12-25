@@ -559,3 +559,85 @@ fn viewer_exports_cover_saved_pdf_spreadsheet_and_word_files() {
     let editor = SourceInfo::for_editor(Some(std::path::Path::new("a.csv")), false);
     assert!(targets(&editor).is_empty());
 }
+
+#[test]
+fn a_picked_engine_replaces_the_default_for_one_file_and_a_batch() {
+    let caps = ToolCapabilities::with([(ToolId::Pandoc, Tool::default())]);
+    let docx = SourceInfo::new(FormatId::Docx);
+    let pandoc = EngineTier::OptionalCli(ToolId::Pandoc);
+    // The default leads; a missing LibreOffice is not offered.
+    assert_eq!(
+        engine_choices(&docx, OperationKind::Convert, FormatId::Html, &caps),
+        [EngineTier::BuiltIn, pandoc]
+    );
+    // Planned-only alternates are not choices.
+    let png = SourceInfo::new(FormatId::Png);
+    let ffmpeg = ToolCapabilities::with([(ToolId::Ffmpeg, Tool::default())]);
+    assert_eq!(
+        engine_choices(&png, OperationKind::Convert, FormatId::Jpeg, &ffmpeg),
+        [EngineTier::BuiltIn]
+    );
+    let picked = target_option(
+        &docx,
+        OperationKind::Convert,
+        FormatId::Html,
+        Some(pandoc),
+        &caps,
+    )
+    .unwrap();
+    assert_eq!(picked.engine, pandoc);
+
+    let sources: Vec<BatchSource> = [("a.docx", FormatId::Docx), ("b.csv", FormatId::Csv)]
+        .into_iter()
+        .map(|(name, format)| BatchSource {
+            path: PathBuf::from(name),
+            info: Some(SourceInfo::new(format)),
+            problem: None,
+        })
+        .collect();
+    let request = BatchRequest {
+        operation: OperationKind::Convert,
+        target: Some(FormatId::Html),
+        values: OptionValues::new(),
+        output: OutputPolicy::Sibling,
+    };
+    let plan = plan_batch_with_engine(&sources, &request, Some(pandoc), &caps);
+    assert!(matches!(
+        plan.items[0].plan,
+        ItemPlan::Run {
+            provider: RouteProvider::Office {
+                engine: ToolId::Pandoc,
+                ..
+            },
+            ..
+        }
+    ));
+    // A file the picked engine cannot convert is skipped by name, not
+    // quietly sent elsewhere.
+    let ItemPlan::Skip(reason) = &plan.items[1].plan else {
+        panic!("the CSV has no Pandoc route: {:?}", plan.items[1].plan);
+    };
+    assert!(reason.contains("Pandoc"), "{reason}");
+}
+
+#[test]
+fn a_batch_uses_an_unattended_engine_when_the_default_needs_an_open_tab() {
+    let sources = [BatchSource {
+        path: PathBuf::from("a.docx"),
+        info: Some(SourceInfo::new(FormatId::Docx)),
+        problem: None,
+    }];
+    let caps = ToolCapabilities::with([(ToolId::Pandoc, Tool::default())]);
+    assert!(
+        batch_targets(&sources, OperationKind::Convert, &caps)
+            .iter()
+            .any(|t| t.target == FormatId::Html && t.is_available())
+    );
+    let request = BatchRequest {
+        operation: OperationKind::Convert,
+        target: Some(FormatId::Html),
+        values: OptionValues::new(),
+        output: OutputPolicy::Sibling,
+    };
+    assert_eq!(plan_batch(&sources, &request, &caps).runnable(), 1);
+}

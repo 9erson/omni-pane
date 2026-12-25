@@ -7,9 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::{
-    FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
+    EngineTier, FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
     RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
-    base_output_name, exec, fidelity_notes, registry_routes, resolve_route_for_options, schema,
+    base_output_name, engine_choices, exec, fidelity_notes, registry_routes, resolve_route,
+    resolve_route_for_options, schema, target_option,
 };
 use crate::archive_create::Entry;
 use crate::jobs::{
@@ -97,9 +98,9 @@ pub fn batch_targets(
     let mut targets: Vec<(TargetOption, usize)> = Vec::new();
     for info in sources.iter().filter_map(|s| s.info.as_ref()) {
         for option in available_targets_for_source(info, operation, caps) {
-            if !option.provider.is_batchable() {
+            let Some(option) = unattended(info, option, caps) else {
                 continue;
-            }
+            };
             match targets.iter_mut().find(|(t, _)| t.target == option.target) {
                 Some((existing, count)) => {
                     *count += 1;
@@ -113,6 +114,24 @@ pub fn batch_targets(
     }
     targets.sort_by_key(|(t, count)| (!t.is_available(), std::cmp::Reverse(*count)));
     targets.into_iter().map(|(t, _)| t).collect()
+}
+
+/// `option` as a batch can run it: itself, or else the first other engine
+/// that needs no open tab.
+fn unattended(
+    info: &SourceInfo,
+    option: TargetOption,
+    caps: &ToolCapabilities,
+) -> Option<TargetOption> {
+    if option.provider.is_batchable() {
+        return Some(option);
+    }
+    engine_choices(info, option.operation, option.target, caps)
+        .into_iter()
+        .filter_map(|engine| {
+            target_option(info, option.operation, option.target, Some(engine), caps)
+        })
+        .find(|other| other.provider.is_batchable())
 }
 
 /// Where a batch writes.
@@ -172,6 +191,17 @@ pub fn plan_batch(
     request: &BatchRequest,
     caps: &ToolCapabilities,
 ) -> BatchPlan {
+    plan_batch_with_engine(sources, request, None, caps)
+}
+
+/// [`plan_batch`] with the engine the user picked. A source that engine cannot
+/// convert is skipped and says so.
+pub fn plan_batch_with_engine(
+    sources: &[BatchSource],
+    request: &BatchRequest,
+    engine: Option<EngineTier>,
+    caps: &ToolCapabilities,
+) -> BatchPlan {
     let operation = request.operation;
     let mut fields = Vec::new();
     let mut keys = BTreeSet::new();
@@ -179,7 +209,7 @@ pub fn plan_batch(
     let items = sources
         .iter()
         .map(|source| {
-            let plan = match plan_item(source, request, caps) {
+            let plan = match plan_item(source, request, engine, caps) {
                 Ok((route, info)) => {
                     for field in &route.schema.fields {
                         if keys.insert(field.key) {
@@ -241,6 +271,7 @@ pub fn plan_batch(
 fn plan_item(
     source: &BatchSource,
     request: &BatchRequest,
+    engine: Option<EngineTier>,
     caps: &ToolCapabilities,
 ) -> Result<(super::ConversionRoute, SourceInfo), String> {
     if let Some(problem) = &source.problem {
@@ -258,14 +289,39 @@ fn plan_item(
             target
         }
     };
-    let resolved =
-        resolve_route_for_options(info, request.operation, target, request.values.keys(), caps)
-            .filter(|r| r.route.provider.is_batchable())
-            .ok_or_else(|| match request.operation {
-                OperationKind::Optimize => format!("{format} cannot be optimized"),
-                OperationKind::Watermark => format!("{format} cannot be watermarked"),
-                _ => format!("{format} cannot be converted to {}", target.label()),
-            })?;
+    let resolved = match engine {
+        Some(engine)
+            if !engine_choices(info, request.operation, target, caps).contains(&engine) =>
+        {
+            return Err(format!(
+                "{} cannot make this conversion",
+                engine.badge_label()
+            ));
+        }
+        Some(engine) => resolve_route(info, request.operation, target, Some(engine), caps),
+        None => {
+            resolve_route_for_options(info, request.operation, target, request.values.keys(), caps)
+        }
+    };
+    // The default may need an open tab while another engine does not.
+    let resolved = match resolved {
+        Some(found) if engine.is_none() && !found.route.provider.is_batchable() => {
+            engine_choices(info, request.operation, target, caps)
+                .into_iter()
+                .filter_map(|other| {
+                    resolve_route(info, request.operation, target, Some(other), caps)
+                })
+                .find(|other| other.route.provider.is_batchable())
+        }
+        found => found,
+    };
+    let resolved = resolved
+        .filter(|r| r.route.provider.is_batchable())
+        .ok_or_else(|| match request.operation {
+            OperationKind::Optimize => format!("{format} cannot be optimized"),
+            OperationKind::Watermark => format!("{format} cannot be watermarked"),
+            _ => format!("{format} cannot be converted to {}", target.label()),
+        })?;
     if let Some(reason) = resolved.availability.reason() {
         return Err(reason.to_owned());
     }

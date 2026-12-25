@@ -68,6 +68,8 @@ pub(crate) struct BatchState {
     pub(crate) previews: Vec<String>,
     /// #641: every output goes into one ZIP instead.
     pub(crate) pack: bool,
+    /// The engine the user picked, when not the default.
+    engine: Option<convert::EngineTier>,
     caps: ToolCapabilities,
     /// Holds keyboard focus when there is no target filter (`Optimize`).
     focus: gpui::FocusHandle,
@@ -87,7 +89,8 @@ impl BatchState {
             values: values.clone(),
             output: self.output.clone(),
         };
-        self.plan = convert::plan_batch(&self.sources, &request, &self.caps);
+        self.plan =
+            convert::plan_batch_with_engine(&self.sources, &request, self.engine, &self.caps);
         if let Some(suffix) = suffix {
             self.plan.apply_suffix(suffix);
         }
@@ -200,6 +203,8 @@ pub(crate) struct ConvertSheet {
     pub(crate) save_name: Option<Entity<InputState>>,
     /// The step chain, once "+ Add Step" was used (#637).
     pub(crate) chain: Option<chain::ChainState>,
+    /// Engines that can run the selected target, offered when more than one.
+    pub(crate) engines: Vec<(convert::EngineTier, gpui::FocusHandle)>,
     /// The files a thumbnail or contact-sheet form works on (#643).
     pub(crate) stills: Vec<PathBuf>,
 }
@@ -244,6 +249,81 @@ impl ConvertSheet {
 
     pub(crate) fn preview_name(&self) -> Option<&str> {
         self.preview_name.as_deref()
+    }
+
+    /// The sources whose engines the picker covers, with each one's target.
+    fn engine_sources(&self, target: FormatId) -> Vec<(&SourceInfo, FormatId)> {
+        let own_format = matches!(
+            self.operation,
+            OperationKind::Optimize | OperationKind::Watermark
+        );
+        match &self.batch {
+            Some(batch) => batch
+                .sources
+                .iter()
+                .filter_map(|source| source.info.as_ref())
+                .map(|info| (info, if own_format { info.format } else { target }))
+                .collect(),
+            None => vec![(&self.source.info, target)],
+        }
+    }
+
+    fn engine_choices(
+        &self,
+        target: FormatId,
+        caps: &ToolCapabilities,
+    ) -> Vec<convert::EngineTier> {
+        let mut engines = Vec::new();
+        // Still forms (#643) are always built in.
+        if !self.stills.is_empty() {
+            return engines;
+        }
+        for (info, target) in self.engine_sources(target) {
+            for engine in convert::engine_choices(info, self.operation, target, caps) {
+                // A batch cannot drive an open tab's own exporter.
+                let runs = self.batch.is_none()
+                    || convert::target_option(info, self.operation, target, Some(engine), caps)
+                        .is_some_and(|option| option.provider.is_batchable());
+                if runs && !engines.contains(&engine) {
+                    engines.push(engine);
+                }
+            }
+        }
+        engines
+    }
+
+    /// Run the selected target with `engine`, and show that engine's options.
+    fn select_engine(
+        &mut self,
+        engine: convert::EngineTier,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(target) = self.selected_target else {
+            return;
+        };
+        let caps = crate::engines::capabilities(cx);
+        let picked = self
+            .engine_sources(target)
+            .into_iter()
+            .find(|(info, to)| {
+                convert::engine_choices(info, self.operation, *to, &caps).contains(&engine)
+            })
+            .and_then(|(info, to)| {
+                convert::target_option(info, self.operation, to, Some(engine), &caps)
+            });
+        let Some(mut picked) = picked else {
+            return;
+        };
+        // Optimize batches list their files' own formats under one entry.
+        picked.target = target;
+        if let Some(slot) = self.targets.iter_mut().find(|o| o.target == target) {
+            *slot = picked;
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.engine = Some(engine);
+        }
+        self.select_target(target, window, cx);
     }
 
     fn replan(&mut self) {
@@ -306,8 +386,24 @@ impl ConvertSheet {
         } else {
             OptionValues::new()
         };
+        // A batch pick belongs to the target it was made for.
+        if let Some(batch) = &mut self.batch
+            && self.selected_target != Some(target)
+        {
+            batch.engine = None;
+        }
         self.selected_target = Some(target);
         self.schema = opt.schema;
+        let caps = crate::engines::capabilities(cx);
+        let choices = self.engine_choices(target, &caps);
+        self.engines = if choices.len() > 1 {
+            choices
+                .into_iter()
+                .map(|engine| (engine, cx.focus_handle()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(batch) = &mut self.batch {
             batch.replan(
                 self.operation,
@@ -1004,6 +1100,7 @@ impl Workspace {
             ),
             previews: Vec::new(),
             pack: false,
+            engine: None,
             caps: crate::engines::capabilities(cx),
             focus: cx.focus_handle(),
         };
@@ -1192,6 +1289,7 @@ impl Workspace {
             save_name: None,
             chain: None,
             stills: Vec::new(),
+            engines: Vec::new(),
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);
@@ -1279,6 +1377,19 @@ impl Workspace {
             return;
         };
         sheet.select_target(target, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn convert_select_engine(
+        &mut self,
+        engine: convert::EngineTier,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        sheet.select_engine(engine, window, cx);
         cx.notify();
     }
 
@@ -2117,6 +2228,59 @@ pub(crate) fn render_overlay_convert(
             .child(text)
     });
 
+    let engine_row = (chain.is_none() && !sheet.engines.is_empty()).then(|| {
+        let current = selected.map(|opt| opt.engine);
+        // A batch with no pick runs each file's own default.
+        let automatic = batch.is_some_and(|batch| batch.engine.is_none());
+        let chips = sheet
+            .engines
+            .iter()
+            .enumerate()
+            .map(|(index, (engine, focus))| {
+                let engine = *engine;
+                let is_selected = !automatic && current == Some(engine);
+                div()
+                    .id(("convert-engine", index))
+                    .track_focus(
+                        &focus
+                            .clone()
+                            .tab_stop(true)
+                            .tab_index((60 + index) as isize),
+                    )
+                    .focusable()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .text_size(px(11.))
+                    .cursor_pointer()
+                    .border_color(if is_selected {
+                        cx.theme().accent
+                    } else {
+                        cx.theme().border
+                    })
+                    .when(is_selected, |el| el.bg(cx.theme().secondary))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
+                        if event.keystroke.key == "space" {
+                            this.convert_select_engine(engine, w, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.convert_select_engine(engine, w, cx);
+                    }))
+                    .child(engine.badge_label())
+            });
+        div()
+            .debug_selector(|| "convert-engine-row".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(div().text_size(px(11.)).text_color(muted).child("Engine"))
+            .children(chips)
+    });
+
     let visible_fields: Vec<OptionField> = sheet
         .schema
         .visible_fields(&sheet.source.info, &sheet.values)
@@ -2209,6 +2373,7 @@ pub(crate) fn render_overlay_convert(
             el.child(Input::new(&sheet.filter).tab_index(1))
                 .child(div().flex().flex_wrap().gap_1().children(target_chips))
         })
+        .children(engine_row)
         .when_some(selected, |el, opt| {
             el.child(
                 div()
