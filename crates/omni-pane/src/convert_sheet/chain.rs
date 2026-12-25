@@ -3,12 +3,13 @@
 //! pre-flight, and Run submits one managed pipeline job.
 
 use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, Focusable as _, Window, div, prelude::*, px};
 use gpui_component::{
-    ActiveTheme, Disableable as _, Sizable,
+    ActiveTheme, Sizable,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -607,8 +608,10 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                         .tab_index(300 + 2 * index as isize)
                         .label("↑")
                         .accessibility_label(format!("Raise step {}", index + 1))
-                        .disabled(index == 0)
-                        .on_click(cx.listener(move |this, _, _, cx| this.chain_raise(index, cx))),
+                        .on_press_unless(
+                            index == 0,
+                            cx.listener(move |this, _, _, cx| this.chain_raise(index, cx)),
+                        ),
                 )
                 .child(
                     Button::new(("chain-remove", index))

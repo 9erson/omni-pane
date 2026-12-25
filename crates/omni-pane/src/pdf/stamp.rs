@@ -461,25 +461,31 @@ impl PdfView {
                                 gpui_component::Size::Small,
                             )
                             .primary()
-                            .disabled(busy)
                             .label("Apply to Document")
-                            .on_click(cx.listener(|this, _, w, cx| this.apply_stamp(w, cx))),
+                            .on_press_unless(
+                                busy,
+                                cx.listener(|this, _, w, cx| this.apply_stamp(w, cx)),
+                            ),
                         )
                     })
                     .child(
                         crate::ui::labeled_button("pdf-stamp-export", gpui_component::Size::Small)
-                            .disabled(busy)
                             .label(match &panel.batch {
                                 Some(paths) => format!("Number {} PDFs", paths.len()),
                                 None => "Export Copy".to_owned(),
                             })
-                            .on_click(cx.listener(|this, _, w, cx| this.export_stamp(w, cx))),
+                            .on_press_unless(
+                                busy,
+                                cx.listener(|this, _, w, cx| this.export_stamp(w, cx)),
+                            ),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-stamp-cancel", gpui_component::Size::Small)
-                            .disabled(busy)
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_stamp(w, cx))),
+                            .on_press_unless(
+                                busy,
+                                cx.listener(|this, _, w, cx| this.close_stamp(w, cx)),
+                            ),
                     ),
             )
             .into_any_element()

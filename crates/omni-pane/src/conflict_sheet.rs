@@ -12,6 +12,7 @@ use crate::Workspace;
 use crate::commands::Overlay;
 use crate::files::OperationGuard;
 use crate::large_file::LargeFile;
+use crate::surface_a11y::OnPress as _;
 use gpui::{Context, Window, prelude::*, px};
 use gpui_component::ActiveTheme;
 use omni_core::archive_extract::ConflictDecisions;
@@ -259,7 +260,7 @@ pub(crate) fn render_overlay_conflict(
                         .aria_description("Overwrites the existing file")
                         .aria_toggled(crate::ui::toggled(replace))
                         .child(choice("Replace", replace))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.conflict_row_clicked(&for_replace, true, w, cx);
                         })),
                 )
@@ -271,7 +272,7 @@ pub(crate) fn render_overlay_conflict(
                         .aria_description("Keeps the existing file, the default")
                         .aria_toggled(crate::ui::toggled(!replace))
                         .child(choice("Skip", !replace))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.conflict_row_clicked(&name, false, w, cx);
                         })),
                 )
@@ -286,7 +287,7 @@ pub(crate) fn render_overlay_conflict(
                     "Apply to all collisions: {}",
                     if sheet.apply_to_all { "On" } else { "Off" }
                 ))
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.conflict_apply_all_toggled(cx);
                 })),
         )
@@ -300,7 +301,7 @@ pub(crate) fn render_overlay_conflict(
                         .role(gpui::Role::Button)
                         .aria_label("Cancel")
                         .child("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.conflict_cancelled(w, cx);
                         })),
                 )
@@ -310,7 +311,7 @@ pub(crate) fn render_overlay_conflict(
                         .role(gpui::Role::Button)
                         .aria_label("Skip All")
                         .child("Skip All")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.conflict_replace_all_clicked(false, w, cx);
                         })),
                 )
@@ -321,7 +322,7 @@ pub(crate) fn render_overlay_conflict(
                         .aria_label("Replace All")
                         .aria_description("Destructive: overwrites every existing file")
                         .child("Replace All")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.conflict_replace_all_clicked(true, w, cx);
                         })),
                 )
@@ -333,7 +334,7 @@ pub(crate) fn render_overlay_conflict(
                         .aria_description("Default action")
                         .bg(cx.theme().border)
                         .child("Extract")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.conflict_extract_clicked(w, cx);
                         })),
                 ),

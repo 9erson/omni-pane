@@ -7,6 +7,7 @@
 mod visual;
 
 use super::*;
+use crate::surface_a11y::OnPress as _;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{CompareCommand, ViewerCommand};
@@ -672,7 +673,7 @@ impl CompareView {
                                     gpui_component::Size::Medium,
                                 )
                                 .label("Unlock")
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     move |this, _, window, cx| this.unlock(side, window, cx),
                                 )),
                             ),
@@ -956,7 +957,7 @@ impl CompareView {
             .label(label)
             .when(self.mode == mode, |b| b.primary())
             .toggled(self.mode == mode)
-            .on_click(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
+            .on_press(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
             .into_any_element()
     }
 
@@ -971,7 +972,7 @@ impl CompareView {
                     b.when_some(name, |b, name| b.accessibility_label(name))
                 })
                 .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
+                .on_press(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
                 .into_any_element()
         };
         let text = |label: String| div().child(label).into_any_element();
@@ -1025,7 +1026,7 @@ impl CompareView {
         let button = |id: &'static str, label: &'static str, command: CompareCommand| {
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
+                .on_press(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
         };
         let position = match (&self.result, self.current) {
             (Some(r), Some(i)) => format!("{} of {}", i + 1, r.changes.len()),

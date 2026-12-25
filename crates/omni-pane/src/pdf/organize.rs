@@ -121,7 +121,7 @@ fn chip(
         .label(label)
         .when(selected, |b| b.primary())
         .toggled(selected)
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_press(cx.listener(move |this, _, _, cx| {
             pick(this, cx);
             cx.notify();
         }))

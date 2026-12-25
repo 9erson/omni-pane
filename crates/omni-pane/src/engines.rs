@@ -1,6 +1,7 @@
 //! Settings > Local Engines (#619): a read-only view of the optional
 //! command-line engines [`omni_core::tools`] finds on this Mac.
 
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use gpui::{App, Context, FontWeight, Global, div, prelude::*, px};
 use gpui_component::ActiveTheme;
@@ -175,7 +176,7 @@ pub(crate) fn render_section(query: &str, cx: &mut Context<Workspace>) -> Option
                 .when(!scanning, |el| {
                     el.cursor_pointer()
                         .hover(|s| s.bg(cx.theme().muted))
-                        .on_click(cx.listener(|_, _, _, cx| rescan(cx)))
+                        .on_press(cx.listener(|_, _, _, cx| rescan(cx)))
                 })
                 .child(if scanning { "Scanning…" } else { "Re-scan" }),
         );

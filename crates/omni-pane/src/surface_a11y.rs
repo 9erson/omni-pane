@@ -4,7 +4,9 @@ use gpui::{
     AccessibleAction, App, ClickEvent, InteractiveElement, ParentElement as _, Role, SharedString,
     Stateful, StatefulInteractiveElement, Styled as _, Window,
 };
-use gpui_component::{button::Button, live_region::LiveRegion};
+use gpui_component::{
+    Disableable as _, Selectable as _, button::Button, checkbox::Checkbox, live_region::LiveRegion,
+};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -77,7 +79,8 @@ impl OnPress for Stateful<gpui::Div> {
     }
 }
 
-/// Not for a button that can be disabled: the press would still run.
+/// For a button that can be disabled, use [`PressUnless`]: here the press
+/// would still run.
 impl OnPress for Button {
     fn on_press(self, press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         /// GPUI Component's button has no action setter of its own.
@@ -95,6 +98,48 @@ impl OnPress for Button {
                 press(&ClickEvent::default(), window, cx)
             })
             .0
+    }
+}
+
+pub(crate) trait PressUnless: Sized {
+    /// [`OnPress::on_press`], with the button disabled and no press taken
+    /// while `disabled`.
+    fn on_press_unless(
+        self,
+        disabled: bool,
+        press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self;
+}
+
+impl PressUnless for Button {
+    fn on_press_unless(
+        self,
+        disabled: bool,
+        press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        if disabled {
+            self.disabled(true)
+        } else {
+            self.on_press(press)
+        }
+    }
+}
+
+pub(crate) trait OnTick: Sized {
+    /// Takes the state asked for by a click, a key or assistive technology.
+    /// Set `checked` first. Not for a checkbox that can be disabled.
+    fn on_tick(self, change: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self;
+}
+
+impl OnTick for Checkbox {
+    fn on_tick(self, change: impl Fn(&bool, &mut Window, &mut App) + 'static) -> Self {
+        let next = !self.is_selected();
+        let change = Rc::new(change);
+        let click = change.clone();
+        self.on_change(move |next, window, cx| click(next, window, cx))
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                change(&next, window, cx)
+            })
     }
 }
 
@@ -138,6 +183,36 @@ pub(crate) fn spoken_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether each control offers a press to assistive technology.
+    #[gpui::test]
+    fn only_an_enabled_control_offers_a_press(cx: &mut gpui::TestAppContext) {
+        use gpui::prelude::*;
+        struct Controls;
+        impl gpui::Render for Controls {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                gpui::div()
+                    .child(
+                        Button::new("on")
+                            .label("On")
+                            .on_press_unless(false, |_, _, _| {}),
+                    )
+                    .child(
+                        Button::new("off")
+                            .label("Off")
+                            .on_press_unless(true, |_, _, _| {}),
+                    )
+                    .child(Checkbox::new("tick").label("Tick").on_tick(|_, _, _| {}))
+            }
+        }
+        cx.update(gpui_component::init);
+        let window = cx.add_window(|_, _| Controls);
+        let tree = crate::accessibility_tree::AccessibilityTree::connect(window, cx);
+        let offers = |role, name| tree.node(role, name).offers(AccessibleAction::Click);
+        assert!(offers(Role::Button, "On"));
+        assert!(!offers(Role::Button, "Off"));
+        assert!(offers(Role::CheckBox, "Tick"));
+    }
 
     #[test]
     fn surfaces_that_cannot_be_edited_say_so() {

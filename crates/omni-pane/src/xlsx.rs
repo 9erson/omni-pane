@@ -1,4 +1,5 @@
 use super::{Command, name};
+use crate::surface_a11y::OnPress as _;
 use crate::surface_a11y::announce;
 use crate::text_input::SetText as _;
 use gpui::Role;
@@ -3244,7 +3245,7 @@ impl SheetView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.sort = omni_core::sheet_edit::header_sort_toggle(this.sort, j);
                         this.refresh_order();
                         cx.notify();
@@ -3337,7 +3338,7 @@ impl SheetView {
                     })
                     .when(!active, |el| el.text_color(cx.theme().muted_foreground))
                     .child(name_label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.select_sheet(index as u32, window, cx);
                     })),
             );
@@ -3801,7 +3802,7 @@ impl SheetView {
         let button = |id: &'static str, label: String, action: A| {
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
-                .on_click(cx.listener(move |this, _, w, cx| this.run_action(action, w, cx)))
+                .on_press(cx.listener(move |this, _, w, cx| this.run_action(action, w, cx)))
         };
         let bar = |id: &'static str| {
             div()

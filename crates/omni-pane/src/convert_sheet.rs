@@ -5,6 +5,8 @@
 //! preview. Submitting dispatches a managed job onto [`crate::jobs::JobManager`].
 
 use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::OnTick as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::text_input::SetText as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
 use gpui_base::A11yDisabledExt as _;
 use gpui_component::{
-    ActiveTheme, Disableable as _, Sizable,
+    ActiveTheme, Sizable,
     button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -2254,7 +2256,7 @@ pub(crate) fn render_overlay_convert(
                         cx.stop_propagation();
                     }
                 }))
-                .on_click(cx.listener(move |this, _, w, cx| {
+                .on_press(cx.listener(move |this, _, w, cx| {
                     this.convert_select_target(target, w, cx);
                 }))
                 .child(target.label())
@@ -2326,7 +2328,7 @@ pub(crate) fn render_overlay_convert(
                             cx.stop_propagation();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         this.convert_select_engine(engine, w, cx);
                     }))
                     .child(engine.badge_label())
@@ -2540,7 +2542,6 @@ pub(crate) fn render_overlay_convert(
                     crate::ui::labeled_button("convert-run", gpui_component::Size::Small)
                         .primary()
                         .tab_index(901)
-                        .disabled(!can_run)
                         .label(if chain.is_some() {
                             "Run Pipeline"
                         } else if sheet.operation == OperationKind::Optimize {
@@ -2554,9 +2555,12 @@ pub(crate) fn render_overlay_convert(
                         } else {
                             "Convert"
                         })
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.convert_sheet_run(w, cx);
-                        })),
+                        .on_press_unless(
+                            !can_run,
+                            cx.listener(|this, _, w, cx| {
+                                this.convert_sheet_run(w, cx);
+                            }),
+                        ),
                 ),
         )
         .into_any_element()
@@ -2634,7 +2638,7 @@ fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyE
             Checkbox::new("convert-pack-zip")
                 .label("Pack outputs into ZIP archive")
                 .checked(batch.pack)
-                .on_click(cx.listener(|this, next: &bool, _, cx| {
+                .on_tick(cx.listener(|this, next: &bool, _, cx| {
                     this.convert_set_pack(*next, cx);
                 })),
         )
@@ -2673,7 +2677,7 @@ fn render_option_field(
                 .tab_index(base_tab_index)
                 .label(field.label)
                 .checked(checked)
-                .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                .on_tick(cx.listener(move |this, next: &bool, _, cx| {
                     this.convert_set_value(key, OptionValue::Bool(*next), cx);
                 }))
                 .into_any_element()
@@ -2708,7 +2712,7 @@ fn render_option_field(
                         } else {
                             cx.theme().background
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.convert_set_value(
                                 key,
                                 OptionValue::Choice(choice_id.to_owned()),

@@ -3,6 +3,8 @@
 //! managed job that either swaps each file for a checked private copy (`Save`)
 //! or publishes a new sibling (`Save Copy`).
 
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::text_input::SetText as _;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use gpui::{
     ParentElement, Styled, Window, div, img, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable,
+    ActiveTheme,
     button::ButtonVariants,
     input::{Input, InputState},
 };
@@ -450,20 +452,24 @@ fn cover_row(sheet: &AudioTagSheet, cx: &mut Context<Workspace>) -> AnyElement {
         .child(
             crate::ui::labeled_button("audio-tags-cover", gpui_component::Size::XSmall)
                 .label("Choose Image…")
-                .disabled(!sheet.loaded())
-                .on_click(cx.listener(|this, _, w, cx| this.choose_audio_cover(w, cx))),
+                .on_press_unless(
+                    !sheet.loaded(),
+                    cx.listener(|this, _, w, cx| this.choose_audio_cover(w, cx)),
+                ),
         )
         .child(
             crate::ui::labeled_button("audio-tags-cover-remove", gpui_component::Size::XSmall)
                 .label("Remove")
-                .disabled(!sheet.loaded())
-                .on_click(cx.listener(|this, _, _, cx| this.set_audio_cover(TagEdit::Clear, cx))),
+                .on_press_unless(
+                    !sheet.loaded(),
+                    cx.listener(|this, _, _, cx| this.set_audio_cover(TagEdit::Clear, cx)),
+                ),
         )
         .when(sheet.cover != TagEdit::KeepExisting, |el| {
             el.child(
                 crate::ui::labeled_button("audio-tags-cover-keep", gpui_component::Size::XSmall)
                     .label("Undo")
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.set_audio_cover(TagEdit::KeepExisting, cx)
                     })),
             )
@@ -502,7 +508,7 @@ pub(crate) fn render_overlay_audio_tags(
                             gpui_component::Size::XSmall,
                         )
                         .label(if cleared { "Keep" } else { "Clear all" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if let Some(sheet) = this.audio_tag_sheet() {
                                 if !sheet.cleared.remove(&field) {
                                     sheet.cleared.insert(field);
@@ -559,20 +565,24 @@ pub(crate) fn render_overlay_audio_tags(
                 .child(
                     crate::ui::labeled_button("audio-tags-cancel", gpui_component::Size::Small)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.close_audio_tag_sheet(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.close_audio_tag_sheet(w, cx))),
                 )
                 .child(
                     crate::ui::labeled_button("audio-tags-copy", gpui_component::Size::Small)
                         .label("Save Copy")
-                        .disabled(blocked)
-                        .on_click(cx.listener(|this, _, w, cx| this.save_audio_tags(true, w, cx))),
+                        .on_press_unless(
+                            blocked,
+                            cx.listener(|this, _, w, cx| this.save_audio_tags(true, w, cx)),
+                        ),
                 )
                 .child(
                     crate::ui::labeled_button("audio-tags-save", gpui_component::Size::Small)
                         .primary()
                         .label("Save")
-                        .disabled(blocked)
-                        .on_click(cx.listener(|this, _, w, cx| this.save_audio_tags(false, w, cx))),
+                        .on_press_unless(
+                            blocked,
+                            cx.listener(|this, _, w, cx| this.save_audio_tags(false, w, cx)),
+                        ),
                 ),
         )
         .into_any_element()

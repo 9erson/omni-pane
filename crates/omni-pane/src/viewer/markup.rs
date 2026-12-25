@@ -12,6 +12,7 @@
 //! encrypted store the PDF viewer writes, never a second copy.
 
 use super::ImageView;
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::Role;
@@ -904,7 +905,7 @@ impl ImageView {
                     .text_size(px(12.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.background))
-                    .on_click(move |_, window, cx| {
+                    .on_press(move |_, window, cx| {
                         if let Some(run) = &run {
                             let run = run.clone();
                             window.defer(cx, move |window, cx| run(command, window, cx));
@@ -940,7 +941,7 @@ impl ImageView {
                 .text_color(theme.muted_foreground)
                 .hover(|s| s.text_color(theme.foreground))
                 .child("Cancel")
-                .on_click(move |_, window, cx| {
+                .on_press(move |_, window, cx| {
                     if let Some(run) = &run {
                         let command = Command::Viewer(ViewerCommand::Image(
                             ImageViewCommand::CancelMarkupTool,

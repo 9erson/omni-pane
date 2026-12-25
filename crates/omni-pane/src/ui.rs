@@ -1903,7 +1903,7 @@ impl Render for Workspace {
                                                 ))
                                                 .build(window, cx)
                                             })
-                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                            .on_press(cx.listener(move |this, _, w, cx| {
                                                 this.start_inline_rename(
                                                     crate::RenameTarget::Inspector(current_id),
                                                     rename_path.clone(),
@@ -1986,7 +1986,7 @@ impl Render for Workspace {
                                                         } else {
                                                             "Pin"
                                                         })
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_press(cx.listener(|this, _, _, cx| {
                                                             this.toggle_inspected_pin(cx);
                                                         })),
                                                 )
@@ -2005,7 +2005,7 @@ impl Render for Workspace {
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().muted))
                                                         .child("Clear")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                        .on_press(cx.listener(|this, _, _, cx| {
                                                             this.clear_inspected(cx);
                                                         })),
                                                 ),
@@ -2040,7 +2040,7 @@ impl Render for Workspace {
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(cx.theme().accent))
                                                     .child(label)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                    .on_press(cx.listener(move |this, _, _, cx| {
                                                         this.bind_inspected(path.clone(), cx);
                                                     }))
                                             }),
@@ -2074,7 +2074,7 @@ impl Render for Workspace {
                                         el = el
                                             .cursor_pointer()
                                             .hover(|s| s.bg(cx.theme().muted))
-                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                            .on_press(cx.listener(move |this, _, w, cx| {
                                                 this.run_with_targets(
                                                     cmd,
                                                     Some(vec![target.clone()]),
@@ -2902,7 +2902,7 @@ impl Workspace {
                 .size(px(12.)),
             )
             .child(div().text_size(px(11.)).child(label))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.inspector_sections.toggle(section);
                 cx.notify();
             }))

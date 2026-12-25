@@ -3,6 +3,8 @@
 //! its options and submits one managed job. The password lives in the masked
 //! input and then in that job.
 
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::OnTick as _;
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, FocusHandle, Window, div, prelude::*, px};
@@ -149,7 +151,7 @@ fn choice(
         .selected(selected)
         .when(selected, |b| b.primary())
         .debug_selector(move || format!("archive-{}-{label}", id.0))
-        .on_click(cx.listener(move |this, _, _, cx| this.archive_sheet_set(&change, cx)))
+        .on_press(cx.listener(move |this, _, _, cx| this.archive_sheet_set(&change, cx)))
 }
 
 fn toggle(
@@ -162,7 +164,7 @@ fn toggle(
     Checkbox::new(id)
         .label(label)
         .checked(checked)
-        .on_click(cx.listener(move |this, next: &bool, _, cx| {
+        .on_tick(cx.listener(move |this, next: &bool, _, cx| {
             let next = *next;
             this.archive_sheet_set(|options| change(options, next), cx);
         }))
@@ -298,13 +300,13 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
                 .child(
                     crate::ui::labeled_button("archive-cancel", gpui_component::Size::Small)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.archive_sheet_cancel(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_cancel(w, cx))),
                 )
                 .child(
                     crate::ui::labeled_button("archive-create", gpui_component::Size::Small)
                         .primary()
                         .label("Create")
-                        .on_click(cx.listener(|this, _, w, cx| this.archive_sheet_run(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_run(w, cx))),
                 ),
         )
         .into_any_element()

@@ -8,6 +8,7 @@
 //! engine functions are pure and GPUI-free; [`FindRootsPanel`] owns the
 //! overlay state, background scan dispatch, Replace All staging, and render.
 
+use crate::surface_a11y::OnPress as _;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -745,7 +746,7 @@ impl FindRootsPanel {
                     .aria_label("Replace All")
                     .when(self.searching, |el| el.opacity(0.5))
                     .child("Replace All")
-                    .on_click(cx.listener(|this, _, w, cx| {
+                    .on_press(cx.listener(|this, _, w, cx| {
                         Self::replace_all(this, w, cx);
                     }))
                     .a11y_disabled(self.searching),
@@ -760,7 +761,7 @@ impl FindRootsPanel {
                         "Match case: {}",
                         if self.case_sensitive { "On" } else { "Off" }
                     ))
-                    .on_click(cx.listener(|this, _, w, cx| {
+                    .on_press(cx.listener(|this, _, w, cx| {
                         let search = if let Some(crate::commands::Overlay::FindRoots(panel)) =
                             this.overlay_mut()
                         {
@@ -824,7 +825,7 @@ impl FindRootsPanel {
                                         .aria_selected(index == self.selected)
                                         .child(format!("{}  {}", m.line, m.preview))
                                         .when(index == self.selected, |el| el.bg(cx.theme().accent))
-                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                        .on_press(cx.listener(move |this, _, w, cx| {
                                             Self::jump_to_match(this, &m, w, cx);
                                             if let Some(crate::commands::Overlay::FindRoots(
                                                 panel,

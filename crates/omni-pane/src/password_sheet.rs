@@ -10,6 +10,7 @@
 use crate::Workspace;
 use crate::commands::Overlay;
 use crate::large_file::LargeFile;
+use crate::surface_a11y::OnPress as _;
 use crate::tab_view::TabView;
 use crate::text_input::SetText as _;
 use gpui::{Context, Window, prelude::*, px};
@@ -241,7 +242,7 @@ pub(crate) fn render_overlay_password(
                         .role(gpui::Role::Button)
                         .aria_label("Cancel")
                         .child("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.password_cancelled(w, cx);
                         })),
                 )
@@ -253,7 +254,7 @@ pub(crate) fn render_overlay_password(
                         .aria_description("Default action")
                         .bg(cx.theme().border)
                         .child(if verifying { "Verifying…" } else { "Unlock" })
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.password_verify_clicked(w, cx);
                         })),
                 ),
