@@ -128,6 +128,9 @@ mod image_representations_test;
 mod image_view_test;
 #[cfg(test)]
 mod image_vision_test;
+mod images_pdf;
+#[cfg(test)]
+mod images_pdf_test;
 mod import_copy;
 #[cfg(test)]
 mod import_lifecycle_test;

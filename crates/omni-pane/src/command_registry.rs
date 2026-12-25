@@ -510,6 +510,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Combine Selected Images to PDF…",
+        Command::CombineImagesToPdf,
+        CommandScope::Always,
+    ),
+    spec(
         "Merge CSVs / Sheets into Workbook…",
         Command::MergeSheets,
         CommandScope::Always,
@@ -3075,6 +3080,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSelectionMetadata(true),
     Command::MergeSheets,
     Command::BatesNumberPdfs,
+    Command::CombineImagesToPdf,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

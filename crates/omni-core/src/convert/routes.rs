@@ -12,6 +12,19 @@ use crate::raster_optimize::DEFAULT_PNG_LEVEL;
 use crate::tools::ToolId;
 use crate::vector_convert::VectorOp;
 
+/// What `Combine Selected Images to PDF…` takes.
+const COMBINE_IMAGE_SOURCES: &[FormatId] = &[
+    FormatId::Jpeg,
+    FormatId::Png,
+    FormatId::WebP,
+    FormatId::Tiff,
+    FormatId::Bmp,
+    FormatId::Heic,
+    FormatId::Heif,
+    FormatId::Avif,
+    FormatId::Svg,
+];
+
 const RASTER_BUILTIN_SOURCES: &[FormatId] = &[
     FormatId::Png,
     FormatId::Jpeg,
@@ -2069,6 +2082,59 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
     });
     office_routes(&mut routes);
     table_routes(&mut routes);
+
+    // --- Combine images to PDF (#591) ---
+    routes.push(ConversionRoute {
+        id: "pdf.images.combine",
+        sources: COMBINE_IMAGE_SOURCES,
+        operation: OperationKind::MergeToPdf,
+        target: FormatId::Pdf,
+        engine: EngineTier::BuiltIn,
+        required_encoders: &[],
+        schema: OptionSchema::new(vec![
+            choice(
+                "page_size",
+                "Page Size",
+                "",
+                &[
+                    ("fit", "Fit to Image"),
+                    ("letter", "US Letter"),
+                    ("a4", "A4"),
+                    ("a3", "A3"),
+                    ("a5", "A5"),
+                ],
+            ),
+            choice(
+                "orientation",
+                "Orientation",
+                "",
+                &[
+                    ("auto", "Auto"),
+                    ("portrait", "Portrait"),
+                    ("landscape", "Landscape"),
+                ],
+            ),
+            choice(
+                "margins",
+                "Margins",
+                "",
+                &[
+                    ("none", "None"),
+                    ("small", "Small"),
+                    ("medium", "Medium"),
+                    ("large", "Large"),
+                ],
+            ),
+            choice(
+                "output",
+                "Output",
+                "",
+                &[("combined", "Combined PDF"), ("each", "One PDF per Image")],
+            ),
+        ]),
+        summary: "Combine images into one PDF, or one PDF each",
+        provider: RouteProvider::ImagesToPdf,
+    });
 
     // --- Export as PDF through WebKit (#595) ---
     for (id, sources, viewport, summary) in [

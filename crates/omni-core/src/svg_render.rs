@@ -67,6 +67,12 @@ pub fn rasterize_rgba(path: &std::path::Path, size: SvgSize) -> Result<image::Rg
     rasterize_tree(file_tree(path)?, size)
 }
 
+/// The drawing's own size in SVG units.
+pub fn natural_size(path: &std::path::Path) -> Result<(f64, f64), String> {
+    let size = file_tree(path)?.size();
+    Ok((size.width().into(), size.height().into()))
+}
+
 /// [`rasterize_rgba`] for SVG text this app generated (#646).
 pub fn rasterize_text(text: &str, size: SvgSize) -> Result<image::RgbaImage, String> {
     rasterize_tree(text_tree(text)?, size)

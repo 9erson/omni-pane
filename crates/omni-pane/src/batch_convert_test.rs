@@ -251,6 +251,7 @@ fn sidebar_multi_selection_offers_the_same_batch_verbs(cx: &mut TestAppContext) 
             "Batch Convert…",
             "Batch Optimize…",
             "Watermark Image…",
+            "Combine Selected Images to PDF…",
             "Create Archive…",
             "Generate Thumbnail…",
             "Create Contact Sheet…"

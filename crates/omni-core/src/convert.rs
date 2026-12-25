@@ -1005,6 +1005,8 @@ pub enum RouteProvider {
     /// Print through the app's WebKit seam (#595). Runs only on the desktop
     /// app, which owns the web view.
     WebPdf,
+    /// Many images as one PDF, or one each ([`crate::images_to_pdf`], #591).
+    ImagesToPdf,
     /// Archive repack (#649).
     Archive {
         target: FormatId,
@@ -1047,7 +1049,12 @@ impl RouteProvider {
     pub fn is_batchable(self) -> bool {
         !matches!(
             self,
-            Self::PlannedOnly | Self::Viewer { .. } | Self::WebPdf | Self::Capture | Self::Website
+            Self::PlannedOnly
+                | Self::Viewer { .. }
+                | Self::WebPdf
+                | Self::ImagesToPdf
+                | Self::Capture
+                | Self::Website
         )
     }
 }

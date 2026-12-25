@@ -69,6 +69,7 @@ pub enum ExplorerMenuAction {
     BatchConvert,
     BatchOptimize,
     CompressPdfs,
+    CombineImages,
     RepairPdf,
     /// #645: two or more CSV files or spreadsheets.
     MergeSheets,
@@ -130,6 +131,7 @@ pub struct ExplorerMenuFlags {
     pub stills_available: bool,
     pub merge_sheets_available: bool,
     pub bates_available: bool,
+    pub combine_images_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
     pub metadata_edit_available: bool,
@@ -151,6 +153,7 @@ impl Default for ExplorerMenuFlags {
             stills_available: false,
             merge_sheets_available: false,
             bates_available: false,
+            combine_images_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
             metadata_edit_available: false,
@@ -215,6 +218,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::CompressPdfs => "Compress Selected PDFs…",
+        ExplorerMenuAction::CombineImages => "Combine Selected Images to PDF…",
         ExplorerMenuAction::RepairPdf => "Repair PDF…",
         ExplorerMenuAction::MergeSheets => "Merge CSVs / Sheets into Workbook…",
         ExplorerMenuAction::BatesNumber => "Bates Number Selected PDFs…",
@@ -502,6 +506,9 @@ pub fn build_explorer_menu(
     }
     if flags.bates_available {
         item(&mut entries, ExplorerMenuAction::BatesNumber, true, None);
+    }
+    if flags.combine_images_available {
+        item(&mut entries, ExplorerMenuAction::CombineImages, true, None);
     }
     if flags.merge_sheets_available {
         item(&mut entries, ExplorerMenuAction::MergeSheets, true, None);

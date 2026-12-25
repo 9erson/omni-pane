@@ -36,8 +36,8 @@ struct Page {
     top: f32,
 }
 
-/// `None` without the PDFium library, which `scripts/fetch-pdfium.sh` fetches.
-fn pages(pdf: &[u8]) -> Option<Vec<Page>> {
+/// PDFium for a main-thread child; `None` without the library.
+pub(crate) fn pdfium() -> Option<&'static Pdfium> {
     let exe = std::env::current_exe().ok();
     let cwd = std::env::current_dir().ok();
     let bindings = crate::pdf::candidate_pdfium_paths(None, exe.as_deref(), cwd.as_deref())
@@ -47,7 +47,12 @@ fn pages(pdf: &[u8]) -> Option<Vec<Page>> {
     static PDFIUM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let pdfium =
         *PDFIUM.get_or_init(|| Box::leak(Box::new(Pdfium::new(bindings))) as *mut _ as usize);
-    let pdfium = unsafe { &*(pdfium as *const Pdfium) };
+    Some(unsafe { &*(pdfium as *const Pdfium) })
+}
+
+/// `None` without the PDFium library, which `scripts/fetch-pdfium.sh` fetches.
+fn pages(pdf: &[u8]) -> Option<Vec<Page>> {
+    let pdfium = pdfium()?;
     let document = pdfium.load_pdf_from_byte_slice(pdf, None).unwrap();
     Some(
         document

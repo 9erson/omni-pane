@@ -197,6 +197,7 @@ pub(super) enum Command {
     /// #645: merge a CSV / spreadsheet selection into one workbook.
     MergeSheets,
     BatesNumberPdfs,
+    CombineImagesToPdf,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
     /// A thumbnail per file of the tab or selection (#643).
@@ -533,6 +534,7 @@ pub(super) enum Overlay {
     Convert(crate::convert_sheet::ConvertSheet),
     /// #640: split by markers or merge audio files.
     AudioJoin(crate::audio_join::AudioJoinSheet),
+    ImagesPdf(crate::images_pdf::ImagesPdfSheet),
     AudioTags(crate::audio_tag_sheet::AudioTagSheet),
     Metadata(crate::metadata_sheet::MetadataSheet),
     Archive(crate::archive_sheet::ArchiveSheet),
@@ -1709,6 +1711,10 @@ impl Workspace {
                 self.open_still_sheet(operation, explicit, w, cx);
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
+            Command::CombineImagesToPdf => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.open_images_pdf_sheet(paths, w, cx);
+            }
             Command::BatesNumberPdfs => {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.number_pdfs(paths, w, cx);
@@ -3512,6 +3518,7 @@ impl Workspace {
             Overlay::Password { .. } => "Archive Password",
             Overlay::Convert(sheet) => sheet.operation.label(),
             Overlay::AudioJoin(sheet) => sheet.label(),
+            Overlay::ImagesPdf(_) => "Combine Images to PDF",
             Overlay::Jobs(_) => "Background Jobs",
             Overlay::AudioTags(_) => "Edit Audio Metadata",
             Overlay::Metadata(sheet) => match sheet.target {
@@ -3572,6 +3579,9 @@ impl Workspace {
                         el.child(crate::convert_sheet::render_overlay_convert(
                             self, overlay, w, cx,
                         ))
+                    })
+                    .when(matches!(overlay, Overlay::ImagesPdf(_)), |el| {
+                        el.child(crate::images_pdf::render_overlay_images_pdf(overlay, cx))
                     })
                     .when(matches!(overlay, Overlay::AudioJoin(_)), |el| {
                         el.child(crate::audio_join::render_overlay_audio_join(overlay, cx))
@@ -3888,7 +3898,8 @@ impl CommandGate<'_> {
                 | Command::BatchOptimize
                 | Command::CompressSelectedPdfs
                 | Command::MergeSheets
-                | Command::BatesNumberPdfs => self
+                | Command::BatesNumberPdfs
+                | Command::CombineImagesToPdf => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

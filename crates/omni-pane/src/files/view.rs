@@ -2040,6 +2040,7 @@ impl Files {
             stills_available: omni_core::thumbnail::applicable(&ordered),
             merge_sheets_available: omni_core::sheet_convert::merge_applicable(&ordered),
             bates_available: omni_core::pdf_stamp::numberable(&ordered),
+            combine_images_available: omni_core::images_to_pdf::combinable(&ordered),
             metadata_edit_available: ordered
                 .iter()
                 .all(|path| omni_core::metadata_io::EditTarget::of(path).is_some()),
@@ -2336,6 +2337,12 @@ impl Files {
             ),
             ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
                 crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CombineImages => self.dispatch_explicit(
+                crate::commands::Command::CombineImagesToPdf,
                 self.menu_targets(p),
                 w,
                 cx,

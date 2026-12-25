@@ -64,6 +64,7 @@ pub mod image_reps;
 pub mod image_selection;
 pub mod image_view;
 pub mod image_vision;
+pub mod images_to_pdf;
 pub mod inspector_target;
 pub mod jobs;
 pub mod json;

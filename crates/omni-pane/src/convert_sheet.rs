@@ -1415,6 +1415,10 @@ impl Workspace {
             omni_core::pdf_compress::selection_applicable(&paths)
                 .then_some(("Compress Selected PDFs…", Command::CompressSelectedPdfs)),
         )
+        .chain(omni_core::images_to_pdf::combinable(&paths).then_some((
+            "Combine Selected Images to PDF…",
+            Command::CombineImagesToPdf,
+        )))
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
             omni_core::pdf_stamp::numberable(&paths)
@@ -1885,6 +1889,7 @@ impl Workspace {
             | RouteProvider::WebPdf
             | RouteProvider::Capture
             | RouteProvider::Website
+            | RouteProvider::ImagesToPdf
             | RouteProvider::PlannedOnly => return,
         };
         self.submit_convert_job(job, window, cx);
