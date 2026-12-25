@@ -125,7 +125,7 @@ impl PdfView {
         self.export_format = None;
         self.export_message = None;
         self.next_batch = None;
-        self.scans = None;
+        self.ocr.review = None;
         let mut field = || cx.new(|cx| InputState::new(w, cx).masked(true));
         let current = self.info.protected.then(&mut field);
         let open = field();

@@ -18,6 +18,7 @@ mod metadata_window_tests;
 mod ocr;
 #[cfg(test)]
 mod ocr_layer_tests;
+mod ocr_panel;
 mod organize;
 mod permissions;
 mod print_source;
@@ -51,7 +52,7 @@ use gpui_component::{
 };
 use image::{Frame, RgbaImage};
 use omni_core::pdf_edit::{CropBox, CropSelection};
-use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
+use omni_core::pdf_export::{batch_range, page_indices, page_indices_within, publish_copy};
 use omni_core::pdf_permissions::PermissionPlan;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
@@ -414,7 +415,8 @@ enum WorkerReq {
     PrepareScan {
         doc_id: u64,
         index: u32,
-        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+        mode: omni_core::pdf_ocr::OcrPageMode,
+        reply: oneshot::Sender<Result<ocr::Prepared, String>>,
     },
     ExportPages {
         doc_id: u64,
@@ -583,6 +585,8 @@ enum PageMutation {
         at: usize,
         path: PathBuf,
     },
+    /// The reviewed OCR text as an invisible layer (#604).
+    OcrLayer(Vec<(usize, Vec<omni_core::pdf_ocr::Span>)>),
     /// One text-markup annotation edit (#442), staged against the same
     /// whole-document snapshot the page mutations use so failed writes
     /// never change the open document and annotations share one history.
@@ -895,12 +899,13 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::PrepareScan {
                 doc_id,
                 index,
+                mode,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_string())
-                    .and_then(|doc| ocr::prepare(doc, index));
+                    .and_then(|doc| ocr::prepare(doc, index, mode));
                 let _ = reply.send(result);
             }
             WorkerReq::ExportPages {
@@ -1198,6 +1203,16 @@ fn mutate_document_in_worker<'a>(
         let staged = pdfium
             .load_pdf_from_byte_vec(updated, None)
             .map_err(|_| "Cannot apply the stamp".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::OcrLayer(pages) = &mutation {
+        let updated = omni_core::pdf_ocr::add_text_layer(&before, pages, &|| Ok(()))?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot add the text layer".to_owned())?;
         let outcome = layout_outcome(&staged)?;
         *doc = staged;
         history.entry(doc_id).or_default().record(before);
@@ -1527,8 +1542,8 @@ fn apply_page_mutation(
         } => shapes::apply_shape_mutation(
             doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
         ),
-        PageMutation::Stamp(_) => {
-            return Err("Stamps are applied to the serialized document".to_owned());
+        PageMutation::Stamp(_) | PageMutation::OcrLayer(_) => {
+            return Err("This edit is applied to the serialized document".to_owned());
         }
         PageMutation::SetFormField { .. } => {
             unreachable!("form writes are handled before this point")
@@ -2347,7 +2362,7 @@ pub struct PdfView {
     /// Empty off macOS or with none installed: the selector stays hidden.
     quartz_filters: Vec<omni_core::quartz_filters::QuartzFilter>,
     selected_quartz: Option<String>,
-    scans: Option<Arc<Vec<ocr::Scan>>>,
+    ocr: ocr_panel::OcrState,
     exporting: Option<omni_core::jobs::JobId>,
     next_batch: Option<(Format, usize)>,
     rail: Option<Rail>,
@@ -2731,7 +2746,7 @@ impl PdfView {
             export_format: None,
             quartz_filters: Vec::new(),
             selected_quartz: None,
-            scans: None,
+            ocr: Default::default(),
             exporting: None,
             next_batch: None,
             rail: None,
@@ -3113,9 +3128,10 @@ impl PdfView {
                 rows.push(("Selection".into(), unit.format_selection(&bounds, pw, ph)));
             }
             if let Some(scan) = self
-                .scans
+                .ocr
+                .review
                 .as_ref()
-                .and_then(|scans| scans.iter().find(|s| s.page == self.current_page))
+                .and_then(|review| review.scans.iter().find(|s| s.page == self.current_page))
             {
                 rows.push(("OCR".into(), scan.summary()));
             }
@@ -3571,6 +3587,8 @@ impl PdfView {
             cx.notify();
             return;
         }
+        // Recognized boxes belong to the pages as they were.
+        self.ocr.review = None;
         // The first edit promotes a preview tab to permanent, exactly like
         // an edited text tab (#438): an edited preview must survive opening
         // another file.
@@ -3774,6 +3792,7 @@ impl PdfView {
         if !moved {
             return;
         }
+        self.ocr.review = None;
         let Some(doc) = self.doc.as_ref() else {
             self.session.restore_snapshot(&pre);
             return;
@@ -4936,12 +4955,7 @@ impl PdfView {
             PdfCommand::ExportJpeg => self.edit_export(Format::Jpeg, 1, window, cx),
             PdfCommand::ExportText => self.edit_export(Format::Text, 1, window, cx),
             PdfCommand::ExportNotes => self.edit_export(Format::Notes, 1, window, cx),
-            PdfCommand::RecognizeText => self.edit_export(
-                Format::Recognize,
-                self.current_page as usize + 1,
-                window,
-                cx,
-            ),
+            PdfCommand::RecognizeText => self.open_ocr(window, cx),
             PdfCommand::OpenFind => self.open_search(window, cx),
             // Enter closes a polygon being placed before it means "find".
             PdfCommand::FindNext if !self.poly_points.is_empty() => self.finish_polygon(window, cx),
@@ -5095,7 +5109,7 @@ impl PdfView {
         self.export_message = None;
         self.next_batch = None;
         self.export_format = Some(format);
-        self.scans = None;
+        self.ocr.review = None;
         // Quartz filters refresh on every copy export so user-installed
         // filters show up without a restart; only plain PDF copies offer them.
         self.quartz_filters = if format == Format::Pdf {
@@ -5120,7 +5134,13 @@ impl PdfView {
         let Some(format) = self.export_format else {
             return;
         };
-        let pages = match page_indices(&self.range_input.read(cx).value(), self.page_sizes.len()) {
+        let total = self.page_sizes.len();
+        let cap = if format == Format::Recognize {
+            total.max(1)
+        } else {
+            omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
+        };
+        let pages = match page_indices_within(&self.range_input.read(cx).value(), total, cap) {
             Ok(pages) => pages,
             Err(reason) => {
                 self.export_message = Some(reason);
@@ -5207,7 +5227,10 @@ impl PdfView {
             n <= self.page_sizes.len()
                 && pages.len() == omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
                 && pages.windows(2).all(|p| p[1] == p[0] + 1)
-                && format != Format::Merge
+                && !matches!(
+                    format,
+                    Format::Merge | Format::OcrText | Format::OcrMarkdown | Format::Searchable
+                )
         });
         let range = if pages.windows(2).all(|p| p[1] == p[0] + 1) && pages.len() > 1 {
             format!("pages {}–{}", pages[0] + 1, pages[pages.len() - 1] + 1)
@@ -5221,7 +5244,13 @@ impl PdfView {
         } else {
             None
         };
-        let scans = self.scans.take();
+        // A review stays on screen after saving, ready for the other format.
+        let review = self.ocr.review.clone();
+        if format == Format::Recognize {
+            self.ocr.review = None;
+        }
+        let options = self.ocr.options.clone();
+        let (page_tx, page_rx) = futures::channel::mpsc::unbounded::<(usize, usize)>();
         let source = self.path.clone();
         let stamp = self.info.stamp;
         let job_kind = if format == Format::Recognize {
@@ -5236,7 +5265,7 @@ impl PdfView {
         };
         let sender = Arc::new(Mutex::new(doc.tx.clone()));
         let keep_doc = Arc::new(Mutex::new(doc));
-        let review_slot: Arc<Mutex<Option<Arc<Vec<ocr::Scan>>>>> = Default::default();
+        let review_slot: Arc<Mutex<Option<Arc<ocr::Review>>>> = Default::default();
         let review_writer = review_slot.clone();
         let range_label = range.clone();
         let managed = omni_core::jobs::Job::new(
@@ -5249,7 +5278,7 @@ impl PdfView {
                 let _hold_doc = keep_doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let written = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
                 let export = Export {
-                    scans: scans.clone(),
+                    review: review.clone(),
                     source: src.to_path_buf(),
                     folder: folder.clone(),
                     stamp,
@@ -5264,7 +5293,12 @@ impl PdfView {
                     // Cold-starting Vision may take seconds. Keep the PDFium thread
                     // available to render, search, or close documents during OCR.
                     let worker_tx = sender.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    smol::block_on(export.recognize(doc_id, worker_tx))
+                    let progress = |page: usize, total: usize| {
+                        ctx.step(format!("Recognizing page {page} of {total}…"));
+                        ctx.fraction((page - 1) as f32 / total as f32);
+                        let _ = page_tx.unbounded_send((page, total));
+                    };
+                    smol::block_on(export.recognize(doc_id, worker_tx, &options, &progress))
                 } else {
                     let (reply_tx, reply_rx) = oneshot::channel();
                     let sent = sender.lock().unwrap_or_else(|e| e.into_inner()).send(
@@ -5324,11 +5358,14 @@ impl PdfView {
         w.focus(&self.shell.focus);
         cx.notify();
         let generation = self.shell.watch.generation();
-        cx.spawn(async move |weak, cx| {
+        if format == Format::Recognize {
+            self.follow_ocr_progress(job_id, page_rx, cx);
+        }
+        cx.spawn_in(w, async move |weak, cx| {
             let Ok(outcome) = rx.await else {
                 return;
             };
-            let _ = weak.update(cx, |this, cx| {
+            let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
@@ -5338,8 +5375,8 @@ impl PdfView {
                         if let Some(recognized) =
                             review_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
-                            this.scans = Some(recognized);
-                            "Check OCR accuracy before saving. Searchable copies may lose forms, links and signatures.".into()
+                            this.ocr.review = Some(recognized);
+                            "Check OCR accuracy before saving.".into()
                         } else {
                             this.next_batch = next.map(|first| (format, first));
                             outcome
@@ -5352,6 +5389,9 @@ impl PdfView {
                         .first_error
                         .unwrap_or_else(|| "Export failed".into()),
                 });
+                if format == Format::Recognize {
+                    this.finish_ocr(w, cx);
+                }
                 cx.notify();
             });
         })
@@ -5364,7 +5404,7 @@ impl PdfView {
             self.export_message = Some("Cancelling…".into());
         } else {
             self.export_message = None;
-            self.scans = None;
+            self.ocr.review = None;
             self.export_format = None;
             self.next_batch = None;
         }
@@ -5389,7 +5429,11 @@ impl PdfView {
                 .child(format!(
                     "{} · New copy beside original · Up to {} pages",
                     name(&self.path),
-                    if format == Format::Recognize { 10 } else { 100 }
+                    if format == Format::Recognize {
+                        self.page_sizes.len()
+                    } else {
+                        100
+                    }
                 ))
                 .child(format.description())
                 .child(
@@ -5453,32 +5497,12 @@ impl PdfView {
                 panel = panel.child(options);
             }
         }
-        if let Some(scans) = &self.scans {
-            let mut review = div().id("pdf-ocr-review").h(px(148.)).overflow_y_scroll();
-            for scan in scans.iter() {
-                review = review
-                    .child(
-                        div()
-                            .py_1()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Page {} · {}", scan.page + 1, scan.summary())),
-                    )
-                    .child(scan.text());
-            }
-            panel = panel.child(review);
-            for (id, label, format) in [
-                ("pdf-ocr-text", "Save TXT", Format::OcrText),
-                ("pdf-ocr-pdf", "Searchable PDF", Format::Searchable),
-            ] {
-                controls = controls.child(Button::new(id).small().label(label).on_click(
-                    cx.listener(move |this, _, w, cx| {
-                        if let Some(scans) = &this.scans {
-                            let pages = scans.iter().map(|s| s.page).collect();
-                            this.start_export(format, pages, None, w, cx);
-                        }
-                    }),
-                ));
-            }
+        if self.export_format == Some(Format::Recognize) {
+            panel = panel.child(self.ocr_options(cx));
+        }
+        if let Some(review) = &self.ocr.review {
+            panel = panel.child(self.ocr_review(review));
+            controls = controls.children(self.ocr_actions(cx));
         }
         if let Some(message) = &self.export_message {
             panel = panel.child(message.clone());
@@ -5698,7 +5722,7 @@ impl PdfView {
             self.password_input = Self::new_password_input(window, cx);
         }
         self.exporting = None;
-        self.scans = None;
+        self.ocr.review = None;
         self.export_format = None;
         self.next_batch = None;
         self.crop = None;
@@ -9770,7 +9794,7 @@ mod tests {
         let run = |format, pages, cancelled| {
             let (tx, rx) = oneshot::channel();
             let export = Export {
-                scans: None,
+                review: None,
                 source: pdf_path.clone(),
                 folder: None,
                 stamp: opened.info.stamp,
@@ -9808,15 +9832,15 @@ mod tests {
             .send(WorkerReq::PrepareScan {
                 doc_id: 9100,
                 index: 0,
+                mode: Default::default(),
                 reply: tx,
             })
             .unwrap();
-        assert!(
-            smol::block_on(rx)
-                .unwrap()
-                .unwrap_err()
-                .contains("already contains text")
-        );
+        // A digital page is left alone by the default page mode.
+        assert!(matches!(
+            smol::block_on(rx).unwrap(),
+            Ok(ocr::Prepared::Skipped)
+        ));
         assert!(run(Format::Searchable, vec![0], false).is_err());
         assert!(run(Format::Notes, vec![0], false).is_err());
         assert!(!dir.join("export-annotations.md").exists());
@@ -9915,7 +9939,7 @@ mod tests {
         assert!(plan.truncated);
         let (tx, rx) = oneshot::channel();
         let export = Export {
-            scans: None,
+            review: None,
             source: pdf_path,
             folder: None,
             stamp: opened.info.stamp,
@@ -9985,7 +10009,7 @@ mod tests {
         let run = |pages: Vec<u32>, filter, cancelled| {
             let (tx, rx) = oneshot::channel();
             let export = Export {
-                scans: None,
+                review: None,
                 source: pdf_path.clone(),
                 folder: None,
                 stamp: opened.info.stamp,

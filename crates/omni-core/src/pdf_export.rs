@@ -9,6 +9,11 @@ use std::{
 /// One-based UI ranges, zero-based output. Never silently clamp a typo or
 /// reorder the user's selection. Bound expansion before allocating the range.
 pub fn page_indices(input: &str, total: usize) -> Result<Vec<u32>, String> {
+    page_indices_within(input, total, PDF_EXPORT_PAGE_CAP)
+}
+
+/// [`page_indices`] with the caller's own page cap (OCR streams any length).
+pub fn page_indices_within(input: &str, total: usize, cap: usize) -> Result<Vec<u32>, String> {
     if input.len() > 2048 {
         return Err("Page list is too long".into());
     }
@@ -28,10 +33,8 @@ pub fn page_indices(input: &str, total: usize) -> Result<Vec<u32>, String> {
                 "Use ascending ranges or list individual pages in the desired order".into(),
             );
         }
-        if (last - first) as usize >= PDF_EXPORT_PAGE_CAP - pages.len() {
-            return Err(format!(
-                "Select up to {PDF_EXPORT_PAGE_CAP} pages per batch"
-            ));
+        if (last - first) as usize >= cap - pages.len() {
+            return Err(format!("Select up to {cap} pages per batch"));
         }
         for page in first..=last {
             if pages.contains(&(page - 1)) {

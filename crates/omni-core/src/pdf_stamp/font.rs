@@ -129,7 +129,9 @@ pub struct Fonts(Vec<Face>);
 
 impl Fonts {
     fn name(&self, face: usize) -> String {
-        format!("OmniF{face}")
+        // Named after its object, so a later rewrite of the same page never
+        // takes over an earlier one's resource.
+        format!("OmniF{}", self.0[face].id.0)
     }
 
     /// Resource names and objects for a page's `/Font` dictionary.
@@ -173,8 +175,8 @@ impl Fonts {
 
     /// Write every used face's subset into the document.
     pub fn embed(self, doc: &mut Document) -> Result<(), String> {
-        for (index, face) in self.0.into_iter().enumerate() {
-            embed_face(doc, index, face)?;
+        for face in self.0 {
+            embed_face(doc, face)?;
         }
         Ok(())
     }
@@ -242,7 +244,7 @@ fn compressed(doc: &mut Document, dict: Dictionary, content: Vec<u8>) -> ObjectI
     doc.add_object(stream)
 }
 
-fn embed_face(doc: &mut Document, index: usize, face: Face) -> Result<(), String> {
+fn embed_face(doc: &mut Document, face: Face) -> Result<(), String> {
     if face.widths.is_empty() {
         return Ok(());
     }
@@ -254,8 +256,8 @@ fn embed_face(doc: &mut Document, index: usize, face: Face) -> Result<(), String
     let scaled = |v: i16| Object::Integer((f64::from(v) * unit).round() as i64);
     let bbox = parsed.global_bounding_box();
     // A six-letter tag marks the font as a subset.
-    let tag: String = (0..6)
-        .map(|i| char::from(b'A' + ((index + i) % 26) as u8))
+    let tag: String = (0..6u32)
+        .map(|i| char::from(b'A' + ((face.id.0 as usize / 26usize.pow(i)) % 26) as u8))
         .collect();
     let base = format!(
         "{tag}+{}",
