@@ -2033,6 +2033,9 @@ impl Files {
             watermark_available: applies(omni_core::convert::OperationKind::Watermark),
             stills_available: omni_core::thumbnail::applicable(&ordered),
             merge_sheets_available: omni_core::sheet_convert::merge_applicable(&ordered),
+            metadata_edit_available: ordered
+                .first()
+                .is_some_and(|path| omni_core::metadata_io::EditTarget::of(path).is_some()),
             audio_tags_available: ordered
                 .iter()
                 .all(|path| omni_core::audio_tags::is_taggable(path)),
@@ -2297,6 +2300,12 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExplorerMenuAction::EditMetadata => self.dispatch_explicit(
+                crate::commands::Command::EditMetadata,
+                vec![p.to_path_buf()],
+                w,
+                cx,
+            ),
             ExplorerMenuAction::ExportMetadata => self.dispatch_explicit(
                 crate::commands::Command::ExportMetadata,
                 vec![p.to_path_buf()],

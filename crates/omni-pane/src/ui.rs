@@ -2001,6 +2001,37 @@ impl Render for Workspace {
                                             crate::inspector::InspectorSection::Metadata,
                                             cx,
                                         ))
+                                        // #650: edit the metadata of the file shown.
+                                        .children(
+                                            inspected
+                                                .as_ref()
+                                                .or_else(|| self.path(current))
+                                                .filter(|p| {
+                                                    summary.is_none()
+                                                        && p.is_file()
+                                                        && omni_core::metadata_io::EditTarget::of(p)
+                                                            .is_some()
+                                                })
+                                                .cloned()
+                                                .map(|path| {
+                                                    div()
+                                                        .id("inspector-edit-metadata")
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Edit…")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run_with_targets(
+                                                                    crate::commands::Command::EditMetadata,
+                                                                    Some(vec![path.clone()]),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                }),
+                                        )
                                         // #644: the report of the file shown.
                                         .children(
                                             inspected

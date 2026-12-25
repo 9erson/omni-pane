@@ -2731,6 +2731,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::SpeakSlower,
         CommandScope::Speakable,
     ),
+    spec(
+        "Edit Metadata…",
+        Command::EditMetadata,
+        CommandScope::Always,
+    ),
     export(
         "Export Metadata as JSON…",
         Command::ExportMetadata,
@@ -2899,6 +2904,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::MergeAudio,
     Command::EditAudioMetadata,
     Command::CreateArchive,
+    Command::EditMetadata,
     Command::ExportMetadata,
     Command::ExportSelectionMetadata(false),
     Command::ExportSelectionMetadata(true),
@@ -3980,6 +3986,15 @@ pub(crate) fn command_applies_with_facts(
     // #644: only a multi-selection offers a manifest, checked by the gate.
     if matches!(command, Command::ExportSelectionMetadata(_)) {
         return false;
+    }
+    // #650: editing follows the tab's own file, by format.
+    if matches!(command, Command::EditMetadata) {
+        return active_path.is_some_and(|path| {
+            matches!(
+                tab.map(|t| &t.resource),
+                Some(Resource::Media { .. } | Resource::Editor(_))
+            ) && omni_core::metadata_io::EditTarget::of(path).is_some()
+        });
     }
     // #644: a metadata report follows the tab's own file.
     if matches!(command, Command::ExportMetadata) {

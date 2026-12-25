@@ -74,6 +74,8 @@ pub enum ExplorerMenuAction {
     /// #643: only present when an image, PDF or video is selected.
     GenerateThumbnail,
     CreateContactSheet,
+    /// #650: edit or strip one file's metadata.
+    EditMetadata,
     /// #644: the metadata report of one file.
     ExportMetadata,
     /// #644: a manifest of two or more selected rows.
@@ -124,6 +126,7 @@ pub struct ExplorerMenuFlags {
     pub merge_sheets_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
+    pub metadata_edit_available: bool,
 }
 
 impl Default for ExplorerMenuFlags {
@@ -141,6 +144,7 @@ impl Default for ExplorerMenuFlags {
             merge_sheets_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
+            metadata_edit_available: false,
         }
     }
 }
@@ -195,6 +199,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::TerminalHere => "Terminal Here",
         ExplorerMenuAction::Undo => "Undo",
         ExplorerMenuAction::CreateArchive => "Create Archive…",
+        ExplorerMenuAction::EditMetadata => "Edit Metadata…",
         ExplorerMenuAction::ExportMetadata => "Export Metadata as JSON…",
         ExplorerMenuAction::ExportMetadataCsv => "Export Selection Metadata as CSV…",
         ExplorerMenuAction::ExportMetadataJson => "Export Selection Metadata as JSON…",
@@ -464,6 +469,10 @@ pub fn build_explorer_menu(
         target.exists,
         None,
     );
+    // #650: one file at a time.
+    if single && !target.folder && target.exists && flags.metadata_edit_available {
+        item(&mut entries, ExplorerMenuAction::EditMetadata, true, None);
+    }
     // #644: a report for one file, a manifest for a selection.
     if single && !target.folder && target.exists {
         item(&mut entries, ExplorerMenuAction::ExportMetadata, true, None);

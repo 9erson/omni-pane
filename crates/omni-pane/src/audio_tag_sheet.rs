@@ -131,27 +131,6 @@ fn read_sources(paths: &[PathBuf]) -> Result<Vec<Source>, String> {
         .collect()
 }
 
-/// Replace `source` with a tagged copy, refusing if it moved on from `revision`.
-fn save_in_place(
-    source: &Path,
-    patch: &TagPatch,
-    revision: Revision,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<u64, String> {
-    let meta = std::fs::symlink_metadata(source).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.permissions().readonly() {
-        return Err("Links and read-only files are not saved in place; use Save Copy".into());
-    }
-    revision.check(source)?;
-    let stage = JobStage::beside(source).map_err(|e| e.to_string())?;
-    let staged = audio_tags::stage_tagged(source, patch, &stage)?;
-    let bytes = std::fs::metadata(&staged).map_err(|e| e.to_string())?.len();
-    check()?;
-    revision.check(source)?;
-    std::fs::rename(&staged, source).map_err(|e| format!("Save failed: {e}"))?;
-    Ok(bytes)
-}
-
 fn save_job(
     sources: HashMap<PathBuf, Revision>,
     order: Vec<PathBuf>,
@@ -178,7 +157,13 @@ fn save_job(
                 revision.check(source)?;
                 ctx.publish(&staged, &wanted, Collision::NumberFrom(2))?;
             } else {
-                let bytes = save_in_place(source, &patch, revision, &|| ctx.check())?;
+                let tagged = |stage: &JobStage| audio_tags::stage_tagged(source, &patch, stage);
+                let bytes = crate::metadata_sheet::replace_checked(
+                    source,
+                    revision,
+                    &|| ctx.check(),
+                    tagged,
+                )?;
                 ctx.record(JobItemOutcome::Written {
                     source: source.to_path_buf(),
                     output: source.to_path_buf(),

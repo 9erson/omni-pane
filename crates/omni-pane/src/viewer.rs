@@ -4402,6 +4402,10 @@ impl Render for ImageView {
                 if matches!(c, Command::Print) {
                     return true;
                 }
+                // #650: formats whose metadata can be written.
+                if matches!(c, Command::EditMetadata) {
+                    return omni_core::metadata_io::EditTarget::of(&menu_path).is_some();
+                }
                 // #630: custom-size export and the named vector verbs.
                 if matches!(c, Command::Convert) {
                     return is_svg_menu || is_drawing_menu;

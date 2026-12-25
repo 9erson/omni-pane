@@ -11,9 +11,20 @@ use serde::Serialize;
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use crate::tools::{ToolId, ToolRegistry};
 
+mod edit;
+#[cfg(test)]
+mod edit_tests;
+mod package;
+mod raster;
 mod readers;
 #[cfg(test)]
 mod tests;
+
+pub use edit::{
+    EditField, EditTarget, FieldEdit, MetadataPatch, StripScope, read_editable, stage_edited,
+};
+pub use package::PackageKind;
+pub use raster::{ImageKind, ImageMetadataWriter, ImageWrite, native_image_writer};
 
 pub const SCHEMA: &str = "omni-pane.metadata/1";
 

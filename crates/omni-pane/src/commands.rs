@@ -294,6 +294,8 @@ pub(super) enum Command {
     TerminalExport(bool),
     /// #644: the full report of one file.
     ExportMetadata,
+    /// #650: edit or strip one image's, document's or e-book's metadata.
+    EditMetadata,
     /// #644: a manifest of the selection; `true` for JSON, else CSV.
     ExportSelectionMetadata(bool),
     ReadingView,
@@ -516,6 +518,7 @@ pub(super) enum Overlay {
     /// #640: split by markers or merge audio files.
     AudioJoin(crate::audio_join::AudioJoinSheet),
     AudioTags(crate::audio_tag_sheet::AudioTagSheet),
+    Metadata(crate::metadata_sheet::MetadataSheet),
     Archive(crate::archive_sheet::ArchiveSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
@@ -1689,6 +1692,7 @@ impl Workspace {
             Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
             Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
             Command::ExportMetadata => self.export_metadata(explicit, w, cx),
+            Command::EditMetadata => self.open_metadata_sheet(explicit, w, cx),
             Command::ExportSelectionMetadata(json) => {
                 self.export_selection_metadata(json, explicit, w, cx)
             }
@@ -3446,6 +3450,7 @@ impl Workspace {
             Overlay::AudioJoin(sheet) => sheet.label(),
             Overlay::Jobs(_) => "Background Jobs",
             Overlay::AudioTags(_) => "Edit Audio Metadata",
+            Overlay::Metadata(_) => "Edit Metadata",
             Overlay::Archive(_) => "Create Archive",
         };
         div()
@@ -3508,6 +3513,9 @@ impl Workspace {
                         el.child(crate::audio_tag_sheet::render_overlay_audio_tags(
                             overlay, cx,
                         ))
+                    })
+                    .when(matches!(overlay, Overlay::Metadata(_)), |el| {
+                        el.child(crate::metadata_sheet::render_overlay_metadata(overlay, cx))
                     })
                     .when(matches!(overlay, Overlay::Archive(_)), |el| {
                         el.child(crate::archive_sheet::render_overlay_archive(overlay, cx))

@@ -4439,7 +4439,10 @@ impl Render for DocxView {
             "Edit Document".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            doc_menu_row_applies(self.format, c) && self.row_is_live(c)
+            // #650: document properties, from the file on disk.
+            (matches!(c, crate::commands::Command::EditMetadata)
+                && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
+                || (doc_menu_row_applies(self.format, c) && self.row_is_live(c))
         })
         .label_for(toggle_edit, edit_label)
         .separator_before(crate::commands::Command::Viewer(

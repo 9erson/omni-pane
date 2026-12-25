@@ -148,6 +148,9 @@ mod menu_refresh;
 mod metadata_export;
 #[cfg(test)]
 mod metadata_export_test;
+mod metadata_sheet;
+#[cfg(test)]
+mod metadata_sheet_test;
 mod model3d;
 mod native_menu;
 mod open_with;

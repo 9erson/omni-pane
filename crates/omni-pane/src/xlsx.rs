@@ -4488,10 +4488,14 @@ impl Render for SheetView {
             "Edit Spreadsheet".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            matches!(
-                c,
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(_))
-            )
+            (matches!(c, crate::commands::Command::EditMetadata)
+                && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
+                || matches!(
+                    c,
+                    crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
+                        _
+                    ))
+                )
         })
         .label_for(
             crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
