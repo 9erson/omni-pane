@@ -69,6 +69,8 @@ pub struct Settings {
 pub struct ModelDefaults {
     pub camera: crate::model3d::CameraPreset,
     pub wireframe: bool,
+    /// Default to the CPU rasterizer instead of SceneKit.
+    pub software: bool,
     pub double_sided: bool,
 }
 
@@ -79,6 +81,8 @@ impl ModelDefaults {
             camera: self.camera,
             renderer: if self.wireframe {
                 Renderer::Wireframe
+            } else if self.software {
+                Renderer::Software
             } else {
                 Renderer::Automatic
             },

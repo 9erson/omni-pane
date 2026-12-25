@@ -760,23 +760,28 @@ pub(crate) fn render_overlay_settings(
                     })),
             )
         })
-        .when("3d renderer shaded wireframe".contains(&query), |el| {
-            let label = if settings.model3d.wireframe {
-                "Wireframe"
-            } else {
-                "Shaded"
-            };
-            el.child(
-                div()
-                    .id("settings-3d-renderer")
-                    .child(format!("3D default renderer · {label}"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.model3d.wireframe = !settings.model3d.wireframe;
-                        this.update_preferences(settings, cx);
-                    })),
-            )
-        })
+        .when(
+            "3d renderer scenekit software shaded wireframe".contains(&query),
+            |el| {
+                // SceneKit -> Software -> Wireframe.
+                let (label, software, wireframe) = match settings.model3d {
+                    m if m.wireframe => ("Wireframe", false, false),
+                    m if m.software => ("Software", false, true),
+                    _ => ("SceneKit", true, false),
+                };
+                el.child(
+                    div()
+                        .id("settings-3d-renderer")
+                        .child(format!("3D default renderer · {label}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.software = software;
+                            settings.model3d.wireframe = wireframe;
+                            this.update_preferences(settings, cx);
+                        })),
+                )
+            },
+        )
         .when("3d render double-sided".contains(&query), |el| {
             let label = if settings.model3d.double_sided {
                 "On"

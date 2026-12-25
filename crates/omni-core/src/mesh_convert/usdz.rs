@@ -29,7 +29,7 @@ pub(super) fn package(obj: &Path, out: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn model_io(source: &Path, out: &Path) -> Result<(), String> {
+pub(super) fn model_io(source: &Path, out: &Path) -> Result<(), String> {
     use objc2::rc::{Allocated, Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};

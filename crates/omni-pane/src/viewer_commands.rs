@@ -1114,6 +1114,8 @@ pub(crate) enum Model3dCommand {
     ToggleDoubleSided,
     Shaded,
     Wireframe,
+    /// The CPU rasterizer instead of SceneKit.
+    Software,
     ZoomBy(f64),
     /// #457: open or close the bounded text source view beside the live
     /// render (UTF-8 text 3D formats only; gated per tab in

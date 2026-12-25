@@ -20,9 +20,9 @@ use gpui_component::{
 use omni_core::{
     MediaState, Resource, ViewerKind,
     model3d::{
-        self, Annotation, Camera, CameraPreset, Mesh, Metadata, Pin, Renderer, SceneComparison,
-        SceneMesh, annotations_export_path, annotations_json, compare_scenes, format_point,
-        parse_annotations, render_scene,
+        self, Annotation, Camera, CameraPreset, GizmoAxis, Mesh, Metadata, Pin, Renderer,
+        SceneComparison, SceneMesh, annotations_export_path, annotations_json, compare_scenes,
+        format_point, parse_annotations, render_scene, render_scenekit,
     },
     tab_footer::{TabFooterInfo, TabSummary},
 };
@@ -104,7 +104,11 @@ pub(super) struct ModelView {
     /// and map into the square render frame through size.
     viewport_bounds: gpui::Bounds<gpui::Pixels>,
     side: f32,
-    notice: Option<&'static str>,
+    notice: Option<String>,
+    /// SceneKit failed for the frame on screen; the software path drew it.
+    software_fallback: bool,
+    /// #458 pivot manipulator handle being dragged.
+    gizmo: Option<GizmoAxis>,
     rendering: bool,
     pending: bool,
     // #458 surface annotations: session state, persisted only through the
@@ -166,7 +170,7 @@ pub(crate) fn load_mesh(path: &Path) -> Result<(Arc<Mesh>, String), String> {
         .and_then(|file| file.take(model3d::MESH_LIMIT).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     let metadata = model3d::inspect(path, &bytes, size)?;
-    let mesh = Mesh::load(metadata.format, &bytes).map_err(|e| e.to_string())?;
+    let mesh = model3d::load_viewport_mesh(path, metadata.format, &bytes)?;
     Ok((Arc::new(mesh), metadata.format.to_owned()))
 }
 
@@ -200,6 +204,8 @@ impl ModelView {
             ),
             side: 640.,
             notice: None,
+            software_fallback: false,
+            gizmo: None,
             rendering: false,
             pending: false,
             annotations: Vec::new(),
@@ -258,8 +264,8 @@ impl ModelView {
         match command {
             Model3dCommand::ToggleAnnotationTool => {
                 self.annotation_tool = !self.annotation_tool;
-                if self.annotation_tool {
-                    self.pick_target = false;
+                if self.annotation_tool && std::mem::take(&mut self.pick_target) {
+                    self.request_frame(w, cx);
                 }
                 self.annotation_status = None;
                 cx.notify();
@@ -270,6 +276,7 @@ impl ModelView {
                 if self.pick_target {
                     self.annotation_tool = false;
                 }
+                self.request_frame(w, cx);
                 cx.notify();
                 return;
             }
@@ -308,6 +315,7 @@ impl ModelView {
             Model3dCommand::ToggleDoubleSided => *double_sided = !*double_sided,
             Model3dCommand::Shaded => *renderer = Renderer::Automatic,
             Model3dCommand::Wireframe => *renderer = Renderer::Wireframe,
+            Model3dCommand::Software => *renderer = Renderer::Software,
             Model3dCommand::ZoomBy(factor) => self.camera.zoom(factor as f32),
             // Shell/session verbs are handled before the camera destructure
             // above; they never request a frame here.
@@ -354,42 +362,36 @@ impl ModelView {
             })
             .collect();
         let compare = self.compare.as_ref().map(|c| c.mesh.clone());
+        let gizmo = self.pick_target.then(|| (mesh.center(), mesh.radius()));
         let task = cx.background_executor().spawn(async move {
-            const SIDE: usize = 640;
+            const SIDE: usize = FRAME_SIDE as usize;
+            let mut scene = vec![SceneMesh {
+                mesh: &mesh,
+                tint: None,
+            }];
+            if let Some(added) = compare.as_deref() {
+                scene.push(SceneMesh {
+                    mesh: added,
+                    tint: Some(COMPARE_TINT),
+                });
+            }
             let wire = renderer == Renderer::Wireframe;
-            let rgba = match compare.as_deref() {
-                Some(added) => render_scene(
-                    &[
-                        SceneMesh {
-                            mesh: &mesh,
-                            tint: None,
-                        },
-                        SceneMesh {
-                            mesh: added,
-                            tint: Some(COMPARE_TINT),
-                        },
-                    ],
-                    &pins,
-                    camera,
-                    double_sided,
-                    wire,
-                    SIDE,
-                ),
-                None => render_scene(
-                    &[SceneMesh {
-                        mesh: &mesh,
-                        tint: None,
-                    }],
-                    &pins,
-                    camera,
-                    double_sided,
-                    wire,
-                    SIDE,
-                ),
-            }?;
+            let native = (renderer != Renderer::Software)
+                .then(|| render_scenekit(&scene, &pins, camera, double_sided, wire, SIDE));
+            let fallback = matches!(native, Some(Err(_)));
+            let rgba = match native {
+                Some(Ok(frame)) => frame,
+                _ => render_scene(&scene, &pins, camera, double_sided, wire, SIDE)?,
+            };
             let pixels = image::RgbaImage::from_raw(SIDE as u32, SIDE as u32, rgba)
                 .ok_or("Invalid frame size.")?;
-            Ok::<_, &'static str>((crate::viewer::rgba_to_render_image(pixels.clone()), pixels))
+            // The manipulator is inspection chrome: on screen, never in the
+            // exported snapshot.
+            let mut shown = pixels.clone();
+            if let Some((center, radius)) = gizmo {
+                camera.draw_gizmo(&mut shown, SIDE, center, radius);
+            }
+            Ok::<_, &'static str>((crate::viewer::rgba_to_render_image(shown), pixels, fallback))
         });
         cx.spawn_in(w, async move |weak, cx| {
             let result = task.await;
@@ -400,12 +402,13 @@ impl ModelView {
                         cx.drop_image(old, Some(w));
                     }
                     match result {
-                        Ok((image, pixels)) => {
+                        Ok((image, pixels, fallback)) => {
+                            this.software_fallback = fallback;
                             this.frame = Some(image);
                             this.snapshot_rgba = Some(Arc::new(pixels));
                             this.notice = None;
                         }
-                        Err(message) => this.notice = Some(message),
+                        Err(message) => this.notice = Some(message.into()),
                     }
                     cx.notify();
                 }
@@ -426,10 +429,11 @@ impl ModelView {
         else {
             unreachable!()
         };
-        let mode = if renderer == Renderer::Wireframe {
-            "Wireframe"
-        } else {
-            "Shaded"
+        let mode = match renderer {
+            Renderer::Wireframe => "Wireframe",
+            Renderer::Software => "Software",
+            Renderer::Automatic if self.software_fallback => "Software (SceneKit unavailable)",
+            Renderer::Automatic => "SceneKit",
         };
         let sides = if double_sided {
             "Double-sided"
@@ -450,7 +454,7 @@ impl ModelView {
             );
         }
         if self.pick_target {
-            status += " · Orbit follows picked point";
+            status += " · Click a surface or drag an axis to move the pivot";
         }
         if self.annotation_tool {
             status += " · Click a surface to annotate";
@@ -476,14 +480,15 @@ impl ModelView {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.shell.focus);
-                    if e.click_count == 2 {
+                    this.gizmo = this.gizmo_under(e.position);
+                    if e.click_count == 2 && this.gizmo.is_none() {
                         this.apply(Model3dCommand::View(CameraPreset::Default), w, cx);
                         this.drag = None;
                         this.press = None;
                         return;
                     }
                     this.drag = Some(e.position);
-                    this.press = Some(e.position);
+                    this.press = this.gizmo.is_none().then_some(e.position);
                 }),
             )
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
@@ -496,7 +501,18 @@ impl ModelView {
                 };
                 let dx = f32::from(e.position.x - last.x);
                 let dy = f32::from(e.position.y - last.y);
-                if e.modifiers.shift {
+                if let (Some(axis), Some(mesh)) = (this.gizmo, &this.mesh) {
+                    let scale = FRAME_SIDE / this.side;
+                    let (center, radius) = (mesh.center(), mesh.radius());
+                    this.camera.gizmo_drag(
+                        axis,
+                        center,
+                        radius,
+                        FRAME_SIDE,
+                        dx * scale,
+                        dy * scale,
+                    );
+                } else if e.modifiers.shift {
                     this.camera.pan(dx / this.side, dy / this.side)
                 } else {
                     this.camera.orbit(dx * 0.009, dy * 0.009)
@@ -507,6 +523,7 @@ impl ModelView {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseUpEvent, w, cx| {
                     this.drag = None;
+                    this.gizmo = None;
                     if let Some(press) = this.press.take()
                         && f32::from(e.position.x - press.x).abs() < 3.
                         && f32::from(e.position.y - press.y).abs() < 3.
@@ -558,7 +575,11 @@ impl ModelView {
                     .object_fit(gpui::ObjectFit::Contain)
                     .into_any_element(),
                 None => div()
-                    .child(self.notice.unwrap_or("Rendering geometry…"))
+                    .child(
+                        self.notice
+                            .clone()
+                            .unwrap_or_else(|| "Rendering geometry…".into()),
+                    )
                     .into_any_element(),
             });
         let status_row = |text: String, warn: bool, cx: &Context<Self>| {
@@ -626,20 +647,9 @@ impl ModelView {
         let Some(mesh) = self.mesh.clone() else {
             return;
         };
-        let vw = f32::from(self.viewport_bounds.size.width);
-        let vh = f32::from(self.viewport_bounds.size.height);
-        let side = vw.min(vh);
-        if side < 1. {
+        let Some((fx, fy)) = self.frame_point(position) else {
             return;
-        }
-        let local_x = f32::from(position.x - self.viewport_bounds.origin.x);
-        let local_y = f32::from(position.y - self.viewport_bounds.origin.y);
-        // The square frame is centered in the element (object-fit contain).
-        let fx = (local_x - (vw - side) * 0.5) / side * FRAME_SIDE;
-        let fy = (local_y - (vh - side) * 0.5) / side * FRAME_SIDE;
-        if !(0. ..=FRAME_SIDE).contains(&fx) || !(0. ..=FRAME_SIDE).contains(&fy) {
-            return;
-        }
+        };
         let Some(hit) = mesh.probe(self.camera, fx, fy, FRAME_SIDE) else {
             self.annotation_status = Some("No surface under the cursor".into());
             cx.notify();
@@ -671,6 +681,29 @@ impl ModelView {
         self.pick = Some(hit);
         self.annotation_status = None;
         self.request_frame(w, cx);
+    }
+
+    /// A window position as render-frame pixels; the square frame is
+    /// centered in the element (object-fit contain).
+    fn frame_point(&self, position: gpui::Point<gpui::Pixels>) -> Option<(f32, f32)> {
+        let vw = f32::from(self.viewport_bounds.size.width);
+        let vh = f32::from(self.viewport_bounds.size.height);
+        let side = vw.min(vh);
+        if side < 1. {
+            return None;
+        }
+        let local_x = f32::from(position.x - self.viewport_bounds.origin.x);
+        let local_y = f32::from(position.y - self.viewport_bounds.origin.y);
+        let fx = (local_x - (vw - side) * 0.5) / side * FRAME_SIDE;
+        let fy = (local_y - (vh - side) * 0.5) / side * FRAME_SIDE;
+        ((0. ..=FRAME_SIDE).contains(&fx) && (0. ..=FRAME_SIDE).contains(&fy)).then_some((fx, fy))
+    }
+
+    fn gizmo_under(&self, position: gpui::Point<gpui::Pixels>) -> Option<GizmoAxis> {
+        let mesh = self.mesh.as_ref().filter(|_| self.pick_target)?;
+        let (x, y) = self.frame_point(position)?;
+        self.camera
+            .gizmo_hit(mesh.center(), mesh.radius(), FRAME_SIDE, x, y)
     }
 
     /// Select a pin, frame it (orbit pivot moves to the hit) and open its
@@ -1009,6 +1042,8 @@ impl ModelView {
         self.pending = false;
         self.drag = None;
         self.press = None;
+        self.gizmo = None;
+        self.software_fallback = false;
         self.snapshot_rgba = None;
         self.source_diag_task = None;
         self.source_load_task = None;
@@ -1052,9 +1087,20 @@ impl ModelView {
                 .and_then(|_| model3d::inspect(&path, &bytes, stamp.len))
                 .map(|metadata| {
                     let mesh = if stamp.len > model3d::MESH_LIMIT {
-                        Err("Viewport limit is 16 MiB.")
+                        Err("Viewport limit is 16 MiB.".to_owned())
                     } else {
-                        Mesh::load(metadata.format, &bytes)
+                        model3d::load_viewport_mesh(&path, metadata.format, &bytes).map_err(
+                            |reason| match metadata.format {
+                                "MaterialX" => {
+                                    "MaterialX is a shader document; no macOS framework renders it."
+                                        .to_owned()
+                                }
+                                "OpenVDB" => {
+                                    "OpenVDB volumes have no macOS framework renderer.".to_owned()
+                                }
+                                _ => reason,
+                            },
+                        )
                     };
                     (metadata, mesh)
                 });
@@ -1460,9 +1506,11 @@ impl ModelView {
 
     /// The pixels of the frame currently on screen, for Export Snapshot.
     /// Whether Export Mesh As… has geometry to read (#646). USDZ has no
-    /// viewport mesh here; ModelIO reads it.
+    /// parser of its own; ModelIO reads it. Other ModelIO-only formats are
+    /// not conversion sources.
     pub(super) fn exportable_mesh(&self) -> bool {
-        self.mesh.is_some() || self.metadata.format == "USDZ"
+        self.metadata.format == "USDZ"
+            || (self.mesh.is_some() && !model3d::model_io_format(self.metadata.format))
     }
 
     pub(super) fn snapshot_frame(&self) -> Option<Arc<image::RgbaImage>> {
@@ -1565,9 +1613,11 @@ impl Render for ModelView {
                         .child(format!("{} · {}", format, self.metadata.summary()))
                         .child(div().text_color(theme.muted_foreground).child(
                             if self.shell.load.probed {
-                                self.notice.unwrap_or("Metadata only.")
+                                self.notice
+                                    .clone()
+                                    .unwrap_or_else(|| "Metadata only.".into())
                             } else {
-                                "Inspecting 3D asset…"
+                                "Inspecting 3D asset…".into()
                             },
                         )),
                 )
@@ -1656,10 +1706,11 @@ impl TabCapabilities for Entity<ModelView> {
     fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
         let view = self.read(cx);
         let mut rows = view.metadata.rows();
-        if view.mesh.is_some() {
+        if let Some(mesh) = &view.mesh {
+            rows.push(("Viewport".into(), "Geometry only · no materials".into()));
             rows.push((
-                "Viewport".into(),
-                "Local geometry only · no materials or scene transforms".into(),
+                "Viewport triangles".into(),
+                mesh.triangle_count().to_string(),
             ));
         }
         if let Some(stamp) = view.shell.watch.observed().filter(|s| s.exists) {
@@ -1726,7 +1777,7 @@ mod tests {
             .filter(|s| model(&s.command))
             .collect::<Vec<_>>();
         let rows = ViewerMenuBuilder::registry(model).build();
-        assert_eq!(palette.len(), 19);
+        assert_eq!(palette.len(), 20);
         for (i, spec) in palette.iter().enumerate() {
             assert!(
                 matches!(&rows[i],ViewerMenuEntry::Row(row) if row.command==spec.command && row.label==spec.label)
@@ -2400,4 +2451,82 @@ fn model3d_surface_click_uses_bounds_origin_and_enforces_annotation_limit(
         disk_pins
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[gpui::test]
+fn model3d_tab_renders_usd_with_scenekit_and_switches_renderers(cx: &mut gpui::TestAppContext) {
+    use crate::{Database, Preferences, Workspace, tab_view::TabView};
+    use gpui_component::Root;
+    use omni_core::{Session, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quad.usda");
+    let source = "#usda 1.0\ndef Mesh \"q\" {\n int[] faceVertexCounts = [4]\n int[] faceVertexIndices = [0,1,2,3]\n point3f[] points = [(0,0,0),(1,0,0),(1,1,0),(0,1,0)]\n uniform token subdivisionScheme = \"none\"\n}\n";
+    std::fs::write(&path, source).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(omni_core::Settings::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+    });
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], w, cx));
+        workspace = Some(ws.clone());
+        Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |_, w, cx| {
+            let Some(TabView::Model3d(view)) = workspace.read(cx).active_view() else {
+                panic!("expected USD viewer")
+            };
+            let view = view.clone();
+            w.focus(&view.focus_handle(cx));
+            view
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let pixels = |cx: &mut gpui::TestAppContext| {
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(!view.software_fallback);
+            assert_eq!(view.mesh.as_ref().unwrap().triangle_count(), 2);
+            view.snapshot_frame().expect("a rendered frame")
+        })
+    };
+    let scenekit = pixels(cx);
+    assert!(scenekit.pixels().any(|p| p[3] > 0));
+    cx.simulate_keystrokes(window.into(), "c");
+    cx.run_until_parked();
+    assert_ne!(pixels(cx).as_raw(), scenekit.as_raw());
+    cx.update(|cx| {
+        assert!(matches!(
+            view.live_resource(cx),
+            Some(Resource::Media {
+                state: MediaState::Model3d {
+                    renderer: Renderer::Software,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(!view.read(cx).exportable_mesh());
+    });
+    // The manipulator draws on screen only, never into the snapshot.
+    let before = pixels(cx);
+    window
+        .update(cx, |_, w, cx| {
+            view.update(cx, |view, cx| {
+                view.apply(Model3dCommand::ToggleOrbitTarget, w, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(pixels(cx).as_raw(), before.as_raw());
+    cx.update(|cx| {
+        assert!(view.read(cx).pick_target);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    });
 }

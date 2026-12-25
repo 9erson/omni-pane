@@ -17,28 +17,34 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// glTF node transforms and instances are applied.
     pub fn load(format: &str, bytes: &[u8]) -> Result<Self, &'static str> {
-        Self::read(format, bytes, false)
+        if bytes.len() as u64 > MESH_LIMIT {
+            return Err("Viewport limit is 16 MiB.");
+        }
+        Self::read(format, bytes)
     }
 
-    /// Like [`Mesh::load`], with glTF node transforms and instances applied,
-    /// for conversion (#646).
-    pub(crate) fn load_placed(format: &str, bytes: &[u8]) -> Result<Self, &'static str> {
-        Self::read(format, bytes, true)
+    /// The OBJ ModelIO just exported: text runs larger than its binary
+    /// source, so it has its own byte cap; triangle limits still apply.
+    pub(super) fn from_model_io_obj(path: &std::path::Path) -> Result<Self, String> {
+        const LIMIT: u64 = 8 * MESH_LIMIT;
+        if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > LIMIT {
+            return Err("Too much geometry for the viewport.".into());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::read("OBJ", &bytes).map_err(str::to_owned)
     }
 
     pub(crate) fn triangles(&self) -> &[[Point; 3]] {
         &self.triangles
     }
 
-    fn read(format: &str, bytes: &[u8], placed: bool) -> Result<Self, &'static str> {
-        if bytes.len() as u64 > MESH_LIMIT {
-            return Err("Viewport limit is 16 MiB.");
-        }
+    fn read(format: &str, bytes: &[u8]) -> Result<Self, &'static str> {
         let mut mesh = Self::default();
         match format {
             "OBJ" => mesh.obj(bytes),
-            "glTF" | "GLB" => mesh.gltf(bytes, format == "GLB", placed),
+            "glTF" | "GLB" => mesh.gltf(bytes, format == "GLB"),
             "STL (binary)" => mesh.binary_stl(bytes),
             "STL (ASCII)" => mesh.ascii_stl(bytes),
             "PLY (ASCII)" | "PLY (binary)" => mesh.ply(bytes),
@@ -335,7 +341,7 @@ impl<'a> Accessor<'a> {
 }
 
 impl Mesh {
-    fn gltf(&mut self, bytes: &[u8], binary: bool, placed: bool) -> Option<()> {
+    fn gltf(&mut self, bytes: &[u8], binary: bool) -> Option<()> {
         let (json, chunk) = if binary {
             let end = 20usize.checked_add(super::le32(bytes, 12)? as usize)?;
             if bytes.get(end + 4..end + 8)? != b"BIN\0" {
@@ -379,11 +385,7 @@ impl Mesh {
         };
         let bin = bin.get(..number(&buffer["byteLength"])?)?;
         let meshes = doc["meshes"].as_array()?;
-        let instances = if placed {
-            instances(&doc, meshes.len())?
-        } else {
-            (0..meshes.len()).map(|i| (i, IDENTITY)).collect()
-        };
+        let instances = instances(&doc, meshes.len())?;
         for (mesh, matrix) in instances {
             let mesh = meshes.get(mesh)?;
             // A mirroring transform reverses the winding.

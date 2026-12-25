@@ -2,6 +2,7 @@
 mod annotations;
 mod compare;
 mod mesh;
+mod native;
 mod viewport;
 pub use annotations::{
     ANNOTATION_COLORS, ANNOTATION_LIMIT, Annotation, LABEL_MAX, annotations_export_path,
@@ -9,10 +10,11 @@ pub use annotations::{
 };
 pub use compare::{SceneComparison, compare_scenes};
 pub use mesh::{MESH_LIMIT, Mesh};
+pub use native::{load_viewport_mesh, model_io_format};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-pub use viewport::{Camera, Hit, Pin, SceneMesh, render_scene};
+pub use viewport::{Camera, GizmoAxis, Hit, Pin, SceneMesh, render_scene, render_scenekit};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,14 +29,15 @@ pub enum CameraPreset {
     Bottom,
 }
 
-/// The shipped renderer is the software rasterizer (#425 deferral): Shaded
-/// (`Automatic`) or Wireframe. The never-shipped RealityKit/Storm/Raytracer
-/// variants were dropped; legacy persisted values deserialize to the default
-/// instead of failing a session restore.
+/// `Automatic` is SceneKit on Metal (software fallback), `Software` is the
+/// CPU rasterizer, `Wireframe` draws edges. RealityKit offscreen rendering is
+/// Swift-only and Storm/Raytracer have no public macOS API; persisted values
+/// naming them deserialize to the default instead of failing a restore.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Renderer {
     Wireframe,
+    Software,
     #[default]
     #[serde(other)]
     Automatic,

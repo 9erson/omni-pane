@@ -2848,6 +2848,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Model3d),
     ),
     spec(
+        "3D Software Renderer",
+        model3d(Model3dCommand::Software),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
         "Toggle 3D Source Split",
         model3d(Model3dCommand::ToggleSourceSplit),
         CommandScope::Viewer(ViewerKind::Model3d),
@@ -4032,6 +4037,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("s", model3d(Model3dCommand::Shaded), KEY_CTX_MODEL3D),
     ("w", model3d(Model3dCommand::Wireframe), KEY_CTX_MODEL3D),
+    ("c", model3d(Model3dCommand::Software), KEY_CTX_MODEL3D),
     ("n", compare(CompareCommand::NextChange), KEY_CTX_COMPARE),
     (
         "p",

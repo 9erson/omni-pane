@@ -1,4 +1,8 @@
 use super::{CameraPreset, Mesh};
+mod gizmo;
+mod scenekit;
+pub use gizmo::GizmoAxis;
+pub use scenekit::render_scenekit;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +96,32 @@ impl Camera {
             [x2, y2, z2]
         }
     }
+    /// World points to view space: pivot-relative, radius-normalized,
+    /// rotated. The trigonometry is done once, not per point.
+    fn to_view(self, center: Point, radius: f32) -> impl Fn(Point) -> Point {
+        let rotate = self.rotation();
+        move |p| {
+            rotate(std::array::from_fn(|i| {
+                (p[i] - center[i]) / radius - self.target[i]
+            }))
+        }
+    }
+    /// View space to frame pixels plus a depth where larger is nearer.
+    fn screen(self, v: Point, size: f32) -> Option<[f32; 3]> {
+        let depth = if self.perspective {
+            let denom = 3. - v[2];
+            if !denom.is_finite() || denom < NEAR_DENOM {
+                return None;
+            }
+            3. / denom
+        } else {
+            v[2]
+        };
+        let scale = self.scale * 0.45 * if self.perspective { depth } else { 1. };
+        let sx = (0.5 + self.offset[0] + scale * v[0]) * size;
+        let sy = (0.5 + self.offset[1] - scale * v[1]) * size;
+        (sx.is_finite() && sy.is_finite() && depth.is_finite()).then_some([sx, sy, depth])
+    }
     /// #458 surface probe: the ray through a frame pixel, exactly inverting
     /// the projection in [`render_scene`] (pan, zoom and the orbit-target
     /// translation included). Coordinates are in the orbit-target's
@@ -178,6 +208,27 @@ pub struct SceneMesh<'a> {
     pub tint: Option<[u8; 4]>,
 }
 
+/// Joint bounding-box center and radius, so overlaid meshes keep their
+/// relative scale.
+fn scene_bounds(meshes: &[SceneMesh<'_>]) -> Result<(Point, f32), &'static str> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for item in meshes {
+        let (lo, hi) = item.mesh.bounds();
+        for i in 0..3 {
+            min[i] = min[i].min(lo[i]);
+            max[i] = max[i].max(hi[i]);
+        }
+    }
+    let center: Point = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
+    let [x, y, z] = std::array::from_fn(|i| max[i] - center[i]);
+    let radius = x.hypot(y).hypot(z);
+    if !radius.is_normal() {
+        return Err("Invalid geometry bounds.");
+    }
+    Ok((center, radius))
+}
+
 /// A projected annotation pin: world point plus pin color.
 pub struct Pin {
     pub point: [f32; 3],
@@ -198,58 +249,20 @@ pub fn render_scene(
     if !(1..=1024).contains(&size) {
         return Err("Unsupported viewport size.");
     }
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for item in meshes {
-        let (lo, hi) = item.mesh.bounds();
-        for i in 0..3 {
-            min[i] = min[i].min(lo[i]);
-            max[i] = max[i].max(hi[i]);
-        }
-    }
-    let center: Point = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
-    let [x, y, z] = std::array::from_fn(|i| max[i] - center[i]);
-    let radius = x.hypot(y).hypot(z);
-    if !radius.is_normal() {
-        return Err("Invalid geometry bounds.");
-    }
+    let (center, radius) = scene_bounds(meshes)?;
     let mut frame = vec![0; size * size * 4];
     let mut depths = vec![f32::NEG_INFINITY; size * size];
     let mut budget = 32_000_000usize;
-    let rotate = camera.rotation();
-    // Screen mapping shared by triangles and pins.
-    let project_view = |v: Point| -> Option<[f32; 3]> {
-        let depth = if camera.perspective {
-            let denom = 3. - v[2];
-            if !denom.is_finite() || denom < NEAR_DENOM {
-                return None;
-            }
-            3. / denom
-        } else {
-            v[2]
-        };
-        let scale = camera.scale * 0.45 * if camera.perspective { depth } else { 1. };
-        let sx = (0.5 + camera.offset[0] + scale * v[0]) * size as f32;
-        let sy = (0.5 + camera.offset[1] - scale * v[1]) * size as f32;
-        if !sx.is_finite() || !sy.is_finite() || !depth.is_finite() {
-            return None;
-        }
-        Some([sx, sy, depth])
-    };
-    let project = |p: Point| -> Option<(f32, f32, f32)> {
-        let v = rotate(std::array::from_fn(|i| {
-            (p[i] - center[i]) / radius - camera.target[i]
-        }));
-        let [sx, sy, depth] = project_view(v)?;
+    // World and screen mappings shared by triangles and pins.
+    let to_view = camera.to_view(center, radius);
+    let project_view = |v: Point| camera.screen(v, size as f32);
+    let project = |p: Point| {
+        let [sx, sy, depth] = project_view(to_view(p))?;
         Some((sx, sy, depth))
     };
     for item in meshes {
         for triangle in &item.mesh.triangles {
-            let view = triangle.map(|p| {
-                rotate(std::array::from_fn(|i| {
-                    (p[i] - center[i]) / radius - camera.target[i]
-                }))
-            });
+            let view = triangle.map(|p| to_view(p));
             let (clipped, count) = if camera.perspective {
                 clip_near(view, NEAR_Z)
             } else {

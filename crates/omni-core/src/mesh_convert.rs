@@ -5,6 +5,17 @@
 
 mod usdz;
 
+/// ModelIO's OBJ export of `source`, node transforms applied (viewport).
+pub(crate) fn export_obj_with_model_io(source: &Path, out: &Path) -> Result<(), String> {
+    usdz::export_obj(source, out)
+}
+
+/// Test fixtures: ModelIO writes the container named by `out`'s extension.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn export_with_model_io(source: &Path, out: &Path) -> Result<(), String> {
+    usdz::model_io(source, out)
+}
+
 use crate::convert::FormatId;
 use crate::model3d::{MESH_LIMIT, Mesh};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -79,7 +90,7 @@ fn load(source: &Path) -> Result<Mesh, String> {
         return Err("Mesh conversion is limited to 16 MiB".into());
     }
     let format = crate::model3d::inspect(source, &bytes, bytes.len() as u64)?.format;
-    Mesh::load_placed(format, &bytes).map_err(str::to_owned)
+    Mesh::load(format, &bytes).map_err(str::to_owned)
 }
 
 /// Convert `source` into the not yet existing `out`. `ascii` picks the text
