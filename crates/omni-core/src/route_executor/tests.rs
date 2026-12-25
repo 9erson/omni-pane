@@ -154,6 +154,14 @@ const CASES: &[Case] = &[
         starts_with: b"a\tb",
     },
     Case {
+        source: "a.csv",
+        operation: OperationKind::Convert,
+        target: FormatId::Ods,
+        set: &[],
+        wanted: "picked.ods",
+        starts_with: b"PK",
+    },
+    Case {
         source: "a.zip",
         operation: OperationKind::Convert,
         target: FormatId::Tar,
