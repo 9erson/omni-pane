@@ -13,7 +13,9 @@ use gpui_base::A11yDisabledExt as _;
 use gpui_component::ActiveTheme;
 
 #[cfg(any(not(target_os = "macos"), test))]
-use omni_core::pane_menu::{ContentRect, PopupOrigin, TriggerRect, anchor_for};
+use omni_core::pane_menu::{
+    ContentRect, MenuEntry, MenuItem, PopupOrigin, TriggerRect, anchor_for,
+};
 
 use crate::Workspace;
 use crate::commands::Command;
@@ -24,7 +26,7 @@ use crate::commands::Command;
 pub(crate) struct PaneMenuPopoverEntry {
     pub label: String,
     pub shortcut: Option<String>,
-    /// `None` for a non-dispatchable row (a separator divider).
+    /// `None` for a non-dispatchable row: a separator, or a submenu's label.
     pub command: Option<Command>,
     pub enabled: bool,
     pub checked: bool,
@@ -97,30 +99,53 @@ impl PaneMenuPopover {
             entries: descriptor
                 .entries
                 .iter()
-                .filter_map(|entry| match entry {
-                    omni_core::pane_menu::MenuEntry::Separator => Some(PaneMenuPopoverEntry {
+                .flat_map(|entry| match entry {
+                    MenuEntry::Separator => vec![PaneMenuPopoverEntry {
                         label: String::new(),
                         shortcut: None,
                         command: None,
                         enabled: false,
                         checked: false,
                         is_separator: true,
-                    }),
-                    omni_core::pane_menu::MenuEntry::Item(item) => Some(PaneMenuPopoverEntry {
-                        label: item.title(),
-                        shortcut: item.shortcut.clone(),
-                        command: Some(to_command(item.command)),
-                        enabled: item.enabled,
-                        checked: item.checked,
+                    }],
+                    MenuEntry::Item(item) => vec![item_row(item, &to_command)],
+                    // The popover has one level: a submenu's items follow
+                    // under its label.
+                    MenuEntry::Submenu(submenu) => std::iter::once(PaneMenuPopoverEntry {
+                        label: submenu.label.clone(),
+                        shortcut: submenu.shortcut.clone(),
+                        command: None,
+                        enabled: false,
+                        checked: false,
                         is_separator: false,
-                    }),
-                    // The popover presenter flattens submenus away (#324),
-                    // exactly as before; only separators are new.
-                    omni_core::pane_menu::MenuEntry::Submenu(_) => None,
+                    })
+                    .chain(
+                        submenu
+                            .items
+                            .iter()
+                            .filter(|_| submenu.enabled)
+                            .map(|item| item_row(item, &to_command)),
+                    )
+                    .collect(),
                 })
                 .collect(),
             anchor: (anchor.x, anchor.y),
         }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn item_row<T: Copy>(
+    item: &MenuItem<T>,
+    to_command: &impl Fn(T) -> Command,
+) -> PaneMenuPopoverEntry {
+    PaneMenuPopoverEntry {
+        label: item.title(),
+        shortcut: item.shortcut.clone(),
+        command: Some(to_command(item.command)),
+        enabled: item.enabled,
+        checked: item.checked,
+        is_separator: false,
     }
 }
 
@@ -161,7 +186,17 @@ pub(crate) fn render_pane_menu_popover(
                     if entry.is_separator {
                         return Some(div().h(px(1.)).my_1().bg(theme.border).into_any_element());
                     }
-                    let command = entry.command?;
+                    let Some(command) = entry.command else {
+                        return Some(
+                            div()
+                                .px_2()
+                                .pt_1()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(entry.label.clone())
+                                .into_any_element(),
+                        );
+                    };
                     Some(
                         div()
                             .id(("pane-menu-popover-item", ix))
@@ -281,6 +316,35 @@ mod tests {
         let labels: Vec<_> = popover.entries.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(labels, vec!["Close Tab", "New Tab"]);
         assert_eq!(popover.entries[1].shortcut.as_deref(), Some("⌘T"));
+    }
+
+    #[test]
+    fn a_submenu_is_listed_under_its_label() {
+        use omni_core::pane_menu::{MenuDescriptor, MenuItem, MenuSubmenu, PointerPoint};
+        let descriptor = MenuDescriptor::new(vec![MenuEntry::Submenu(MenuSubmenu {
+            label: "Transform".into(),
+            shortcut: None,
+            enabled: true,
+            items: vec![MenuItem::pane("Sort Lines", None, Command::SortLines)],
+        })]);
+        let popover = PaneMenuPopover::open_at(
+            &descriptor,
+            PopupOrigin::Pointer(PointerPoint { x: 0., y: 0. }),
+            (800.0, 600.0),
+            |c| c,
+        );
+        let rows: Vec<_> = popover
+            .entries
+            .iter()
+            .map(|e| (e.label.as_str(), e.command))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Transform", None),
+                ("Sort Lines", Some(Command::SortLines))
+            ]
+        );
     }
 
     #[test]

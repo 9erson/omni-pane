@@ -29,9 +29,12 @@ pub(crate) mod doc;
 pub(crate) mod image;
 #[cfg(test)]
 mod inspector_test;
+#[cfg(test)]
+mod keyboard_test;
 pub(crate) mod model3d;
 pub(crate) mod pdf;
 pub(crate) mod reader;
+pub(crate) mod row;
 pub(crate) mod score;
 pub(crate) mod sheet;
 #[cfg(test)]
@@ -52,6 +55,15 @@ pub(crate) struct Place {
     toggle: bool,
     off: Option<Command>,
     edit_only: bool,
+    priority: u8,
+}
+
+/// What stays on a narrow row longest. Among equals the last leaves first, so
+/// a declaration's own order is usually all it needs.
+mod priority {
+    pub(super) const HISTORY: u8 = 90;
+    pub(super) const TOOL: u8 = 60;
+    pub(super) const GROUP: u8 = 40;
 }
 
 impl Place {
@@ -62,7 +74,16 @@ impl Place {
             toggle: false,
             off: None,
             edit_only: false,
+            priority: priority::TOOL,
         }
+    }
+
+    /// Keeps a direct tool on a narrow row for longer (above 60) or lets it
+    /// move into the `»` menu sooner.
+    #[allow(dead_code, reason = "for the kinds that move in #720-#728")]
+    pub(crate) const fn priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Shown only while the tab edits, for tabs with a view switch.
@@ -373,26 +394,26 @@ impl Builder<'_> {
         // Undo and Save stay in reach of a draft that is being previewed.
         let keeps_work = self.live.editing || self.dirty;
         let history = keeps_work.then(|| self.history()).into_iter().flatten();
-        let tool = |section| {
-            move |tool| Control {
-                section,
-                kind: ControlKind::Tool(tool),
-            }
-        };
         let controls = history
-            .map(tool(Section::History))
-            .chain(
-                decl.tools
-                    .iter()
-                    .filter_map(|place| self.place(*place))
-                    .map(tool(Section::Tools)),
-            )
+            .map(|tool| Control {
+                section: Section::History,
+                priority: priority::HISTORY,
+                kind: ControlKind::Tool(tool),
+            })
+            .chain(decl.tools.iter().filter_map(|place| {
+                Some(Control {
+                    section: Section::Tools,
+                    priority: place.priority,
+                    kind: ControlKind::Tool(self.place(*place)?),
+                })
+            }))
             .chain(
                 decl.groups
                     .iter()
                     .filter_map(|group| self.group(group))
                     .map(|group| Control {
                         section: Section::Groups,
+                        priority: priority::GROUP,
                         kind: ControlKind::Group(group),
                     }),
             )
@@ -426,6 +447,11 @@ impl Workspace {
         view.capabilities()
             .toolbar(cx)
             .or_else(|| text::live(self, tab))
+    }
+
+    /// Whether `tab` is one with a toolbar at all.
+    pub(crate) fn has_toolbar(&self, tab: Id, cx: &App) -> bool {
+        self.toolbar_live(tab, cx).is_some_and(|live| live.shown)
     }
 
     /// The toolbar of `tab`, or `None` when it has nothing to show. Which

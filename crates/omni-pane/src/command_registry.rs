@@ -736,6 +736,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::FocusExplorer,
         CommandScope::Always,
     ),
+    spec("Focus Toolbar", Command::FocusToolbar, CommandScope::Always),
     spec(
         "Extract Archive…",
         Command::ExtractArchive,
@@ -3534,6 +3535,7 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 /// Global commands with no default binding that Settings can still bind.
 pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::DuplicateTab,
+    Command::FocusToolbar,
     // #642
     Command::CaptureWebsite,
     // #460: the ticket names ⌘N, but New Window owns that global key

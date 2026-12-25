@@ -423,6 +423,8 @@ struct Workspace {
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,
     preset_manager: presets_ui::PresetManager,
+    /// Keyboard place and last layout of each tab's toolbar. Runtime only.
+    toolbar_nav: std::cell::RefCell<HashMap<Id, std::rc::Rc<toolbar::row::ToolbarNav>>>,
     /// Per-window memoization cache for [`Workspace::command_gate`] (#655):
     /// path-sniffed viewer facts keyed on metadata stamp and untitled-buffer
     /// JSON sniff keyed on `(doc, revision)`. Never persisted.

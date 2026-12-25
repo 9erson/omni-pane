@@ -231,6 +231,9 @@ pub(super) enum Command {
     /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
     /// Always applicable; no default keybinding.
     FocusExplorer,
+    /// Put the keyboard on the active tab's toolbar (#715), where the arrow
+    /// keys move. No default keybinding.
+    FocusToolbar,
     DeleteFile,
     /// Promoted Explorer verbs (#494): run on the focused Files surface,
     /// else the visible sidebar, else the active directory tab.
@@ -1884,6 +1887,7 @@ impl Workspace {
                 }
                 self.changed(cx);
             }
+            Command::FocusToolbar => self.focus_toolbar(w, cx),
             Command::FocusExplorer => {
                 // #227: reveal when hidden, focus without collapsing when visible.
                 if !self.state.explorer() {
@@ -3997,6 +4001,8 @@ impl CommandGate<'_> {
             }
             && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
             && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
+            && (*command != Command::FocusToolbar
+                || self.workspace.has_toolbar(self.current, self.cx))
             && (*command != Command::ToggleHtmlOutline
                 || self.workspace.html_outline_state(self.current).0)
             && (!crate::files::SelectionGate::covers(command)
