@@ -68,6 +68,7 @@ pub enum ExplorerMenuAction {
     CreateArchive,
     BatchConvert,
     BatchOptimize,
+    CompressPdfs,
     /// #645: two or more CSV files or spreadsheets.
     MergeSheets,
     Watermark,
@@ -121,6 +122,7 @@ pub struct ExplorerMenuFlags {
     pub get_info_available: bool,
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
+    pub compress_pdfs_available: bool,
     pub watermark_available: bool,
     pub stills_available: bool,
     pub merge_sheets_available: bool,
@@ -139,6 +141,7 @@ impl Default for ExplorerMenuFlags {
             get_info_available: false,
             batch_convert_available: false,
             batch_optimize_available: false,
+            compress_pdfs_available: false,
             watermark_available: false,
             stills_available: false,
             merge_sheets_available: false,
@@ -205,6 +208,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::ExportMetadataJson => "Export Selection Metadata as JSON…",
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
+        ExplorerMenuAction::CompressPdfs => "Compress Selected PDFs…",
         ExplorerMenuAction::MergeSheets => "Merge CSVs / Sheets into Workbook…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
         ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
@@ -494,6 +498,9 @@ pub fn build_explorer_menu(
     if flags.batch_optimize_available {
         item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
     }
+    if flags.compress_pdfs_available && !single {
+        item(&mut entries, ExplorerMenuAction::CompressPdfs, true, None);
+    }
     if flags.watermark_available {
         item(&mut entries, ExplorerMenuAction::Watermark, true, None);
     }
@@ -683,6 +690,25 @@ mod tests {
                 build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
             assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        }
+    }
+
+    #[test]
+    fn compress_selected_pdfs_needs_a_multi_selection_on_both_surfaces() {
+        let flags = ExplorerMenuFlags {
+            compress_pdfs_available: true,
+            ..Default::default()
+        };
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            for (count, offered) in [(1, false), (2, true)] {
+                let mut selection = target();
+                selection.selection_count = count;
+                let menu = build_explorer_menu_default(surface, &selection, flags, false, &[]);
+                assert_eq!(
+                    actions(&menu).contains(&ExplorerMenuAction::CompressPdfs),
+                    offered
+                );
+            }
         }
     }
 

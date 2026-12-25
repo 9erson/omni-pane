@@ -533,6 +533,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Compress Selected PDFs…",
+        Command::CompressSelectedPdfs,
+        CommandScope::Always,
+    ),
+    spec(
         "Zoom All In",
         Command::ZoomAll(crate::slideshow::ZoomAll::In),
         CommandScope::Always,
@@ -3032,6 +3037,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSlidesImages,
     Command::BatchConvert,
     Command::BatchOptimize,
+    Command::CompressSelectedPdfs,
     Command::WatermarkImage,
     Command::GenerateThumbnail,
     Command::CreateContactSheet,

@@ -2030,6 +2030,7 @@ impl Files {
         let flags = ExplorerMenuFlags {
             batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
             batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
+            compress_pdfs_available: omni_core::pdf_compress::selection_applicable(&ordered),
             watermark_available: applies(omni_core::convert::OperationKind::Watermark),
             stills_available: omni_core::thumbnail::applicable(&ordered),
             merge_sheets_available: omni_core::sheet_convert::merge_applicable(&ordered),
@@ -2371,6 +2372,12 @@ impl Files {
             ),
             ExplorerMenuAction::BatchOptimize => self.dispatch_explicit(
                 crate::commands::Command::BatchOptimize,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CompressPdfs => self.dispatch_explicit(
+                crate::commands::Command::CompressSelectedPdfs,
                 self.menu_targets(p),
                 w,
                 cx,

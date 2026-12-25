@@ -33,6 +33,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
         .unwrap();
     std::fs::write(root.join("broken.png"), "not a png").unwrap();
     std::fs::write(root.join("notes.pdf"), "%PDF").unwrap();
+    std::fs::write(root.join("more.pdf"), "%PDF").unwrap();
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -290,4 +291,43 @@ fn a_multi_selection_watermarks_every_image_as_one_job(cx: &mut TestAppContext) 
         assert!(!h.path("broken-watermark.png").exists(), "failed alone");
     }
     assert_eq!(std::fs::read(h.path("good.png")).unwrap(), original);
+}
+
+#[gpui::test]
+fn compress_selected_pdfs_needs_two_pdfs_and_opens_the_batch_sheet(cx: &mut TestAppContext) {
+    const LABEL: &str = "Compress Selected PDFs…";
+    let h = harness(cx);
+    for (names, offered) in [
+        (&["notes.pdf"][..], false),
+        (&["notes.pdf", "good.png"], false),
+        (&["notes.pdf", "more.pdf"], true),
+    ] {
+        h.select(cx, names);
+        assert_eq!(h.offers(cx, LABEL), offered, "{names:?}");
+    }
+    let targets = vec![h.path("notes.pdf"), h.path("more.pdf")];
+    h.window
+        .update(cx, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(RunExplicit {
+                    command: Command::CompressSelectedPdfs,
+                    targets,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    cx.run_until_parked();
+    h.window
+        .update(cx, |_, _, cx| {
+            h.workspace.update(cx, |ws, _| {
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("sheet did not open");
+                };
+                assert_eq!(sheet.operation, OperationKind::Optimize);
+                assert!(sheet.values.contains_key("preset"));
+                assert_eq!(sheet.batch.as_ref().unwrap().plan.runnable(), 2);
+            });
+        })
+        .unwrap();
 }

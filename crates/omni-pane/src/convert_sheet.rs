@@ -1411,6 +1411,10 @@ impl Workspace {
         .into_iter()
         .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
         .map(|(label, command, _)| (label, command))
+        .chain(
+            omni_core::pdf_compress::selection_applicable(&paths)
+                .then_some(("Compress Selected PDFs…", Command::CompressSelectedPdfs)),
+        )
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
             omni_core::sheet_convert::merge_applicable(&paths)

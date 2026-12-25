@@ -191,3 +191,97 @@ fn a_chosen_folder_receives_every_output() {
     assert!(out.join("a-compressed.png").exists());
     assert!(out.join("b-compressed.json").exists());
 }
+
+/// Two compressible PDFs, one locked and one corrupt.
+fn pdfs(dir: &Path) -> Vec<BatchSource> {
+    use crate::pdf_compress::tests::{document, image_stream, photo};
+    let pdf = |side| document(vec![image_stream(side, side, "", photo(side, side))], 144);
+    std::fs::write(dir.join("a.pdf"), pdf(600)).unwrap();
+    std::fs::write(dir.join("b.pdf"), pdf(1600)).unwrap();
+    let locked =
+        crate::pdf_permissions::PermissionPlan::new("open".into(), "owner".into(), [true; 5])
+            .unwrap()
+            .apply(&pdf(8), None)
+            .unwrap();
+    std::fs::write(dir.join("locked.pdf"), locked).unwrap();
+    std::fs::write(dir.join("corrupt.pdf"), "%PDF nonsense").unwrap();
+    ["a.pdf", "locked.pdf", "corrupt.pdf", "b.pdf"]
+        .iter()
+        .map(|name| BatchSource::probe(&dir.join(name)))
+        .collect()
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn compressing_pdfs_isolates_failures_and_reports_the_savings() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = pdfs(dir.path());
+    let original = std::fs::read(dir.path().join("a.pdf")).unwrap();
+    let job = plan_batch(
+        &sources,
+        &request(OperationKind::Optimize, None),
+        &ToolCapabilities::default(),
+    )
+    .into_job();
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
+    let id = run(&mut queue, job);
+    let record = queue.get(id).unwrap();
+    assert_eq!(record.title(), "Compress PDFs");
+    assert_eq!(record.state(), JobState::CompletedWithErrors);
+    let summary = record.summary();
+    assert_eq!((summary.written, summary.failed), (2, 2));
+    let message = record.message().unwrap();
+    assert!(
+        message.starts_with("Optimized 2 of 4 files (") && message.contains("% smaller"),
+        "{message}"
+    );
+    assert!(dir.path().join("a-compressed.pdf").exists());
+    assert!(dir.path().join("b-compressed.pdf").exists());
+    assert_eq!(std::fs::read(dir.path().join("a.pdf")).unwrap(), original);
+}
+
+#[test]
+fn cancelling_a_pdf_batch_publishes_no_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = pdfs(dir.path());
+    let original = std::fs::read(dir.path().join("b.pdf")).unwrap();
+    let job = plan_batch(
+        &sources,
+        &request(OperationKind::Optimize, None),
+        &ToolCapabilities::default(),
+    )
+    .into_job();
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
+    let id = queue.enqueue(job, 0);
+    let running = queue.start_ready(0).remove(0);
+    let first = dir.path().join("a-compressed.pdf");
+    let report = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| running.run());
+        while !first.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        queue.cancel(id, 1);
+        worker.join().unwrap()
+    });
+    queue.finish(id, report, 1);
+    assert_eq!(queue.get(id).unwrap().state(), JobState::Cancelled);
+    assert_eq!(
+        names(dir.path()),
+        [
+            "a-compressed.pdf",
+            "a.pdf",
+            "b.pdf",
+            "corrupt.pdf",
+            "locked.pdf"
+        ]
+    );
+    assert_eq!(std::fs::read(dir.path().join("b.pdf")).unwrap(), original);
+}

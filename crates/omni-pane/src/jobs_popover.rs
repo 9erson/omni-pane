@@ -13,6 +13,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, spinner::Spinner};
 use omni_core::jobs::{JobId, JobItemOutcome, JobRecord, JobState, format_elapsed};
+use omni_core::media_transforms::size_delta_summary;
 use omni_core::tab_footer::format_bytes;
 
 use crate::Workspace;
@@ -126,6 +127,8 @@ enum OutcomeRow {
         output: PathBuf,
         output_name: String,
         bytes: u64,
+        /// The source size, for a compressed copy (#607).
+        before: Option<u64>,
     },
     Skipped {
         source_name: String,
@@ -200,6 +203,7 @@ fn snapshot_job(record: &JobRecord, now: u64, expanded: bool) -> JobSnapshot {
                 output: output.clone(),
                 output_name: short_name(output),
                 bytes: *bytes,
+                before: compressed_from(source, output),
             },
             JobItemOutcome::Skipped { source, reason } => OutcomeRow::Skipped {
                 source_name: short_name(source),
@@ -275,6 +279,16 @@ fn action_button(
         .child(label)
 }
 
+/// The original's size when `output` is a compressed copy of it; the original
+/// is never rewritten, so it can be read back.
+fn compressed_from(source: &std::path::Path, output: &std::path::Path) -> Option<u64> {
+    output
+        .file_stem()?
+        .to_string_lossy()
+        .contains("-compressed")
+        .then(|| std::fs::metadata(source).ok().map(|meta| meta.len()))?
+}
+
 fn render_outcome_row(
     job_id: JobId,
     index: usize,
@@ -291,6 +305,7 @@ fn render_outcome_row(
             output,
             output_name,
             bytes,
+            before,
         } => {
             let reveal_target = vec![output.clone()];
             let open_target = output;
@@ -322,7 +337,10 @@ fn render_outcome_row(
                         )
                         .child(div().min_w_0().truncate().child(format!(
                             "{source_name} → {output_name} ({})",
-                            format_bytes(bytes)
+                            before.map_or_else(
+                                || format_bytes(bytes),
+                                |before| size_delta_summary(before, bytes)
+                            )
                         ))),
                 )
                 .child(

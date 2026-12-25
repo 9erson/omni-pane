@@ -108,6 +108,17 @@ pub fn load_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Whether `Compress Selected PDFs…` applies (#607): two or more regular
+/// files, every one a PDF.
+pub fn selection_applicable(paths: &[std::path::PathBuf]) -> bool {
+    paths.len() >= 2
+        && paths.iter().all(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                && path.is_file()
+        })
+}
+
 fn protected(doc: &Document) -> bool {
     doc.is_encrypted() || doc.was_encrypted() || doc.encryption_state.is_some()
 }
@@ -599,4 +610,4 @@ fn sub_stream_has_matte(doc: &Document, dict: &Dictionary) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

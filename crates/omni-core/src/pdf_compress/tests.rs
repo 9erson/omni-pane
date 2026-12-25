@@ -6,7 +6,7 @@ fn run(bytes: &[u8], settings: &Settings) -> Compressed {
 }
 
 /// A smooth gradient with grain: compresses like a photograph.
-fn photo(width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn photo(width: u32, height: u32) -> Vec<u8> {
     let mut seed = 7u32;
     (0..height)
         .flat_map(|y| (0..width).map(move |x| (x, y)))
@@ -22,7 +22,7 @@ fn photo(width: u32, height: u32) -> Vec<u8> {
         .collect()
 }
 
-fn image_stream(width: u32, height: u32, filter: &str, data: Vec<u8>) -> Stream {
+pub(crate) fn image_stream(width: u32, height: u32, filter: &str, data: Vec<u8>) -> Stream {
     let mut dict = dictionary! {
         "Type" => "XObject", "Subtype" => "Image",
         "Width" => i64::from(width), "Height" => i64::from(height),
@@ -36,7 +36,7 @@ fn image_stream(width: u32, height: u32, filter: &str, data: Vec<u8>) -> Stream 
 
 /// Each page draws its own image object at `points` square, plus a line of
 /// text, and the outline bookmarks the first page.
-fn document(images: Vec<Stream>, points: i64) -> Vec<u8> {
+pub(crate) fn document(images: Vec<Stream>, points: i64) -> Vec<u8> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
     let font = doc.add_object(dictionary! {

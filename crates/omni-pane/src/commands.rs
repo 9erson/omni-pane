@@ -190,6 +190,8 @@ pub(super) enum Command {
     /// #641: pack the selection into a new archive.
     CreateArchive,
     BatchOptimize,
+    /// #607: the batch sheet over a PDF-only selection.
+    CompressSelectedPdfs,
     /// #645: merge a CSV / spreadsheet selection into one workbook.
     MergeSheets,
     /// Text or logo watermark on the Image tab or the file selection (#639).
@@ -1677,7 +1679,7 @@ impl Workspace {
             | Command::ExportSlidesImages => {
                 self.open_vector_sheet(cmd, w, cx);
             }
-            Command::BatchConvert | Command::BatchOptimize => {
+            Command::BatchConvert | Command::BatchOptimize | Command::CompressSelectedPdfs => {
                 let operation = if cmd == Command::BatchConvert {
                     omni_core::convert::OperationKind::Convert
                 } else {
@@ -3874,7 +3876,10 @@ impl CommandGate<'_> {
                             .iter()
                             .any(|(_, offered)| offered == command)
                 }
-                Command::BatchConvert | Command::BatchOptimize | Command::MergeSheets => self
+                Command::BatchConvert
+                | Command::BatchOptimize
+                | Command::CompressSelectedPdfs
+                | Command::MergeSheets => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

@@ -405,11 +405,21 @@ impl BatchPlan {
                 targets.insert(*target);
             }
         }
+        let compressing = self.items.iter().all(|item| {
+            matches!(
+                item.plan,
+                ItemPlan::Run {
+                    provider: RouteProvider::PdfCompress,
+                    ..
+                } | ItemPlan::Skip(_)
+            )
+        });
         let title = match (operation, targets.first()) {
             (OperationKind::Convert, Some(target)) => {
                 format!("Batch Convert to {}", target.label())
             }
             (OperationKind::Watermark, _) => "Batch Watermark".to_owned(),
+            _ if compressing => "Compress PDFs".to_owned(),
             _ => "Batch Optimize".to_owned(),
         };
         let count = self.items.len();
