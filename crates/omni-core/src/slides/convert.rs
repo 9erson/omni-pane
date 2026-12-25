@@ -1,8 +1,7 @@
-//! The registry's `Slides` provider: one entry for batches, pipelines and the
-//! convert sheet.
+//! The registry's `Slides` provider.
 
 use crate::convert::{FormatId, OptionValue, OptionValues};
-use crate::jobs::{Collision, JobContext, JobStage};
+use crate::jobs::JobStage;
 use crate::tools::ToolRegistry;
 use std::path::{Path, PathBuf};
 
@@ -46,31 +45,4 @@ pub fn convert(
             )
         }
     }
-}
-
-/// Publish one file as `wanted`, or several as `{wanted}-slide{n}`.
-pub fn publish(
-    ctx: &JobContext,
-    files: &[PathBuf],
-    wanted: &Path,
-    collision: Collision,
-) -> Result<PathBuf, String> {
-    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-    let mut first = None;
-    for file in files {
-        let requested = match file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.rsplit_once("-slide"))
-        {
-            Some((_, number)) if files.len() > 1 => wanted.with_file_name(format!(
-                "{stem}-slide{number}.{}",
-                file.extension().unwrap_or_default().to_string_lossy()
-            )),
-            _ => wanted.to_owned(),
-        };
-        let output = ctx.publish(file, &requested, collision)?;
-        first.get_or_insert(output);
-    }
-    first.ok_or_else(|| "The presentation has no slides to export".into())
 }

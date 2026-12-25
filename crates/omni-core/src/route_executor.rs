@@ -131,6 +131,8 @@ enum Note {
         /// Compression could not make the file smaller.
         already_optimized: bool,
     },
+    /// What the engine has to say about its result.
+    Text(String),
     /// Archive members left out of a repack, with why.
     Skipped(Vec<String>),
 }
@@ -151,6 +153,7 @@ impl Converted {
     pub fn message(&self, output: &Path) -> Option<String> {
         match &self.note {
             Note::None => None,
+            Note::Text(text) => Some(text.clone()),
             Note::Sized {
                 before,
                 already_optimized,
@@ -221,6 +224,11 @@ pub fn execute(
         .into_owned();
     let target = route.target;
     let mut note = Note::None;
+    let done = |outputs: Vec<Output>, note| Ok(Converted { outputs, note });
+    let single = |path| Output {
+        path,
+        name: name.clone(),
+    };
     let staged = match route.provider {
         RouteProvider::Image { target } => {
             let input = staged_input(&source, stage)?;
@@ -372,27 +380,96 @@ pub fn execute(
         RouteProvider::PlannedOnly => {
             return Err(format!("{} output is not available yet", target.label()));
         }
-        // Not moved yet: run by the batch's own arms.
-        RouteProvider::Vector { .. }
-        | RouteProvider::Slides { .. }
-        | RouteProvider::Book { .. } => {
-            let staged = stage.file(&name);
-            crate::convert::batch::produce(
+        RouteProvider::Vector { op, target } => {
+            let input = staged_input(&source, stage)?;
+            let made =
+                crate::vector_convert::execute(op, target, &input, stage, values, tools, &|| {
+                    ctx.is_cancelled()
+                })?;
+            if route.operation == OperationKind::Optimize {
+                note = Note::Sized {
+                    before: len(&input),
+                    already_optimized: false,
+                };
+            } else if let Some(text) = made.note {
+                note = Note::Text(text);
+            }
+            // The first page is the file asked for; later ones sit beside it.
+            let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+            let outputs: Vec<Output> = made
+                .files
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    if index == 0 {
+                        return single(path);
+                    }
+                    let extension = path.extension().unwrap_or_default().to_string_lossy();
+                    let name = format!("{stem}-page{}.{extension}", index + 1);
+                    Output { path, name }
+                })
+                .collect();
+            if outputs.is_empty() {
+                return Err("The engine wrote no output".into());
+            }
+            return done(outputs, note);
+        }
+        RouteProvider::Slides { target } => {
+            let files = crate::slides::convert(tools, source.path, target, values, stage, &|| {
+                ctx.is_cancelled()
+            })?;
+            return match files.as_slice() {
+                [] => Err("The presentation has no slides to export".into()),
+                [only] => done(vec![single(only.clone())], note),
+                _ => {
+                    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+                    let outputs = files
+                        .into_iter()
+                        .map(|path| slide_output(path, &stem))
+                        .collect();
+                    done(outputs, note)
+                }
+            };
+        }
+        RouteProvider::Book { target } => {
+            // The book writers take unsaved text directly.
+            let mut made = crate::book_convert::execute(
                 ctx,
                 tools,
                 source.path,
+                source.draft.map(|draft| draft.text),
                 target,
-                route.provider,
                 values,
-                &staged,
+                stage,
+                wanted,
             )?;
-            staged
+            return match made.len() {
+                0 => Err("Nothing was written".into()),
+                1 => done(vec![single(made.remove(0).0)], note),
+                _ => {
+                    let outputs = made
+                        .into_iter()
+                        .map(|(path, name)| Output { path, name })
+                        .collect();
+                    done(outputs, note)
+                }
+            };
         }
     };
-    Ok(Converted {
-        outputs: vec![Output { path: staged, name }],
-        note,
-    })
+    done(vec![single(staged)], note)
+}
+
+/// A slide picture, numbered after the wanted name.
+fn slide_output(path: PathBuf, stem: &str) -> Output {
+    let number = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.rsplit_once("-slide"))
+        .map(|(_, number)| number.to_owned())
+        .unwrap_or_default();
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let name = format!("{stem}-slide{number}.{extension}");
+    Output { path, name }
 }
 
 /// Publish every output beside `wanted`, never over an existing file,

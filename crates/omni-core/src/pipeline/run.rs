@@ -8,12 +8,12 @@ use std::sync::{Mutex, OnceLock};
 use super::transforms::{self, PdfAction, StepContext};
 use super::{Action, Corner, FanIn, PdfFlattener, PipelinePlan, PlannedItem, PlannedStep, pdf};
 use crate::archive_create::{self, Entry};
-use crate::convert::{FormatId, OptionValues, RouteProvider, Secret, batch, exec};
+use crate::convert::{FormatId, OperationKind, OptionValues, RouteProvider, Secret, exec};
 use crate::jobs::{
     ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage, publish_no_clobber,
 };
 use crate::media_transforms::strip_metadata_image;
-use crate::route_executor;
+use crate::route_executor::{self, Route, Source};
 use crate::tools::ToolRegistry;
 use crate::watermark::{self, Anchor, Mark, Placement, WatermarkSpec};
 
@@ -259,9 +259,18 @@ impl PipelinePlan {
                 Action::Route {
                     target,
                     provider,
+                    engine,
                     values,
-                    ..
-                } => batch::produce(ctx, run.tools, &input, *target, *provider, values, &output)?,
+                } => {
+                    let route = Route {
+                        provider: *provider,
+                        target: *target,
+                        // A step's own size change is not reported.
+                        operation: OperationKind::Convert,
+                        engine: *engine,
+                    };
+                    single_output(ctx, run.tools, route, &input, values, &output)?;
+                }
                 Action::Watermark {
                     text,
                     corner,
@@ -428,6 +437,36 @@ impl PipelinePlan {
             }
         }
         Ok(bytes)
+    }
+}
+
+/// Run `route` from `input` into the not yet existing `output`, inside the
+/// pipeline's stage. A step passes on exactly one file.
+fn single_output(
+    ctx: &JobContext,
+    tools: &ToolRegistry,
+    route: Route,
+    input: &Path,
+    values: &OptionValues,
+    output: &Path,
+) -> Result<(), String> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
+    let done = route_executor::execute(
+        ctx,
+        tools,
+        route,
+        Source::file(input),
+        values,
+        &stage,
+        output,
+    )?;
+    match done.outputs.as_slice() {
+        [only] => std::fs::rename(&only.path, output).map_err(|e| e.to_string()),
+        _ if matches!(route.provider, RouteProvider::Slides { .. }) => {
+            Err("A multi-slide result cannot feed a pipeline step".into())
+        }
+        _ => Err("A multi-page result cannot feed a pipeline step".into()),
     }
 }
 
