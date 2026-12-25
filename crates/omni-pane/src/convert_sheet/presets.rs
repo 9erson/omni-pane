@@ -8,8 +8,10 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
+use omni_core::convert;
 use omni_core::convert::{OperationKind, OptionKind};
 use omni_core::presets::{self, ConvertPreset, PresetOperation};
+use omni_core::tools::ToolCapabilities;
 
 use super::ConvertSheet;
 use crate::Workspace;
@@ -89,6 +91,7 @@ impl ConvertSheet {
         .ok_or_else(|| format!("“{}” has no target for this file", preset.name))?;
         self.suffix = preset.suffix.clone();
         self.select_target(target, window, cx);
+        self.use_engine_for(target, preset, crate::engines::capabilities(cx));
         let loaded = preset.values_for(&self.schema);
         self.source.prefill.extend(loaded.values);
         self.select_target(target, window, cx);
@@ -105,6 +108,34 @@ impl ConvertSheet {
             Ok(())
         } else {
             Err(format!("“{}”: {}", preset.name, problems.join(", ")))
+        }
+    }
+
+    /// Switch `target` to the engine that understands `preset`'s options.
+    fn use_engine_for(
+        &mut self,
+        target: convert::FormatId,
+        preset: &ConvertPreset,
+        caps: ToolCapabilities,
+    ) {
+        let Some(native) = convert::resolve_route_for_options(
+            &self.source.info,
+            self.operation,
+            target,
+            preset.options.keys(),
+            &caps,
+        ) else {
+            return;
+        };
+        if let Some(option) = self.targets.iter_mut().find(|o| o.target == target) {
+            option.route_id = native.route.id;
+            option.engine = native.route.engine;
+            option.availability = native.availability;
+            option.summary = native.route.summary;
+            option.provider = native.route.provider;
+            option.schema = native.route.schema.clone();
+            option.notes = native.notes;
+            self.schema = native.route.schema;
         }
     }
 

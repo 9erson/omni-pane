@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::convert::{
     BatchSource, FidelityNote, FidelitySeverity, FormatCategory, FormatId, OperationKind,
     OptionValue, OptionValues, RouteProvider, SourceInfo, fidelity_notes, registry_routes,
-    resolve_route, validate_options_for,
+    resolve_route_for_options, validate_options_for,
 };
 use crate::jobs::Collision;
 use crate::media_transforms::{SourceImageFormat, source_format_for};
@@ -995,7 +995,7 @@ fn routed(
             ),
         })
     };
-    let resolved = resolve_route(routed_as, operation, target, None, caps)
+    let resolved = resolve_route_for_options(routed_as, operation, target, options.keys(), caps)
         .filter(|r| r.route.provider.is_batchable())
         .ok_or_else(refused)?;
     if let Some(reason) = resolved.availability.reason() {

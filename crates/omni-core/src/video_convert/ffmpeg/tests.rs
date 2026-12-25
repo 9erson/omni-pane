@@ -394,3 +394,89 @@ fn an_unchanged_subtitle_file_is_checked_once() {
         .unwrap();
     assert!(check_subtitles(&path).is_err());
 }
+
+fn ffmpeg_caps() -> ToolCapabilities {
+    let tool = || Tool {
+        path: "/opt/homebrew/bin/ffmpeg".into(),
+        version: None,
+        video_encoders: Encoders::from_names(VIDEO),
+        audio_encoders: Encoders::from_names(AUDIO.iter().chain(&["flac", "pcm_s16le"])),
+        devices: Default::default(),
+    };
+    ToolCapabilities::with([(ToolId::Ffmpeg, tool()), (ToolId::Ffprobe, tool())])
+}
+
+#[test]
+fn a_capable_ffmpeg_leads_for_apple_containers() {
+    let caps = ffmpeg_caps();
+    let source = SourceInfo::new(FormatId::Mp4);
+    let route = |operation, caps: &ToolCapabilities| {
+        convert::resolve_route_with_platform(&source, operation, FormatId::Mp4, None, caps, true)
+            .unwrap()
+            .route
+    };
+    for operation in [OperationKind::Optimize, OperationKind::Convert] {
+        let fields = route(operation, &caps).schema.fields;
+        for key in ["crf", "video_bitrate", "fit", "fps", "audio"] {
+            assert!(fields.iter().any(|f| f.key == key), "{operation:?} {key}");
+        }
+    }
+    let native = route(OperationKind::Optimize, &ToolCapabilities::default());
+    assert_eq!(native.engine, convert::EngineTier::NativeMacOS);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn options_only_avfoundation_knows_keep_it() {
+    let caps = ffmpeg_caps();
+    let source = SourceInfo::new(FormatId::Mp4);
+    let engine = |key: &str| {
+        let keys = [key.to_owned()];
+        convert::resolve_route_for_options(
+            &source,
+            OperationKind::Optimize,
+            FormatId::Mp4,
+            keys.iter(),
+            &caps,
+        )
+        .unwrap()
+        .route
+        .engine
+    };
+    assert_eq!(engine("resolution"), convert::EngineTier::NativeMacOS);
+    assert_eq!(
+        engine("crf"),
+        convert::EngineTier::OptionalCli(ToolId::Ffmpeg)
+    );
+}
+
+#[test]
+fn audio_is_extracted_to_every_offered_format() {
+    let caps = ffmpeg_caps();
+    let source = SourceInfo::new(FormatId::Mp4);
+    for (target, encoder, bitrate) in [
+        (FormatId::Mp3, "libmp3lame", true),
+        (FormatId::Wav, "pcm_s16le", false),
+        (FormatId::Flac, "flac", false),
+        (FormatId::Opus, "libopus", true),
+    ] {
+        let resolved =
+            convert::resolve_route(&source, OperationKind::Convert, target, None, &caps).unwrap();
+        assert!(resolved.availability.is_available(), "{target:?}");
+        let planned = plan(
+            Path::new("/in.mp4"),
+            Path::new("/out"),
+            Path::new("/progress"),
+            target,
+            &resolved.route.schema.defaults(&source),
+            &info("h264", Some("aac")),
+            &Encoders::from_names(VIDEO),
+            &Encoders::from_names([encoder]),
+        )
+        .unwrap();
+        let args: Vec<_> = planned.args.iter().map(|a| a.to_string_lossy()).collect();
+        assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == encoder));
+        assert!(args.contains(&"-vn".into()), "{args:?}");
+        assert_eq!(args.iter().any(|a| a == "-b:a"), bitrate, "{target:?}");
+    }
+}

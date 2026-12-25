@@ -15,7 +15,7 @@ use crate::convert::{
     ConversionRoute, EngineTier, FormatId, OperationKind, OptionField, OptionKind, OptionSchema,
     OptionValue, OptionValues, RouteProvider, ValidationError, VisibilityCondition,
 };
-use crate::tools::{Encoders, ToolId, ToolLimits, ToolRegistry};
+use crate::tools::{Encoders, ToolCapabilities, ToolId, ToolLimits, ToolRegistry};
 
 /// Containers FFmpeg reads and writes.
 pub const CONTAINERS: &[FormatId] = &[
@@ -40,6 +40,27 @@ const MAX_EDGE: i64 = 8192;
 const EVEN: &str = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
 
 type Choices = &'static [(&'static str, &'static str)];
+
+/// Audio-only extraction targets: encoder, muxer, and whether a bitrate applies.
+fn audio_output(target: FormatId) -> Option<(&'static str, &'static str, bool)> {
+    match target {
+        FormatId::M4a => Some(("aac", "ipod", true)),
+        FormatId::Mp3 => Some(("libmp3lame", "mp3", true)),
+        FormatId::Opus => Some(("libopus", "opus", true)),
+        FormatId::Wav => Some(("pcm_s16le", "wav", false)),
+        FormatId::Flac => Some(("flac", "flac", false)),
+        _ => None,
+    }
+}
+
+/// Whether FFmpeg should win over AVFoundation for the pairs both can write: it
+/// alone offers CRF, bitrate, fit, frame rate and audio removal. Without an
+/// H.264 encoder AVFoundation stays in charge.
+pub(crate) fn preferred(caps: &ToolCapabilities) -> bool {
+    caps.tool(ToolId::Ffmpeg)
+        .is_some_and(|tool| tool.video_encoders.has("libx264"))
+        && caps.has(ToolId::Ffprobe)
+}
 
 /// What one container accepts and how it is written by default.
 struct Container {
@@ -550,17 +571,16 @@ pub fn plan_with(
     args.extend(extra.input.iter().cloned());
 
     let bitrate = format!("{}k", options.choice("audio_bitrate", "192"));
-    if target == FormatId::M4a {
+    if let Some((encoder, muxer, lossy)) = audio_output(target) {
         if info.of_kind(StreamKind::Audio).next().is_none() {
             return Err("This video has no audio track".into());
         }
-        let encoder = pick_encoder(audio_encoders, &["aac"])?;
-        text(
-            &mut args,
-            &[
-                "-map", "0:a:0", "-vn", "-c:a", encoder, "-b:a", &bitrate, "-f", "ipod",
-            ],
-        );
+        let encoder = pick_encoder(audio_encoders, &[encoder])?;
+        text(&mut args, &["-map", "0:a:0", "-vn", "-c:a", encoder]);
+        if lossy {
+            text(&mut args, &["-b:a", &bitrate]);
+        }
+        text(&mut args, &["-f", muxer]);
     } else {
         let c = container(target)
             .ok_or_else(|| format!("{} output is not a video target", target.label()))?;
@@ -1128,10 +1148,17 @@ const AUDIO_BITRATE: Choices = &[
 fn schema(operation: OperationKind, target: FormatId) -> OptionSchema {
     use VisibilityCondition::{Always, Equals};
     let Some(c) = container(target) else {
-        return OptionSchema::new(vec![
-            TRIM_FIELD,
-            choice("audio_bitrate", "Bitrate", AUDIO_BITRATE, "192", Always),
-        ]);
+        let mut fields = vec![TRIM_FIELD];
+        if audio_output(target).is_some_and(|(_, _, lossy)| lossy) {
+            fields.push(choice(
+                "audio_bitrate",
+                "Bitrate",
+                AUDIO_BITRATE,
+                "192",
+                Always,
+            ));
+        }
+        return OptionSchema::new(fields);
     };
     // Compressing must re-encode, so it offers neither copy choice.
     let (choices, default) = match operation {
@@ -1442,14 +1469,42 @@ pub(super) fn routes() -> Vec<ConversionRoute> {
             )
         });
     }
-    routes.push(route(
-        "video.ffmpeg.audio",
-        CONTAINERS,
-        OperationKind::Convert,
-        FormatId::M4a,
-        &["aac"],
-        "Extract the audio track as AAC with local FFmpeg",
-    ));
+    for (target, encoder, summary) in [
+        (
+            FormatId::M4a,
+            &["aac"][..],
+            "Extract the audio track as AAC with local FFmpeg",
+        ),
+        (
+            FormatId::Mp3,
+            &["libmp3lame"],
+            "Extract the audio track as MP3 with local FFmpeg",
+        ),
+        (
+            FormatId::Wav,
+            &["pcm_s16le"],
+            "Extract the audio track as WAV with local FFmpeg",
+        ),
+        (
+            FormatId::Flac,
+            &["flac"],
+            "Extract the audio track as FLAC with local FFmpeg",
+        ),
+        (
+            FormatId::Opus,
+            &["libopus"],
+            "Extract the audio track as Opus with local FFmpeg",
+        ),
+    ] {
+        routes.push(route(
+            "video.ffmpeg.audio",
+            CONTAINERS,
+            OperationKind::Convert,
+            target,
+            encoder,
+            summary,
+        ));
+    }
     routes
 }
 

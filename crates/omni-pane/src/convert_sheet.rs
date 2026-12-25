@@ -312,7 +312,8 @@ impl ConvertSheet {
             batch.replan(
                 self.operation,
                 Some(target),
-                &OptionValues::new(),
+                // A preset's options decide which engine each file uses.
+                &self.source.prefill,
                 self.suffix.as_deref(),
             );
             self.schema = batch.plan.schema.clone();

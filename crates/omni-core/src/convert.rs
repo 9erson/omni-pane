@@ -1356,6 +1356,35 @@ pub fn resolve_route(
     )
 }
 
+/// [`resolve_route`] for a request that already names its options: a video
+/// preset or script written for AVFoundation (`resolution`) keeps working when
+/// FFmpeg would otherwise lead.
+pub fn resolve_route_for_options<'a>(
+    source: &SourceInfo,
+    operation: OperationKind,
+    target: FormatId,
+    keys: impl Iterator<Item = &'a String> + Clone,
+    caps: &ToolCapabilities,
+) -> Option<ResolvedRoute> {
+    let chosen = resolve_route(source, operation, target, None, caps)?;
+    let accepts = |route: &ConversionRoute| {
+        keys.clone()
+            .all(|key| route.schema.fields.iter().any(|f| f.key == key.as_str()))
+    };
+    if !matches!(chosen.route.provider, RouteProvider::Ffmpeg { .. }) || accepts(&chosen.route) {
+        return Some(chosen);
+    }
+    let native = resolve_route(
+        source,
+        operation,
+        target,
+        Some(EngineTier::NativeMacOS),
+        caps,
+    )
+    .filter(|r| r.availability.is_available() && accepts(&r.route));
+    Some(native.unwrap_or(chosen))
+}
+
 pub fn resolve_route_with_platform(
     source: &SourceInfo,
     operation: OperationKind,
@@ -1390,8 +1419,16 @@ pub fn resolve_route_with_platform(
             .iter()
             .enumerate()
             .min_by_key(|(_, (route, avail))| {
-                // Available always wins; among equally available routes, Tier 1 -> 2 -> 3.
-                (!avail.is_available(), route.engine.rank())
+                // Available always wins; among equally available routes, Tier 1 -> 2 -> 3,
+                // except that a capable FFmpeg leads for video.
+                let video_ffmpeg = matches!(route.provider, RouteProvider::Ffmpeg { .. })
+                    && crate::video_convert::ffmpeg::preferred(caps);
+                let rank = if video_ffmpeg {
+                    0
+                } else {
+                    route.engine.rank() + 1
+                };
+                (!avail.is_available(), rank)
             })
             .map(|(i, _)| i)
             .unwrap_or(0)
@@ -1684,7 +1721,16 @@ pub fn fidelity_notes(
         let ffmpeg = matches!(route.provider, RouteProvider::Ffmpeg { .. });
         let (title, detail) = match target.category() {
             FormatCategory::Image => ("Single frame", "One still image at the chosen time."),
-            FormatCategory::Audio => ("Audio only", "The audio is re-encoded as AAC."),
+            FormatCategory::Audio => (
+                "Audio only",
+                match target {
+                    FormatId::Mp3 => "The audio is re-encoded as MP3.",
+                    FormatId::Opus => "The audio is re-encoded as Opus.",
+                    FormatId::Wav => "The audio is decoded to 16-bit WAV.",
+                    FormatId::Flac => "The audio is decoded and stored as FLAC.",
+                    _ => "The audio is re-encoded as AAC.",
+                },
+            ),
             _ if copies => (
                 "No re-encode",
                 "Streams are copied; cut points may land on nearby keyframes.",

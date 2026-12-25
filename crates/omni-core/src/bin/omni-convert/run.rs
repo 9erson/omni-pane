@@ -10,7 +10,7 @@ use std::time::Duration;
 use omni_core::convert::{
     BatchPlan, BatchRequest, BatchSource, EngineAvailability, FormatId, ItemPlan, OperationKind,
     OptionKind, OptionSchema, OptionValue, OptionValues, OutputPolicy, Secret, SourceInfo,
-    claim_free, plan_batch, resolve_route, validate_options_for,
+    claim_free, plan_batch, resolve_route, resolve_route_for_options, validate_options_for,
 };
 use omni_core::jobs::{Job, JobItemOutcome, JobQueue};
 use omni_core::pipeline::{PipelineRecipe, check_pipeline, target_named};
@@ -112,8 +112,15 @@ fn run_batch(
         values: OptionValues::new(),
         output: folder.map_or(OutputPolicy::Sibling, OutputPolicy::Folder),
     };
-    // The options' types come from the routes the inputs resolve to.
-    let probe = plan_batch(&sources, &request, &caps);
+    // The options' types come from the routes the inputs resolve to, and the
+    // options named decide which engine that is.
+    let mut named = request.clone();
+    let preset_keys = preset.iter().flat_map(|p| p.options.keys());
+    named.values = preset_keys
+        .chain(args.opts.iter().map(|(key, _)| key))
+        .map(|key| (key.clone(), OptionValue::Bool(false)))
+        .collect();
+    let probe = plan_batch(&sources, &named, &caps);
     let runnable = probe.runnable() > 0 || !probe.schema.fields.is_empty();
     let schema = probe.schema;
     if let Some(preset) = preset {
@@ -252,7 +259,9 @@ fn validate(
         let Some(info) = &source.info else {
             continue;
         };
-        let Some(resolved) = resolve_route(info, plan.operation, *target, None, caps) else {
+        let Some(resolved) =
+            resolve_route_for_options(info, plan.operation, *target, values.keys(), caps)
+        else {
             continue;
         };
         if let Err(errors) = validate_options_for(&resolved.route.schema, info, values)

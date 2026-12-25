@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::{
     FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
     RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
-    base_output_name, exec, fidelity_notes, registry_routes, resolve_route, schema,
+    base_output_name, exec, fidelity_notes, registry_routes, resolve_route_for_options, schema,
 };
 use crate::archive_create::Entry;
 use crate::jobs::{
@@ -258,13 +258,14 @@ fn plan_item(
             target
         }
     };
-    let resolved = resolve_route(info, request.operation, target, None, caps)
-        .filter(|r| r.route.provider.is_batchable())
-        .ok_or_else(|| match request.operation {
-            OperationKind::Optimize => format!("{format} cannot be optimized"),
-            OperationKind::Watermark => format!("{format} cannot be watermarked"),
-            _ => format!("{format} cannot be converted to {}", target.label()),
-        })?;
+    let resolved =
+        resolve_route_for_options(info, request.operation, target, request.values.keys(), caps)
+            .filter(|r| r.route.provider.is_batchable())
+            .ok_or_else(|| match request.operation {
+                OperationKind::Optimize => format!("{format} cannot be optimized"),
+                OperationKind::Watermark => format!("{format} cannot be watermarked"),
+                _ => format!("{format} cannot be converted to {}", target.label()),
+            })?;
     if let Some(reason) = resolved.availability.reason() {
         return Err(reason.to_owned());
     }
