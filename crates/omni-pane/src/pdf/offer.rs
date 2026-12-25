@@ -92,6 +92,10 @@ impl PdfOffer {
             | P::DrawBubble
             | P::DrawText
             | P::DrawLoupe
+            | P::SetMarkupColor(_)
+            | P::SetShapeFill(_)
+            | P::SetShapeWidth(_)
+            | P::SetShapeTextSize(_)
             | P::CaptureSignature
             | P::CaptureSignatureFromDevice
             | P::CaptureSignatureFromCamera

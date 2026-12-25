@@ -198,6 +198,7 @@ impl PdfView {
                 shape = read;
             }
         }
+        shape = self.apply_default_shape_style(shape);
         self.add_shape(page, shape, window, cx);
     }
 
@@ -242,10 +243,92 @@ impl PdfView {
             style: ShapeStyle::default(),
             text: String::new(),
         };
+        let shape = self.apply_default_shape_style(shape);
         if shape.is_valid() {
             self.add_shape(page, shape, window, cx);
         }
         cx.notify();
+    }
+
+    /// Apply the Style popover's current defaults to a newly drawn shape
+    /// (#722).
+    pub(super) fn apply_default_shape_style(&self, mut shape: CanvasShape) -> CanvasShape {
+        if shape.kind != ShapeKind::Loupe {
+            if let Some(fill) = self.shape_fill {
+                shape.style.fill = fill;
+            }
+            if let Some(width) = self.shape_width {
+                shape.style.width = width;
+            }
+        }
+        if shape.kind == ShapeKind::Text
+            && let Some(size) = self.shape_font_size
+        {
+            shape.style.font_size = size;
+        }
+        shape
+    }
+
+    /// Build the shared Style popover descriptor (#722).
+    pub(super) fn style_control(&self) -> omni_core::tab_toolbar::StyleControl<Command> {
+        use omni_core::pdf_markup::{BORDER_WIDTHS, FONT_SIZES, LINE_WIDTHS, SHAPE_STROKE_POINTS};
+        let selected = self
+            .selected_shape
+            .and_then(|(page, index)| self.shape_list(page as usize).get(index).cloned());
+        let unavailable = if !self.is_loaded() {
+            Some("The PDF is still loading".to_owned())
+        } else {
+            self.page_edit_blocker().map(str::to_owned)
+        };
+        let (color, fill, width, font_size, is_text, fill_reason, width_reason, size_reason) =
+            match selected {
+                Some(shape) => {
+                    let is_loupe = shape.kind == ShapeKind::Loupe;
+                    let is_text = shape.kind == ShapeKind::Text;
+                    (
+                        shape.color,
+                        shape.style.fill,
+                        shape.style.width,
+                        shape.style.font_size,
+                        is_text,
+                        is_loupe.then(|| "Not used by this shape".to_owned()),
+                        is_loupe.then(|| "Not used by this shape".to_owned()),
+                        (!is_text).then(|| "Select a text box".to_owned()),
+                    )
+                }
+                None => (
+                    self.markup_color,
+                    self.shape_fill.flatten(),
+                    self.shape_width.unwrap_or(SHAPE_STROKE_POINTS as u8),
+                    self.shape_font_size.unwrap_or(FONT_SIZES[1]),
+                    self.draw_tool == Some(ShapeKind::Text),
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        let widths: &[u8] = if is_text {
+            &BORDER_WIDTHS
+        } else {
+            &LINE_WIDTHS
+        };
+        let pdf = |c| Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(c));
+        use crate::viewer_commands::PdfCommand;
+        crate::toolbar::style_popover::build_style_control(
+            color,
+            fill,
+            width,
+            widths,
+            font_size,
+            unavailable,
+            fill_reason,
+            width_reason,
+            size_reason,
+            |i| pdf(PdfCommand::SetMarkupColor(i)),
+            |i| pdf(PdfCommand::SetShapeFill(i)),
+            |w| pdf(PdfCommand::SetShapeWidth(w)),
+            |s| pdf(PdfCommand::SetShapeTextSize(s)),
+        )
     }
 
     /// Restyle the selected shape as one undoable edit.
