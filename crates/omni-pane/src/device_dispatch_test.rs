@@ -161,6 +161,8 @@ struct Harness {
     window: gpui::WindowHandle<gpui_component::Root>,
     workspace: Entity<Workspace>,
     _open: PathBuf,
+    /// Holds the seed image's folder for as long as the window.
+    _dir: Option<tempfile::TempDir>,
 }
 
 fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
@@ -192,18 +194,22 @@ fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
         window,
         workspace,
         _open: open.to_path_buf(),
+        _dir: None,
     }
 }
 
 fn image_harness(cx: &mut TestAppContext) -> Harness {
-    let dir = std::env::temp_dir().join(format!("omni-461-dispatch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let open = dir.join("seed.png");
+    // One folder per test: they run in one process, so a folder named by its
+    // id was deleted under a sibling's feet while it saved its seed image.
+    let dir = tempfile::tempdir().unwrap();
+    let open = dir.path().join("seed.png");
     image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
         .save(&open)
         .unwrap();
-    harness(cx, open.as_path())
+    Harness {
+        _dir: Some(dir),
+        ..harness(cx, open.as_path())
+    }
 }
 
 fn staged_paths(workspace: &Entity<Workspace>, cx: &TestAppContext) -> Vec<PathBuf> {
