@@ -4,6 +4,7 @@
 # A temporary HOME gets its own Keychain search list holding one temporary
 # keychain of self-signed identities. Nothing is added to the real search
 # list, no trust setting changes and no prompt is shown.
+# Needs PDFium: target/pdfium, or point OMNI_PDFIUM_PATH at a copy.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
