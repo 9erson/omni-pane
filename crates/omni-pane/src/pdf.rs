@@ -2599,6 +2599,10 @@ pub struct PdfView {
     markup_filter: omni_core::pdf_markup::MarkupFilter,
     /// The color newly created markup uses (#442); cycled from the sidebar.
     markup_color: omni_core::pdf_markup::MarkupColor,
+    /// Explicit Style popover defaults for newly drawn shapes (#722).
+    shape_fill: Option<Option<omni_core::pdf_markup::MarkupColor>>,
+    shape_width: Option<u8>,
+    shape_font_size: Option<u8>,
     /// The note the sidebar is editing inline: `(page, annotation index)`.
     note_editing: Option<(u32, u32)>,
     /// A just-placed note still awaiting its extraction-derived identity:
@@ -2891,6 +2895,9 @@ impl PdfView {
             markup_request: None,
             markup_filter: omni_core::pdf_markup::MarkupFilter::default(),
             markup_color: omni_core::pdf_markup::DEFAULT_COLOR,
+            shape_fill: None,
+            shape_width: None,
+            shape_font_size: None,
             note_editing: None,
             pending_note_page: None,
             last_press_point: None,
@@ -3585,12 +3592,25 @@ impl PdfView {
         }
     }
 
-    /// The toolbar's part of the view's state (#719).
+    /// The toolbar's part of the view's state (#719, #722).
     fn toolbar_live(&self) -> crate::toolbar::ToolbarLive {
         use crate::viewer_commands::{PdfCommand, ViewerCommand};
-        let ink = self.draw_tool == Some(omni_core::pdf_markup::ShapeKind::Ink);
+        use omni_core::pdf_markup::ShapeKind as S;
+        let tool = self.draw_tool;
         let tools = [
-            (ink, PdfCommand::DrawInk),
+            (tool == Some(S::Rectangle), PdfCommand::DrawRectangle),
+            (tool == Some(S::Square), PdfCommand::DrawSquare),
+            (tool == Some(S::Oval), PdfCommand::DrawOval),
+            (tool == Some(S::Circle), PdfCommand::DrawCircle),
+            (tool == Some(S::Line), PdfCommand::DrawLine),
+            (tool == Some(S::Arrow), PdfCommand::DrawArrow),
+            (tool == Some(S::Ink), PdfCommand::DrawInk),
+            (tool == Some(S::Polygon), PdfCommand::DrawPolygon),
+            (tool == Some(S::Star), PdfCommand::DrawStar),
+            (tool == Some(S::Bubble), PdfCommand::DrawBubble),
+            (tool == Some(S::Text), PdfCommand::DrawText),
+            (tool == Some(S::Loupe), PdfCommand::DrawLoupe),
+            (self.smart_shapes, PdfCommand::ToggleSmartShapes),
             (self.redact_tool, PdfCommand::RedactRegion),
         ];
         crate::toolbar::ToolbarLive {
@@ -3602,6 +3622,7 @@ impl PdfView {
                 .filter(|(on, _)| *on)
                 .map(|(_, command)| Command::Viewer(ViewerCommand::Pdf(command)))
                 .collect(),
+            style: Some(self.style_control()),
             ..crate::toolbar::ToolbarLive::new(&crate::toolbar::pdf::DECL)
         }
     }
@@ -4840,6 +4861,87 @@ impl PdfView {
             }
             PdfCommand::CycleShapeTextSize => {
                 self.restyle_selected_shape(|shape| shape.with_next_font_size(), window, cx)
+            }
+            PdfCommand::SetMarkupColor(index) => {
+                if let Some(&color) = omni_core::pdf_markup::PALETTE.get(index) {
+                    self.markup_color = color;
+                    if self.selected_shape.is_some() {
+                        self.restyle_selected_shape(
+                            |shape| omni_core::pdf_markup::CanvasShape {
+                                color,
+                                ..shape.clone()
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+            PdfCommand::SetShapeFill(index) => {
+                let fill = match index {
+                    None => None,
+                    Some(i) => match omni_core::pdf_markup::PALETTE.get(i).copied() {
+                        Some(color) => Some(color),
+                        None => return,
+                    },
+                };
+                self.shape_fill = Some(fill);
+                if self.selected_shape.is_some() {
+                    self.restyle_selected_shape(
+                        |shape| {
+                            if shape.kind == omni_core::pdf_markup::ShapeKind::Loupe {
+                                return shape.clone();
+                            }
+                            let mut next = shape.clone();
+                            next.style.fill = fill;
+                            next
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            PdfCommand::SetShapeWidth(width) => {
+                self.shape_width = Some(width);
+                if self.selected_shape.is_some() {
+                    self.restyle_selected_shape(
+                        |shape| {
+                            if shape.kind == omni_core::pdf_markup::ShapeKind::Loupe {
+                                return shape.clone();
+                            }
+                            let mut next = shape.clone();
+                            next.style.width = width;
+                            next
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            PdfCommand::SetShapeTextSize(size) => {
+                self.shape_font_size = Some(size);
+                if self.selected_shape.is_some() {
+                    self.restyle_selected_shape(
+                        |shape| {
+                            if shape.kind != omni_core::pdf_markup::ShapeKind::Text {
+                                return shape.clone();
+                            }
+                            let mut next = shape.clone();
+                            next.style.font_size = size;
+                            next
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
             }
             PdfCommand::EditShapeText => {
                 if let Some((page, index)) = self.selected_shape {
@@ -7134,12 +7236,13 @@ impl PdfView {
         }
     }
 
-    /// The Highlights & Notes sidebar (#442): filter chips, the current
-    /// markup color, and one interactive row per annotation — click to
-    /// jump to its page, edit note text inline, cycle its color, delete.
+    /// The Highlights & Notes sidebar (#442): filter chips and one
+    /// interactive row per annotation — click to jump to its page, edit note
+    /// text inline, cycle its color, delete. Drawing tools and colors live
+    /// in the docked toolbar's Markup and Style menus (#722).
     fn render_markup_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use crate::viewer_commands::{PdfCommand, ViewerCommand};
-        use omni_core::pdf_markup::{MarkupFilter, MarkupKind, PALETTE, ShapeKind};
+        use omni_core::pdf_markup::{MarkupFilter, MarkupKind};
 
         let dot = |color: omni_core::pdf_markup::MarkupColor| {
             let hex = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
@@ -7179,99 +7282,6 @@ impl PdfView {
                 chip = chip.primary();
             }
             toolbar = toolbar.child(chip);
-        }
-        // The current markup color: every dot applies it to new markup;
-        // the active one is ringed. Cycling is also a command so the
-        // palette stays at parity.
-        for (i, color) in PALETTE.iter().enumerate() {
-            let mut swatch =
-                crate::ui::labeled_button(("pdf-markup-color", i), gpui_component::Size::XSmall)
-                    .child(dot(*color))
-                    // Colour alone tells the swatches apart on screen.
-                    .accessibility_label(format!(
-                        "Markup color #{:02X}{:02X}{:02X}",
-                        color.r, color.g, color.b
-                    ))
-                    .toggled(self.markup_color == *color)
-                    .on_press(cx.listener(move |this, _, _, cx| {
-                        this.markup_color = *color;
-                        cx.notify();
-                    }));
-            if self.markup_color == *color {
-                swatch = swatch.primary();
-            }
-            toolbar = toolbar.child(swatch);
-        }
-        toolbar = toolbar.child(
-            crate::ui::button("pdf-markup-add-note")
-                .xsmall()
-                .icon(IconName::Plus)
-                .tooltip("Add Sticky Note · click the page first to place it")
-                .on_press(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
-        );
-
-        // The canvas drawing tools (#443): one toggle button per shape
-        // kind, routed through the shared command surface for palette and
-        // menu parity. The active tool highlights and the click on the
-        // page draws.
-        let tools = [
-            (PdfCommand::DrawRectangle, "▭", "Draw Rectangle"),
-            (PdfCommand::DrawSquare, "▯", "Draw Square"),
-            (PdfCommand::DrawOval, "◯", "Draw Oval"),
-            (PdfCommand::DrawCircle, "⬤", "Draw Circle"),
-            (PdfCommand::DrawLine, "╱", "Draw Line"),
-            (PdfCommand::DrawArrow, "↗", "Draw Arrow"),
-            (PdfCommand::DrawInk, "✎", "Draw Ink Sketch"),
-            (PdfCommand::ToggleSmartShapes, "✨", "Smart Shapes"),
-            (PdfCommand::DrawPolygon, "⬠", "Draw Polygon"),
-            (PdfCommand::DrawStar, "☆", "Draw Star"),
-            (PdfCommand::DrawBubble, "💬", "Draw Speech Bubble"),
-            (PdfCommand::DrawText, "T", "Add Text Box"),
-            (PdfCommand::DrawLoupe, "🔍", "Add Loupe Callout"),
-            (PdfCommand::CycleShapeFill, "Fill", "Cycle Shape Fill"),
-            (PdfCommand::CycleShapeWidth, "≡", "Cycle Shape Line Width"),
-            (PdfCommand::CycleShapeTextSize, "Aa", "Cycle Text Box Size"),
-            // The redact tool (#445) sits with the drawing tools: drag a
-            // region, then confirm before anything is destroyed.
-            (PdfCommand::RedactRegion, "▓", "Redact Region"),
-        ];
-        for (command, glyph, tip) in tools {
-            let active = match command {
-                PdfCommand::DrawRectangle => self.draw_tool == Some(ShapeKind::Rectangle),
-                PdfCommand::DrawSquare => self.draw_tool == Some(ShapeKind::Square),
-                PdfCommand::DrawOval => self.draw_tool == Some(ShapeKind::Oval),
-                PdfCommand::DrawCircle => self.draw_tool == Some(ShapeKind::Circle),
-                PdfCommand::DrawLine => self.draw_tool == Some(ShapeKind::Line),
-                PdfCommand::DrawArrow => self.draw_tool == Some(ShapeKind::Arrow),
-                PdfCommand::DrawInk => self.draw_tool == Some(ShapeKind::Ink),
-                PdfCommand::ToggleSmartShapes => self.smart_shapes,
-                PdfCommand::DrawPolygon => self.draw_tool == Some(ShapeKind::Polygon),
-                PdfCommand::DrawStar => self.draw_tool == Some(ShapeKind::Star),
-                PdfCommand::DrawBubble => self.draw_tool == Some(ShapeKind::Bubble),
-                PdfCommand::DrawText => self.draw_tool == Some(ShapeKind::Text),
-                PdfCommand::DrawLoupe => self.draw_tool == Some(ShapeKind::Loupe),
-                PdfCommand::RedactRegion => self.redact_tool,
-                _ => false,
-            };
-            let run = self.shell.workspace_run.clone();
-            let command = Command::Viewer(ViewerCommand::Pdf(command));
-            let mut button = crate::ui::labeled_button(
-                SharedString::from(format!("pdf-markup-tool-{}", tip.replace(' ', "-"))),
-                gpui_component::Size::XSmall,
-            )
-            .label(glyph)
-            .accessibility_label(tip)
-            .toggled(active)
-            .tooltip(tip)
-            .on_press(move |_, w, cx| {
-                if let Some(run) = &run {
-                    run(command, w, cx);
-                }
-            });
-            if active {
-                button = button.primary();
-            }
-            toolbar = toolbar.child(button);
         }
 
         let mut rows = div()

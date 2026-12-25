@@ -735,6 +735,12 @@ pub(crate) enum PdfCommand {
     CycleShapeFill,
     CycleShapeWidth,
     CycleShapeTextSize,
+    /// Set markup style explicitly from the shared Style popover (#722).
+    /// No palette rows; the popover's swatches and chips dispatch them.
+    SetMarkupColor(usize),
+    SetShapeFill(Option<usize>),
+    SetShapeWidth(u8),
+    SetShapeTextSize(u8),
     EditShapeText,
     /// Delete the selected shape or signature.
     DeleteMarkupSelection,

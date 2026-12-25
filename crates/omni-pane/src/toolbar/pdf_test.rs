@@ -58,6 +58,26 @@ const PAGES: [Command; 14] = [
     pdf(PdfCommand::ExtractPages),
 ];
 
+const MARKUP: [Command; 17] = [
+    pdf(PdfCommand::UnderlineSelection),
+    pdf(PdfCommand::StrikeoutSelection),
+    pdf(PdfCommand::DrawRectangle),
+    pdf(PdfCommand::DrawSquare),
+    pdf(PdfCommand::DrawOval),
+    pdf(PdfCommand::DrawCircle),
+    pdf(PdfCommand::DrawLine),
+    pdf(PdfCommand::DrawArrow),
+    pdf(PdfCommand::DrawPolygon),
+    pdf(PdfCommand::DrawStar),
+    pdf(PdfCommand::DrawBubble),
+    pdf(PdfCommand::DrawText),
+    pdf(PdfCommand::DrawLoupe),
+    pdf(PdfCommand::ToggleSmartShapes),
+    pdf(PdfCommand::EditShapeText),
+    pdf(PdfCommand::DeleteMarkupSelection),
+    pdf(PdfCommand::CancelDrawTool),
+];
+
 const FORMS_AND_SIGN: [Command; 6] = [
     pdf(PdfCommand::DetectFormFields),
     pdf(PdfCommand::CaptureSignature),
@@ -124,6 +144,7 @@ fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     ]
     .into_iter()
     .chain(PAGES)
+    .chain(MARKUP)
     .chain(FORMS_AND_SIGN)
     .chain(PROTECT)
     .chain(DOCUMENT)
@@ -135,6 +156,8 @@ fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     ])
     .collect();
     assert_eq!(toolbar.commands(), expected);
+    assert!(toolbar.group("markup").is_some());
+    assert!(toolbar.style("style").is_some());
     assert!(toolbar.views.is_empty());
     h.assert_toolbar_agrees(cx);
 }
@@ -459,4 +482,111 @@ fn saving_an_unsaved_import_asks_where_it_goes(cx: &mut TestAppContext) {
     wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
     h.press_tool(cx, tab, pdf(PdfCommand::SaveDocument));
     assert!(cx.did_prompt_for_new_path());
+}
+
+#[gpui::test]
+fn markup_tools_and_smart_shapes_work_with_sidebar_closed(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "tb-pdf-markup-group") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let smart = pdf(PdfCommand::ToggleSmartShapes);
+    let rect = pdf(PdfCommand::DrawRectangle);
+    assert!(!h.toolbar(cx).unwrap().is_on(smart));
+    assert!(!sidebar(&h, cx));
+
+    h.press_tool(cx, tab, smart);
+    assert!(h.toolbar(cx).unwrap().is_on(smart));
+    assert!(!sidebar(&h, cx));
+
+    h.press_tool(cx, tab, rect);
+    let bar = h.toolbar(cx).unwrap();
+    assert!(bar.is_on(rect));
+    assert!(!bar.is_on(DRAW));
+    assert!(!sidebar(&h, cx));
+
+    h.press_tool(cx, tab, smart);
+    assert!(!h.toolbar(cx).unwrap().is_on(smart));
+}
+
+#[gpui::test]
+fn pdf_style_control_tracks_defaults_and_blocks_when_protected(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "tb-pdf-style") else {
+        return;
+    };
+    let style = h.toolbar(cx).unwrap().style("style").unwrap().clone();
+    assert!(style.is_available());
+    assert!(style.colors[0].active);
+    assert!(style.fills[0].active);
+
+    h.run(cx, pdf(PdfCommand::SetMarkupColor(3)));
+    h.run(cx, pdf(PdfCommand::SetShapeFill(Some(2))));
+    h.run(cx, pdf(PdfCommand::SetShapeWidth(4)));
+    h.run(cx, pdf(PdfCommand::SetShapeTextSize(24)));
+    let updated = h.toolbar(cx).unwrap().style("style").unwrap().clone();
+    assert!(updated.colors[3].active);
+    assert!(updated.fills[3].active); // index 0 is None
+    assert!(updated.widths.iter().find(|w| w.value == 4).unwrap().active);
+    assert!(
+        updated
+            .font_sizes
+            .iter()
+            .find(|s| s.value == 24)
+            .unwrap()
+            .active
+    );
+
+    // Cycle commands stay in ⌘K.
+    let tab = h.current(cx);
+    let offered = h.offered(cx, tab);
+    for cycle in [
+        PdfCommand::CycleMarkupColor,
+        PdfCommand::CycleShapeFill,
+        PdfCommand::CycleShapeWidth,
+        PdfCommand::CycleShapeTextSize,
+    ] {
+        assert!(offered.contains(&pdf(cycle)), "⌘K missing {cycle:?}");
+    }
+
+    // Protected PDF grays out the Style button with the exact blocker reason.
+    let view = h.pdf(cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+    let locked = h.toolbar(cx).unwrap().style("style").unwrap().clone();
+    assert_eq!(
+        locked.unavailable.as_deref(),
+        Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
+    );
+}
+
+#[gpui::test]
+fn notes_sidebar_keeps_filters_without_tool_strip_or_color_dots(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "tb-pdf-notes-clean") else {
+        return;
+    };
+    let tab = h.current(cx);
+    h.run(cx, pdf(PdfCommand::ToggleNotes));
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    AccessibilityTree::connect(h.window, cx);
+    let tree = AccessibilityTree::read(h.window, cx);
+    let buttons: Vec<String> = tree
+        .all(Role::Button)
+        .into_iter()
+        .filter_map(|b| b.name())
+        .collect();
+    assert!(buttons.iter().any(|n| n == "All"), "{buttons:?}");
+    assert!(buttons.iter().any(|n| n == "Notes"), "{buttons:?}");
+    assert!(buttons.iter().any(|n| n == "Highlights"), "{buttons:?}");
+    assert!(buttons.iter().any(|n| n == "Shapes"), "{buttons:?}");
+    assert!(
+        !buttons.iter().any(|n| n.starts_with("Markup color #")),
+        "color dots remained in sidebar: {buttons:?}"
+    );
+    assert!(
+        !buttons.iter().any(|n| n == "Smart Shapes"),
+        "tool strip remained in sidebar: {buttons:?}"
+    );
+    let _ = tab;
 }

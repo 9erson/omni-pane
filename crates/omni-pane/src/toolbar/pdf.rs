@@ -2,7 +2,7 @@
 
 use gpui_kit_assets::IconName;
 
-use super::{Group, Row, ToolbarDecl, row, save_changes, save_copy, tool};
+use super::{Group, Row, ToolbarDecl, row, save_changes, save_copy, toggle_row, tool};
 use crate::commands::Command;
 use crate::viewer_commands::{PdfCommand, ViewerCommand};
 
@@ -35,6 +35,34 @@ const PAGES: Group = Group {
         Row::Separator,
         // Writes a new file, kept apart from edits to the open PDF.
         row(pdf(PdfCommand::ExtractPages)),
+    ],
+};
+
+const MARKUP: Group = Group {
+    id: "markup",
+    label: "Markup",
+    icon: IconName::Shapes,
+    edit_only: false,
+    rows: &[
+        row(pdf(PdfCommand::UnderlineSelection)),
+        row(pdf(PdfCommand::StrikeoutSelection)),
+        Row::Separator,
+        toggle_row(pdf(PdfCommand::DrawRectangle)),
+        toggle_row(pdf(PdfCommand::DrawSquare)),
+        toggle_row(pdf(PdfCommand::DrawOval)),
+        toggle_row(pdf(PdfCommand::DrawCircle)),
+        toggle_row(pdf(PdfCommand::DrawLine)),
+        toggle_row(pdf(PdfCommand::DrawArrow)),
+        toggle_row(pdf(PdfCommand::DrawPolygon)),
+        toggle_row(pdf(PdfCommand::DrawStar)),
+        toggle_row(pdf(PdfCommand::DrawBubble)),
+        toggle_row(pdf(PdfCommand::DrawText)),
+        toggle_row(pdf(PdfCommand::DrawLoupe)),
+        Row::Separator,
+        toggle_row(pdf(PdfCommand::ToggleSmartShapes)),
+        row(pdf(PdfCommand::EditShapeText)),
+        row(pdf(PdfCommand::DeleteMarkupSelection)),
+        row(pdf(PdfCommand::CancelDrawTool)),
     ],
 };
 
@@ -107,7 +135,7 @@ pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
         tool(pdf(PdfCommand::DrawInk), IconName::Pen).toggle(),
         tool(pdf(PdfCommand::RedactRegion), IconName::EyeOff).toggle(),
     ],
-    groups: &[PAGES, FORMS_AND_SIGN, PROTECT, DOCUMENT],
+    groups: &[PAGES, MARKUP, FORMS_AND_SIGN, PROTECT, DOCUMENT],
     convert: Some(&[row(pdf(PdfCommand::RunPipeline))]),
     save: &[
         save_changes(pdf(PdfCommand::SaveDocument)),
