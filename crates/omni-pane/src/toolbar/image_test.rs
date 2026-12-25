@@ -140,14 +140,10 @@ fn image_toolbar_has_floating_bar_and_palette_tools_with_active_state(cx: &mut T
     let view = h
         .window
         .update(cx, |_, _, cx| {
-            h.workspace
-                .read(cx)
-                .views
-                .get(&tab)
-                .and_then(|v| match v {
-                    crate::tab_view::TabView::Image(view) => Some(view.clone()),
-                    _ => None,
-                })
+            h.workspace.read(cx).views.get(&tab).and_then(|v| match v {
+                crate::tab_view::TabView::Image(view) => Some(view.clone()),
+                _ => None,
+            })
         })
         .unwrap()
         .unwrap();
@@ -234,4 +230,128 @@ fn image_style_control_marks_current_values_and_applies_to_new_markup(cx: &mut T
             .iter()
             .any(|b| b.name().as_deref() == Some("Style"))
     );
+}
+
+#[gpui::test]
+fn adjust_is_edit_only_while_save_as_new_file_and_convert_show_in_view(cx: &mut TestAppContext) {
+    let (h, _) = image_harness(cx, "tb-img-groups");
+    let view_bar = h.toolbar(cx).unwrap();
+    assert!(view_bar.group("adjust").is_none());
+    assert!(view_bar.group("save-new-file").is_some());
+    let convert = view_bar.group("convert").expect("Convert menu");
+    let group_ids: Vec<_> = view_bar
+        .controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            omni_core::tab_toolbar::ControlKind::Group(g) => Some(g.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(group_ids.last().copied(), Some("convert"));
+    assert!(convert.tools().count() > 0);
+
+    let copies: Vec<_> = view_bar
+        .group("save-new-file")
+        .unwrap()
+        .tools()
+        .map(|t| (t.command, t.label.as_str()))
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            (img(ImageViewCommand::Resize50), "Resized Copy 50%"),
+            (img(ImageViewCommand::Resize25), "Resized Copy 25%"),
+            (img(ImageViewCommand::Rotate90Cw), "Rotated Copy 90° CW"),
+            (img(ImageViewCommand::Rotate90Ccw), "Rotated Copy 90° CCW"),
+            (img(ImageViewCommand::Rotate180), "Rotated Copy 180°"),
+            (
+                img(ImageViewCommand::CropSquare),
+                "Cropped Copy (Center Square)"
+            ),
+            (img(ImageViewCommand::Compress), "Compressed Copy"),
+            (img(ImageViewCommand::StripMetadata), "Strip Metadata Copy"),
+        ]
+    );
+
+    // Inspector has no image transform rows.
+    let inspector_rows = h
+        .window
+        .update(cx, |_, window, cx| {
+            h.workspace.read(cx).inspector_transform_rows(window, cx)
+        })
+        .unwrap();
+    assert!(inspector_rows.is_empty(), "{inspector_rows:?}");
+
+    // Switching to Edit shows Adjust with size, color, levels and profile tools.
+    h.run(cx, img(ImageViewCommand::ToggleEdit));
+    let edit_bar = h.toolbar(cx).unwrap();
+    let adjust_cmds: Vec<_> = edit_bar
+        .group("adjust")
+        .unwrap()
+        .tools()
+        .map(|t| t.command)
+        .collect();
+    for expected in [
+        ImageViewCommand::OpenResize,
+        ImageViewCommand::OpenAdjustColor,
+        ImageViewCommand::AssignProfile,
+        ImageViewCommand::ConvertProfile,
+        ImageViewCommand::SoftProofProfile,
+    ] {
+        assert!(adjust_cmds.contains(&img(expected)), "missing {expected:?}");
+    }
+    let group_ids: Vec<_> = edit_bar
+        .controls
+        .iter()
+        .filter_map(|c| match &c.kind {
+            omni_core::tab_toolbar::ControlKind::Group(g) => Some(g.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(group_ids.last().copied(), Some("convert"));
+}
+
+#[gpui::test]
+fn svg_and_multipage_tiff_only_show_applicable_toolbar_groups(cx: &mut TestAppContext) {
+    let dir = folder(
+        "tb-img-special",
+        &[
+            (
+                "logo.svg",
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>",
+            ),
+            (
+                "pages.tiff",
+                include_bytes!("../../../omni-core/tests/fixtures/pages.tiff"),
+            ),
+        ],
+    );
+    let h = open(cx, vec![dir.join("logo.svg")]);
+    cx.run_until_parked();
+    let svg_bar = h.toolbar(cx).unwrap();
+    assert!(svg_bar.group("save-new-file").is_none());
+    assert!(
+        svg_bar
+            .group("convert")
+            .unwrap()
+            .tools()
+            .any(|t| t.command == Command::OptimizeSvg)
+    );
+    h.assert_toolbar_agrees(cx);
+
+    let h = open(cx, vec![dir.join("pages.tiff")]);
+    cx.run_until_parked();
+    let tiff_bar = h.toolbar(cx).unwrap();
+    assert!(tiff_bar.group("save-new-file").is_none());
+    assert!(
+        tiff_bar
+            .commands()
+            .contains(&img(ImageViewCommand::NextPage))
+    );
+    assert!(
+        tiff_bar
+            .commands()
+            .contains(&img(ImageViewCommand::PreviousPage))
+    );
+    h.assert_toolbar_agrees(cx);
 }

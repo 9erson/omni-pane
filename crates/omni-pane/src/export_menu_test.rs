@@ -141,8 +141,15 @@ fn animation_rows_appear_once_frames_load_and_leave_the_inspector(cx: &mut TestA
     open(&window, &workspace, dir.join("anim.gif"), cx);
     assert!(export_labels(&window, &workspace, cx).contains(&"Export Current Frame as PNG"));
     let inspector = inspector_labels(&workspace, cx);
-    assert!(inspector.contains(&"Next Frame"), "{inspector:?}");
-    assert!(!inspector.contains(&"Export Current Frame as PNG"));
+    assert!(inspector.is_empty(), "{inspector:?}");
+    let toolbar = window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(toolbar.tools().iter().any(|t| t.label == "Next Frame"));
 }
 
 #[cfg(target_os = "macos")]
@@ -157,8 +164,15 @@ fn multipage_tiff_lists_page_exports_outside_the_inspector(cx: &mut TestAppConte
         "{exports:?}"
     );
     let inspector = inspector_labels(&workspace, cx);
-    assert!(inspector.contains(&"Next Page"), "{inspector:?}");
-    assert!(inspector.iter().all(|label| !label.starts_with("Export")));
+    assert!(inspector.is_empty(), "{inspector:?}");
+    let toolbar = window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(toolbar.tools().iter().any(|t| t.label == "Next Page"));
 }
 
 #[gpui::test]
@@ -187,7 +201,7 @@ fn submenu_items_and_inspector_transforms_run_through_the_shared_dispatch(cx: &m
     );
 
     open(&window, &workspace, dir.join("a.png"), cx);
-    assert!(inspector_labels(&workspace, cx).contains(&"Resize 50%"));
+    assert!(inspector_labels(&workspace, cx).is_empty());
     window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
