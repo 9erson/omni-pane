@@ -313,7 +313,7 @@ pub fn run(
 
 /// Give the staged folder the first free name. Claiming the name with
 /// `create_dir` first means the rename can only replace our own empty folder.
-fn publish_folder(staged: &Path, wanted: &Path) -> Result<PathBuf, String> {
+pub(crate) fn publish_folder(staged: &Path, wanted: &Path) -> Result<PathBuf, String> {
     for n in 0..10_000 {
         let mut name = wanted.as_os_str().to_owned();
         if n > 0 {

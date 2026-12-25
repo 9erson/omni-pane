@@ -44,6 +44,8 @@ pub(super) enum Command {
     /// Browser tabs — ⌘P, the File menu, the palette and the generated
     /// context menus all dispatch this. Gated by `CommandScope::Printable`.
     Print,
+    /// Open the conversion sheet on a `Convert From PDF` target (#581).
+    PdfConvert(crate::pdf::PdfConvert),
     /// New from Clipboard (#460): read image (PNG, TIFF, JPEG) or PDF data
     /// off the macOS pasteboard and open it in a new untitled, unsaved,
     /// saveable tab. Palette, File menu and any Settings-bound shortcut
@@ -1733,6 +1735,7 @@ impl Workspace {
             Command::ExportMetadata => self.export_metadata(explicit, w, cx),
             Command::EditMetadata => self.open_metadata_sheet(explicit, w, cx),
             Command::RepairPdf => self.repair_pdf(explicit, w, cx),
+            Command::PdfConvert(kind) => self.open_pdf_convert(kind, w, cx),
             Command::ExportSelectionMetadata(json) => {
                 self.export_selection_metadata(json, explicit, w, cx)
             }

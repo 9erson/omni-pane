@@ -5,11 +5,13 @@
 
 pub(crate) mod batch;
 pub mod exec;
+mod pdf_routes;
 #[cfg(test)]
 mod raster_tests;
 pub(crate) mod routes;
 pub mod schema;
 mod viewer_routes;
+pub use pdf_routes::PdfExportKind;
 
 pub use batch::{
     BatchItem, BatchPlan, BatchRequest, BatchSource, ItemPlan, OutputPolicy, batch_applicable,
@@ -721,6 +723,8 @@ pub enum OperationKind {
     MetadataWrite,
     Trim,
     Subtitles,
+    /// Pull embedded images out of a PDF (#587).
+    ExtractImages,
 }
 
 impl OperationKind {
@@ -740,6 +744,7 @@ impl OperationKind {
             Self::MetadataWrite => "Write Metadata",
             Self::Trim => "Trim",
             Self::Subtitles => "Subtitles",
+            Self::ExtractImages => "Extract Images",
         }
     }
 }
@@ -1038,6 +1043,8 @@ pub enum RouteProvider {
     Viewer {
         target: FormatId,
     },
+    /// `Convert From PDF` (#581), run by the desktop app.
+    PdfExport(PdfExportKind),
     /// Cross-platform PDF compression (#582).
     PdfCompress,
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
@@ -1051,6 +1058,7 @@ impl RouteProvider {
             self,
             Self::PlannedOnly
                 | Self::Viewer { .. }
+                | Self::PdfExport(_)
                 | Self::WebPdf
                 | Self::ImagesToPdf
                 | Self::Capture
@@ -1701,6 +1709,15 @@ pub fn fidelity_notes(
         }
     }
 
+    if let RouteProvider::PdfExport(kind) = route.provider {
+        let (title, detail) = pdf_routes::note(kind);
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Warning,
+            title: title.into(),
+            detail: detail.into(),
+        });
+        return notes;
+    }
     if let RouteProvider::Viewer { .. } = route.provider {
         let (title, detail) = viewer_routes::note(source.format, target);
         notes.push(FidelityNote {

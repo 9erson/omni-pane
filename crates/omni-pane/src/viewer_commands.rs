@@ -561,6 +561,10 @@ pub(crate) enum PdfCommand {
     MergePdf,
     ExportPng,
     ExportJpeg,
+    /// `Convert From PDF` (#581), each opening the conversion sheet.
+    ExportWebp,
+    ExportTiff,
+    ExtractEmbeddedImages,
     ExportText,
     ExportNotes,
     RecognizeText,

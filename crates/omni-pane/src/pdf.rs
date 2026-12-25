@@ -6,6 +6,8 @@ mod flatten;
 #[cfg(test)]
 pub(crate) mod form_window_tests;
 mod forms;
+mod from;
+pub(crate) use from::{PdfConvert, job};
 #[cfg(test)]
 mod import_tests;
 mod inspect;
@@ -4999,6 +5001,22 @@ impl PdfView {
             PdfCommand::ExportCurrentPageAsPng => {
                 self.start_export(Format::Png, vec![self.current_page], None, window, cx)
             }
+            // Past one batch, a streaming job with progress and cancel.
+            PdfCommand::ExportAllPagesAsPng
+                if self.page_sizes.len() > omni_core::media_transforms::PDF_EXPORT_PAGE_CAP =>
+            {
+                if self.can_export(cx) {
+                    let job = from::job(
+                        "Export All Pages as PNG".into(),
+                        self.path.clone(),
+                        omni_core::convert::PdfExportKind::Raster(
+                            omni_core::pdf_raster::RasterFormat::Png,
+                        ),
+                        Default::default(),
+                    );
+                    crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.submit(job, cx));
+                }
+            }
             PdfCommand::ExportAllPagesAsPng => {
                 let plan =
                     omni_core::media_transforms::pdf_export_plan(self.page_sizes.len(), None);
@@ -5007,8 +5025,18 @@ impl PdfView {
             PdfCommand::ExportPdf => self.edit_export(Format::Pdf, 1, window, cx),
             PdfCommand::ExportRotated => self.edit_export(Format::Rotate, 1, window, cx),
             PdfCommand::MergePdf => self.edit_export(Format::Merge, 1, window, cx),
-            PdfCommand::ExportPng => self.edit_export(Format::Png, 1, window, cx),
-            PdfCommand::ExportJpeg => self.edit_export(Format::Jpeg, 1, window, cx),
+            // An unsaved import has no folder of its own; the panel asks.
+            PdfCommand::ExportPng if omni_core::clipboard_import::is_staged(&self.path) => {
+                self.edit_export(Format::Png, 1, window, cx)
+            }
+            PdfCommand::ExportJpeg if omni_core::clipboard_import::is_staged(&self.path) => {
+                self.edit_export(Format::Jpeg, 1, window, cx)
+            }
+            PdfCommand::ExportPng
+            | PdfCommand::ExportJpeg
+            | PdfCommand::ExportWebp
+            | PdfCommand::ExportTiff
+            | PdfCommand::ExtractEmbeddedImages => self.convert_from_pdf(cmd, window, cx),
             PdfCommand::ExportText => self.edit_export(Format::Text, 1, window, cx),
             PdfCommand::ExportNotes => self.edit_export(Format::Notes, 1, window, cx),
             PdfCommand::RecognizeText => self.open_ocr(window, cx),

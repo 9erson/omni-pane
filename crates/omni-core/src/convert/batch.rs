@@ -796,7 +796,9 @@ pub(crate) fn produce(
             return Err("Capture one page at a time".into());
         }
         RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
-        RouteProvider::Viewer { .. } => return Err("Export one file at a time".into()),
+        RouteProvider::Viewer { .. } | RouteProvider::PdfExport(_) => {
+            return Err("Export one file at a time".into());
+        }
         RouteProvider::PdfCompress => {
             let settings = crate::pdf_compress::Settings::from_values(values);
             let input = crate::pdf_compress::load_file(source)?;

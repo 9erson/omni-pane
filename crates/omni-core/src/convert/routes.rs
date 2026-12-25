@@ -1863,6 +1863,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
     // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---
     // Ahead of the text routes so a spreadsheet file keeps its cells.
     super::viewer_routes::add(&mut routes);
+    super::pdf_routes::add(&mut routes);
     let text_routes: &[(&str, &[FormatId], FormatId, Export, bool, &str)] = &[
         (
             "text.md.html",

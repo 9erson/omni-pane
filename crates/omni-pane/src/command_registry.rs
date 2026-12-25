@@ -1488,6 +1488,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     export(
+        "Export Page Range as WebP…",
+        pdf(PdfCommand::ExportWebp),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    export(
+        "Export Pages as Multi-Page TIFF…",
+        pdf(PdfCommand::ExportTiff),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    export(
+        "Extract Embedded Images…",
+        pdf(PdfCommand::ExtractEmbeddedImages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    export(
         "Export PDF Text as TXT…",
         pdf(PdfCommand::ExportText),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -5134,6 +5149,9 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportJpeg)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportWebp)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportTiff)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExtractEmbeddedImages)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportText)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportNotes)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),

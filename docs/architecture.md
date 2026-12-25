@@ -178,6 +178,8 @@ Batch and engine-backed writes (#651) keep the same seam. `metadata_io::merge` r
 
 PDF compression (#582) is `omni_core::pdf_compress` over `lopdf` and `image`, registered as the built-in `pdf.compress` `Optimize` route, so the conversion sheet, batches and pipelines all run it. It measures each image's placed size by walking page and Form XObject content, verifies the page count of the result, and reports progress through a callback that also cancels.
 
+`Convert From PDF` (#581) routes use `RouteProvider::PdfExport` (`omni_core::convert::pdf_routes`); the commands only open the conversion sheet on a target, and `omni-pane::pdf::from` builds the job over the saved file. Extraction (`omni_core::pdf_extract`) is `lopdf` only. Raster export (`omni_core::pdf_raster`) takes a `PageSource`; the app renders one page per engine request so the viewer stays responsive.
+
 PDF repair (#588) is `omni_core::pdf_repair`: it ignores the file's cross-references, reassembles every `N G obj` it can read, rebuilds the page tree and loads the result with `lopdf`. The app's `pdf/repair.rs` runs it as a job, adds a PDFium salvage pass on the engine thread and publishes only a candidate PDFium reopens.
 
 Get Info and the active file share filesystem rows. An explicit target suppresses unrelated previews, rename and transforms. Folder kind counts use the current listing. Selection summaries use known file lengths and report unreadable metadata separately. Browser origin and load events come from the WebView. The terminal exposes its local shell PID and age while running. No page scripts, terminal output or project commands are run to collect metadata.

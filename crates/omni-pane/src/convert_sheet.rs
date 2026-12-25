@@ -682,6 +682,7 @@ impl Workspace {
         if match self.views.get(&self.state.current()) {
             Some(crate::tab_view::TabView::Doc(view)) => view.read(cx).is_dirty(cx),
             Some(crate::tab_view::TabView::Sheet(view)) => view.read(cx).is_dirty(),
+            Some(crate::tab_view::TabView::Pdf(view)) => view.read(cx).is_dirty(),
             _ => false,
         } {
             self.report_toast("Unsaved edits are not included; save them first", cx);
@@ -819,6 +820,29 @@ impl Workspace {
         self.open_convert_sheet(OperationKind::Convert, window, cx);
         if let Some(sheet) = self.convert_sheet_mut() {
             sheet.select_target(target, window, cx);
+        }
+    }
+
+    /// Select `target` and fill one text field, for `Convert From PDF` (#581).
+    pub(crate) fn preset_convert_sheet(
+        &mut self,
+        target: FormatId,
+        (key, text): (&'static str, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        sheet.select_target(target, window, cx);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(inputs) = sheet.field_inputs.get(key) {
+            inputs
+                .primary
+                .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+            self.convert_set_value(key, OptionValue::Text(text), cx);
         }
     }
 
@@ -1850,6 +1874,7 @@ impl Workspace {
                     },
                 )
             }
+            RouteProvider::PdfExport(kind) => crate::pdf::job(title, base_path, kind, values),
             RouteProvider::PdfCompress => Job::new(
                 JobKind::Convert,
                 ConcurrencyClass::CpuBounded,

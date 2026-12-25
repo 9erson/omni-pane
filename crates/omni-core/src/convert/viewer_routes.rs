@@ -6,8 +6,6 @@ use super::*;
 
 /// Every route's source formats, one row per source group.
 const EXPORTS: &[(&str, &[FormatId], FormatId, &str)] = &[
-    ("pdf.png", PDF, FormatId::Png, "One PNG per page at 2×"),
-    ("pdf.jpeg", PDF, FormatId::Jpeg, "One JPEG per page at 2×"),
     (
         "pdf.txt",
         PDF,
@@ -96,11 +94,10 @@ pub(super) fn add(routes: &mut Vec<ConversionRoute>) {
 /// What each viewer export leaves behind.
 pub(super) fn note(source: FormatId, target: FormatId) -> (&'static str, &'static str) {
     match (source, target) {
-        (FormatId::Pdf, FormatId::PlainText) => (
+        (FormatId::Pdf, _) => (
             "Text layer only",
             "Layout and images are omitted; scanned pages need Recognize Text first.",
         ),
-        (FormatId::Pdf, _) => ("No searchable text", "Each page becomes a picture."),
         (FormatId::Docx | FormatId::Odt | FormatId::Rtf, FormatId::Pdf) => (
             "Supported content only",
             "Page layout, headers, footers, footnotes and comments are excluded.",

@@ -529,11 +529,11 @@ fn viewer_exports_cover_saved_pdf_spreadsheet_and_word_files() {
             })
             .collect()
     };
-    use FormatId::{Csv, Docx, Html, Jpeg, Json, JsonLines, Markdown, Ods, Pdf, Png};
+    use FormatId::{Csv, Docx, Html, Json, JsonLines, Markdown, Ods, Pdf};
     use FormatId::{PlainText, Tsv, Xlsx, Zip};
     let file = |name: &str| SourceInfo::from_path_hint(std::path::Path::new(name)).unwrap();
     for (name, format, expected) in [
-        ("a.pdf", Pdf, vec![Png, Jpeg, PlainText]),
+        ("a.pdf", Pdf, vec![PlainText]),
         (
             "a.xlsx",
             Xlsx,
