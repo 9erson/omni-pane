@@ -363,6 +363,16 @@ pub(super) enum Command {
     ExportScorePdf,
     ExportScoreMidi,
     ExportScoreMxl,
+    /// Ask for an interval in the palette, then `TransposeScoreBy` it.
+    TransposeScore,
+    /// Semitones, up when positive. No palette row of its own.
+    TransposeScoreBy(i8),
+    /// Ask for a part in the palette, then `ExtractPart` it.
+    ExtractScorePart,
+    /// By its place in the part list. No palette row of its own.
+    ExtractPart(usize),
+    ExplodeScore,
+    ImplodeScore,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -1272,17 +1282,7 @@ impl Workspace {
                     }
                 }
             }
-            Command::MoveTab => {
-                self.run(Command::Palette, w, cx);
-                if let Some(Overlay::Palette { input, palette, .. }) = &self.overlay {
-                    input.update(cx, |input, cx| input.set_value("move to pane ", w, cx));
-                    let mut p = palette.clone();
-                    p.seed(crate::palette::PaletteMode::MoveToPane, "");
-                    if let Some(Overlay::Palette { palette, .. }) = &mut self.overlay {
-                        *palette = p;
-                    }
-                }
-            }
+            Command::MoveTab => self.open_palette_with("move to pane ", w, cx),
             Command::MoveTo(pane) => {
                 if self.state.layout().panes().iter().any(|p| p.id == pane)
                     && pane != self.state.active()
@@ -2153,6 +2153,14 @@ impl Workspace {
             Command::ExportScorePdf | Command::ExportScoreMidi | Command::ExportScoreMxl => {
                 self.export_score(cmd, cx)
             }
+            Command::TransposeScore => {
+                self.open_palette_with(crate::palette::TRANSPOSE_PROMPT, w, cx)
+            }
+            Command::ExtractScorePart => self.open_palette_with(crate::palette::PART_PROMPT, w, cx),
+            Command::TransposeScoreBy(_)
+            | Command::ExtractPart(_)
+            | Command::ExplodeScore
+            | Command::ImplodeScore => self.transform_score(cmd, cx),
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
@@ -3567,6 +3575,14 @@ impl Workspace {
             }
         }
     }
+    /// Open the palette on the list that `prompt`, as its first text, selects.
+    fn open_palette_with(&mut self, prompt: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        self.run(Command::Palette, w, cx);
+        if let Some(Overlay::Palette { input, palette, .. }) = &mut self.overlay {
+            palette.set_query(prompt);
+            input.update(cx, |input, cx| input.set_value(prompt, w, cx));
+        }
+    }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette { palette, .. }) = &self.overlay else {
             return;
@@ -3852,6 +3868,8 @@ impl Workspace {
                     .map(|(name, i)| (name, Command::File(i)))
                     .collect()
                 }
+                PaletteMode::Intervals => self.score_intervals(query, cx),
+                PaletteMode::Parts => self.score_parts(query, cx),
                 PaletteMode::Commands => {
                     with_presets(query, &self.command_mru, &gate, self.preset_rows(cx))
                 }

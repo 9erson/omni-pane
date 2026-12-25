@@ -210,6 +210,8 @@ mod score_source;
 mod score_source_test;
 #[cfg(test)]
 mod score_test;
+#[cfg(test)]
+mod score_transform_test;
 mod settings_panel;
 mod share;
 #[cfg(test)]

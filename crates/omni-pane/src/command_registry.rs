@@ -2883,6 +2883,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExportScoreMxl,
         CommandScope::ScoreSource,
     ),
+    export(
+        "Transpose Score…",
+        Command::TransposeScore,
+        CommandScope::Score,
+    ),
+    export(
+        "Extract Part…",
+        Command::ExtractScorePart,
+        CommandScope::Score,
+    ),
+    export(
+        "Explode SATB to Four Staves",
+        Command::ExplodeScore,
+        CommandScope::Score,
+    ),
+    export(
+        "Implode SATB to Two Staves",
+        Command::ImplodeScore,
+        CommandScope::Score,
+    ),
     spec(
         "Run Python Script",
         Command::RunPythonScript,

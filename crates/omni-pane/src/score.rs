@@ -469,6 +469,11 @@ impl ScoreView {
         }
     }
 
+    /// What was read from the score on screen.
+    pub(crate) fn score(&self) -> Option<&Score> {
+        self.score.as_deref()
+    }
+
     /// The Inspector's outline; an entry's offset is its measure.
     pub(crate) fn inspector_outline(&self) -> OutlineData {
         // Without pages there is nothing to jump to.
@@ -502,7 +507,12 @@ impl ScoreView {
         ViewerMenuBuilder::registry(|command| match command {
             Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => source,
             Command::ExtractScore => packed,
-            Command::ExportScorePdf | Command::ExportScoreMidi => source || packed,
+            Command::ExportScorePdf
+            | Command::ExportScoreMidi
+            | Command::TransposeScore
+            | Command::ExtractScorePart
+            | Command::ExplodeScore
+            | Command::ImplodeScore => source || packed,
             Command::ExportScoreMxl => source,
             Command::Viewer(ViewerCommand::Score(ScoreCommand::ToggleProblems)) => problems,
             Command::Viewer(ViewerCommand::Score(

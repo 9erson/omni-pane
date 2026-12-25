@@ -1,5 +1,5 @@
 //! Editing a score's MusicXML beside its pages, unpacking `.mxl` (#671) and
-//! exporting (#670).
+//! exporting and transforming it (#670, #672).
 //!
 //! A plain score opens as a Score tab that reads the file. Asking for its
 //! source turns the tab into an ordinary editor document, so saving, undo,
@@ -11,6 +11,7 @@ use crate::{
     Workspace,
     commands::Command,
     live_preview::{Kind, Mode},
+    palette::fuzzy_matches,
     score::{ScoreView, engrave_source},
     score_engine::{Engraver, Stop, StopOnDrop},
     tab_capabilities::{Activity, TabCapabilities as _},
@@ -22,7 +23,7 @@ use omni_core::{
     Id, Resource,
     jobs::JobContext,
     pdf_assembly::{Assembly, Source},
-    score,
+    score::{self, Transform},
 };
 use std::{path::Path, time::Duration};
 
@@ -338,10 +339,7 @@ impl Workspace {
         let Some(path) = self.path(tab).cloned().filter(|_| allowed) else {
             return;
         };
-        let draft = self.score_mode(tab).and_then(|_| {
-            let doc = self.previews.get(&tab)?.doc;
-            self.buffers.text(doc).map(str::to_owned)
-        });
+        let draft = self.score_draft(tab);
         let job = match command {
             Command::ExportScorePdf => {
                 score::export_job(path, "pdf", "Export Score as PDF", draft, score_pdf)
@@ -355,6 +353,96 @@ impl Workspace {
                 score::mxl_package(text)
             }),
         };
+        self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
+    }
+
+    /// The text of a score document, saved or not.
+    fn score_draft(&self, tab: Id) -> Option<String> {
+        self.score_mode(tab)?;
+        let doc = self.previews.get(&tab)?.doc;
+        self.buffers.text(doc).map(str::to_owned)
+    }
+
+    /// The view of `tab`'s score, also while Edit hides its pages.
+    fn known_score(&self, tab: Id) -> Option<&Entity<ScoreView>> {
+        self.score_view(tab).or_else(|| self.scores.get(&tab))
+    }
+
+    /// The palette's rows for Transpose Score: an octave up and down, with
+    /// the key each leads to.
+    pub(crate) fn score_intervals(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
+        const NAMES: [&str; 12] = [
+            "minor second",
+            "major second",
+            "minor third",
+            "major third",
+            "fourth",
+            "tritone",
+            "fifth",
+            "minor sixth",
+            "major sixth",
+            "minor seventh",
+            "major seventh",
+            "octave",
+        ];
+        let Some(view) = self.known_score(self.state.current()) else {
+            return Vec::new();
+        };
+        let score = view.read(cx).score();
+        let key = score.and_then(|s| s.measures.first()?.key);
+        (1..=12)
+            .chain((1..=12).map(|n: i8| -n))
+            .map(|semitones| {
+                let count = semitones.unsigned_abs();
+                let way = if semitones > 0 { "Up" } else { "Down" };
+                let plural = if count == 1 { "" } else { "s" };
+                let name = NAMES[usize::from(count) - 1];
+                let to = key.map_or_else(String::new, |key| {
+                    let key = score::transposed_key(key, semitones.into());
+                    format!(" → {}", key.name())
+                });
+                let label = format!("{way} {count} semitone{plural}, {name}{to}");
+                (label, Command::TransposeScoreBy(semitones))
+            })
+            .filter(|(label, _)| fuzzy_matches(label, query))
+            .collect()
+    }
+
+    /// The palette's rows for Extract Part.
+    pub(crate) fn score_parts(&self, query: &str, cx: &App) -> Vec<(String, Command)> {
+        let view = self.known_score(self.state.current());
+        let score = view.and_then(|view| view.read(cx).score());
+        let parts = score.iter().flat_map(|s| &s.parts).enumerate();
+        parts
+            .map(|(index, part)| (part.name.clone(), Command::ExtractPart(index)))
+            .filter(|(name, _)| fuzzy_matches(name, query))
+            .collect()
+    }
+
+    /// Write a changed copy of the active score beside its file. A document
+    /// is copied from its text, saved or not, and stays as it is.
+    pub(crate) fn transform_score(&mut self, command: Command, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        let gate = self.score_gate(tab, cx);
+        let transform = match command {
+            Command::TransposeScoreBy(semitones) => Transform::Transpose(semitones.into()),
+            Command::ExtractPart(index) => {
+                let view = self.known_score(tab).map(|view| view.read(cx));
+                let part = view.and_then(|v| v.score()?.parts.get(index));
+                let Some(part) = part else {
+                    return;
+                };
+                Transform::ExtractPart(part.id.clone())
+            }
+            Command::ExplodeScore => Transform::Explode,
+            Command::ImplodeScore => Transform::Implode,
+            _ => return,
+        };
+        let allowed = gate.source || gate.packed;
+        let Some(path) = self.path(tab).cloned().filter(|_| allowed) else {
+            return;
+        };
+        let job = score::transform_job(path, transform, self.score_draft(tab));
         self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
     }
 

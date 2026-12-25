@@ -7,6 +7,8 @@
 //!
 //! [`Performance`] is the score in time, and [`Sequencer`] plays it: it says
 //! which sounds fall in each stretch of audio, without making any (#669).
+//!
+//! [`Transform`] makes a changed copy of the MusicXML itself (#672).
 
 mod export;
 mod file;
@@ -16,6 +18,7 @@ mod read;
 mod sequencer;
 #[cfg(test)]
 mod tests;
+mod transform;
 
 pub use export::{export_job, mxl_package};
 pub use file::{
@@ -27,6 +30,7 @@ pub use pages::{
 pub use performance::{Instrument, Performance, PlayedMeasure, PlayedNote};
 pub use read::{MAX_DIAGNOSTICS, Reading, read};
 pub use sequencer::{Sequencer, Sound, TEMPO_STEPS};
+pub use transform::{Transform, transform_job, transposed_key};
 
 /// Everything the app shows about a score besides the engraved pages.
 #[derive(Clone, Debug, Default, PartialEq)]

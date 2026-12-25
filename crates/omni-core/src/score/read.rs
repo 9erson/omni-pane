@@ -330,19 +330,19 @@ struct PartMusic<'a, 'i> {
     cells: Vec<Option<Cell<'a, 'i>>>,
 }
 
-fn elements<'a, 'i: 'a>(
+pub(super) fn elements<'a, 'i: 'a>(
     node: Node<'a, 'i>,
     name: &'static str,
 ) -> impl Iterator<Item = Node<'a, 'i>> {
     node.children().filter(move |c| c.has_tag_name(name))
 }
 
-fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+pub(super) fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     node.children().find(|c| c.has_tag_name(name))
 }
 
 /// The element's text on one line, or `None` when blank.
-fn text_of(node: Node) -> Option<String> {
+pub(super) fn text_of(node: Node) -> Option<String> {
     let text: String = node
         .descendants()
         .filter(Node::is_text)
@@ -409,25 +409,50 @@ pub(super) fn name_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// Where the element's start tag is.
+pub(super) fn tag(text: &str, node: Node) -> Range<usize> {
+    let range = node.range();
+    let len = tag_len(&text[range.clone()]).unwrap_or(range.len());
+    range.start..range.start + len
+}
+
+/// What is between the element's tags; empty, at its end, without an end tag.
+pub(super) fn content(text: &str, node: Node) -> Range<usize> {
+    let (whole, open) = (node.range(), tag(text, node));
+    if text[open.clone()].ends_with("/>") {
+        return open.end..open.end;
+    }
+    let close = text[whole.clone()].rfind("</").unwrap_or(whole.len());
+    open.end..(whole.start + close).max(open.end)
+}
+
+/// `source` as `score-partwise` text, for rewriting it. Unlike [`read`] this
+/// repairs nothing: music lost on the way would be missing from the copy.
+pub(super) fn partwise(source: &str) -> Result<Cow<'_, str>, String> {
+    if declares_entities(source) {
+        return Err(NO_ENTITIES.into());
+    }
+    let doc = parse(source).map_err(|error| {
+        let line = source[..offset_of(source, &error)].matches('\n').count() + 1;
+        format!("Line {line}: the XML is broken. Fix the score before transforming it")
+    })?;
+    let root = doc.root_element();
+    match root.tag_name().name() {
+        "score-partwise" => Ok(Cow::Borrowed(source)),
+        "score-timewise" => parts_of(root, true)
+            .and_then(|parts| to_partwise(source, root, &parts))
+            .map(Cow::Owned)
+            .ok_or_else(|| "The timewise score is too large to convert".into()),
+        other => Err(format!("<{other}> is not a MusicXML score")),
+    }
+}
+
 /// The same score as `score-partwise` text, or `None` when that would be
 /// larger than a score may be.
 fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> Option<String> {
-    let tag = |node: Node| {
-        let range = node.range();
-        let len = tag_len(&text[range.clone()]).unwrap_or(range.len());
-        range.start..range.start + len
-    };
-    let content = |node: Node| -> Range<usize> {
-        let (whole, open) = (node.range(), tag(node));
-        if text[open.clone()].ends_with("/>") {
-            return open.end..open.end;
-        }
-        let close = text[whole.clone()].rfind("</").unwrap_or(whole.len());
-        open.end..(whole.start + close).max(open.end)
-    };
     // A start tag's attributes, as written.
     let attributes = |node: Node| {
-        let tag = &text[tag(node)];
+        let tag = &text[tag(text, node)];
         tag[name_len(tag)..]
             .trim_end_matches('>')
             .trim_end_matches('/')
@@ -439,7 +464,7 @@ fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> Option<String> {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise");
     out.push_str(attributes(root));
     out.push('>');
-    out.push_str(&text[tag(root).end.min(music)..music]);
+    out.push_str(&text[tag(text, root).end.min(music)..music]);
     for part in parts {
         out.push_str(&format!(
             "<part id=\"{}\">",
@@ -450,7 +475,7 @@ fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> Option<String> {
             out.push_str(attributes(*measure));
             out.push('>');
             if let Some(cell) = cell {
-                out.push_str(&text[content(cell.music)]);
+                out.push_str(&text[content(text, cell.music)]);
             }
             out.push_str("</measure>\n");
             if out.len() as u64 > MAX_SOURCE_BYTES {

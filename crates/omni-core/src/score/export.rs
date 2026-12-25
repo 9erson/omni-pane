@@ -2,7 +2,7 @@
 //! that need the engraver; the `.mxl` package is made here.
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zip::write::SimpleFileOptions;
 
@@ -47,6 +47,22 @@ pub fn export_job(
     draft: Option<String>,
     convert: impl Fn(&JobContext, &str) -> Result<Vec<u8>, String> + Send + Sync + 'static,
 ) -> Job {
+    sibling_job(source, title, draft, move |ctx, source, text| {
+        Ok((source.with_extension(extension), convert(ctx, text)?))
+    })
+}
+
+/// A job that turns a score's MusicXML into a new file, given the source and
+/// the text. The file gets the returned name, numbered when it is taken.
+pub(super) fn sibling_job(
+    source: PathBuf,
+    title: &'static str,
+    draft: Option<String>,
+    convert: impl Fn(&JobContext, &Path, &str) -> Result<(PathBuf, Vec<u8>), String>
+    + Send
+    + Sync
+    + 'static,
+) -> Job {
     Job::new(
         JobKind::Convert,
         ConcurrencyClass::CpuBounded,
@@ -57,9 +73,8 @@ pub fn export_job(
                 Some(draft) => draft.clone(),
                 None => source_of(source)?,
             };
-            let bytes = convert(ctx, &text)?;
+            let (wanted, bytes) = convert(ctx, source, &text)?;
             ctx.check()?;
-            let wanted = source.with_extension(extension);
             let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
             let staged = stage.file("score");
             std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
