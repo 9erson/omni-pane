@@ -8,13 +8,15 @@
 //! embedded views to AccessKit's answers. They describe themselves; nothing
 //! here builds elements for them.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{ClassType, msg_send, sel};
-use objc2_app_kit::{NSAccessibilityUnignoredChildren, NSView};
+use objc2_app_kit::{NSAccessibilityUnignoredChildren, NSView, NSWindow};
 use objc2_foundation::{NSArray, NSMutableArray, NSPoint, NSRect, NSSize};
+use smol::channel::{Receiver, Sender};
 
 const PREFIX: &str = "OmniPane";
 
@@ -27,6 +29,14 @@ pub(crate) fn keep_embedded_views(host: &NSView) {
     let Some(content) = host.window().and_then(|window| window.contentView()) else {
         return;
     };
+    if let Some(window) = host.window() {
+        extend(&window, |class| unsafe {
+            class.add_method(
+                sel!(makeFirstResponder:),
+                make_first_responder as unsafe extern "C-unwind" fn(_, _, _) -> _,
+            );
+        });
+    }
     extend(&content, |class| unsafe {
         class.add_method(
             sel!(accessibilityChildren),
@@ -52,9 +62,46 @@ pub(crate) fn keep_embedded_views(host: &NSView) {
     });
 }
 
-/// Give `view` alone the methods `add` declares, over those of its class.
-fn extend(view: &NSView, add: impl FnOnce(&mut ClassBuilder)) {
-    let object: &AnyObject = view;
+thread_local! {
+    static KEYBOARD_MOVED: RefCell<Vec<Sender<()>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Hears each time the keyboard moves between native views, which GPUI does
+/// not report. Ends when the receiver is dropped.
+pub(crate) fn keyboard_moves() -> Receiver<()> {
+    let (moved, moves) = smol::channel::bounded(1);
+    KEYBOARD_MOVED.with_borrow_mut(|all| all.push(moved));
+    moves
+}
+
+/// Whether `view` or something inside it takes what is typed.
+pub(crate) fn has_keyboard(view: &NSView) -> bool {
+    view.window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|responder| responder.isDescendantOf(view))
+}
+
+unsafe extern "C-unwind" fn make_first_responder(
+    window: &NSWindow,
+    _: Sel,
+    responder: *mut AnyObject,
+) -> Bool {
+    let moved = unsafe {
+        msg_send![super(window, inherited(window, NSWindow::class())), makeFirstResponder: responder]
+    };
+    KEYBOARD_MOVED.with_borrow_mut(|all| {
+        all.retain(|moved| !moved.is_closed());
+        for moved in all {
+            // One waiting message is enough: the listener looks for itself.
+            let _ = moved.try_send(());
+        }
+    });
+    moved
+}
+
+/// Give `object` alone the methods `add` declares, over those of its class.
+fn extend(object: &AnyObject, add: impl FnOnce(&mut ClassBuilder)) {
     let class = object.class();
     if ours(class).is_none() {
         // SAFETY: the subclass adds no instance variables, and its methods
@@ -86,11 +133,10 @@ fn is_ours(name: &CStr) -> bool {
 }
 
 /// The class whose answers these methods add to.
-fn inherited(content: &NSView) -> &'static AnyClass {
-    let object: &AnyObject = content;
+fn inherited(object: &AnyObject, otherwise: &'static AnyClass) -> &'static AnyClass {
     ours(object.class())
         .and_then(AnyClass::superclass)
-        .unwrap_or(NSView::class())
+        .unwrap_or(otherwise)
 }
 
 /// The embedded views on screen, frontmost first, with their place in the
@@ -123,8 +169,12 @@ fn overlap(a: NSRect, b: NSRect) -> Option<NSRect> {
 }
 
 unsafe extern "C-unwind" fn children(content: &NSView, _: Sel) -> *mut NSArray {
-    let painted: Option<Retained<NSArray>> =
-        unsafe { msg_send![super(content, inherited(content)), accessibilityChildren] };
+    let painted: Option<Retained<NSArray>> = unsafe {
+        msg_send![
+            super(content, inherited(content, NSView::class())),
+            accessibilityChildren
+        ]
+    };
     let all = NSMutableArray::<AnyObject>::new();
     if let Some(painted) = painted {
         all.addObjectsFromArray(&painted);
@@ -153,7 +203,9 @@ unsafe extern "C-unwind" fn hit_test(content: &NSView, _: Sel, screen: NSPoint) 
             }
         }
     }
-    unsafe { msg_send![super(content, inherited(content)), accessibilityHitTest: screen] }
+    unsafe {
+        msg_send![super(content, inherited(content, NSView::class())), accessibilityHitTest: screen]
+    }
 }
 
 unsafe extern "C-unwind" fn focused(content: &NSView, _: Sel) -> *mut AnyObject {
@@ -170,7 +222,7 @@ unsafe extern "C-unwind" fn focused(content: &NSView, _: Sel) -> *mut AnyObject 
     }
     unsafe {
         msg_send![
-            super(content, inherited(content)),
+            super(content, inherited(content, NSView::class())),
             accessibilityFocusedUIElement
         ]
     }

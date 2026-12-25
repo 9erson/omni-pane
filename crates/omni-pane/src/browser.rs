@@ -184,7 +184,7 @@ impl Browser {
                 .map_err(|err| err.to_string())
         };
         let (web, error) = match built {
-            Ok(web) => (Some(cx.new(|cx| WebView::new(web, cx))), None),
+            Ok(web) => (Some(cx.new(|cx| WebView::new(web, window, cx))), None),
             Err(err) => (None, Some(err)),
         };
         let mut this = Self {

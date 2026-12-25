@@ -1166,7 +1166,10 @@ impl Workspace {
     pub(super) fn focus_after_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         match self.focus_before_overlay.take() {
             Some((focus, tab)) if w.is_a11y_active() && tab == self.state.current() => {
-                w.focus(&focus, cx)
+                // Web pages and videos come out from behind the overlay.
+                self.ensure_visible(w, cx);
+                w.focus(&focus, cx);
+                self.changed(cx);
             }
             _ => self.focus_current(w, cx),
         }
