@@ -153,6 +153,9 @@ pub(crate) fn vector_command_offers(format: FormatId, command: Command) -> bool 
         Command::ExportDrawingSvg | Command::ExportDrawingPdf | Command::ExportDrawingPng => {
             format == FormatId::Dxf
         }
+        Command::ExportFont | Command::SubsetFont => {
+            format.category() == FormatCategory::Font && format != FormatId::Ttc
+        }
         Command::ExportMesh => {
             format == FormatId::Usdz || omni_core::mesh_convert::SOURCES.contains(&format)
         }
@@ -758,6 +761,14 @@ impl Workspace {
             Command::ExportDrawingSvg => (OperationKind::Convert, FormatId::Svg),
             Command::ExportDrawingPdf => (OperationKind::Convert, FormatId::Pdf),
             Command::ExportDrawingPng => (OperationKind::Convert, FormatId::Png),
+            Command::ExportFont => {
+                self.open_convert_sheet(OperationKind::Convert, window, cx);
+                return;
+            }
+            Command::SubsetFont => {
+                self.open_convert_sheet(OperationKind::Optimize, window, cx);
+                return;
+            }
             // Any mesh target will do; the sheet picks its first.
             Command::ExportMesh => {
                 self.open_convert_sheet(OperationKind::Convert, window, cx);
@@ -1682,6 +1693,29 @@ impl Workspace {
                     Some(job) => job,
                     None => return,
                 }
+            }
+            RouteProvider::Font { target } => {
+                let engines = crate::engines::current_registry(cx);
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::CpuBounded,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let staged = stage.file(&crate::name(&wanted));
+                        omni_core::fonts::convert_file(
+                            engines,
+                            source,
+                            &staged,
+                            target,
+                            &values,
+                            &|| ctx.is_cancelled(),
+                        )?;
+                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
             }
             RouteProvider::Archive { target } => Job::new(
                 JobKind::Convert,

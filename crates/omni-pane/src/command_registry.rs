@@ -40,6 +40,7 @@ pub(crate) const KEY_CTX_DOC_EDIT_INPUT: &str = "DocEdit > Input";
 pub(crate) const KEY_CTX_DOC_FIND: &str = "DocFind";
 pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
+pub(crate) const KEY_CTX_FONT: &str = "FontViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -1196,6 +1197,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     export("Export Mesh As…", Command::ExportMesh, CommandScope::Always),
+    export("Export Font As…", Command::ExportFont, CommandScope::Always),
+    export("Subset Font…", Command::SubsetFont, CommandScope::Always),
     export(
         "Export SVG as Vector PDF…",
         Command::ExportSvgPdf,
@@ -2632,6 +2635,41 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::CycleAppearance),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
+    spec(
+        "Next Character Page",
+        Command::Viewer(ViewerCommand::Font(
+            crate::viewer_commands::FontCommand::NextCharacters,
+        )),
+        CommandScope::Viewer(ViewerKind::Font),
+    ),
+    spec(
+        "Previous Character Page",
+        Command::Viewer(ViewerCommand::Font(
+            crate::viewer_commands::FontCommand::PreviousCharacters,
+        )),
+        CommandScope::Viewer(ViewerKind::Font),
+    ),
+    spec(
+        "Next Font Face",
+        Command::Viewer(ViewerCommand::Font(
+            crate::viewer_commands::FontCommand::NextFace,
+        )),
+        CommandScope::Viewer(ViewerKind::Font),
+    ),
+    spec(
+        "Previous Font Face",
+        Command::Viewer(ViewerCommand::Font(
+            crate::viewer_commands::FontCommand::PreviousFace,
+        )),
+        CommandScope::Viewer(ViewerKind::Font),
+    ),
+    spec(
+        "Reset Preview Text",
+        Command::Viewer(ViewerCommand::Font(
+            crate::viewer_commands::FontCommand::ResetPreview,
+        )),
+        CommandScope::Viewer(ViewerKind::Font),
+    ),
     // Utilities — unified printing (#459). One Print row for the printable
     // surfaces (Image, PDF, Browser); palette, File menu, ⌘P and the
     // generated context menus share it. Deliberately away from the
@@ -2896,6 +2934,8 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportDrawingPdf,
     Command::ExportDrawingPng,
     Command::ExportMesh,
+    Command::ExportFont,
+    Command::SubsetFont,
     Command::BatchConvert,
     Command::BatchOptimize,
     Command::WatermarkImage,
@@ -4030,6 +4070,8 @@ pub(crate) fn command_applies_with_facts(
             | Command::ExportDrawingPdf
             | Command::ExportDrawingPng
             | Command::ExportMesh
+            | Command::ExportFont
+            | Command::SubsetFont
     ) {
         let path = match tab.map(|t| &t.resource) {
             Some(Resource::Media { path, .. }) => Some(path.as_path()),

@@ -7,6 +7,7 @@ use crate::{
     docx::DocxView,
     epub::EpubView,
     files::Files,
+    font::FontView,
     json_tree::JsonTreeView,
     large_file::LargeFile,
     markdown::MarkdownView,
@@ -209,6 +210,11 @@ impl InspectorPreview {
                     subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
                 }
             }
+            TabSummary::Font { format, family, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: family.clone(),
+            },
             TabSummary::Model3d { metadata, .. } => Self::Card {
                 icon: IconName::Frame,
                 badge: metadata.format.into(),
@@ -332,6 +338,7 @@ pub(super) enum TabView {
     Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
     Model3d(Entity<ModelView>),
+    Font(Entity<FontView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
     Editor(Entity<InputState>),
@@ -596,6 +603,12 @@ impl TabView {
             }
             MediaState::Video {} => Self::video(path, tab, w, cx),
             MediaState::Epub {} => Self::epub(path, tab, w, cx),
+            MediaState::Font {} => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| FontView::new(path, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Font(view)
+            }
         }
     }
 
@@ -614,6 +627,7 @@ impl TabView {
             Self::Markdown(view) => view,
             Self::JsonTree(view) => view,
             Self::Model3d(view) => view,
+            Self::Font(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
             Self::Editor(view) => view,

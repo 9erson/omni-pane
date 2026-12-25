@@ -171,6 +171,9 @@ pub(super) enum Command {
     ExportDrawingPng,
     /// 3D mesh transcoding (#646).
     ExportMesh,
+    /// Web-font export and subsetting (#636).
+    ExportFont,
+    SubsetFont,
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     MergeAudio,
@@ -1655,7 +1658,9 @@ impl Workspace {
             | Command::ExportDrawingSvg
             | Command::ExportDrawingPdf
             | Command::ExportDrawingPng
-            | Command::ExportMesh => {
+            | Command::ExportMesh
+            | Command::ExportFont
+            | Command::SubsetFont => {
                 self.open_vector_sheet(cmd, w, cx);
             }
             Command::BatchConvert | Command::BatchOptimize => {
@@ -3791,7 +3796,9 @@ impl CommandGate<'_> {
             | Command::ExportDrawingSvg
             | Command::ExportDrawingPdf
             | Command::ExportDrawingPng
-            | Command::ExportMesh => {
+            | Command::ExportMesh
+            | Command::ExportFont
+            | Command::SubsetFont => {
                     self.convert_source.as_ref().is_some_and(|info| {
                         crate::convert_sheet::vector_command_offers(info.format, *command)
                     })

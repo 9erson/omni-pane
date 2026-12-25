@@ -95,6 +95,13 @@ pub enum FormatId {
     Glb,
     Gltf,
     Usdz,
+    // Fonts (#636)
+    Ttf,
+    Otf,
+    Ttc,
+    Woff,
+    Woff2,
+    Eot,
     // Audio
     Wav,
     Flac,
@@ -189,6 +196,12 @@ impl FormatId {
         Self::Glb,
         Self::Gltf,
         Self::Usdz,
+        Self::Ttf,
+        Self::Otf,
+        Self::Ttc,
+        Self::Woff,
+        Self::Woff2,
+        Self::Eot,
         Self::Wav,
         Self::Flac,
         Self::Mp3,
@@ -275,6 +288,9 @@ impl FormatId {
             | Self::Glb
             | Self::Gltf
             | Self::Usdz => FormatCategory::Cad3d,
+            Self::Ttf | Self::Otf | Self::Ttc | Self::Woff | Self::Woff2 | Self::Eot => {
+                FormatCategory::Font
+            }
             Self::Wav
             | Self::Flac
             | Self::Mp3
@@ -361,6 +377,12 @@ impl FormatId {
             Self::Glb => "GLB",
             Self::Gltf => "glTF",
             Self::Usdz => "USDZ",
+            Self::Ttf => "TTF",
+            Self::Otf => "OTF",
+            Self::Ttc => "TTC",
+            Self::Woff => "WOFF",
+            Self::Woff2 => "WOFF2",
+            Self::Eot => "EOT",
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
@@ -455,6 +477,12 @@ impl FormatId {
             Self::Glb => &["glb"],
             Self::Gltf => &["gltf"],
             Self::Usdz => &["usdz"],
+            Self::Ttf => &["ttf"],
+            Self::Otf => &["otf"],
+            Self::Ttc => &["ttc"],
+            Self::Woff => &["woff"],
+            Self::Woff2 => &["woff2"],
+            Self::Eot => &["eot"],
             Self::Wav => &["wav"],
             Self::Flac => &["flac"],
             Self::Mp3 => &["mp3"],
@@ -915,6 +943,10 @@ pub enum RouteProvider {
     Still {
         target: FormatId,
     },
+    /// Web-font wrapping, subsetting, outline changes and EOT (#636).
+    Font {
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -1271,6 +1303,27 @@ pub fn fidelity_notes(
 ) -> Vec<FidelityNote> {
     let mut notes = Vec::new();
     let target = route.target;
+
+    if let RouteProvider::Font { .. } = route.provider {
+        if route.operation == OperationKind::Optimize {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Characters are removed".into(),
+                detail: "Text outside the chosen ranges will not render in the new font. Check \
+                         that the license allows modification."
+                    .into(),
+            });
+        }
+        if matches!(route.engine, EngineTier::OptionalCli(ToolId::FontForge)) {
+            notes.push(FidelityNote {
+                severity: FidelitySeverity::Warning,
+                title: "Outlines may be rebuilt".into(),
+                detail: "Converting between CFF and TrueType curves approximates shapes and can \
+                         drop hinting."
+                    .into(),
+            });
+        }
+    }
 
     // Image disclosures.
     if (source.format.category() == FormatCategory::Image || source.format == FormatId::Svg)

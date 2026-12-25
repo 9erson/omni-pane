@@ -1055,6 +1055,18 @@ pub(crate) enum Model3dCommand {
     ClearComparison,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum FontCommand {
+    /// Page through the character set.
+    NextCharacters,
+    PreviousCharacters,
+    /// Step through the faces of a collection.
+    NextFace,
+    PreviousFace,
+    /// Back to the default preview sentence.
+    ResetPreview,
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
@@ -1066,6 +1078,7 @@ pub(crate) enum ViewerCommand {
     Doc(DocCommand),
     Video(VideoCommand),
     Epub(EpubCommand),
+    Font(FontCommand),
 }
 
 impl ViewerCommand {
@@ -1080,6 +1093,7 @@ impl ViewerCommand {
             Self::Doc(_) => omni_core::ViewerKind::Doc,
             Self::Video(_) => omni_core::ViewerKind::Video,
             Self::Epub(_) => omni_core::ViewerKind::Epub,
+            Self::Font(_) => omni_core::ViewerKind::Font,
         }
     }
 
@@ -1097,6 +1111,7 @@ impl ViewerCommand {
             Self::Doc(_) => keys::KEY_CTX_DOC,
             Self::Video(_) => keys::KEY_CTX_VIDEO,
             Self::Epub(_) => keys::KEY_CTX_EPUB,
+            Self::Font(_) => keys::KEY_CTX_FONT,
         }
     }
 }

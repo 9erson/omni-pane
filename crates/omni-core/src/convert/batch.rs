@@ -673,6 +673,11 @@ pub(crate) fn produce(
                 _ => Err("A multi-page result cannot feed a pipeline step".into()),
             }
         }
+        RouteProvider::Font { target } => {
+            crate::fonts::convert_file(tools, source, staged, target, values, &|| {
+                ctx.is_cancelled()
+            })
+        }
         RouteProvider::Archive { target } => {
             crate::archive_convert::repack(ctx, source, target, values, staged).map(drop)
         }

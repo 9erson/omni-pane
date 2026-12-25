@@ -39,6 +39,7 @@ pub mod export;
 pub mod external_open;
 pub mod favorites;
 pub mod finder_metadata;
+pub mod fonts;
 pub mod html;
 pub mod icon_bundle;
 pub mod image_adjust;

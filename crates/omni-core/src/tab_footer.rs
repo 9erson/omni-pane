@@ -133,6 +133,13 @@ pub enum TabSummary {
         metadata: crate::model3d::Metadata,
         file_size: Option<u64>,
     },
+    /// Font specimen tab (#636).
+    Font {
+        family: String,
+        format: String,
+        glyphs: Option<u16>,
+        file_size: u64,
+    },
     /// Video container tab (#407): the footer identifies the container
     /// while playback is still unwired.
     Video {
@@ -403,6 +410,21 @@ impl TabFooterInfo {
                 if let Some(size) = file_size {
                     right_parts.push(format_bytes(*size));
                 }
+            }
+            TabSummary::Font {
+                family,
+                format,
+                glyphs,
+                file_size,
+            } => {
+                if !family.is_empty() {
+                    left_parts.push(family.clone());
+                }
+                if let Some(glyphs) = glyphs {
+                    left_parts.push(format!("{glyphs} glyphs"));
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
             }
             TabSummary::Video {
                 container,

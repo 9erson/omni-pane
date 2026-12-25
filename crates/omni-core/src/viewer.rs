@@ -39,6 +39,7 @@ pub enum ViewerKind {
     Video,
     Model3d,
     Epub,
+    Font,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -417,6 +418,8 @@ pub enum MediaState {
     /// book's own sidecar (`omni_core::epub_prefs`), keyed by canonical
     /// path, so a restored tab re-derives exactly where reading stopped.
     Epub {},
+    /// Read-only font specimen (#636).
+    Font {},
     Model3d {
         #[serde(default)]
         camera: crate::model3d::CameraPreset,
@@ -530,6 +533,7 @@ impl MediaState {
                 double_sided: false,
             },
             ViewerKind::Epub => Self::Epub {},
+            ViewerKind::Font => Self::Font {},
         }
     }
 
@@ -546,6 +550,7 @@ impl MediaState {
             Self::Video { .. } => ViewerKind::Video,
             Self::Model3d { .. } => ViewerKind::Model3d,
             Self::Epub { .. } => ViewerKind::Epub,
+            Self::Font { .. } => ViewerKind::Font,
         }
     }
 
@@ -566,7 +571,8 @@ impl MediaState {
             | Self::Json { .. }
             | Self::Video { .. }
             | Self::Model3d { .. }
-            | Self::Epub { .. } => true,
+            | Self::Epub { .. }
+            | Self::Font { .. } => true,
         }
     }
 }
@@ -1520,6 +1526,10 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
     if is_html_path(path) {
         return Some(ViewerKind::Html);
+    }
+    // By extension, so a damaged font still opens the viewer's error card.
+    if crate::fonts::is_font_path(path) {
+        return Some(ViewerKind::Font);
     }
     // Delimited text has no magic bytes: classification is extension-only,
     // and misnamed content keeps the extension's own classification.

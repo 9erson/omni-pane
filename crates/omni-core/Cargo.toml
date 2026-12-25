@@ -58,6 +58,10 @@ crc32fast = "1"
 ab_glyph = "0.2"
 # Font name tables for metadata export (#644). MIT/Apache-2.0, pure Rust.
 ttf-parser = "0.25"
+# Font viewer and web-font conversion (#636). All MIT/BSD, pure Rust.
+wuff = "0.2"
+brotli = "9"
+rustybuzz = "0.20"
 oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
 webp = { version = "0.3.1", default-features = false }
 color_quant = "1.1"

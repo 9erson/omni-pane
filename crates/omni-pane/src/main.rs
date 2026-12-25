@@ -107,6 +107,9 @@ mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
 mod finder_reveal;
+mod font;
+#[cfg(test)]
+mod font_test;
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;

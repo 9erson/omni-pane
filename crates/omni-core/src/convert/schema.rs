@@ -326,6 +326,7 @@ pub fn validate_options_for(
         .into_iter()
         .chain(audio)
         .chain(crate::watermark::bounds_errors(values))
+        .chain(crate::fonts::bounds_errors(schema, values))
     {
         if !errors.iter().any(|e| e.key == error.key) {
             errors.push(error);

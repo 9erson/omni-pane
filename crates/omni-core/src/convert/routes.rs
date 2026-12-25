@@ -1173,9 +1173,111 @@ fn cad_routes(routes: &mut Vec<ConversionRoute>) {
     }
 }
 
+/// Web-font wrapping is built in; outlines, EOT and subsetting need local
+/// engines (#636).
+fn font_routes(routes: &mut Vec<ConversionRoute>) {
+    use FormatId::{Eot, Otf, Ttf, Woff, Woff2};
+    let forge = EngineTier::OptionalCli(ToolId::FontForge);
+    let mut push = |id, sources, operation, target, engine, schema, summary| {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation,
+            target,
+            engine,
+            required_encoders: &[],
+            schema,
+            summary,
+            provider: RouteProvider::Font { target },
+        });
+    };
+    const WRAP: &str = "Repackage the same font tables";
+    const OUTLINES: &str = "Convert the outlines with FontForge";
+    let convert = OperationKind::Convert;
+    for (id, sources, target, engine, summary) in [
+        (
+            "font.woff",
+            &[Ttf, Otf, Woff2][..],
+            Woff,
+            EngineTier::BuiltIn,
+            WRAP,
+        ),
+        (
+            "font.woff2",
+            &[Ttf, Otf, Woff],
+            Woff2,
+            EngineTier::BuiltIn,
+            WRAP,
+        ),
+        ("font.ttf", &[Woff, Woff2], Ttf, EngineTier::BuiltIn, WRAP),
+        ("font.otf", &[Woff, Woff2], Otf, EngineTier::BuiltIn, WRAP),
+        ("font.otf.ttf", &[Otf], Ttf, forge, OUTLINES),
+        ("font.ttf.otf", &[Ttf], Otf, forge, OUTLINES),
+        (
+            "font.eot",
+            &[Ttf, Otf, Woff, Woff2],
+            Eot,
+            forge,
+            "Embedded OpenType for legacy Internet Explorer",
+        ),
+    ] {
+        push(
+            id,
+            sources,
+            convert,
+            target,
+            engine,
+            OptionSchema::empty(),
+            summary,
+        );
+    }
+    let subset = || {
+        OptionSchema::new(vec![
+            choice(
+                "subset",
+                "Characters",
+                "Only these characters are kept.",
+                crate::fonts::SUBSET_CHOICES,
+            ),
+            OptionField {
+                key: "unicodes",
+                label: "Unicode Ranges",
+                description: "Comma-separated, such as U+0020-007E, U+20AC.",
+                kind: OptionKind::Text {
+                    placeholder: "U+0020-007E",
+                    default: "U+0020-007E",
+                    max_len: 500,
+                },
+                visible_when: VisibilityCondition::Equals {
+                    key: "subset",
+                    value: "custom",
+                },
+                required: true,
+            },
+        ])
+    };
+    for (id, sources, target) in [
+        ("font.subset.woff2", &[Ttf, Otf, Woff, Woff2][..], Woff2),
+        ("font.subset.woff", &[Ttf, Otf, Woff, Woff2], Woff),
+        ("font.subset.ttf", &[Ttf], Ttf),
+        ("font.subset.otf", &[Otf], Otf),
+    ] {
+        push(
+            id,
+            sources,
+            OperationKind::Optimize,
+            target,
+            EngineTier::OptionalCli(ToolId::PyFtSubset),
+            subset(),
+            "Subset with pyftsubset",
+        );
+    }
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
     cad_routes(&mut routes);
+    font_routes(&mut routes);
 
     // --- Image: Tier 1 Built-in Rust (Convert) ---
     for target in [

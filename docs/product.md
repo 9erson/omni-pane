@@ -170,6 +170,12 @@ A `.dxf` drawing opens in the image viewer, projected onto the XY plane on a whi
 
 Export Mesh As… on a 3D tab (or Convert…) writes OBJ, STL (binary or ASCII), PLY (binary or ASCII), GLB or glTF from any of those in pure Rust, and USDZ to and from them through macOS ModelIO (unavailable elsewhere). Only triangles are carried: materials, textures, UVs, colors, normals and the node hierarchy are dropped, which the sheet discloses. glTF node transforms are applied; external `.bin` buffers are not read. Sources are limited to 16 MiB and 200,000 triangles.
 
+## Fonts
+
+`.ttf`, `.otf`, `.ttc`, `.woff` and `.woff2` files open in a read-only Font viewer: a waterfall of your own preview text from 12 to 96 points, and the character set 96 characters at a time. The Inspector lists family, style, weight, version, designer, copyright, license, glyph and character counts, metrics, OpenType feature tags and variable axes. Palette and right-click menu step through character pages and the faces of a collection. Specimens are drawn from the file's outlines; the font is never installed, and fonts that hold only bitmap or color glyphs draw blank.
+
+**File > Export > Export Font As…** writes TTF/OTF, WOFF and WOFF2 copies offline without changing any font table. TTF <-> OTF outline conversion and EOT need a local FontForge. **Subset Font…** keeps Latin, ASCII, Latin Extended or custom `U+0020-007E` ranges and needs fontTools' `pyftsubset`. Outputs never replace an existing file. Collections can be inspected but not converted.
+
 ## Archive extraction
 
 From a ZIP, TAR, gzip/TGZ, bzip2/TBZ2, XZ/TXZ, Zstd/TZST, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Extractions run on the background job manager with live progress and cancellation (keeping completed files). The completion message reports skips and failures, including locked or unsupported entries. Encrypted archives unlock through **Unlock with Password…**: a masked card verifies the password against the archive and keeps it only for that tab's session, after which listing and extraction include the encrypted members. See [the paged viewer](paged-viewer.md) for limits and safety details.
