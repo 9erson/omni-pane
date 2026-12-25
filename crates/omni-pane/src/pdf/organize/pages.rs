@@ -112,22 +112,13 @@ impl PdfView {
         let Some(Organize::Pages(PagesPanel::Interleave { reverse, .. })) = self.organize else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        let sent = self.doc.as_ref().is_some_and(|doc| {
-            let path = path.clone();
-            doc.worker
-                .tx
-                .send(WorkerReq::ProbeFile { path, reply })
-                .is_ok()
-        });
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let reply = doc.worker.probe(path.clone());
         let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -196,19 +187,13 @@ impl PdfView {
         let Some(doc) = &self.doc else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        let _ = doc.worker.tx.send(WorkerReq::Serialize {
-            doc_id: doc.id,
-            reply,
-        });
+        let reply = doc.serialize();
         let path = self.path.clone();
         let stamp = file_stamp(&path);
         self.close_organize(w, cx);
         self.export_message = Some("Extracting pages".into());
         cx.spawn(async move |weak, cx| {
-            let bytes = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
+            let bytes = reply.await;
             let _ = weak.update(cx, |this, cx| {
                 match bytes.and_then(|bytes| {
                     this.redaction_export_blocker()

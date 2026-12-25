@@ -590,7 +590,7 @@ impl CompareView {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let bitmap = answer.await.ok().and_then(Result::ok);
+            let bitmap = answer.await.ok();
             let _ = this.update(cx, |this, cx| {
                 let side = &mut this.sides[side];
                 side.pending.remove(&page);
@@ -611,24 +611,9 @@ impl CompareView {
         page: usize,
         width: u32,
         height: u32,
-    ) -> Option<oneshot::Receiver<Result<RasterBitmap, String>>> {
-        let loaded = self.loaded(side)?;
-        let (reply, answer) = oneshot::channel();
-        loaded
-            .handle
-            .worker
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: loaded.handle.id,
-                page_index: page as u32,
-                pixel_w: width,
-                pixel_h: height,
-                expected_gen: 0,
-                active_gen: Arc::new(AtomicU64::new(0)),
-                reply,
-            })
-            .ok()?;
-        Some(answer)
+    ) -> Option<Reply<Result<RasterBitmap, String>>> {
+        let handle = &self.loaded(side)?.handle;
+        Some(handle.raster(page as u32, (width, height), Current::always()))
     }
 
     /// Why a side cannot be shown, with the way to fix it.
@@ -1165,42 +1150,17 @@ type Pane = (ScrollHandle, Vec<usize>, f32);
 /// Open `path` on the worker and read every page's text.
 async fn read(path: PathBuf, password: Option<String>) -> Result<Loaded, String> {
     let worker = ensure_engine()?;
-    let gone = || "PDF worker unavailable".to_owned();
     let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
     // Dropped on every early return, so the worker never keeps the document.
-    let handle = PdfDocHandle {
-        id: doc_id,
-        worker: worker.clone(),
-    };
-    let (reply, opened) = oneshot::channel();
-    worker
-        .tx
-        .send(WorkerReq::Open {
-            doc_id,
-            path,
-            password,
-            reply,
-        })
-        .map_err(|_| gone())?;
-    let sizes = opened.await.map_err(|_| gone())?.result?.page_sizes;
+    let handle = PdfDocHandle { id: doc_id, worker };
+    let opened = handle.worker.open(doc_id, path, password).await;
+    let sizes = opened.result?.page_sizes;
     if sizes.len() > MAX_PAGES {
         return Err(format!("Compare takes up to {MAX_PAGES} pages"));
     }
-    let active = Arc::new(AtomicU64::new(0));
     let mut text = Vec::with_capacity(sizes.len());
     for page_index in 0..sizes.len() as u32 {
-        let (reply, page) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ExtractText {
-                doc_id,
-                page_index,
-                expected_gen: 0,
-                active_gen: active.clone(),
-                reply,
-            })
-            .map_err(|_| gone())?;
-        let page = page.await.map_err(|_| gone())?;
+        let page = handle.text(page_index, Current::always()).await;
         text.push(page.and_then(|p| p.layout).unwrap_or_default());
     }
     Ok(Loaded {

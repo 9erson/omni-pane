@@ -11,21 +11,10 @@ use std::path::{Path, PathBuf};
 
 /// PDFium's page count of `path`.
 pub(super) fn pages_of(h: &mut Harness, path: PathBuf) -> u16 {
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(super::super::WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
-                let _ = tx.send(doc.pages().len());
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("pages")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
+        doc.pages().len()
+    })
 }
 
 /// Wait for the job's `count` outputs to appear in `folder`.
@@ -148,36 +137,25 @@ fn merge_panel_refuses_bad_inputs_then_merges_in_the_chosen_order(cx: &mut TestA
 
 /// `(width, height, visible width, visible height)` of each page of `path`.
 fn boxes_of(h: &mut Harness, path: PathBuf) -> Vec<[f32; 4]> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(super::super::WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
-                let boxes = doc
-                    .pages()
-                    .iter()
-                    .map(|page| {
-                        let b = page.boundaries();
-                        let media = b.media().expect("media").bounds;
-                        let shown = b.crop().map_or(media, |c| c.bounds);
-                        [
-                            media.width().value,
-                            media.height().value,
-                            shown.width().value,
-                            shown.height().value,
-                        ]
-                    })
-                    .collect();
-                let _ = tx.send(boxes);
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("boxes")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
+        let boxes = doc
+            .pages()
+            .iter()
+            .map(|page| {
+                let b = page.boundaries();
+                let media = b.media().expect("media").bounds;
+                let shown = b.crop().map_or(media, |c| c.bounds);
+                [
+                    media.width().value,
+                    media.height().value,
+                    shown.width().value,
+                    shown.height().value,
+                ]
+            })
+            .collect();
+        boxes
+    })
 }
 
 /// A Letter page and a square page, each with one 100 pt black square.

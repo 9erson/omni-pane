@@ -24,7 +24,7 @@ impl PdfView {
         &self,
         page: u32,
     ) -> Option<(
-        futures::channel::oneshot::Receiver<Result<super::RasterBitmap, String>>,
+        super::Reply<Result<super::RasterBitmap, String>>,
         (f64, f64),
     )> {
         let &(page_w, page_h) = self.page_sizes.get(page as usize)?;

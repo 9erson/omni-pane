@@ -9,9 +9,8 @@ use omni_core::pdf_redact::RedactionMark;
 const WIDTH: u32 = 60;
 const HEIGHT: u32 = 80;
 
-fn send<T>(worker: &WorkerClient, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
-    worker.tx.send(req).expect("worker alive");
-    smol::block_on(rx).expect("reply")
+fn ask<T>(worker: &WorkerClient, request: impl FnOnce(oneshot::Sender<T>) -> WorkerReq) -> T {
+    smol::block_on(worker.request(request)).expect("reply")
 }
 
 /// Bake the marks as the viewer does, then save a redacted copy.
@@ -26,16 +25,15 @@ fn redact(
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("in.pdf");
     fs::write(&source, bytes).unwrap();
-    let (tx, rx) = oneshot::channel();
-    let open = WorkerReq::Open {
+    ask(worker, |reply| WorkerReq::Open {
         doc_id,
         path: source.clone(),
         password: None,
-        reply: tx,
-    };
-    send(worker, open, rx).result.expect("open");
-    let (tx, rx) = oneshot::channel();
-    let bake = WorkerReq::MutatePages {
+        reply,
+    })
+    .result
+    .expect("open");
+    ask(worker, |reply| WorkerReq::MutatePages {
         doc_id,
         mutation: PageMutation::Shapes {
             page: 0,
@@ -48,11 +46,11 @@ fn redact(
             overlays: Vec::new(),
         },
         marked: true,
-        reply: tx,
-    };
-    send(worker, bake, rx).map(|_| ()).expect("bake");
-    let (tx, rx) = oneshot::channel();
-    let save = WorkerReq::SaveCopy {
+        reply,
+    })
+    .map(|_| ())
+    .expect("bake");
+    let out = ask(worker, |reply| WorkerReq::SaveCopy {
         doc_id,
         source,
         suffix: "redacted",
@@ -61,10 +59,10 @@ fn redact(
             marks: marks.to_vec(),
         }],
         check: None,
-        reply: tx,
-    };
-    let out = send(worker, save, rx).map(|path| fs::read(path).unwrap());
-    worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        reply,
+    })
+    .map(|path| fs::read(path).unwrap());
+    assert!(worker.send(WorkerReq::Close { doc_id }));
     let _ = fs::remove_dir_all(dir);
     out
 }
@@ -465,23 +463,24 @@ fn selected_line_marks_remove_that_line_only() {
     let source = dir.join("lines.pdf");
     fs::write(&source, &bytes).unwrap();
     let layout = |doc_id: u64, path: &Path| {
-        let (tx, rx) = oneshot::channel();
-        let open = WorkerReq::Open {
+        ask(&worker, |reply| WorkerReq::Open {
             doc_id,
             path: path.to_path_buf(),
             password: None,
-            reply: tx,
-        };
-        send(&worker, open, rx).result.expect("open");
-        let (tx, rx) = oneshot::channel();
-        let req = WorkerReq::ExtractText {
+            reply,
+        })
+        .result
+        .expect("open");
+        ask(&worker, |reply| WorkerReq::ExtractText {
             doc_id,
             page_index: 0,
             expected_gen: 1,
             active_gen: Arc::new(AtomicU64::new(1)),
-            reply: tx,
-        };
-        send(&worker, req, rx).unwrap().layout.unwrap()
+            reply,
+        })
+        .unwrap()
+        .layout
+        .unwrap()
     };
     let before = layout(4680, &source);
     let start = before.text.find("second").unwrap();

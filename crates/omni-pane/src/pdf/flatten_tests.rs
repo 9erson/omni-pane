@@ -72,32 +72,24 @@ fn pixel(bytes: &[u8], x: u32, y: u32) -> [u8; 4] {
     let worker = ensure_engine().unwrap();
     static SERIAL: AtomicU64 = AtomicU64::new(590_000);
     let doc_id = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = oneshot::channel();
-    worker
-        .tx
-        .send(WorkerReq::Open {
-            doc_id,
-            path,
-            password: None,
-            reply: tx,
-        })
-        .unwrap();
+    let rx = worker.request(|reply| WorkerReq::Open {
+        doc_id,
+        path,
+        password: None,
+        reply,
+    });
     smol::block_on(rx).unwrap().result.expect("reopens");
-    let (tx, rx) = oneshot::channel();
-    worker
-        .tx
-        .send(WorkerReq::Raster {
-            doc_id,
-            page_index: 0,
-            pixel_w: 100,
-            pixel_h: 100,
-            expected_gen: 1,
-            active_gen: Arc::new(AtomicU64::new(1)),
-            reply: tx,
-        })
-        .unwrap();
+    let rx = worker.request(|reply| WorkerReq::Raster {
+        doc_id,
+        page_index: 0,
+        pixel_w: 100,
+        pixel_h: 100,
+        expected_gen: 1,
+        active_gen: Arc::new(AtomicU64::new(1)),
+        reply,
+    });
     let raster = smol::block_on(rx).unwrap().unwrap();
-    worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+    assert!(worker.send(WorkerReq::Close { doc_id }));
     let at = (((100 - y) * raster.width + x) * 4) as usize;
     raster.bgra[at..at + 4].try_into().unwrap()
 }

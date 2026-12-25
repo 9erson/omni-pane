@@ -141,28 +141,13 @@ impl PdfView {
         let Some(doc) = &self.doc else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::MeasureInk {
-                doc_id: doc.id,
-                indices,
-                padding,
-                reply,
-            })
-            .is_ok();
+        let reply = doc.measure_ink(indices, padding);
         self.page_mutation = true;
         self.edit_status = None;
         self.export_message = Some("Measuring margins…".into());
         let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;

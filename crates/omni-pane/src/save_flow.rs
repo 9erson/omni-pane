@@ -20,8 +20,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::channel::oneshot;
-
 use crate::file_watch::{FileWatch, Stamp, check_save_conflict};
 
 /// Why a save could not complete. `Refused` keeps the file byte-identical
@@ -70,18 +68,6 @@ impl SaveFailure {
             None => message,
         }
     }
-}
-
-/// Wait, without blocking, for a writer that lives on its own thread (the
-/// PDF worker) and answers through a channel. A writer that goes away
-/// before answering is a failed save, reported as `gone`.
-pub(crate) async fn worker_reply<T>(
-    reply: oneshot::Receiver<Result<T, SaveFailure>>,
-    gone: &str,
-) -> Result<T, SaveFailure> {
-    reply
-        .await
-        .unwrap_or_else(|_| Err(SaveFailure::failed(gone)))
 }
 
 /// What a completed save hands the viewer: the fresh on-disk stamp (the
@@ -576,21 +562,6 @@ mod tests {
         let moved = judge_copy(&mut flow, &watch, target, "moved", Ok("copy"));
         assert_eq!(moved.unwrap_err().message(), "moved");
         assert!(!flow.is_saving());
-    }
-
-    #[test]
-    fn a_worker_reply_keeps_its_type_and_a_vanished_worker_fails() {
-        let (reply, rx) = oneshot::channel::<Result<Stamp, SaveFailure>>();
-        reply
-            .send(Err(SaveFailure::Conflict("changed on disk".into())))
-            .unwrap();
-        let conflict = smol::block_on(worker_reply(rx, "worker gone"));
-        assert!(matches!(conflict, Err(SaveFailure::Conflict(m)) if m == "changed on disk"));
-
-        let (reply, rx) = oneshot::channel::<Result<Stamp, SaveFailure>>();
-        drop(reply);
-        let gone = smol::block_on(worker_reply(rx, "worker gone"));
-        assert!(matches!(gone, Err(SaveFailure::Failed(m)) if m == "worker gone"));
     }
 
     #[test]

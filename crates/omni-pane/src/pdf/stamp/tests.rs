@@ -1,8 +1,8 @@
 //! Windowed tests with the real pdfium worker: preview, Apply and Undo, save,
 //! and Export Copy. Tests skip when the engine dylib is absent.
 
+use super::super::PdfView;
 use super::super::form_window_tests::{Harness, build_form_test_pdf};
-use super::super::{PdfView, WorkerReq};
 use super::Kind;
 use crate::viewer_commands::PdfCommand;
 use gpui::TestAppContext;
@@ -14,25 +14,14 @@ fn idle(view: &PdfView) -> bool {
 
 /// Page `page` of the file at `path`, as PDFium extracts its text.
 pub(in super::super) fn text_of(h: &mut Harness, path: PathBuf, page: u16) -> String {
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
-                let page = doc.pages().get(page).expect("page");
-                // Not `all()`: it clips to a box at the origin.
-                let text = page.text().expect("text");
-                let chars = text.chars();
-                let _ = tx.send(chars.iter().filter_map(|c| c.unicode_char()).collect());
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("text")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
+        let page = doc.pages().get(page).expect("page");
+        // Not `all()`: it clips to a box at the origin.
+        let text = page.text().expect("text");
+        let chars = text.chars();
+        chars.iter().filter_map(|c| c.unicode_char()).collect()
+    })
 }
 
 fn open(h: &mut Harness, kind: Kind) {
@@ -127,44 +116,33 @@ pub(in super::super) fn rotated_pages(turns: &[i64]) -> Vec<u8> {
 /// The inked box `(left, top, right, bottom)` of each rendered page, as
 /// fractions of the page as displayed.
 pub(super) fn ink(h: &mut Harness, bytes: Vec<u8>) -> Vec<(f64, f64, f64, f64)> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
-                let boxes: Vec<_> = (0..doc.pages().len())
-                    .map(|index| {
-                        let page = doc.pages().get(index).expect("page");
-                        let (w, h) = (page.width().value as u32, page.height().value as u32);
-                        drop(page);
-                        let bitmap = super::super::raster_page_in_worker(&doc, index.into(), w, h)
-                            .expect("render");
-                        let mut found = (1f64, 1f64, 0f64, 0f64);
-                        for (i, pixel) in bitmap.bgra.chunks(4).enumerate() {
-                            if pixel[0] < 128 {
-                                let x = (i as u32 % bitmap.width) as f64 / bitmap.width as f64;
-                                let y = (i as u32 / bitmap.width) as f64 / bitmap.height as f64;
-                                found = (
-                                    found.0.min(x),
-                                    found.1.min(y),
-                                    found.2.max(x),
-                                    found.3.max(y),
-                                );
-                            }
-                        }
-                        found
-                    })
-                    .collect();
-                let _ = tx.send(boxes);
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("boxes")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
+        let boxes: Vec<_> = (0..doc.pages().len())
+            .map(|index| {
+                let page = doc.pages().get(index).expect("page");
+                let (w, h) = (page.width().value as u32, page.height().value as u32);
+                drop(page);
+                let bitmap =
+                    super::super::raster_page_in_worker(&doc, index.into(), w, h).expect("render");
+                let mut found = (1f64, 1f64, 0f64, 0f64);
+                for (i, pixel) in bitmap.bgra.chunks(4).enumerate() {
+                    if pixel[0] < 128 {
+                        let x = (i as u32 % bitmap.width) as f64 / bitmap.width as f64;
+                        let y = (i as u32 / bitmap.width) as f64 / bitmap.height as f64;
+                        found = (
+                            found.0.min(x),
+                            found.1.min(y),
+                            found.2.max(x),
+                            found.3.max(y),
+                        );
+                    }
+                }
+                found
+            })
+            .collect();
+        boxes
+    })
 }
 
 #[gpui::test]

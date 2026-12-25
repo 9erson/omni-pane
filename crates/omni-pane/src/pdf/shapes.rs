@@ -581,16 +581,12 @@ mod tests {
         let Ok(worker) = ensure_engine() else {
             return;
         };
-        let (tx, rx) = mpsc::channel();
-        worker
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || body(pdfium),
-                )));
-            })))
-            .expect("PDF worker is running");
-        if let Err(panic) = rx.recv().expect("PDF worker answered") {
+        let run = worker.on_engine(move |pdfium| {
+            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || body(pdfium),
+            )))
+        });
+        if let Err(panic) = smol::block_on(run).expect("PDF worker answered") {
             std::panic::resume_unwind(panic);
         }
     }

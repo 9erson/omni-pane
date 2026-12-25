@@ -54,22 +54,11 @@ fn idle(view: &PdfView) -> bool {
 /// Page objects in the saved file, as pdfium counts them.
 fn saved_objects(h: &mut Harness) -> usize {
     let path = h.path.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(super::WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_file(&path, None).expect("saved PDF");
-                let count = doc.pages().get(0).expect("page").objects().len();
-                let _ = tx.send(usize::from(count));
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("count")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_file(&path, None).expect("saved PDF");
+        let count = doc.pages().get(0).expect("page").objects().len();
+        usize::from(count)
+    })
 }
 
 fn save(h: &mut Harness) {

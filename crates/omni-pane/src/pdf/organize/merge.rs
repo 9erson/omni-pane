@@ -115,20 +115,12 @@ impl PdfView {
 
     /// Refuse locked, corrupt and empty files before anything is merged.
     fn probe_merge_row(&mut self, key: u64, path: PathBuf, cx: &mut Context<Self>) {
-        let (reply, rx) = oneshot::channel();
-        let sent = self.doc.as_ref().is_some_and(|doc| {
-            doc.worker
-                .tx
-                .send(WorkerReq::ProbeFile { path, reply })
-                .is_ok()
-        });
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let reply = doc.worker.probe(path);
         cx.spawn(async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update(cx, |this, cx| {
                 if let Some(Organize::Merge(panel)) = &mut this.organize
                     && let Some(row) = panel.rows.iter_mut().find(|row| row.key == key)

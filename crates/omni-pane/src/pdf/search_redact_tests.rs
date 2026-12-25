@@ -210,61 +210,20 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
     assert_eq!(search(&mut h, &[2]).len(), 1);
     h.update(|view, window, cx| view.mark_redact_hits(window, cx));
     h.settle(|view| !view.page_mutation);
-    let (serialize, a) = oneshot::channel();
-    let (print, b) = oneshot::channel();
-    let (flatten, c) = oneshot::channel();
-    let (copy, d) = oneshot::channel();
     let source = h.path.clone();
-    h.read(|view| {
-        let doc = view.doc.as_ref().unwrap();
-        let doc_id = doc.id;
-        for request in [
-            WorkerReq::Serialize {
-                doc_id,
-                reply: serialize,
-            },
-            WorkerReq::PrintBytes {
-                doc_id,
-                reply: print,
-            },
-            WorkerReq::SaveFlattenedCopy {
-                doc_id,
-                source: source.clone(),
-                mode: omni_core::pdf_flatten::FlattenMode::Display,
-                reply: flatten,
-            },
-            WorkerReq::SaveCopy {
-                doc_id,
-                source: source.clone(),
-                suffix: "copy",
-                redactions: Vec::new(),
-                check: None,
-                reply: copy,
-            },
-        ] {
-            assert!(doc.worker.tx.send(request).is_ok());
-        }
-    });
-    assert!(smol::block_on(a).unwrap().is_err(), "serialize");
-    assert!(smol::block_on(b).unwrap().is_err(), "print");
-    assert!(smol::block_on(c).unwrap().is_err(), "flatten");
-    assert!(smol::block_on(d).unwrap().is_err(), "copy");
+    let doc = h.read(|view| view.doc.clone()).unwrap();
+    let display = omni_core::pdf_flatten::FlattenMode::Display;
+    assert!(smol::block_on(doc.serialize()).is_err(), "serialize");
+    assert!(smol::block_on(doc.print_bytes()).is_err(), "print");
+    let flat = doc.save_flattened(source.clone(), display);
+    assert!(smol::block_on(flat).is_err(), "flatten");
+    let copy = doc.save_copy(source, "copy", Vec::new(), None);
+    assert!(smol::block_on(copy).is_err(), "copy");
 
     // Removing the marks lifts the refusal.
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
     h.settle(|view| !view.page_mutation);
-    let (reply, rx) = oneshot::channel();
-    h.read(|view| {
-        let doc = view.doc.as_ref().unwrap();
-        let doc_id = doc.id;
-        assert!(
-            doc.worker
-                .tx
-                .send(WorkerReq::Serialize { doc_id, reply })
-                .is_ok()
-        );
-    });
-    assert!(smol::block_on(rx).unwrap().is_ok());
+    assert!(smol::block_on(doc.serialize()).is_ok());
 }
 
 #[gpui::test]

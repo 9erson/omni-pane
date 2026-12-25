@@ -272,19 +272,9 @@ impl PdfView {
             plan,
         };
         dialog.error = None;
-        let (reply, rx) = oneshot::channel();
-        let worker = doc.worker.tx.clone();
-        let request = WorkerReq::SetPermissions {
-            doc_id: doc.id,
-            request,
-            reply,
-        };
-        // Sent at once, so a refresh cannot close the document first. A
-        // request nobody takes drops its reply channel.
-        let write = move || {
-            let _ = worker.send(request);
-            crate::save_flow::worker_reply(rx, "PDF worker unavailable")
-        };
+        let doc = doc.clone();
+        // Sent at once, so a refresh cannot close the document first.
+        let write = move || doc.set_permissions(request);
         let task = if copy {
             self.shell.run_copy(
                 cx,

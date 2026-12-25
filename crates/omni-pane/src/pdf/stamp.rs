@@ -74,23 +74,10 @@ impl PdfView {
         let Some(doc) = &self.doc else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::Stamp(Request::ReadLabels {
-                doc_id: doc.id,
-                reply,
-            }))
-            .is_ok();
+        let reply = doc.label_ranges();
         let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -245,27 +232,15 @@ impl PdfView {
         let Some(doc) = &self.doc else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::Stamp(Request::Preview {
-                doc_id: doc.id,
-                page: key.page,
-                count: self.page_sizes.len(),
-                size: key.size,
-                rewrite: key.rewrite.clone(),
-                reply,
-            }))
-            .is_ok();
+        let reply = doc.stamp_preview(
+            key.page,
+            self.page_sizes.len(),
+            key.size,
+            key.rewrite.clone(),
+        );
         let dark = self.dark_appearance;
         cx.spawn_in(w, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if this
                     .stamp_panel
@@ -376,28 +351,13 @@ impl PdfView {
         let Some(doc) = &self.doc else {
             return;
         };
-        let (reply, rx) = oneshot::channel();
-        if doc
-            .worker
-            .tx
-            .send(WorkerReq::Stamp(Request::Copy {
-                doc_id: doc.id,
-                source: self.path.clone(),
-                rewrite,
-                reply,
-            }))
-            .is_err()
-        {
-            return self.fail_stamp("PDF worker unavailable".into(), cx);
-        }
+        let reply = doc.stamped_copy(self.path.clone(), rewrite);
         if let Some(panel) = &mut self.stamp_panel {
             panel.exporting = true;
         }
         let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
+            let result = reply.await;
             let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
