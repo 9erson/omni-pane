@@ -86,7 +86,8 @@ pub(crate) fn repack(
     if crate::pager::archive_locked(source) {
         let password = password.ok_or("Password required: enter the source password")?;
         // 7Z refuses a wrong password as a decoder error, so say both.
-        match crate::pager::verify_archive_password(source, password) {
+        let cancelled = ctx.cancel_token().flag();
+        match crate::pager::verify_archive_password(source, password, &cancelled) {
             Ok(true) => {}
             Ok(false) => return Err("Wrong password for the source archive".into()),
             Err(e) => return Err(format!("Wrong password or damaged archive: {e}")),

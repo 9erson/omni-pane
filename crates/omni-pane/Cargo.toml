@@ -61,6 +61,8 @@ objc2-foundation = { version = "0.3", features = ["NSURL", "NSString", "NSGeomet
 objc2-uniform-type-identifiers = "0.3"
 raw-window-handle = "0.6"
 block2 = "0.6"
+# The camera's session queue and main-queue replies; already in the lockfile.
+dispatch2 = "0.3"
 futures = "0.3"
 smol = "2"
 pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_latest", "image_025"] }

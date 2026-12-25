@@ -15,6 +15,8 @@ use gpui::{Context, Window, prelude::*, px};
 use gpui_component::{ActiveTheme, input::Input, input::InputState};
 use omni_core::pager;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One open card: the tab whose archive is locked plus the verify state.
 /// The password itself only lives in the input and the in-flight verify
@@ -30,6 +32,17 @@ pub(crate) struct PasswordSheet {
     pub(crate) verifying: bool,
     /// Archive-level failure from the last verification, shown verbatim.
     pub(crate) error: Option<String>,
+    /// Stops an in-flight verification when the card closes.
+    pub(crate) cancelled: CancelOnDrop,
+}
+
+#[derive(Default)]
+pub(crate) struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Workspace {
@@ -67,6 +80,7 @@ impl Workspace {
             attempts: 0,
             verifying: false,
             error: None,
+            cancelled: CancelOnDrop::default(),
         }));
         cx.notify();
     }
@@ -90,9 +104,10 @@ impl Workspace {
         let archive = sheet.archive.clone();
         sheet.verifying = true;
         let verify_password = password.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { pager::verify_archive_password(&archive, &verify_password) });
+        let cancelled = sheet.cancelled.0.clone();
+        let work = cx.background_executor().spawn(async move {
+            pager::verify_archive_password(&archive, &verify_password, &cancelled)
+        });
         cx.spawn_in(w, async move |weak, cx| {
             let result = work.await;
             let _ = weak.update_in(cx, |this, w, cx| {

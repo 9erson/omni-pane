@@ -425,3 +425,42 @@ fn fill_width_text_size_and_callout_edits_restyle_the_selected_item(cx: &mut Tes
     h.view(cx)
         .update(cx, |view, _| assert!(view.markup_test_callout_open()));
 }
+
+#[gpui::test]
+fn double_clicking_a_callout_leaves_its_editor_focused(cx: &mut TestAppContext) {
+    let h = harness(cx, "callout-double-click");
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let text = MarkupItem::text(DEFAULT_COLOR, (0.1, 0.1, 0.8, 0.8), "Note").unwrap();
+                view.markup_test_place(text, window, cx)
+            })
+        })
+        .unwrap();
+    h.run(cx, ImageViewCommand::MarkupSelect);
+    let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear());
+    let position = view.read_with(&visual, |view, _| view.markup_test_screen_point((0.5, 0.5)));
+    for click_count in [1, 2] {
+        visual.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            modifiers: Default::default(),
+            click_count,
+        });
+    }
+    visual.update(|window, cx| {
+        view.read_with(cx, |view, cx| {
+            assert!(view.markup_test_callout_open());
+            assert!(view.markup_test_callout_focused(window, cx));
+        })
+    });
+}

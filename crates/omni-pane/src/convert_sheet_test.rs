@@ -1168,6 +1168,15 @@ fn the_sheet_offers_a_manual_engine_choice_when_two_can_run(cx: &mut TestAppCont
         })
         .unwrap();
     assert_eq!(engine(cx), pandoc);
+    // A finishing engine scan relists the targets but keeps the pick.
+    h.window
+        .update(cx, |_, window, cx| {
+            let caps = crate::engines::capabilities(cx);
+            h.workspace
+                .update(cx, |ws, cx| ws.apply_engine_scan(caps, window, cx));
+        })
+        .unwrap();
+    assert_eq!(engine(cx), pandoc);
 }
 
 #[gpui::test]
@@ -1213,6 +1222,32 @@ fn a_batch_engine_pick_applies_to_every_file(cx: &mut TestAppContext) {
                             engine: ToolId::Pandoc,
                             ..
                         },
+                        ..
+                    }
+                )));
+                let badge = |ws: &Workspace| {
+                    let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                        panic!("ConvertSheet did not open");
+                    };
+                    sheet.selected_option().unwrap().engine
+                };
+                // A finishing engine scan keeps the pick.
+                let caps = crate::engines::capabilities(cx);
+                ws.apply_engine_scan(caps, window, cx);
+                assert_eq!(badge(ws), pandoc);
+                // Leaving the target drops the pick from the badge as well as
+                // the plan.
+                ws.convert_select_target(FormatId::PlainText, window, cx);
+                ws.convert_select_target(FormatId::Markdown, window, cx);
+                assert_eq!(badge(ws), EngineTier::BuiltIn);
+                let Some(Overlay::Convert(sheet)) = ws.overlay() else {
+                    panic!("ConvertSheet did not open");
+                };
+                let plan = &sheet.batch.as_ref().unwrap().plan;
+                assert!(plan.items.iter().all(|item| !matches!(
+                    item.plan,
+                    ItemPlan::Run {
+                        provider: RouteProvider::Office { .. },
                         ..
                     }
                 )));

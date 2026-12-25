@@ -5,12 +5,15 @@
 //! touches the camera until one of those commands runs.
 
 use std::cell::RefCell;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
 use futures::channel::oneshot;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSBackingStoreType, NSButton, NSView, NSWindow, NSWindowStyleMask};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceInput, AVCapturePhoto,
@@ -23,20 +26,24 @@ use objc2_foundation::{
 };
 use omni_core::device_import::{
     CameraAccess, CameraGate, DeviceOutcome, DeviceSource, camera_gate, camera_permission_notice,
+    camera_ready,
 };
 
 struct CameraIvars {
+    id: u64,
     reply: RefCell<Option<oneshot::Sender<DeviceOutcome>>>,
     parent: Retained<NSWindow>,
     sheet: RefCell<Option<Retained<NSWindow>>>,
+    shoot: RefCell<Option<Retained<NSButton>>>,
     session: Retained<AVCaptureSession>,
     output: Retained<AVCapturePhotoOutput>,
+    /// The output holds its delegate weakly.
+    photo: Retained<PhotoDelegate>,
 }
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements; all state is in
-    // ivars. The buttons run on the main thread and AVFoundation calls the
-    // photo delegate on the queue that asked for the capture, the main one.
+    // ivars. The buttons run on the main thread.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "OmniPaneCameraSession"]
@@ -45,7 +52,31 @@ define_class!(
 
     unsafe impl NSObjectProtocol for CameraSession {}
 
-    unsafe impl AVCapturePhotoCaptureDelegate for CameraSession {
+    impl CameraSession {
+        #[unsafe(method(omniPaneCameraShoot:))]
+        fn shoot(&self, _sender: Option<&AnyObject>) {
+            self.capture();
+        }
+
+        #[unsafe(method(omniPaneCameraCancel:))]
+        fn cancel(&self, _sender: Option<&AnyObject>) {
+            self.finish(DeviceOutcome::Cancelled);
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements. AVFoundation may call
+    // the delegate on any queue, so it holds only the immutable session id
+    // and touches nothing else there.
+    #[unsafe(super(NSObject))]
+    #[name = "OmniPaneCameraPhoto"]
+    #[ivars = u64]
+    struct PhotoDelegate;
+
+    unsafe impl NSObjectProtocol for PhotoDelegate {}
+
+    unsafe impl AVCapturePhotoCaptureDelegate for PhotoDelegate {
         #[unsafe(method(captureOutput:didFinishProcessingPhoto:error:))]
         fn did_finish(
             &self,
@@ -64,28 +95,78 @@ define_class!(
                     None => DeviceOutcome::Failed("The camera sent nothing readable".to_owned()),
                 },
             };
-            self.finish(outcome);
-        }
-    }
-
-    impl CameraSession {
-        #[unsafe(method(omniPaneCameraShoot:))]
-        fn shoot(&self, _sender: Option<&AnyObject>) {
-            self.capture();
-        }
-
-        #[unsafe(method(omniPaneCameraCancel:))]
-        fn cancel(&self, _sender: Option<&AnyObject>) {
-            self.finish(DeviceOutcome::Cancelled);
+            let id = *self.ivars();
+            DispatchQueue::main().exec_async(move || {
+                if let Some(camera) = open_camera(id) {
+                    camera.finish(outcome);
+                }
+            });
         }
     }
 );
 
+/// Starting and stopping a session blocks, so both run here, in order.
+static SESSION_QUEUE: LazyLock<DispatchRetained<DispatchQueue>> =
+    LazyLock::new(|| DispatchQueue::new("omni-pane.camera", None));
+
+struct SessionHandle(Retained<AVCaptureSession>);
+
+// SAFETY: AVCaptureSession's start and stop may be called off the main
+// thread, and this handle is used for nothing else.
+unsafe impl Send for SessionHandle {}
+
+impl SessionHandle {
+    fn start(self, id: u64) {
+        // SAFETY: the session is configured; `finish` stops it.
+        unsafe { self.0.startRunning() };
+        DispatchQueue::main().exec_async(move || {
+            if let Some(camera) = open_camera(id) {
+                camera.started();
+            }
+        });
+    }
+
+    fn stop(self) {
+        // SAFETY: stopping a session this module started.
+        unsafe { self.0.stopRunning() };
+    }
+}
+
+/// The open camera, if it is still the session `id` names. Main thread only.
+fn open_camera(id: u64) -> Option<Retained<CameraSession>> {
+    CAMERA.with_borrow(|camera| camera.clone().filter(|camera| camera.ivars().id == id))
+}
+
 impl CameraSession {
+    /// The session finished starting: allow the shot, or report why not.
+    fn started(&self) {
+        // SAFETY: a state query on the session this object owns.
+        if !unsafe { self.ivars().session.isRunning() } {
+            self.finish(DeviceOutcome::Failed(
+                "The camera could not start".to_owned(),
+            ));
+        } else if let Some(shoot) = self.ivars().shoot.borrow().as_ref() {
+            shoot.setEnabled(true);
+        }
+    }
+
     /// Take one JPEG still; the delegate answers.
     fn capture(&self) {
-        // SAFETY: the codec constants are valid NSStrings and the output
-        // belongs to a running session.
+        // SAFETY: state queries on the session and output this object owns.
+        let (running, connected) = unsafe {
+            (
+                self.ivars().session.isRunning(),
+                AVMediaTypeVideo
+                    .and_then(|video| self.ivars().output.connectionWithMediaType(video))
+                    .is_some_and(|connection| connection.isActive() && connection.isEnabled()),
+            )
+        };
+        if let Err(reason) = camera_ready(running, connected) {
+            self.finish(DeviceOutcome::Failed(reason.to_owned()));
+            return;
+        }
+        // SAFETY: the codec constants are valid NSStrings, and the output was
+        // just checked to have a live connection.
         unsafe {
             let (Some(key), Some(jpeg)) = (AVVideoCodecKey, AVVideoCodecTypeJPEG) else {
                 return;
@@ -93,16 +174,23 @@ impl CameraSession {
             let value: &AnyObject = jpeg;
             let format = NSDictionary::from_slices(&[key], &[value]);
             let settings = AVCapturePhotoSettings::photoSettingsWithFormat(Some(&format));
-            self.ivars()
-                .output
-                .capturePhotoWithSettings_delegate(&settings, ProtocolObject::from_ref(self));
+            self.ivars().output.capturePhotoWithSettings_delegate(
+                &settings,
+                ProtocolObject::from_ref(&*self.ivars().photo),
+            );
         }
     }
 
-    /// Stop the camera, close the sheet and answer. Safe to call twice.
+    /// Stop the camera, close the sheet, answer and let the session go. Safe
+    /// to call twice.
     fn finish(&self, outcome: DeviceOutcome) {
-        // SAFETY: stopping a session this object started.
-        unsafe { self.ivars().session.stopRunning() };
+        // `CAMERA` may hold the last reference to `self`.
+        let _keep = self.retain();
+        if open_camera(self.ivars().id).is_some() {
+            CAMERA.set(None);
+        }
+        let session = SessionHandle(self.ivars().session.clone());
+        SESSION_QUEUE.exec_async(move || session.stop());
         if let Some(sheet) = self.ivars().sheet.borrow_mut().take() {
             self.ivars().parent.endSheet(&sheet);
             sheet.orderOut(None);
@@ -234,7 +322,15 @@ fn present(window: &NSWindow, reply: oneshot::Sender<DeviceOutcome>) {
         session.addOutput(&output);
         (session, output)
     };
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let photo = PhotoDelegate::alloc().set_ivars(id);
+    // SAFETY: NSObject's designated initializer.
+    let photo: Retained<PhotoDelegate> = unsafe { msg_send![super(photo), init] };
     let camera = CameraSession::alloc(mtm).set_ivars(CameraIvars {
+        id,
+        photo,
+        shoot: RefCell::new(None),
         reply: RefCell::new(Some(reply)),
         parent: window.retain(),
         sheet: RefCell::new(None),
@@ -285,9 +381,12 @@ fn present(window: &NSWindow, reply: oneshot::Sender<DeviceOutcome>) {
         content.addSubview(&cancel);
         content.addSubview(&shoot);
     }
+    // Enabled once the session is running.
+    shoot.setEnabled(false);
+    *camera.ivars().shoot.borrow_mut() = Some(shoot);
     *camera.ivars().sheet.borrow_mut() = Some(sheet.clone());
     CAMERA.set(Some(camera));
     window.beginSheet_completionHandler(&sheet, None);
-    // SAFETY: the session is configured; `finish` stops it.
-    unsafe { session.startRunning() };
+    let session = SessionHandle(session);
+    SESSION_QUEUE.exec_async(move || session.start(id));
 }

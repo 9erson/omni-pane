@@ -596,20 +596,35 @@ fn password_verify_accepts_and_refuses_honestly() -> Result<()> {
     let dir = tempdir()?;
     let vault = dir.path().join("vault.7z");
     fs::write(&vault, SEVENZ_ENCRYPTED)?;
-    assert_eq!(verify_archive_password(&vault, "secret")?, true);
-    assert_eq!(verify_archive_password(&vault, "wrong")?, false);
+    assert_eq!(
+        verify_archive_password(&vault, "secret", &AtomicBool::new(false))?,
+        true
+    );
+    assert_eq!(
+        verify_archive_password(&vault, "wrong", &AtomicBool::new(false))?,
+        false
+    );
 
     // A handcrafted ZipCrypto member verifies through its check byte and CRC.
     let zip = dir.path().join("vault.zip");
     super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
-    assert_eq!(verify_archive_password(&zip, "hush")?, true);
-    assert_eq!(verify_archive_password(&zip, "wrong")?, false);
+    assert_eq!(
+        verify_archive_password(&zip, "hush", &AtomicBool::new(false))?,
+        true
+    );
+    assert_eq!(
+        verify_archive_password(&zip, "wrong", &AtomicBool::new(false))?,
+        false
+    );
 
     // An archive with no encrypted members accepts any password: nothing to
     // unlock — and it is not locked either.
     let plain = dir.path().join("basic.7z");
     fs::write(&plain, SEVENZ_BASIC)?;
-    assert_eq!(verify_archive_password(&plain, "")?, true);
+    assert_eq!(
+        verify_archive_password(&plain, "", &AtomicBool::new(false))?,
+        true
+    );
     assert!(!archive_locked(&plain));
 
     assert!(archive_locked(&vault));
@@ -618,6 +633,22 @@ fn password_verify_accepts_and_refuses_honestly() -> Result<()> {
     let plain_text = dir.path().join("plain.txt");
     fs::write(&plain_text, b"nothing")?;
     assert!(!archive_locked(&plain_text));
+    Ok(())
+}
+
+#[test]
+fn password_verify_stops_when_cancelled() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    for (archive, password) in [(vault, "secret"), (zip, "hush")] {
+        // A cancelled check is an error, never "wrong password".
+        let error =
+            verify_archive_password(&archive, password, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+    }
     Ok(())
 }
 

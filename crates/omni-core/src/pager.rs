@@ -589,8 +589,12 @@ pub fn read(
 /// stream CRC and RAR's decoder all refuse a wrong password. `Ok(true)`
 /// accepts the password (an archive with no encrypted members accepts any),
 /// `Ok(false)` refuses it honestly; `Err` reports archive-level failures.
-pub fn verify_archive_password(path: &Path, password: &str) -> Result<bool> {
-    archive::verify_password(path, password)
+pub fn verify_archive_password(
+    path: &Path,
+    password: &str,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    archive::verify_password(path, password, cancelled)
 }
 
 /// Whether the archive at `path` carries encrypted content a listing cannot

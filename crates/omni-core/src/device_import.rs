@@ -247,6 +247,16 @@ pub fn camera_gate(access: CameraAccess) -> CameraGate {
     }
 }
 
+/// Whether a still may be asked for. AVFoundation raises an Objective-C
+/// exception when the session is stopped or has no active video connection.
+pub fn camera_ready(running: bool, video_connected: bool) -> Result<(), &'static str> {
+    if running && video_connected {
+        Ok(())
+    } else {
+        Err("The camera is not ready to take a photo")
+    }
+}
+
 /// The pill for a refused camera: names the permission and where to grant it.
 pub fn camera_permission_notice() -> &'static str {
     "Camera permission is required — allow Omni Pane in System Settings › Privacy & Security › Camera"
@@ -525,6 +535,14 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn a_still_needs_a_running_session_and_a_live_video_connection() {
+        assert_eq!(camera_ready(true, true), Ok(()));
+        for (running, connected) in [(false, true), (true, false), (false, false)] {
+            assert!(camera_ready(running, connected).is_err());
+        }
     }
 
     #[test]

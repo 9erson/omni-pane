@@ -2,7 +2,7 @@ use super::{Encoding, Mode, PAGE, Preview, Request, epub, page};
 use anyhow::{Result, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use serde::Serialize;
-use sevenz_rust2::{ArchiveReader, EncoderMethod, Password};
+use sevenz_rust2::{ArchiveReader, EncoderMethod, EntryDecision, Password};
 use std::{
     collections::HashSet,
     fs::File,
@@ -512,14 +512,14 @@ pub(super) fn is_locked(path: &Path) -> bool {
 /// encrypted members), `Ok(false)` refuses it. `Err` is for archive-level
 /// failures the card should surface verbatim (not an archive, unsupported
 /// crypto).
-pub(super) fn verify_password(path: &Path, password: &str) -> Result<bool> {
+pub(super) fn verify_password(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
     let head = archive_head(File::open(path)?)?;
     if is_zip(&head) {
-        zip_verify(path, password)
+        zip_verify(path, password, cancelled)
     } else if is_sevenz(&head) {
-        sevenz_verify(path, password)
+        sevenz_verify(path, password, cancelled)
     } else if is_rar(&head) {
-        rar_verify(path, password)
+        rar_verify(path, password, cancelled)
     } else {
         // TAR and gzip members are never encrypted.
         Ok(true)
@@ -573,7 +573,20 @@ fn rar_locked(path: &Path) -> bool {
     }
 }
 
-fn zip_verify(path: &Path, password: &str) -> Result<bool> {
+/// Decode `reader` into a sink, never buffering the member: `Ok(true)` only
+/// when it yields exactly `size` bytes. `size` is capped at [`LISTED`].
+fn drain_member(reader: impl Read, size: u64, cancelled: &AtomicBool) -> std::io::Result<bool> {
+    if size > LISTED {
+        return Err(std::io::Error::other("Member exceeds 2 GiB"));
+    }
+    let reader = Cancellable {
+        inner: reader,
+        cancelled,
+    };
+    Ok(std::io::copy(&mut reader.take(size + 1), &mut std::io::sink())? == size)
+}
+
+fn zip_verify(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
     let file = File::open(path)?;
     let mut zip = ZipArchive::new(file)?;
     for index in 0..zip.len() {
@@ -593,23 +606,21 @@ fn zip_verify(path: &Path, password: &str) -> Result<bool> {
             }
             Err(other) => return Err(anyhow::anyhow!(other)),
         };
-        let mut bytes = Vec::new();
-        let read = (&mut entry)
-            .take(size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(anyhow::Error::from);
+        ensure!(size <= LISTED, "Member exceeds 2 GiB");
+        let read = drain_member(&mut entry, size, cancelled);
+        // A cancelled read is not a refused password.
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         // The trailing CRC refuses a wrong password the check byte let
         // through (~1/256 of them); a short read means the member never
         // decrypted fully.
-        match read {
-            Ok(_) if bytes.len() as u64 == size => {}
-            _ => return Ok(false),
+        if !matches!(read, Ok(true)) {
+            return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn sevenz_verify(path: &Path, password: &str) -> Result<bool> {
+fn sevenz_verify(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
     let file = File::open(path)?;
     let pw = Password::from(password);
     let mut reader = ArchiveReader::new(file, pw).map_err(sevenz_error)?;
@@ -617,23 +628,39 @@ fn sevenz_verify(path: &Path, password: &str) -> Result<bool> {
     let Some(index) = (0..archive.files.len()).find(|&i| archive.is_file_encrypted(i)) else {
         return Ok(true);
     };
-    let entry = &archive.files[index];
-    match reader.read_file(entry.name()) {
-        Ok(bytes) => Ok(bytes.len() as u64 == entry.size()),
-        // The stream CRC refuses a wrong password before any use.
-        Err(_) => Ok(false),
-    }
+    let target = archive.files[index].name();
+    let mut verified = false;
+    let walk = reader.for_each_entries_with_decision(|entry, data| {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(EntryDecision::Stop);
+        }
+        // Blocks before the first encrypted entry hold nothing to check.
+        if entry.name() != target {
+            return Ok(EntryDecision::SkipBlock);
+        }
+        verified = drain_member(data, entry.size(), cancelled)?;
+        Ok(EntryDecision::Stop)
+    });
+    ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+    // The stream CRC refuses a wrong password before any use.
+    Ok(walk.is_ok() && verified)
 }
 
-fn rar_verify(path: &Path, password: &str) -> Result<bool> {
+fn rar_verify(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
     let mut stream = unrar::Archive::with_password(path, password)
         .open_for_processing()
         .map_err(rar_error)?;
     while let Some(cursor) = stream.read_header().map_err(rar_error)? {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         if cursor.entry().is_encrypted() {
-            // Decode the member: the RAR decoder refuses a wrong password.
-            let (bytes, rest) = match cursor.read() {
-                Ok((bytes, rest)) => (bytes, rest),
+            ensure!(
+                cursor.entry().unpacked_size <= LISTED,
+                "Member exceeds 2 GiB"
+            );
+            // Test the member without keeping its bytes: the RAR decoder
+            // refuses a wrong password.
+            stream = match cursor.test() {
+                Ok(rest) => rest,
                 Err(error)
                     if error.code == unrar::error::Code::BadPassword
                         || error.code == unrar::error::Code::MissingPassword =>
@@ -642,8 +669,6 @@ fn rar_verify(path: &Path, password: &str) -> Result<bool> {
                 }
                 Err(other) => return Err(rar_error(other)),
             };
-            drop(bytes);
-            stream = rest;
         } else {
             stream = cursor.skip().map_err(rar_error)?;
         }
@@ -823,29 +848,33 @@ fn rar_index(
         }
     }
     if let Some(name) = member {
-        let mut archive = open().open_for_processing().map_err(rar_error)?;
-        let mut data: Option<Vec<u8>> = None;
-        while data.is_none() {
-            let Some(cursor) = archive.read_header()? else {
-                break;
-            };
-            let selected = cursor.entry().filename == std::path::Path::new(name);
-            let expected = cursor.entry().unpacked_size;
-            let (bytes, rest) = if selected {
-                let (bytes, rest) = cursor.read()?;
-                ensure!(bytes.len() as u64 == expected, "Member size mismatch");
-                ensure!(bytes.len() as u64 <= MEMBER, "Member exceeds 8 MiB");
-                (Some(bytes), rest)
-            } else {
-                (None, cursor.skip()?)
-            };
-            archive = rest;
-            data = bytes;
-        }
-        index.selected =
-            Some(data.ok_or_else(|| anyhow::anyhow!("Selected archive member disappeared"))?);
+        let archive = open().open_for_processing().map_err(rar_error)?;
+        index.selected = Some(rar_member(archive, name, cancelled)?);
     }
     Ok(index)
+}
+
+/// The second streaming pass of [`rar_index`]: walk to `name` and read it.
+fn rar_member(
+    mut archive: unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>,
+    name: &str,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>> {
+    loop {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
+        let Some(cursor) = archive.read_header()? else {
+            anyhow::bail!("Selected archive member disappeared");
+        };
+        if cursor.entry().filename != std::path::Path::new(name) {
+            archive = cursor.skip()?;
+            continue;
+        }
+        let expected = cursor.entry().unpacked_size;
+        let (bytes, _) = cursor.read()?;
+        ensure!(bytes.len() as u64 == expected, "Member size mismatch");
+        ensure!(bytes.len() as u64 <= MEMBER, "Member exceeds 8 MiB");
+        return Ok(bytes);
+    }
 }
 
 pub(super) fn browse(
@@ -1559,4 +1588,30 @@ pub(crate) fn write_zipcrypto_zip(path: &Path, password: &str, members: &[(&str,
 
     let mut file = std::fs::File::create(path).unwrap();
     file.write_all(&out).unwrap();
+}
+
+#[cfg(test)]
+mod rar_tests {
+    use super::*;
+
+    #[test]
+    fn the_member_pass_stops_when_cancelled() {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/pager/fixtures/basic.rar"
+        ));
+        let first = unrar::Archive::new(path)
+            .open_for_listing()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.is_file())
+            .unwrap()
+            .filename
+            .to_string_lossy()
+            .into_owned();
+        let open = || unrar::Archive::new(path).open_for_processing().unwrap();
+        assert!(rar_member(open(), &first, &AtomicBool::new(false)).is_ok());
+        let error = rar_member(open(), &first, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+    }
 }

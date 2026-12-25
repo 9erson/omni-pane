@@ -4107,6 +4107,8 @@ impl ImageView {
             if event.click_count == 2 && self.selected_callout() {
                 self.markup.drag = None;
                 self.edit_markup_text(window, cx);
+                // Or this press would pull focus back to the viewer.
+                window.prevent_default();
             }
         } else if self.error.is_none() && self.selection.tool.is_some() {
             // An armed selection tool routes drags into selection drawing

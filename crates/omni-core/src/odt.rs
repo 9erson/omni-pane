@@ -670,9 +670,14 @@ impl<'a> BodyParser<'a> {
         {
             style.text.apply(&mut base);
         }
-        let forced = node.children().any(|child| {
-            child.has_tag_name((NS_TEXT, "hidden-paragraph"))
-                && child.attribute((NS_TEXT, "is-hidden")) == Some("true")
+        // The field may sit inside a span or link; one belonging to a nested
+        // paragraph (a note or text box) hides only that paragraph.
+        let forced = node.descendants().any(|field| {
+            field.has_tag_name((NS_TEXT, "hidden-paragraph"))
+                && field.attribute((NS_TEXT, "is-hidden")) == Some("true")
+                && field.ancestors().skip(1).find(|ancestor| {
+                    ancestor.has_tag_name((NS_TEXT, "p")) || ancestor.has_tag_name((NS_TEXT, "h"))
+                }) == Some(*node)
         });
         let style_name = node.attribute((NS_TEXT, "style-name"));
         self.hiding = forced || hides(&self.visibility, true, style_name) == Some(true);
@@ -1887,5 +1892,24 @@ mod tests {
         assert_eq!(shown, ["keep ", "shown"]);
         assert_eq!(hidden, ["direct", "inherited", "common", "whole ", "field"]);
         assert_eq!(frames, 1, "a picture in a hidden paragraph is hidden");
+    }
+
+    #[test]
+    fn a_hidden_paragraph_field_nested_in_a_span_hides_the_whole_paragraph() {
+        let body = r#"
+            <text:p>before <text:a xlink:href="https://example.net"><text:span><text:hidden-paragraph text:is-hidden="true" text:condition="ooow:1"/>secret</text:span></text:a></text:p>
+            <text:p>visible</text:p>
+        "#;
+        let doc = read_odt(&fixture(body, &[])).unwrap();
+        for block in &doc.model.blocks {
+            for run in block.runs().unwrap_or_default() {
+                let hidden = run
+                    .style()
+                    .source
+                    .index()
+                    .is_some_and(|i| doc.hidden.contains(&i));
+                assert_eq!(hidden, run.as_text() != "visible", "{}", run.as_text());
+            }
+        }
     }
 }

@@ -205,6 +205,9 @@ pub(crate) struct ConvertSheet {
     pub(crate) chain: Option<chain::ChainState>,
     /// Engines that can run the selected target, offered when more than one.
     pub(crate) engines: Vec<(convert::EngineTier, gpui::FocusHandle)>,
+    /// The targets the user picked an engine for. A batch keeps only the
+    /// selected target's pick.
+    picks: Vec<(FormatId, convert::EngineTier)>,
     /// The files a thumbnail or contact-sheet form works on (#643).
     pub(crate) stills: Vec<PathBuf>,
 }
@@ -303,27 +306,50 @@ impl ConvertSheet {
             return;
         };
         let caps = crate::engines::capabilities(cx);
+        if !self.slot_engine(target, engine, &caps) {
+            return;
+        }
+        self.picks.retain(|(to, _)| *to != target);
+        self.picks.push((target, engine));
+        if let Some(batch) = &mut self.batch {
+            batch.engine = Some(engine);
+        }
+        self.select_target(target, window, cx);
+    }
+
+    /// Put `engine`'s entry in `target`'s slot. False when it cannot run.
+    fn slot_engine(
+        &mut self,
+        target: FormatId,
+        engine: convert::EngineTier,
+        caps: &ToolCapabilities,
+    ) -> bool {
         let picked = self
             .engine_sources(target)
             .into_iter()
             .find(|(info, to)| {
-                convert::engine_choices(info, self.operation, *to, &caps).contains(&engine)
+                convert::engine_choices(info, self.operation, *to, caps).contains(&engine)
             })
             .and_then(|(info, to)| {
-                convert::target_option(info, self.operation, to, Some(engine), &caps)
+                convert::target_option(info, self.operation, to, Some(engine), caps)
             });
         let Some(mut picked) = picked else {
-            return;
+            return false;
         };
         // Optimize batches list their files' own formats under one entry.
         picked.target = target;
         if let Some(slot) = self.targets.iter_mut().find(|o| o.target == target) {
             *slot = picked;
         }
-        if let Some(batch) = &mut self.batch {
-            batch.engine = Some(engine);
+        true
+    }
+
+    /// The listed targets for `caps`, before any engine pick.
+    fn default_targets(&self, caps: &ToolCapabilities) -> Vec<TargetOption> {
+        match &self.batch {
+            Some(batch) => batch.targets(self.operation, &self.source.info),
+            None => convert::available_targets_for_source(&self.source.info, self.operation, caps),
         }
-        self.select_target(target, window, cx);
     }
 
     fn replan(&mut self) {
@@ -377,6 +403,25 @@ impl ConvertSheet {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        // A batch pick belongs to the target it was made for; leaving it also
+        // puts that target's default engine back in the list.
+        if let Some(batch) = &mut self.batch
+            && self.selected_target != Some(target)
+        {
+            batch.engine = None;
+            let dropped: Vec<FormatId> = self.picks.drain(..).map(|(to, _)| to).collect();
+            if !dropped.is_empty() {
+                let caps = batch.caps.clone();
+                for fresh in self.default_targets(&caps) {
+                    if dropped.contains(&fresh.target)
+                        && let Some(slot) =
+                            self.targets.iter_mut().find(|o| o.target == fresh.target)
+                    {
+                        *slot = fresh;
+                    }
+                }
+            }
+        }
         let Some(opt) = self.targets.iter().find(|o| o.target == target).cloned() else {
             return;
         };
@@ -386,12 +431,6 @@ impl ConvertSheet {
         } else {
             OptionValues::new()
         };
-        // A batch pick belongs to the target it was made for.
-        if let Some(batch) = &mut self.batch
-            && self.selected_target != Some(target)
-        {
-            batch.engine = None;
-        }
         self.selected_target = Some(target);
         self.schema = opt.schema;
         let caps = crate::engines::capabilities(cx);
@@ -1191,39 +1230,45 @@ impl Workspace {
                 crate::engines::store_scan(found.clone(), cx);
             });
             let _ = weak.update_in(cx, |this, w, cx| {
-                let Some(sheet) = this.convert_sheet_mut() else {
-                    return;
-                };
-                // Still forms (#643) need no engines.
-                if !sheet.stills.is_empty() {
-                    return;
-                }
-                let targets = match &mut sheet.batch {
-                    Some(batch) => {
-                        batch.caps = found;
-                        batch.targets(sheet.operation, &sheet.source.info)
-                    }
-                    None => convert::available_targets_for_source(
-                        &sheet.source.info,
-                        sheet.operation,
-                        &found,
-                    ),
-                };
-                let keep = sheet.selected_target;
-                sheet.targets = targets;
-                sheet.target_focus = build_target_focus(&sheet.targets, &sheet.target_focus, cx);
-                if let Some(target) = keep
-                    .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
-                    .or_else(|| sheet.targets.first().map(|opt| opt.target))
-                {
-                    sheet.select_target(target, w, cx);
-                } else {
-                    sheet.preview_name = None;
-                }
-                cx.notify();
+                this.apply_engine_scan(found, w, cx);
             });
         })
         .detach();
+    }
+
+    /// Relist the open sheet's targets for a finished engine scan, keeping
+    /// the selection and any engine the user already picked.
+    pub(crate) fn apply_engine_scan(
+        &mut self,
+        found: ToolCapabilities,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
+        };
+        // Still forms (#643) need no engines.
+        if !sheet.stills.is_empty() {
+            return;
+        }
+        if let Some(batch) = &mut sheet.batch {
+            batch.caps = found.clone();
+        }
+        sheet.targets = sheet.default_targets(&found);
+        for (target, engine) in sheet.picks.clone() {
+            sheet.slot_engine(target, engine, &found);
+        }
+        sheet.target_focus = build_target_focus(&sheet.targets, &sheet.target_focus, cx);
+        if let Some(target) = sheet
+            .selected_target
+            .filter(|t| sheet.targets.iter().any(|opt| opt.target == *t))
+            .or_else(|| sheet.targets.first().map(|opt| opt.target))
+        {
+            sheet.select_target(target, window, cx);
+        } else {
+            sheet.preview_name = None;
+        }
+        cx.notify();
     }
 
     pub(crate) fn present_convert_sheet(
@@ -1290,6 +1335,7 @@ impl Workspace {
             chain: None,
             stills: Vec::new(),
             engines: Vec::new(),
+            picks: Vec::new(),
         };
         if let Some(target) = initial_target {
             sheet.select_target(target, window, cx);

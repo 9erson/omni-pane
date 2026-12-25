@@ -1040,4 +1040,20 @@ impl ImageView {
     pub(crate) fn markup_test_callout_open(&self) -> bool {
         self.markup.callout.is_some()
     }
+
+    /// Where the normalized image point `rel` sits in the window.
+    pub(crate) fn markup_test_screen_point(&self, rel: (f64, f64)) -> gpui::Point<Pixels> {
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        self.viewport_bounds.origin
+            + gpui::point(px((x + rel.0 * dw) as f32), px((y + rel.1 * dh) as f32))
+    }
+
+    pub(crate) fn markup_test_callout_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        use gpui::Focusable as _;
+        self.markup
+            .callout
+            .as_ref()
+            .is_some_and(|editor| editor.input.focus_handle(cx).is_focused(window))
+    }
 }
