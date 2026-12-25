@@ -41,6 +41,8 @@ pub enum ViewerKind {
     Epub,
     Font,
     Slides,
+    /// Two PDFs side by side (#599); the tab's path is document A.
+    Compare,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -431,6 +433,8 @@ pub enum MediaState {
         #[serde(default)]
         double_sided: bool,
     },
+    /// A read-only comparison (#599) of the tab's PDF against `other`.
+    Compare { other: std::path::PathBuf },
 }
 
 impl Default for MediaState {
@@ -538,6 +542,9 @@ impl MediaState {
             ViewerKind::Epub => Self::Epub {},
             ViewerKind::Font => Self::Font {},
             ViewerKind::Slides => Self::Slides {},
+            ViewerKind::Compare => Self::Compare {
+                other: Default::default(),
+            },
         }
     }
 
@@ -556,6 +563,7 @@ impl MediaState {
             Self::Epub { .. } => ViewerKind::Epub,
             Self::Font { .. } => ViewerKind::Font,
             Self::Slides { .. } => ViewerKind::Slides,
+            Self::Compare { .. } => ViewerKind::Compare,
         }
     }
 
@@ -578,7 +586,8 @@ impl MediaState {
             | Self::Model3d { .. }
             | Self::Epub { .. }
             | Self::Font { .. }
-            | Self::Slides { .. } => true,
+            | Self::Slides { .. }
+            | Self::Compare { .. } => true,
         }
     }
 }

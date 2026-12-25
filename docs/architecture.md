@@ -166,6 +166,8 @@ Bindings are re-installed whenever the published shortcut overrides change: defa
 
 Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_tab` inserts it beside the source. Editor clones are new documents seeded from the source buffer and view.
 
+Compare PDF (#599) is a `MediaState::Compare { other }` tab, so a session restores it from the two paths. `omni_core::pdf_compare` aligns pages by word overlap, diffs words and writes the report; `pdf/compare.rs` reads text and rasters from the shared PDFium worker one page per request.
+
 ## Inspector metadata and outlines
 
 `omni_core::metadata_io` (#644) normalizes one file into a `MetadataDocument`: filesystem facts, canonical descriptive `fields`, read-only `technical` facts, per-format `groups` and `warnings`. Readers only read, and record names rather than paths. A file that opens but does not parse still reports its facts; a missing or unreadable one is an error, which a manifest records per file. `metadata_io::job` writes a JSON report or a CSV/JSON manifest through `JobManager` to a new name only. CSV cells that a spreadsheet would run as a formula are prefixed with `'`. Video streams and container tags need FFprobe.

@@ -7,8 +7,8 @@ use crate::commands::Command;
 use crate::editor_find::FindVerb;
 use crate::viewer_commands::Model3dCommand;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
-    SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
+    AudioCommand, CompareCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand,
+    PdfCommand, SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
@@ -42,6 +42,8 @@ pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
 pub(crate) const KEY_CTX_FONT: &str = "FontViewer";
 pub(crate) const KEY_CTX_SLIDES: &str = "SlidesViewer";
+/// The Compare PDF tab (#599).
+pub(crate) const KEY_CTX_COMPARE: &str = "CompareViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -217,6 +219,9 @@ const fn doc(c: DocCommand) -> Command {
 }
 const fn epub(c: EpubCommand) -> Command {
     Command::Viewer(ViewerCommand::Epub(c))
+}
+const fn compare(c: CompareCommand) -> Command {
+    Command::Viewer(ViewerCommand::Compare(c))
 }
 const fn slides(c: SlidesCommand) -> Command {
     Command::Viewer(ViewerCommand::Slides(c))
@@ -502,6 +507,51 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Batch Convert…",
         Command::BatchConvert,
+        CommandScope::Always,
+    ),
+    spec(
+        "Next Change",
+        compare(CompareCommand::NextChange),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Previous Change",
+        compare(CompareCommand::PreviousChange),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Toggle Changes Sidebar",
+        compare(CompareCommand::ToggleChanges),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Export Comparison Report…",
+        compare(CompareCommand::ExportReport),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Zoom In Comparison",
+        compare(CompareCommand::ZoomIn),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Zoom Out Comparison",
+        compare(CompareCommand::ZoomOut),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Fit Comparison Width",
+        compare(CompareCommand::ZoomFit),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Reload Comparison",
+        compare(CompareCommand::Reload),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Compare Selected PDFs",
+        Command::ComparePdfs,
         CommandScope::Always,
     ),
     spec(
@@ -1668,6 +1718,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Repair PDF…",
         pdf(PdfCommand::RepairPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Compare with Another PDF…",
+        pdf(PdfCommand::CompareWithPdf),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -3195,6 +3250,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSelectionMetadata(true),
     Command::MergeSheets,
     Command::MergeSelectedPdfs,
+    Command::ComparePdfs,
     Command::BatesNumberPdfs,
     Command::CombineImagesToPdf,
 ];
@@ -3915,6 +3971,15 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("s", model3d(Model3dCommand::Shaded), KEY_CTX_MODEL3D),
     ("w", model3d(Model3dCommand::Wireframe), KEY_CTX_MODEL3D),
+    ("n", compare(CompareCommand::NextChange), KEY_CTX_COMPARE),
+    (
+        "p",
+        compare(CompareCommand::PreviousChange),
+        KEY_CTX_COMPARE,
+    ),
+    ("cmd-=", compare(CompareCommand::ZoomIn), KEY_CTX_COMPARE),
+    ("cmd--", compare(CompareCommand::ZoomOut), KEY_CTX_COMPARE),
+    ("cmd-0", compare(CompareCommand::ZoomFit), KEY_CTX_COMPARE),
     ("left", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
     ("up", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
     (

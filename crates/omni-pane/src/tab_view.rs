@@ -12,7 +12,7 @@ use crate::{
     large_file::LargeFile,
     markdown::MarkdownView,
     model3d::ModelView,
-    pdf::PdfView,
+    pdf::{CompareView, PdfView},
     slides::SlidesView,
     terminal::Terminal,
     video::VideoView,
@@ -348,6 +348,7 @@ pub(super) enum TabView {
     Slides(Entity<SlidesView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
+    Compare(Entity<CompareView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
@@ -616,6 +617,12 @@ impl TabView {
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
                 Self::Slides(view)
             }
+            MediaState::Compare { other } => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| CompareView::new(path, other, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Compare(view)
+            }
             MediaState::Font {} => {
                 let run = command_callback(cx.weak_entity(), tab);
                 let view = cx.new(|cx| FontView::new(path, run, w, cx));
@@ -644,6 +651,7 @@ impl TabView {
             Self::Slides(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
+            Self::Compare(view) => view,
             Self::Editor(view) => view,
             Self::Directory(view) => view,
             Self::Terminal(view) => view,

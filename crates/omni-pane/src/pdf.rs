@@ -1,4 +1,8 @@
 mod autofill;
+mod compare;
+pub(crate) use compare::CompareView;
+#[cfg(test)]
+mod compare_tests;
 mod crop;
 mod draw;
 mod export;
@@ -4746,6 +4750,7 @@ impl PdfView {
                 }
             }
             PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
+            PdfCommand::CompareWithPdf => self.compare_with(window, cx),
             PdfCommand::CompressPdf => self.compress_pdf(window, cx),
             PdfCommand::RepairPdf => {
                 if let Some(run) = self.shell.workspace_run.clone() {

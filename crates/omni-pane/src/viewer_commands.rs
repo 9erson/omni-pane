@@ -483,6 +483,8 @@ pub(crate) enum ProfileMode {
 /// PDF viewer verbs.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum PdfCommand {
+    /// Pick a second PDF and open the Compare tab (#599).
+    CompareWithPdf,
     ZoomIn,
     ZoomOut,
     ZoomBy(f64),
@@ -1144,6 +1146,18 @@ pub(crate) enum SlidesCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum CompareCommand {
+    NextChange,
+    PreviousChange,
+    ToggleChanges,
+    ExportReport,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    Reload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum FontCommand {
     /// Page through the character set.
     NextCharacters,
@@ -1168,6 +1182,7 @@ pub(crate) enum ViewerCommand {
     Epub(EpubCommand),
     Font(FontCommand),
     Slides(SlidesCommand),
+    Compare(CompareCommand),
 }
 
 impl ViewerCommand {
@@ -1184,6 +1199,7 @@ impl ViewerCommand {
             Self::Epub(_) => omni_core::ViewerKind::Epub,
             Self::Font(_) => omni_core::ViewerKind::Font,
             Self::Slides(_) => omni_core::ViewerKind::Slides,
+            Self::Compare(_) => omni_core::ViewerKind::Compare,
         }
     }
 
@@ -1203,6 +1219,7 @@ impl ViewerCommand {
             Self::Epub(_) => keys::KEY_CTX_EPUB,
             Self::Font(_) => keys::KEY_CTX_FONT,
             Self::Slides(_) => keys::KEY_CTX_SLIDES,
+            Self::Compare(_) => keys::KEY_CTX_COMPARE,
         }
     }
 }

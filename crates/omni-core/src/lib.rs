@@ -92,6 +92,7 @@ pub mod path_bar;
 pub mod pdf_archive;
 pub mod pdf_assembly;
 pub mod pdf_autocrop;
+pub mod pdf_compare;
 pub mod pdf_compress;
 pub mod pdf_edit;
 pub mod pdf_export;
@@ -651,6 +652,14 @@ impl Session {
         }
         let mut updates = Vec::new();
         for (&id, tab) in &mut self.tabs {
+            if let Resource::Media {
+                state: MediaState::Compare { other },
+                ..
+            } = &mut tab.resource
+                && let Some(updated) = remap(other)
+            {
+                *other = updated;
+            }
             match &mut tab.resource {
                 Resource::Media { path, .. } | Resource::File(path) | Resource::Directory(path) => {
                     if let Some(updated) = remap(path) {

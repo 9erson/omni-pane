@@ -1461,6 +1461,10 @@ impl Workspace {
         )))
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
+            omni_core::pdf_compare::selection_applicable(&paths)
+                .then_some(("Compare Selected PDFs", Command::ComparePdfs)),
+        )
+        .chain(
             omni_core::pdf_merge::selection_applicable(&paths)
                 .then_some(("Merge Selected PDFs…", Command::MergeSelectedPdfs)),
         )
