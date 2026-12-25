@@ -2,6 +2,7 @@
 //! target chosen; its jobs read the saved file and draw on the pdfium thread.
 
 mod geometry;
+mod office;
 
 use std::sync::Arc;
 
@@ -26,6 +27,9 @@ pub(crate) enum PdfConvert {
     Images,
     Markdown,
     PdfA,
+    Docx,
+    Xlsx,
+    Csv,
 }
 
 impl PdfConvert {
@@ -38,6 +42,9 @@ impl PdfConvert {
             PdfCommand::ExtractEmbeddedImages => Self::Images,
             PdfCommand::ExportMarkdown => Self::Markdown,
             PdfCommand::ExportPdfA => Self::PdfA,
+            PdfCommand::ExportDocx => Self::Docx,
+            PdfCommand::ExportTablesXlsx => Self::Xlsx,
+            PdfCommand::ExportTablesCsv => Self::Csv,
             _ => return None,
         })
     }
@@ -52,6 +59,9 @@ impl PdfConvert {
             Self::Images => (ExtractImages, FormatId::Png),
             Self::Markdown => (Convert, FormatId::Markdown),
             Self::PdfA => (ArchivePdf, FormatId::Pdf),
+            Self::Docx => (Convert, FormatId::Docx),
+            Self::Xlsx => (Convert, FormatId::Xlsx),
+            Self::Csv => (Convert, FormatId::Csv),
         }
     }
 }
@@ -139,6 +149,9 @@ fn run(
             Ok(())
         }
         PdfExportKind::PdfA => archive(ctx, source),
+        PdfExportKind::Docx => office::docx(ctx, source, values),
+        PdfExportKind::Xlsx => office::tables(ctx, source, values, true),
+        PdfExportKind::Csv => office::tables(ctx, source, values, false),
     }
 }
 
@@ -263,6 +276,10 @@ impl Workspace {
             return;
         };
         let range = view.read(cx).selection_range();
+        if matches!(kind, PdfConvert::Xlsx | PdfConvert::Csv) {
+            let source = view.read(cx).path.clone();
+            self.preview_table_count(source, range.clone(), window, cx);
+        }
         let (operation, target) = kind.target();
         self.open_convert_sheet(operation, window, cx);
         if self.convert_sheet_mut().is_some() {

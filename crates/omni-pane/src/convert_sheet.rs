@@ -846,6 +846,22 @@ impl Workspace {
         }
     }
 
+    /// Append `note` to the open sheet's file name, as long as it is still the
+    /// sheet for `source`.
+    pub(crate) fn annotate_convert_sheet(
+        &mut self,
+        source: &Path,
+        note: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sheet) = self.convert_sheet_mut()
+            && sheet.source.base_path == source
+        {
+            sheet.source.display_name = format!("{} · {note}", sheet.source.display_name);
+            cx.notify();
+        }
+    }
+
     /// Fill the logo path of a watermark form from the open panel.
     fn convert_choose_image(
         &mut self,

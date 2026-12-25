@@ -2,9 +2,13 @@
 //! paragraphs, lists, code, links and tables. Pure; the app supplies what
 //! pdfium found on each page. Coordinates are points from the page's top left.
 
+mod docx;
 mod markdown;
+mod tables;
 
+pub use docx::{Picture, to_docx};
 pub use markdown::to_markdown;
+pub use tables::{NO_TABLES, as_number, to_csv};
 
 pub const NO_TEXT: &str = "No text layer on these pages · run OCR PDF first";
 

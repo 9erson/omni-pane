@@ -198,6 +198,63 @@ fn pdfa_copy_passes_the_checklist_reopens_and_leaves_the_source() {
 }
 
 #[test]
+fn docx_opens_in_the_viewer_reader_and_tables_keep_leading_zeros() {
+    if !engine() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("report.pdf");
+    fs::write(&source, report()).unwrap();
+
+    let (files, error) = export(&source, PdfExportKind::Docx, OptionValues::new());
+    assert_eq!(files, [dir.path().join("report.docx")], "{error:?}");
+    let model = crate::docx::read_text_model(&files[0]).unwrap();
+    let outline = omni_core::document_text::outline(&model);
+    let text = omni_core::document_text::plain_text(&model);
+    assert_eq!(outline.len(), 1, "{outline:?}");
+    for expected in [
+        "Quarterly Report",
+        "Revenue grew",
+        "North",
+        "our site",
+        "007",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    let debug = format!("{model:?}");
+    for expected in ["https://example.com/", "Bullet", "Table"] {
+        assert!(debug.contains(expected), "{expected}\n{debug}");
+    }
+
+    let (files, error) = export(&source, PdfExportKind::Xlsx, OptionValues::new());
+    assert_eq!(files, [dir.path().join("report-tables.xlsx")], "{error:?}");
+    use calamine::{Data, Reader};
+    let mut book: calamine::Xlsx<_> = calamine::open_workbook(&files[0]).unwrap();
+    let range = book.worksheet_range("Table 1").unwrap();
+    assert_eq!(range.get_value((1, 0)), Some(&Data::String("007".into())));
+    assert_eq!(range.get_value((1, 1)), Some(&Data::Float(12.0)));
+
+    let (files, error) = export(&source, PdfExportKind::Csv, OptionValues::new());
+    assert_eq!(files, [dir.path().join("report-tables.csv")], "{error:?}");
+    assert_eq!(
+        fs::read_to_string(&files[0]).unwrap(),
+        "Part,Count\n007,12\n"
+    );
+
+    let prose = dir.path().join("prose.pdf");
+    fs::write(
+        &prose,
+        fixture(&["BT /F1 11 Tf 72 700 Td (Only prose.) Tj ET"], Vec::new()),
+    )
+    .unwrap();
+    let before = fs::read_dir(dir.path()).unwrap().count();
+    let (files, error) = export(&prose, PdfExportKind::Xlsx, OptionValues::new());
+    assert!(files.is_empty());
+    assert_eq!(error.as_deref(), Some(omni_core::pdf_layout::NO_TABLES));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), before);
+}
+
+#[test]
 fn raster_and_embedded_images_round_trip_through_pdfium() {
     if !engine() {
         return;

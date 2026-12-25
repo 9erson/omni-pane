@@ -10,6 +10,9 @@ pub enum PdfExportKind {
     Images,
     Markdown,
     PdfA,
+    Docx,
+    Xlsx,
+    Csv,
 }
 
 const PDF: &[FormatId] = &[FormatId::Pdf];
@@ -191,6 +194,55 @@ pub(super) fn add(routes: &mut Vec<ConversionRoute>) {
         "Headings, lists, links and tables as Markdown",
     );
     push(
+        "pdf.docx",
+        OperationKind::Convert,
+        FormatId::Docx,
+        PdfExportKind::Docx,
+        OptionSchema::new(vec![
+            pages(),
+            field(
+                "images",
+                "Include Images",
+                "Place the page images inline.",
+                OptionKind::Bool { default: true },
+            ),
+        ]),
+        "Editable Word document with headings, lists and tables",
+    );
+    for (id, target, kind, label, summary) in [
+        (
+            "pdf.xlsx",
+            FormatId::Xlsx,
+            PdfExportKind::Xlsx,
+            "One Sheet",
+            "Detected tables as an Excel workbook",
+        ),
+        (
+            "pdf.csv",
+            FormatId::Csv,
+            PdfExportKind::Csv,
+            "One File",
+            "Detected tables as CSV",
+        ),
+    ] {
+        push(
+            id,
+            OperationKind::Convert,
+            target,
+            kind,
+            OptionSchema::new(vec![
+                pages(),
+                field(
+                    "combine",
+                    label,
+                    "Put every table together instead of one each.",
+                    OptionKind::Bool { default: false },
+                ),
+            ]),
+            summary,
+        );
+    }
+    push(
         "pdf.pdfa",
         OperationKind::ArchivePdf,
         FormatId::Pdf,
@@ -210,6 +262,14 @@ pub(super) fn note(kind: PdfExportKind) -> (&'static str, &'static str) {
         PdfExportKind::PdfA => (
             "Structurally checked",
             "Scripts, multimedia and attachments are removed; this is not a full ISO validation.",
+        ),
+        PdfExportKind::Docx => (
+            "Reflowed document",
+            "Complex fixed-page layouts, headers, fonts and exact positions are not reproduced.",
+        ),
+        PdfExportKind::Xlsx | PdfExportKind::Csv => (
+            "Tables only",
+            "Tables are detected from rules and alignment; check them against the PDF.",
         ),
         PdfExportKind::Images => (
             "Images only",

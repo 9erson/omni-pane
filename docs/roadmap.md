@@ -61,6 +61,12 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] FB2 parses and opens in the reader; MOBI/AZW3/PDB/LRF routes are unavailable without Calibre (route test). No Calibre conversion has been run: it is not installed here.
 - [ ] Manual macOS check of comic paging smoothness, the sheet's cover chooser and the new menu rows.
 
+## Convert From PDF (#581) — automated evidence recorded 2026-12-25
+
+- [x] Embedded-image extraction, page images (PNG, JPEG, WebP, multi-page TIFF), Markdown, DOCX, XLSX/CSV and PDF/A-2b: `omni-core` `pdf_extract`, `pdf_raster`, `pdf_layout` and `pdf_archive` tests and PDFium-backed `pdf::from` tests re-read every output.
+- [ ] Real-window pass over the conversion sheet for each verb, including Cancel on a long export.
+- [ ] Validate PDF/A-2b output with veraPDF; only the built-in structural checks have run.
+
 ## PDF stamping (#577) — automated evidence recorded 2026-12-25
 
 - [x] Watermarks, page labels, headers/footers and Bates numbering: `omni-core` `pdf_stamp` tests and PDFium-backed `pdf::stamp` window tests cover preview, Apply/Undo/save, Export Copy, rotated and cropped pages, Unicode extraction and batch continuation.

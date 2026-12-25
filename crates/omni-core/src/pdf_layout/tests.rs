@@ -128,3 +128,22 @@ fn a_page_without_text_is_refused() {
     scan.images.push(Rect::new(0.0, 0.0, 612.0, 792.0));
     assert_eq!(analyze(&[scan]).unwrap_err(), NO_TEXT);
 }
+
+#[test]
+fn numbers_keep_identifiers_and_csv_defuses_formulas() {
+    assert_eq!(as_number("12"), Some(12.0));
+    assert_eq!(as_number("-3.5"), Some(-3.5));
+    for text in [
+        "007",
+        "1,200",
+        "3.50",
+        "1e3",
+        "1234567890123456789",
+        "NaN",
+        "",
+    ] {
+        assert_eq!(as_number(text), None, "{text}");
+    }
+    let rows = vec![vec!["007".to_owned(), "=1+1".into(), "-2".into()]];
+    assert_eq!(to_csv(&[&rows, &rows]), "007,'=1+1,-2\n\n007,'=1+1,-2\n");
+}

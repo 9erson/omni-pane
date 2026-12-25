@@ -1782,6 +1782,23 @@ pub fn base_output_name(source: &Path, operation: OperationKind, target: FormatI
         stem = "output".into();
     }
     let ext = target.extension();
+    // `Convert From PDF` (#581) names, shown in the sheet before it runs.
+    if source
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        match (operation, target) {
+            (OperationKind::ExtractImages, _) => return format!("{stem}-images"),
+            (OperationKind::ArchivePdf, _) => return format!("{stem}-pdfa.pdf"),
+            (OperationKind::Convert, FormatId::Png | FormatId::Jpeg | FormatId::WebP) => {
+                return format!("{stem}-page-1.{ext}");
+            }
+            (OperationKind::Convert, FormatId::Xlsx | FormatId::Csv) => {
+                return format!("{stem}-tables.{ext}");
+            }
+            _ => {}
+        }
+    }
     match operation {
         OperationKind::Optimize => format!("{stem}-compressed.{ext}"),
         OperationKind::Convert => {

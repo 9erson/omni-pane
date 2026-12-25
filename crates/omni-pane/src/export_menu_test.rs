@@ -334,6 +334,9 @@ fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut Test
             "Extract Embedded Images…",
             "Export PDF as Markdown…",
             "Export as PDF/A-2b…",
+            "Export PDF as DOCX…",
+            "Export PDF Tables as XLSX…",
+            "Export PDF Tables as CSV…",
             "Export PDF Text as TXT…",
             "Export PDF Annotations as Markdown…",
         ]

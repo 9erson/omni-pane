@@ -569,6 +569,10 @@ pub(crate) enum PdfCommand {
     ExportMarkdown,
     /// An archival PDF/A-2b copy (#596).
     ExportPdfA,
+    /// The body as Word, and its tables as a workbook or CSV (#608).
+    ExportDocx,
+    ExportTablesXlsx,
+    ExportTablesCsv,
     ExportText,
     ExportNotes,
     RecognizeText,
