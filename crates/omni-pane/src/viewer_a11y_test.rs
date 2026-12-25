@@ -528,15 +528,28 @@ fn image_markup_tools_are_named_with_the_armed_one_pressed(cx: &mut TestAppConte
     }
     let tree = AccessibilityTree::connect(window, cx);
     assert_readable(&tree, &[], "markup");
-    let pressed: Vec<_> = tree
-        .all(Role::Button)
-        .into_iter()
-        .filter(|button| button.property("toggled") == "True")
-        .map(|button| button.name().unwrap())
+    // Markup tools now live in the docked toolbar's Markup menu (#720),
+    // where the armed tool is checked.
+    let markup_menu = window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+                .and_then(|t| t.group("markup").cloned())
+        })
+        .unwrap()
+        .expect("Markup group on image toolbar");
+    let checked: Vec<_> = markup_menu
+        .tools()
+        .filter(|tool| tool.active == Some(true))
+        .map(|tool| tool.label.as_str())
         .collect();
+    assert_eq!(checked, ["Markup Rectangle"]);
     assert!(
-        pressed.iter().any(|name| name.contains("Rectangle")),
-        "{pressed:?}\n{}",
+        tree.within(Role::Toolbar, "Tools")
+            .all(Role::Button)
+            .iter()
+            .any(|button| button.name().as_deref() == Some("Style")),
+        "{}",
         tree.outline()
     );
     run(

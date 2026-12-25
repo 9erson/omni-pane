@@ -128,16 +128,25 @@ fn the_inspector_leaves_presets_to_the_toolbar(cx: &mut TestAppContext) {
     };
     assert_eq!(rows(&h, cx), []);
 
-    // An image has not moved yet.
+    // Images also moved their presets to the toolbar (#721).
     let dir = folder("cv-image", &[]);
     image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
         .save(dir.join("a.png"))
         .unwrap();
     let h = open(cx, vec![dir.join("a.png")]);
-    let image = rows(&h, cx);
+    assert_eq!(rows(&h, cx), []);
+    let convert = h
+        .window
+        .update(cx, |_, window, cx| {
+            let ws = h.workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+                .and_then(|t| t.group("convert").cloned())
+        })
+        .unwrap()
+        .expect("image Convert menu");
     assert!(
-        image
-            .iter()
-            .any(|(_, c)| matches!(c, Command::RunPreset(_)))
+        convert
+            .tools()
+            .any(|t| matches!(t.command, Command::RunPreset(_)))
     );
 }

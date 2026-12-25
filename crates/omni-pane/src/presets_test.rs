@@ -189,8 +189,24 @@ fn save_from_the_sheet_then_reload_and_project_by_format(cx: &mut TestAppContext
         }
         cx.notify();
     });
-    assert!(h.drawn(cx, "inspector-transform-Run Preset: Mine"));
+    // Image presets now live in the docked toolbar's Convert menu (#721).
+    assert!(!h.drawn(cx, "inspector-transform-Run Preset: Mine"));
     assert!(!h.drawn(cx, "inspector-transform-Run Preset: Markdown to HTML"));
+    let convert_labels: Vec<String> = h.with(cx, |ws, w, cx| {
+        ws.tab_toolbar(ws.state.current(), w, cx)
+            .and_then(|t| t.group("convert").cloned())
+            .map(|g| g.tools().map(|t| t.label.clone()).collect())
+            .unwrap_or_default()
+    });
+    assert!(
+        convert_labels.iter().any(|l| l.contains("Mine")),
+        "{convert_labels:?}"
+    );
+    assert!(
+        !convert_labels
+            .iter()
+            .any(|l| l.contains("Markdown to HTML"))
+    );
 }
 
 #[gpui::test]
