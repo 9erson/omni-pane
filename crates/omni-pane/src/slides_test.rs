@@ -110,7 +110,9 @@ fn labels(rows: &[ViewerMenuEntry]) -> Vec<String> {
         .collect()
 }
 
-const ROWS: [&str; 8] = [
+const ROWS: [&str; 10] = [
+    "Generate Thumbnail…",
+    "Create Contact Sheet…",
     "Next Slide",
     "Previous Slide",
     "Toggle Speaker Notes",
@@ -295,4 +297,55 @@ fn chosen_slides_export_as_numbered_pictures(cx: &mut TestAppContext) {
         .collect();
     made.sort();
     assert_eq!(made, ["deck-slide2.png", "deck-slide3.png"]);
+}
+
+/// #643: a deck's thumbnail comes from the chosen slide.
+#[cfg(unix)]
+#[gpui::test]
+fn a_presentation_tab_generates_a_slide_thumbnail(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let h = harness(cx, "deck.pptx", &pptx(), ToolCapabilities::default());
+    let folder: PathBuf = h.dir.path().canonicalize().unwrap();
+    let engine = tempfile::tempdir().unwrap();
+    let pdf = engine.path().join("three.pdf");
+    std::fs::write(&pdf, pdf_of(3)).unwrap();
+    let script = engine.path().join("soffice");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --outdir ] && out=\"$2\"\n  shift\ndone\ncp '{}' \"$out/deck.pdf\"\n",
+            pdf.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let registry = Box::leak(Box::new(ToolRegistry::new(FakeOffice(script))));
+    let found = registry.rescan();
+    cx.update(|cx| {
+        cx.set_global(LocalEngines::new(registry));
+        crate::engines::store_scan(found, cx);
+    });
+    crate::pdf::register_thumbnail_pages();
+    h.run(cx, Command::GenerateThumbnail);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.convert_set_value("page", OptionValue::Int(2), cx);
+                ws.convert_sheet_run(window, cx);
+            })
+        })
+        .unwrap();
+    for _ in 0..200 {
+        cx.run_until_parked();
+        let made = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.extension().is_some_and(|e| e == "png"));
+        if let Some(made) = made {
+            assert_eq!(image::image_dimensions(made).unwrap(), (400, 300));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("no thumbnail was written");
 }

@@ -11,7 +11,7 @@ pub mod fixtures;
 pub mod office;
 mod parse;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use convert::{convert, publish};
 pub use export::{export_media_zip, export_text, to_markdown, to_text};

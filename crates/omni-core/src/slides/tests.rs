@@ -161,7 +161,10 @@ impl crate::tools::ToolProbe for FakeOffice {
 }
 
 #[cfg(unix)]
-fn fake_office(dir: &tempfile::TempDir, pdf: &std::path::Path) -> crate::tools::ToolRegistry {
+pub(crate) fn fake_office(
+    dir: &tempfile::TempDir,
+    pdf: &std::path::Path,
+) -> crate::tools::ToolRegistry {
     use std::os::unix::fs::PermissionsExt;
     let script = file(
         dir,

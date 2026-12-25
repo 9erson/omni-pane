@@ -1138,7 +1138,7 @@ impl Workspace {
         let paths = explicit.unwrap_or_else(|| self.still_sources(cx));
         let kinds: Vec<MediaKind> = paths.iter().filter_map(|p| MediaKind::of(p)).collect();
         let Some(first) = paths.iter().find(|p| MediaKind::of(p).is_some()).cloned() else {
-            self.report_toast("No image, PDF or video in the selection", cx);
+            self.report_toast("No image, PDF, video or presentation in the selection", cx);
             return;
         };
         let Some(info) = SourceInfo::from_path_hint(&first) else {
@@ -2013,7 +2013,9 @@ impl Workspace {
                     return;
                 };
                 let (stills, suffix) = (sheet.stills.clone(), sheet.suffix.clone());
-                match omni_core::thumbnail::job(operation, target, stills, values, suffix) {
+                let engines = crate::engines::current_registry(cx);
+                match omni_core::thumbnail::job(operation, target, stills, values, suffix, engines)
+                {
                     Some(job) => job,
                     None => return,
                 }

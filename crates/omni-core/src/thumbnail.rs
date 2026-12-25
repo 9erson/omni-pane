@@ -3,7 +3,7 @@
 //! come through [`PdfPages`], which the app implements on its pdfium worker.
 //! Sources are only ever read.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -16,6 +16,7 @@ use crate::convert::{
 use crate::image_encode::{FitMode, TOO_LARGE, apply_fit};
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use crate::media_transforms::{MAX_INPUT_PIXELS, exceeds_pixel_cap};
+use crate::tools::{ToolId, ToolRegistry};
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ pub enum MediaKind {
     Image,
     Pdf,
     Video,
+    Presentation,
 }
 
 impl MediaKind {
@@ -53,9 +55,20 @@ impl MediaKind {
             F::Pdf => Some(Self::Pdf),
             // The containers AVFoundation can seek.
             F::Mp4 | F::Mov | F::M4v => Some(Self::Video),
+            F::Pptx | F::Ppsx | F::Ppt | F::Odp => Some(Self::Presentation),
+            // `.key` is also a private key; a Keynote file is a ZIP.
+            F::Key => is_zip_file(path).then_some(Self::Presentation),
             _ => None,
         }
     }
+}
+
+fn is_zip_file(path: &Path) -> bool {
+    let mut head = [0; 4];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && head == *b"PK\x03\x04"
 }
 
 /// Whether `operation` can do anything with `paths`.
@@ -107,7 +120,7 @@ pub struct ThumbnailOptions {
     pub format: ThumbFormat,
     pub quality: u8,
     pub strip_metadata: bool,
-    /// 1-based PDF page.
+    /// 1-based PDF page or presentation slide.
     pub page: u32,
     /// `None` picks a frame that is not black.
     pub timestamp_ms: Option<u64>,
@@ -335,8 +348,21 @@ fn thumbnail_fields(kinds: &[MediaKind]) -> Vec<OptionField> {
             required: true,
         },
     ];
-    if kinds.contains(&MediaKind::Pdf) {
-        fields.push(number("page", "PDF Page", "Starts at 1.", (1, 100_000, 1)));
+    let paged = (
+        kinds.contains(&MediaKind::Pdf),
+        kinds.contains(&MediaKind::Presentation),
+    );
+    let page_label = match paged {
+        (true, true) => Some(("Page / Slide", "Starts at 1.")),
+        (true, false) => Some(("PDF Page", "Starts at 1.")),
+        (false, true) => Some((
+            "Slide",
+            "Starts at 1. Without LibreOffice only slide 1, from the preview stored in the file.",
+        )),
+        (false, false) => None,
+    };
+    if let Some((label, description)) = page_label {
+        fields.push(number("page", label, description, (1, 100_000, 1)));
     }
     if kinds.contains(&MediaKind::Video) {
         fields.push(number(
@@ -495,11 +521,62 @@ fn poster_frame(
     Ok(frame)
 }
 
+/// A deck rendered to PDF, deleted with its stage.
+struct DeckPdf {
+    _stage: JobStage,
+    path: PathBuf,
+}
+
+/// `None` without LibreOffice.
+fn deck_pdf(
+    path: &Path,
+    tools: &ToolRegistry,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<DeckPdf>, String> {
+    if tools.tool(ToolId::LibreOffice).is_none() {
+        return Ok(None);
+    }
+    let stage = JobStage::new_in(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let path = crate::slides::office::to_pdf(tools, path, &stage, cancelled)?;
+    Ok(Some(DeckPdf {
+        _stage: stage,
+        path,
+    }))
+}
+
+/// Slide `number` (1-based) of a deck. Without LibreOffice the preview the
+/// authoring app stored stands in for the first slide.
+fn slide_pixels(
+    path: &Path,
+    number: u32,
+    longest: u32,
+    pdf: Option<&dyn PdfPages>,
+    tools: &ToolRegistry,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<RgbaImage, String> {
+    let Some(deck) = deck_pdf(path, tools, cancelled)? else {
+        return crate::slides::embedded_thumbnail(path)
+            .filter(|_| number == 1)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|image| image.into_rgba8())
+            .ok_or_else(|| format!("Install LibreOffice to make a thumbnail of slide {number}"));
+    };
+    let pdf = pdf_engine(pdf)?;
+    let count = pdf.page_count(&deck.path)?;
+    if number > count {
+        return Err(format!(
+            "Slide {number} does not exist; the deck has {count} slides"
+        ));
+    }
+    pdf.render(&deck.path, number - 1, longest)
+}
+
 /// The source pixels a thumbnail of `path` is made from.
 fn source_pixels(
     path: &Path,
     options: &ThumbnailOptions,
     pdf: Option<&dyn PdfPages>,
+    tools: &ToolRegistry,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<RgbaImage, String> {
     // Enough pixels that cropping never has to enlarge.
@@ -519,6 +596,7 @@ fn source_pixels(
             }
             pdf.render(path, options.page - 1, longest)
         }
+        MediaKind::Presentation => slide_pixels(path, options.page, longest, pdf, tools, cancelled),
     }
 }
 
@@ -580,18 +658,19 @@ fn encode(
     Ok(bytes)
 }
 
-/// The encoded thumbnail of one image, PDF or video.
+/// The encoded thumbnail of one image, PDF, video or presentation.
 pub fn render_thumbnail(
     path: &Path,
     options: &ThumbnailOptions,
     pdf: Option<&dyn PdfPages>,
+    tools: &ToolRegistry,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     if exceeds_pixel_cap(options.width.into(), options.height.into()) {
         return Err(TOO_LARGE.into());
     }
     check_cancel(cancelled)?;
-    let pixels = source_pixels(path, options, pdf, cancelled)?;
+    let pixels = source_pixels(path, options, pdf, tools, cancelled)?;
     let fitted = apply_fit(pixels, (options.width, options.height), options.fit)?;
     let exif = (!options.strip_metadata && MediaKind::of(path) == Some(MediaKind::Image))
         .then(|| source_exif(path))
@@ -757,41 +836,57 @@ impl Tile {
     }
 }
 
-/// One tile per file; a lone PDF gives its pages and a lone video its frames.
+/// One tile per file; a lone PDF gives its pages, a lone deck its slides and
+/// a lone video its frames. A deck's pages live as long as the returned PDF.
 fn tiles_for(
     paths: &[PathBuf],
     options: &ContactSheetOptions,
     pdf: Option<&dyn PdfPages>,
-) -> Result<Vec<(Tile, String)>, String> {
+    tools: &ToolRegistry,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<(Tile, String)>, Option<DeckPdf>), String> {
     let name = |path: &Path| {
         path.file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned()
     };
+    let pages = |document: &Path, label: &str| -> Result<Vec<(Tile, String)>, String> {
+        let count = pdf_engine(pdf)?.page_count(document)?;
+        Ok((0..count)
+            .map(|page| {
+                (
+                    Tile::Page(document.to_path_buf(), page),
+                    format!("{label} {}", page + 1),
+                )
+            })
+            .collect())
+    };
     if let [only] = paths {
         match MediaKind::of(only) {
-            Some(MediaKind::Pdf) => {
-                let count = pdf_engine(pdf)?.page_count(only)?;
-                return Ok((0..count)
-                    .map(|page| (Tile::Page(only.clone(), page), format!("Page {}", page + 1)))
-                    .collect());
+            Some(MediaKind::Pdf) => return Ok((pages(only, "Page")?, None)),
+            Some(MediaKind::Presentation) => {
+                let deck = deck_pdf(only, tools, cancelled)?
+                    .ok_or("Install LibreOffice to make a contact sheet of a presentation")?;
+                return Ok((pages(&deck.path, "Slide")?, Some(deck)));
             }
             Some(MediaKind::Video) => {
                 let duration = crate::video_convert::duration_ms(only)
                     .ok_or("The video's length is unknown")?;
-                return Ok(sample_times(duration, options.frames)
+                let frames = sample_times(duration, options.frames)
                     .into_iter()
                     .map(|at| (Tile::Frame(only.clone(), at), timestamp_label(at)))
-                    .collect());
+                    .collect();
+                return Ok((frames, None));
             }
             _ => {}
         }
     }
-    Ok(paths
+    let stills = paths
         .iter()
         .map(|path| (Tile::Still(path.clone()), name(path)))
-        .collect())
+        .collect();
+    Ok((stills, None))
 }
 
 pub struct Sheet {
@@ -823,9 +918,10 @@ pub fn build_sheet(
     paths: &[PathBuf],
     options: &ContactSheetOptions,
     pdf: Option<&dyn PdfPages>,
+    tools: &ToolRegistry,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Sheet, String> {
-    let sources = tiles_for(paths, options, pdf)?;
+    let (sources, _deck) = tiles_for(paths, options, pdf, tools, cancelled)?;
     let requested = u32::try_from(sources.len()).unwrap_or(u32::MAX);
     let planned = plan_sheet(requested, options)?;
     let size = (options.tile_width.max(1), options.tile_height.max(1));
@@ -839,6 +935,9 @@ pub fn build_sheet(
                 Some(MediaKind::Image) => load_image(path, longest),
                 Some(MediaKind::Video) => poster_frame(path, None, cancelled),
                 Some(MediaKind::Pdf) => pdf_engine(pdf).and_then(|p| p.render(path, 0, longest)),
+                Some(MediaKind::Presentation) => {
+                    slide_pixels(path, 1, longest, pdf, tools, cancelled)
+                }
                 None => Err("Unsupported format".into()),
             },
             Tile::Page(path, page) => pdf_engine(pdf).and_then(|p| p.render(path, *page, longest)),
@@ -880,10 +979,12 @@ fn publish(
 }
 
 fn class_for(paths: &[PathBuf]) -> ConcurrencyClass {
-    if paths
-        .iter()
-        .any(|p| matches!(MediaKind::of(p), Some(MediaKind::Video | MediaKind::Pdf)))
-    {
+    if paths.iter().any(|p| {
+        matches!(
+            MediaKind::of(p),
+            Some(MediaKind::Video | MediaKind::Pdf | MediaKind::Presentation)
+        )
+    }) {
         ConcurrencyClass::HeavyExclusive
     } else {
         ConcurrencyClass::CpuBounded
@@ -898,6 +999,7 @@ pub fn job(
     paths: Vec<PathBuf>,
     values: OptionValues,
     suffix: Option<String>,
+    tools: &'static ToolRegistry,
 ) -> Option<Job> {
     let first = paths.first()?.clone();
     let class = class_for(&paths);
@@ -916,7 +1018,7 @@ pub fn job(
             "Create Contact Sheet",
             vec![first],
             move |ctx, source| {
-                let sheet = build_sheet(&paths, &options, registered_pdf_pages(), &|| {
+                let sheet = build_sheet(&paths, &options, registered_pdf_pages(), tools, &|| {
                     ctx.is_cancelled()
                 })?;
                 publish(ctx, &wanted(source), sheet.bytes.clone())?;
@@ -936,7 +1038,7 @@ pub fn job(
                 ctx.skip("Unsupported format");
                 return Ok(());
             }
-            let bytes = render_thumbnail(source, &options, registered_pdf_pages(), &|| {
+            let bytes = render_thumbnail(source, &options, registered_pdf_pages(), tools, &|| {
                 ctx.is_cancelled()
             })?;
             publish(ctx, &wanted(source), bytes).map(drop)

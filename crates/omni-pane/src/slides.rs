@@ -210,6 +210,10 @@ impl SlidesView {
             | Command::ExportSlidesText
             | Command::ExportSlidesMedia => package,
             Command::ExportSlidesPdf | Command::ExportSlidesImages => true,
+            // #643.
+            Command::GenerateThumbnail | Command::CreateContactSheet => {
+                omni_core::thumbnail::MediaKind::of(path).is_some()
+            }
             _ => false,
         })
         .build()

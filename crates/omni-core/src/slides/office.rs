@@ -66,6 +66,16 @@ fn render(
     }
 }
 
+/// Every slide of `source`, hidden ones included, as one PDF inside `out`.
+pub(crate) fn to_pdf(
+    tools: &ToolRegistry,
+    source: &Path,
+    out: &JobStage,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    render(tools, source, PDF_FILTER, "pdf", out, cancelled)
+}
+
 /// Convert `source` into files inside `stage`, in slide order. `range` picks
 /// slides for PDF and pictures.
 pub fn execute(
@@ -88,7 +98,7 @@ pub fn execute(
         std::fs::rename(made, &kept).map_err(|e| text(&e))?;
         return Ok(vec![kept]);
     }
-    let pdf = render(tools, source, PDF_FILTER, "pdf", &out, cancelled)?;
+    let pdf = to_pdf(tools, source, &out, cancelled)?;
     let mut document = lopdf::Document::load(&pdf).map_err(|e| text(&e))?;
     let count = document.get_pages().len();
     let slides = chosen(range, count)?;
