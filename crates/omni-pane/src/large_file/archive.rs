@@ -266,6 +266,7 @@ impl Workspace {
                         guard,
                         collisions,
                         password.clone(),
+                        w,
                         cx,
                     );
                 }

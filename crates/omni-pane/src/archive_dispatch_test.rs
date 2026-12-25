@@ -155,6 +155,30 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(fs::read(dir.join("docs/note.txt")).unwrap(), b"old");
+    {
+        use crate::accessibility_tree::AccessibilityTree;
+        use gpui::Role;
+        let tree = AccessibilityTree::connect(window, cx);
+        let dialog = tree.within(Role::Dialog, "Extraction Collisions");
+        assert!(
+            tree.node(Role::Dialog, "Extraction Collisions")
+                .contains_focus()
+        );
+        dialog.assert_actionable_nodes_are_named();
+        assert!(dialog.all(Role::Label).iter().any(|text| {
+            text.name()
+                .is_some_and(|name| name.contains("in the archive already exist"))
+        }));
+        let replace_all = dialog.node(Role::Button, "Replace All");
+        assert_eq!(
+            replace_all.property("description"),
+            "Destructive: overwrites every existing file"
+        );
+        assert_eq!(
+            dialog.node(Role::Button, "Extract").property("description"),
+            "Default action"
+        );
+    }
 
     // Cancel: the sheet closes, nothing was written, the toast says so.
     window

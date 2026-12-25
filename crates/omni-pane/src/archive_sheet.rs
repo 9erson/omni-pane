@@ -113,7 +113,7 @@ impl Workspace {
     pub(crate) fn archive_sheet_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -145,6 +145,7 @@ fn choice(
 ) -> Button {
     crate::ui::labeled_button(id, gpui_component::Size::XSmall)
         .label(label)
+        .aria_selected(selected)
         .selected(selected)
         .when(selected, |b| b.primary())
         .debug_selector(move || format!("archive-{}-{label}", id.0))
@@ -238,6 +239,9 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
         .flex_col()
         .gap_2()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .track_focus(&sheet.focus)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {
@@ -247,7 +251,11 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
             }
             cx.stop_propagation();
         }))
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(subject))
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(gpui::Text::new("archive-subject".into(), subject.into())),
+        )
         .child(row().children(formats))
         .when_some(methods, |el, methods| el.child(row().children(methods)))
         .when_some(levels, |el, levels| el.child(row().children(levels)))

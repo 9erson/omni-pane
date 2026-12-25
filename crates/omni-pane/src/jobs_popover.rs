@@ -86,7 +86,7 @@ impl Workspace {
         }
         self.dismiss_overlay();
         self.ensure_visible(w, cx);
-        self.focus_current(w, cx);
+        self.focus_after_overlay(w, cx);
         cx.notify();
     }
 
@@ -784,6 +784,8 @@ pub(crate) fn render_overlay_jobs(
 
     let mut root = div()
         .id("jobs-popover")
+        .role(Role::Group)
+        .aria_label(overlay.title())
         .debug_selector(|| "jobs-popover".into())
         .track_focus(&popover.focus)
         .w(px(580.))

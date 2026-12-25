@@ -722,7 +722,10 @@ pub(crate) fn render_overlay_shortcuts(
     _w: &gpui::Window,
     cx: &mut gpui::Context<crate::Workspace>,
 ) -> gpui::AnyElement {
-    use gpui::prelude::{FluentBuilder as _, InteractiveElement as _, ParentElement as _};
+    use gpui::prelude::{
+        FluentBuilder as _, InteractiveElement as _, ParentElement as _,
+        StatefulInteractiveElement as _,
+    };
     use gpui::{IntoElement, KeyDownEvent, Styled, div, px};
     use gpui_component::{ActiveTheme, input::Input};
 
@@ -740,7 +743,7 @@ pub(crate) fn render_overlay_shortcuts(
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             if event.keystroke.key == "escape" {
                 this.dismiss_overlay();
-                this.focus_current(w, cx);
+                this.focus_after_overlay(w, cx);
                 cx.stop_propagation();
             }
         }))
@@ -750,7 +753,12 @@ pub(crate) fn render_overlay_shortcuts(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("No matching shortcuts"),
+                    .child("No matching shortcuts")
+                    .child(crate::ui::said(
+                        "shortcuts-none",
+                        "No matching shortcuts",
+                        false,
+                    )),
             )
         })
         .children(visible.into_iter().map(|section| {
@@ -759,14 +767,19 @@ pub(crate) fn render_overlay_shortcuts(
                 .flex_col()
                 .gap_1()
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().muted_foreground)
-                        .child(section.category.label()),
+                    crate::settings_panel::heading(
+                        section.category.label(),
+                        section.category.label(),
+                    )
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground),
                 )
-                .children(section.entries.into_iter().map(|entry| {
+                .children(section.entries.into_iter().enumerate().map(|(i, entry)| {
                     div()
+                        .id((section.category.label(), i))
+                        .role(gpui::Role::Label)
+                        .aria_value(format!("{}, {}", entry.action, entry.shortcut))
                         .flex()
                         .items_center()
                         .justify_between()

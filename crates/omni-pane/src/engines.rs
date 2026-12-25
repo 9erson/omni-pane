@@ -157,15 +157,16 @@ pub(crate) fn render_section(query: &str, cx: &mut Context<Workspace>) -> Option
         .items_center()
         .justify_between()
         .child(
-            div()
+            crate::settings_panel::heading("settings-engines", "Local Engines")
                 .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Local Engines"),
+                .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
             div()
                 .id("settings-engines-rescan")
                 .debug_selector(|| "settings-engines-rescan".into())
+                .role(gpui::Role::Button)
+                .aria_label(if scanning { "Scanning…" } else { "Re-scan" })
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(5.))
@@ -184,6 +185,9 @@ pub(crate) fn render_section(query: &str, cx: &mut Context<Workspace>) -> Option
             None => (false, "Checking…".into()),
         };
         div()
+            .id(id.name())
+            .role(gpui::Role::Label)
+            .aria_value(format!("{}, {text}. {}", id.name(), id.unlocks()))
             .flex()
             .justify_between()
             .gap_4()

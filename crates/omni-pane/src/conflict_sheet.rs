@@ -125,7 +125,7 @@ impl Workspace {
         }
         self.dismiss_overlay();
         self.report_toast("Extraction cancelled · nothing was written", cx);
-        self.focus_current(w, cx);
+        self.focus_after_overlay(w, cx);
         cx.notify();
     }
 
@@ -177,8 +177,10 @@ impl Workspace {
         guard: OperationGuard,
         collisions: Vec<String>,
         password: Option<String>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        w.focus(&self.overlay_focus, cx);
         self.set_overlay(Overlay::Conflict(ConflictSheet {
             view,
             archive,
@@ -225,12 +227,19 @@ pub(crate) fn render_overlay_conflict(
                 cx.stop_propagation();
             }
         }))
-        .child(format!(
-            "{collisions} name{} in the archive already exist{} in {destination}",
-            if collisions == 1 { "" } else { "s" },
-            if collisions == 1 { "s" } else { "" },
+        .child(gpui::Text::new(
+            "conflict-message".into(),
+            format!(
+                "{collisions} name{} in the archive already exist{} in {destination}",
+                if collisions == 1 { "" } else { "s" },
+                if collisions == 1 { "s" } else { "" },
+            )
+            .into(),
         ))
-        .child("Choose per file, apply one answer to all, or skip everything.")
+        .child(gpui::Text::new(
+            "conflict-help".into(),
+            "Choose per file, apply one answer to all, or skip everything.".into(),
+        ))
         .children(sheet.collisions.iter().enumerate().map(|(index, name)| {
             let name = name.clone();
             let replace = sheet.decisions.per_entry.get(&name).copied() == Some(true);
@@ -238,10 +247,17 @@ pub(crate) fn render_overlay_conflict(
             gpui::div()
                 .flex()
                 .gap_2()
-                .child(name.escape_debug().to_string())
+                .child(gpui::Text::new(
+                    ("conflict-name", index).into(),
+                    name.escape_debug().to_string().into(),
+                ))
                 .child(
                     gpui::div()
                         .id(("conflict-replace", index))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("Replace {}", for_replace.escape_debug()))
+                        .aria_description("Overwrites the existing file")
+                        .aria_toggled(crate::ui::toggled(replace))
                         .child(choice("Replace", replace))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.conflict_row_clicked(&for_replace, true, w, cx);
@@ -250,6 +266,10 @@ pub(crate) fn render_overlay_conflict(
                 .child(
                     gpui::div()
                         .id(("conflict-skip", index))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("Skip {}", name.escape_debug()))
+                        .aria_description("Keeps the existing file, the default")
+                        .aria_toggled(crate::ui::toggled(!replace))
                         .child(choice("Skip", !replace))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.conflict_row_clicked(&name, false, w, cx);
@@ -259,6 +279,9 @@ pub(crate) fn render_overlay_conflict(
         .child(
             gpui::div()
                 .id("conflict-apply-all")
+                .role(gpui::Role::CheckBox)
+                .aria_label("Apply to all collisions")
+                .aria_toggled(crate::ui::toggled(sheet.apply_to_all))
                 .child(format!(
                     "Apply to all collisions: {}",
                     if sheet.apply_to_all { "On" } else { "Off" }
@@ -274,6 +297,8 @@ pub(crate) fn render_overlay_conflict(
                 .child(
                     gpui::div()
                         .id("conflict-cancel")
+                        .role(gpui::Role::Button)
+                        .aria_label("Cancel")
                         .child("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.conflict_cancelled(w, cx);
@@ -282,6 +307,8 @@ pub(crate) fn render_overlay_conflict(
                 .child(
                     gpui::div()
                         .id("conflict-skip-all")
+                        .role(gpui::Role::Button)
+                        .aria_label("Skip All")
                         .child("Skip All")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.conflict_replace_all_clicked(false, w, cx);
@@ -290,6 +317,9 @@ pub(crate) fn render_overlay_conflict(
                 .child(
                     gpui::div()
                         .id("conflict-replace-all")
+                        .role(gpui::Role::Button)
+                        .aria_label("Replace All")
+                        .aria_description("Destructive: overwrites every existing file")
                         .child("Replace All")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.conflict_replace_all_clicked(true, w, cx);
@@ -298,6 +328,9 @@ pub(crate) fn render_overlay_conflict(
                 .child(
                     gpui::div()
                         .id("conflict-extract")
+                        .role(gpui::Role::Button)
+                        .aria_label("Extract")
+                        .aria_description("Default action")
                         .bg(cx.theme().border)
                         .child("Extract")
                         .on_click(cx.listener(|this, _, w, cx| {

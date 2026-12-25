@@ -379,6 +379,9 @@ pub(crate) fn render_appearance_section(
             let selected = settings.appearance == mode;
             div()
                 .id(("appearance-mode", idx))
+                .role(gpui::Role::RadioButton)
+                .aria_label(label)
+                .aria_toggled(crate::ui::toggled(selected))
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(5.))
@@ -393,11 +396,13 @@ pub(crate) fn render_appearance_section(
                     el.hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
                 })
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let mut next = this.settings().clone();
-                    next.appearance = mode;
-                    this.update_preferences(next, cx);
-                }))
+                .map(|el| {
+                    crate::ui::pressable(el, cx, move |this, _, cx| {
+                        let mut next = this.settings().clone();
+                        next.appearance = mode;
+                        this.update_preferences(next, cx);
+                    })
+                })
         }));
 
     let show_light = matches!(settings.appearance, Appearance::System | Appearance::Light);
@@ -414,10 +419,9 @@ pub(crate) fn render_appearance_section(
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
+                        heading("settings-appearance", "Appearance")
                             .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Appearance"),
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(segmented),
             )
@@ -470,7 +474,11 @@ fn render_theme_row<T: Copy + 'static>(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(title))
+                .child(
+                    heading(title, title)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM),
+                )
                 .when(active, |el| {
                     el.child(
                         div()
@@ -496,6 +504,9 @@ fn render_theme_row<T: Copy + 'static>(
 
                     div()
                         .id((row_id, index))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("{title}: {name}"))
+                        .aria_toggled(crate::ui::toggled(selected))
                         .flex_1()
                         .p(px(4.))
                         .rounded_md()
@@ -550,11 +561,13 @@ fn render_theme_row<T: Copy + 'static>(
                                 }),
                         )
                         .child(div().text_xs().child(name))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut next = this.settings().clone();
-                            apply_theme(&mut next, theme);
-                            this.update_preferences(next, cx);
-                        }))
+                        .map(|el| {
+                            crate::ui::pressable(el, cx, move |this, _, cx| {
+                                let mut next = this.settings().clone();
+                                apply_theme(&mut next, theme);
+                                this.update_preferences(next, cx);
+                            })
+                        })
                 })),
         )
         .into_any_element()
@@ -611,6 +624,9 @@ pub(crate) fn render_logging_section(
                     let selected = settings.log_level == level;
                     div()
                         .id(("log-level", idx))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("Log level: {label}"))
+                        .aria_toggled(crate::ui::toggled(selected))
                         .px(px(10.))
                         .py(px(4.))
                         .rounded(px(5.))
@@ -625,11 +641,13 @@ pub(crate) fn render_logging_section(
                             el.hover(|s| s.bg(cx.theme().muted.opacity(0.5)))
                         })
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut next = this.settings().clone();
-                            next.log_level = level;
-                            this.update_preferences(next, cx);
-                        }))
+                        .map(|el| {
+                            crate::ui::pressable(el, cx, move |this, _, cx| {
+                                let mut next = this.settings().clone();
+                                next.log_level = level;
+                                this.update_preferences(next, cx);
+                            })
+                        })
                 }),
         );
 
@@ -640,10 +658,9 @@ pub(crate) fn render_logging_section(
             .justify_between()
             .gap_2()
             .child(
-                div()
+                heading("settings-log-level", "Log level")
                     .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Log level"),
+                    .font_weight(FontWeight::SEMIBOLD),
             )
             .child(segmented)
             .into_any_element(),
@@ -651,6 +668,19 @@ pub(crate) fn render_logging_section(
 }
 
 use crate::Workspace;
+use gpui_base::A11yDisabledExt as _;
+
+/// A Settings group's heading, drawn as its caller styles it.
+pub(crate) fn heading(
+    id: impl Into<gpui::ElementId>,
+    text: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .role(gpui::Role::Heading)
+        .aria_label(text)
+        .child(text)
+}
 
 /// The Settings Show-hidden-files row's element id and label text, shared
 /// with the tests so the rendered wiring stays pinned without a UI pass.
@@ -699,7 +729,7 @@ pub(crate) fn render_overlay_settings(
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
             if event.keystroke.key == "escape" {
                 this.dismiss_overlay();
-                this.focus_current(w, cx);
+                this.focus_after_overlay(w, cx);
                 cx.stop_propagation();
             }
         }))
@@ -713,42 +743,57 @@ pub(crate) fn render_overlay_settings(
             el.child(
                 div()
                     .id("settings-wrap")
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Wrap")
+                    .aria_toggled(crate::ui::toggled(settings.wrap))
                     .child(format!(
                         "Wrap: {}",
                         if settings.wrap { "On" } else { "Off" }
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.wrap = !settings.wrap;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.wrap = !settings.wrap;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         .when("line numbers".contains(&query), |el| {
             el.child(
                 div()
                     .id("settings-lines")
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Line numbers")
+                    .aria_toggled(crate::ui::toggled(settings.line_numbers))
                     .child(format!(
                         "Line numbers: {}",
                         if settings.line_numbers { "On" } else { "Off" }
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.line_numbers = !settings.line_numbers;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.line_numbers = !settings.line_numbers;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         .when("show hidden files".contains(&query), |el| {
             el.child(
                 div()
                     .id(SETTINGS_HIDDEN_FILES_ROW_ID)
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Show hidden files")
+                    .aria_toggled(crate::ui::toggled(settings.show_hidden_files))
                     .child(hidden_files_row_label(settings.show_hidden_files))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.show_hidden_files = !settings.show_hidden_files;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.show_hidden_files = !settings.show_hidden_files;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         .when("3d camera view".contains(&query), |el| {
@@ -765,12 +810,17 @@ pub(crate) fn render_overlay_settings(
             el.child(
                 div()
                     .id("settings-3d-camera")
+                    .role(gpui::Role::Button)
+                    .aria_label("3D starting view")
+                    .aria_value(label)
                     .child(format!("3D starting view · {label}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.model3d.camera = next;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.camera = next;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         .when(
@@ -790,12 +840,17 @@ pub(crate) fn render_overlay_settings(
                 el.child(
                     div()
                         .id("settings-3d-renderer")
+                        .role(gpui::Role::Button)
+                        .aria_label("3D default renderer")
+                        .aria_value(current.label())
                         .child(format!("3D default renderer · {}", current.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.model3d.set_renderer(next);
-                            this.update_preferences(settings, cx);
-                        })),
+                        .map(|el| {
+                            crate::ui::pressable(el, cx, move |this, _, cx| {
+                                let mut settings = this.settings().clone();
+                                settings.model3d.set_renderer(next);
+                                this.update_preferences(settings, cx);
+                            })
+                        }),
                 )
             },
         )
@@ -808,12 +863,17 @@ pub(crate) fn render_overlay_settings(
             el.child(
                 div()
                     .id("settings-3d-sides")
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("3D render double-sided by default")
+                    .aria_toggled(crate::ui::toggled(settings.model3d.double_sided))
                     .child(format!("3D render double-sided by default · {label}"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.model3d.double_sided = !settings.model3d.double_sided;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.double_sided = !settings.model3d.double_sided;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         // Viewer Canvas Background (#462): the neutral tone behind images
@@ -824,12 +884,17 @@ pub(crate) fn render_overlay_settings(
             el.child(
                 div()
                     .id("settings-canvas-background")
+                    .role(gpui::Role::Button)
+                    .aria_label("Viewer canvas background")
+                    .aria_value(current.label())
                     .child(format!("Viewer canvas background · {}", current.label()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.canvas_background = next;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.canvas_background = next;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         // 100% Scale Definition (#462): what Actual Size means.
@@ -841,12 +906,17 @@ pub(crate) fn render_overlay_settings(
                 el.child(
                     div()
                         .id("settings-actual-size")
+                        .role(gpui::Role::Button)
+                        .aria_label("100% scale definition")
+                        .aria_value(current.label())
                         .child(format!("100% scale definition · {}", current.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.actual_size = next;
-                            this.update_preferences(settings, cx);
-                        })),
+                        .map(|el| {
+                            crate::ui::pressable(el, cx, move |this, _, cx| {
+                                let mut settings = this.settings().clone();
+                                settings.actual_size = next;
+                                this.update_preferences(settings, cx);
+                            })
+                        }),
                 )
             },
         )
@@ -861,10 +931,11 @@ pub(crate) fn render_overlay_settings(
                     .gap_2()
                     .child("PDF annotation author")
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(pdf_author).small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(pdf_author)
+                                .small()
+                                .aria_label("PDF annotation author"),
+                        ),
                     ),
             )
         })
@@ -874,12 +945,17 @@ pub(crate) fn render_overlay_settings(
             el.child(
                 div()
                     .id(SETTINGS_PDF_AUTOFILL_ROW_ID)
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("PDF form AutoFill from local Contacts")
+                    .aria_toggled(crate::ui::toggled(settings.pdf_contacts_autofill))
                     .child(pdf_autofill_row_label(settings.pdf_contacts_autofill))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let mut settings = this.settings().clone();
-                        settings.pdf_contacts_autofill = !settings.pdf_contacts_autofill;
-                        this.update_preferences(settings, cx);
-                    })),
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.pdf_contacts_autofill = !settings.pdf_contacts_autofill;
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
             )
         })
         .when("font size".contains(&query), |el| {
@@ -890,12 +966,16 @@ pub(crate) fn render_overlay_settings(
                     .child(
                         div()
                             .id("font-smaller")
+                            .role(gpui::Role::Button)
+                            .aria_label("Decrease Font Size")
                             .child("−")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut settings = this.settings().clone();
-                                settings.font_size = settings.zoomed_font_size(-1);
-                                this.update_preferences(settings, cx);
-                            }))
+                            .map(|el| {
+                                crate::ui::pressable(el, cx, move |this, _, cx| {
+                                    let mut settings = this.settings().clone();
+                                    settings.font_size = settings.zoomed_font_size(-1);
+                                    this.update_preferences(settings, cx);
+                                })
+                            })
                             .tooltip(|window, cx| {
                                 // #303: concise labels in the shared tooltip format;
                                 // these steppers have no command surface, so no
@@ -907,16 +987,23 @@ pub(crate) fn render_overlay_settings(
                                 .build(window, cx)
                             }),
                     )
-                    .child(format!("Font size: {}", settings.font_size))
+                    .child(gpui::Text::new(
+                        "settings-font-size".into(),
+                        format!("Font size: {}", settings.font_size).into(),
+                    ))
                     .child(
                         div()
                             .id("font-larger")
+                            .role(gpui::Role::Button)
+                            .aria_label("Increase Font Size")
                             .child("+")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut settings = this.settings().clone();
-                                settings.font_size = settings.zoomed_font_size(1);
-                                this.update_preferences(settings, cx);
-                            }))
+                            .map(|el| {
+                                crate::ui::pressable(el, cx, move |this, _, cx| {
+                                    let mut settings = this.settings().clone();
+                                    settings.font_size = settings.zoomed_font_size(1);
+                                    this.update_preferences(settings, cx);
+                                })
+                            })
                             .tooltip(|window, cx| {
                                 Tooltip::new(crate::tooltip::format_tooltip(
                                     "Increase Font Size",
@@ -929,7 +1016,7 @@ pub(crate) fn render_overlay_settings(
         })
         .children(crate::engines::render_section(&query, cx))
         .children(crate::presets_ui::render_section(this, &query, cx))
-        .child("Shortcuts")
+        .child(heading("settings-shortcuts", "Shortcuts"))
         .children(
             crate::command_registry::rebindable_shortcuts()
                 .iter()
@@ -942,31 +1029,49 @@ pub(crate) fn render_overlay_settings(
                     }
                     let value = input.read(cx).value().to_string();
                     let valid = crate::commands::valid_shortcut(&value);
+                    let action = if valid {
+                        "Apply"
+                    } else if value.is_empty() {
+                        "Use default"
+                    } else {
+                        "Invalid shortcut"
+                    };
+                    let invalid = !valid && !value.is_empty();
                     Some(
                         div()
                             .id(("apply-shortcut", index))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{action} for {name}"))
                             .flex()
                             .gap_2()
                             .child(name.clone())
-                            .child(Input::new(input))
-                            .child(if valid {
-                                "Apply"
-                            } else if value.is_empty() {
-                                "Use default"
+                            .child(Input::new(input).aria_label(if invalid {
+                                format!("{name}, {action}")
                             } else {
-                                "Invalid shortcut"
+                                name.clone()
+                            }))
+                            .child(action)
+                            .when(invalid, |el| {
+                                el.child(crate::ui::said(
+                                    ("shortcut-error", index),
+                                    format!("Invalid shortcut for {name}"),
+                                    true,
+                                ))
                             })
                             .when(valid || value.is_empty(), |el| {
-                                el.on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut settings = this.settings().clone();
-                                    if value.is_empty() {
-                                        settings.shortcuts.remove(&name);
-                                    } else {
-                                        settings.shortcuts.insert(name.clone(), value.clone());
-                                    }
-                                    this.update_preferences(settings, cx);
-                                }))
-                            }),
+                                el.map(|el| {
+                                    crate::ui::pressable(el, cx, move |this, _, cx| {
+                                        let mut settings = this.settings().clone();
+                                        if value.is_empty() {
+                                            settings.shortcuts.remove(&name);
+                                        } else {
+                                            settings.shortcuts.insert(name.clone(), value.clone());
+                                        }
+                                        this.update_preferences(settings, cx);
+                                    })
+                                })
+                            })
+                            .a11y_disabled(invalid),
                     )
                 }),
         )

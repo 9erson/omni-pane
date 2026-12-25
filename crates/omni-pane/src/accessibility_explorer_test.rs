@@ -260,3 +260,13 @@ fn path_bar_rename_and_creation_controls_are_named(cx: &mut TestAppContext) {
     });
     tree.node(Role::TextInput, "Rename");
 }
+
+#[gpui::test]
+fn the_add_folder_dialog_is_titled_and_takes_focus(cx: &mut TestAppContext) {
+    let explorer = explorer(&["a.txt"], false, cx);
+    AccessibilityTree::connect(explorer.window, cx);
+    let tree = explorer.update(cx, |files, w, cx| files.open_add_dialog(w, cx));
+    let dialog = tree.within(Role::Dialog, "Add folder");
+    assert!(tree.node(Role::Dialog, "Add folder").contains_focus());
+    dialog.assert_actionable_nodes_are_named();
+}

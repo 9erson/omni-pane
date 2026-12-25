@@ -470,7 +470,7 @@ impl Workspace {
     pub(crate) fn close_metadata_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -588,8 +588,8 @@ pub(crate) fn render_overlay_metadata(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(150.)).child(label))
-                .child(div().flex_1().child(Input::new(input)))
+                .child(div().w(px(150.)).child(label.clone()))
+                .child(div().flex_1().child(Input::new(input).aria_label(label)))
                 .when(row.value == Shared::Mixed, |el| {
                     el.child(
                         crate::ui::labeled_button(
@@ -656,6 +656,9 @@ pub(crate) fn render_overlay_metadata(
         .flex_col()
         .gap_2()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .track_focus(&sheet.focus)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             if event.keystroke.key == "escape" {
@@ -663,7 +666,11 @@ pub(crate) fn render_overlay_metadata(
                 cx.stop_propagation();
             }
         }))
-        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(gpui::Text::new("metadata-title".into(), title.into())),
+        )
         .children(rows)
         .child(div().flex().gap_2().children(strips))
         .when_some(note, |el, note| el.child(note))
@@ -673,10 +680,14 @@ pub(crate) fn render_overlay_metadata(
                 .into_iter()
                 .map(|warning| div().text_color(cx.theme().warning).child(warning)),
         )
-        .child(div().text_color(cx.theme().muted_foreground).child(format!(
-            "{}. Save replaces the file; Save Copy keeps it.",
-            fidelity
-        )))
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(gpui::Text::new(
+                    "metadata-fidelity".into(),
+                    format!("{fidelity}. Save replaces the file; Save Copy keeps it.").into(),
+                )),
+        )
         .when(!sheet.engines.is_empty(), |el| {
             el.child(
                 div()
@@ -692,7 +703,10 @@ pub(crate) fn render_overlay_metadata(
                     .child("A PDF here is digitally signed. Saving invalidates the signature."),
             )
         })
-        .when_some(sheet.status.clone(), |el, status| el.child(status))
+        .when_some(sheet.status.clone(), |el, status| {
+            el.child(status.clone())
+                .child(crate::ui::said("metadata-status", status, true))
+        })
         .child(
             div()
                 .flex()

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, App, Context, Entity, Focusable, FontWeight, Window, div, prelude::*, px};
+use gpui_base::A11yDisabledExt as _;
 use gpui_component::{
     ActiveTheme, Disableable as _, Sizable,
     button::ButtonVariants as _,
@@ -1723,7 +1724,7 @@ impl Workspace {
         }
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -2243,6 +2244,9 @@ pub(crate) fn render_overlay_convert(
                     cx.theme().background
                 })
                 .when(!available, |el| el.text_color(muted))
+                .role(gpui::Role::RadioButton)
+                .aria_label(target.label())
+                .aria_toggled(crate::ui::toggled(is_selected))
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, w, cx| {
                     if event.keystroke.key == "space" {
                         this.convert_select_target(target, w, cx);
@@ -2253,6 +2257,7 @@ pub(crate) fn render_overlay_convert(
                     this.convert_select_target(target, w, cx);
                 }))
                 .child(target.label())
+                .a11y_disabled(!available)
         })
         .collect();
 
@@ -2267,6 +2272,8 @@ pub(crate) fn render_overlay_convert(
         div()
             .id("convert-engine-badge")
             .debug_selector(|| "convert-engine-badge".into())
+            .role(gpui::Role::Label)
+            .aria_value(text.clone())
             .px_2()
             .py(px(2.))
             .rounded(px(4.))
@@ -2290,6 +2297,9 @@ pub(crate) fn render_overlay_convert(
                 let is_selected = !automatic && current == Some(engine);
                 div()
                     .id(("convert-engine", index))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(format!("Engine: {}", engine.badge_label()))
+                    .aria_toggled(crate::ui::toggled(is_selected))
                     .track_focus(
                         &focus
                             .clone()
@@ -2371,6 +2381,9 @@ pub(crate) fn render_overlay_convert(
         .flex_col()
         .gap_3()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .when_some(batch, |el, batch| el.track_focus(&batch.focus))
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {
@@ -2406,21 +2419,29 @@ pub(crate) fn render_overlay_convert(
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(if batch.is_some() {
-                            sheet.source.display_name.clone()
-                        } else {
-                            format!(
-                                "{} · {}",
-                                sheet.source.display_name,
-                                sheet.source.info.format.label()
-                            )
-                        }),
+                        .child(gpui::Text::new(
+                            "convert-source".into(),
+                            if batch.is_some() {
+                                sheet.source.display_name.clone().into()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    sheet.source.display_name,
+                                    sheet.source.info.format.label()
+                                )
+                                .into()
+                            },
+                        )),
                 )
                 .children(engine_badge),
         )
         .when(choosing_target, |el| {
-            el.child(Input::new(&sheet.filter).tab_index(1))
-                .child(div().flex().flex_wrap().gap_1().children(target_chips))
+            el.child(
+                Input::new(&sheet.filter)
+                    .tab_index(1)
+                    .aria_label("Filter formats"),
+            )
+            .child(div().flex().flex_wrap().gap_1().children(target_chips))
         })
         .children(engine_row)
         .when_some(selected, |el, opt| {
@@ -2428,7 +2449,10 @@ pub(crate) fn render_overlay_convert(
                 div()
                     .text_size(px(12.))
                     .text_color(muted)
-                    .child(opt.summary),
+                    .child(gpui::Text::new(
+                        "convert-summary".into(),
+                        opt.summary.into(),
+                    )),
             )
         })
         .when(sheet.stills.is_empty(), |el| {
@@ -2461,7 +2485,7 @@ pub(crate) fn render_overlay_convert(
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().secondary)
-                    .children(notes.into_iter().map(|note| {
+                    .children(notes.into_iter().enumerate().map(|(i, note)| {
                         let color = if note.severity == FidelitySeverity::Warning {
                             cx.theme().warning
                         } else {
@@ -2470,7 +2494,10 @@ pub(crate) fn render_overlay_convert(
                         div()
                             .text_size(px(11.))
                             .text_color(color)
-                            .child(format!("{}: {}", note.title, note.detail))
+                            .child(gpui::Text::new(
+                                ("convert-note", i).into(),
+                                format!("{}: {}", note.title, note.detail).into(),
+                            ))
                     })),
             )
         })
@@ -2485,7 +2512,14 @@ pub(crate) fn render_overlay_convert(
                     .justify_between()
                     .text_size(px(12.))
                     .child(div().text_color(muted).child("Output"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(name)),
+                    .child(
+                        div()
+                            .id("convert-output-name")
+                            .role(gpui::Role::Label)
+                            .aria_value(format!("Output: {name}"))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(name),
+                    ),
             )
         })
         .child(
@@ -2626,6 +2660,11 @@ fn render_option_field(
     let value = sheet.values.get(key);
     let inputs = sheet.field_inputs.get(key);
 
+    // A rejected value is part of its field's name.
+    let named = match &error {
+        Some(message) => format!("{}, {message}", field.label),
+        None => field.label.to_string(),
+    };
     let control: AnyElement = match field.kind {
         OptionKind::Bool { default } => {
             let checked = value.and_then(OptionValue::as_bool).unwrap_or(default);
@@ -2649,6 +2688,9 @@ fn render_option_field(
                         .id(gpui::SharedString::from(format!(
                             "convert-choice-{key}-{idx}"
                         )))
+                        .role(gpui::Role::RadioButton)
+                        .aria_label(format!("{}: {label}", field.label))
+                        .aria_toggled(crate::ui::toggled(selected))
                         .px_2()
                         .py(px(2.))
                         .rounded(px(4.))
@@ -2703,6 +2745,7 @@ fn render_option_field(
                         .child(
                             div().flex_1().child(
                                 Input::new(&inputs.primary)
+                                    .aria_label(named.clone())
                                     .tab_index(base_tab_index)
                                     .xsmall(),
                             ),
@@ -2748,6 +2791,7 @@ fn render_option_field(
                         .child(
                             div().flex_1().child(
                                 Input::new(&inputs.primary)
+                                    .aria_label(named.clone())
                                     .tab_index(base_tab_index)
                                     .xsmall(),
                             ),
@@ -2774,6 +2818,7 @@ fn render_option_field(
                         .child(
                             div().flex_1().child(
                                 Input::new(&inputs.primary)
+                                    .aria_label(named.clone())
                                     .tab_index(base_tab_index)
                                     .xsmall(),
                             ),
@@ -2815,15 +2860,19 @@ fn render_option_field(
                         .child(
                             div().flex_1().child(
                                 Input::new(&inputs.primary)
+                                    .aria_label(named.clone())
                                     .tab_index(base_tab_index)
                                     .xsmall(),
                             ),
                         )
                         .when_some(inputs.secondary.as_ref(), |el, sec| {
                             el.child(div().text_color(muted).child("–")).child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(sec).tab_index(base_tab_index + 1).xsmall()),
+                                div().flex_1().child(
+                                    Input::new(sec)
+                                        .aria_label(format!("{named}, second value"))
+                                        .tab_index(base_tab_index + 1)
+                                        .xsmall(),
+                                ),
                             )
                         }),
                 )
@@ -2837,7 +2886,12 @@ fn render_option_field(
         .gap(px(2.))
         .child(control)
         .when_some(error, |el, message| {
-            el.child(
+            el.child(crate::ui::said(
+                gpui::SharedString::from(format!("convert-error-said-{key}")),
+                message.clone(),
+                true,
+            ))
+            .child(
                 div()
                     .debug_selector(move || format!("convert-error-{key}"))
                     .text_size(px(11.))

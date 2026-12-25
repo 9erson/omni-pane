@@ -401,6 +401,8 @@ impl Workspace {
             focus: cx.focus_handle(),
             zen: Default::default(),
             overlay: None,
+            overlay_focus: cx.focus_handle(),
+            focus_before_overlay: None,
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             previews: HashMap::new(),
@@ -1156,6 +1158,17 @@ impl Workspace {
         self.pane_menu_popover = None;
         while self.open_popovers.has_open() {
             self.open_popovers.close();
+        }
+    }
+
+    /// Focus after the user backs out of an overlay. A screen reader is
+    /// returned to where it was; otherwise the current tab takes focus.
+    pub(super) fn focus_after_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        match self.focus_before_overlay.take() {
+            Some((focus, tab)) if w.is_a11y_active() && tab == self.state.current() => {
+                w.focus(&focus, cx)
+            }
+            _ => self.focus_current(w, cx),
         }
     }
 
