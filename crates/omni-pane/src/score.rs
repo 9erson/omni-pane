@@ -70,6 +70,13 @@ pub(crate) struct Engraved {
     page_size: (f64, f64),
 }
 
+impl Engraved {
+    /// The pages alone, for an export.
+    pub(crate) fn into_engraver(self) -> Result<Engraver, String> {
+        self.engraver
+    }
+}
+
 /// Read and engrave MusicXML text. Blocks for as long as the engraver takes,
 /// or until `stop`.
 pub(crate) fn engrave_source(source: &str, stop: &Stop) -> Engraved {
@@ -495,6 +502,8 @@ impl ScoreView {
         ViewerMenuBuilder::registry(|command| match command {
             Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => source,
             Command::ExtractScore => packed,
+            Command::ExportScorePdf | Command::ExportScoreMidi => source || packed,
+            Command::ExportScoreMxl => source,
             Command::Viewer(ViewerCommand::Score(ScoreCommand::ToggleProblems)) => problems,
             Command::Viewer(ViewerCommand::Score(
                 ScoreCommand::NextPage | ScoreCommand::PreviousPage | ScoreCommand::GoToPage,

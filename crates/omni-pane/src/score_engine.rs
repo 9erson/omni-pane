@@ -117,13 +117,23 @@ enum Request {
     Page(usize),
     /// What sounds when.
     Performance,
+    /// The whole score as a Standard MIDI File.
+    Midi,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
-    Loaded { pages: usize, log: String },
+    Loaded {
+        pages: usize,
+        log: String,
+    },
     Svg(String),
-    Performance { timemap: String, midi: String },
+    Performance {
+        timemap: String,
+        midi: String,
+    },
+    /// Base64, as the engine gives it.
+    Midi(String),
     Failed(String),
 }
 
@@ -203,7 +213,7 @@ fn engrave_until(
             warnings: lines(&log),
         }),
         Reply::Failed(error) => Err(error),
-        Reply::Svg(_) | Reply::Performance { .. } => Err(ENGINE_FAILED.into()),
+        Reply::Svg(_) | Reply::Performance { .. } | Reply::Midi(_) => Err(ENGINE_FAILED.into()),
     }
 }
 
@@ -234,7 +244,9 @@ impl Engraving {
         match worker.ask(&Request::Page(page))? {
             Reply::Svg(svg) => Ok(without_tooltips(svg)),
             Reply::Failed(error) => Err(error),
-            Reply::Loaded { .. } | Reply::Performance { .. } => Err(ENGINE_FAILED.into()),
+            Reply::Loaded { .. } | Reply::Performance { .. } | Reply::Midi(_) => {
+                Err(ENGINE_FAILED.into())
+            }
         }
     }
 
@@ -245,8 +257,24 @@ impl Engraving {
         match worker.ask(&Request::Performance)? {
             Reply::Performance { timemap, midi } => Ok((timemap, midi)),
             Reply::Failed(error) => Err(error),
-            Reply::Loaded { .. } | Reply::Svg(_) => Err(ENGINE_FAILED.into()),
+            Reply::Loaded { .. } | Reply::Svg(_) | Reply::Midi(_) => Err(ENGINE_FAILED.into()),
         }
+    }
+
+    /// The score as the bytes of a Standard MIDI File.
+    pub(crate) fn midi(&self) -> Result<Vec<u8>, String> {
+        use base64::Engine as _;
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let midi = match worker.ask(&Request::Midi)? {
+            Reply::Midi(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(|_| ENGINE_FAILED)?,
+            Reply::Failed(error) => return Err(error),
+            Reply::Loaded { .. } | Reply::Svg(_) | Reply::Performance { .. } => {
+                return Err(ENGINE_FAILED.into());
+            }
+        };
+        Ok(midi)
     }
 }
 
@@ -287,6 +315,11 @@ impl Engraver {
 
     pub(crate) fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// As [`Engraving::midi`].
+    pub(crate) fn midi(&self) -> Result<Vec<u8>, String> {
+        self.ask(Engraving::midi)
     }
 
     /// As [`Engraving::page_svg`]. An error is about this page: ask for it
@@ -547,6 +580,14 @@ fn answer(request: Request, toolkit: &mut Option<Toolkit>) -> Result<Reply, Stri
             let (timemap, midi) = toolkit.performance();
             Ok(Reply::Performance { timemap, midi })
         }
+        Request::Midi => {
+            let toolkit = toolkit.as_ref().ok_or(ENGINE_FAILED)?;
+            let midi = toolkit.midi();
+            if midi.is_empty() {
+                return Err("MIDI could not be made from this score".into());
+            }
+            Ok(Reply::Midi(midi))
+        }
     }
 }
 
@@ -563,6 +604,7 @@ struct Toolkit {
     render_to_svg: unsafe extern "C" fn(Handle, c_int, bool) -> *const c_char,
     render_to_timemap: unsafe extern "C" fn(Handle, *const c_char) -> *const c_char,
     render_to_midi_json: unsafe extern "C" fn(Handle) -> *const c_char,
+    render_to_midi: unsafe extern "C" fn(Handle) -> *const c_char,
     /// Keeps the functions above mapped.
     _library: libloading::Library,
 }
@@ -600,6 +642,7 @@ impl Toolkit {
                 render_to_svg: symbol!("vrvToolkit_renderToSVG"),
                 render_to_timemap: symbol!("vrvToolkit_renderToTimemap"),
                 render_to_midi_json: symbol!("vrvToolkit_renderToMIDIJson"),
+                render_to_midi: symbol!("vrvToolkit_renderToMIDI"),
                 _library: library,
             })
         }
@@ -626,6 +669,11 @@ impl Toolkit {
     fn page_count(&self) -> usize {
         // SAFETY: the handle is live.
         usize::try_from(unsafe { (self.get_page_count)(self.handle) }).unwrap_or(0)
+    }
+
+    fn midi(&self) -> String {
+        // SAFETY: as in `log`.
+        unsafe { copied((self.render_to_midi)(self.handle)) }
     }
 
     fn page_svg(&self, page: usize) -> String {

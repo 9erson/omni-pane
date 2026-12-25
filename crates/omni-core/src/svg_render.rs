@@ -143,6 +143,15 @@ pub fn text_to_pdf(text: &str) -> Result<Vec<u8>, String> {
     tree_to_pdf(text_tree(text)?)
 }
 
+/// One page from the score engraver as a one-page vector PDF. Its size is
+/// the engraver's doing, so the file size cap for SVG documents does not
+/// apply.
+pub fn engraved_page_to_pdf(svg: &str) -> Result<Vec<u8>, String> {
+    let tree = usvg::Tree::from_str(svg, &svg_usvg_options())
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    tree_to_pdf(tree)
+}
+
 fn tree_to_pdf(tree: usvg::Tree) -> Result<Vec<u8>, String> {
     let page = svg2pdf::PageOptions { dpi: 96.0 };
     svg2pdf::to_pdf(&tree, svg2pdf::ConversionOptions::default(), page)

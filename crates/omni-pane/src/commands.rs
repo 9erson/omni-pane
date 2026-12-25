@@ -360,6 +360,9 @@ pub(super) enum Command {
     ShowScoreSource(usize),
     /// Unpack the active `.mxl` beside itself.
     ExtractScore,
+    ExportScorePdf,
+    ExportScoreMidi,
+    ExportScoreMxl,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -2147,6 +2150,9 @@ impl Workspace {
             }
             Command::ShowScoreSource(line) => self.show_score_source(line, w, cx),
             Command::ExtractScore => self.extract_score(cx),
+            Command::ExportScorePdf | Command::ExportScoreMidi | Command::ExportScoreMxl => {
+                self.export_score(cmd, cx)
+            }
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),

@@ -30,6 +30,7 @@ unicode-segmentation = "1"
 serde_json.workspace = true
 toml.workspace = true
 url = "2"
+base64 = "0.22"
 zip = { version = "4.2", default-features = false, features = ["deflate"] }
 libc = "0.2"
 notify = "8"

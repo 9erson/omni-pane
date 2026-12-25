@@ -203,6 +203,8 @@ mod save_flow;
 mod score;
 #[cfg_attr(not(test), allow(dead_code))]
 mod score_engine;
+#[cfg(test)]
+mod score_export_test;
 mod score_source;
 #[cfg(test)]
 mod score_source_test;

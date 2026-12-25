@@ -1,4 +1,5 @@
-//! Editing a score's MusicXML beside its pages, and unpacking `.mxl` (#671).
+//! Editing a score's MusicXML beside its pages, unpacking `.mxl` (#671) and
+//! exporting (#670).
 //!
 //! A plain score opens as a Score tab that reads the file. Asking for its
 //! source turns the tab into an ordinary editor document, so saving, undo,
@@ -11,13 +12,18 @@ use crate::{
     commands::Command,
     live_preview::{Kind, Mode},
     score::{ScoreView, engrave_source},
-    score_engine::StopOnDrop,
+    score_engine::{Engraver, Stop, StopOnDrop},
     tab_capabilities::{Activity, TabCapabilities as _},
     tab_view::{TabView, command_callback},
 };
 use gpui::{App, AppContext as _, Context, Entity, Focusable, Task, Window};
 use gpui_component::input::Position;
-use omni_core::{Id, Resource, score};
+use omni_core::{
+    Id, Resource,
+    jobs::JobContext,
+    pdf_assembly::{Assembly, Source},
+    score,
+};
 use std::{path::Path, time::Duration};
 
 /// How long typing must pause before the pages follow.
@@ -35,6 +41,24 @@ pub(crate) struct ScoreGate {
     pub(crate) source: bool,
     /// Its MusicXML is inside a package.
     pub(crate) packed: bool,
+}
+
+/// The score laid out as its pages are on screen.
+fn engraver(musicxml: &str) -> Result<Engraver, String> {
+    engrave_source(musicxml, &Stop::default()).into_engraver()
+}
+
+/// Every page as vector PDF, in one document.
+fn score_pdf(job: &JobContext, musicxml: &str) -> Result<Vec<u8>, String> {
+    let engraver = engraver(musicxml)?;
+    let mut pdf = Assembly::default();
+    for page in 0..engraver.page_count() {
+        job.check()?;
+        let svg = engraver.page_svg(page)?;
+        let bytes = omni_core::svg_render::engraved_page_to_pdf(&svg)?;
+        pdf.append(&Source::load(&bytes)?, &[0], None)?;
+    }
+    pdf.finish()
 }
 
 impl Workspace {
@@ -300,6 +324,38 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Write the active score beside its file as PDF, MIDI or `.mxl`. A
+    /// document exports its text, saved or not.
+    pub(crate) fn export_score(&mut self, command: Command, cx: &mut Context<Self>) {
+        let tab = self.state.current();
+        let gate = self.score_gate(tab, cx);
+        let allowed = match command {
+            Command::ExportScoreMxl => gate.source,
+            _ => gate.source || gate.packed,
+        };
+        let Some(path) = self.path(tab).cloned().filter(|_| allowed) else {
+            return;
+        };
+        let draft = self.score_mode(tab).and_then(|_| {
+            let doc = self.previews.get(&tab)?.doc;
+            self.buffers.text(doc).map(str::to_owned)
+        });
+        let job = match command {
+            Command::ExportScorePdf => {
+                score::export_job(path, "pdf", "Export Score as PDF", draft, score_pdf)
+            }
+            Command::ExportScoreMidi => {
+                score::export_job(path, "mid", "Export Score as MIDI", draft, |_, text| {
+                    engraver(text)?.midi()
+                })
+            }
+            _ => score::export_job(path, "mxl", "Export Score as .mxl", draft, |_, text| {
+                score::mxl_package(text)
+            }),
+        };
+        self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
     }
 
     /// Write the active package's score as a `.musicxml` file beside it.

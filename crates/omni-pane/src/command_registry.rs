@@ -130,6 +130,8 @@ pub(crate) enum CommandScope {
     ScoreSource,
     /// A score inside an `.mxl` package.
     PackedScore,
+    /// Any score that was read: plain or packed.
+    Score,
     /// Explorer commands gated on explorer visibility and a current selection.
     ExplorerSelection,
     /// Creation and Paste verbs (#494): a Files surface is present (visible
@@ -2866,6 +2868,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         Command::ExtractScore,
         CommandScope::PackedScore,
     ),
+    export(
+        "Export Score as PDF",
+        Command::ExportScorePdf,
+        CommandScope::Score,
+    ),
+    export(
+        "Export Score as MIDI",
+        Command::ExportScoreMidi,
+        CommandScope::Score,
+    ),
+    export(
+        "Export Score as .mxl",
+        Command::ExportScoreMxl,
+        CommandScope::ScoreSource,
+    ),
     spec(
         "Run Python Script",
         Command::RunPythonScript,
@@ -4533,6 +4550,7 @@ pub(crate) fn scope_applies(
         },
         CommandScope::ScoreSource => files.score.source,
         CommandScope::PackedScore => files.score.packed,
+        CommandScope::Score => files.score.source || files.score.packed,
         CommandScope::Viewer(kind) => {
             viewer.is_some_and(|(owner, _)| owner == kind)
                 || kind == ViewerKind::Score && files.score.hosted

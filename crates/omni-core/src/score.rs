@@ -8,6 +8,7 @@
 //! [`Performance`] is the score in time, and [`Sequencer`] plays it: it says
 //! which sounds fall in each stretch of audio, without making any (#669).
 
+mod export;
 mod file;
 mod pages;
 mod performance;
@@ -16,6 +17,7 @@ mod sequencer;
 #[cfg(test)]
 mod tests;
 
+pub use export::{export_job, mxl_package};
 pub use file::{
     MAX_SOURCE_BYTES, ScoreFormat, detect, extract_job, has_source_name, is_source, source_of,
 };
