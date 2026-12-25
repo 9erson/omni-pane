@@ -141,7 +141,7 @@ impl Workspace {
         }
         self.preset_manager.reported_error = error.clone();
         if let Some(error) = error {
-            self.report_toast(
+            self.report_failure(
                 format!("presets.toml was ignored; built-in presets still work. {error}"),
                 cx,
             );
@@ -200,7 +200,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = edit(&presets_file()) {
-            self.report_toast(format!("{error:#}"), cx);
+            self.report_failure(format!("{error:#}"), cx);
         }
         reload(cx);
         cx.notify();
@@ -263,7 +263,7 @@ impl Workspace {
     pub(crate) fn open_presets_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = presets_file();
         if let Err(error) = presets::ensure_file(&path) {
-            self.report_toast(format!("Cannot create presets.toml: {error:#}"), cx);
+            self.report_failure(format!("Cannot create presets.toml: {error:#}"), cx);
             return;
         }
         self.dismiss_overlay();

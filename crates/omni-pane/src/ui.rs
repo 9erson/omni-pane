@@ -14,6 +14,8 @@ use gpui::{
     KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Window, WindowControlArea,
     canvas, div, ease_out_quint, px, relative, svg,
 };
+use gpui_base::A11yDisabledExt as _;
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -56,6 +58,20 @@ pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSVi
         },
         _ => None,
     }
+}
+
+/// Text for assistive technology to announce when it appears or changes,
+/// where the screen already shows it another way.
+pub(crate) fn said(
+    id: impl Into<gpui::ElementId>,
+    text: impl Into<SharedString>,
+    urgent: bool,
+) -> LiveRegion {
+    let region = LiveRegion::new(id, text)
+        .absolute()
+        .size_0()
+        .overflow_hidden();
+    if urgent { region.assertive() } else { region }
 }
 
 /// A press from assistive technology, run on the workspace as a click is.
@@ -858,6 +874,8 @@ impl Workspace {
                     let run = crate::tab_view::command_callback(cx.weak_entity(), pane.active);
                     div()
                         .id(("footer-action", pane.id))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
                         .debug_selector(|| "footer-action".into())
                         .flex_none()
                         .cursor_pointer()
@@ -892,10 +910,20 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .gap_2()
-                            .child(div().min_w_0().truncate().child(info.left))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(gpui::Text::new("footer-left".into(), info.left.into())),
+                            )
                             .children(action),
                     )
-                    .child(div().min_w_0().truncate().child(info.right)),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(gpui::Text::new("footer-right".into(), info.right.into())),
+                    ),
             );
         }
         if self.settling_pane(pane_id, cx) && !reduce_motion {
@@ -1794,7 +1822,7 @@ impl Render for Workspace {
                                     }
                                 }))
                                 .child(gpui_component::Sizable::xsmall(
-                                    gpui_component::input::Input::new(&input),
+                                    gpui_component::input::Input::new(&input).aria_label("Rename"),
                                 ))
                                 .into_any_element()
                         } else {
@@ -1814,6 +1842,8 @@ impl Render for Workspace {
                                     d.child(
                                         div()
                                             .id("rename-inspector")
+                                            .role(Role::Button)
+                                            .aria_label("Rename")
                                             .px_1()
                                             .cursor_pointer()
                                             .child("✎")
@@ -1878,6 +1908,12 @@ impl Render for Workspace {
                                                 .child(
                                                     div()
                                                         .id("inspector-target-pin")
+                                                        .role(Role::Button)
+                                                        .aria_label(if pinned {
+                                                            "Pinned"
+                                                        } else {
+                                                            "Pin"
+                                                        })
                                                         .px_1p5()
                                                         .py_0p5()
                                                         .rounded_sm()
@@ -1907,6 +1943,8 @@ impl Render for Workspace {
                                                 .child(
                                                     div()
                                                         .id("inspector-target-clear")
+                                                        .role(Role::Button)
+                                                        .aria_label("Clear")
                                                         .px_1p5()
                                                         .py_0p5()
                                                         .rounded_sm()
@@ -1934,6 +1972,8 @@ impl Render for Workspace {
                                                     .into_owned();
                                                 div()
                                                     .id(("inspector-history", i))
+                                                    .role(Role::Button)
+                                                    .aria_label(label.clone())
                                                     .px_1p5()
                                                     .py_0p5()
                                                     .rounded_sm()
@@ -1967,6 +2007,8 @@ impl Render for Workspace {
                                  target: PathBuf| {
                                     let mut el = div()
                                         .id(id)
+                                        .role(Role::Button)
+                                        .aria_label(label)
                                         .flex_1()
                                         .px_0p5()
                                         .py_1()
@@ -1993,7 +2035,7 @@ impl Render for Workspace {
                                     } else {
                                         el = el.opacity(0.45);
                                     }
-                                    el
+                                    el.a11y_disabled(!enabled)
                                 };
                             div()
                                 .mt_2()
@@ -2028,7 +2070,14 @@ impl Render for Workspace {
                                 .overflow_y_scroll()
                                 .w(px(self.state.right()))
                                 .p_3()
-                                .child("Inspector")
+                                .child(
+                                    div()
+                                        .id("inspector-title")
+                                        .role(Role::Heading)
+                                        .aria_label("Inspector")
+                                        .aria_level(1)
+                                        .child("Inspector"),
+                                )
                                 .children(target_strip)
                                 .children(quick_actions_el)
                                 // Preview section: typed preview card plus the
@@ -2064,6 +2113,8 @@ impl Render for Workspace {
                                                 let line = entry.line;
                                                 div()
                                                     .id(("inspector-outline", i))
+                                                    .role(Role::Button)
+                                                    .aria_label(entry.label.clone())
                                                     .mt_0p5()
                                                     .pl(px(4.0 + indent))
                                                     .pr_1()
@@ -2171,6 +2222,8 @@ impl Render for Workspace {
                                                                 let label = label.clone();
                                                                 move || format!("inspector-transform-{label}")
                                                             })
+                                                            .role(Role::Button)
+                                                            .aria_label(label.clone())
                                                             .mt_1()
                                                         .px_2()
                                                         .py_1()
@@ -2220,6 +2273,8 @@ impl Render for Workspace {
                                                 .map(|path| {
                                                     div()
                                                         .id("inspector-edit-metadata")
+                                                    .role(Role::Button)
+                                                    .aria_label("Edit…")
                                                         .text_size(px(11.))
                                                         .cursor_pointer()
                                                         .text_color(cx.theme().muted_foreground)
@@ -2246,6 +2301,8 @@ impl Render for Workspace {
                                                 .map(|path| {
                                                     div()
                                                         .id("inspector-export-metadata")
+                                                    .role(Role::Button)
+                                                    .aria_label("Export JSON…")
                                                         .text_size(px(11.))
                                                         .cursor_pointer()
                                                         .text_color(cx.theme().muted_foreground)
@@ -2387,6 +2444,10 @@ impl Render for Workspace {
                                                 == crate::inspector::MetadataRowRole::Heading
                                             {
                                                 return div()
+                                                    .id(("inspector-meta-heading", i))
+                                                    .role(Role::Heading)
+                                                    .aria_label(format!("{label}: {value}"))
+                                                    .aria_level(3)
                                                     .mt_2()
                                                     .flex()
                                                     .flex_col()
@@ -2415,6 +2476,10 @@ impl Render for Workspace {
                                                 let click_label = label.clone();
                                                 let click_value = value.clone();
                                                 value_el = value_el
+                                                    .role(Role::Button)
+                                                    .aria_label(format!(
+                                                        "{label}: {value}, copyable"
+                                                    ))
                                                     .cursor_pointer()
                                                     .hover(|s| s.text_color(cx.theme().primary))
                                                     .on_click(cx.listener(
@@ -2426,6 +2491,10 @@ impl Render for Workspace {
                                                             );
                                                         },
                                                     ));
+                                            } else {
+                                                value_el = value_el
+                                                    .role(Role::Label)
+                                                    .aria_value(format!("{label}: {value}"));
                                             }
                                             if style.role == crate::inspector::MetadataRowRole::Standard {
                                                 // GPUI stores the post-ellipsis text in the layout.
@@ -2458,6 +2527,7 @@ impl Render for Workspace {
                     }),
             )
             .child(self.toast_pills(cx))
+            .children(self.job_announcements(w, cx))
             // #462: the slideshow sits above the panes and beneath the
             // palette, so ⌘K still works mid-show.
             .children(self.slideshow_overlay(w, cx))
@@ -2762,6 +2832,10 @@ impl Workspace {
     ) -> AnyElement {
         div()
             .id(SharedString::from(format!("inspector-header-{id}")))
+            .role(Role::Heading)
+            .aria_label(label)
+            .aria_level(2)
+            .aria_expanded(expanded)
             .mt_3()
             .flex()
             .items_center()
@@ -2805,6 +2879,7 @@ impl Workspace {
                 .max_w(relative(0.7))
                 .truncate()
                 .child(toast.text.clone())
+                .child(said(("toast-said", id), toast.text.clone(), toast.urgent))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toasts.dismiss(id);
                     cx.notify();
@@ -2816,6 +2891,8 @@ impl Workspace {
                 pill.child(
                     div()
                         .id(("toast-action", id))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
                         .ml_2()
                         .px_2()
                         .py_0p5()

@@ -530,7 +530,7 @@ impl Workspace {
                         );
                     }
                 }
-                FileEvent::Error(msg) => this.report_toast(msg.clone(), cx),
+                FileEvent::Error(msg) => this.report_failure(msg.clone(), cx),
                 // #309/#519: a selection change anywhere drops the unpinned
                 // Get Info override so the Inspector follows the context.
                 FileEvent::Selected => {
@@ -658,7 +658,7 @@ impl Workspace {
                     "error": e.to_string(),
                 })),
             );
-            self.report_toast(format!("Recovery failed: {e}"), cx);
+            self.report_failure(format!("Recovery failed: {e}"), cx);
         }
     }
 
@@ -1417,7 +1417,7 @@ impl Workspace {
                         }
                         this.run_pending_open(pending, w, cx);
                     }
-                    Err(error) => this.report_toast(error, cx),
+                    Err(error) => this.report_failure(error, cx),
                 });
             })
             .detach();
@@ -1987,7 +1987,7 @@ impl Workspace {
         let transformed = match transform(&text, range) {
             Ok(transformed) => transformed,
             Err(error) => {
-                self.report_toast(format!("{success} failed: {error}"), cx);
+                self.report_failure(format!("{success} failed: {error}"), cx);
                 return;
             }
         };
@@ -2065,6 +2065,13 @@ impl Workspace {
     /// lifetime timer.
     pub(super) fn report_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.toasts.push(text, crate::epoch_ms());
+        self.arm_toast_expiry(omni_core::ToastStack::LIFETIME_MS, cx);
+        cx.notify();
+    }
+
+    /// [`Self::report_toast`] for a failure that needs attention.
+    pub(super) fn report_failure(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.toasts.push_failure(text, crate::epoch_ms());
         self.arm_toast_expiry(omni_core::ToastStack::LIFETIME_MS, cx);
         cx.notify();
     }
@@ -2336,7 +2343,7 @@ impl Workspace {
         let staged = match omni_core::clipboard_import::stage(flavor, &bytes) {
             Ok(staged) => staged,
             Err(error) => {
-                self.report_toast(format!("Cannot stage clipboard content: {error}"), cx);
+                self.report_failure(format!("Cannot stage clipboard content: {error}"), cx);
                 return;
             }
         };
@@ -2420,7 +2427,7 @@ impl Workspace {
                 match omni_core::device_import::import_file(&output) {
                     Ok(staged) => self.open_staged_import(staged, w, cx),
                     Err(error) => {
-                        self.report_toast(format!("Cannot stage screenshot: {error}"), cx)
+                        self.report_failure(format!("Cannot stage screenshot: {error}"), cx)
                     }
                 }
             }
@@ -2428,7 +2435,7 @@ impl Workspace {
             // no error pill.
             omni_core::device_import::CaptureResult::Cancelled => {}
             omni_core::device_import::CaptureResult::Failed => {
-                self.report_toast("Screenshot capture failed", cx);
+                self.report_failure("Screenshot capture failed", cx);
             }
         }
         omni_core::clipboard_import::remove_staged(&output);
@@ -2562,7 +2569,7 @@ impl Workspace {
                 }
                 DeviceOutcome::Unavailable(notice) => this.report_toast(notice, cx),
                 DeviceOutcome::Failed(reason) => {
-                    this.report_toast(format!("Import failed: {reason}"), cx)
+                    this.report_failure(format!("Import failed: {reason}"), cx)
                 }
                 DeviceOutcome::Cancelled | DeviceOutcome::Data { .. } => {}
             });
@@ -2583,7 +2590,7 @@ impl Workspace {
             match omni_core::device_import::import_file(&path) {
                 Ok(staged) => self.open_staged_import(staged, w, cx),
                 Err(error) => {
-                    self.report_toast(format!("Cannot import {}: {error}", path.display()), cx)
+                    self.report_failure(format!("Cannot import {}: {error}", path.display()), cx)
                 }
             }
         }
@@ -2640,7 +2647,7 @@ impl Workspace {
                 .await;
             let _ = weak.update_in(cx, |this, w, cx| match published {
                 Ok(()) => this.promote_import(tab, &path, destination, state, close, w, cx),
-                Err(error) => this.report_toast(
+                Err(error) => this.report_failure(
                     format!("Cannot save {}: {error}", destination.display()),
                     cx,
                 ),
@@ -2776,7 +2783,7 @@ impl Workspace {
                             return;
                         }
                         ReopenRead::Missing => {
-                            self.report_toast(
+                            self.report_failure(
                                 format!("Cannot reopen {}: the file is gone", path.display()),
                                 cx,
                             );

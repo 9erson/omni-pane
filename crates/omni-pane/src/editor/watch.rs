@@ -85,7 +85,7 @@ impl Workspace {
                     let disk = match text {
                         Ok(text) => text,
                         Err(error) => {
-                            this.report_toast(
+                            this.report_failure(
                                 format!(
                                     "Cannot read {}: {error}. Your edits are preserved.",
                                     path.display()

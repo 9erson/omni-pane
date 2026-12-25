@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, SharedString, Task, Window, div,
-    prelude::*, px,
+    AnyElement, ClipboardItem, Context, FocusHandle, KeyDownEvent, Role, SharedString, Task,
+    Window, div, prelude::*, px,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, spinner::Spinner};
 use omni_core::jobs::{JobId, JobItemOutcome, JobRecord, JobState, format_elapsed};
@@ -100,7 +100,7 @@ impl Workspace {
     ) {
         if !path.exists() {
             let name = short_name(&path);
-            self.report_toast(format!("{name} was moved or deleted"), cx);
+            self.report_failure(format!("{name} was moved or deleted"), cx);
             return;
         }
         self.close_jobs_popover(w, cx);
@@ -147,6 +147,7 @@ struct JobSnapshot {
     state: JobState,
     cancelling: bool,
     status_line: String,
+    fraction: Option<f32>,
     elapsed: String,
     item_count: usize,
     can_cancel: bool,
@@ -217,6 +218,11 @@ fn snapshot_job(record: &JobRecord, now: u64, expanded: bool) -> JobSnapshot {
         state: record.state(),
         cancelling: record.is_cancelling(),
         status_line,
+        fraction: record
+            .state()
+            .is_active()
+            .then_some(progress.fraction)
+            .flatten(),
         elapsed: format_elapsed(record.elapsed_ms(now)),
         item_count: record.item_count(),
         can_cancel: record.can_cancel(),
@@ -261,6 +267,8 @@ fn action_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id.into())
+        .role(Role::Button)
+        .aria_label(label)
         .debug_selector(move || selector.clone())
         .flex_shrink_0()
         .px_2()
@@ -330,13 +338,19 @@ fn render_outcome_row(
                                 .text_color(muted)
                                 .child("Written"),
                         )
-                        .child(div().min_w_0().truncate().child(format!(
-                            "{source_name} → {output_name} ({})",
-                            before.map_or_else(
-                                || format_bytes(bytes),
-                                |before| size_delta_summary(before, bytes)
-                            )
-                        ))),
+                        .child(
+                            div().min_w_0().truncate().child(gpui::Text::new(
+                                "written".into(),
+                                format!(
+                                    "{source_name} → {output_name} ({})",
+                                    before.map_or_else(
+                                        || format_bytes(bytes),
+                                        |before| size_delta_summary(before, bytes)
+                                    )
+                                )
+                                .into(),
+                            )),
+                        ),
                 )
                 .child(
                     div()
@@ -447,6 +461,8 @@ fn render_outcome_row(
                             div()
                                 .id(SharedString::from(error_selector.clone()))
                                 .debug_selector(move || error_selector.clone())
+                                .role(Role::Button)
+                                .aria_label(format!("{source_name} — {message}"))
                                 .min_w_0()
                                 .truncate()
                                 .cursor_pointer()
@@ -566,6 +582,9 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
     }
 
     let mut card = div()
+        .id(SharedString::from(format!("jobs-card-{raw_id}")))
+        .role(Role::Group)
+        .aria_label(format!("{}, {badge_label}", job.title))
         .flex()
         .flex_col()
         .gap_2()
@@ -622,7 +641,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                                                 .truncate()
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_size(px(12.))
-                                                .child(job.title),
+                                                .child(job.title.clone()),
                                         )
                                         .when(job.item_count > 1, |row| {
                                             row.child(
@@ -642,7 +661,23 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                                         .min_w_0()
                                         .text_size(px(11.))
                                         .text_color(muted)
-                                        .child(div().min_w_0().truncate().child(job.status_line))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "jobs-progress-{raw_id}"
+                                                )))
+                                                .role(Role::ProgressIndicator)
+                                                .aria_label(job.title.clone())
+                                                .aria_value(job.status_line.clone())
+                                                .when_some(job.fraction, |d, fraction| {
+                                                    d.aria_numeric_value(f64::from(fraction) * 100.)
+                                                        .aria_min_numeric_value(0.)
+                                                        .aria_max_numeric_value(100.)
+                                                })
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(job.status_line),
+                                        )
                                         .when(job.state != JobState::Queued, |row| {
                                             row.child(
                                                 div()

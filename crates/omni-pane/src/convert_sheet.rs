@@ -1747,7 +1747,7 @@ impl Workspace {
             };
             match job {
                 Ok(job) => self.submit_convert_job(job, window, cx),
-                Err(message) => self.report_toast(&message, cx),
+                Err(message) => self.report_failure(&message, cx),
             }
             return;
         }

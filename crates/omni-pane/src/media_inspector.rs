@@ -148,9 +148,13 @@ pub(crate) fn render(
                         .border_1()
                         .border_color(cx.theme().border)
                         .text_size(px(12.))
-                        .child(word)
+                        .child(gpui::Text::new(
+                            ("keyword", index).into(),
+                            word.clone().into(),
+                        ))
                         .child(
                             Button::new(("keyword-remove", index))
+                                .accessibility_label(format!("Remove keyword {word}"))
                                 .label("×")
                                 .xsmall()
                                 .ghost()
@@ -184,6 +188,8 @@ pub(crate) fn render(
                         gpui_component::Size::XSmall,
                     )
                     .label(toggle.label)
+                    .accessibility_label(format!("{} {}", toggle.tooltip, part.name))
+                    .aria_selected(toggle.on)
                     .selected(toggle.on)
                     .toggled(toggle.on)
                     .accessibility_label(format!("{} {}", toggle.tooltip, part.name))

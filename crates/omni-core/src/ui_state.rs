@@ -43,6 +43,8 @@ pub struct Toast {
     pub action_label: Option<String>,
     pub action: Option<ToastAction>,
     pub lifetime_ms: u64,
+    /// A failure that needs attention: assistive technology is interrupted.
+    pub urgent: bool,
 }
 
 /// The toast pill stack: a pure model driving the window's floating
@@ -71,6 +73,15 @@ impl ToastStack {
         self.push_with_action(text, None::<String>, None, Self::LIFETIME_MS, now)
     }
 
+    /// [`Self::push`] for a failure that needs attention.
+    pub fn push_failure(&mut self, text: impl Into<String>, now: u64) -> u64 {
+        let id = self.push(text, now);
+        if let Some(toast) = self.toasts.last_mut() {
+            toast.urgent = true;
+        }
+        id
+    }
+
     /// Append a report newest-last with an optional clickable action and an
     /// explicit per-toast lifetime. Returns the new pill's id.
     pub fn push_with_action(
@@ -90,6 +101,7 @@ impl ToastStack {
             action_label: action_label.map(Into::into),
             action,
             lifetime_ms,
+            urgent: false,
         });
         if self.toasts.len() > Self::CAP {
             self.toasts.remove(0);
@@ -127,5 +139,19 @@ impl ToastStack {
     /// The live pills, oldest to newest.
     pub fn toasts(&self) -> &[Toast] {
         &self.toasts
+    }
+}
+
+#[cfg(test)]
+mod toast_urgency_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failure_is_urgent() {
+        let mut stack = ToastStack::default();
+        stack.push("Saved", 0);
+        stack.push_failure("Cannot save", 0);
+        let urgent: Vec<bool> = stack.toasts().iter().map(|t| t.urgent).collect();
+        assert_eq!(urgent, [false, true]);
     }
 }

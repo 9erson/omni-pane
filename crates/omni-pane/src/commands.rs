@@ -439,7 +439,7 @@ impl Workspace {
                 self.report_toast(done, cx);
             }
             Err(err) => {
-                self.report_toast(format!("Invalid JSON at {err}; buffer unchanged"), cx);
+                self.report_failure(format!("Invalid JSON at {err}; buffer unchanged"), cx);
             }
         }
     }
@@ -2129,7 +2129,7 @@ impl Workspace {
                 }
                 if !crate::finder_reveal::reveal_in_finder(&targets) {
                     let existing = crate::finder_reveal::existing_reveal_paths(&targets).len();
-                    self.report_toast(crate::finder_reveal::reveal_failure_message(existing), cx);
+                    self.report_failure(crate::finder_reveal::reveal_failure_message(existing), cx);
                 }
             }
             Command::OpenInDefaultBrowser => {
@@ -2143,7 +2143,7 @@ impl Workspace {
                 for target in &targets {
                     if let Err(err) = omni_core::external_open::open_with_default(&target.path) {
                         let name = target.path.display();
-                        self.report_toast(format!("Couldn't open {name}: {err}"), cx);
+                        self.report_failure(format!("Couldn't open {name}: {err}"), cx);
                     }
                 }
             }
@@ -2168,13 +2168,13 @@ impl Workspace {
                         crate::open_with::PickerOutcome::Canceled
                         | crate::open_with::PickerOutcome::Launched => {}
                         crate::open_with::PickerOutcome::Failed => {
-                            self.report_toast(crate::open_with::failure_message(&files), cx);
+                            self.report_failure(crate::open_with::failure_message(&files), cx);
                         }
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
                 if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {
-                    self.report_toast(
+                    self.report_failure(
                         format!("{}: {err}", crate::open_with::failure_message(&files)),
                         cx,
                     );
@@ -2210,7 +2210,7 @@ impl Workspace {
                         });
                     let Some(app) = app else { return };
                     if !crate::open_with::launch_with_app(&app, &files) {
-                        self.report_toast(crate::open_with::failure_message(&files), cx);
+                        self.report_failure(crate::open_with::failure_message(&files), cx);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -2251,7 +2251,7 @@ impl Workspace {
                     return;
                 };
                 if !path.is_file() {
-                    self.report_toast(format!("{} no longer exists", path.display()), cx);
+                    self.report_failure(format!("{} no longer exists", path.display()), cx);
                     return;
                 }
                 self.state.record_recent(&path);
@@ -2469,7 +2469,10 @@ impl Workspace {
                                 .get(doc)
                                 .is_some_and(|b| b.revision() == revision)
                         {
-                            this.report_toast(result.unwrap_or_else(|e| e.to_string()), cx);
+                            match result {
+                                Ok(passed) => this.report_toast(passed, cx),
+                                Err(e) => this.report_failure(e.to_string(), cx),
+                            }
                         }
                     });
                 })
@@ -3058,7 +3061,7 @@ impl Workspace {
                                 });
                             }
                             Err(message) => {
-                                this.report_toast(format!("Compare failed: {message}"), cx);
+                                this.report_failure(format!("Compare failed: {message}"), cx);
                             }
                         });
                     })
@@ -3133,7 +3136,7 @@ impl Workspace {
                 Ok(png) => cx.write_to_clipboard(gpui::ClipboardItem::new_image(
                     &gpui::Image::from_bytes(gpui::ImageFormat::Png, png),
                 )),
-                Err(error) => this.report_toast(format!("Copy failed: {error}"), cx),
+                Err(error) => this.report_failure(format!("Copy failed: {error}"), cx),
             });
         })
         .detach();
@@ -3367,7 +3370,7 @@ impl Workspace {
                 let job = match this.active_image_job(cx, settings, &destination) {
                     Ok(job) => job,
                     Err(reason) => {
-                        this.report_toast(format!("Export failed: {reason}"), cx);
+                        this.report_failure(format!("Export failed: {reason}"), cx);
                         return None;
                     }
                 };
@@ -3441,7 +3444,7 @@ impl Workspace {
                     let error = outcome
                         .first_error
                         .unwrap_or_else(|| "Export failed".into());
-                    this.report_toast(format!("Export failed: {error}"), cx);
+                    this.report_failure(format!("Export failed: {error}"), cx);
                 }
             });
         })
@@ -3590,7 +3593,7 @@ impl Workspace {
                             "error": &error,
                         })),
                     );
-                    this.report_toast(format!("Transform failed: {error}"), cx)
+                    this.report_failure(format!("Transform failed: {error}"), cx)
                 }
             });
         })

@@ -339,7 +339,7 @@ impl Workspace {
                     });
                 }
             }
-            Err(error) => self.report_toast(error, cx),
+            Err(error) => self.report_failure(error, cx),
         }
     }
 
@@ -383,7 +383,7 @@ impl Workspace {
                 reload(cx);
                 self.report_toast(format!("Saved pipeline “{}”", name.trim()), cx);
             }
-            Err(error) => self.report_toast(format!("{error:#}"), cx),
+            Err(error) => self.report_failure(format!("{error:#}"), cx),
         }
         cx.notify();
     }

@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Global, Window, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Entity, Global, Role, SharedString, Window, div,
+    prelude::*, px,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{ActiveTheme, Icon, IconName, Sizable, spinner::Spinner};
 use omni_core::jobs::{
     Collision, ConcurrencyClass, Job, JobContext, JobId, JobItemOutcome, JobKind, JobPill,
@@ -319,6 +321,26 @@ impl Workspace {
             .collect()
     }
 
+    /// Jobs starting, finishing and failing, said without moving focus.
+    pub(crate) fn job_announcements(&self, w: &Window, cx: &Context<Self>) -> Vec<LiveRegion> {
+        if !w.is_a11y_active() {
+            return Vec::new();
+        }
+        self.jobs
+            .read(cx)
+            .queue()
+            .announcements()
+            .into_iter()
+            .map(|said| {
+                crate::ui::said(
+                    SharedString::from(format!("job-said-{:?}", said.job)),
+                    said.text,
+                    said.failed,
+                )
+            })
+            .collect()
+    }
+
     fn activity_pill(&self, pill: JobPill, cx: &Context<Self>) -> AnyElement {
         let JobPill {
             job,
@@ -327,8 +349,17 @@ impl Workspace {
             cancelling,
             outputs,
         } = pill;
+        // The pill is the window's jobs button, so it also counts them.
+        let count = self.jobs.read(cx).active_count();
+        let name = match count {
+            _ if !active => label.clone(),
+            1 => format!("{label}, 1 active job"),
+            _ => format!("{label}, {count} active jobs"),
+        };
         let row = div()
-            .id(if active { "job-active" } else { "job-finished" })
+            .id(SharedString::from(format!("job-pill-{job:?}")))
+            .role(Role::Button)
+            .aria_label(name)
             .debug_selector(move || {
                 if active {
                     "job-active".into()
@@ -415,6 +446,9 @@ fn pill_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        // The dismiss button shows only a glyph.
+        .aria_label(if label == "×" { "Dismiss" } else { label })
         .debug_selector(move || id.into())
         .flex_shrink_0()
         .px_2()

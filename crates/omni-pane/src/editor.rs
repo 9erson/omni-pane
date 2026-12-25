@@ -336,7 +336,7 @@ impl Workspace {
                                 }
                             }
                             Err(error) => {
-                                this.report_toast(error, cx);
+                                this.report_failure(error, cx);
                             }
                         });
                     })
@@ -427,7 +427,7 @@ impl Workspace {
                         "error": error.to_string(),
                     })),
                 );
-                self.report_toast(
+                self.report_failure(
                     format!(
                         "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",
                         path.display()

@@ -184,7 +184,7 @@ impl Workspace {
             Ok((source, plan)) => {
                 self.open_audio_sheet(JoinMode::Split { source, plan }, window, cx)
             }
-            Err(reason) => self.report_toast(&reason, cx),
+            Err(reason) => self.report_failure(&reason, cx),
         }
     }
 
