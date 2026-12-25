@@ -271,6 +271,36 @@ const fn export(label: &'static str, command: Command, scope: CommandScope) -> C
     }
 }
 
+/// The registry's scope for a palette row.
+fn row_scope(command: &Command) -> Option<CommandScope> {
+    PALETTE_COMMANDS
+        .iter()
+        .find(|spec| spec.command == *command)
+        .map(|spec| spec.scope)
+}
+
+/// Whether the row's scope is decided by resolved file targets.
+pub(crate) fn is_target_scoped(command: &Command) -> bool {
+    matches!(
+        row_scope(command),
+        Some(CommandScope::FileTarget | CommandScope::FileOrFolderTarget)
+    )
+}
+
+/// Judge `command` against explicit targets: only a target scope can refuse.
+pub(crate) fn target_scope_applies(
+    command: &Command,
+    targets: &[crate::file_target::FileTarget],
+) -> bool {
+    match row_scope(command) {
+        Some(CommandScope::FileTarget) => crate::file_target::file_target_applies(targets),
+        Some(CommandScope::FileOrFolderTarget) => {
+            crate::file_target::file_or_folder_target_applies(targets)
+        }
+        _ => true,
+    }
+}
+
 /// Whether `command` is a marked separate-output export.
 pub(crate) fn is_export(command: &Command) -> bool {
     PALETTE_COMMANDS
@@ -4725,6 +4755,7 @@ pub(crate) struct TabQuery<'a> {
 }
 
 impl<'a> TabQuery<'a> {
+    #[cfg(test)]
     pub(crate) fn tab(tab: Option<&'a Tab>) -> Self {
         Self {
             tab,

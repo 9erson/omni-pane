@@ -122,6 +122,9 @@ impl Harness {
         own: impl Fn(&Command) -> bool,
     ) -> Vec<Command> {
         let offered = self.offered(cx, tab);
+        if tab == self.current(cx) {
+            self.assert_runner_accepts(cx, &offered);
+        }
         let menu = self.menu(cx, tab);
         let expected: Vec<_> = offered.iter().copied().filter(|c| own(c)).collect();
         let shown: Vec<_> = menu.iter().copied().filter(|c| own(c)).collect();
@@ -130,6 +133,22 @@ impl Harness {
             assert!(offered.contains(command), "menu alone offers {command:?}");
         }
         menu
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_runner_accepts(&self, cx: &mut TestAppContext, offered: &[Command]) {
+        let refused: Vec<Command> = self
+            .window
+            .update(cx, |_, window, cx| {
+                let workspace = self.workspace.read(cx);
+                offered
+                    .iter()
+                    .copied()
+                    .filter(|command| !workspace.accepts(command, None, window, cx))
+                    .collect()
+            })
+            .unwrap();
+        assert!(refused.is_empty(), "offered but refused: {refused:?}");
     }
 
     pub(crate) fn pdf(&self, cx: &mut TestAppContext) -> Entity<crate::pdf::PdfView> {
@@ -660,6 +679,48 @@ fn opening_a_menu_during_a_view_update_reads_no_workspace(cx: &mut TestAppContex
             })
         })
     });
+}
+
+#[gpui::test]
+fn an_explicit_target_is_judged_instead_of_the_tab(cx: &mut TestAppContext) {
+    let dir = folder("explicit", &[("a.txt", b"a")]);
+    let h = open(cx, vec![dir.join("a.txt")]);
+    h.run(cx, Command::NewTab);
+    let (file, folder) = (dir.join("a.txt"), dir.clone());
+    h.window
+        .update(cx, |_, window, cx| {
+            let workspace = h.workspace.read(cx);
+            let accepts = |targets: Option<&[PathBuf]>| {
+                workspace.accepts(&Command::Share, targets, window, cx)
+            };
+            assert!(!accepts(None), "an unsaved buffer has nothing to share");
+            assert!(accepts(Some(std::slice::from_ref(&file))));
+            assert!(!accepts(Some(std::slice::from_ref(&folder))));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn inspector_actions_follow_the_gate(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "inspector") else {
+        return;
+    };
+    let watermark = ("Add Watermark…", pdf(PdfCommand::AddWatermark));
+    let offered = |h: &Harness, cx: &mut TestAppContext| {
+        h.window
+            .update(cx, |_, window, cx| {
+                !h.workspace
+                    .read(cx)
+                    .inspector_actions(vec![watermark], window, cx)
+                    .is_empty()
+            })
+            .unwrap()
+    };
+    assert!(offered(&h, cx));
+    let view = h.pdf(cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+    assert!(!offered(&h, cx));
 }
 
 #[gpui::test]
