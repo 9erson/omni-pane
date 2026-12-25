@@ -242,6 +242,7 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
 
 /// #405: the Edit-mode heading picker's rows — the registry's own labels
 /// and commands, with the title hidden where the format cannot store one.
+#[cfg(test)]
 pub(crate) fn heading_picker_rows(format: DocFormat) -> Vec<(&'static str, DocCommand)> {
     let mut rows: Vec<(&'static str, DocCommand)> = Vec::with_capacity(8);
     if format != DocFormat::Odt {
@@ -256,6 +257,7 @@ pub(crate) fn heading_picker_rows(format: DocFormat) -> Vec<(&'static str, DocCo
 
 /// #405: the Edit-mode list-kind picker's rows — registry labels and
 /// commands, with the explicit none last.
+#[cfg(test)]
 pub(crate) fn list_picker_rows() -> Vec<(&'static str, DocCommand)> {
     use omni_core::document_text::ListKind;
     vec![
@@ -2824,89 +2826,6 @@ impl DocxView {
         self.status(message, cx);
     }
 
-    /// #405: the compact Edit-mode control row — bold, italic and the
-    /// heading/list pickers, every button dispatching a registry command
-    /// through the same funnel as the palette and context menu.
-    fn control_row(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use crate::commands::Command;
-        use crate::viewer_commands::ViewerCommand;
-        let run = self.shell.workspace_run.clone();
-        // #405: on copy-only documents the row renders disabled with the
-        // copy-only explanation that the status area already carries.
-        let disabled = self.formatting_controls_disabled();
-        let button = |id: &'static str, label: &'static str, command: DocCommand| {
-            let run = run.clone();
-            let command = Command::Viewer(ViewerCommand::Doc(command));
-            let name = crate::command_registry::palette_label(&command).unwrap_or(label);
-            crate::ui::labeled_button(id, gpui_component::Size::Small)
-                .label(label)
-                .disabled(disabled)
-                .tooltip(crate::commands::tooltip_text(name, command, window))
-                .on_click(move |_, window, cx| {
-                    if let Some(run) = &run {
-                        run(command, window, cx);
-                    }
-                })
-        };
-        let picker =
-            |id: &'static str, label: &'static str, rows: Vec<(&'static str, DocCommand)>| {
-                let run = run.clone();
-                let commands: Vec<(String, Command)> = rows
-                    .into_iter()
-                    .map(|(label, command)| {
-                        (
-                            crate::command_registry::palette_label(&Command::Viewer(
-                                ViewerCommand::Doc(command),
-                            ))
-                            .unwrap_or(label)
-                            .to_owned(),
-                            Command::Viewer(ViewerCommand::Doc(command)),
-                        )
-                    })
-                    .collect();
-                crate::ui::labeled_button(id, gpui_component::Size::Small)
-                    .label(label)
-                    .disabled(disabled)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        let mut menu = menu;
-                        let run = run.clone();
-                        for (name, command) in commands.iter() {
-                            let run = run.clone();
-                            let command = *command;
-                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                                move |_, window, cx| {
-                                    if let Some(run) = &run {
-                                        run(command, window, cx);
-                                    }
-                                },
-                            ));
-                        }
-                        menu
-                    })
-            };
-        div()
-            .id("docx-controls")
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(button("doc-control-bold", "B", DocCommand::Bold))
-            .child(button("doc-control-italic", "I", DocCommand::Italic))
-            .child(picker(
-                "doc-control-heading",
-                "Heading",
-                heading_picker_rows(self.format),
-            ))
-            .child(picker("doc-control-list", "List", list_picker_rows()))
-            .into_any_element()
-    }
-
     fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::commands::Command;
         use crate::viewer_commands::ViewerCommand;
@@ -3424,6 +3343,7 @@ impl DocxView {
     /// Whether the shared #405 control row renders its buttons disabled: on
     /// copy-only documents the formatting verbs cannot be kept by a save, so
     /// the row stays visible but inert behind the copy-only explanation.
+    #[cfg(test)]
     pub(crate) fn formatting_controls_disabled(&self) -> bool {
         !self.saves_in_place()
     }
@@ -4319,7 +4239,37 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        self.read(cx).offers_command(command)
+        let view = self.read(cx);
+        if !view.offers_command(command) {
+            return false;
+        }
+        if matches!(
+            command,
+            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(
+                DocCommand::ClearCell
+            ))
+        ) && view.edit_loaded
+            && !document_text::in_table_at(view.draft.document(), view.editor.read(cx).cursor())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(
+            DocCommand::ClearCell,
+        )) = command
+        else {
+            return None;
+        };
+        let view = self.read(cx);
+        if !view.editing || !view.edit_loaded || !view.saves_in_place() || !view.has_tables() {
+            return None;
+        }
+        let offset = view.editor.read(cx).cursor();
+        (!document_text::in_table_at(view.draft.document(), offset))
+            .then(|| "Move the cursor into a table cell".into())
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -4366,10 +4316,47 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     }
 
     fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        let editing = self.read(cx).is_editing();
+        use crate::commands::Command;
+        use crate::viewer_commands::ViewerCommand;
+        let doc_cmd = |c| Command::Viewer(ViewerCommand::Doc(c));
+        let view = self.read(cx);
+        let editing = view.is_editing();
+        let mut active = Vec::new();
+        if editing && view.edit_loaded {
+            let offset = view.editor.read(cx).cursor();
+            let doc = view.draft.document();
+            if let Some(style) = document_text::style_at(doc, offset) {
+                if style.bold {
+                    active.push(doc_cmd(DocCommand::Bold));
+                }
+                if style.italic {
+                    active.push(doc_cmd(DocCommand::Italic));
+                }
+                if style.underline {
+                    active.push(doc_cmd(DocCommand::Underline));
+                }
+                if style.strikethrough {
+                    active.push(doc_cmd(DocCommand::Strikethrough));
+                }
+            }
+            match document_text::heading_at(doc, offset) {
+                Some(Some(level)) => active.push(doc_cmd(DocCommand::SetHeading(level))),
+                Some(None) => active.push(doc_cmd(DocCommand::ClearHeading)),
+                None => {}
+            }
+            match document_text::list_at(doc, offset) {
+                Some(Some(kind)) => active.push(doc_cmd(DocCommand::SetListKind(kind))),
+                Some(None) => active.push(doc_cmd(DocCommand::ClearList)),
+                None => {}
+            }
+        }
         Some(crate::toolbar::ToolbarLive {
+            shown: view.shell.load.error.is_none(),
             editing,
+            can_undo: view.edit_loaded && view.draft.can_undo(),
+            can_redo: view.edit_loaded && view.draft.can_redo(),
             view: editing.into(),
+            active,
             ..crate::toolbar::ToolbarLive::new(&crate::toolbar::doc::DECL)
         })
     }
@@ -4453,9 +4440,6 @@ impl Render for DocxView {
                     .flex_col()
                     .when(self.find.open, |frame| {
                         frame.child(self.find_bar(window, cx))
-                    })
-                    .when(self.edit_loaded, |frame| {
-                        frame.child(self.control_row(window, cx))
                     })
                     .child(editor)
                     .into_any_element()

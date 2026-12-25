@@ -1,8 +1,9 @@
 //! Word, ODT and RTF documents.
 
 use gpui_kit_assets::IconName;
+use omni_core::document_text::ListKind;
 
-use super::{Place, ToolbarDecl, ViewPlace, save_changes, tool};
+use super::{Group, Place, Row, ToolbarDecl, ViewPlace, row, save_changes, toggle_row, tool};
 use crate::commands::Command;
 use crate::viewer_commands::{DocCommand, ViewerCommand};
 
@@ -11,22 +12,80 @@ const fn doc(command: DocCommand) -> Command {
 }
 
 const TOOLS: &[Place] = &[
-    tool(doc(DocCommand::Bold), IconName::Bold).edit_only(),
-    tool(doc(DocCommand::Italic), IconName::Italic).edit_only(),
-    tool(doc(DocCommand::Underline), IconName::Underline).edit_only(),
-    tool(doc(DocCommand::Strikethrough), IconName::Strikethrough).edit_only(),
-    tool(doc(DocCommand::CycleHeading), IconName::Heading).edit_only(),
-    tool(doc(DocCommand::ToggleList), IconName::List).edit_only(),
+    tool(doc(DocCommand::Bold), IconName::Bold)
+        .edit_only()
+        .toggle(),
+    tool(doc(DocCommand::Italic), IconName::Italic)
+        .edit_only()
+        .toggle(),
+    tool(doc(DocCommand::Underline), IconName::Underline)
+        .edit_only()
+        .toggle(),
+    tool(doc(DocCommand::Strikethrough), IconName::Strikethrough)
+        .edit_only()
+        .toggle(),
     tool(doc(DocCommand::OpenFind), IconName::Search).edit_only(),
-    tool(doc(DocCommand::AddParagraph), IconName::ListPlus).edit_only(),
-    tool(doc(DocCommand::RemoveParagraph), IconName::ListMinus).edit_only(),
-    tool(doc(DocCommand::NextCell), IconName::ArrowRightToLine).edit_only(),
-    tool(doc(DocCommand::PreviousCell), IconName::ArrowLeftToLine).edit_only(),
-    tool(doc(DocCommand::ClearCell), IconName::Eraser).edit_only(),
+];
+
+const GROUPS: &[Group] = &[
+    Group {
+        id: "heading",
+        label: "Heading",
+        icon: IconName::Heading,
+        edit_only: true,
+        rows: &[
+            toggle_row(doc(DocCommand::SetHeading(0))),
+            toggle_row(doc(DocCommand::SetHeading(1))),
+            toggle_row(doc(DocCommand::SetHeading(2))),
+            toggle_row(doc(DocCommand::SetHeading(3))),
+            toggle_row(doc(DocCommand::SetHeading(4))),
+            toggle_row(doc(DocCommand::SetHeading(5))),
+            toggle_row(doc(DocCommand::SetHeading(6))),
+            Row::Separator,
+            toggle_row(doc(DocCommand::ClearHeading)),
+        ],
+    },
+    Group {
+        id: "list",
+        label: "List",
+        icon: IconName::List,
+        edit_only: true,
+        rows: &[
+            toggle_row(doc(DocCommand::SetListKind(ListKind::Bullet))),
+            toggle_row(doc(DocCommand::SetListKind(ListKind::Ordered))),
+            Row::Separator,
+            toggle_row(doc(DocCommand::ClearList)),
+        ],
+    },
+    Group {
+        id: "paragraph",
+        label: "Paragraph",
+        icon: IconName::Pilcrow,
+        edit_only: true,
+        rows: &[
+            row(doc(DocCommand::AddParagraph)),
+            row(doc(DocCommand::RemoveParagraph)),
+        ],
+    },
+    Group {
+        id: "table",
+        label: "Table",
+        icon: IconName::Table,
+        edit_only: true,
+        rows: &[
+            row(doc(DocCommand::NextCell)),
+            row(doc(DocCommand::PreviousCell)),
+            Row::Separator,
+            row(doc(DocCommand::ClearCell)),
+        ],
+    },
 ];
 
 pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
+    history: Some([doc(DocCommand::Undo), doc(DocCommand::Redo)]),
     tools: TOOLS,
+    groups: GROUPS,
+    convert: Some(&[]),
     save: &[save_changes(doc(DocCommand::SaveEdits))],
     views: &[
         ViewPlace {
@@ -40,5 +99,4 @@ pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
             command: doc(DocCommand::ToggleEdit),
         },
     ],
-    ..ToolbarDecl::NONE
 };
