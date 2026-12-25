@@ -1120,12 +1120,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Resize 50%",
+        "Resized Copy 50%",
         img(ImageViewCommand::Resize50),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Resize 25%",
+        "Resized Copy 25%",
         img(ImageViewCommand::Resize25),
         CommandScope::Viewer(ViewerKind::Image),
     ),
@@ -1175,17 +1175,17 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Rotate 90° CW",
+        "Rotated Copy 90° CW",
         img(ImageViewCommand::Rotate90Cw),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Rotate 90° CCW",
+        "Rotated Copy 90° CCW",
         img(ImageViewCommand::Rotate90Ccw),
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Rotate 180°",
+        "Rotated Copy 180°",
         img(ImageViewCommand::Rotate180),
         CommandScope::Viewer(ViewerKind::Image),
     ),
@@ -1375,7 +1375,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Crop Center Square",
+        "Cropped Copy (Center Square)",
         img(ImageViewCommand::CropSquare),
         CommandScope::Viewer(ViewerKind::Image),
     ),
@@ -1385,7 +1385,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
-        "Compress",
+        "Compressed Copy",
         img(ImageViewCommand::Compress),
         CommandScope::Viewer(ViewerKind::Image),
     ),
@@ -5067,10 +5067,10 @@ mod toggle_hidden_files_tests {
         for excluded in [
             "Save As",
             "Save Image Copy",
-            "Resize 50%",
-            "Rotate 90° CW",
-            "Crop Center Square",
-            "Compress",
+            "Resized Copy 50%",
+            "Rotated Copy 90° CW",
+            "Cropped Copy (Center Square)",
+            "Compressed Copy",
             "Strip Metadata Copy",
             "Remove Location Info…",
         ] {

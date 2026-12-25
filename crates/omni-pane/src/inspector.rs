@@ -712,19 +712,15 @@ pub(crate) fn inspector_rows(
     active_path: Option<&Path>,
     image: Option<&crate::viewer::ImageView>,
 ) -> Vec<(&'static str, Command)> {
-    let mut rows = if image.is_some_and(|view| view.is_multipage_tiff()) {
-        Vec::new()
-    } else {
-        inspector_transforms(
-            tab,
-            sniffed_json_language,
-            pathed_json_language,
-            active_path,
-        )
-    };
-    if let Some(view) = image {
-        rows.extend(view.rail_commands());
+    if image.is_some() {
+        return Vec::new();
     }
+    let mut rows = inspector_transforms(
+        tab,
+        sniffed_json_language,
+        pathed_json_language,
+        active_path,
+    );
     // #625: documents reach the conversion catalog from Transforms too.
     if tab.is_some_and(converts_from_viewer) {
         rows.extend(
@@ -831,6 +827,14 @@ pub(crate) fn inspector_transforms(
     } else {
         None
     };
+    // Image transforms now live on the docked toolbar (#721).
+    if matches!(
+        tab.map(|t| &t.resource),
+        Some(omni_core::Resource::Media { path, .. })
+            if omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Image)
+    ) {
+        return Vec::new();
+    }
     PALETTE_COMMANDS
         .iter()
         .filter(|spec| {
@@ -934,105 +938,19 @@ mod tests {
     }
 
     #[test]
-    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self() {
-        let rows = inspector_transforms(
-            Some(&media("/tmp/a.png", ViewerKind::Image)),
-            None,
-            None,
-            None,
-        );
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(
-            labels,
-            [
-                "Resize 50%",
-                "Resize 25%",
-                "Rotate 90° CW",
-                "Rotate 90° CCW",
-                "Rotate 180°",
-                "Crop Center Square",
-                "Strip Metadata Copy",
-                "Compress",
-                "Trace Image to SVG…",
-                "Watermark Image…",
-                "Generate Thumbnail…",
-                "Create Contact Sheet…",
-            ]
-        );
-    }
-
-    #[test]
-    fn jpeg_tab_adds_compress_and_omits_convert_to_jpeg() {
-        let rows = inspector_transforms(
-            Some(&media("/tmp/a.jpg", ViewerKind::Image)),
-            None,
-            None,
-            None,
-        );
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(
-            labels,
-            [
-                "Resize 50%",
-                "Resize 25%",
-                "Rotate 90° CW",
-                "Rotate 90° CCW",
-                "Rotate 180°",
-                "Crop Center Square",
-                "Strip Metadata Copy",
-                "Compress",
-                "Trace Image to SVG…",
-                "Watermark Image…",
-                "Generate Thumbnail…",
-                "Create Contact Sheet…",
-            ]
-        );
-    }
-
-    #[test]
-    fn heic_and_avif_tabs_offer_only_exports_so_transforms_hide() {
-        for path in ["/tmp/photo.heic", "/tmp/photo.heif", "/tmp/photo.avif"] {
-            let rows =
-                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None);
-            let labels: Vec<_> = rows.iter().map(|(label, _)| *label).collect();
-            // HEIC can be watermarked (#639); the others stay export-only.
-            let expected: &[&str] = if path.ends_with(".heic") {
-                &[
-                    "Watermark Image…",
-                    "Generate Thumbnail…",
-                    "Create Contact Sheet…",
-                ]
-            } else {
-                &["Generate Thumbnail…", "Create Contact Sheet…"]
-            };
-            assert_eq!(labels, expected, "{path}");
-        }
-    }
-
-    #[test]
-    fn non_raster_image_tabs_hide_transforms() {
-        let svg = media("/tmp/logo.svg", ViewerKind::Image);
-        let labels: Vec<_> = inspector_transforms(Some(&svg), None, None, None)
-            .iter()
-            .map(|(label, _)| *label)
-            .collect();
-        assert_eq!(
-            labels,
-            [
-                "Optimize SVG Copy…",
-                "Generate Thumbnail…",
-                "Create Contact Sheet…"
-            ]
-        );
-        for path in ["/tmp/anim.gif"] {
-            let labels: Vec<_> =
+    fn image_tabs_have_no_inspector_transforms() {
+        for path in [
+            "/tmp/a.png",
+            "/tmp/a.jpg",
+            "/tmp/photo.heic",
+            "/tmp/photo.heif",
+            "/tmp/photo.avif",
+            "/tmp/logo.svg",
+            "/tmp/anim.gif",
+        ] {
+            assert!(
                 inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
-                    .iter()
-                    .map(|(label, _)| *label)
-                    .collect();
-            assert_eq!(
-                labels,
-                ["Generate Thumbnail…", "Create Contact Sheet…"],
+                    .is_empty(),
                 "{path}"
             );
         }
@@ -1150,6 +1068,18 @@ mod tests {
                         ))
                 )
             });
+            // Image presets now live on the docked toolbar (#721).
+            if matches!(source, MediaSource::StaticRaster { .. }) {
+                assert!(rows.is_empty(), "{source:?}");
+                for preset in &presets {
+                    let command = preset_command(preset);
+                    assert!(
+                        crate::toolbar::image::DECL.places_command(&command),
+                        "{command:?} missing from image toolbar"
+                    );
+                }
+                continue;
+            }
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {
                 assert!(matches!(

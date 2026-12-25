@@ -847,7 +847,7 @@ fn crop_drag_maps_through_zoom_and_view_and_applies(cx: &mut TestAppContext) {
     let h = harness(cx, "crop", "a.png", folder);
     let labels = h.palette(cx);
     assert!(labels.iter().any(|l| l == "Crop"));
-    assert!(labels.iter().any(|l| l == "Crop Center Square"));
+    assert!(labels.iter().any(|l| l == "Cropped Copy (Center Square)"));
 
     h.run(cx, ImageViewCommand::RotateViewCw);
     h.run(cx, ImageViewCommand::ZoomActual);
