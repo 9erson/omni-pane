@@ -34,6 +34,9 @@ fn build_validate_save_and_run_a_two_step_chain(cx: &mut TestAppContext) {
         ws.run(Command::Convert, w, cx);
         ws.convert_select_target(FormatId::Jpeg, w, cx);
         ws.chain_start(w, cx);
+    });
+    cx.run_until_parked();
+    h.with(cx, |ws, _, cx| {
         ws.chain_add(NewStep::Resize, cx);
         ws.chain_raise(1, cx);
         let Some(Overlay::Convert(sheet)) = ws.overlay() else {

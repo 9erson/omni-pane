@@ -2384,6 +2384,35 @@ pub fn inspect_apng_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
 
 const PNG_CONTROL_PROBE_BYTES: u64 = 1024 * 1024;
 
+/// The bytes an animation probe needs: nothing past the magic for a format
+/// that cannot animate, so a folder of large JPEGs stays cheap.
+fn read_animation_candidate(mut file: impl Read) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    (&mut file).take(12).read_to_end(&mut buf).ok()?;
+    let png = buf.starts_with(b"\x89PNG");
+    let animatable = png
+        || buf.starts_with(b"GIF8")
+        || (buf.starts_with(b"RIFF") && buf.get(8..12) == Some(b"WEBP"))
+        || buf.get(4..8) == Some(b"ftyp");
+    if !animatable {
+        return None;
+    }
+    // Still PNGs are the common case and this runs on every applicability
+    // check: `acTL` precedes the pixels, so the head settles it.
+    (&mut file)
+        .take(PNG_CONTROL_PROBE_BYTES - buf.len() as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if png && apng_control(&buf).is_none() {
+        return None;
+    }
+    (&mut file)
+        .take(MAX_ANIMATION_PROBE_BYTES - PNG_CONTROL_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
 /// Bounded filesystem probe for GIF, WebP, APNG and HEIF/AVIF sequence
 /// animation metadata.
 pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
@@ -2392,21 +2421,7 @@ pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let cap = meta.len().min(MAX_ANIMATION_PROBE_BYTES) as usize;
-    let mut buf = Vec::with_capacity(cap.min(65536));
-    // Still PNGs are the common case and this runs on every applicability
-    // check: `acTL` precedes the pixels, so the head settles it.
-    (&mut file)
-        .take(PNG_CONTROL_PROBE_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.starts_with(b"\x89PNG") && apng_control(&buf).is_none() {
-        return None;
-    }
-    (&mut file)
-        .take(MAX_ANIMATION_PROBE_BYTES - PNG_CONTROL_PROBE_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = read_animation_candidate(&mut file)?;
     if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
         inspect_gif_bytes(&buf)
     } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
@@ -5302,5 +5317,30 @@ mod imageio_classification_tests {
         }
         // A text file with a random extension never becomes an image.
         assert_eq!(labeled("notes.foo", b"plain text"), None);
+    }
+}
+
+#[cfg(test)]
+mod animation_probe_tests {
+    use super::*;
+
+    struct Counted(u64);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            // An endless JPEG.
+            for (at, byte) in buf.iter_mut().enumerate() {
+                *byte = [0xFF, 0xD8, 0xFF, 0xE0].get(at).copied().unwrap_or(0);
+            }
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_format_that_cannot_animate_is_settled_by_its_magic() {
+        let mut jpeg = Counted(0);
+        assert!(read_animation_candidate(&mut jpeg).is_none());
+        assert!(jpeg.0 <= 64, "read {} bytes", jpeg.0);
     }
 }

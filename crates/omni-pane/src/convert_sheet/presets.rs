@@ -131,18 +131,28 @@ impl Workspace {
         // Never submit a sheet that was already open.
         self.convert_sheet_cancel(window, cx);
         match subject {
-            Some(PresetSubject::Tab(_)) => self.open_convert_sheet(operation, window, cx),
+            Some(PresetSubject::Tab(_)) => {
+                self.open_convert_sheet(operation, window, cx);
+                self.apply_and_run_preset(preset, window, cx);
+            }
             Some(PresetSubject::Files(paths)) => {
-                self.open_batch_sheet(operation, paths, window, cx)
+                self.open_batch_sheet_then(operation, paths, window, cx, |this, window, cx| {
+                    this.apply_and_run_preset(preset, window, cx)
+                })
             }
-            None => {
-                self.report_toast(
-                    format!("“{}” does not apply to the current file", preset.name),
-                    cx,
-                );
-                return;
-            }
+            None => self.report_toast(
+                format!("“{}” does not apply to the current file", preset.name),
+                cx,
+            ),
         }
+    }
+
+    fn apply_and_run_preset(
+        &mut self,
+        preset: ConvertPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(sheet) = self.convert_sheet_mut() else {
             return;
         };

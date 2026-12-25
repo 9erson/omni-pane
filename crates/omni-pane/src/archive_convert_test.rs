@@ -101,6 +101,14 @@ fn the_archive_view_and_explorer_selection_repack(cx: &mut TestAppContext) {
         .update(cx, |_, w, cx| {
             workspace.update(cx, |ws, cx| {
                 ws.run_with_targets(Command::BatchConvert, Some(targets), w, cx);
+            })
+        })
+        .unwrap();
+    // The selection is inspected off the window thread.
+    cx.run_until_parked();
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
                 ws.convert_select_target(FormatId::TarXz, w, cx);
                 ws.convert_sheet_run(w, cx);
             })

@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::probe::{MediaInfo, StreamKind};
@@ -988,13 +989,40 @@ fn extra_input(
     })
 }
 
+type SubtitleStamp = (std::path::PathBuf, std::time::SystemTime, u64);
+
+/// The last subtitle file checked. The form revalidates on every keystroke,
+/// so an unchanged file is not parsed again.
+fn check_subtitles(path: &Path) -> Result<(), String> {
+    static LAST: Mutex<Option<(SubtitleStamp, Result<(), String>)>> = Mutex::new(None);
+    let load = || super::overlay::load_subtitles(path).map(drop);
+    let Some((modified, len)) = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+    else {
+        return load();
+    };
+    let stamp = (path.to_path_buf(), modified, len);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*last {
+        Some((seen, result)) if *seen == stamp => result.clone(),
+        _ => {
+            let result = load();
+            *last = Some((stamp, result.clone()));
+            result
+        }
+    }
+}
+
 /// Form-level checks the schema cannot express.
 pub(super) fn bounds_errors(schema: &OptionSchema, values: &OptionValues) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     let has = |key: &str| schema.fields.iter().any(|f| f.key == key);
     if has("subtitle_file")
         && let Some(path) = values.get("subtitle_file").and_then(OptionValue::as_text)
-        && let Err(message) = super::overlay::load_subtitles(Path::new(path.trim()))
+        && let Err(message) = check_subtitles(Path::new(path.trim()))
     {
         errors.push(ValidationError {
             key: "subtitle_file",

@@ -659,6 +659,7 @@ fn plan_item(
     for (index, step) in linear.iter().enumerate() {
         match plan_step(step, index, &current, caps, notes) {
             Ok((action, output)) => {
+                let animated = current.is_animated && keeps_frames(&action, current.format);
                 planned.push(PlannedStep {
                     label: step.label(),
                     action,
@@ -667,6 +668,7 @@ fn plan_item(
                 let mut next = SourceInfo::new(output);
                 next.has_alpha = current.has_alpha && output.supports_alpha();
                 next.duration_ms = current.duration_ms;
+                next.is_animated = animated;
                 current = next;
             }
             Err(Refusal::Format(reason)) if index == 0 => return Ok(Err(reason)),
@@ -687,6 +689,16 @@ fn plan_item(
         };
     }
     Ok(Ok(planned))
+}
+
+/// Whether a step run over an animated `input` writes every frame.
+fn keeps_frames(action: &Action, input: FormatId) -> bool {
+    let animates = |f: FormatId| matches!(f, FormatId::Gif | FormatId::WebP);
+    match action {
+        Action::Route { target, .. } => animates(input) && animates(*target),
+        Action::Strip => true,
+        Action::Watermark { .. } | Action::Pdf(_) => false,
+    }
 }
 
 fn plan_step(
@@ -757,7 +769,9 @@ fn plan_step(
             if *width == 0 || *height == 0 {
                 return Err(Refusal::Chain("Enter a size of at least 1 pixel".into()));
             }
-            pixel_step(info, "resized", notes)?;
+            // Resizing a GIF or WebP rewrites every frame.
+            let flattens = !matches!(format, FormatId::Gif | FormatId::WebP);
+            pixel_step(info, "resized", flattens, notes)?;
             let mut values = same_format_values(format);
             values.insert("fit".into(), OptionValue::Choice("max".into()));
             values.insert(
@@ -793,7 +807,7 @@ fn plan_step(
                     format,
                 ));
             }
-            pixel_step(info, "watermarked", notes)?;
+            pixel_step(info, "watermarked", true, notes)?;
             note(
                 notes,
                 FidelitySeverity::Info,
@@ -913,7 +927,12 @@ fn pdf_only(info: &SourceInfo, verb: &str) -> Result<(), Refusal> {
     }
 }
 
-fn pixel_step(info: &SourceInfo, verb: &str, notes: &mut Vec<FidelityNote>) -> Result<(), Refusal> {
+fn pixel_step(
+    info: &SourceInfo,
+    verb: &str,
+    flattens: bool,
+    notes: &mut Vec<FidelityNote>,
+) -> Result<(), Refusal> {
     let format = info.format;
     if !writable_image(format) {
         return Err(Refusal::Format(format!(
@@ -921,7 +940,7 @@ fn pixel_step(info: &SourceInfo, verb: &str, notes: &mut Vec<FidelityNote>) -> R
             format.label()
         )));
     }
-    if info.is_animated {
+    if info.is_animated && flattens {
         note(
             notes,
             FidelitySeverity::Warning,

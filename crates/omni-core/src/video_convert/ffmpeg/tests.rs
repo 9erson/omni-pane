@@ -374,3 +374,23 @@ fn a_real_mkv_remuxes_and_transcodes_with_progress() {
     assert!(!dir.join("remux.progress").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn an_unchanged_subtitle_file_is_checked_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cues.srt");
+    let good = "1\n00:00:00,000 --> 00:00:01,000\nHello\n";
+    std::fs::write(&path, good).unwrap();
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(check_subtitles(&path).is_ok());
+
+    // Same size and time: not read again.
+    std::fs::write(&path, "x".repeat(good.len())).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(stamp).unwrap();
+    assert!(check_subtitles(&path).is_ok());
+
+    file.set_modified(stamp + std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(check_subtitles(&path).is_err());
+}

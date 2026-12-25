@@ -423,3 +423,26 @@ fn ctrl_c_cancels_and_removes_the_staging_folders() {
     assert!(!names.iter().any(|n| n.starts_with('.')), "{names:?}");
     assert!(names.iter().filter(|n| n.ends_with(".webp")).count() < 30);
 }
+
+#[test]
+fn list_formats_offers_only_what_convert_runs() {
+    let dir = Box_::new();
+    let listed = dir.json(0, &["list-formats"]);
+    let row = |key: &str| {
+        listed["formats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == key)
+            .unwrap()["targets"]
+            .clone()
+    };
+    // Web PDF and image-to-PDF need the desktop app.
+    for source in ["html", "png"] {
+        let targets = row(source);
+        assert!(
+            !targets.as_array().unwrap().iter().any(|t| t == "pdf"),
+            "{source}: {targets}"
+        );
+    }
+}

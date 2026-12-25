@@ -346,3 +346,27 @@ fn merge_selected_pdfs_is_offered_only_for_several_pdfs(cx: &mut TestAppContext)
         assert_eq!(h.offers(cx, LABEL), offered, "{names:?}");
     }
 }
+
+#[gpui::test]
+fn the_selection_is_probed_off_the_window_thread_and_can_be_abandoned(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    h.select(cx, &["good.png", "notes.pdf"]);
+    let open = |cx: &mut TestAppContext, cancel: bool| {
+        h.window
+            .update(cx, |_, window, cx| {
+                h.workspace.update(cx, |ws, cx| {
+                    ws.run(Command::BatchConvert, window, cx);
+                    // Nothing has been read yet, so there is no sheet.
+                    assert!(!ws.has_overlay());
+                    if cancel {
+                        ws.convert_sheet_cancel(window, cx);
+                    }
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| h.workspace.read(cx).has_overlay())
+    };
+    assert!(!open(cx, true));
+    assert!(open(cx, false));
+}

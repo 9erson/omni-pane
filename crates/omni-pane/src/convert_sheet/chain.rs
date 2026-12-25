@@ -173,9 +173,22 @@ impl Workspace {
         let Some(sheet) = self.convert_sheet_mut() else {
             return;
         };
-        let sources = match &sheet.batch {
-            Some(batch) => batch.sources.clone(),
-            None => vec![BatchSource::probe(&sheet.source.base_path)],
+        let batch = sheet.batch.as_ref().map(|batch| batch.sources.clone());
+        let base = sheet.source.base_path.clone();
+        match batch {
+            Some(sources) => self.chain_seed(sources, window, cx),
+            None => self.probe_then(vec![base], window, cx, Self::chain_seed),
+        }
+    }
+
+    fn chain_seed(
+        &mut self,
+        sources: Vec<BatchSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sheet) = self.convert_sheet_mut() else {
+            return;
         };
         let editor = sheet.source.editor_snapshot.is_some();
         let seed = sheet.form_step();
@@ -277,11 +290,20 @@ impl Workspace {
         let Some(chain) = self.chain_mut() else {
             return;
         };
-        chain.sources = chain
-            .sources
-            .iter()
-            .map(|source| BatchSource::probe(&source.path))
-            .collect();
+        let paths = chain.sources.iter().map(|s| s.path.clone()).collect();
+        self.probe_then(paths, window, cx, Self::chain_submit);
+    }
+
+    fn chain_submit(
+        &mut self,
+        sources: Vec<BatchSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chain) = self.chain_mut() else {
+            return;
+        };
+        chain.sources = sources;
         chain.revalidate(cx);
         if !chain.can_run(cx) {
             cx.notify();
@@ -439,13 +461,14 @@ impl Workspace {
         };
         // Never submit a sheet that was already open.
         self.convert_sheet_cancel(window, cx);
-        let sources: Vec<BatchSource> = paths.iter().map(|p| BatchSource::probe(p)).collect();
-        let plan = validate_pipeline(&recipe, &sources, &crate::engines::capabilities(cx));
-        match plan {
-            Ok(plan) if !plan.needs_password() => self.submit_pipeline(plan, None, window, cx),
-            // The sheet shows what still needs an answer.
-            _ => self.open_chain_sheet(sources, recipe, window, cx),
-        }
+        self.probe_then(paths, window, cx, move |this, sources, window, cx| {
+            let plan = validate_pipeline(&recipe, &sources, &crate::engines::capabilities(cx));
+            match plan {
+                Ok(plan) if !plan.needs_password() => this.submit_pipeline(plan, None, window, cx),
+                // The sheet shows what still needs an answer.
+                _ => this.open_chain_sheet(sources, recipe, window, cx),
+            }
+        });
     }
 
     /// `Run PDF Pipeline…`: the builder over the selected PDFs.
@@ -470,12 +493,13 @@ impl Workspace {
             return;
         }
         self.convert_sheet_cancel(window, cx);
-        let sources = paths.iter().map(|p| BatchSource::probe(p)).collect();
         let recipe = PipelineRecipe {
             name: "Pipeline".into(),
             ..PipelineRecipe::default()
         };
-        self.open_chain_sheet(sources, recipe, window, cx);
+        self.probe_then(paths, window, cx, move |this, sources, window, cx| {
+            this.open_chain_sheet(sources, recipe, window, cx);
+        });
     }
 
     fn open_chain_sheet(

@@ -324,6 +324,9 @@ fn name(path: &Path) -> String {
 use tab_view::TabView;
 
 struct Workspace {
+    /// Files being inspected for a conversion sheet; replaced or dropped to
+    /// cancel.
+    probe_task: Option<gpui::Task<()>>,
     // GPUI rebuilds the handle between mouse-down and the drag threshold.
     resize_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     id: i64,

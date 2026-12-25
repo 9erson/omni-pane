@@ -904,6 +904,27 @@ impl Workspace {
         .detach();
     }
 
+    /// Inspect `paths` on the background executor, then carry on with what was
+    /// found. Probing decodes headers, too slow for the window thread.
+    pub(crate) fn probe_then(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<BatchSource>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let probe = cx.background_executor().spawn(async move {
+            paths
+                .iter()
+                .map(|p| BatchSource::probe(p))
+                .collect::<Vec<_>>()
+        });
+        self.probe_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let sources = probe.await;
+            let _ = weak.update_in(cx, |this, window, cx| then(this, sources, window, cx));
+        }));
+    }
+
     /// Open `ConvertSheet` over a file selection (#624).
     pub(crate) fn open_batch_sheet(
         &mut self,
@@ -912,7 +933,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sources: Vec<BatchSource> = paths.iter().map(|p| BatchSource::probe(p)).collect();
+        self.open_batch_sheet_then(operation, paths, window, cx, |_, _, _| {});
+    }
+
+    /// [`Self::open_batch_sheet`], running `opened` once the sheet is up.
+    pub(crate) fn open_batch_sheet_then(
+        &mut self,
+        operation: OperationKind,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        opened: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.probe_then(
+            paths.clone(),
+            window,
+            cx,
+            move |this, sources, window, cx| {
+                this.present_batch_sheet(operation, paths, sources, window, cx);
+                opened(this, window, cx);
+            },
+        );
+    }
+
+    fn present_batch_sheet(
+        &mut self,
+        operation: OperationKind,
+        paths: Vec<PathBuf>,
+        sources: Vec<BatchSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let infos = || sources.iter().filter_map(|s| s.info.as_ref());
         if !convert::batch_applicable(&paths, operation) {
             self.report_toast("No convertible file in the selection", cx);
@@ -1086,6 +1137,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A sheet opened now wins over one still being probed for.
+        self.probe_task = None;
         crate::svg_raster::register_converters();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter target format…"));
         cx.subscribe_in(
@@ -1505,6 +1558,7 @@ impl Workspace {
     }
 
     pub(crate) fn convert_sheet_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.probe_task = None;
         if self.convert_sheet_mut().is_none() {
             return;
         }

@@ -324,3 +324,35 @@ fn a_target_sharing_an_extension_keeps_its_identity() {
         assert_eq!(target_named(&target_key(*format)), Some(*format));
     }
 }
+
+#[test]
+fn animation_is_tracked_from_step_to_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let gif = dir.path().join("a.gif");
+    let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    for shade in [0, 200] {
+        encoder
+            .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                8,
+                8,
+                image::Rgba([shade, shade, shade, 255]),
+            )))
+            .unwrap();
+    }
+    drop(encoder);
+    let flattened = |steps| {
+        plan(steps, std::slice::from_ref(&gif))
+            .unwrap()
+            .notes
+            .iter()
+            .any(|note| note.title == "Animation will be flattened")
+    };
+    let mark = || PipelineStep::Watermark {
+        text: "draft".into(),
+        corner: Corner::default(),
+    };
+    assert!(!flattened(vec![resize(4)]));
+    assert!(!flattened(vec![convert("webp")]));
+    assert!(flattened(vec![convert("webp"), mark()]));
+    assert!(flattened(vec![resize(4), mark()]));
+}

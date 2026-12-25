@@ -392,6 +392,7 @@ impl Workspace {
         let explorer = Self::files(state.roots().to_vec(), None, w, cx);
         let mut this = Self {
             resize_origin: Default::default(),
+            probe_task: None,
             id,
             state,
             views: HashMap::new(),
