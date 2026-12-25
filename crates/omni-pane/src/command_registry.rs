@@ -2030,6 +2030,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Capture Signature from Camera…",
+        pdf(PdfCommand::CaptureSignatureFromCamera),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Copy Selection",
         sheet(SheetCommand::CopySelection),
         CommandScope::Viewer(ViewerKind::Sheet),

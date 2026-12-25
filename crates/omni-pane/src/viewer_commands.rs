@@ -757,6 +757,8 @@ pub(crate) enum PdfCommand {
     CaptureSignature,
     /// Capture a signature from an iPhone or iPad photo (#444).
     CaptureSignatureFromDevice,
+    /// Capture a signature with the Mac's camera (#444).
+    CaptureSignatureFromCamera,
     /// Place saved signature `index` from the library at the center of the
     /// page being viewed (#444), as an undoable markup object.
     PlaceSavedSignature(usize),

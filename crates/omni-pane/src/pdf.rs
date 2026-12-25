@@ -5152,9 +5152,16 @@ impl PdfView {
             PdfCommand::InsertBlankPage => self.insert_blank_page(window, cx),
             PdfCommand::InsertPagesFromFile => self.pick_and_insert_pages(window, cx),
             PdfCommand::InsertPagesFromScanner => self.scan_and_insert_pages(window, cx),
-            PdfCommand::CaptureSignatureFromDevice => {
-                self.capture_signature_from_device(window, cx)
-            }
+            PdfCommand::CaptureSignatureFromDevice => self.capture_signature_from_device(
+                omni_core::device_import::DeviceSource::Device,
+                window,
+                cx,
+            ),
+            PdfCommand::CaptureSignatureFromCamera => self.capture_signature_from_device(
+                omni_core::device_import::DeviceSource::Camera,
+                window,
+                cx,
+            ),
             PdfCommand::SelectAllPages => {
                 if self.rail == Some(Rail::Thumbnails) && self.error.is_none() {
                     self.rail_selection.select_all(self.session.page_count());
@@ -8595,6 +8602,7 @@ impl Render for PdfView {
                             | PdfCommand::DrawLoupe
                             | PdfCommand::CaptureSignature
                             | PdfCommand::CaptureSignatureFromDevice
+                            | PdfCommand::CaptureSignatureFromCamera
                             | PdfCommand::RedactRegion
                             | PdfCommand::SearchAndRedact
                             | PdfCommand::SignWithCertificate

@@ -30,10 +30,11 @@ pub(super) fn preview_strokes(content: &SignatureContent, box_aspect: f64) -> Ve
 }
 
 impl PdfView {
-    /// Open the capture panel and fill it from an iPhone or iPad photo. The
-    /// user still reviews it and chooses Save & Place.
+    /// Open the capture panel and fill it from a camera, iPhone or iPad
+    /// photo. The user still reviews it and chooses Save & Place.
     pub(super) fn capture_signature_from_device(
         &mut self,
+        source: DeviceSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -42,7 +43,7 @@ impl PdfView {
             return;
         }
         self.set_capture_mode(signatures::CaptureMode::Draw, cx);
-        let outcome = crate::device_import::request(DeviceSource::Device, false, window, cx);
+        let outcome = crate::device_import::request(source, false, window, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let result = match outcome.await {
                 Ok(DeviceOutcome::Data { bytes, .. }) => cx
@@ -164,19 +165,22 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        device_fixture(DeviceOutcome::Data {
-            bytes,
-            extension: "png",
-        });
-        h.update(|view, window, cx| {
-            view.apply_pdf_command(PdfCommand::CaptureSignatureFromDevice, window, cx)
-        });
-        h.settle(|view| {
-            view.signature_capture
-                .as_ref()
-                .is_some_and(|panel| panel.imported.is_some())
-        });
-        assert_eq!(device_requests(), [(DeviceSource::Device, false)]);
+        for (command, source) in [
+            (PdfCommand::CaptureSignatureFromCamera, DeviceSource::Camera),
+            (PdfCommand::CaptureSignatureFromDevice, DeviceSource::Device),
+        ] {
+            device_fixture(DeviceOutcome::Data {
+                bytes: bytes.clone(),
+                extension: "png",
+            });
+            h.update(|view, window, cx| view.apply_pdf_command(command, window, cx));
+            h.settle(|view| {
+                view.signature_capture
+                    .as_ref()
+                    .is_some_and(|panel| panel.imported.is_some())
+            });
+            assert_eq!(device_requests().last(), Some(&(source, false)));
+        }
 
         h.update(|view, window, cx| view.commit_signature_capture(window, cx));
         h.settle(|view| !view.page_mutation && view.session.pages()[0].signatures.len() == 1);

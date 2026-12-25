@@ -1152,7 +1152,23 @@ impl PdfView {
                             .small()
                             .label("From iPhone or iPad…")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.capture_signature_from_device(window, cx);
+                                this.capture_signature_from_device(
+                                    omni_core::device_import::DeviceSource::Device,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("sig-camera")
+                            .small()
+                            .label("From Camera…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.capture_signature_from_device(
+                                    omni_core::device_import::DeviceSource::Camera,
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             );
