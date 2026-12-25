@@ -5820,7 +5820,9 @@ impl PdfView {
                             this.session
                                 .seed_markup(page as usize, markup.shapes, placements);
                         }
-                        this.edit_status = this.reloaded_status.take();
+                        // The reset cleared the status, so one here was said
+                        // during the reload, by a save that ended first.
+                        this.edit_status = this.reloaded_status.take().or(this.edit_status.take());
                         this.refresh_markup(window, cx);
                         this.refresh_form_fields(window, cx);
                         if need_scroll {
@@ -5829,7 +5831,7 @@ impl PdfView {
                     }
                     Err(reason) => {
                         // Anything started while it was opening goes too.
-                        let status = this.reloaded_status.take();
+                        let status = this.reloaded_status.take().or(this.edit_status.take());
                         this.reset_document(window, cx);
                         this.probed = true;
                         this.shell.watch.observe(observed);
