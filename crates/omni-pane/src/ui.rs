@@ -60,6 +60,15 @@ pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSVi
     }
 }
 
+/// The state of a checkbox or radio button for assistive technology.
+pub(crate) fn toggled(on: bool) -> gpui::accesskit::Toggled {
+    if on {
+        gpui::accesskit::Toggled::True
+    } else {
+        gpui::accesskit::Toggled::False
+    }
+}
+
 /// Text for assistive technology to announce when it appears or changes,
 /// where the screen already shows it another way.
 pub(crate) fn said(
@@ -72,6 +81,19 @@ pub(crate) fn said(
         .size_0()
         .overflow_hidden();
     if urgent { region.assertive() } else { region }
+}
+
+/// A click, also taken from assistive technology. Without its own handler a
+/// press is a synthetic click at the element's centre, which a control
+/// scrolled out of view never receives.
+pub(crate) fn pressable(
+    el: gpui::Stateful<gpui::Div>,
+    cx: &Context<Workspace>,
+    press: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let click = press.clone();
+    el.on_click(cx.listener(move |this, _, w, cx| click(this, w, cx)))
+        .on_a11y_action(AccessibleAction::Click, on_press(cx, press))
 }
 
 /// A press from assistive technology, run on the workspace as a click is.
@@ -1127,6 +1149,10 @@ impl Workspace {
         }
     }
 
+    fn is_modal(&self) -> bool {
+        self.overlay.is_some() || self.slideshow.active()
+    }
+
     /// Panes have no visible name, so several are numbered in reading order.
     fn pane_name(&self, id: Id) -> String {
         let panes = self.state.layout().panes();
@@ -1191,6 +1217,10 @@ fn inspector_value_column(
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_window_title(w, cx);
+        if self.overlay.is_none() && w.is_a11y_active() {
+            let tab = self.state.current();
+            self.focus_before_overlay = w.focused(cx).map(|focus| (focus, tab));
+        }
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
@@ -1445,6 +1475,20 @@ impl Render for Workspace {
                 }),
             )
             .child(self.drag_threshold_capture(cx))
+            // Everything a dialog covers is one group, hidden from assistive
+            // technology while the dialog is open.
+            .child(
+                div()
+                    .id("workspace-content")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(self.is_modal(), |d| {
+                        d.role(Role::Group)
+                            .aria_label("Behind Dialog")
+                            .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+                    })
             .child(self.title_strip(w, cx))
             .child(
                 div()
@@ -2235,11 +2279,11 @@ impl Render for Workspace {
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().muted))
                                                         .child(label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, w, cx| {
-                                                                this.run(command, w, cx);
-                                                            },
-                                                        ))
+                                                        .map(|el| {
+ pressable(el, cx, move |this, w, cx| {
+ this.run(command, w, cx)
+ })
+ })
                                                 }),
                                             )
                                         },
@@ -2482,15 +2526,15 @@ impl Render for Workspace {
                                                     ))
                                                     .cursor_pointer()
                                                     .hover(|s| s.text_color(cx.theme().primary))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
+                                                    .map(|el| {
+                                                        pressable(el, cx, move |this, _, cx| {
                                                             this.copy_inspector_metadata(
                                                                 &click_label,
                                                                 &click_value,
                                                                 cx,
                                                             );
-                                                        },
-                                                    ));
+                                                        })
+                                                    });
                                             } else {
                                                 value_el = value_el
                                                     .role(Role::Label)
@@ -2525,6 +2569,7 @@ impl Render for Workspace {
                                 }),
                         )
                     }),
+            )
             )
             .child(self.toast_pills(cx))
             .children(self.job_announcements(w, cx))

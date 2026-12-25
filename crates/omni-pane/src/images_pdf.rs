@@ -145,7 +145,7 @@ impl Workspace {
     pub(crate) fn close_images_pdf_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -197,6 +197,10 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
             let step = |id: &'static str, text: &'static str, to: Option<usize>| {
                 crate::ui::labeled_button((id, i), gpui_component::Size::XSmall)
                     .label(text)
+                    .accessibility_label(format!(
+                        "Move {label} {}",
+                        if text == "↑" { "up" } else { "down" }
+                    ))
                     .disabled(to.is_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(to) = to {
@@ -222,7 +226,7 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
                     let from = page.index;
                     this.edit_images_pdf(|s| s.move_to(from, i), cx);
                 }))
-                .child(div().flex_1().truncate().child(label))
+                .child(div().flex_1().truncate().child(label.clone()))
                 .child(up)
                 .child(down)
                 .child(
@@ -231,6 +235,7 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
                         gpui_component::Size::XSmall,
                     )
                     .label("Remove")
+                    .accessibility_label(format!("Remove {label}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.edit_images_pdf(
                             |s| {
@@ -275,6 +280,8 @@ pub(crate) fn render_overlay_images_pdf(
                     .child(div().w(px(90.)).child(field.label))
                     .children(choices.iter().map(|&(value, label)| {
                         crate::ui::labeled_button(value, gpui_component::Size::XSmall)
+                            .accessibility_label(format!("{}: {label}", field.label))
+                            .aria_selected(value == selected)
                             .label(label)
                             .when(value == selected, |b| b.primary())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -292,6 +299,9 @@ pub(crate) fn render_overlay_images_pdf(
         .flex_col()
         .gap_2()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .track_focus(&sheet.focus)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {

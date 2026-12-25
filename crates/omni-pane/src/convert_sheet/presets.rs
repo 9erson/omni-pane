@@ -352,7 +352,11 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                 div()
                     .flex()
                     .gap_1()
-                    .child(div().flex_1().child(Input::new(input).xsmall()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(input).xsmall().aria_label("Name")),
+                    )
                     .child(
                         crate::ui::labeled_button(
                             "convert-save-preset-confirm",

@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod accessibility_dialogs_test;
+#[cfg(test)]
 mod accessibility_explorer_test;
 #[cfg(test)]
 mod accessibility_status_test;
@@ -391,6 +393,10 @@ struct Workspace {
     focus: FocusHandle,
     zen: omni_core::ZenSidebar,
     overlay: Option<Overlay>,
+    /// Held by the overlay's dialog, so Tab stays inside it.
+    overlay_focus: gpui::FocusHandle,
+    /// What had focus, and on which tab, before the open overlay.
+    focus_before_overlay: Option<(gpui::FocusHandle, omni_core::Id)>,
     settings: Settings,
     pending: Option<Task<()>>,
     previews: HashMap<Id, live_preview::Preview>,

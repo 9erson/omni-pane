@@ -307,7 +307,10 @@ pub(crate) fn render_section(
             .flex()
             .flex_col()
             .gap_1()
-            .child("Conversion Presets & Pipelines")
+            .child(crate::settings_panel::heading(
+                "settings-presets-heading",
+                "Conversion Presets & Pipelines",
+            ))
             .when_some(library.error.clone(), |el, error| {
                 el.child(
                     div()
@@ -375,12 +378,17 @@ fn render_row(
         .gap_1()
         .text_size(px(12.))
         .child(match &renaming {
-            Some(input) => div().flex_1().child(Input::new(input).xsmall()),
-            None => div().flex_1().min_w_0().truncate().child(if builtin {
-                format!("{name} · Built-in")
-            } else {
-                name.to_owned()
-            }),
+            Some(input) => div()
+                .flex_1()
+                .child(Input::new(input).xsmall().aria_label("Preset name")),
+            None => div().flex_1().min_w_0().truncate().child(gpui::Text::new(
+                ("preset-name", index).into(),
+                if builtin {
+                    format!("{name} · Built-in").into()
+                } else {
+                    name.to_owned().into()
+                },
+            )),
         })
         .when(renaming.is_some(), |el| {
             el.child(
@@ -397,6 +405,7 @@ fn render_row(
             el.child(
                 crate::ui::labeled_button(("preset-rename", index), gpui_component::Size::XSmall)
                     .label("Rename")
+                    .accessibility_label(format!("Rename {name}"))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.preset_start_rename(rename_id.clone(), w, cx);
                     })),
@@ -405,12 +414,21 @@ fn render_row(
         .child(
             crate::ui::labeled_button(("preset-duplicate", index), gpui_component::Size::XSmall)
                 .label("Duplicate")
+                .accessibility_label(format!("Duplicate {name}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.preset_duplicate(&copy_id, cx);
                 })),
         )
         .child(
             crate::ui::labeled_button(("preset-delete", index), gpui_component::Size::XSmall)
+                .accessibility_label(format!(
+                    "{} {name}",
+                    match (builtin, confirming) {
+                        (true, _) => "Hide",
+                        (false, true) => "Confirm Delete",
+                        (false, false) => "Delete",
+                    }
+                ))
                 .label(match (builtin, confirming) {
                     (true, _) => "Hide",
                     (false, true) => "Confirm Delete",

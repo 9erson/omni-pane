@@ -10,11 +10,11 @@ use gpui::prelude::{
 };
 use gpui::{
     Action, App, AppContext as _, AsKeystroke as _, ClipboardItem, Context, Entity, KeyBinding,
-    KeyContext, Keystroke, Menu, MenuItem, OsAction, PathPromptOptions, PromptLevel,
+    KeyContext, Keystroke, Menu, MenuItem, OsAction, PathPromptOptions, PromptLevel, Role,
     SystemMenuType, Window, div, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Root,
+    ActiveTheme, FocusTrapElement as _, Root,
     input::{InputEvent, InputState},
     kbd::Kbd,
 };
@@ -571,6 +571,29 @@ pub(super) enum Overlay {
     Archive(crate::archive_sheet::ArchiveSheet),
     /// #620: the runtime-only Job Activity Popover.
     Jobs(crate::jobs_popover::JobsPopover),
+}
+impl Overlay {
+    /// The title the dialog shows and is named by.
+    pub(crate) fn title(&self) -> &'static str {
+        match self {
+            Overlay::Palette { .. } => "Commands",
+            Overlay::Settings { .. } => "Settings",
+            Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
+            Overlay::FindRoots { .. } => "Find & Replace Across Roots",
+            Overlay::Conflict { .. } => "Extraction Collisions",
+            Overlay::Password { .. } => "Archive Password",
+            Overlay::Convert(sheet) => sheet.operation.label(),
+            Overlay::AudioJoin(sheet) => sheet.label(),
+            Overlay::ImagesPdf(_) => "Combine Images to PDF",
+            Overlay::Jobs(_) => "Background Jobs",
+            Overlay::AudioTags(_) => "Edit Audio Metadata",
+            Overlay::Metadata(sheet) => match sheet.target {
+                omni_core::metadata_io::EditTarget::Pdf => "Edit PDF Metadata",
+                _ => "Edit Metadata",
+            },
+            Overlay::Archive(_) => "Create Archive",
+        }
+    }
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -3675,28 +3698,31 @@ impl Workspace {
             self.run_palette_command(cmd, w, cx);
         }
     }
+    /// The dialog's Close button.
+    fn close_overlay(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // #415: closing the conflict sheet is a cancellation, so it reports
+        // like one.
+        if matches!(self.overlay, Some(Overlay::Conflict { .. })) {
+            self.conflict_cancelled(w, cx);
+        } else if matches!(self.overlay, Some(Overlay::Password { .. })) {
+            self.password_cancelled(w, cx);
+        } else if matches!(self.overlay, Some(Overlay::Convert { .. })) {
+            self.convert_sheet_cancel(w, cx);
+        } else if matches!(self.overlay, Some(Overlay::Archive(_))) {
+            self.archive_sheet_cancel(w, cx);
+        } else if matches!(self.overlay, Some(Overlay::Jobs(_))) {
+            self.close_jobs_popover(w, cx);
+        } else {
+            self.dismiss_overlay();
+            self.focus_after_overlay(w, cx);
+        }
+    }
+
     pub(super) fn render_overlay(&self, w: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(overlay) = &self.overlay else {
             return div().into_any_element();
         };
-        let label = match overlay {
-            Overlay::Palette { .. } => "Commands",
-            Overlay::Settings { .. } => "Settings",
-            Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
-            Overlay::FindRoots { .. } => "Find & Replace Across Roots",
-            Overlay::Conflict { .. } => "Extraction Collisions",
-            Overlay::Password { .. } => "Archive Password",
-            Overlay::Convert(sheet) => sheet.operation.label(),
-            Overlay::AudioJoin(sheet) => sheet.label(),
-            Overlay::ImagesPdf(_) => "Combine Images to PDF",
-            Overlay::Jobs(_) => "Background Jobs",
-            Overlay::AudioTags(_) => "Edit Audio Metadata",
-            Overlay::Metadata(sheet) => match sheet.target {
-                omni_core::metadata_io::EditTarget::Pdf => "Edit PDF Metadata",
-                _ => "Edit Metadata",
-            },
-            Overlay::Archive(_) => "Create Archive",
-        };
+        let label = overlay.title();
         div()
             .absolute()
             .inset_0()
@@ -3708,6 +3734,10 @@ impl Workspace {
             .child(
                 div()
                     .id("workspace-overlay")
+                    .role(Role::Dialog)
+                    .aria_label(label)
+                    // GPUI has no setter for a modal node.
+                    .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
                     .mt(px(40.))
                     .max_h(relative(0.85))
                     .overflow_y_scroll()
@@ -3784,26 +3814,26 @@ impl Workspace {
                     .child(
                         div()
                             .id("dismiss-overlay")
+                            .role(Role::Button)
+                            .aria_label("Close")
                             .child("Close")
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                // #415: closing the conflict sheet is a
-                                // cancellation, so it reports like one.
-                                if matches!(this.overlay, Some(Overlay::Conflict { .. })) {
-                                    this.conflict_cancelled(w, cx);
-                                } else if matches!(this.overlay, Some(Overlay::Password { .. })) {
-                                    this.password_cancelled(w, cx);
-                                } else if matches!(this.overlay, Some(Overlay::Convert { .. })) {
-                                    this.convert_sheet_cancel(w, cx);
-                                } else if matches!(this.overlay, Some(Overlay::Archive(_))) {
-                                    this.archive_sheet_cancel(w, cx);
-                                } else if matches!(this.overlay, Some(Overlay::Jobs(_))) {
-                                    this.close_jobs_popover(w, cx);
-                                } else {
-                                    this.dismiss_overlay();
-                                    this.focus_current(w, cx);
-                                }
-                            })),
-                    ),
+                            .map(|el| {
+                                crate::ui::pressable(el, cx, move |this, w, cx| {
+                                    this.close_overlay(w, cx)
+                                })
+                            }),
+                    )
+                    // A sheet handles its own Escape; this covers focus
+                    // resting on the dialog itself.
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+                        if event.keystroke.key == "escape" && this.overlay_focus.is_focused(w) {
+                            this.close_overlay(w, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    // A click on blank space leaves focus where it is.
+                    .on_mouse_down(gpui::MouseButton::Left, |_, w, _| w.prevent_default())
+                    .focus_trap("workspace-overlay", &self.overlay_focus),
             )
             .into_any_element()
     }

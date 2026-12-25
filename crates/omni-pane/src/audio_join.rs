@@ -295,7 +295,7 @@ impl Workspace {
     pub(crate) fn close_audio_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -336,6 +336,8 @@ fn choices<T: Clone + PartialEq + 'static>(
         .children(options.into_iter().enumerate().map(|(i, (label, value))| {
             let chosen = value == selected;
             crate::ui::labeled_button((key, i), gpui_component::Size::XSmall)
+                .accessibility_label(format!("{title}: {label}"))
+                .aria_selected(chosen)
                 .label(label)
                 .when(chosen, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -404,22 +406,27 @@ fn track_rows(sheet: &AudioJoinSheet, cx: &mut Context<Workspace>) -> AnyElement
                         i + 1,
                         crate::name(track)
                     )))
-                    .child(step("audio-join-up", "↑", -1).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.edit_audio_sheet(|s| s.move_track(i, -1), cx);
-                        },
-                    )))
-                    .child(step("audio-join-down", "↓", 1).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.edit_audio_sheet(|s| s.move_track(i, 1), cx);
-                        },
-                    )))
+                    .child(
+                        step("audio-join-up", "↑", -1)
+                            .accessibility_label(format!("Move {} up", crate::name(track)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_audio_sheet(|s| s.move_track(i, -1), cx);
+                            })),
+                    )
+                    .child(
+                        step("audio-join-down", "↓", 1)
+                            .accessibility_label(format!("Move {} down", crate::name(track)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_audio_sheet(|s| s.move_track(i, 1), cx);
+                            })),
+                    )
                     .child(
                         crate::ui::labeled_button(
                             ("audio-join-remove", i),
                             gpui_component::Size::XSmall,
                         )
                         .label("Remove")
+                        .accessibility_label(format!("Remove {}", crate::name(track)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.edit_audio_sheet(|s| s.remove_track(i), cx);
                         })),
@@ -558,6 +565,9 @@ pub(crate) fn render_overlay_audio_join(
         .flex_col()
         .gap_2()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .track_focus(&sheet.focus)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             match event.keystroke.key.as_str() {
@@ -584,7 +594,8 @@ pub(crate) fn render_overlay_audio_join(
                 .child("New files are written beside the source; nothing is replaced."),
         )
         .when_some(blocker.clone(), |el, reason| {
-            el.child(div().text_color(cx.theme().danger).child(reason))
+            el.child(div().text_color(cx.theme().danger).child(reason.clone()))
+                .child(crate::ui::said("audio-join-blocker", reason, true))
         })
         .child(
             div()

@@ -718,6 +718,10 @@ impl Workspace {
         };
         Some(
             div()
+                .id("slideshow")
+                .role(gpui::Role::Dialog)
+                .aria_label("Slideshow")
+                .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
                 .key_context("Slideshow")
                 .track_focus(&self.slideshow.focus)
                 .absolute()
@@ -742,7 +746,10 @@ impl Workspace {
                                 .bg(gpui::black().opacity(0.55))
                                 .text_color(gpui::white())
                                 .text_size(px(12.))
-                                .child(format!("{ordinal} · {state}")),
+                                .child(gpui::Text::new(
+                                    "slideshow-state".into(),
+                                    format!("{ordinal} · {state}").into(),
+                                )),
                         ),
                 )
                 .into_any_element(),

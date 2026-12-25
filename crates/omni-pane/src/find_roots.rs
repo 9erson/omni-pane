@@ -681,6 +681,16 @@ impl FindRootsPanel {
         Self::start_scan(workspace, cx);
     }
 
+    /// The search's state, as announced.
+    fn status(&self) -> String {
+        match &self.results {
+            _ if self.searching => "Searching…".to_owned(),
+            Some(outcome) if outcome.matches.is_empty() => empty_scan_message(outcome).to_string(),
+            Some(outcome) => format!("{} matches", outcome.matches.len()),
+            None => "Type a query and press Enter to search".to_owned(),
+        }
+    }
+
     pub(crate) fn render(
         &self,
         el: gpui::Stateful<gpui::Div>,
@@ -690,6 +700,7 @@ impl FindRootsPanel {
             InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
             StatefulInteractiveElement, Styled, div, prelude::*, px,
         };
+        use gpui_base::A11yDisabledExt as _;
         use gpui_component::{ActiveTheme, input::Input};
         el.w(px(560.))
             .key_context(crate::command_registry::KEY_CTX_FIND_ROOTS)
@@ -697,7 +708,7 @@ impl FindRootsPanel {
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         this.dismiss_overlay();
-                        this.focus_current(w, cx);
+                        this.focus_after_overlay(w, cx);
                         cx.stop_propagation();
                     }
                     "up" | "down" => {
@@ -730,15 +741,21 @@ impl FindRootsPanel {
             .child(
                 div()
                     .id("find-roots-replace-all")
+                    .role(gpui::Role::Button)
+                    .aria_label("Replace All")
                     .when(self.searching, |el| el.opacity(0.5))
                     .child("Replace All")
                     .on_click(cx.listener(|this, _, w, cx| {
                         Self::replace_all(this, w, cx);
-                    })),
+                    }))
+                    .a11y_disabled(self.searching),
             )
             .child(
                 div()
                     .id("find-roots-case")
+                    .role(gpui::Role::CheckBox)
+                    .aria_label("Match case")
+                    .aria_toggled(crate::ui::toggled(self.case_sensitive))
                     .child(format!(
                         "Match case: {}",
                         if self.case_sensitive { "On" } else { "Off" }
@@ -757,6 +774,7 @@ impl FindRootsPanel {
                         cx.notify();
                     })),
             )
+            .child(crate::ui::said("find-roots-status", self.status(), false))
             .child(if self.searching {
                 div().child("Searching…").into_any_element()
             } else if let Some(outcome) = &self.results {
@@ -788,11 +806,22 @@ impl FindRootsPanel {
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
-                                .child(div().child(path.to_string_lossy().into_owned()))
+                                .child(div().child(gpui::Text::new(
+                                    format!("find-roots-path-{}", path.display()).into(),
+                                    path.to_string_lossy().into_owned().into(),
+                                )))
                                 .children(items.into_iter().map(|(index, m)| {
                                     let m = m.clone();
                                     div()
                                         .id(("find-roots-match", index))
+                                        .role(gpui::Role::Button)
+                                        .aria_label(format!(
+                                            "{}, line {}, {}",
+                                            crate::name(&m.path),
+                                            m.line,
+                                            m.preview
+                                        ))
+                                        .aria_selected(index == self.selected)
                                         .child(format!("{}  {}", m.line, m.preview))
                                         .when(index == self.selected, |el| el.bg(cx.theme().accent))
                                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -820,20 +849,24 @@ impl FindRootsPanel {
                     .gap_0p5()
                     .child("Replace All")
                     .children(summary.iter().map(|(path, decision)| {
-                        div().child(format!(
-                            "{}  {}",
-                            path.to_string_lossy(),
-                            match decision {
-                                ReplaceDecision::Replaced { count, .. } => {
-                                    format!("replaced {count}")
+                        div().child(gpui::Text::new(
+                            format!("find-roots-summary-{}", path.display()).into(),
+                            format!(
+                                "{}  {}",
+                                path.to_string_lossy(),
+                                match decision {
+                                    ReplaceDecision::Replaced { count, .. } => {
+                                        format!("replaced {count}")
+                                    }
+                                    ReplaceDecision::Skipped(SkipReason::Dirty) => {
+                                        "skipped — unsaved edits".to_string()
+                                    }
+                                    ReplaceDecision::Skipped(SkipReason::Stale) => {
+                                        "skipped — changed since scan".to_string()
+                                    }
                                 }
-                                ReplaceDecision::Skipped(SkipReason::Dirty) => {
-                                    "skipped — unsaved edits".to_string()
-                                }
-                                ReplaceDecision::Skipped(SkipReason::Stale) => {
-                                    "skipped — changed since scan".to_string()
-                                }
-                            }
+                            )
+                            .into(),
                         ))
                     }))
             })

@@ -587,13 +587,23 @@ pub(crate) fn render_overlay_palette(
     w: &gpui::Window,
     cx: &mut gpui::Context<crate::Workspace>,
 ) -> gpui::AnyElement {
-    use gpui::{KeyDownEvent, div, prelude::*, px};
+    use gpui::{KeyDownEvent, Role, SharedString, div, prelude::*, px};
     use gpui_component::{ActiveTheme, input::Input};
     let crate::commands::Overlay::Palette { input, palette, .. } = overlay else {
         return div().into_any_element();
     };
     let selected = palette.selected;
     let matches = this.palette_matches(w, cx);
+    let count = matches.len();
+    let names: Vec<SharedString> = matches
+        .iter()
+        .map(|(name, command)| crate::commands::shortcut_label(name, *command, w).into())
+        .collect();
+    // The field keeps focus, and GPUI lets only an element inside the focused
+    // one claim it, so the highlighted result is announced instead.
+    let highlighted = names.get(selected).map_or_else(String::new, |name| {
+        format!("{name}, {} of {count}", selected + 1)
+    });
     div()
         .w(px(400.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
@@ -620,7 +630,7 @@ pub(crate) fn render_overlay_palette(
                 }
                 KeyOutcome::Close => {
                     this.dismiss_overlay();
-                    this.focus_current(w, cx);
+                    this.focus_after_overlay(w, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -631,17 +641,39 @@ pub(crate) fn render_overlay_palette(
                 KeyOutcome::Execute | KeyOutcome::None => {}
             }
         }))
-        .child(Input::new(input))
-        .children(matches.into_iter().enumerate().map(|(i, (name, command))| {
+        .child(Input::new(input).aria_label("Commands"))
+        .child(crate::ui::said("palette-highlighted", highlighted, false))
+        .child(crate::ui::said(
+            "palette-count",
+            match count {
+                1 => "1 result".to_owned(),
+                count => format!("{count} results"),
+            },
+            false,
+        ))
+        .child(
             div()
-                .id(("palette-command", i))
-                .px_2()
-                .py_1()
-                .when(i == selected, |el| el.bg(cx.theme().accent))
-                .child(crate::commands::shortcut_label(&name, command, w))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.run_palette_command(command, w, cx);
-                }))
-        }))
+                .id("palette-results")
+                .role(Role::ListBox)
+                .aria_label("Results")
+                .children(matches.into_iter().zip(names).enumerate().map(
+                    |(i, ((_, command), name))| {
+                        div()
+                            .id(("palette-command", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(name.clone())
+                            .aria_selected(i == selected)
+                            .aria_position_in_set(i + 1)
+                            .aria_size_of_set(count)
+                            .px_2()
+                            .py_1()
+                            .when(i == selected, |el| el.bg(cx.theme().accent))
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.run_palette_command(command, w, cx);
+                            }))
+                    },
+                )),
+        )
         .into_any_element()
 }

@@ -2855,11 +2855,14 @@ impl Files {
     /// inline validation error directly beneath the field, and the Add
     /// (primary) / Cancel buttons. Sized to narrow sidebar widths: column
     /// flex with `min_w_0` + `truncate`, no horizontal overflow.
-    fn add_folder_card(&self, cx: &mut Context<Self>) -> Div {
+    fn add_folder_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(dialog) = self.add_dialog.as_ref() else {
-            return div();
+            return div().into_any_element();
         };
         let mut card = div()
+            .id("add-folder-dialog")
+            .role(Role::Dialog)
+            .aria_label(dialog.label())
             .mx_2()
             .my_1()
             .p_2()
@@ -2911,6 +2914,7 @@ impl Files {
                         .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx))),
                 ),
         )
+        .into_any_element()
     }
 
     /// The Explorer `+` creation button (#274): a compact `＋` control that

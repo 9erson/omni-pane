@@ -283,7 +283,7 @@ impl Workspace {
     pub(crate) fn close_audio_tag_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
-        self.focus_current(window, cx);
+        self.focus_after_overlay(window, cx);
         cx.notify();
     }
 
@@ -489,9 +489,11 @@ pub(crate) fn render_overlay_audio_tags(
                 .gap_2()
                 .child(div().w(px(110.)).child(field.label()))
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&sheet.inputs[index]).disabled(cleared)),
+                    div().flex_1().child(
+                        Input::new(&sheet.inputs[index])
+                            .disabled(cleared)
+                            .aria_label(field.label()),
+                    ),
                 )
                 .when(sheet.mixed(index), |el| {
                     el.child(
@@ -520,6 +522,9 @@ pub(crate) fn render_overlay_audio_tags(
         .flex_col()
         .gap_2()
         .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
         .track_focus(&sheet.focus)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
             if event.keystroke.key == "escape" {
@@ -530,7 +535,10 @@ pub(crate) fn render_overlay_audio_tags(
         .child(
             div()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(sheet.subject()),
+                .child(gpui::Text::new(
+                    "audio-tags-subject".into(),
+                    sheet.subject().into(),
+                )),
         )
         .children(rows)
         .child(cover_row(sheet, cx))
@@ -539,7 +547,10 @@ pub(crate) fn render_overlay_audio_tags(
                 .text_color(cx.theme().muted_foreground)
                 .child("Audio is not re-encoded. Save replaces the file; Save Copy keeps it."),
         )
-        .when_some(sheet.status.clone(), |el, status| el.child(status))
+        .when_some(sheet.status.clone(), |el, status| {
+            el.child(status.clone())
+                .child(crate::ui::said("audio-tags-status", status, true))
+        })
         .child(
             div()
                 .flex()

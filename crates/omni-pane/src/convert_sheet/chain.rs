@@ -595,10 +595,9 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(div().flex_1().min_w_0().truncate().child(format!(
-                    "{}. {}",
-                    index + 1,
-                    step.label()
+                .child(div().flex_1().min_w_0().truncate().child(gpui::Text::new(
+                    ("chain-step", index).into(),
+                    format!("{}. {}", index + 1, step.label()).into(),
                 )))
                 .child(
                     Button::new(("chain-up", index))
@@ -606,6 +605,7 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                         .ghost()
                         .tab_index(300 + 2 * index as isize)
                         .label("↑")
+                        .accessibility_label(format!("Raise step {}", index + 1))
                         .disabled(index == 0)
                         .on_click(cx.listener(move |this, _, _, cx| this.chain_raise(index, cx))),
                 )
@@ -615,6 +615,7 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                         .ghost()
                         .tab_index(301 + 2 * index as isize)
                         .label("Remove")
+                        .accessibility_label(format!("Remove step {}", index + 1))
                         .on_click(cx.listener(move |this, _, _, cx| this.chain_remove(index, cx))),
                 )
                 .into_any_element()
@@ -692,6 +693,7 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                 .text_size(px(11.))
                 .text_color(danger)
                 .child(error.clone())
+                .child(crate::ui::said("chain-error-said", error.clone(), true))
                 .into_any_element(),
         ],
         Ok(plan) => {
@@ -712,7 +714,12 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                     .take(LINES)
                     .map(|path| format!("→ {}", crate::name(path))),
             )
-            .map(|text| line(text).into_any_element())
+            .enumerate()
+            .map(|(i, text)| {
+                line(String::new())
+                    .child(gpui::Text::new(("chain-line", i).into(), text.into()))
+                    .into_any_element()
+            })
             .collect()
         }
     };

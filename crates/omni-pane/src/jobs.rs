@@ -360,6 +360,9 @@ impl Workspace {
             .id(SharedString::from(format!("job-pill-{job:?}")))
             .role(Role::Button)
             .aria_label(name)
+            .when(self.has_overlay(), |d| {
+                d.a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
+            })
             .debug_selector(move || {
                 if active {
                     "job-active".into()

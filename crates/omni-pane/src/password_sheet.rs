@@ -163,7 +163,7 @@ impl Workspace {
             return;
         }
         self.dismiss_overlay();
-        self.focus_current(w, cx);
+        self.focus_after_overlay(w, cx);
         cx.notify();
     }
 
@@ -186,6 +186,11 @@ pub(crate) fn render_overlay_password(
     };
     let verifying = sheet.verifying;
     let attempts = sheet.attempts;
+    let problem = sheet
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .or_else(|| (attempts > 0).then(|| "Wrong password · try again".to_owned()));
     gpui::div()
         .w(px(440.))
         .flex()
@@ -204,11 +209,21 @@ pub(crate) fn render_overlay_password(
                 _ => {}
             }
         }))
-        .child(
+        .child(gpui::Text::new(
+            "password-message".into(),
             "This archive has encrypted entries. Enter its password to unlock \
-             listing and extraction — it stays in this tab only.",
+             listing and extraction — it stays in this tab only."
+                .into(),
+        ))
+        .child(Input::new(&sheet.input).aria_label(match &problem {
+            Some(problem) => format!("Archive password, {problem}"),
+            None => "Archive password".to_owned(),
+        }))
+        .children(
+            problem
+                .clone()
+                .map(|problem| crate::ui::said("password-error", problem, true)),
         )
-        .child(Input::new(&sheet.input))
         .when_some(sheet.error.as_ref(), |el, error| {
             el.child(error.clone()).text_color(cx.theme().danger)
         })
@@ -223,6 +238,8 @@ pub(crate) fn render_overlay_password(
                 .child(
                     gpui::div()
                         .id("password-cancel")
+                        .role(gpui::Role::Button)
+                        .aria_label("Cancel")
                         .child("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.password_cancelled(w, cx);
@@ -231,6 +248,9 @@ pub(crate) fn render_overlay_password(
                 .child(
                     gpui::div()
                         .id("password-verify")
+                        .role(gpui::Role::Button)
+                        .aria_label(if verifying { "Verifying…" } else { "Unlock" })
+                        .aria_description("Default action")
                         .bg(cx.theme().border)
                         .child(if verifying { "Verifying…" } else { "Unlock" })
                         .on_click(cx.listener(|this, _, w, cx| {

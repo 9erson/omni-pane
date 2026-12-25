@@ -231,3 +231,62 @@ fn encrypted_skips_and_locked_listings_offer_the_password_card(cx: &mut TestAppC
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn password_card_reads_its_message_and_announces_a_wrong_password(cx: &mut TestAppContext) {
+    use crate::accessibility_tree::{AccessibilityTree, open_workspace};
+    use gpui::Role;
+    let dir = temp_dir("spoken");
+    let path = dir.join("vault.7z");
+    fs::write(&path, SEVENZ_ENCRYPTED).unwrap();
+    let (window, workspace) = open_workspace(vec![path], cx);
+    let update = |cx: &mut TestAppContext, command: Command| {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| ws.run(command, w, cx))
+            })
+            .unwrap()
+    };
+    AccessibilityTree::connect(window, cx);
+    update(cx, Command::UnlockArchive);
+    let tree = AccessibilityTree::read(window, cx);
+    assert!(tree.node(Role::Dialog, "Archive Password").contains_focus());
+    let dialog = tree.within(Role::Dialog, "Archive Password");
+    dialog.assert_actionable_nodes_are_named();
+    assert!(dialog.all(Role::Label).iter().any(|text| {
+        text.name()
+            .is_some_and(|name| name.starts_with("This archive has encrypted entries"))
+    }));
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Password(sheet)) = ws.overlay() else {
+                    panic!("the card is open");
+                };
+                let input = sheet.input.clone();
+                input.update(cx, |input, cx| input.set_text("wrong", w, cx));
+                ws.password_verify_clicked(w, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tree = AccessibilityTree::read(window, cx);
+    assert!(tree.all(Role::Status).iter().any(|status| {
+        status
+            .property("value")
+            .as_str()
+            .is_some_and(|said| !said.is_empty())
+    }));
+    assert!(
+        tree.all(Role::PasswordInput)
+            .iter()
+            .chain(&tree.all(Role::TextInput))
+            .any(|field| {
+                field
+                    .name()
+                    .is_some_and(|name| name.starts_with("Archive password, "))
+            }),
+        "{}",
+        tree.outline()
+    );
+}
