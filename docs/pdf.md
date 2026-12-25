@@ -119,7 +119,9 @@ Each completed file appears beside the original, with a numbered suffix if neede
 
 ## Implementation notes
 
-The PDFium worker owns document handles. For permission writes (#440), `omni_core::pdf_permissions` validates the plan and uses `lopdf` for standard PDF 2.0 AES-256 encryption with a fresh file key. Protected sources require owner authentication against the original file. The worker reopens the output in PDFium and checks its page count before atomic replacement or no-clobber publication. Passwords stay in memory for the operation and never enter session state.
+The PDFium worker owns document handles. For permission writes (#440), `omni_core::pdf_permissions` validates the plan and uses `lopdf` for standard PDF 2.0 AES-256 encryption with a fresh file key. Protected sources require owner authentication against the original file. The worker reopens the output in PDFium and checks its page count before replacing the file or publishing a copy. Passwords stay in memory for the operation and never enter session state.
+
+Page saves, permission changes and in-place signing replace the file through the shared save flow (#690), like every other editor: an outside change before or during the write is refused, a link is never replaced, file permissions are kept, and only one write runs at a time. A failure leaves the file and the unsaved edits, redaction marks and undo history as they were. The result is reported even if the tab refreshes meanwhile. If the tab moved to another file, the new document's edits stay unsaved. Protected and signed copies hold back other saves until they finish but never change the original or its unsaved state.
 
 The viewer maps visible rows to physical page indices and requests only visible thumbnails, with a separate 8 MiB bitmap cache. Page metadata loads alongside the selection layout. Review data and navigation panels are transient.
 

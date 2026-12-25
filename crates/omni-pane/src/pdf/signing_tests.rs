@@ -3,6 +3,7 @@
 //! the only timestamp "authority" is a socket on this machine.
 
 use super::super::form_window_tests::{Harness, build_form_test_pdf};
+use super::super::save_tests::{ELSEWHERE, assert_only};
 use super::*;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
@@ -76,7 +77,7 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
     };
     open_panel(&mut h);
     fill(&mut h, &file, ["wrong", "", ""]);
-    h.update(|view, window, cx| view.sign_pdf(false, window, cx));
+    h.update(|view, _, cx| view.sign_pdf(false, cx));
     h.settle(|view| !view.is_saving());
     let error = h.read(|view| view.sign_panel.as_ref().unwrap().error.clone());
     assert!(error.unwrap().contains("passphrase"));
@@ -84,13 +85,13 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
 
     for (page, tsa) in [("9", ""), ("", "file:///etc/hosts")] {
         fill(&mut h, &file, [PASS, page, tsa]);
-        h.update(|view, window, cx| view.sign_pdf(false, window, cx));
+        h.update(|view, _, cx| view.sign_pdf(false, cx));
         assert!(h.read(|view| !view.is_saving()));
         assert_eq!(fs::read(&h.path).unwrap(), original);
     }
 
     fill(&mut h, &file, [PASS, "1", ""]);
-    h.update(|view, window, cx| view.sign_pdf(false, window, cx));
+    h.update(|view, _, cx| view.sign_pdf(false, cx));
     h.settle(|view| view.sign_panel.is_none());
     let once = fs::read(&h.path).unwrap();
     assert!(once.starts_with(&original));
@@ -103,7 +104,7 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
     // A second signer, into a copy, keeps the first signature.
     open_panel(&mut h);
     fill(&mut h, &file, [PASS, "", ""]);
-    h.update(|view, window, cx| view.sign_pdf(true, window, cx));
+    h.update(|view, _, cx| view.sign_pdf(true, cx));
     h.settle(|view| view.sign_panel.is_none());
     let twice = fs::read(h.path.with_file_name("form-signed.pdf")).unwrap();
     assert!(twice.starts_with(&once));
@@ -113,6 +114,127 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
         .collect();
     assert_eq!(states, [Integrity::SignedAgainSince, Integrity::Intact]);
     assert_eq!(fs::read(&h.path).unwrap(), once);
+}
+
+fn panel_error(h: &mut Harness) -> Option<String> {
+    h.read(|view| {
+        let panel = view.sign_panel.as_ref().expect("the panel is open");
+        panel.error.clone()
+    })
+}
+
+#[gpui::test]
+fn signing_never_overwrites_an_outside_change(cx: &mut TestAppContext) {
+    let keys = tempfile::tempdir().unwrap();
+    let Some(file) = identity(keys.path(), "Conflict Test") else {
+        return;
+    };
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "sign-conflict", &original) else {
+        return;
+    };
+    open_panel(&mut h);
+    fill(&mut h, &file, [PASS, "", ""]);
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    h.update(|view, _, cx| view.sign_pdf(false, cx));
+    h.settle(|view| !view.is_saving());
+    assert!(panel_error(&mut h).unwrap().contains("changed on disk"));
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+
+    // The certificate is read after the PDF. A named pipe holds the job
+    // there until the other app has written the file.
+    let pipe = keys.path().join("pipe");
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&pipe)
+        .status();
+    assert!(made.unwrap().success());
+    for copy in [false, true] {
+        fs::write(&h.path, &original).unwrap();
+        let stamp = Stamp::read(&h.path);
+        h.update(|view, _, _| view.info.stamp = stamp);
+        fill(&mut h, &pipe, [PASS, "", ""]);
+        let (certificate, pipe, path) = (fs::read(&file).unwrap(), pipe.clone(), h.path.clone());
+        let other_app = std::thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            fs::write(path, ELSEWHERE).unwrap();
+            pipe.write_all(&certificate).unwrap();
+        });
+        h.update(|view, _, cx| view.sign_pdf(copy, cx));
+        h.settle(|view| !view.is_saving());
+        other_app.join().unwrap();
+        assert!(panel_error(&mut h).unwrap().contains("changed on disk"));
+        assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+        assert_only(&h, &["form.pdf"]);
+    }
+}
+
+#[gpui::test]
+fn the_sign_panel_learns_the_result_through_a_refresh(cx: &mut TestAppContext) {
+    let keys = tempfile::tempdir().unwrap();
+    let Some(file) = identity(keys.path(), "Refresh Test") else {
+        return;
+    };
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "sign-refresh", &original) else {
+        return;
+    };
+    let sign_and_refresh = |h: &mut Harness, passphrase| {
+        fill(h, &file, [passphrase, "", ""]);
+        h.update(|view, window, cx| {
+            view.sign_pdf(false, cx);
+            view.reload(window, cx);
+        });
+        h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+    };
+    open_panel(&mut h);
+    sign_and_refresh(&mut h, "wrong");
+    assert!(panel_error(&mut h).unwrap().contains("passphrase"));
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+
+    sign_and_refresh(&mut h, PASS);
+    assert!(h.read(|view| view.sign_panel.is_none()));
+    assert_eq!(
+        h.read(|view| view.edit_status.clone()).as_deref(),
+        Some("Signed · form.pdf")
+    );
+    let signed = fs::read(&h.path).unwrap();
+    assert!(signed.len() > original.len() && signed.starts_with(&original));
+    let stamp = Stamp::read(&h.path);
+    h.read(|view| assert_eq!(view.info.stamp, stamp));
+}
+
+#[gpui::test]
+fn signing_a_copy_changes_nothing_about_the_original(cx: &mut TestAppContext) {
+    let keys = tempfile::tempdir().unwrap();
+    let Some(file) = identity(keys.path(), "Copy Test") else {
+        return;
+    };
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "sign-copy", &original) else {
+        return;
+    };
+    let before = h.read(|view| (view.info.stamp, view.shell.watch.observed()));
+    open_panel(&mut h);
+    fill(&mut h, &file, [PASS, "", ""]);
+    let edited = h.update(|view, window, cx| {
+        view.sign_pdf(true, cx);
+        assert!(view.is_saving(), "other saves wait for the copy");
+        view.apply_pdf_command(PdfCommand::RotatePagesRight, window, cx);
+        view.sign_pdf(false, cx);
+        view.is_dirty()
+    });
+    assert!(!edited, "edits wait too");
+    h.settle(|view| view.sign_panel.is_none());
+    assert_only(&h, &["form-signed.pdf", "form.pdf"]);
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    h.read(|view| {
+        assert!(!view.is_saving() && !view.is_dirty());
+        assert_eq!((view.info.stamp, view.shell.watch.observed()), before);
+        assert_eq!(
+            view.edit_status.as_deref(),
+            Some("Signed · form-signed.pdf")
+        );
+    });
 }
 
 #[gpui::test]
@@ -220,7 +342,7 @@ fn keychain_identities_sign_the_open_pdf(cx: &mut TestAppContext) {
             let identities = panel.identities.as_ref().unwrap();
             panel.chosen = identities.iter().position(|i| i.label == *label);
             assert!(panel.chosen.is_some());
-            view.sign_pdf(false, window, cx);
+            view.sign_pdf(false, cx);
         });
         h.settle(|view| !view.is_saving());
         let error = h.read(|view| view.sign_panel.as_ref().and_then(|p| p.error.clone()));

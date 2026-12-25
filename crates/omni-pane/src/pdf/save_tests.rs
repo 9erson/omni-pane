@@ -249,7 +249,7 @@ fn a_permission_change_never_overwrites_an_outside_change(cx: &mut TestAppContex
     };
     protecting(&mut h);
     fs::write(&h.path, ELSEWHERE).unwrap();
-    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    h.update(|view, _, cx| view.write_permissions(false, cx));
     h.settle(|view| !view.is_saving());
     assert!(dialog_error(&mut h).unwrap().contains("changed on disk"));
     assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
@@ -259,7 +259,7 @@ fn a_permission_change_never_overwrites_an_outside_change(cx: &mut TestAppContex
     let stamp = Stamp::read(&h.path);
     h.update(|view, _, _| view.info.stamp = stamp);
     let held = Held::new(&mut h);
-    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    h.update(|view, _, cx| view.write_permissions(false, cx));
     assert_eq!(dialog_error(&mut h), None);
     let request = held.write().expect("the permission change");
     fs::write(&h.path, ELSEWHERE).unwrap();
@@ -281,7 +281,7 @@ fn the_permission_dialog_learns_the_result_through_a_refresh(cx: &mut TestAppCon
     protecting(&mut h);
     let held = Held::new(&mut h);
     h.update(|view, window, cx| {
-        view.write_permissions(false, window, cx);
+        view.write_permissions(false, cx);
         view.reload(window, cx);
     });
     drop(held.write().expect("the permission change"));
@@ -295,7 +295,7 @@ fn the_permission_dialog_learns_the_result_through_a_refresh(cx: &mut TestAppCon
 
     // Success closes it.
     h.update(|view, window, cx| {
-        view.write_permissions(false, window, cx);
+        view.write_permissions(false, cx);
         view.reload(window, cx);
     });
     h.settle(|view| view.permission_dialog.is_none() && view.probed && view.info.protected);
@@ -312,10 +312,10 @@ fn a_protected_copy_blocks_other_saves_and_leaves_the_original_alone(cx: &mut Te
     let before = h.read(|view| (view.info.stamp, view.shell.watch.observed()));
     protecting(&mut h);
     let held = Held::new(&mut h);
-    h.update(|view, window, cx| view.write_permissions(true, window, cx));
+    h.update(|view, _, cx| view.write_permissions(true, cx));
     let copy = held.write().expect("the copy");
     let save = h.update(|view, window, cx| {
-        view.write_permissions(false, window, cx);
+        view.write_permissions(false, cx);
         view.save_edits(cx)
     });
     assert!(smol::block_on(save).is_err());
@@ -348,7 +348,7 @@ fn a_file_made_read_only_refuses_a_permission_change(cx: &mut TestAppContext) {
     };
     protecting(&mut h);
     let held = Held::new(&mut h);
-    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    h.update(|view, _, cx| view.write_permissions(false, cx));
     let request = held.write().expect("the permission change");
     let mut permissions = fs::metadata(&h.path).unwrap().permissions();
     permissions.set_readonly(true);
@@ -361,4 +361,54 @@ fn a_file_made_read_only_refuses_a_permission_change(cx: &mut TestAppContext) {
     );
     assert_eq!(fs::read(&h.path).unwrap(), original);
     held.end(&mut h);
+}
+
+#[gpui::test]
+fn the_watcher_reloads_only_when_nothing_would_be_lost(cx: &mut TestAppContext) {
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "watch", &original) else {
+        return;
+    };
+    let tick = |h: &mut Harness| {
+        h.cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
+        h.cx.run_until_parked();
+    };
+    let generation = |h: &mut Harness| h.read(|view| view.shell.watch.generation());
+    let (mut changed, loaded) = (original.clone(), generation(&mut h));
+    let mut touch = |h: &Harness| {
+        changed.push(b'\n');
+        fs::write(&h.path, &changed).unwrap();
+    };
+
+    // An open dialog, a running write and an edit in progress all wait.
+    protecting(&mut h);
+    touch(&h);
+    tick(&mut h);
+    let held = Held::new(&mut h);
+    h.update(|view, _, cx| view.write_permissions(true, cx));
+    touch(&h);
+    tick(&mut h);
+    assert_eq!(generation(&mut h), loaded);
+    drop(held.write().expect("the copy"));
+    h.settle(|view| !view.is_saving());
+    held.end(&mut h);
+    h.update(|view, _, _| {
+        view.permission_dialog = None;
+        view.page_mutation = true;
+    });
+    touch(&h);
+    tick(&mut h);
+    h.update(|view, _, _| {
+        view.page_mutation = false;
+        view.form_draft = true;
+    });
+    touch(&h);
+    tick(&mut h);
+    assert_eq!(generation(&mut h), loaded);
+
+    h.update(|view, _, _| view.form_draft = false);
+    touch(&h);
+    tick(&mut h);
+    assert_eq!(generation(&mut h), loaded + 1, "an idle view reloads");
 }

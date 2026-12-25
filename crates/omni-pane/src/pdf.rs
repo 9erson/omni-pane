@@ -1738,44 +1738,6 @@ pub(crate) fn read_only_source(path: &Path) -> bool {
         })
 }
 
-/// Atomic in-place PDF save (#438): serialize into a unique temp file,
-/// re-verify the on-disk stamp immediately before the rename so an external
-/// change is never overwritten, then rename. The temp is removed on any
-/// failure and the original's permissions are carried over, mirroring the
-/// audio viewer's in-place save.
-fn save_pdf_atomic(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> Result<(), String> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let temp = path.with_extension(format!(
-        "pdf-{}-{}.omni-tmp",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> Result<(), String> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp).map_err(|e| e.to_string())?;
-        io::Write::write_all(&mut file, bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        if expected.is_some() {
-            if let Ok(meta) = fs::metadata(path) {
-                fs::set_permissions(&temp, meta.permissions()).map_err(|e| e.to_string())?;
-            }
-            crate::file_watch::check_save_conflict(path, expected)?;
-        }
-        fs::rename(&temp, path).map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 /// PDF 2.0 passwords are hashed in their SASLprep form (#590); older files
 /// take the bytes as typed, so those are tried first.
 fn load_with_password<'a>(
@@ -2597,11 +2559,11 @@ pub struct PdfView {
     /// document stay in lockstep.
     page_mutation: bool,
     crop: Option<CropSelection>,
-    /// True while an atomic ⌘S save is in flight (double-save guard).
-    saving_pdf: bool,
     /// The last page-edit status: honest refusal reasons and save/revert
     /// outcomes, shown at the foot of the Thumbnails rail.
     edit_status: Option<String>,
+    /// The status to show once the reload in progress has finished.
+    reloaded_status: Option<String>,
     /// Every markup annotation in the document (#442), extracted by the
     /// worker for the Highlights & Notes sidebar; refreshed after open,
     /// after each mutation and on save.
@@ -2926,7 +2888,7 @@ impl PdfView {
             rail_bounds: Rc::new(Cell::new(Bounds::default())),
             page_mutation: false,
             crop: None,
-            saving_pdf: false,
+            reloaded_status: None,
             edit_status: None,
             markup: Vec::new(),
             markup_in_flight: false,
@@ -3003,7 +2965,6 @@ impl PdfView {
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
                 if this.shell.skip_reload(this.is_dirty())
-                    || this.saving_pdf
                     || this.page_mutation
                     || this.permission_dialog.is_some()
                 {
@@ -3023,6 +2984,7 @@ impl PdfView {
             self.shell.watch.set_path(path.clone());
             self.path = path;
             self.permission_dialog = None;
+            self.sign_panel = None;
             self.reload(window, cx);
         }
     }
@@ -3624,10 +3586,10 @@ impl PdfView {
         omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.doc.is_some())
     }
 
-    /// Whether this PDF is being written: the shared save flow's flag, or
-    /// a signing, which still keeps its own.
+    /// Whether this PDF, or a copy that has to finish first, is being
+    /// written: the shared save flow's flag.
     pub(super) fn is_saving(&self) -> bool {
-        self.saving_pdf || self.shell.flow.is_saving()
+        self.shell.flow.is_saving()
     }
 
     /// The unsaved-edit flag the tab strip, the close prompts and the
@@ -4769,8 +4731,8 @@ impl PdfView {
                 PdfCommand::CloseFind | PdfCommand::CancelHudEdit => {
                     self.close_permissions(window, cx)
                 }
-                PdfCommand::SaveDocument => self.write_permissions(false, window, cx),
-                PdfCommand::SaveCopy => self.write_permissions(true, window, cx),
+                PdfCommand::SaveDocument => self.write_permissions(false, cx),
+                PdfCommand::SaveCopy => self.write_permissions(true, cx),
                 _ => {}
             }
             return;
@@ -5919,10 +5881,11 @@ impl PdfView {
         // A dialog whose write is running has to stay to show the result.
         if !self.is_saving() {
             self.permission_dialog = None;
+            self.sign_panel = None;
         }
+        self.reloaded_status = None;
         self.stamp_panel = None;
         self.organize = None;
-        self.sign_panel = None;
         self.search_panel = None;
         self.redaction_queue = Default::default();
         self.bookmark_editing = None;
@@ -6097,7 +6060,7 @@ impl PdfView {
                         this.rail_selection.clear();
                         this.rail_drag = None;
                         this.rail_did_drag = false;
-                        this.edit_status = None;
+                        this.edit_status = this.reloaded_status.take();
                         this.page_mutation = false;
                         // A fresh document means a fresh annotation list (#442).
                         this.markup.clear();
@@ -6141,7 +6104,7 @@ impl PdfView {
                         this.rail_selection.clear();
                         this.rail_drag = None;
                         this.rail_did_drag = false;
-                        this.edit_status = None;
+                        this.edit_status = this.reloaded_status.take();
                         this.page_mutation = false;
                         this.markup.clear();
                         this.draw_tool = None;
@@ -11199,7 +11162,7 @@ mod tests {
                 );
                 let confirm = this.redaction_confirm.clone().expect("the panel opens");
                 assert_eq!((confirm.regions, confirm.pages), (1, 1));
-                assert!(!this.saving_pdf, "an unconfirmed save never starts");
+                assert!(!this.is_saving(), "an unconfirmed save never starts");
 
                 // Cancel keeps every pending mark.
                 this.cancel_redaction_confirmation(cx);
@@ -12691,8 +12654,8 @@ mod tests {
                 this.info.protected = true;
                 this.apply_pdf_command(PdfCommand::EditPermissions, w, cx);
                 assert!(this.permission_dialog.is_some());
-                this.write_permissions(false, w, cx);
-                assert!(!this.saving_pdf);
+                this.write_permissions(false, cx);
+                assert!(!this.is_saving());
                 assert!(this.permission_dialog.is_some());
                 this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
                 assert!(this.permission_dialog.is_none());
@@ -12754,8 +12717,8 @@ mod tests {
                         .as_ref()
                         .is_some_and(|dialog| dialog.read_only)
                 );
-                this.write_permissions(false, w, cx);
-                assert!(!this.saving_pdf);
+                this.write_permissions(false, cx);
+                assert!(!this.is_saving());
                 assert!(this.permission_dialog.is_some());
                 this.path = original_path;
 
