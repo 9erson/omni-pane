@@ -4888,57 +4888,72 @@ impl PdfView {
                     },
                 };
                 self.shape_fill = Some(fill);
-                if self.selected_shape.is_some() {
-                    self.restyle_selected_shape(
-                        |shape| {
-                            if shape.kind == omni_core::pdf_markup::ShapeKind::Loupe {
-                                return shape.clone();
-                            }
-                            let mut next = shape.clone();
-                            next.style.fill = fill;
-                            next
-                        },
-                        window,
-                        cx,
-                    );
+                if let Some((page, index)) = self.selected_shape {
+                    if self
+                        .shape_list(page as usize)
+                        .get(index)
+                        .is_some_and(|shape| shape.kind != omni_core::pdf_markup::ShapeKind::Loupe)
+                    {
+                        self.restyle_selected_shape(
+                            |shape| {
+                                let mut next = shape.clone();
+                                next.style.fill = fill;
+                                next
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
                 } else {
                     cx.notify();
                 }
             }
             PdfCommand::SetShapeWidth(width) => {
                 self.shape_width = Some(width);
-                if self.selected_shape.is_some() {
-                    self.restyle_selected_shape(
-                        |shape| {
-                            if shape.kind == omni_core::pdf_markup::ShapeKind::Loupe {
-                                return shape.clone();
-                            }
-                            let mut next = shape.clone();
-                            next.style.width = width;
-                            next
-                        },
-                        window,
-                        cx,
-                    );
+                if let Some((page, index)) = self.selected_shape {
+                    if self
+                        .shape_list(page as usize)
+                        .get(index)
+                        .is_some_and(|shape| shape.kind != omni_core::pdf_markup::ShapeKind::Loupe)
+                    {
+                        self.restyle_selected_shape(
+                            |shape| {
+                                let mut next = shape.clone();
+                                next.style.width = width;
+                                next
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
                 } else {
                     cx.notify();
                 }
             }
             PdfCommand::SetShapeTextSize(size) => {
                 self.shape_font_size = Some(size);
-                if self.selected_shape.is_some() {
-                    self.restyle_selected_shape(
-                        |shape| {
-                            if shape.kind != omni_core::pdf_markup::ShapeKind::Text {
-                                return shape.clone();
-                            }
-                            let mut next = shape.clone();
-                            next.style.font_size = size;
-                            next
-                        },
-                        window,
-                        cx,
-                    );
+                if let Some((page, index)) = self.selected_shape {
+                    if self
+                        .shape_list(page as usize)
+                        .get(index)
+                        .is_some_and(|shape| shape.kind == omni_core::pdf_markup::ShapeKind::Text)
+                    {
+                        self.restyle_selected_shape(
+                            |shape| {
+                                let mut next = shape.clone();
+                                next.style.font_size = size;
+                                next
+                            },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
                 } else {
                     cx.notify();
                 }
