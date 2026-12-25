@@ -216,3 +216,32 @@ fn click(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, x: f32, y: 
     });
     cx.run_until_parked();
 }
+
+/// The real strip's Explorer toggle: every click of a double-click toggles.
+#[gpui::test]
+fn double_clicking_the_real_explorer_toggle_toggles_twice(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(crate::Preferences(Default::default()));
+        cx.set_global(crate::Database(
+            omni_core::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        crate::commands::install(cx);
+    });
+    let mut slot = None;
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| crate::Workspace::new(1, Default::default(), Vec::new(), window, cx));
+        slot = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    let workspace = slot.expect("workspace captured");
+    cx.run_until_parked();
+    let shown = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.state.explorer());
+    let before = shown(cx);
+
+    click(&window, cx, 90., 15., 1);
+    assert_eq!(shown(cx), !before);
+    click(&window, cx, 90., 15., 2);
+    assert_eq!(shown(cx), before);
+}

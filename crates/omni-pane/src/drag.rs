@@ -1194,3 +1194,7 @@ mod tests {
         assert_eq!(tab_strip_auto_scroll(150., 0., 300., -50., 200.), 0.);
     }
 }
+
+#[cfg(test)]
+#[path = "drag_cancel_test.rs"]
+mod cancel_test;
