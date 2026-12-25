@@ -3353,7 +3353,7 @@ impl TabCapabilities for gpui::Entity<SheetView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        !crate::command_registry::is_export(command) || self.read(cx).is_loaded()
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -4651,43 +4651,63 @@ impl SheetView {
     }
 }
 
-impl Render for SheetView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let run_cb = self.shell.workspace_run.clone();
-        let is_editing = self.editing;
+impl SheetView {
+    /// Back to the state before the workbook arrived.
+    #[cfg(test)]
+    pub(crate) fn unload_for_test(&mut self, cx: &mut Context<Self>) {
+        self.loaded = None;
+        self.shell.load.probed = false;
+        cx.notify();
+    }
+
+    /// What the view can run right now: exports need the loaded workbook.
+    fn offers_command(&self, command: &Command) -> bool {
+        !crate::command_registry::is_export(command) || self.is_loaded()
+    }
+
+    /// The context menu: the rows the gate offers for this spreadsheet, with
+    /// the Edit/View row's state-dependent label.
+    pub(crate) fn menu_entries(&self) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
         let export_only = self
             .loaded
             .as_ref()
             .is_some_and(|sheet| sheet.refusal(&self.path).is_some());
-        // The context menu is generated once per open from the registry
-        // rows the palette and shortcuts already show, plus the shared
-        // #326 tail (ViewerShell); the Edit/View row keeps its
-        // state-dependent label through `label_for`.
-        let edit_label = if is_editing {
-            "View Spreadsheet".to_owned()
+        let edit_label = if self.editing {
+            "View Spreadsheet"
         } else if export_only {
-            "Edit Values Copy".to_owned()
+            "Edit Values Copy"
         } else {
-            "Edit Spreadsheet".to_owned()
+            "Edit Spreadsheet"
         };
-        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            matches!(c, crate::commands::Command::Convert)
-                || (matches!(c, crate::commands::Command::EditMetadata)
-                    && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
-                || matches!(
+        crate::offer::menu(
+            &self.path,
+            omni_core::ViewerKind::Sheet,
+            Default::default(),
+            &self.shell.facts,
+            |c| {
+                matches!(
                     c,
-                    crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
-                        _
-                    ))
+                    Command::Convert
+                        | Command::EditMetadata
+                        | Command::Viewer(ViewerCommand::Sheet(_))
                 )
-        })
-        .label_for(
-            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
-                crate::viewer_commands::SheetCommand::ToggleEdit,
-            )),
-            edit_label,
+            },
+            |c| self.offers_command(c),
         )
-        .build();
+        .label_for(
+            Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+            edit_label.to_owned(),
+        )
+        .build()
+    }
+}
+
+impl Render for SheetView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let run_cb = self.shell.workspace_run.clone();
+        // The context menu is generated once per open (ViewerShell).
+        let rows = self.menu_entries();
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
             crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };

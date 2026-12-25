@@ -153,7 +153,10 @@ fn menu_matches_the_registry_then_offers_local_file_handoff() {
             command,
         }));
     }
-    assert_eq!(super::menu_rows(), expected);
+    assert_eq!(
+        super::menu_for(std::path::Path::new("clip.mp4"), &Default::default()),
+        expected
+    );
 }
 
 /// #627: every file verb reaches the menu, cheatsheet and Inspector, markers
@@ -196,7 +199,14 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
         VideoCommand::Watermark,
     ]
     .map(|verb| Command::Viewer(ViewerCommand::Video(verb)));
-    let menu = super::menu_rows();
+    let menu = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        ws.views[&ws.state.current()]
+            .as_video()
+            .expect("video tab")
+            .read(cx)
+            .menu_entries()
+    });
     let sheet = build_cheatsheet(&Default::default());
     window
         .update(cx, |_, w, cx| {

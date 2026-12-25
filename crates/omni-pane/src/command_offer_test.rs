@@ -10,7 +10,7 @@ use omni_core::{Id, Store};
 
 use crate::commands::Command;
 use crate::tab_view::TabView;
-use crate::viewer_commands::{PdfCommand, ViewerCommand};
+use crate::viewer_commands::{AudioCommand, PdfCommand, SheetCommand, ViewerCommand};
 use crate::viewer_shell::EXTERNAL_HANDOFF_TAIL;
 use crate::{Database, Preferences, Workspace};
 
@@ -179,6 +179,136 @@ fn loaded_pdf(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
     let view = h.pdf(cx);
     wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
     Some(h)
+}
+
+fn is_audio(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Viewer(ViewerCommand::Audio(_)) | Command::MergeAudio | Command::EditAudioMetadata
+    )
+}
+
+fn is_sheet(command: &Command) -> bool {
+    matches!(command, Command::Viewer(ViewerCommand::Sheet(_)))
+}
+
+fn audio(command: AudioCommand) -> Command {
+    Command::Viewer(ViewerCommand::Audio(command))
+}
+
+fn wav_bytes() -> Vec<u8> {
+    let samples: Vec<f32> = (0..4000).map(|i| ((i % 100) as f32) / 200.0).collect();
+    omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
+        .encode_wav_pcm16()
+        .expect("encode wav")
+}
+
+#[gpui::test]
+fn audio_exports_and_markers_follow_the_file(cx: &mut TestAppContext) {
+    let dir = folder("audio", &[("a.wav", &wav_bytes())]);
+    cx.executor().allow_parking();
+    let h = open(cx, vec![dir.join("a.wav")]);
+    let tab = h.current(cx);
+    let view = cx.update(|cx| {
+        h.workspace.read(cx).views[&tab]
+            .as_audio()
+            .expect("audio tab")
+            .clone()
+    });
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_probed_for_test()));
+    let menu = h.assert_menu_matches(cx, tab, is_audio);
+    for command in [
+        AudioCommand::ExportArtwork,
+        AudioCommand::ExtractAac,
+        AudioCommand::RemuxM4a,
+        AudioCommand::SplitByMarkers,
+    ] {
+        assert!(
+            !menu.contains(&audio(command)),
+            "{command:?} for a bare WAV"
+        );
+    }
+
+    h.run(cx, audio(AudioCommand::AddMarker));
+    let menu = h.assert_menu_matches(cx, tab, is_audio);
+    assert!(menu.contains(&audio(AudioCommand::SplitByMarkers)));
+
+    for (format, offered) in [
+        ("M4A", AudioCommand::ExtractAac),
+        ("AAC", AudioCommand::RemuxM4a),
+    ] {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.probed_as_for_test(format, "AAC", true, cx)
+            })
+        });
+        cx.run_until_parked();
+        let menu = h.assert_menu_matches(cx, tab, is_audio);
+        assert!(menu.contains(&audio(offered)), "{offered:?} for {format}");
+        assert!(menu.contains(&audio(AudioCommand::ExportArtwork)));
+    }
+}
+
+#[gpui::test]
+fn spreadsheet_menu_matches_in_every_state(cx: &mut TestAppContext) {
+    let dir = folder(
+        "sheet",
+        &[
+            ("a.csv", b"Name,Qty\nWidget,4\n"),
+            ("bad.xlsx", b"not a book"),
+        ],
+    );
+    cx.executor().allow_parking();
+    let h = open(cx, vec![dir.join("a.csv")]);
+    let tab = h.current(cx);
+    let view = cx.update(|cx| {
+        h.workspace.read(cx).views[&tab]
+            .as_sheet()
+            .expect("sheet tab")
+            .clone()
+    });
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
+    let export = Command::Viewer(ViewerCommand::Sheet(SheetCommand::ExportCopy));
+    let loaded = h.assert_menu_matches(cx, tab, is_sheet);
+    assert!(loaded.contains(&export));
+    h.run(
+        cx,
+        Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+    );
+    h.assert_menu_matches(cx, tab, is_sheet);
+
+    cx.update(|cx| view.update(cx, |view, cx| view.unload_for_test(cx)));
+    cx.run_until_parked();
+    let loading = h.assert_menu_matches(cx, tab, is_sheet);
+    assert!(!loading.contains(&export));
+
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                workspace.open_paths(vec![dir.join("bad.xlsx")], window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let failed = h.current(cx);
+    assert_ne!(failed, tab);
+    let menu = h.assert_menu_matches(cx, failed, is_sheet);
+    assert!(!menu.contains(&export));
+}
+
+#[gpui::test]
+fn video_menu_matches_the_palette(cx: &mut TestAppContext) {
+    let clip = include_bytes!("../../omni-core/src/video_convert/testdata/clip.mp4");
+    let dir = folder("video", &[("clip.mp4", clip), ("bad.mkv", b"nope")]);
+    cx.executor().allow_parking();
+    for name in ["clip.mp4", "bad.mkv"] {
+        let h = open(cx, vec![dir.join(name)]);
+        let tab = h.current(cx);
+        let menu = h.assert_menu_matches(cx, tab, |command| {
+            matches!(command, Command::Viewer(ViewerCommand::Video(_)))
+        });
+        assert!(!menu.is_empty(), "{name}");
+    }
 }
 
 #[gpui::test]

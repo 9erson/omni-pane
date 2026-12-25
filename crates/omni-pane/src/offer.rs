@@ -113,6 +113,30 @@ fn file_offers(query: &TabQuery<'_>, rows: &FileRows<'_>, command: &Command) -> 
                 return false;
             }
         }
+        Command::MergeAudio => {
+            let audio_tab = query
+                .tab
+                .and_then(Tab::viewer)
+                .is_some_and(|(kind, _)| kind == ViewerKind::Audio);
+            if !audio_tab
+                && (rows.selection)()
+                    .iter()
+                    .filter(|path| crate::audio_join::is_audio(path))
+                    .count()
+                    < 2
+            {
+                return false;
+            }
+        }
+        // The selection's taggable files, else the tab's own.
+        Command::EditAudioMetadata => {
+            let taggable = omni_core::audio_tags::is_taggable;
+            return (rows.selection)().iter().any(|path| taggable(path))
+                || query
+                    .tab
+                    .and_then(Tab::viewer)
+                    .is_some_and(|(kind, path)| kind == ViewerKind::Audio && taggable(path));
+        }
         Command::EditMetadata => {
             let selected = (rows.selection)();
             if selected.len() >= 2

@@ -212,17 +212,6 @@ impl Workspace {
         self.open_audio_sheet(JoinMode::Merge { tracks }, window, cx);
     }
 
-    /// Whether `Merge Audio Files…` has something to start from.
-    pub(crate) fn merge_audio_offered(&self, cx: &App) -> bool {
-        self.audio_tab().is_some()
-            || self
-                .multi_selection(cx)
-                .iter()
-                .filter(|path| is_audio(path))
-                .count()
-                >= 2
-    }
-
     fn open_audio_sheet(&mut self, mode: JoinMode, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
