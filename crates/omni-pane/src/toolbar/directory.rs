@@ -69,14 +69,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn inspector_rows(h: &Harness, cx: &mut TestAppContext) -> Vec<(String, Command)> {
-        h.window
-            .update(cx, |_, window, cx| {
-                h.workspace.read(cx).inspector_transform_rows(window, cx)
-            })
-            .unwrap()
-    }
-
     #[gpui::test]
     fn toolbar_appears_only_at_two_selected_files_with_an_action(cx: &mut TestAppContext) {
         let (h, dir) = dir_harness(cx, "dir-tb-count");
@@ -143,7 +135,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn toolbar_uses_tab_selection_not_explorer_and_clears_inspector(cx: &mut TestAppContext) {
+    fn toolbar_uses_tab_selection_not_explorer(cx: &mut TestAppContext) {
         let (h, dir) = dir_harness(cx, "dir-tb-scope");
         let tab = h.current(cx);
         let tab_paths = vec![dir.join("a.md"), dir.join("x.xyz")];
@@ -184,8 +176,6 @@ mod tests {
                 .iter()
                 .any(|row| matches!(row, omni_core::tab_toolbar::GroupRow::Tool(tool) if tool.label == "Run Preset: Markdown to HTML"))
         );
-        assert!(inspector_rows(&h, cx).is_empty());
-
         // Pressing Batch Convert acts on the directory tab's selection, not the Explorer's.
         h.press_tool(cx, tab, Command::BatchConvert);
         cx.update(|cx| {
@@ -210,16 +200,5 @@ mod tests {
             );
         });
         assert!(h.offered(cx, tab).contains(&Command::BatchConvert));
-
-        // Explorer multi-selection with a non-directory tab also leaves Inspector empty.
-        h.window
-            .update(cx, |_, window, cx| {
-                h.workspace.update(cx, |ws, cx| {
-                    ws.open_path(dir.join("a.md"), false, window, cx);
-                })
-            })
-            .unwrap();
-        cx.run_until_parked();
-        assert!(inspector_rows(&h, cx).is_empty());
     }
 }

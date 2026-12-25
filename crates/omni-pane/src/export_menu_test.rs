@@ -99,21 +99,6 @@ fn export_labels(
         .unwrap()
 }
 
-fn inspector_labels(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<&'static str> {
-    cx.update(|cx| {
-        let ws = workspace.read(cx);
-        let current = ws.state.current();
-        let image = match ws.views.get(&current) {
-            Some(TabView::Image(view)) => Some(view.read(cx)),
-            _ => None,
-        };
-        crate::inspector::inspector_rows(ws.state.tab(current), None, None, None, image)
-            .into_iter()
-            .map(|(label, _)| label)
-            .collect()
-    })
-}
-
 #[gpui::test]
 fn export_rows_follow_the_active_tab(cx: &mut TestAppContext) {
     let (window, workspace, dir) = setup(cx);
@@ -136,12 +121,10 @@ fn export_rows_follow_the_active_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn animation_rows_appear_once_frames_load_and_leave_the_inspector(cx: &mut TestAppContext) {
+fn animation_rows_appear_once_frames_load_and_show_on_the_toolbar(cx: &mut TestAppContext) {
     let (window, workspace, dir) = setup(cx);
     open(&window, &workspace, dir.join("anim.gif"), cx);
     assert!(export_labels(&window, &workspace, cx).contains(&"Export Current Frame as PNG"));
-    let inspector = inspector_labels(&workspace, cx);
-    assert!(inspector.is_empty(), "{inspector:?}");
     let toolbar = window
         .update(cx, |_, window, cx| {
             let ws = workspace.read(cx);
@@ -154,7 +137,7 @@ fn animation_rows_appear_once_frames_load_and_leave_the_inspector(cx: &mut TestA
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-fn multipage_tiff_lists_page_exports_outside_the_inspector(cx: &mut TestAppContext) {
+fn multipage_tiff_lists_page_exports_and_shows_navigation_on_the_toolbar(cx: &mut TestAppContext) {
     let (window, workspace, dir) = setup(cx);
     open(&window, &workspace, dir.join("pages.tiff"), cx);
     let exports = export_labels(&window, &workspace, cx);
@@ -163,8 +146,6 @@ fn multipage_tiff_lists_page_exports_outside_the_inspector(cx: &mut TestAppConte
         ["Export Current Page", "Export All Pages"],
         "{exports:?}"
     );
-    let inspector = inspector_labels(&workspace, cx);
-    assert!(inspector.is_empty(), "{inspector:?}");
     let toolbar = window
         .update(cx, |_, window, cx| {
             let ws = workspace.read(cx);
@@ -201,7 +182,6 @@ fn submenu_items_and_inspector_transforms_run_through_the_shared_dispatch(cx: &m
     );
 
     open(&window, &workspace, dir.join("a.png"), cx);
-    assert!(inspector_labels(&workspace, cx).is_empty());
     window
         .update(cx, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -296,8 +276,6 @@ fn svg_vector_pdf_is_an_export(cx: &mut TestAppContext) {
     open(&window, &workspace, dir.join("logo.svg"), cx);
     let label = "Export SVG as Vector PDF…";
     assert!(export_labels(&window, &workspace, cx).contains(&label));
-    let inspector = inspector_labels(&workspace, cx);
-    assert!(!inspector.contains(&label), "{inspector:?}");
 }
 
 /// Parks until `ready`, giving real worker threads time to answer.
@@ -355,11 +333,6 @@ fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut Test
             "Export PDF Annotations as Markdown…",
         ]
     );
-    let inspector = inspector_labels(&workspace, cx);
-    assert!(!inspector.contains(&"Merge PDF Copies…"), "{inspector:?}");
-    assert!(!inspector.contains(&"Edit Permissions…"), "{inspector:?}");
-    assert!(!inspector.contains(&"Review PDF OCR…"), "{inspector:?}");
-    assert!(inspector.iter().all(|label| !label.starts_with("Export")));
 }
 
 fn choose_from_submenu(window: &Window, command: Command, cx: &mut TestAppContext) {
@@ -395,7 +368,6 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export Word Media as ZIP…",
         ]
     );
-    assert!(!inspector_labels(&workspace, cx).contains(&"Convert…"));
     let has_convert = window
         .update(cx, |_, window, cx| {
             let ws = workspace.read(cx);
@@ -428,7 +400,14 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export Chapter as Markdown…",
         ]
     );
-    assert_eq!(inspector_labels(&workspace, cx), ["Convert…"]);
+    let has_convert = window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+                .is_some_and(|tb| tb.tools().iter().any(|t| t.command == Command::Convert))
+        })
+        .unwrap();
+    assert!(has_convert, "EPUB Convert belongs in the toolbar");
 
     let out = dir.join("book-out.pdf");
     let chosen = out.clone();
@@ -490,7 +469,6 @@ fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
         wait_for(cx, name, |cx| {
             export_labels(&window, &workspace, cx) == expected
         });
-        assert!(inspector_labels(&workspace, cx).is_empty());
         let toolbar_labels: Vec<String> = window
             .update(cx, |_, window, cx| {
                 let ws = workspace.read(cx);
@@ -580,25 +558,6 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
             .concat(),
             "{name}"
         );
-        let inspector = cx.update(|cx| {
-            let ws = workspace.read(cx);
-            let tab = ws.state.tab(ws.state.current());
-            let path = dir.join(name);
-            let language = omni_core::languages::current_language(Some(&path));
-            crate::inspector::inspector_rows(
-                tab,
-                Some(&language),
-                Some(&language),
-                Some(&path),
-                None,
-            )
-        });
-        assert!(
-            inspector
-                .iter()
-                .all(|(label, _)| !label.starts_with("Export")),
-            "{name}: {inspector:?}"
-        );
     }
 
     // The paged view has no buffer to export from.
@@ -621,7 +580,6 @@ fn directory_terminal_and_model_rows_follow_their_state(cx: &mut TestAppContext)
             "Export Folder Listing as JSON…",
         ]
     );
-    assert!(inspector_labels(&workspace, cx).is_empty());
 
     open(&window, &workspace, dir.join("broken.obj"), cx);
     assert!(export_labels(&window, &workspace, cx).is_empty());

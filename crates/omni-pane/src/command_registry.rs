@@ -208,8 +208,8 @@ pub(crate) struct CommandSpec {
     pub(crate) label: &'static str,
     pub(crate) command: Command,
     pub(crate) scope: CommandScope,
-    /// A separate-output export (#657): listed under File > Export and left
-    /// out of the Inspector's Transforms. The only record of that fact.
+    /// A separate-output export (#657): listed under File > Export and kept
+    /// out of the toolbar (except the #728 score commands). The only record of that fact.
     pub(crate) export: bool,
 }
 

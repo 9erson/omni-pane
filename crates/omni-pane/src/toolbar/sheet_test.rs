@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::test_support::ToolbarExt as _;
-use crate::command_offer_test::{Harness, folder, open};
+use crate::command_offer_test::{folder, open};
 use crate::commands::Command;
 use crate::viewer_commands::{SheetCommand, ViewerCommand};
 
@@ -18,19 +18,6 @@ fn settle(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-fn inspector_rows(h: &Harness, cx: &mut TestAppContext) -> Vec<Command> {
-    h.window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .read(cx)
-                .inspector_transform_rows(window, cx)
-                .into_iter()
-                .map(|(_, cmd)| cmd)
-                .collect()
-        })
-        .unwrap()
 }
 
 #[gpui::test]
@@ -54,7 +41,6 @@ fn spreadsheet_toolbar_view_and_edit_match_the_spec(cx: &mut TestAppContext) {
         _ => None,
     });
     assert_eq!(last_group, Some("convert"));
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     // Find & Sort works in View too.
@@ -102,7 +88,6 @@ fn spreadsheet_toolbar_view_and_edit_match_the_spec(cx: &mut TestAppContext) {
     }
     assert!(edit.reason(sheet(SheetCommand::Undo)).is_some());
     assert!(edit.reason(sheet(SheetCommand::Redo)).is_some());
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     // Verify InsertRow works from the toolbar and updates Undo/Redo.

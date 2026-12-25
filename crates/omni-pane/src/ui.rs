@@ -1784,8 +1784,6 @@ impl Render for Workspace {
                             .as_ref()
                             .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
                             .map(|r| r.input.clone());
-                        // The rows the active tab's own toolbar does not hold.
-                        let transforms = self.inspector_transform_rows(w, cx);
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
                             // #331: the dedicated summary card replaces the
@@ -2216,55 +2214,6 @@ impl Render for Workspace {
                                         })
                                     })
                                 })
-                                // Transforms section: rendered only when the
-                                // descriptor offers at least one verb; buttons
-                                // dispatch through the unified command runner.
-                                .when(!transforms.is_empty(), |d| {
-                                    d.child(self.inspector_section_header(
-                                        "transforms",
-                                        "Transforms",
-                                        sections.transforms,
-                                        crate::inspector::InspectorSection::Transforms,
-                                        cx,
-                                    ))
-                                    .when(
-                                        sections.transforms,
-                                        |d| {
-                                            d.children(
-                                                transforms
-                                                    .into_iter()
-                                                    .map(|(label, command)| {
-                                                        div()
-                                                        .id(SharedString::from(format!(
-                                                            "inspector-transform-{label}"
-                                                        )))
-                                                        .debug_selector({
-                                                                let label = label.clone();
-                                                                move || format!("inspector-transform-{label}")
-                                                            })
-                                                            .role(Role::Button)
-                                                            .aria_label(label.clone())
-                                                            .mt_1()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_sm()
-                                                        .border_1()
-                                                        .border_color(cx.theme().border)
-                                                        .bg(cx.theme().popover)
-                                                        .text_size(px(12.))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(cx.theme().muted))
-                                                        .child(label)
-                                                        .map(|el| {
- pressable(el, cx, move |this, w, cx| {
- this.run(command, w, cx)
- })
- })
-                                                }),
-                                            )
-                                        },
-                                    )
-                                })
                                 // Metadata section: existing key-value rows.
                                 .child(
                                     div()
@@ -2278,39 +2227,6 @@ impl Render for Workspace {
                                             crate::inspector::InspectorSection::Metadata,
                                             cx,
                                         ))
-                                        // #650: edit the metadata of the file shown.
-                                        .children(
-                                            inspected
-                                                .as_ref()
-                                                .or_else(|| self.path(current))
-                                                .filter(|p| {
-                                                    summary.is_none()
-                                                        && p.is_file()
-                                                        && omni_core::metadata_io::EditTarget::of(p)
-                                                            .is_some()
-                                                })
-                                                .cloned()
-                                                .map(|path| {
-                                                    div()
-                                                        .id("inspector-edit-metadata")
-                                                    .role(Role::Button)
-                                                    .aria_label("Edit…")
-                                                        .text_size(px(11.))
-                                                        .cursor_pointer()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child("Edit…")
-                                                        .on_press(cx.listener(
-                                                            move |this, _, w, cx| {
-                                                                this.run_with_targets(
-                                                                    crate::commands::Command::EditMetadata,
-                                                                    Some(vec![path.clone()]),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                }),
-                                        )
                                         // #644: the report of the file shown.
                                         .children(
                                             inspected

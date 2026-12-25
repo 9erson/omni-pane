@@ -21,17 +21,19 @@ kept its own idea of what a file could do.
   and Trash row.
 - A command declares its toolbar place once, in the table for its kind of tab
   in `omni-pane::toolbar`. The tables extend the command registry: labels,
-  scopes and export marks stay in `PALETTE_COMMANDS`, and a test checks that
-  every placed command is registered, is no export and has one place per kind.
-  Viewers cannot add private buttons. This follows ADR-0001.
+  scopes and export marks stay in `PALETTE_COMMANDS`, and a test checks that every placed command is registered,
+  is no export (apart from the four #728 score copy commands: `TransposeScore`,
+  `ExtractScorePart`, `ExplodeScore` and `ImplodeScore`, which also remain in
+  `File > Export`) and has one place per kind. Viewers cannot add private
+  buttons. This follows ADR-0001.
 - Tables sit in one file per kind rather than in a field of every registry row,
   because a shared command such as Convert sits in several toolbars, and a
   toolbar's order is not the palette's.
 - Whether a command applies is the command gate's answer (#692). A view
   supplies live state only: its mode, history, toggles and state-dependent
   labels.
-- The Inspector drops every row its tab's declaration places, so a file type
-  moves in one change and no command is ever in both places or in neither.
+- The Inspector's Transforms section is removed (#729). It carries no
+  file-changing commands apart from Keywords and Trash.
 - Exports stay in File > Export and ⌘K.
 
 ## Consequences

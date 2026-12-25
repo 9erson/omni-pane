@@ -75,7 +75,66 @@ fn inspector_sections_are_headings_and_copyable_rows_say_so(cx: &mut TestAppCont
         inspector.node(Role::Button, name);
     }
     inspector.node(Role::Button, "Rename");
+    assert!(
+        inspector
+            .all(Role::Heading)
+            .iter()
+            .all(|node| node.name().as_deref() != Some("Transforms")),
+        "Transforms section must be gone from the Inspector:\n{}",
+        inspector.outline()
+    );
+    assert!(
+        inspector
+            .all(Role::Button)
+            .iter()
+            .all(|node| node.name().as_deref() != Some("Edit…")),
+        "Edit Metadata button must be gone from the Inspector:\n{}",
+        inspector.outline()
+    );
     inspector.assert_actionable_nodes_are_named();
+}
+
+#[gpui::test]
+fn image_inspector_omits_file_changing_actions_except_keywords_and_trash(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("geotagged.jpg");
+    std::fs::write(
+        &path,
+        include_bytes!("../../omni-core/tests/fixtures/geotagged.jpg"),
+    )
+    .unwrap();
+    cx.executor().allow_parking();
+    let (window, workspace) = open_workspace(vec![path], cx);
+    AccessibilityTree::connect(window, cx);
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tree = update(&(dir, window, workspace), cx, |ws, w, cx| {
+        if !ws.state.inspector() {
+            ws.run(Command::Inspector, w, cx);
+        }
+    });
+    let inspector = tree.within(Role::Region, "Inspector");
+    assert!(
+        inspector
+            .all(Role::Heading)
+            .iter()
+            .all(|node| node.name().as_deref() != Some("Transforms")),
+        "{}",
+        inspector.outline()
+    );
+    for forbidden in ["Edit…", "Remove Location Info…"] {
+        assert!(
+            inspector
+                .all(Role::Button)
+                .iter()
+                .all(|node| node.name().as_deref() != Some(forbidden)),
+            "{forbidden} must not appear in the Inspector:\n{}",
+            inspector.outline()
+        );
+    }
+    inspector.node(Role::Button, "Trash");
 }
 
 #[gpui::test]

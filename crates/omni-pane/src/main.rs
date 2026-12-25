@@ -438,7 +438,7 @@ struct Workspace {
     jobs: Entity<jobs::JobManager>,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
-    /// Per-window Inspector section collapse state (Preview, Transforms,
+    /// Per-window Inspector section collapse state (Preview, Outline,
     /// Metadata). Defaults expanded; runtime-only, never persisted.
     inspector_kind: inspector::DetectedKind,
     inspector_checksum: omni_core::checksum::ChecksumCache,

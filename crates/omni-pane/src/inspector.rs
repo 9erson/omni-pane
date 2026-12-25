@@ -1,14 +1,7 @@
-//! GPUI-free Inspector transforms descriptor: a pure builder that turns the
-//! active tab's ownership context into the applicable transform rows for the
-//! Inspector's Transforms section. Backed directly by the shared command
-//! registry's applicability guards, so palette, ⌘K and the Inspector agree
-//! on what a tab can do. No GPUI, window or workspace state involved.
+//! GPUI-free Inspector helpers: section collapse state, quick actions,
+//! multi-selection summary, metadata row styles, detected file kind and
+//! filesystem metadata. Transformations live in the toolbar (#713).
 
-use crate::command_registry::{PALETTE_COMMANDS, command_applies, is_export};
-use crate::commands::Command;
-use omni_core::Tab;
-#[cfg(test)]
-use omni_core::{MediaState, Resource};
 use std::fs;
 use std::path::Path;
 
@@ -17,17 +10,15 @@ use std::path::Path;
 pub(crate) enum InspectorSection {
     Preview,
     Outline,
-    Transforms,
     Metadata,
 }
 
-/// Per-window collapse state for the Inspector's four sections. Defaults
+/// Per-window collapse state for the Inspector's three sections. Defaults
 /// fully expanded; runtime-only — never persisted to the session store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InspectorSections {
     pub(crate) preview: bool,
     pub(crate) outline: bool,
-    pub(crate) transforms: bool,
     pub(crate) metadata: bool,
 }
 
@@ -36,7 +27,6 @@ impl Default for InspectorSections {
         Self {
             preview: true,
             outline: true,
-            transforms: true,
             metadata: true,
         }
     }
@@ -49,7 +39,6 @@ impl InspectorSections {
         let slot = match section {
             InspectorSection::Preview => &mut self.preview,
             InspectorSection::Outline => &mut self.outline,
-            InspectorSection::Transforms => &mut self.transforms,
             InspectorSection::Metadata => &mut self.metadata,
         };
         *slot = !*slot;
@@ -685,419 +674,23 @@ mod sections_tests {
     #[test]
     fn sections_default_fully_expanded_and_toggle_independently() {
         let mut s = InspectorSections::default();
-        assert!(s.preview && s.outline && s.transforms && s.metadata);
+        assert!(s.preview && s.outline && s.metadata);
         assert!(!s.toggle(InspectorSection::Outline));
         assert!(!s.outline);
-        assert!(s.preview && s.transforms && s.metadata);
+        assert!(s.preview && s.metadata);
         assert!(s.toggle(InspectorSection::Outline));
         assert!(s.outline);
-        assert!(!s.toggle(InspectorSection::Transforms));
-        assert!(!s.transforms);
-        assert!(
-            s.preview && s.outline && s.metadata,
-            "other sections untouched"
-        );
-        assert!(s.toggle(InspectorSection::Transforms));
-        assert!(s.transforms);
+        assert!(!s.toggle(InspectorSection::Preview));
+        assert!(!s.preview);
+        assert!(s.outline && s.metadata, "other sections untouched");
+        assert!(s.toggle(InspectorSection::Preview));
+        assert!(s.preview);
     }
-}
-
-/// Everything the Transforms section lists: the tab's [`inspector_transforms`]
-/// plus the image viewer's rail verbs, which replace them for a multipage
-/// TIFF. Marked exports live in File > Export instead (#657).
-pub(crate) fn inspector_rows(
-    tab: Option<&Tab>,
-    sniffed_json_language: Option<&str>,
-    pathed_json_language: Option<&str>,
-    active_path: Option<&Path>,
-    image: Option<&crate::viewer::ImageView>,
-) -> Vec<(&'static str, Command)> {
-    if image.is_some() {
-        return Vec::new();
-    }
-    let mut rows = inspector_transforms(
-        tab,
-        sniffed_json_language,
-        pathed_json_language,
-        active_path,
-    );
-    // #625: documents reach the conversion catalog from Transforms too.
-    if tab.is_some_and(converts_from_viewer) {
-        rows.extend(
-            PALETTE_COMMANDS
-                .iter()
-                .filter(|spec| spec.command == Command::Convert)
-                .map(|spec| (spec.label, spec.command)),
-        );
-    }
-    rows.retain(|(_, command)| !is_export(command));
-    rows
-}
-
-impl crate::Workspace {
-    /// Every row the Inspector's Transforms section shows right now: the
-    /// active tab's, or a multi-selection's batch verbs, then the presets
-    /// and pipelines that accept the same subject.
-    pub(crate) fn inspector_transform_rows(
-        &self,
-        w: &gpui::Window,
-        cx: &gpui::App,
-    ) -> Vec<(String, Command)> {
-        // While Get Info binds the card to another file only metadata shows.
-        if self.inspected.current().is_some() {
-            return Vec::new();
-        }
-        let current = self.state.current();
-        let view = self.views.get(&current);
-        // Batch rows moved to the directory tab's toolbar (#718); Explorer
-        // selections keep them in their right-click menu and ⌘K.
-        if self.multi_selection(cx).len() >= 2 {
-            return Vec::new();
-        }
-        let tab = self
-            .state
-            .tab(current)
-            .filter(|_| !view.is_some_and(|v| v.is_large()));
-        let (sniffed, pathed) = match tab.map(|t| &t.resource) {
-            Some(omni_core::Resource::Editor(doc)) => self.json_gate_languages(*doc),
-            _ => Default::default(),
-        };
-        let image = match view {
-            Some(crate::tab_view::TabView::Image(view)) => Some(view.read(cx)),
-            _ => None,
-        };
-        let rows = inspector_rows(
-            tab,
-            Some(sniffed.as_str()),
-            Some(pathed.as_str()),
-            self.path(current).map(|path| path.as_path()),
-            image,
-        );
-        let mut rows = self.inspector_actions(rows, w, cx);
-        // #641: a row picked in a directory tab.
-        if view
-            .and_then(|v| v.as_directory())
-            .is_some_and(|files| !files.read(cx).selected_paths().is_empty())
-        {
-            rows.push(("Create Archive…", Command::CreateArchive));
-        }
-        // The toolbar's Convert menu holds the presets of its own tab.
-        let converts = self
-            .toolbar_live(current, cx)
-            .is_some_and(|live| live.decl.convert.is_some());
-        let presets = (!converts).then(|| self.preset_rows(cx));
-        rows.into_iter()
-            .map(|(label, command)| (label.to_owned(), command))
-            .chain(presets.into_iter().flatten())
-            .collect()
-    }
-}
-
-/// A PDF or EPUB tab (spreadsheets and documents moved to the toolbar's
-/// Convert menu in #726 and #727).
-fn converts_from_viewer(tab: &Tab) -> bool {
-    matches!(
-        &tab.resource,
-        omni_core::Resource::Media { path, .. }
-            if omni_core::convert::SourceInfo::from_path_hint(path).is_some_and(|info| {
-                use omni_core::convert::FormatId::{Epub, Pdf};
-                matches!(info.format, Pdf | Epub)
-            })
-    )
-}
-
-/// The applicable Inspector transform rows for the active tab, in registry
-/// order: the image transform presets on Image tabs
-/// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG).
-/// Marked exports are left to File > Export. PDF, audio and video verbs live
-/// in the toolbar (#723, #724, #725).
-/// An empty list for every other tab kind hides the Transforms section.
-pub(crate) fn inspector_transforms(
-    tab: Option<&Tab>,
-    sniffed_json_language: Option<&str>,
-    pathed_json_language: Option<&str>,
-    active_path: Option<&Path>,
-) -> Vec<(&'static str, Command)> {
-    // JSON editors are recognized either by content sniffing (scratchpads)
-    // or by the `.json` path, so a saved file keeps the verbs even when its
-    // contents no longer sniff as JSON.
-    let json = |lang: Option<&str>| lang == Some("json");
-    let json_context = if json(sniffed_json_language) || json(pathed_json_language) {
-        Some("json")
-    } else {
-        None
-    };
-    // Image transforms now live on the docked toolbar (#721).
-    if matches!(
-        tab.map(|t| &t.resource),
-        Some(omni_core::Resource::Media { path, .. })
-            if omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Image)
-    ) {
-        return Vec::new();
-    }
-    PALETTE_COMMANDS
-        .iter()
-        .filter(|spec| {
-            matches!(
-                spec.command,
-                Command::OptimizeSvg
-                    | Command::TraceImage
-                    | Command::WatermarkImage
-                    | Command::GenerateThumbnail
-                    | Command::CreateContactSheet
-            ) || matches!(spec.command,
-                Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
-                    if image_cmd.preset().is_some()
-            )
-        })
-        .filter(|spec| !spec.export)
-        .filter(|spec| {
-            command_applies(
-                &crate::command_registry::TabQuery {
-                    tab,
-                    sniffed_json_language: json_context,
-                    pathed_json_language,
-                    active_path,
-                    ..Default::default()
-                },
-                &spec.command,
-            )
-        })
-        .map(|spec| (spec.label, spec.command))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omni_core::ViewerKind;
-    use omni_core::media_transforms::MediaPreset;
-    use std::path::PathBuf;
-
-    fn editor() -> Tab {
-        Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        }
-    }
-
-    fn media(path: &str, kind: ViewerKind) -> Tab {
-        Tab {
-            resource: Resource::Media {
-                path: PathBuf::from(path),
-                state: MediaState::for_kind(kind),
-            },
-            pinned: false,
-            preview: false,
-        }
-    }
-
-    #[test]
-    fn text_transforms_are_the_toolbars() {
-        for (sniffed, pathed, path) in [
-            ("text", "text", None),
-            ("json", "json", Some("/tmp/data.json")),
-            ("html", "html", Some("/tmp/page.HTM")),
-        ] {
-            let rows = inspector_transforms(
-                Some(&editor()),
-                Some(sniffed),
-                Some(pathed),
-                path.map(Path::new),
-            );
-            assert!(rows.is_empty(), "{pathed}: {rows:?}");
-        }
-    }
-
-    #[test]
-    fn non_media_non_editor_tab_kinds_yield_an_empty_list() {
-        let directory = Tab {
-            resource: Resource::Directory(PathBuf::from("/tmp/src")),
-            pinned: false,
-            preview: false,
-        };
-        for tab in [
-            media("/tmp/s.csv", ViewerKind::Sheet),
-            media("/tmp/a.docx", ViewerKind::Doc),
-            directory,
-        ] {
-            assert!(
-                inspector_transforms(Some(&tab), Some("json"), Some("json"), None).is_empty(),
-                "{:?} must hide Transforms entirely",
-                tab.resource
-            );
-        }
-        assert!(inspector_transforms(None, Some("json"), Some("json"), None).is_empty());
-    }
-
-    #[test]
-    fn audio_transforms_moved_to_the_toolbar() {
-        let tab = media("/tmp/a.mp3", ViewerKind::Audio);
-        assert!(inspector_transforms(Some(&tab), None, None, None).is_empty());
-    }
-
-    #[test]
-    fn image_tabs_have_no_inspector_transforms() {
-        for path in [
-            "/tmp/a.png",
-            "/tmp/a.jpg",
-            "/tmp/photo.heic",
-            "/tmp/photo.heif",
-            "/tmp/photo.avif",
-            "/tmp/logo.svg",
-            "/tmp/anim.gif",
-        ] {
-            assert!(
-                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
-                    .is_empty(),
-                "{path}"
-            );
-        }
-    }
-
-    #[test]
-    fn pdf_tab_keeps_only_its_non_export_actions() {
-        let rows = inspector_transforms(
-            Some(&media("/tmp/a.pdf", ViewerKind::Pdf)),
-            None,
-            None,
-            None,
-        );
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(labels, ["Generate Thumbnail…", "Create Contact Sheet…"]);
-    }
-
-    fn preset_command(preset: &MediaPreset) -> Command {
-        use crate::viewer_commands::{ImageViewCommand, PdfCommand, ViewerCommand};
-        match preset {
-            MediaPreset::ConvertToPng => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToPng))
-            }
-            MediaPreset::ConvertToJpeg => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToJpeg))
-            }
-            MediaPreset::ConvertToWebP => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::ConvertToWebP))
-            }
-            MediaPreset::Resize50 => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Resize50))
-            }
-            MediaPreset::Resize25 => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Resize25))
-            }
-            MediaPreset::Rotate90Cw => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate90Cw))
-            }
-            MediaPreset::Rotate90Ccw => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate90Ccw))
-            }
-            MediaPreset::Rotate180 => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Rotate180))
-            }
-            MediaPreset::CropSquare => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::CropSquare))
-            }
-            MediaPreset::StripMetadata => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::StripMetadata))
-            }
-            MediaPreset::Compress => {
-                Command::Viewer(ViewerCommand::Image(ImageViewCommand::Compress))
-            }
-            MediaPreset::ExportPageAsPng { .. } => {
-                Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng))
-            }
-            MediaPreset::ExportAllPagesAsPng => {
-                Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng))
-            }
-        }
-    }
-
-    #[test]
-    fn media_rows_agree_with_presets_for_one_to_one() {
-        // Every registry-sourced media row maps to a preset `presets_for`
-        // offers for the same source, and the counts match — the one
-        // applicability truth for sidebar and palette.
-        use omni_core::media_transforms::{MediaSource, SourceImageFormat, presets_for};
-        let cases = [
-            (
-                media("/tmp/a.png", ViewerKind::Image),
-                MediaSource::StaticRaster {
-                    format: SourceImageFormat::Png,
-                },
-            ),
-            (
-                media("/tmp/a.jpg", ViewerKind::Image),
-                MediaSource::StaticRaster {
-                    format: SourceImageFormat::Jpeg,
-                },
-            ),
-            (
-                media("/tmp/a.pdf", ViewerKind::Pdf),
-                MediaSource::Pdf { page_count: 3 },
-            ),
-        ];
-        for (tab, source) in cases {
-            let mut rows = inspector_transforms(Some(&tab), None, None, None);
-            // Configurable PDF exports open the range editor, outside the one-click presets.
-            if matches!(source, MediaSource::Pdf { .. }) {
-                rows.retain(|(label, _)| !label.ends_with('…'));
-            }
-            // Marked exports are File > Export's, not the Inspector's (#657).
-            let presets: Vec<_> = presets_for(&source)
-                .into_iter()
-                .filter(|p| !is_export(&preset_command(p)))
-                .collect();
-            // Tracing is a registry conversion (#630), not a one-click preset.
-            rows.retain(|(_, command)| {
-                !matches!(
-                    command,
-                    Command::TraceImage
-                        | Command::WatermarkImage
-                        | Command::GenerateThumbnail
-                        | Command::CreateContactSheet
-                        // Page edits, not media presets (#600).
-                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                            crate::viewer_commands::PdfCommand::DuplicatePages
-                                | crate::viewer_commands::PdfCommand::ReversePages
-                                | crate::viewer_commands::PdfCommand::RotatePages180
-                        ))
-                        // A rewrite of the document, not a media preset (#585).
-                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                            crate::viewer_commands::PdfCommand::StripMetadata
-                        ))
-                )
-            });
-            // Image presets now live on the docked toolbar (#721).
-            if matches!(source, MediaSource::StaticRaster { .. }) {
-                assert!(rows.is_empty(), "{source:?}");
-                for preset in &presets {
-                    let command = preset_command(preset);
-                    assert!(
-                        crate::toolbar::image::DECL.places_command(&command),
-                        "{command:?} missing from image toolbar"
-                    );
-                }
-                continue;
-            }
-            assert_eq!(rows.len(), presets.len(), "{source:?}");
-            for (_, cmd) in &rows {
-                assert!(matches!(
-                    cmd,
-                    Command::Viewer(
-                        crate::viewer_commands::ViewerCommand::Image(_)
-                            | crate::viewer_commands::ViewerCommand::Pdf(_)
-                    )
-                ));
-            }
-            // The row commands are exactly the preset set, in preset
-            // order (labels may differ per-preset; the registry's palette
-            // label is the sidebar's truth).
-            let expected: Vec<Command> = presets.iter().map(|p| preset_command(p)).collect();
-            let got: Vec<Command> = rows.iter().map(|(_, c)| *c).collect();
-            assert_eq!(got, expected, "{source:?}");
-        }
-    }
 
     /// #309: GPUI-free target resolution — the ephemeral Get Info override
     /// wins; once cleared, resolution falls back cleanly to the active tab.

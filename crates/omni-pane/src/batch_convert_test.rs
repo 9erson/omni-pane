@@ -90,9 +90,8 @@ impl Harness {
 
     fn inspector_rows(&self, cx: &mut TestAppContext) -> Vec<&'static str> {
         cx.update(|cx| {
-            self.workspace
-                .read(cx)
-                .batch_transforms(cx)
+            let ws = self.workspace.read(cx);
+            crate::convert_sheet::batch_rows(&ws.multi_selection(cx))
                 .into_iter()
                 .map(|(label, _)| label)
                 .collect()

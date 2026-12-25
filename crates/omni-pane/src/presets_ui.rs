@@ -176,8 +176,8 @@ impl Workspace {
         (selected.len() == 1 && selected[0].is_file()).then_some(PresetSubject::Files(selected))
     }
 
-    /// `Run Preset: <name>` and `Run Pipeline: <name>` rows for ⌘K, the
-    /// Inspector's Transforms and the toolbar's Convert menu.
+    /// `Run Preset: <name>` and `Run Pipeline: <name>` rows for ⌘K and the
+    /// toolbar's Convert menu.
     pub(crate) fn preset_rows(&self, cx: &App) -> Vec<(String, Command)> {
         self.preset_rows_of(self.state.current(), cx)
     }

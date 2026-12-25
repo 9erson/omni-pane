@@ -6,7 +6,7 @@ use gpui::TestAppContext;
 use omni_core::document_text::ListKind;
 
 use super::test_support::ToolbarExt as _;
-use crate::command_offer_test::{Harness, folder, open};
+use crate::command_offer_test::{folder, open};
 use crate::commands::Command;
 use crate::viewer_commands::{DocCommand, ViewerCommand};
 
@@ -19,19 +19,6 @@ fn settle(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-fn inspector_rows(h: &Harness, cx: &mut TestAppContext) -> Vec<Command> {
-    h.window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .read(cx)
-                .inspector_transform_rows(window, cx)
-                .into_iter()
-                .map(|(_, cmd)| cmd)
-                .collect()
-        })
-        .unwrap()
 }
 
 #[gpui::test]
@@ -49,7 +36,6 @@ fn document_toolbar_groups_formatting_and_tracks_cursor_state(cx: &mut TestAppCo
     assert_eq!(preview.view(), Some("Preview"));
     assert!(preview.group("convert").is_some());
     assert!(preview.group("heading").is_none());
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     h.run(cx, doc(DocCommand::ToggleEdit));
@@ -74,7 +60,6 @@ fn document_toolbar_groups_formatting_and_tracks_cursor_state(cx: &mut TestAppCo
     assert!(edit.group("convert").is_some());
     assert!(edit.is_on(doc(DocCommand::ClearHeading)));
     assert!(edit.is_on(doc(DocCommand::ClearList)));
-    assert!(inspector_rows(&h, cx).is_empty());
 
     // Cycle Heading and Toggle List stay in ⌘K.
     let offered = h.offered(cx, tab);

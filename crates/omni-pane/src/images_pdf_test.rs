@@ -77,7 +77,8 @@ fn a_selection_is_ordered_and_written_beside_the_images_without_clobbering(
     select(cx, &["a.png", "b.png"]);
     assert!(offered(cx));
     cx.update(|cx| {
-        let rows = workspace.read(cx).batch_transforms(cx);
+        let ws = workspace.read(cx);
+        let rows = crate::convert_sheet::batch_rows(&ws.multi_selection(cx));
         assert!(rows.contains(&(LABEL, Command::CombineImagesToPdf)));
     });
 

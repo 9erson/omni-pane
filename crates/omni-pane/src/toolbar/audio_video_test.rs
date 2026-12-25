@@ -6,7 +6,7 @@ use gpui::TestAppContext;
 use omni_core::audio_edit::AudioBuffer;
 
 use super::test_support::ToolbarExt as _;
-use crate::command_offer_test::{Harness, folder, open};
+use crate::command_offer_test::{folder, open};
 use crate::commands::Command;
 use crate::viewer_commands::{AudioCommand, VideoCommand, ViewerCommand};
 
@@ -46,21 +46,8 @@ fn cued_wav() -> Vec<u8> {
     wav
 }
 
-fn inspector_rows(h: &Harness, cx: &mut TestAppContext) -> Vec<Command> {
-    h.window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .read(cx)
-                .inspector_transform_rows(window, cx)
-                .into_iter()
-                .map(|(_, cmd)| cmd)
-                .collect()
-        })
-        .unwrap()
-}
-
 #[gpui::test]
-fn audio_play_and_edit_toolbars_match_the_spec_and_empty_the_inspector(cx: &mut TestAppContext) {
+fn audio_play_and_edit_toolbars_match_the_spec(cx: &mut TestAppContext) {
     let dir = folder("tb-audio", &[("tone.wav", &plain_wav())]);
     cx.executor().allow_parking();
     let h = open(cx, vec![dir.join("tone.wav")]);
@@ -91,7 +78,6 @@ fn audio_play_and_edit_toolbars_match_the_spec_and_empty_the_inspector(cx: &mut 
     assert!(convert.contains(&audio(AudioCommand::EditWavCopy)));
     assert!(convert.contains(&audio(AudioCommand::ConvertWithOptions)));
     assert!(play.save.is_none());
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     h.run(cx, audio(AudioCommand::ToggleEdit));
@@ -125,7 +111,6 @@ fn audio_play_and_edit_toolbars_match_the_spec_and_empty_the_inspector(cx: &mut 
     );
     assert!(edit.reason(audio(AudioCommand::Undo)).is_some());
     assert!(edit.reason(audio(AudioCommand::Redo)).is_some());
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     h.press_tool(cx, tab, audio(AudioCommand::Normalize));
@@ -244,7 +229,6 @@ fn video_toolbar_groups_commands_and_gates_clear_trim(cx: &mut TestAppContext) {
         Some("No trim range set")
     );
     assert!(!h.offered(cx, tab).contains(&video(VideoCommand::ClearTrim)));
-    assert!(inspector_rows(&h, cx).is_empty());
     h.assert_toolbar_agrees(cx);
 
     h.press_tool(cx, tab, video(VideoCommand::SetTrimStart));

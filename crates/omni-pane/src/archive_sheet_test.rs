@@ -148,7 +148,7 @@ fn a_multi_selection_offers_the_row_and_a_batch_can_be_packed(cx: &mut TestAppCo
     h.with(cx, |ws, _, cx| {
         ws.inspected_multi = Some(paths);
         assert!(
-            ws.batch_transforms(cx)
+            crate::convert_sheet::batch_rows(&ws.multi_selection(cx))
                 .contains(&("Create Archive…", Command::CreateArchive))
         );
     });

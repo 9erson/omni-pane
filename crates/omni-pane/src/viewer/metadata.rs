@@ -38,12 +38,6 @@ pub(super) fn inspector_media(
             command(ImageViewCommand::ShowLocationInMaps),
         ));
     }
-    if image.exif.insight.has_location {
-        actions.push((
-            "Remove Location Info…",
-            command(ImageViewCommand::RemoveLocationInfo),
-        ));
-    }
     let editable = image.keywords_editable();
     if image.keywords.draft.is_dirty() {
         actions.push(("Save", command(ImageViewCommand::SaveEdits)));

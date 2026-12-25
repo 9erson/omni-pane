@@ -68,7 +68,7 @@ The toolbar under the tab strip holds Undo, Redo, Highlight, Note, Draw and Reda
 
 ## Draw shapes and sketches
 
-Pick a tool — Rectangle, Square, Oval, Circle, Line, Arrow, Ink Sketch, Polygon, Star, Speech Bubble, Text Box or Loupe Callout — from the command palette or the Highlights & Notes sidebar toolbar, then drag on the page. Square and Circle keep their sides equal. The tool stays active so you can draw several in a row; pick it again, or choose **Cancel Draw Tool**, to stop.
+Pick a tool — Rectangle, Square, Oval, Circle, Line, Arrow, Ink Sketch, Polygon, Star, Speech Bubble, Text Box or Loupe Callout — from the command palette or the docked PDF toolbar's **Markup** group, then drag on the page. Square and Circle keep their sides equal. The tool stays active so you can draw several in a row; pick it again, or choose **Cancel Draw Tool**, to stop.
 
 - **Polygon:** click once per corner, then press Enter or double-click to close it. Esc discards the corners.
 - **Smart Shapes:** with the toggle on, a sketched line, rectangle, oval or corner shape (such as a triangle) becomes that shape. Other sketches stay as drawn.

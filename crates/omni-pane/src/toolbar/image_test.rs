@@ -273,15 +273,6 @@ fn adjust_is_edit_only_while_save_as_new_file_and_convert_show_in_view(cx: &mut 
         ]
     );
 
-    // Inspector has no image transform rows.
-    let inspector_rows = h
-        .window
-        .update(cx, |_, window, cx| {
-            h.workspace.read(cx).inspector_transform_rows(window, cx)
-        })
-        .unwrap();
-    assert!(inspector_rows.is_empty(), "{inspector_rows:?}");
-
     // Switching to Edit shows Adjust with size, color, levels and profile tools.
     h.run(cx, img(ImageViewCommand::ToggleEdit));
     let edit_bar = h.toolbar(cx).unwrap();

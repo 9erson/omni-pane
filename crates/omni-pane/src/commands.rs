@@ -3846,26 +3846,6 @@ impl Workspace {
         }
     }
 
-    /// What the Inspector offers as actions for the active tab: its rows
-    /// that the gate allows and the tab's toolbar does not hold.
-    pub(crate) fn inspector_actions(
-        &self,
-        rows: Vec<(&'static str, Command)>,
-        w: &Window,
-        cx: &App,
-    ) -> Vec<(&'static str, Command)> {
-        let gate = self.command_gate(w, cx);
-        let toolbar = self.toolbar_live(self.state.current(), cx);
-        rows.into_iter()
-            .filter(|(_, command)| {
-                !toolbar
-                    .as_ref()
-                    .is_some_and(|live| live.decl.places_command(command))
-            })
-            .filter(|(_, command)| gate.allows(command))
-            .collect()
-    }
-
     /// The active tab's File > Export rows (#657).
     pub(crate) fn export_rows(&self, w: &Window, cx: &App) -> Vec<(&'static str, Command)> {
         let gate = self.command_gate(w, cx);
