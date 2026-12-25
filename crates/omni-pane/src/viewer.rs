@@ -1519,6 +1519,47 @@ impl ImageView {
         }
     }
 
+    /// What the view can run right now: [`Self::offers`] for its own verbs.
+    fn offers_command(&self, command: &Command, cx: &App) -> bool {
+        match command {
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command)) => {
+                self.offers(*command, cx)
+            }
+            _ => true,
+        }
+    }
+
+    /// The context menu: the rows the gate offers for this image.
+    pub(crate) fn menu_entries(&self, cx: &App) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        crate::offer::menu(
+            &self.path,
+            omni_core::ViewerKind::Image,
+            Default::default(),
+            &self.shell.facts,
+            |c| {
+                matches!(
+                    c,
+                    // #459: the unified Print row rides the image menu.
+                    Command::Print
+                        | Command::EditMetadata
+                        | Command::Convert
+                        | Command::GenerateThumbnail
+                        | Command::CreateContactSheet
+                        | Command::WatermarkImage
+                        | Command::ExportSvgPdf
+                        | Command::OptimizeSvg
+                        | Command::TraceImage
+                        | Command::ExportDrawingSvg
+                        | Command::ExportDrawingPdf
+                        | Command::ExportDrawingPng
+                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Image(_))
+                )
+            },
+            |c| self.offers_command(c, cx),
+        )
+        .build()
+    }
+
     /// Whether this view offers `command` right now, beyond what the file's
     /// format decides. The palette and context menu both ask here.
     pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
@@ -4318,13 +4359,7 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        use crate::viewer_commands::ViewerCommand;
-        match command {
-            crate::commands::Command::Viewer(ViewerCommand::Image(command)) => {
-                self.read(cx).offers(*command, cx)
-            }
-            _ => true,
-        }
+        self.read(cx).offers_command(command, cx)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -4533,76 +4568,17 @@ impl Render for ImageView {
         .inset_0();
 
         let run_cb = self.shell.workspace_run.clone();
-        let menu_path = self.path.clone();
         let weak_menu = cx.weak_entity();
-        let is_svg_menu = self.format == "SVG";
-        let is_drawing_menu = self.format == "DXF";
-        // The context menu is generated once per open from the registry
-        // rows the palette and shortcuts already show (ViewerShell), with
-        // the same applicability truth as the palette: transform presets
-        // only for sources they apply to, the SVG split only on SVG tabs,
-        // plus the shared #326 tail.
-        let context_menu = move |menu: PopupMenu,
-                                 w: &mut Window,
-                                 menu_cx: &mut Context<PopupMenu>| {
-            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-            let view = weak_menu.upgrade();
-            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                // #459: the unified Print row rides the image tab's
-                // context menu alongside the image verbs.
-                if matches!(c, Command::Print) {
-                    return true;
-                }
-                // #650: formats whose metadata can be written.
-                if matches!(c, Command::EditMetadata) {
-                    return omni_core::metadata_io::EditTarget::of(&menu_path).is_some();
-                }
-                // #630: custom-size export and the named vector verbs.
-                if matches!(c, Command::Convert) {
-                    return is_svg_menu || is_drawing_menu;
-                }
-                if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
-                    return omni_core::thumbnail::MediaKind::of(&menu_path).is_some();
-                }
-                if matches!(c, Command::WatermarkImage) {
-                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path)
-                        .is_some_and(|info| omni_core::convert::supports_watermark(&info));
-                }
-                if matches!(
-                    c,
-                    Command::ExportSvgPdf
-                        | Command::OptimizeSvg
-                        | Command::TraceImage
-                        | Command::ExportDrawingSvg
-                        | Command::ExportDrawingPdf
-                        | Command::ExportDrawingPng
-                ) {
-                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path).is_some_and(
-                        |info| crate::convert_sheet::vector_command_offers(info.format, *c),
-                    );
-                }
-                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
-                    return false;
-                };
-                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
-                    return is_svg_menu;
-                }
-                if !view
-                    .as_ref()
-                    .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
-                {
-                    return false;
-                }
-                match image_cmd.preset() {
-                    Some(preset) => {
-                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
-                    }
-                    None => true,
-                }
-            })
-            .build();
-            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
-        };
+        // The context menu is generated once per open, from the view's live
+        // answer and the file facts it was given; it reads no workspace.
+        let context_menu =
+            move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
+                let rows = weak_menu
+                    .upgrade()
+                    .map(|view| view.read(menu_cx).menu_entries(menu_cx))
+                    .unwrap_or_default();
+                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+            };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
             crate::viewer_shell::render_error_card(

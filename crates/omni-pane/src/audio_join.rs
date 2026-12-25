@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, prelude::*, px,
+    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Window, div, prelude::*, px,
 };
 use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use omni_core::audio_edit::{

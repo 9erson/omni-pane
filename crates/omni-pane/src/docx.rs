@@ -213,31 +213,31 @@ impl DocFormat {
     }
 }
 
-/// #402 per-format applicability for doc viewer menu rows: the shared rows
-/// (zoom, edit/preview toggle, save, formatting) apply on every doc tab,
-/// while the DOCX-only review panels and Word exports never appear on ODT
-/// or RTF tabs.
+/// What the registry admits for a document of `format` (#402): the DOCX-only
+/// review panels and Word exports never appear on ODT or RTF tabs, and ODT has
+/// no title heading.
+#[cfg(test)]
 pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands::Command) -> bool {
-    let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(cmd)) = command
-    else {
-        return false;
+    let name = match format {
+        DocFormat::Docx => "a.docx",
+        DocFormat::Odt => "a.odt",
+        DocFormat::Rtf => "a.rtf",
     };
-    match cmd {
-        DocCommand::Review(DocPanel::Outline) => true,
-        // #645: text, Markdown, HTML and table CSV come from the shared model.
-        DocCommand::Export(
-            DocExport::Pdf
-            | DocExport::Text
-            | DocExport::Markdown
-            | DocExport::Html
-            | DocExport::Csv,
-        ) => true,
-        DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
-        // #405: the title level only appears where a format can store it
-        // (the cycle hides it on ODT for the same reason).
-        DocCommand::SetHeading(0) => format != DocFormat::Odt,
-        _ => true,
-    }
+    let tab = omni_core::Tab {
+        resource: Resource::Media {
+            path: name.into(),
+            state: MediaState::for_kind(omni_core::ViewerKind::Doc),
+        },
+        pinned: false,
+        preview: false,
+    };
+    matches!(
+        command,
+        crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(_))
+    ) && crate::command_registry::command_applies(
+        &crate::command_registry::TabQuery::tab(Some(&tab)),
+        command,
+    )
 }
 
 /// #405: the Edit-mode heading picker's rows — the registry's own labels
@@ -3366,6 +3366,46 @@ impl DocxView {
         self.doc.is_some() && self.loaded.is_some()
     }
 
+    /// What the view can run right now: editing rows follow the mode and the
+    /// classifier, exports the loaded document.
+    fn offers_command(&self, command: &crate::commands::Command) -> bool {
+        self.row_is_live(command)
+            && (!crate::command_registry::is_export(command) || self.is_loaded())
+    }
+
+    /// The context menu: the rows the gate offers for this document, with
+    /// the Edit/Preview row's state-dependent label and Review and Export
+    /// grouped.
+    pub(crate) fn menu_entries(&self) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        use crate::commands::Command;
+        use crate::viewer_commands::{DocCommand, ViewerCommand};
+        let doc = |c| Command::Viewer(ViewerCommand::Doc(c));
+        let edit_label = if self.editing {
+            "Preview Document"
+        } else {
+            "Edit Document"
+        };
+        crate::offer::menu(
+            &self.path,
+            omni_core::ViewerKind::Doc,
+            Default::default(),
+            &self.shell.facts,
+            |c| {
+                matches!(
+                    c,
+                    Command::Convert
+                        | Command::EditMetadata
+                        | Command::Viewer(ViewerCommand::Doc(_))
+                )
+            },
+            |c| self.offers_command(c),
+        )
+        .label_for(doc(DocCommand::ToggleEdit), edit_label.to_owned())
+        .separator_before(doc(DocCommand::Review(DocPanel::Outline)))
+        .separator_before(doc(DocCommand::Export(DocExport::Text)))
+        .build()
+    }
+
     /// Whether an editing row has something to act on: only in Edit mode, and
     /// structural, cell and formatting rows (#405) only where the classifier
     /// admits the save.
@@ -4279,10 +4319,7 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        let view = self.read(cx);
-        // Document draft verbs only exist in Edit mode (#534).
-        view.row_is_live(command)
-            && (!crate::command_registry::is_export(command) || view.is_loaded())
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -4561,40 +4598,8 @@ impl Render for DocxView {
         }
         body = body.child(div().flex_1().min_h_0().child(content));
         let run_cb = self.shell.workspace_run.clone();
-        let editing = self.editing;
-        // The context menu is generated once per open from the registry
-        // rows the palette and shortcuts already show, plus the shared
-        // #326 tail (ViewerShell). The Edit/View row keeps its
-        // state-dependent label; Review and Export stay grouped.
-        let toggle_edit =
-            crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(
-                crate::viewer_commands::DocCommand::ToggleEdit,
-            ));
-        let edit_label = if editing {
-            "Preview Document".to_owned()
-        } else {
-            "Edit Document".to_owned()
-        };
-        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            // #625: the unified conversion sheet.
-            (matches!(c, crate::commands::Command::Convert) && self.format == DocFormat::Docx)
-                // #650: document properties, from the file on disk.
-                || (matches!(c, crate::commands::Command::EditMetadata)
-                && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
-                || (doc_menu_row_applies(self.format, c) && self.row_is_live(c))
-        })
-        .label_for(toggle_edit, edit_label)
-        .separator_before(crate::commands::Command::Viewer(
-            crate::viewer_commands::ViewerCommand::Doc(crate::viewer_commands::DocCommand::Review(
-                crate::docx::DocPanel::Outline,
-            )),
-        ))
-        .separator_before(crate::commands::Command::Viewer(
-            crate::viewer_commands::ViewerCommand::Doc(crate::viewer_commands::DocCommand::Export(
-                crate::docx::DocExport::Text,
-            )),
-        ))
-        .build();
+        // The context menu is generated once per open (ViewerShell).
+        let rows = self.menu_entries();
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
             crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
         };

@@ -10,7 +10,9 @@ use omni_core::{Id, Store};
 
 use crate::commands::Command;
 use crate::tab_view::TabView;
-use crate::viewer_commands::{AudioCommand, PdfCommand, SheetCommand, ViewerCommand};
+use crate::viewer_commands::{
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+};
 use crate::viewer_shell::EXTERNAL_HANDOFF_TAIL;
 use crate::{Database, Preferences, Workspace};
 
@@ -308,6 +310,113 @@ fn video_menu_matches_the_palette(cx: &mut TestAppContext) {
             matches!(command, Command::Viewer(ViewerCommand::Video(_)))
         });
         assert!(!menu.is_empty(), "{name}");
+    }
+}
+
+fn is_image(command: &Command) -> bool {
+    matches!(command, Command::Viewer(ViewerCommand::Image(_)))
+}
+
+fn is_doc(command: &Command) -> bool {
+    matches!(command, Command::Viewer(ViewerCommand::Doc(_)))
+}
+
+fn animated_gif(path: &std::path::Path) {
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let file = std::fs::File::create(path).unwrap();
+    let frames = [[255, 0, 0, 255], [0, 255, 0, 255]].map(|color| {
+        Frame::from_parts(
+            RgbaImage::from_pixel(4, 4, Rgba(color)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(60_000, 1),
+        )
+    });
+    image::codecs::gif::GifEncoder::new(file)
+        .encode_frames(frames)
+        .unwrap();
+}
+
+#[gpui::test]
+fn image_menu_follows_the_images_format_and_pages(cx: &mut TestAppContext) {
+    let dir = folder(
+        "image",
+        &[(
+            "scan.tiff",
+            include_bytes!("../../omni-core/tests/fixtures/pages.tiff"),
+        )],
+    );
+    animated_gif(&dir.join("a.gif"));
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+        .save(dir.join("still.png"))
+        .unwrap();
+    std::fs::write(dir.join("bad.png"), b"nope").unwrap();
+    cx.executor().allow_parking();
+    let next_frame = Command::Viewer(ViewerCommand::Image(ImageViewCommand::NextFrame));
+    let next_page = Command::Viewer(ViewerCommand::Image(ImageViewCommand::NextPage));
+    for (name, animated, paged) in [
+        ("a.gif", true, false),
+        ("scan.tiff", false, true),
+        ("still.png", false, false),
+        ("bad.png", false, false),
+    ] {
+        let h = open(cx, vec![dir.join(name)]);
+        let tab = h.current(cx);
+        if name != "bad.png" {
+            wait_until(cx, |cx| {
+                h.offered(cx, tab)
+                    .contains(&Command::Viewer(ViewerCommand::Image(
+                        ImageViewCommand::Export,
+                    )))
+            });
+        }
+        let menu = h.assert_menu_matches(cx, tab, is_image);
+        assert_eq!(menu.contains(&next_frame), animated, "{name}");
+        assert_eq!(menu.contains(&next_page), paged, "{name}");
+        let offered = h.offered(cx, tab);
+        assert_eq!(
+            menu.contains(&Command::Convert),
+            offered.contains(&Command::Convert),
+            "{name}"
+        );
+        if name == "still.png" {
+            assert!(menu.contains(&Command::Convert));
+        }
+    }
+}
+
+#[gpui::test]
+fn every_document_format_offers_convert_and_edits_only_in_edit_mode(cx: &mut TestAppContext) {
+    let dir = folder("doc", &[("bad.docx", b"nope")]);
+    cx.executor().allow_parking();
+    let bold = Command::Viewer(ViewerCommand::Doc(DocCommand::Bold));
+    for name in ["a.docx", "a.odt", "a.rtf", "bad.docx"] {
+        let path = dir.join(name);
+        if name != "bad.docx" {
+            crate::doc_edit_test::write_document(&path, &["alpha"]);
+        }
+        let h = open(cx, vec![path]);
+        let tab = h.current(cx);
+        if name != "bad.docx" {
+            let view = cx.update(|cx| {
+                h.workspace.read(cx).views[&tab]
+                    .as_doc()
+                    .expect("doc tab")
+                    .clone()
+            });
+            wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
+        }
+        let menu = h.assert_menu_matches(cx, tab, is_doc);
+        assert!(menu.contains(&Command::Convert), "{name}");
+        assert!(!menu.contains(&bold), "{name} in preview");
+        if name != "bad.docx" {
+            h.run(
+                cx,
+                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit)),
+            );
+            let menu = h.assert_menu_matches(cx, tab, is_doc);
+            assert!(menu.contains(&bold), "{name} in Edit mode");
+        }
     }
 }
 
