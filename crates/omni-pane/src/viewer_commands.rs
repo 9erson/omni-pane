@@ -630,6 +630,8 @@ pub(crate) enum PdfCommand {
     ExportBookmarksToOutlines,
     /// #582: the Compress PDF form of the conversion sheet.
     CompressPdf,
+    /// #588: a repaired sibling copy of a damaged PDF.
+    RepairPdf,
     // Canvas drawing tools (#443). Each verb toggles its tool; drawing
     // happens by dragging directly on the page. The shape joins the shared
     // PDF edit session as an undoable `AddShape` op.

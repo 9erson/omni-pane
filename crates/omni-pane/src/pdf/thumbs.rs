@@ -8,7 +8,7 @@ use omni_core::thumbnail::PdfPages;
 
 struct WorkerPages;
 
-fn on_engine<T: Send + 'static>(
+pub(super) fn on_engine<T: Send + 'static>(
     body: impl FnOnce(&Pdfium) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let gone = || "the PDF engine is unavailable".to_owned();

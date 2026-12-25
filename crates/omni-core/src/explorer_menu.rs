@@ -69,6 +69,7 @@ pub enum ExplorerMenuAction {
     BatchConvert,
     BatchOptimize,
     CompressPdfs,
+    RepairPdf,
     /// #645: two or more CSV files or spreadsheets.
     MergeSheets,
     Watermark,
@@ -123,6 +124,7 @@ pub struct ExplorerMenuFlags {
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
     pub compress_pdfs_available: bool,
+    pub repair_pdf_available: bool,
     pub watermark_available: bool,
     pub stills_available: bool,
     pub merge_sheets_available: bool,
@@ -142,6 +144,7 @@ impl Default for ExplorerMenuFlags {
             batch_convert_available: false,
             batch_optimize_available: false,
             compress_pdfs_available: false,
+            repair_pdf_available: false,
             watermark_available: false,
             stills_available: false,
             merge_sheets_available: false,
@@ -209,6 +212,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::BatchConvert => "Batch Convert…",
         ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
         ExplorerMenuAction::CompressPdfs => "Compress Selected PDFs…",
+        ExplorerMenuAction::RepairPdf => "Repair PDF…",
         ExplorerMenuAction::MergeSheets => "Merge CSVs / Sheets into Workbook…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
         ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
@@ -500,6 +504,9 @@ pub fn build_explorer_menu(
     }
     if flags.compress_pdfs_available && !single {
         item(&mut entries, ExplorerMenuAction::CompressPdfs, true, None);
+    }
+    if flags.repair_pdf_available && single {
+        item(&mut entries, ExplorerMenuAction::RepairPdf, true, None);
     }
     if flags.watermark_available {
         item(&mut entries, ExplorerMenuAction::Watermark, true, None);

@@ -825,6 +825,7 @@ pub(crate) fn inspector_transforms(
                         | crate::viewer_commands::PdfCommand::EditMetadata
                         | crate::viewer_commands::PdfCommand::StripMetadata
                         | crate::viewer_commands::PdfCommand::CompressPdf
+                        | crate::viewer_commands::PdfCommand::RepairPdf
                         | crate::viewer_commands::PdfCommand::ExportBookmarksToOutlines
                         | crate::viewer_commands::PdfCommand::MergePdf
                         | crate::viewer_commands::PdfCommand::RecognizeText
@@ -1117,6 +1118,7 @@ mod tests {
                 "Edit PDF Metadata…",
                 "Strip PDF Metadata Copy",
                 "Write Personal Bookmarks to PDF Outlines…",
+                "Repair PDF…",
                 "Compress PDF…"
             ]
         );

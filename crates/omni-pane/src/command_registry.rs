@@ -1536,6 +1536,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Repair PDF…",
+        pdf(PdfCommand::RepairPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Compress PDF…",
         pdf(PdfCommand::CompressPdf),
         CommandScope::Viewer(ViewerKind::Pdf),

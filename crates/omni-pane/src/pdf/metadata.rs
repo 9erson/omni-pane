@@ -103,6 +103,14 @@ impl PdfView {
         cx.notify();
     }
 
+    /// #588: not for password prompts, or files that are missing or empty.
+    pub(super) fn offers_repair(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|reason| reason != ENCRYPTED_REASON)
+            && fs::metadata(&self.path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+
     /// #582: compression reads the file on disk, so it is refused while that
     /// differs from what is on screen.
     pub(super) fn compress_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {

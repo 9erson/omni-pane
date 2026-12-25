@@ -192,6 +192,8 @@ pub(super) enum Command {
     BatchOptimize,
     /// #607: the batch sheet over a PDF-only selection.
     CompressSelectedPdfs,
+    /// #588: repair the Explorer target or the active PDF tab's file.
+    RepairPdf,
     /// #645: merge a CSV / spreadsheet selection into one workbook.
     MergeSheets,
     /// Text or logo watermark on the Image tab or the file selection (#639).
@@ -1714,6 +1716,7 @@ impl Workspace {
             Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
             Command::ExportMetadata => self.export_metadata(explicit, w, cx),
             Command::EditMetadata => self.open_metadata_sheet(explicit, w, cx),
+            Command::RepairPdf => self.repair_pdf(explicit, w, cx),
             Command::ExportSelectionMetadata(json) => {
                 self.export_selection_metadata(json, explicit, w, cx)
             }

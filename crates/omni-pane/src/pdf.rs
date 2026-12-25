@@ -18,9 +18,12 @@ mod metadata_window_tests;
 mod ocr;
 mod permissions;
 mod print_source;
+#[cfg(test)]
+mod repair_window_tests;
 mod thumbs;
 pub(crate) use thumbs::register_thumbnail_pages;
 mod redact;
+mod repair;
 mod shapes;
 mod signatures;
 mod slides;
@@ -4488,6 +4491,11 @@ impl PdfView {
             }
             PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
             PdfCommand::CompressPdf => self.compress_pdf(window, cx),
+            PdfCommand::RepairPdf => {
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| run(Command::RepairPdf, window, cx));
+                }
+            }
             PdfCommand::ExportBookmarksToOutlines => self.write_bookmarks_to_outlines(window, cx),
             // Text markup & sidebar verbs (#442): one command path for the
             // palette, the shortcuts, the context menu and the sidebar.
@@ -8222,10 +8230,28 @@ impl Render for PdfView {
                     )
                     .into_any_element()
             });
+            // #588: a file that is there but will not open may be repairable.
+            let repair_extra = self.offers_repair().then(|| {
+                div()
+                    .child(
+                        Button::new("pdf-repair")
+                            .debug_selector(|| "pdf-repair".into())
+                            .small()
+                            .label("Attempt Repair Copy…")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.apply_pdf_command(
+                                    crate::viewer_commands::PdfCommand::RepairPdf,
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .into_any_element()
+            });
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &["Format: PDF".to_owned()],
-                encrypted_extra,
+                encrypted_extra.or(repair_extra),
                 None,
                 &reason,
                 |this, w, cx| this.reload(w, cx),
