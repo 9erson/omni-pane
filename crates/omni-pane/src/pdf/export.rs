@@ -16,6 +16,7 @@ pub(super) enum Format {
     Recognize,
     OcrText,
     Searchable,
+    OcrMarkdown,
 }
 
 impl Format {
@@ -35,8 +36,8 @@ impl Format {
             Self::Text => {
                 "Text layer only, separated by page breaks. Layout and images are omitted."
             }
-            Self::Recognize | Self::OcrText | Self::Searchable => {
-                "Review English OCR locally on up to 10 scanned pages before exporting."
+            Self::Recognize | Self::OcrText | Self::OcrMarkdown | Self::Searchable => {
+                "Recognized on this Mac with Vision, one page at a time. Review before saving."
             }
             Self::Notes => {
                 "Annotation comments as Markdown. No drawings, form values or page images."
@@ -47,12 +48,14 @@ impl Format {
 
 pub(super) enum Output {
     Saved(String),
-    Review(Arc<Vec<ocr::Scan>>),
+    Review(Arc<ocr::Review>),
 }
 
 pub(super) struct Export {
-    pub scans: Option<Arc<Vec<ocr::Scan>>>,
+    pub review: Option<Arc<ocr::Review>>,
     pub source: PathBuf,
+    /// Where the output lands; `None` is beside `source`.
+    pub folder: Option<PathBuf>,
     pub stamp: Stamp,
     pub pages: Vec<u32>,
     pub format: Format,
@@ -61,6 +64,7 @@ pub(super) struct Export {
     /// exports the pages as-is. Never touches the source document.
     pub filter: Option<omni_core::quartz_filters::QuartzFilter>,
     pub cancel: Arc<AtomicBool>,
+    pub written: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 pub(super) fn unprotected(doc: &PdfDocument<'_>) -> bool {
@@ -92,40 +96,72 @@ impl Export {
             .ok_or("Missing PDF name")?
             .to_os_string();
         file_name.push(suffix);
-        publish_copy(&self.source.with_file_name(file_name), |file| {
+        let requested = match &self.folder {
+            Some(folder) => folder.join(file_name),
+            None => self.source.with_file_name(file_name),
+        };
+        let path = publish_copy(&requested, |file| {
             encode(file)?;
             self.check()
-        })
+        })?;
+        self.written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.clone());
+        Ok(path)
     }
 
+    /// Recognize the pages one at a time, so only one raster is alive.
+    /// `progress` hears each page before it starts.
     pub(super) async fn recognize(
         &self,
         doc_id: u64,
         worker: mpsc::Sender<WorkerReq>,
+        options: &ocr::Options,
+        progress: &dyn Fn(usize, usize),
     ) -> Result<Output, String> {
-        if self.pages.is_empty() || self.pages.len() > 10 {
-            return Err("Select up to 10 scanned pages".into());
+        if self.pages.is_empty() {
+            return Err("Select pages to recognize".into());
+        }
+        if !options.languages.is_empty() {
+            omni_core::pdf_ocr::validate_languages(
+                &options.languages,
+                &ocr::supported_languages()?,
+            )?;
         }
         let mut scans = Vec::new();
-        for &index in &self.pages {
+        for (done, &index) in self.pages.iter().enumerate() {
             self.check()?;
+            progress(done + 1, self.pages.len());
             let (reply, rx) = oneshot::channel();
             worker
                 .send(WorkerReq::PrepareScan {
                     doc_id,
                     index,
+                    mode: options.mode,
                     reply,
                 })
                 .map_err(|_| "PDF worker unavailable")?;
-            let (png, upright) = rx.await.map_err(|_| "PDF worker unavailable")??;
+            let prepared = rx.await.map_err(|_| "PDF worker unavailable")??;
             self.check()?;
-            scans.push(ocr::recognize(index, &png, upright)?);
+            if let ocr::Prepared::Raster { png, native } = prepared {
+                scans.push(ocr::recognize(index, &png, &options.languages, native)?);
+            }
         }
         self.check()?;
+        if scans.is_empty() {
+            return Err(
+                "Every page already has text · choose Mixed or Re-OCR to recognize anyway".into(),
+            );
+        }
         if scans.iter().all(|scan| scan.text().is_empty()) {
             return Err("No text recognized".into());
         }
-        Ok(Output::Review(Arc::new(scans)))
+        Ok(Output::Review(Arc::new(ocr::Review {
+            pages: self.pages.clone(),
+            mode: options.mode,
+            scans,
+        })))
     }
 
     pub(super) fn run(&self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<Output, String> {
@@ -133,8 +169,13 @@ impl Export {
         if !unprotected(doc) {
             return Err("Protected PDF is view only".into());
         }
+        // OCR exports stream any length; the rest stay batched.
+        let ocr = matches!(
+            self.format,
+            Format::OcrText | Format::OcrMarkdown | Format::Searchable
+        );
         if self.pages.is_empty()
-            || self.pages.len() > PDF_EXPORT_PAGE_CAP
+            || (!ocr && self.pages.len() > PDF_EXPORT_PAGE_CAP)
             || self
                 .pages
                 .iter()
@@ -150,21 +191,21 @@ impl Export {
         }
         let saved = match self.format {
             Format::Recognize => return Err("Review scans before exporting".into()),
-            Format::OcrText => {
-                let text = self
-                    .review()?
-                    .iter()
-                    .map(|scan| scan.text())
-                    .collect::<Vec<_>>()
-                    .join("\n\x0c\n");
-                let path = self.write("-ocr.txt", |file| {
+            Format::OcrText | Format::OcrMarkdown => {
+                let review = self.review()?;
+                let pages = review.pages_of_lines();
+                let (suffix, text) = if self.format == Format::OcrMarkdown {
+                    ("-ocr.md", omni_core::pdf_ocr::markdown(&pages))
+                } else {
+                    ("-ocr.txt", omni_core::pdf_ocr::plain_text(&pages))
+                };
+                let path = self.write(suffix, |file| {
                     file.write_all(text.as_bytes()).map_err(|e| e.to_string())
                 })?;
                 Ok(format!("Saved {}", name(&path)))
             }
-            Format::Pdf | Format::Rotate | Format::Merge | Format::Searchable => {
-                self.pdf_copy(pdfium, doc)
-            }
+            Format::Searchable => self.searchable(pdfium, doc),
+            Format::Pdf | Format::Rotate | Format::Merge => self.pdf_copy(pdfium, doc),
             Format::Png | Format::Jpeg => self.images(doc),
             Format::Text | Format::Notes => self.extract(doc),
         }?;
@@ -198,17 +239,45 @@ impl Export {
         )))
     }
 
-    fn review(&self) -> Result<&[ocr::Scan], String> {
-        self.scans
-            .as_ref()
-            .map(|s| s.as_slice())
-            .filter(|scans| {
-                scans
-                    .iter()
-                    .map(|scan| scan.page)
-                    .eq(self.pages.iter().copied())
-            })
+    fn review(&self) -> Result<&ocr::Review, String> {
+        self.review
+            .as_deref()
+            .filter(|review| review.pages == self.pages)
             .ok_or_else(|| "Review these pages before exporting".into())
+    }
+
+    /// The pages with their text layers. The whole document in order is kept
+    /// as it is, bookmarks and links included; a selection is copied.
+    fn searchable(&self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<String, String> {
+        let review = self.review()?;
+        let count = self.pages.len();
+        let whole = count == usize::from(doc.pages().len())
+            && self.pages.iter().copied().eq(0..count as u32);
+        let bytes = if whole {
+            doc.save_to_bytes().map_err(|_| "Cannot write PDF")?
+        } else {
+            let mut copy = pdfium.create_new_pdf().map_err(|_| "Cannot create PDF")?;
+            for (index, &page) in self.pages.iter().enumerate() {
+                self.check()?;
+                copy.pages_mut()
+                    .copy_page_from_document(doc, page as u16, index as u16)
+                    .map_err(|_| format!("Cannot copy page {}", page + 1))?;
+            }
+            copy.save_to_bytes().map_err(|_| "Cannot write PDF")?
+        };
+        let spans: Vec<_> = review
+            .scans
+            .iter()
+            .filter_map(|scan| {
+                let index = self.pages.iter().position(|&p| p == scan.page)?;
+                Some((index, scan.spans(review.mode)))
+            })
+            .collect();
+        let layered = omni_core::pdf_ocr::add_text_layer(&bytes, &spans, &|| self.check())?;
+        let path = self.write("-searchable.pdf", |file| {
+            file.write_all(&layered).map_err(|e| e.to_string())
+        })?;
+        Ok(format!("Saved {} · {count} pages", name(&path)))
     }
 
     fn pdf_copy(&self, pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Result<String, String> {
@@ -218,9 +287,6 @@ impl Export {
             copy.pages_mut()
                 .copy_page_from_document(doc, page as u16, index as u16)
                 .map_err(|_| format!("Cannot copy page {}", page + 1))?;
-            if self.format == Format::Searchable {
-                self.review()?[index].add_layer(&mut copy, index as u16)?;
-            }
             if self.format == Format::Rotate {
                 use PdfPageRenderRotation::*;
                 let mut page = copy
@@ -267,7 +333,6 @@ impl Export {
         let suffix = match self.format {
             Format::Rotate => "-rotated.pdf",
             Format::Merge => "-merged.pdf",
-            Format::Searchable => "-searchable.pdf",
             _ => "-pages.pdf",
         };
         let path = self.write(suffix, |file| {

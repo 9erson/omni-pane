@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{io::Write, path::Path};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub enum Export {
@@ -199,6 +199,15 @@ fn table(value: &Value, delimiter: char) -> Result<String> {
     Ok(crate::csv::serialize_delimited(&rows, delimiter))
 }
 
+/// The HTML body Markdown renders to, raw HTML in the source kept as text.
+pub(crate) fn markdown_body(text: &str) -> String {
+    let document = markdown(text, true);
+    match document.split_once("<title>Markdown</title>\n") {
+        Some((_, body)) => body.to_owned(),
+        None => document,
+    }
+}
+
 fn markdown(text: &str, html: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, TagEnd};
     let events = Parser::new_ext(
@@ -238,13 +247,11 @@ fn markdown(text: &str, html: bool) -> String {
 }
 
 pub fn write_copy(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = std::fs::File::create_new(path)
+    let stage = crate::jobs::JobStage::beside(path)?;
+    let staged = stage.file("export");
+    std::fs::write(&staged, bytes)?;
+    crate::jobs::publish_no_clobber(&staged, path, crate::jobs::Collision::Refuse)
         .context("Choose a new file name. Existing files are protected")?;
-    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(e.into());
-    }
     Ok(())
 }
 

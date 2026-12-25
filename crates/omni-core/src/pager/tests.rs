@@ -3,7 +3,11 @@ use std::{fs, io::Write};
 use tempfile::tempdir;
 
 fn preview(path: &Path, req: Request) -> Result<Preview> {
-    read(path, &req, Arc::default())
+    read(path, &req, None, Arc::default())
+}
+
+fn preview_unlocked(path: &Path, req: Request, password: &str) -> Result<Preview> {
+    read(path, &req, Some(password), Arc::default())
 }
 
 #[test]
@@ -103,7 +107,7 @@ fn literal_search_line_filter_tail_and_exact_slice() -> Result<()> {
         ..Request::default()
     };
     assert_eq!(preview(&path, req.clone())?.offset, PAGE - 2);
-    assert!(read(&path, &req, Arc::new(AtomicBool::new(true))).is_err());
+    assert!(read(&path, &req, None, Arc::new(AtomicBool::new(true))).is_err());
     let req = Request {
         filter: "keep".into(),
         ..Request::jump("#2", Encoding::Auto)?
@@ -259,6 +263,217 @@ fn tar_tgz_gzip_and_expansion_limit() -> Result<()> {
     Ok(())
 }
 
+fn bzip2_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
+}
+
+fn xz_bytes(data: &[u8]) -> Result<Vec<u8>> {
+    let options = lzma_rust2::XzOptions::with_preset(1);
+    let mut writer = lzma_rust2::XzWriter::new(Vec::new(), options)?;
+    writer.write_all(data)?;
+    Ok(writer.finish()?)
+}
+
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn raw_tar_bytes(members: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in members {
+        let (bytes, kind) = match data {
+            Some(bytes) => (*bytes, b'0'),
+            None => (&[][..], b'5'),
+        };
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", bytes.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = kind;
+        header[257..262].copy_from_slice(b"ustar");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend(header);
+        out.extend_from_slice(bytes);
+        let pad = (512 - bytes.len() % 512) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+    out.extend(std::iter::repeat_n(0u8, 1024));
+    out
+}
+
+#[test]
+fn bzip2_xz_zstd_sniff_list_preview_unsafe_and_limits() -> Result<()> {
+    let dir = tempdir()?;
+    let tar = raw_tar_bytes(&[
+        ("logs/test.txt", Some(b"abc")),
+        ("../escape", Some(b"evil")),
+        ("/abs.txt", Some(b"evil")),
+        ("C:\\win.txt", Some(b"evil")),
+        ("bad\x01name", Some(b"evil")),
+        ("docs/", None),
+    ]);
+    let over_member = vec![b'z'; (8 << 20) + 1];
+    let cases = [
+        (
+            "TBZ2",
+            "Bzip2",
+            "BZIP2",
+            "Bzip2 payload",
+            bzip2_bytes(&tar)?,
+            bzip2_bytes(b"hello bz2")?,
+            bzip2_bytes(&over_member)?,
+        ),
+        (
+            "TXZ",
+            "XZ",
+            "LZMA2",
+            "XZ payload",
+            xz_bytes(&tar)?,
+            xz_bytes(b"hello xz")?,
+            xz_bytes(&over_member)?,
+        ),
+        (
+            "TZST",
+            "Zstd",
+            "ZSTD",
+            "Zstd payload",
+            zstd_bytes(&tar),
+            zstd_bytes(b"hello zst"),
+            zstd_bytes(&over_member),
+        ),
+    ];
+    // Use an unrelated extension so recognition proves magic-byte sniffing.
+    let p = dir.path().join("archive.bin");
+    for (tar_fmt, single_fmt, method, payload_name, tar_data, single_data, bomb_data) in cases {
+        fs::write(&p, &tar_data)?;
+        let view = preview(&p, Request::default())?;
+        assert!(
+            view.metadata
+                .iter()
+                .any(|(k, v)| k == "Container" && v == tar_fmt),
+            "expected container {tar_fmt}, got {:?}",
+            view.metadata
+        );
+        assert_eq!(view.choices[0].1, "logs/test.txt");
+        let unsafe_count = view
+            .choices
+            .iter()
+            .filter(|(label, key)| key.is_empty() && label.contains("Unsafe path"))
+            .count();
+        assert_eq!(unsafe_count, 4, "{tar_fmt}: {:?}", view.choices);
+        let selected = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some("logs/test.txt".into())),
+                ..Request::default()
+            },
+        )?;
+        assert_eq!(selected.text, "abc");
+        assert_eq!(&*selected.outputs[0].data, b"abc");
+        assert!(
+            preview(
+                &p,
+                Request {
+                    mode: Mode::Archive(Some("../escape".into())),
+                    ..Request::default()
+                },
+            )
+            .is_err()
+        );
+
+        // Single-stream payload listing + preview.
+        fs::write(&p, &single_data)?;
+        let single = preview(&p, Request::default())?;
+        assert!(
+            single
+                .metadata
+                .iter()
+                .any(|(k, v)| k == "Container" && v == single_fmt)
+        );
+        assert_eq!(single.choices.len(), 1);
+        assert!(single.choices[0].0.contains(method));
+        assert_eq!(single.choices[0].1, payload_name);
+        let payload = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some(payload_name.into())),
+                ..Request::default()
+            },
+        )?;
+        assert!(payload.text.starts_with("hello "));
+
+        // Single-stream member bomb guard (> 8 MiB).
+        fs::write(&p, &bomb_data)?;
+        assert!(
+            preview(&p, Request::default()).is_err(),
+            "{single_fmt} must enforce 8 MiB MEMBER cap"
+        );
+    }
+
+    // Concatenated multi-stream / multi-frame archives decode all frames.
+    let mut multi_bz2 = bzip2_bytes(b"first ")?;
+    multi_bz2.extend(bzip2_bytes(b"second")?);
+    let mut multi_xz = xz_bytes(b"first ")?;
+    multi_xz.extend(xz_bytes(b"second")?);
+    let mut multi_zst = zstd_bytes(b"first ");
+    multi_zst.extend(zstd_bytes(b"second"));
+    for (data, payload_name) in [
+        (multi_bz2, "Bzip2 payload"),
+        (multi_xz, "XZ payload"),
+        (multi_zst, "Zstd payload"),
+    ] {
+        fs::write(&p, data)?;
+        let picked = preview(
+            &p,
+            Request {
+                mode: Mode::Archive(Some(payload_name.into())),
+                ..Request::default()
+            },
+        )?;
+        assert_eq!(picked.text, "first second");
+    }
+
+    // Plain text starting with "BZh" followed by a non-digit must not sniff as bzip2.
+    assert!(!super::archive::is_bzip2(b"BZhhello"));
+    assert!(super::archive::is_bzip2(b"BZh9"));
+    assert!(super::archive::is_xz(b"\xFD7zXZ\x00"));
+    assert!(super::archive::is_zstd(&[0x28, 0xb5, 0x2f, 0xfd]));
+
+    // Entry-count bomb guard (> ENTRIES) on tar.zst.
+    let mut many_tar = Vec::new();
+    for i in 0..(super::archive::ENTRIES + 1) {
+        let name = format!("f{i}.txt");
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(b"00000000000\0");
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = b'0';
+        header[257..262].copy_from_slice(b"ustar");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        many_tar.extend(header);
+    }
+    many_tar.extend(std::iter::repeat_n(0u8, 1024));
+    fs::write(&p, zstd_bytes(&many_tar))?;
+    assert!(preview(&p, Request::default()).is_err());
+
+    Ok(())
+}
+
 // Tiny committed fixtures generated once with sevenz-rust2's encoder; 7z
 // cannot be synthesized without its codecs. basic: folder "docs", files
 // "notes.txt" ("seven notes") and "docs/readme.md" ("# readme") stored with
@@ -371,6 +586,131 @@ fn sevenz_lzma_preview_encrypted_listing_and_routes() -> Result<()> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+// #416 archive password recovery and unlocking.
+
+#[test]
+fn password_verify_accepts_and_refuses_honestly() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    assert_eq!(
+        verify_archive_password(&vault, "secret", &AtomicBool::new(false))?,
+        true
+    );
+    assert_eq!(
+        verify_archive_password(&vault, "wrong", &AtomicBool::new(false))?,
+        false
+    );
+
+    // A handcrafted ZipCrypto member verifies through its check byte and CRC.
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    assert_eq!(
+        verify_archive_password(&zip, "hush", &AtomicBool::new(false))?,
+        true
+    );
+    assert_eq!(
+        verify_archive_password(&zip, "wrong", &AtomicBool::new(false))?,
+        false
+    );
+
+    // An archive with no encrypted members accepts any password: nothing to
+    // unlock — and it is not locked either.
+    let plain = dir.path().join("basic.7z");
+    fs::write(&plain, SEVENZ_BASIC)?;
+    assert_eq!(
+        verify_archive_password(&plain, "", &AtomicBool::new(false))?,
+        true
+    );
+    assert!(!archive_locked(&plain));
+
+    assert!(archive_locked(&vault));
+    assert!(archive_locked(&zip));
+    // A non-archive is simply not locked.
+    let plain_text = dir.path().join("plain.txt");
+    fs::write(&plain_text, b"nothing")?;
+    assert!(!archive_locked(&plain_text));
+    Ok(())
+}
+
+#[test]
+fn password_verify_stops_when_cancelled() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    for (archive, password) in [(vault, "secret"), (zip, "hush")] {
+        // A cancelled check is an error, never "wrong password".
+        let error =
+            verify_archive_password(&archive, password, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+    }
+    Ok(())
+}
+
+#[test]
+fn session_password_unlocks_listing_selection_and_member_text() -> Result<()> {
+    let dir = tempdir()?;
+    let vault = dir.path().join("vault.7z");
+    fs::write(&vault, SEVENZ_ENCRYPTED)?;
+    // Without a password the encrypted member stays disabled.
+    let locked = preview(&vault, Request::default())?;
+    assert_eq!(locked.choices[0].0, "vault.txt · 9 B · Encrypted");
+    assert_eq!(locked.choices[0].1, "");
+    // With the verified password the same member joins the selectable
+    // slice — and still says Encrypted, because it is.
+    let view = preview_unlocked(&vault, Request::default(), "secret")?;
+    assert_eq!(view.choices[0].0, "vault.txt · 9 B · Encrypted");
+    assert_eq!(view.choices[0].1, "vault.txt");
+    let member = preview_unlocked(
+        &vault,
+        Request {
+            mode: Mode::Archive(Some("vault.txt".into())),
+            ..Request::default()
+        },
+        "secret",
+    )?;
+    assert_eq!(member.text, "hush hush");
+    assert_eq!(&*member.outputs[0].data, b"hush hush");
+    // A wrong password cannot pick the encrypted member.
+    assert!(
+        preview_unlocked(
+            &vault,
+            Request {
+                mode: Mode::Archive(Some("vault.txt".into())),
+                ..Request::default()
+            },
+            "nope",
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn session_password_unlocks_zipcrypto_members_too() -> Result<()> {
+    let dir = tempdir()?;
+    let zip = dir.path().join("vault.zip");
+    super::archive::write_zipcrypto_zip(&zip, "hush", &[("vault.txt", b"inside".as_slice())]);
+    let locked = preview(&zip, Request::default())?;
+    assert_eq!(locked.choices[0].0, "vault.txt · 6 B · Encrypted");
+    assert_eq!(locked.choices[0].1, "");
+    let view = preview_unlocked(&zip, Request::default(), "hush")?;
+    assert_eq!(view.choices[0].1, "vault.txt");
+    let member = preview_unlocked(
+        &zip,
+        Request {
+            mode: Mode::Archive(Some("vault.txt".into())),
+            ..Request::default()
+        },
+        "hush",
+    )?;
+    assert_eq!(member.text, "inside");
+    assert_eq!(&*member.outputs[0].data, b"inside");
     Ok(())
 }
 
@@ -798,6 +1138,7 @@ fn video_containers_parse_metadata_read_only_without_clobbering() -> Result<()> 
         read(
             &mp4_path,
             &Request::default(),
+            None,
             Arc::new(AtomicBool::new(true))
         )
         .is_err()
@@ -1037,6 +1378,22 @@ fn epub_reading_surface_seam_rejects_non_epub_archives() -> Result<()> {
 }
 
 #[test]
+fn epub_export_plan_requires_readable_text_in_the_requested_scope() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("handbook.epub");
+    write_epub_fixture(&path)?;
+    let order = [
+        ("Missing".into(), "OEBPS/missing.xhtml".into()),
+        ("Readable".into(), "OEBPS/ch1.xhtml".into()),
+    ];
+    assert!(validate_epub_export_plan(&path, &[], None).is_err());
+    assert!(validate_epub_export_plan(&path, &order, Some(0)).is_err());
+    validate_epub_export_plan(&path, &order, None)?;
+    validate_epub_export_plan(&path, &order, Some(1))?;
+    Ok(())
+}
+
+#[test]
 fn epub_exports_whole_book_to_pdf_in_reading_order() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("handbook.epub");
@@ -1100,12 +1457,9 @@ fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
     zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
     zip.finish()?;
 
-    let err = export_book_pdf(
-        &path,
-        &[("Only".to_string(), "OEBPS/ch1.xhtml".to_string())],
-        &Arc::default(),
-    )
-    .unwrap_err();
+    let order = [("Only".to_string(), "OEBPS/ch1.xhtml".to_string())];
+    assert!(validate_epub_export_plan(&path, &order, None).is_err());
+    let err = export_book_pdf(&path, &order, &Arc::default()).unwrap_err();
     assert!(err.to_string().to_lowercase().contains("readable chapters"));
     Ok(())
 }

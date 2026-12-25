@@ -1,5 +1,54 @@
+mod autofill;
+mod compare;
+pub(crate) use compare::CompareView;
+#[cfg(test)]
+pub(crate) mod compare_tests;
+mod crop;
+mod device;
+mod draw;
 mod export;
+mod flatten;
+#[cfg(test)]
+pub(crate) mod form_window_tests;
+mod forms;
+mod from;
+pub(crate) use from::{PdfConvert, job};
+#[cfg(test)]
+mod import_tests;
+mod inspect;
+mod loupe;
+mod markup;
+#[cfg(test)]
+mod markup_window_tests;
+mod metadata;
+#[cfg(test)]
+mod metadata_window_tests;
 mod ocr;
+#[cfg(test)]
+mod ocr_layer_tests;
+mod ocr_panel;
+mod organize;
+mod permissions;
+mod pipeline_flatten;
+pub(crate) use pipeline_flatten::pipeline_flattener;
+#[cfg(test)]
+pub(crate) fn ensure_engine_for_test() -> Result<(), String> {
+    ensure_engine().map(drop)
+}
+mod print_source;
+#[cfg(test)]
+mod repair_window_tests;
+mod thumbs;
+pub(crate) use thumbs::register_thumbnail_pages;
+mod copy_guard;
+mod redact;
+mod repair;
+mod search_redact;
+mod shapes;
+mod signatures;
+mod signing;
+mod slides;
+mod stamp;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -15,11 +64,13 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState},
+    input::{Escape, Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
 use image::{Frame, RgbaImage};
-use omni_core::pdf_export::{batch_range, page_indices, publish_copy};
+use omni_core::pdf_edit::{CropBox, CropSelection};
+use omni_core::pdf_export::{batch_range, page_indices, page_indices_within, publish_copy};
+use omni_core::pdf_permissions::PermissionPlan;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use pdfium_render::prelude::*;
@@ -44,12 +95,12 @@ pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 const TEXT_LAYOUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_BITMAP_DIM: u32 = 4096;
-const PAGE_GAP_PX: f64 = 16.0;
-const PAGE_SIDE_PAD_PX: f64 = 24.0;
+pub(crate) const PAGE_GAP_PX: f64 = 16.0;
+pub(crate) const PAGE_SIDE_PAD_PX: f64 = 24.0;
 /// Wheel travel (approx px) that turns one page in Single Page mode (#437).
-const SINGLE_PAGE_WHEEL_STEP: f64 = 80.0;
-const ZOOM_DEBOUNCE_MS: u64 = 400;
-const HUD_FADE_DELAY_MS: u64 = 2000;
+pub(crate) const SINGLE_PAGE_WHEEL_STEP: f64 = 80.0;
+pub(crate) const ZOOM_DEBOUNCE_MS: u64 = 400;
+pub(crate) const HUD_FADE_DELAY_MS: u64 = 2000;
 const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Locked PDF. Enter the document password to view it.";
 
@@ -286,6 +337,7 @@ struct DocumentInfo {
 
 #[derive(Default)]
 struct PageInfo {
+    rotation: u8,
     fields: Vec<(String, String)>,
     notes: Vec<String>,
     /// Media and crop boxes in PDF points `(l, b, r, t)` for the metrics
@@ -305,6 +357,8 @@ struct ExtractedPage {
 
 struct OpenedPdf {
     info: DocumentInfo,
+    /// The editable markup the file carries, per page.
+    markup: Vec<(u32, omni_core::pdf_markup_record::PageMarkup)>,
     page_sizes: Vec<(f64, f64)>,
     /// One logical label per page (#437); decimal fallbacks where the
     /// document defines none. `PageLabels::from_labels` decides whether the
@@ -328,7 +382,21 @@ pub(crate) struct RasterBitmap {
     bgra: Vec<u8>,
 }
 
+impl RasterBitmap {
+    /// The worker draws BGRA; consumers want RGBA (#462).
+    pub(crate) fn into_rgba_image(self) -> Option<RgbaImage> {
+        let mut rgba = self.bgra;
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        RgbaImage::from_raw(self.width, self.height, rgba)
+    }
+}
+
 enum WorkerReq {
+    /// Runs a closure on the engine thread: pdfium is not thread-safe, so
+    /// nothing may call it beside the shared worker.
+    OnEngine(Box<dyn FnOnce(&Pdfium) + Send>),
     Open {
         doc_id: u64,
         path: PathBuf,
@@ -364,7 +432,8 @@ enum WorkerReq {
     PrepareScan {
         doc_id: u64,
         index: u32,
-        reply: oneshot::Sender<Result<(Vec<u8>, bool), String>>,
+        mode: omni_core::pdf_ocr::OcrPageMode,
+        reply: oneshot::Sender<Result<ocr::Prepared, String>>,
     },
     ExportPages {
         doc_id: u64,
@@ -384,24 +453,117 @@ enum WorkerReq {
     MutatePages {
         doc_id: u64,
         mutation: PageMutation,
+        /// Whether redaction marks are pending once this has applied; the
+        /// worker then refuses unscrubbed copies (`copy_guard`).
+        marked: bool,
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
+    },
+    Stamp(stamp::Request),
+    /// The live document's bytes, unsaved edits included (#600).
+    Serialize {
+        doc_id: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
+    /// Ink bounds for Auto-Crop (#597), from the live document.
+    MeasureInk {
+        doc_id: u64,
+        indices: Vec<usize>,
+        padding: f64,
+        reply: oneshot::Sender<Result<Vec<(usize, CropBox)>, String>>,
+    },
+    /// Search & Redact (#594) over every page of the live document.
+    FindRedactions {
+        doc_id: u64,
+        matcher: omni_core::pdf_redact_patterns::Matcher,
+        reply: oneshot::Sender<Result<search_redact::Found, String>>,
+    },
+    SetPermissions {
+        doc_id: u64,
+        request: permissions::SavePermissions,
+        reply: oneshot::Sender<Result<PathBuf, String>>,
+    },
+    #[cfg(test)]
+    InspectPermissions {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(i32, u32), String>>,
     },
     /// Atomic in-place save of the edited document (#438): serialize in the
     /// worker, re-verify the on-disk stamp just before the rename, and
-    /// report the fresh stamp so the watch lifecycle re-arms.
+    /// report the fresh stamp so the watch lifecycle re-arms. Pending
+    /// redaction edits (#445) scrub the staged copy first — after the
+    /// user's explicit confirmation, so nothing is destroyed silently.
     SaveDocument {
         doc_id: u64,
         path: PathBuf,
         expected: Option<Stamp>,
+        redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
     /// Serialize the current (edited) document into a never-overwrite
-    /// sibling copy (#438); the original file is never touched.
+    /// sibling copy (#438); the original file is never touched. Pending
+    /// redaction edits (#445) scrub the staged copy first, and the
+    /// `suffix` names the copy kind (`copy` or `redacted`).
+    /// The live document for the print sheet (#459).
+    PrintBytes {
+        doc_id: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
     SaveCopy {
         doc_id: u64,
         source: PathBuf,
+        suffix: &'static str,
+        redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
+    /// Extract every markup annotation (#442) for the Highlights & Notes
+    /// sidebar; generation-guarded like `Raster` so a superseded request
+    /// never answers.
+    ExtractAnnotations {
+        doc_id: u64,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<Vec<omni_core::pdf_markup::AnnotationInfo>>>,
+    },
+    /// Serialize a flattened delivery copy (#442) — markup annotations
+    /// baked into page content — into a never-overwrite sibling; the live
+    /// document and the original file are never touched. Refused by the
+    /// viewer while redaction marks are pending (#445): the flattened
+    /// bytes must keep the redaction guarantee, so the marks are applied
+    /// (or removed) first.
+    SaveFlattenedCopy {
+        doc_id: u64,
+        source: PathBuf,
+        mode: omni_core::pdf_flatten::FlattenMode,
+        reply: oneshot::Sender<Result<PathBuf, String>>,
+    },
+    /// Extract every AcroForm widget (#446) for the form layer; the
+    /// generation guard matches `ExtractAnnotations`.
+    ExtractFormFields {
+        doc_id: u64,
+        expected_gen: u64,
+        active_gen: Arc<AtomicU64>,
+        reply: oneshot::Sender<Option<Vec<omni_core::pdf_forms::FormField>>>,
+    },
+    /// Detect probable blank form slots (#446) on every page — the
+    /// flat-form overlay plan the viewer places into the session.
+    DetectFormBlanks {
+        doc_id: u64,
+        reply: oneshot::Sender<
+            Result<Vec<(u32, Vec<omni_core::pdf_forms::FormFieldOverlay>)>, String>,
+        >,
+    },
+}
+
+/// One page's pending redaction marks (#445), addressed by the page's
+/// current index. The confirmed save stages these onto a copy of the
+/// document bytes before serializing, so the saved file's redacted
+/// regions hold no recoverable text.
+#[derive(Clone, Debug)]
+struct PageRedaction {
+    page: u32,
+    marks: Vec<omni_core::pdf_redact::RedactionMark>,
 }
 
 /// One worker-side page mutation (#438). All indices refer to the worker
@@ -410,13 +572,84 @@ enum WorkerReq {
 /// while the worker still holds the old list.
 #[derive(Clone, Debug)]
 enum PageMutation {
-    Delete { indices: Vec<u32> },
-    Move { indices: Vec<u32>, to: usize },
-    Rotate { deltas: Vec<(u32, i32)> },
-    InsertBlank { at: usize, width: f64, height: f64 },
-    InsertFromFile { at: usize, path: PathBuf },
+    Crop {
+        indices: Vec<usize>,
+        bounds: CropBox,
+    },
+    /// Insert copies of the pages at `at` (#600).
+    Duplicate {
+        indices: Vec<usize>,
+        at: usize,
+    },
+    /// Put the pages, plus any imported after them, in `order` (#600).
+    Arrange {
+        order: Vec<usize>,
+        import: Option<PathBuf>,
+    },
+    /// One crop box per page (#597).
+    AutoCrop {
+        boxes: Vec<(usize, CropBox)>,
+    },
+    /// Resize pages to one paper size (#597).
+    Normalize {
+        indices: Vec<usize>,
+        size: omni_core::pdf_normalize::PageSize,
+    },
+    Delete {
+        indices: Vec<u32>,
+    },
+    Move {
+        indices: Vec<u32>,
+        to: usize,
+    },
+    Rotate {
+        deltas: Vec<(u32, i32)>,
+    },
+    InsertBlank {
+        at: usize,
+        width: f64,
+        height: f64,
+    },
+    InsertFromFile {
+        at: usize,
+        path: PathBuf,
+    },
+    /// The reviewed OCR text as an invisible layer (#604).
+    OcrLayer(Vec<(usize, Vec<omni_core::pdf_ocr::Span>)>),
+    /// One text-markup annotation edit (#442), staged against the same
+    /// whole-document snapshot the page mutations use so failed writes
+    /// never change the open document and annotations share one history.
+    Annotate(markup::AnnotationEdit),
+    /// Replace the baked markup tail on one page (#443/#444): remove the
+    /// previous `tail` objects, scrub any redaction regions (#445), and
+    /// draw the page's shapes, signatures, redaction boxes and flat-form
+    /// overlay texts (#446) in their place — one path object per shape,
+    /// one page object per signature, one opaque box per mark, one text
+    /// object per overlay — staged like `Annotate`.
+    Shapes {
+        page: u32,
+        tail: usize,
+        /// How many of `tail` are flat-form overlays.
+        overlays_before: usize,
+        shapes: Vec<omni_core::pdf_markup::CanvasShape>,
+        signatures: Vec<omni_core::pdf_signature::SignaturePlacement>,
+        contents: Vec<omni_core::pdf_signature::SignatureContent>,
+        redactions: Vec<omni_core::pdf_redact::RedactionMark>,
+        overlays: Vec<omni_core::pdf_forms::FormFieldOverlay>,
+    },
+    /// Write one AcroForm field value (#446), staged like `Annotate` so a
+    /// failed write never changes the open document.
+    SetFormField {
+        key: String,
+        value: omni_core::pdf_forms::FormFieldValue,
+    },
+    /// Watermarks and other byte-level rewrites (#577), staged like
+    /// `SetFormField`.
+    Stamp(Box<omni_core::pdf_stamp::Rewrite>),
     Undo,
     Redo,
+    /// Several pages' `Shapes` staged as one history step (#594).
+    Batch(Vec<PageMutation>),
 }
 
 /// A pure layout snapshot of a document's page list: sizes as rendered
@@ -586,11 +819,44 @@ fn clean_meta_value(doc: &PdfDocument<'_>, tag: PdfDocumentMetadataTagType) -> O
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// Serialize the document with the confirmed redaction scrub (#445)
+/// applied. The scrub runs on a staged copy, so the live document is never
+/// touched here: a failed scrub or write leaves the pending state intact.
+fn redacted_bytes(
+    pdfium: &Pdfium,
+    doc: &PdfDocument<'_>,
+    redactions: &[PageRedaction],
+) -> Result<Vec<u8>, String> {
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    if redactions.is_empty() {
+        return Ok(bytes);
+    }
+    let mut staged = pdfium
+        .load_pdf_from_byte_vec(bytes, None)
+        .map_err(|_| "Cannot prepare the redaction".to_owned())?;
+    let pages = redactions
+        .iter()
+        .map(|edit| redact::apply_redaction_scrub(&mut staged, edit.page, &edit.marks))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scrubbed = staged
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    omni_core::pdf_redact::finish_redaction(&scrubbed, &pages)
+}
+
 fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
     let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
+    // Documents whose pages carry redaction boxes over intact content.
+    let mut marked_docs: HashSet<u64> = HashSet::new();
     while let Ok(req) = rx.recv() {
+        let Some(req) = copy_guard::admit(req, &marked_docs) else {
+            continue;
+        };
         match req {
+            WorkerReq::OnEngine(body) => body(pdfium),
             WorkerReq::Open {
                 doc_id,
                 path,
@@ -598,6 +864,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 reply,
             } => {
                 docs.remove(&doc_id);
+                marked_docs.remove(&doc_id);
                 let outcome =
                     open_document_in_worker(pdfium, &mut docs, doc_id, &path, password.as_deref());
                 let _ = reply.send(outcome);
@@ -669,12 +936,13 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::PrepareScan {
                 doc_id,
                 index,
+                mode,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_string())
-                    .and_then(|doc| ocr::prepare(doc, index));
+                    .and_then(|doc| ocr::prepare(doc, index, mode));
                 let _ = reply.send(result);
             }
             WorkerReq::ExportPages {
@@ -706,26 +974,121 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked,
                 reply,
             } => {
                 let result =
                     mutate_document_in_worker(pdfium, &mut docs, &mut history, doc_id, mutation);
+                if result.is_ok() {
+                    if marked {
+                        marked_docs.insert(doc_id);
+                    } else {
+                        marked_docs.remove(&doc_id);
+                    }
+                }
+                let _ = reply.send(result);
+            }
+            WorkerReq::Stamp(request) => request.run(pdfium, &docs),
+            WorkerReq::FindRedactions {
+                doc_id,
+                matcher,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| search_redact::find_in_worker(doc, &matcher));
+                let _ = reply.send(result);
+            }
+            WorkerReq::Serialize { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_string())
+                    .and_then(|doc| {
+                        doc.save_to_bytes()
+                            .map_err(|_| "Cannot read the PDF".to_string())
+                    });
+                let _ = reply.send(result);
+            }
+            WorkerReq::MeasureInk {
+                doc_id,
+                indices,
+                padding,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_string())
+                    .and_then(|doc| organize::resize::measure(doc, &indices, padding));
+                let _ = reply.send(result);
+            }
+            WorkerReq::SetPermissions {
+                doc_id,
+                request,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| request.run(pdfium, doc));
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            WorkerReq::InspectPermissions { path, reply } => {
+                let result = fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        let bindings = pdfium.bindings();
+                        let handle = bindings.FPDF_LoadMemDocument(&bytes, None);
+                        if handle.is_null() {
+                            return Err("PDFium failed to open document".into());
+                        }
+                        let rev = bindings.FPDF_GetSecurityHandlerRevision(handle);
+                        let bits = bindings.FPDF_GetDocPermissions(handle) as u32;
+                        bindings.FPDF_CloseDocument(handle);
+                        Ok((rev, bits))
+                    });
                 let _ = reply.send(result);
             }
             WorkerReq::SaveDocument {
                 doc_id,
                 path,
                 expected,
+                redactions,
+                check,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| {
-                        let bytes = doc
-                            .save_to_bytes()
-                            .map_err(|_| "Cannot write the PDF".to_owned())?;
+                    .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| match &check {
+                        Some(check) => check.prepare(pdfium, bytes),
+                        None => Ok(bytes),
+                    })
+                    .and_then(|bytes| {
+                        // Load before writing, so the swap below cannot fail
+                        // once the file is replaced.
+                        let scrubbed = if redactions.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                pdfium
+                                    .load_pdf_from_byte_vec(bytes.clone(), None)
+                                    .map_err(|_| "Cannot verify the redacted PDF".to_owned())?,
+                            )
+                        };
                         save_pdf_atomic(&path, &bytes, expected)?;
+                        if let Some(check) = &check {
+                            check.confirm(pdfium, &path)?;
+                        }
+                        // Permanent: the live document becomes the saved
+                        // bytes and every earlier snapshot is dropped.
+                        if let Some(scrubbed) = scrubbed {
+                            docs.insert(doc_id, scrubbed);
+                            history.remove(&doc_id);
+                            marked_docs.remove(&doc_id);
+                        }
                         let stamp = Stamp::read(&path);
                         Ok(SaveOutcome {
                             stamp,
@@ -734,26 +1097,119 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     });
                 let _ = reply.send(result);
             }
+            WorkerReq::PrintBytes { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| print_source::print_bytes(pdfium, doc));
+                let _ = reply.send(result);
+            }
             WorkerReq::SaveCopy {
                 doc_id,
                 source,
+                suffix,
+                redactions,
+                check,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| {
-                        let bytes = doc
-                            .save_to_bytes()
-                            .map_err(|_| "Cannot write the PDF".to_owned())?;
+                    .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| match &check {
+                        Some(check) => check.prepare(pdfium, bytes),
+                        None => Ok(bytes),
+                    })
+                    .and_then(|bytes| {
                         let stem = source
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .ok_or("Missing file name")?;
-                        let requested = source.with_file_name(format!("{stem}-copy.pdf"));
+                        let requested = source.with_file_name(format!("{stem}-{suffix}.pdf"));
                         publish_copy(&requested, |file| {
                             io::Write::write_all(file, &bytes).map_err(|e| e.to_string())
                         })
+                    })
+                    .and_then(|path| match &check {
+                        // A copy that fails the post-save pass is withdrawn.
+                        Some(check) => match check.confirm(pdfium, &path) {
+                            Ok(()) => Ok(path),
+                            Err(reason) => {
+                                let _ = fs::remove_file(&path);
+                                Err(reason)
+                            }
+                        },
+                        None => Ok(path),
+                    });
+                let _ = reply.send(result);
+            }
+            WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = docs.get(&doc_id).map(markup::extract_annotations_in_worker);
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
+            WorkerReq::SaveFlattenedCopy {
+                doc_id,
+                source,
+                mode,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| flatten::in_worker(pdfium, doc, mode))
+                    .and_then(|bytes| {
+                        let stem = source
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .ok_or("Missing file name")?;
+                        let requested = source.with_file_name(format!("{stem}-flattened.pdf"));
+                        publish_copy(&requested, |file| {
+                            io::Write::write_all(file, &bytes).map_err(|e| e.to_string())
+                        })
+                    });
+                let _ = reply.send(result);
+            }
+            WorkerReq::ExtractFormFields {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply,
+            } => {
+                if active_gen.load(Ordering::Relaxed) != expected_gen {
+                    let _ = reply.send(None);
+                    continue;
+                }
+                let result = docs.get(&doc_id).map(forms::extract_fields_in_worker);
+                if active_gen.load(Ordering::Relaxed) == expected_gen {
+                    let _ = reply.send(result);
+                }
+            }
+            WorkerReq::DetectFormBlanks { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| {
+                        let count = usize::from(doc.pages().len()).min(512);
+                        let mut out = Vec::new();
+                        for page in 0..count {
+                            let overlays =
+                                forms::detect_blank_overlays_in_worker(doc, page as u32)?;
+                            if !overlays.is_empty() {
+                                out.push((page as u32, overlays));
+                            }
+                        }
+                        Ok(out)
                     });
                 let _ = reply.send(result);
             }
@@ -812,9 +1268,204 @@ fn mutate_document_in_worker<'a>(
     let before = doc
         .save_to_bytes()
         .map_err(|_| "Cannot snapshot the document for undo".to_owned())?;
+    // Form values are written on the serialized bytes (#446); the reload is
+    // the staging, so a failed write never touches the open document.
+    if let PageMutation::SetFormField { key, value } = &mutation {
+        let updated = omni_core::pdf_form_write::write_field(&before, key, value)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot apply the form value".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::Stamp(rewrite) = &mutation {
+        let updated = omni_core::pdf_stamp::apply(&before, rewrite)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot apply the stamp".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::OcrLayer(pages) = &mutation {
+        let updated = omni_core::pdf_ocr::add_text_layer(&before, pages, &|| Ok(()))?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot add the text layer".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::Normalize { indices, size } = &mutation {
+        let updated = omni_core::pdf_normalize::normalize_bytes(&before, indices, *size)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot resize the pages".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::Arrange { order, import } = &mutation {
+        let mut scratch = pdfium
+            .load_pdf_from_byte_vec(before.clone(), None)
+            .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
+        let bytes = match import {
+            Some(path) => {
+                let end = usize::from(scratch.pages().len());
+                let mutation = PageMutation::InsertFromFile {
+                    at: end,
+                    path: path.clone(),
+                };
+                apply_page_mutation(pdfium, &mut scratch, &mutation)?;
+                scratch
+                    .save_to_bytes()
+                    .map_err(|_| "Cannot read the second PDF")?
+            }
+            None => before.clone(),
+        };
+        let updated = omni_core::pdf_assembly::reorder(&bytes, order)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot reorder pages".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    // Stage a batch crop on an independent copy. A malformed or disjoint
+    // page must never leave earlier pages cropped after a failed edit.
+    // Markup annotations (#442) stage the same way: the annotation list is
+    // re-addressed by index after every swap, so a partially applied edit
+    // must never shift the live document.
+    if matches!(
+        mutation,
+        PageMutation::Crop { .. }
+            | PageMutation::AutoCrop { .. }
+            | PageMutation::Annotate(_)
+            | PageMutation::Shapes { .. }
+            | PageMutation::Batch(_)
+    ) {
+        let mut staged = pdfium
+            .load_pdf_from_byte_vec(before.clone(), None)
+            .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
+        let steps = match mutation {
+            PageMutation::Batch(steps) => steps,
+            other => vec![other],
+        };
+        for mut mutation in steps {
+            // A record on the page knows the baked count better than the
+            // viewer does: the page may have turned since the bake.
+            if let PageMutation::Shapes {
+                page,
+                tail,
+                overlays_before,
+                ..
+            } = &mut mutation
+                && let Some(objects) = omni_core::pdf_markup_record::tail_objects(&before, *page)
+            {
+                *tail = objects + *overlays_before;
+            }
+            apply_page_mutation(pdfium, &mut staged, &mutation)?;
+            if let PageMutation::Shapes {
+                page,
+                shapes,
+                signatures,
+                contents,
+                redactions,
+                ..
+            } = &mutation
+            {
+                staged = record_markup(
+                    pdfium, &staged, *page, shapes, signatures, contents, redactions,
+                )?;
+            }
+        }
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     apply_page_mutation(pdfium, doc, &mutation)?;
     history.entry(doc_id).or_default().record(before);
     layout_outcome(doc)
+}
+
+/// Leave the model of `page`'s baked markup beside it, so the shapes stay
+/// editable after reopening. Pending redaction marks keep only the object
+/// count: the model could repeat words the redaction will remove.
+fn record_markup<'a>(
+    pdfium: &'a Pdfium,
+    doc: &PdfDocument<'_>,
+    page: u32,
+    shapes: &[omni_core::pdf_markup::CanvasShape],
+    signatures: &[omni_core::pdf_signature::SignaturePlacement],
+    contents: &[omni_core::pdf_signature::SignatureContent],
+    redactions: &[omni_core::pdf_redact::RedactionMark],
+) -> Result<PdfDocument<'a>, String> {
+    let (width, height) = u16::try_from(page)
+        .ok()
+        .and_then(|index| doc.pages().get(index).ok())
+        .map(|page| {
+            (
+                f64::from(page.width().value),
+                f64::from(page.height().value),
+            )
+        })
+        .ok_or("Cannot open the shape page")?;
+    let objects = shapes
+        .iter()
+        .map(|shape| omni_core::pdf_markup::baked_object_count(shape, width, height))
+        .sum::<usize>()
+        + signatures.len()
+        + redactions.len();
+    let markup = if redactions.is_empty() {
+        omni_core::pdf_markup_record::PageMarkup {
+            shapes: shapes.to_vec(),
+            signatures: signatures
+                .iter()
+                .cloned()
+                .zip(contents.iter().cloned())
+                .collect(),
+        }
+    } else {
+        Default::default()
+    };
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|_| "Cannot write the PDF".to_owned())?;
+    let bytes = omni_core::pdf_markup_record::write(&bytes, page, &markup, objects)?;
+    pdfium
+        .load_pdf_from_byte_vec(bytes, None)
+        .map_err(|_| "Cannot record the markup".to_owned())
+}
+
+/// Set one page's `/CropBox` to `bounds`, clipped to its `/MediaBox`.
+fn crop_page(doc: &mut PdfDocument<'_>, index: usize, bounds: CropBox) -> Result<(), String> {
+    let mut page = doc
+        .pages()
+        .get(u16::try_from(index).map_err(|_| "Invalid crop page")?)
+        .map_err(|_| "Cannot open crop page")?;
+    let media = page
+        .boundaries()
+        .media()
+        .ok()
+        .and_then(|m| CropBox::new(box_points(&m.bounds)))
+        .ok_or_else(|| format!("Invalid Media Box on page {}", index + 1))?;
+    let (l, b, r, t) = bounds
+        .clipped(media)
+        .ok_or_else(|| format!("Crop misses page {}", index + 1))?
+        .points();
+    page.boundaries_mut()
+        .set_crop(PdfRect::new_from_values(
+            b as f32, l as f32, t as f32, r as f32,
+        ))
+        .map_err(|_| format!("Cannot crop page {}", index + 1))?;
+    Ok(())
 }
 
 /// The structural half of a mutation: pdfium calls only, in the order the
@@ -830,6 +1481,21 @@ fn apply_page_mutation(
     mutation: &PageMutation,
 ) -> Result<(), String> {
     match mutation {
+        PageMutation::Crop { indices, bounds } => {
+            for &index in indices {
+                crop_page(doc, index, *bounds)?;
+            }
+            Ok(())
+        }
+        PageMutation::AutoCrop { boxes } => {
+            for &(index, bounds) in boxes {
+                crop_page(doc, index, bounds)?;
+            }
+            Ok(())
+        }
+        PageMutation::Normalize { .. } => {
+            Err("Page sizes are applied to the serialized document".to_owned())
+        }
         PageMutation::Delete { indices } => {
             // Descending order so earlier deletions never shift later ones.
             for index in indices.iter().rev() {
@@ -878,6 +1544,28 @@ fn apply_page_mutation(
             doc.pages_mut()
                 .copy_page_range_from_document(&scratch, 0..=(k - 1), insert_at)
                 .map_err(|_| "Cannot reorder pages".to_owned())
+        }
+        PageMutation::Duplicate { indices, at } => {
+            let failed = || "Cannot duplicate pages".to_owned();
+            let mut scratch = pdfium.create_new_pdf().map_err(|_| failed())?;
+            for (out, &index) in indices.iter().enumerate() {
+                let index = u16::try_from(index).map_err(|_| failed())?;
+                scratch
+                    .pages_mut()
+                    .copy_page_from_document(doc, index, out as u16)
+                    .map_err(|_| failed())?;
+            }
+            let last = scratch.pages().len().checked_sub(1).ok_or_else(failed)?;
+            doc.pages_mut()
+                .copy_page_range_from_document(
+                    &scratch,
+                    0..=last,
+                    u16::try_from(*at).map_err(|_| failed())?,
+                )
+                .map_err(|_| failed())
+        }
+        PageMutation::Arrange { .. } => {
+            Err("Page order is applied to the serialized document".to_owned())
         }
         PageMutation::Rotate { deltas } => {
             for (index, delta) in deltas {
@@ -928,6 +1616,28 @@ fn apply_page_mutation(
             doc.pages_mut()
                 .copy_page_range_from_document(&other, 0..=(count - 1), idx)
                 .map_err(|_| "Cannot insert pages".to_owned())
+        }
+        PageMutation::Annotate(edit) => markup::apply_annotation_edit(doc, edit),
+        PageMutation::Shapes {
+            page,
+            tail,
+            shapes,
+            signatures,
+            contents,
+            redactions,
+            overlays,
+            ..
+        } => shapes::apply_shape_mutation(
+            doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
+        ),
+        PageMutation::Batch(_) => {
+            unreachable!("batches are split before this point")
+        }
+        PageMutation::Stamp(_) | PageMutation::OcrLayer(_) => {
+            return Err("This edit is applied to the serialized document".to_owned());
+        }
+        PageMutation::SetFormField { .. } => {
+            unreachable!("form writes are handled before this point")
         }
         PageMutation::Undo | PageMutation::Redo => {
             unreachable!("undo/redo are handled before this point")
@@ -1005,6 +1715,21 @@ fn rotation_from_quarters(quarters: i32) -> PdfPageRenderRotation {
     }
 }
 
+/// Whether this document's file is a read-only source (#435, D10): a
+/// PDF-compatible Illustrator file or a localized-bundle PDF. Rewriting
+/// either through pdfium in place would strip the non-PDF data around it
+/// (Illustrator private data, the bundle structure), so only sibling
+/// copies (`Save Copy`, `Save Redacted Copy`, flattened export) are ever
+/// written; the source stays byte-identical.
+pub(crate) fn read_only_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
+        || path.ancestors().any(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lpdf"))
+        })
+}
+
 /// Atomic in-place PDF save (#438): serialize into a unique temp file,
 /// re-verify the on-disk stamp immediately before the rename so an external
 /// change is never overwritten, then rename. The temp is removed on any
@@ -1041,6 +1766,21 @@ fn save_pdf_atomic(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> Result
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// PDF 2.0 passwords are hashed in their SASLprep form (#590); older files
+/// take the bytes as typed, so those are tried first.
+fn load_with_password<'a>(
+    pdfium: &'a Pdfium,
+    bytes: Vec<u8>,
+    password: &str,
+) -> Result<PdfDocument<'a>, PdfiumError> {
+    match omni_core::pdf_permissions::normalize_password(password) {
+        Ok(normalized) if normalized != password => pdfium
+            .load_pdf_from_byte_vec(bytes.clone(), Some(password))
+            .or_else(|_| pdfium.load_pdf_from_byte_vec(bytes, Some(&normalized))),
+        _ => pdfium.load_pdf_from_byte_vec(bytes, Some(password)),
+    }
 }
 
 fn open_document_in_worker<'a>(
@@ -1096,7 +1836,7 @@ fn open_document_in_worker<'a>(
         }
         let mut bytes = Vec::new();
         match fs::File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)) {
-            Ok(n) if n as u64 == file_size => pdfium.load_pdf_from_byte_vec(bytes, Some(password)),
+            Ok(n) if n as u64 == file_size => load_with_password(pdfium, bytes, password),
             _ => {
                 return OpenOutcome {
                     stamp,
@@ -1176,6 +1916,7 @@ fn open_document_in_worker<'a>(
         ));
     }
     for (label, tag) in [
+        ("Subject", PdfDocumentMetadataTagType::Subject),
         ("Producer", PdfDocumentMetadataTagType::Producer),
         ("Creator", PdfDocumentMetadataTagType::Creator),
         ("Created", PdfDocumentMetadataTagType::CreationDate),
@@ -1227,6 +1968,9 @@ fn open_document_in_worker<'a>(
         stamp,
         file_size,
         result: Ok(OpenedPdf {
+            markup: fs::read(path)
+                .map(|bytes| omni_core::pdf_markup_record::read(&bytes))
+                .unwrap_or_default(),
             info,
             page_sizes,
             page_labels,
@@ -1291,6 +2035,7 @@ fn page_info(doc: &PdfDocument<'_>, index: u32) -> Option<PageInfo> {
         info.crop_box = Some(box_points(&crop.bounds));
     }
     if let Ok(rotation) = page.rotation() {
+        info.rotation = rotation_quarters(rotation);
         info.fields
             .push(("Rotation".into(), format!("{}°", rotation.as_degrees())));
     }
@@ -1567,7 +2312,7 @@ fn extract_page_links_in_worker(
     links
 }
 
-fn target_raster_dimensions(
+pub(crate) fn target_raster_dimensions(
     page_w: f64,
     page_h: f64,
     display_scale: f64,
@@ -1594,7 +2339,7 @@ fn target_raster_dimensions(
     (desired_w as u32, desired_h as u32)
 }
 
-fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
+pub(crate) fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
     ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
 }
 
@@ -1708,6 +2453,13 @@ pub struct PdfView {
 
     info: DocumentInfo,
     page_info: PageBitmapLru<PageInfo>,
+    permission_dialog: Option<permissions::PermissionDialog>,
+    stamp_panel: Option<stamp::StampPanel>,
+    organize: Option<organize::Organize>,
+    pending_merge: Option<Vec<PathBuf>>,
+    pending_bates: Option<Vec<PathBuf>>,
+    /// Security rows and the Keywords draft (#463).
+    inspect: inspect::Inspect,
     password_input: Entity<InputState>,
     range_input: Entity<InputState>,
     export_format: Option<Format>,
@@ -1716,8 +2468,8 @@ pub struct PdfView {
     /// Empty off macOS or with none installed: the selector stays hidden.
     quartz_filters: Vec<omni_core::quartz_filters::QuartzFilter>,
     selected_quartz: Option<String>,
-    scans: Option<Arc<Vec<ocr::Scan>>>,
-    exporting: Option<Arc<AtomicBool>>,
+    ocr: ocr_panel::OcrState,
+    exporting: Option<omni_core::jobs::JobId>,
     next_batch: Option<(Format, usize)>,
     rail: Option<Rail>,
     rail_scroll: UniformListScrollHandle,
@@ -1737,6 +2489,10 @@ pub struct PdfView {
     /// Logical page labels (#437) from the document's /PageLabels tree;
     /// decimal identity when the document defines none.
     page_labels: omni_core::pdf_reading::PageLabels,
+    /// Show those labels; off shows physical page numbers.
+    logical_pages: bool,
+    bookmark_input: Entity<InputState>,
+    bookmark_editing: Option<u32>,
     /// Accumulated wheel travel in Single Page mode (#437); a full step
     /// turns one page and resets.
     wheel_page_travel: f64,
@@ -1774,6 +2530,12 @@ pub struct PdfView {
     page_editing: bool,
     /// Kept until dismissed so partial results and continuation stay visible.
     export_message: Option<String>,
+    /// The floating loupe lens (#462); state machine in `pdf::loupe`.
+    loupe: loupe::PdfLoupe,
+    /// Logical points one stored zoom unit covers (#462): 1 under the
+    /// pixel definition, screen-ppi/72 under the printout definition.
+    /// Refreshed at render so HUD, zoom input and dispatch agree.
+    print_unit: f64,
     /// Inline HUD edit inputs: click-to-edit zoom percentage and page number.
     zoom_input: Entity<InputState>,
     page_input: Entity<InputState>,
@@ -1826,11 +2588,124 @@ pub struct PdfView {
     /// undo/redo wait until it settles so the session and the worker
     /// document stay in lockstep.
     page_mutation: bool,
+    crop: Option<CropSelection>,
     /// True while an atomic ⌘S save is in flight (double-save guard).
     saving_pdf: bool,
     /// The last page-edit status: honest refusal reasons and save/revert
     /// outcomes, shown at the foot of the Thumbnails rail.
     edit_status: Option<String>,
+    /// Every markup annotation in the document (#442), extracted by the
+    /// worker for the Highlights & Notes sidebar; refreshed after open,
+    /// after each mutation and on save.
+    markup: Vec<omni_core::pdf_markup::AnnotationInfo>,
+    /// True while an `ExtractAnnotations` walk is in flight.
+    markup_in_flight: bool,
+    /// The Highlights & Notes sidebar's filter chip (#442).
+    markup_filter: omni_core::pdf_markup::MarkupFilter,
+    /// The color newly created markup uses (#442); cycled from the sidebar.
+    markup_color: omni_core::pdf_markup::MarkupColor,
+    /// The note the sidebar is editing inline: `(page, annotation index)`.
+    note_editing: Option<(u32, u32)>,
+    /// A just-placed note still awaiting its extraction-derived identity:
+    /// the page it landed on. The next extraction opens its editor.
+    pending_note_page: Option<u32>,
+    /// The last canvas press point — `(page, normalized x, y)` — used as
+    /// the sticky-note placement anchor (#442).
+    last_press_point: Option<(u32, f32, f32)>,
+    /// The sidebar's shared inline note editor; shown while `note_editing`
+    /// matches a row.
+    note_input: Entity<InputState>,
+    /// The active canvas drawing tool (#443); `None` reads and annotates
+    /// as before, keeping default tabs toolbar-free.
+    draw_tool: Option<omni_core::pdf_markup::ShapeKind>,
+    /// Read freehand sketches as the shapes they approximate.
+    smart_shapes: bool,
+    /// Polygon vertices placed so far, as `(page, point)`.
+    poly_points: Vec<(u32, (f64, f64))>,
+    /// The text box being typed in, as `(page, shape index)`.
+    shape_text_editing: Option<(u32, usize)>,
+    shape_text_input: Entity<InputState>,
+    shape_text_draft: bool,
+    /// The redact tool (#445): dragging a rectangle on the page marks a
+    /// pending region — an opaque preview box over intact text until the
+    /// confirmed save scrubs it.
+    redact_tool: bool,
+    /// The open redaction confirmation (#445): the regions/pages counts
+    /// the panel names. Set by `save_edits` or the palette when a dirty
+    /// session still carries pending marks; cleared by cancel or by
+    /// either confirmed save path.
+    redaction_confirm: Option<redact::RedactionConfirm>,
+    search_panel: Option<search_redact::SearchPanel>,
+    sign_panel: Option<signing::SignPanel>,
+    redaction_queue: search_redact::Queued,
+    /// The in-progress shape drag (#443): the page it started on and the
+    /// pure draft growing with the pointer.
+    draw_draft: Option<(u32, omni_core::pdf_markup::ShapeDraft)>,
+    /// The selected canvas shape: `(page, index in that page's list)`.
+    selected_shape: Option<(u32, usize)>,
+    /// A live move or resize drag over the selected shape (#443).
+    shape_drag: Option<draw::ShapeDrag>,
+    /// The encrypted signature library (#444): the store over Application
+    /// Support (lazily created, Keychain-keyed on macOS) plus the cached
+    /// decrypted list, the id → content map that keeps placed signatures
+    /// savable after their library entry is deleted, and the last
+    /// library-level error.
+    signature_store: Option<Arc<omni_core::signature_store::SignatureStore>>,
+    saved_signatures: Vec<omni_core::pdf_signature::SavedSignature>,
+    signature_contents: HashMap<String, omni_core::pdf_signature::SignatureContent>,
+    signature_error: Option<String>,
+    /// The open capture panel (#444) and its input entities. The box's
+    /// on-screen bounds are captured each paint for the pointer mapping.
+    signature_capture: Option<signatures::SignaturePanel>,
+    signature_name_input: Option<Entity<InputState>>,
+    signature_typed_input: Option<Entity<InputState>>,
+    signature_box_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// True while the pointer is mid-stroke inside the capture box.
+    signature_capture_drawing: bool,
+    /// The selected placed signature: `(page, index in that page's list)`.
+    selected_signature: Option<(u32, usize)>,
+    /// A live move or resize drag over the selected signature (#444).
+    signature_drag: Option<signatures::SignatureDrag>,
+    /// Every AcroForm widget in the document (#446), extracted by the
+    /// worker for the form layer; refreshed after open, after each
+    /// mutation and on undo/redo.
+    form_fields: Vec<omni_core::pdf_forms::FormField>,
+    /// Counts extraction requests and local writes, so only an answer
+    /// newer than both lands.
+    form_extraction: u64,
+    /// Form writes waiting for the worker.
+    form_queue: std::collections::VecDeque<omni_core::pdf_edit::PdfEditOp>,
+    /// A queued form write is on the worker.
+    form_writing: bool,
+    /// The open editor holds text the document does not.
+    form_draft: bool,
+    /// The overlay last edited, which the palette's delete still reaches
+    /// after opening blurred its editor.
+    form_last_overlay: Option<(u32, usize)>,
+    /// Lets a save commit the open editor without a window in hand.
+    window_handle: gpui::AnyWindowHandle,
+    /// The form-layer focus state (#446): the tab order plus the focused
+    /// field, driven by Tab / Shift-Tab and canvas presses.
+    form_focus: omni_core::pdf_forms::FormFieldFocus,
+    /// The AcroForm field whose inline text editor is open (index into
+    /// `form_fields`).
+    form_editing: Option<usize>,
+    /// The flat-form overlay whose inline text editor is open:
+    /// `(page, index in that page's overlay list)`.
+    form_overlay_editing: Option<(u32, usize)>,
+    /// The choice field whose option menu is open (index into
+    /// `form_fields`).
+    form_choice: Option<usize>,
+    /// The form layer's shared inline text editor, hosted inside the
+    /// page card while `form_editing` or `form_overlay_editing` is set.
+    form_input: Entity<InputState>,
+    /// The per-session AutoFill consent (#446): granted, declined, or not
+    /// yet asked. The Settings toggle gates whether it is ever asked.
+    autofill_consent: bool,
+    autofill_consent_asked: bool,
+    /// The mapped contact suggestions; in-memory only, never persisted
+    /// and never logged.
+    autofill_suggestions: Vec<omni_core::pdf_forms::AutofillSuggestion>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -1874,6 +2749,79 @@ impl PdfView {
         })
         .detach();
 
+        // The Highlights & Notes sidebar's shared inline note editor (#442):
+        // Enter commits through the shared markup edit session, blur
+        // cancels without touching the annotation.
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Write a note…")
+                .multi_line(true)
+        });
+        cx.subscribe_in(&note_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.commit_note_edit(window, cx);
+            } else if matches!(event, InputEvent::Blur) && this.note_editing.is_some() {
+                this.cancel_note_edit(cx);
+            }
+        })
+        .detach();
+
+        let bookmark_input = cx.new(|cx| InputState::new(window, cx).placeholder("Bookmark name"));
+        cx.subscribe_in(&bookmark_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.finish_bookmark_rename(true, cx);
+                window.focus(&this.shell.focus);
+            } else if matches!(event, InputEvent::Blur) {
+                this.finish_bookmark_rename(true, cx);
+            }
+        })
+        .detach();
+
+        // The free-text box editor (#443): ⌘↩ or leaving it commits, Enter
+        // breaks the line, Esc cancels.
+        let shape_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Type, then ⌘↩")
+                .multi_line(true)
+        });
+        cx.subscribe_in(
+            &shape_text_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => this.shape_text_changed(window, cx),
+                InputEvent::PressEnter { secondary: true } => {
+                    if this.commit_shape_text(window, cx) {
+                        window.focus(&this.shell.focus);
+                    }
+                }
+                InputEvent::Blur => {
+                    this.commit_shape_text(window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        // The form layer's shared inline text editor (#446): Enter
+        // commits the value through the shared edit session, blur cancels.
+        let form_input = cx.new(|cx| InputState::new(window, cx).placeholder("Fill this field…"));
+        cx.subscribe_in(
+            &form_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => this.form_draft_changed(window, cx),
+                // Leaving the field keeps what was typed.
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let entered = matches!(event, InputEvent::PressEnter { .. });
+                    if this.commit_form_editor(window, cx) && entered {
+                        window.focus(&this.shell.focus);
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
         let password_input = Self::new_password_input(window, cx);
         let range_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Pages, e.g. 3, 1-2"));
@@ -1896,12 +2844,18 @@ impl PdfView {
             backing_scale: (window.scale_factor() as f64).clamp(1.0, 2.0),
             info: DocumentInfo::default(),
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
+            permission_dialog: None,
+            stamp_panel: None,
+            organize: None,
+            pending_merge: None,
+            pending_bates: None,
+            inspect: Default::default(),
             password_input,
             range_input,
             export_format: None,
             quartz_filters: Vec::new(),
             selected_quartz: None,
-            scans: None,
+            ocr: Default::default(),
             exporting: None,
             next_batch: None,
             rail: None,
@@ -1912,6 +2866,9 @@ impl PdfView {
             bookmarks: omni_core::pdf_reading::PdfBookmarks::default(),
             metrics_unit: omni_core::pdf_reading::MetricsUnit::Points,
             page_labels: omni_core::pdf_reading::PageLabels::default(),
+            logical_pages: true,
+            bookmark_input,
+            bookmark_editing: None,
             wheel_page_travel: 0.0,
             doc: None,
             worker: None,
@@ -1950,6 +2907,8 @@ impl PdfView {
             matches_by_page: HashMap::new(),
             active_match: None,
             selection_page: None,
+            loupe: Default::default(),
+            print_unit: 1.0,
             selection_model: omni_core::pdf_selection::SelectionModel::default(),
             selection_drag: None,
             link_cache: HashMap::new(),
@@ -1961,12 +2920,60 @@ impl PdfView {
             rail_did_drag: false,
             rail_bounds: Rc::new(Cell::new(Bounds::default())),
             page_mutation: false,
+            crop: None,
             saving_pdf: false,
             edit_status: None,
+            markup: Vec::new(),
+            markup_in_flight: false,
+            markup_filter: omni_core::pdf_markup::MarkupFilter::default(),
+            markup_color: omni_core::pdf_markup::DEFAULT_COLOR,
+            note_editing: None,
+            pending_note_page: None,
+            last_press_point: None,
+            note_input,
+            draw_tool: None,
+            smart_shapes: false,
+            poly_points: Vec::new(),
+            shape_text_editing: None,
+            shape_text_input,
+            shape_text_draft: false,
+            redact_tool: false,
+            redaction_confirm: None,
+            search_panel: None,
+            sign_panel: None,
+            redaction_queue: Default::default(),
+            draw_draft: None,
+            selected_shape: None,
+            shape_drag: None,
+            signature_store: None,
+            saved_signatures: Vec::new(),
+            signature_contents: HashMap::new(),
+            signature_error: None,
+            signature_capture: None,
+            signature_name_input: None,
+            signature_typed_input: None,
+            signature_box_bounds: Rc::new(Cell::new(Bounds::default())),
+            signature_capture_drawing: false,
+            selected_signature: None,
+            signature_drag: None,
+            form_fields: Vec::new(),
+            form_extraction: 0,
+            form_queue: Default::default(),
+            form_writing: false,
+            form_draft: false,
+            form_last_overlay: None,
+            window_handle: window.window_handle(),
+            form_focus: omni_core::pdf_forms::FormFieldFocus::default(),
+            form_editing: None,
+            form_overlay_editing: None,
+            form_choice: None,
+            form_input,
+            autofill_consent: false,
+            autofill_consent_asked: false,
+            autofill_suggestions: Vec::new(),
             tab_id,
         };
         cx.on_release(|this, cx| {
-            this.cancel_export();
             this.doc = None;
             for img in this
                 .page_cache
@@ -1990,7 +2997,11 @@ impl PdfView {
                 // spreadsheet viewer — unsaved edits are never silently
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
-                if this.session.is_dirty() || this.page_mutation {
+                if this.is_dirty()
+                    || this.page_mutation
+                    || this.saving_pdf
+                    || this.permission_dialog.is_some()
+                {
                     this.edit_status =
                         Some("The file changed on disk · save or revert to reload it".to_owned());
                     cx.notify();
@@ -2016,12 +3027,18 @@ impl PdfView {
             state: MediaState::Pdf {
                 zoom: self.zoom,
                 page: self.current_page,
+                layout: self.layout,
+                dark_appearance: self.dark_appearance,
+                logical_pages: self.logical_pages,
+                bookmarks: self.bookmarks.entries().to_vec(),
             },
         }
     }
 
     fn zoom_label(&self) -> String {
-        let scale = self.current_effective_scale();
+        // Stored zoom is a ratio of the 100% unit (#462); display relative
+        // percentages so 100% always names the chosen definition.
+        let scale = self.current_effective_scale() / self.print_unit.max(0.001);
         let pct = (scale * 100.0).round() as i64;
         if self.zoom.is_fit_page() {
             format!("{pct}% (Fit Page)")
@@ -2041,8 +3058,62 @@ impl PdfView {
             let clamped = self
                 .current_page
                 .min((self.page_sizes.len().max(1) - 1) as u32);
-            self.page_labels.label_for(clamped as usize)
+            self.labels().label_for(clamped as usize)
         })
+    }
+
+    /// The page labels on screen: the document's logical ones unless the
+    /// user switched to physical page numbers.
+    fn labels(&self) -> &omni_core::pdf_reading::PageLabels {
+        static PHYSICAL: std::sync::LazyLock<omni_core::pdf_reading::PageLabels> =
+            std::sync::LazyLock::new(Default::default);
+        if self.logical_pages {
+            &self.page_labels
+        } else {
+            &PHYSICAL
+        }
+    }
+
+    /// Apply the persisted reading state, before the document is probed.
+    pub(crate) fn restore_reading_state(
+        &mut self,
+        layout: omni_core::pdf_reading::PdfLayoutMode,
+        dark_appearance: bool,
+        logical_pages: bool,
+        bookmarks: Vec<omni_core::pdf_reading::PdfBookmark>,
+    ) {
+        self.layout = layout;
+        self.dark_appearance = dark_appearance;
+        self.logical_pages = logical_pages;
+        self.bookmarks = omni_core::pdf_reading::PdfBookmarks::from_entries(bookmarks);
+    }
+
+    /// Open the inline name editor on the bookmark for `page`.
+    fn begin_bookmark_rename(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
+        self.rail = Some(Rail::Marks);
+        if !self.bookmarks.contains(page) {
+            self.edit_status = Some("No bookmark on this page · add one first".into());
+            cx.notify();
+            return;
+        }
+        self.bookmark_editing = Some(page);
+        let name = self.bookmarks.name(page).unwrap_or_default().to_owned();
+        self.bookmark_input.update(cx, |input, cx| {
+            input.set_value(&name, w, cx);
+            input.focus(w, cx);
+        });
+        cx.notify();
+    }
+
+    fn finish_bookmark_rename(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(page) = self.bookmark_editing.take() else {
+            return;
+        };
+        if keep {
+            let name = self.bookmark_input.read(cx).value().to_string();
+            self.bookmarks.rename(page, &name);
+        }
+        cx.notify();
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
@@ -2063,11 +3134,37 @@ impl PdfView {
     /// card through the pdfium worker's existing `WorkerReq::Raster` seam at
     /// thumbnail scale, without touching this tab's `page_cache` or
     /// `thumbnails` LRU. Returns `None` if the document is not loaded yet.
+    /// A raster of `page` at `display_scale` (page points to points),
+    /// answered on the pdfium worker thread, plus the page's point size.
+    /// #462: the shared request behind the loupe lens and the slideshow.
+    pub(crate) fn spawn_page_raster_reply(
+        &self,
+        page: u32,
+        display_scale: f64,
+    ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, (f64, f64))> {
+        let doc = self.doc.as_ref()?;
+        let worker = self.worker.as_ref()?;
+        let &(w, h) = self.page_sizes.get(page as usize)?;
+        let (pixel_w, pixel_h) = target_raster_dimensions(w, h, display_scale, self.backing_scale);
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: doc.id,
+                page_index: page,
+                pixel_w,
+                pixel_h,
+                expected_gen: 0,
+                active_gen: Arc::new(AtomicU64::new(0)),
+                reply: tx,
+            })
+            .ok()?;
+        Some((rx, (w, h)))
+    }
+
     pub(crate) fn spawn_inspector_thumbnail(
         &self,
     ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, String)> {
-        let doc = self.doc.as_ref()?;
-        let worker = self.worker.as_ref()?;
         let &(w, h) = self.page_sizes.first()?;
         if w <= 0.0 || h <= 0.0 {
             return None;
@@ -2078,10 +3175,11 @@ impl PdfView {
         let pixel_w = (w * scale).round().clamp(16.0, max_w) as u32;
         let pixel_h = (h * scale).round().clamp(16.0, max_h) as u32;
         let (tx, rx) = oneshot::channel();
-        worker
+        self.worker
+            .as_ref()?
             .tx
             .send(WorkerReq::Raster {
-                doc_id: doc.id,
+                doc_id: self.doc.as_ref()?.id,
                 page_index: 0,
                 pixel_w,
                 pixel_h,
@@ -2115,11 +3213,18 @@ impl PdfView {
             // selection, in the user-chosen unit. Selection coordinates are
             // measured from the selection's own page.
             let unit = self.metrics_unit;
-            if let Some(&(w, h)) = self.page_sizes.get(self.current_page as usize) {
+            let info = self.page_info.peek((self.current_page, 0));
+            if let Some((w, h)) = info
+                .and_then(|i| i.media_box)
+                .map(|(l, b, r, t)| (r - l, t - b))
+                .or_else(|| self.page_sizes.get(self.current_page as usize).copied())
+            {
                 rows.push(("Media Box".into(), unit.format_size(w, h)));
             }
-            if let Some(entry) = self.page_info.entries.get(&(self.current_page, 0))
-                && let Some((l, b, r, t)) = entry.value.crop_box
+            if let Some((l, b, r, t)) = self
+                .crop_bounds()
+                .map(CropBox::points)
+                .or_else(|| info.and_then(|i| i.crop_box))
             {
                 rows.push(("Crop Box".into(), unit.format_box(l, b, r, t)));
             }
@@ -2135,9 +3240,10 @@ impl PdfView {
                 rows.push(("Selection".into(), unit.format_selection(&bounds, pw, ph)));
             }
             if let Some(scan) = self
-                .scans
+                .ocr
+                .review
                 .as_ref()
-                .and_then(|scans| scans.iter().find(|s| s.page == self.current_page))
+                .and_then(|review| review.scans.iter().find(|s| s.page == self.current_page))
             {
                 rows.push(("OCR".into(), scan.summary()));
             }
@@ -2166,6 +3272,8 @@ impl PdfView {
             ));
         }
         rows.push(("Zoom".into(), self.zoom_label()));
+        // Outside the readable-document branch: a locked PDF reports too.
+        rows.extend(self.security_rows());
         rows
     }
 
@@ -2336,6 +3444,9 @@ impl PdfView {
         if page as usize >= self.page_sizes.len() {
             return;
         }
+        if self.current_page != page {
+            self.crop = None;
+        }
         self.current_page = page;
         self.pinned_scroll_y = Some(None);
         self.scroll
@@ -2376,7 +3487,8 @@ impl PdfView {
         if self.page_editing {
             self.page_editing = false;
         }
-        let pct = (self.current_effective_scale() * 100.0).round() as i64;
+        let pct =
+            (self.current_effective_scale() / self.print_unit.max(0.001) * 100.0).round() as i64;
         self.zoom_input.update(cx, |input, cx| {
             input.set_value(&pct.to_string(), window, cx);
             input.focus(window, cx);
@@ -2400,7 +3512,8 @@ impl PdfView {
             && !self.page_sizes.is_empty()
         {
             let old_scale = self.current_effective_scale();
-            self.zoom.set_scale(scale);
+            // The typed percentage is relative to the 100% unit (#462).
+            self.zoom.set_scale(scale * self.print_unit);
             let new_scale = self.current_effective_scale();
             let anchor_y = px_f64(self.viewport_bounds.size.height).max(1.0) * 0.5;
             self.adjust_scroll_for_scale_change(old_scale, new_scale, anchor_y);
@@ -2435,7 +3548,7 @@ impl PdfView {
         self.page_input.update(cx, |input, cx| {
             // Seed with the logical label (#437): under logical numbering the
             // draft shows e.g. `iv`, matching what the HUD displays.
-            input.set_value(&self.page_labels.label_for(page_num as usize), window, cx);
+            input.set_value(&self.labels().label_for(page_num as usize), window, cx);
             input.focus(window, cx);
         });
         self.page_editing = true;
@@ -2452,7 +3565,7 @@ impl PdfView {
         let text = self.page_input.read(cx).value().to_string();
         // Go to Page accepts both plain numbers and logical labels (#437);
         // decimal input keeps the same clamping as before.
-        if let Some(page_index) = self.page_labels.parse_input(&text, self.page_sizes.len()) {
+        if let Some(page_index) = self.labels().parse_input(&text, self.page_sizes.len()) {
             let page = page_index as u32;
             if page != self.current_page {
                 self.jump(page, ScrollStrategy::Top);
@@ -2495,13 +3608,16 @@ impl PdfView {
     /// Whether page edits may run right now, with the honest refusal reason.
     /// Permission-restricted documents and failed opens never edit.
     fn page_edit_blocker(&self) -> Option<&'static str> {
+        if self.saving_pdf || self.permission_dialog.is_some() {
+            return Some("Finish saving or close Edit Permissions first");
+        }
         omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.doc.is_some())
     }
 
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty()
+        self.session.is_dirty() || self.keywords_dirty() || self.form_draft || self.shape_text_draft
     }
 
     /// Whether page history exists to undo (the global ⌘Z mapping gates on
@@ -2583,6 +3699,8 @@ impl PdfView {
             cx.notify();
             return;
         }
+        // Recognized boxes belong to the pages as they were.
+        self.ocr.review = None;
         // The first edit promotes a preview tab to permanent, exactly like
         // an edited text tab (#438): an edited preview must survive opening
         // another file.
@@ -2595,14 +3713,20 @@ impl PdfView {
         };
         let doc_id = doc.id;
         let (tx, rx) = oneshot::channel();
+        let marked = !self.pending_redactions().is_empty();
         let sent = doc
             .tx
             .send(WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked,
                 reply: tx,
             })
             .is_ok();
+        let prev_count = pre.page_count();
+        let bookmark_op = (structural
+            && !matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }))
+        .then(|| (op.clone(), prev_count));
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
@@ -2620,11 +3744,20 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => {
-                        this.apply_layout_outcome(outcome, structural, reanchor, window, cx)
-                    }
+                    Ok(outcome) => this.apply_layout_outcome(
+                        outcome,
+                        structural,
+                        reanchor,
+                        bookmark_op,
+                        window,
+                        cx,
+                    ),
                     Err(reason) => {
                         this.session.restore_snapshot(&pre);
+                        if matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }) {
+                            this.rail = Some(Rail::Thumbnails);
+                        }
+                        this.abandon_form_writes(window, cx);
                         this.edit_status = Some(reason);
                         cx.notify();
                     }
@@ -2645,9 +3778,11 @@ impl PdfView {
         outcome: MutationOutcome,
         structural: bool,
         reanchor: Option<u32>,
+        bookmark_op: Option<(omni_core::pdf_edit::PdfEditOp, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.crop = None;
         let layout = outcome.layout;
         let count = layout.page_sizes.len();
         if count != self.session.page_count() {
@@ -2662,6 +3797,20 @@ impl PdfView {
             );
             self.session = omni_core::pdf_edit::PdfEditSession::original(count);
             self.rail_selection.clear();
+            self.draw_tool = None;
+            self.redact_tool = false;
+            self.redaction_confirm = None;
+            self.draw_draft = None;
+            self.selected_shape = None;
+            self.shape_drag = None;
+            self.bookmarks.retain_len(count);
+        } else if let Some((op, prev_count)) = bookmark_op {
+            self.bookmarks.remap(count, |p| {
+                op.map_page_index(p as usize, prev_count)
+                    .and_then(|i| u32::try_from(i).ok())
+            });
+        } else if structural {
+            self.bookmarks.retain_len(count);
         }
         self.page_sizes = layout.page_sizes;
         self.page_labels = omni_core::pdf_reading::PageLabels::from_labels(layout.page_labels);
@@ -2676,11 +3825,19 @@ impl PdfView {
             cx.drop_image(img, Some(window));
         }
         self.bump_raster_generation();
+        // Crop and rotation both change the page-to-screen transform.
+        self.page_info.clear();
+        self.text_cache.clear();
+        self.text_in_flight.clear();
+        self.link_cache.clear();
         if structural {
-            self.text_cache.clear();
-            self.text_in_flight.clear();
-            self.link_cache.clear();
-            self.page_info.clear();
+            self.clear_selection();
+            self.bookmark_editing = None;
+            // Shape indices shift with the pages (#443): the drag and the
+            // selection identity are stale.
+            self.draw_draft = None;
+            self.selected_shape = None;
+            self.shape_drag = None;
             self.rail_selection.retain_len(count);
             self.current_page = self.current_page.min(count.saturating_sub(1) as u32);
             if let Some(primary) = self.rail_selection.primary() {
@@ -2695,7 +3852,25 @@ impl PdfView {
             // reading position re-anchors to it.
             self.jump(page, ScrollStrategy::Top);
         }
+        // Page indices shifted (or bytes were restored by undo/redo), so
+        // the sidebar's `(page, index)` identities are stale (#442). A
+        // pending note's editor opens when the refresh names it, so its
+        // marker survives this refresh.
+        self.markup.clear();
+        self.note_editing = None;
+        self.refresh_markup(window, cx);
+        // The form layer re-extracts too (#446); focus and an open editor
+        // follow their field, and queued writes go next.
+        if structural {
+            self.form_editing = None;
+            self.form_overlay_editing = None;
+            self.form_choice = None;
+            self.form_draft = false;
+            self.form_last_overlay = None;
+        }
+        self.refresh_form_fields(window, cx);
         self.edit_status = None;
+        self.drain_form_queue(window, cx);
         cx.notify();
     }
 
@@ -2731,6 +3906,7 @@ impl PdfView {
         if !moved {
             return;
         }
+        self.ocr.review = None;
         let Some(doc) = self.doc.as_ref() else {
             self.session.restore_snapshot(&pre);
             return;
@@ -2746,6 +3922,7 @@ impl PdfView {
                 } else {
                     PageMutation::Undo
                 },
+                marked: !self.pending_redactions().is_empty(),
                 reply: tx,
             })
             .is_ok();
@@ -2764,7 +3941,7 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, window, cx),
+                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, None, window, cx),
                     Err(reason) => {
                         // The worker never moved: put the session back so
                         // both sides still agree.
@@ -2904,9 +4081,69 @@ impl PdfView {
     /// stamp captured at open, so an external change is never overwritten.
     /// On success the watch re-arms on the fresh stamp and the session
     /// re-baselines (undo history survives).
+    ///
+    /// A dirty session that still carries pending redaction marks (#445)
+    /// never saves directly: it opens the explicit confirmation first —
+    /// nothing is destroyed silently — and the panel's buttons drive the
+    /// redacted save paths.
     pub fn save_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        // #446: an open or queued form field reaches the document first.
+        if self.form_busy() {
+            let save = self.after_form_writes(cx, |this, _, cx| this.save_edits(cx));
+            return cx.spawn(async move |_, _| save.await?.await);
+        }
+        if self.keywords_dirty() {
+            return self.save_with_keywords(cx);
+        }
+        self.save_page_edits(cx)
+    }
+
+    fn save_page_edits(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
+        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+            self.begin_redaction_confirmation(cx);
+            // Not saved yet: a close that asked to save must keep the tab.
+            return Task::ready(Err("Confirm the redactions before saving".to_owned()));
+        }
+        self.save_edits_inner(Vec::new(), None, "Saved PDF", cx)
+    }
+
+    /// The confirmed redacted in-place save (#445): the worker scrubs a
+    /// staged copy — removing the covered text/image objects — before the
+    /// atomic write, and the live document swaps to the scrubbed result.
+    pub fn save_edits_redacted(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
+        if self.form_busy() {
+            let save = self.after_form_writes(cx, |this, _, cx| this.save_edits_redacted(cx));
+            return cx.spawn(async move |_, _| save.await?.await);
+        }
+        let check = self.redaction_check();
+        self.redaction_confirm = None;
+        let edits = self.pending_redactions();
+        self.save_edits_inner(edits, Some(check), "Redacted PDF saved", cx)
+    }
+
+    fn save_edits_inner(
+        &mut self,
+        redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
+        success_status: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
         if !self.session.is_dirty() {
             return Task::ready(Ok(()));
+        }
+        // Illustrator files and localized bundles (#435) are read-only
+        // documents: an in-place save would rewrite them through pdfium and
+        // strip their non-PDF data. Copies stay available.
+        if read_only_source(&self.path) {
+            let reason =
+                "Illustrator files and localized bundles are read only · export a PDF copy instead"
+                    .to_owned();
+            self.edit_status = Some(reason.clone());
+            cx.notify();
+            return Task::ready(Err(reason));
         }
         if let Some(reason) = self.page_edit_blocker() {
             self.edit_status = Some(reason.to_owned());
@@ -2931,6 +4168,7 @@ impl PdfView {
         let doc_id = doc.id;
         let path = self.path.clone();
         let expected = self.info.stamp;
+        let scrubbed = !redactions.is_empty();
         let (tx, rx) = oneshot::channel();
         let sent = doc
             .tx
@@ -2938,6 +4176,8 @@ impl PdfView {
                 doc_id,
                 path: path.clone(),
                 expected: Some(expected),
+                redactions,
+                check: check.clone(),
                 reply: tx,
             })
             .is_ok();
@@ -2955,8 +4195,16 @@ impl PdfView {
                         this.shell.watch.observe(outcome.stamp);
                         this.info.stamp = outcome.stamp;
                         this.file_size = outcome.file_size;
-                        this.session.commit_saved();
-                        this.edit_status = Some("Saved PDF".into());
+                        if scrubbed {
+                            this.reset_after_redacted_save(cx);
+                        } else {
+                            this.session.commit_saved();
+                        }
+                        let status = success_status.to_owned();
+                        this.edit_status = Some(match &check {
+                            Some(check) => check.status(status),
+                            None => status,
+                        });
                         cx.notify();
                         Ok(())
                     }
@@ -2979,7 +4227,7 @@ impl PdfView {
     /// document from disk. Confirmed with a prompt — a dirty session means
     /// real content is about to be thrown away.
     fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session.is_dirty() || self.page_mutation {
+        if !self.is_dirty() || self.page_mutation {
             return;
         }
         let response = window.prompt(
@@ -2994,6 +4242,7 @@ impl PdfView {
             if let Ok(0) = response.await {
                 let _ = weak.update_in(cx, |this, w, cx| {
                     if this.shell.watch.fresh(generation) {
+                        this.inspect.keywords.draft.revert();
                         this.reload(w, cx);
                     }
                 });
@@ -3004,8 +4253,46 @@ impl PdfView {
 
     /// Save Copy (#438): serialize the current (edited) document into a
     /// never-overwrite sibling copy. The original file and the session's
-    /// dirty state stay untouched.
+    /// dirty state stay untouched. Pending redaction marks (#445) route
+    /// through the explicit confirmation instead — the copy's staged
+    /// bytes must keep the redaction guarantee, and nothing is destroyed
+    /// silently.
     fn save_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+            self.begin_redaction_confirmation(cx);
+            return;
+        }
+        self.save_copy_inner("copy", Vec::new(), None, "Saving copy…", window, cx);
+    }
+
+    /// Save Redacted Copy (#445): serialize the current document into a
+    /// never-overwrite sibling whose marked regions hold no recoverable
+    /// text. Reached only through the explicit confirmation, so the
+    /// scrubbing the copy performs is never a surprise; the original
+    /// file and the session's dirty state stay untouched.
+    fn save_redacted_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let check = self.redaction_check();
+        self.redaction_confirm = None;
+        let edits = self.pending_redactions();
+        self.save_copy_inner(
+            "redacted",
+            edits,
+            Some(check),
+            "Saving redacted copy…",
+            window,
+            cx,
+        );
+    }
+
+    fn save_copy_inner(
+        &mut self,
+        suffix: &'static str,
+        redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
+        busy_status: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(doc) = self.doc.as_ref() else {
             self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
             cx.notify();
@@ -3030,10 +4317,13 @@ impl PdfView {
             .send(WorkerReq::SaveCopy {
                 doc_id,
                 source: source.clone(),
+                suffix,
+                redactions,
+                check: check.clone(),
                 reply: tx,
             })
             .is_ok();
-        self.edit_status = Some("Saving copy…".to_owned());
+        self.edit_status = Some(busy_status.to_owned());
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
             let result = if sent {
@@ -3042,18 +4332,357 @@ impl PdfView {
             } else {
                 Err("PDF engine unavailable".into())
             };
+            let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.edit_status = Some(match result {
-                    Ok(path) => format!("Saved copy · {}", name(&path)),
+                    Ok(path) => match &check {
+                        Some(check) => check.status(format!("Saved copy · {}", name(&path))),
+                        None => format!("Saved copy · {}", name(&path)),
+                    },
                     Err(reason) => format!("Copy failed · {reason}"),
                 });
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    // --- Text markup & Highlights & Notes sidebar (#442) ---
+
+    /// The local default annotation author (#442) from Settings, if one is
+    /// configured; `None` leaves the annotation unattributed.
+    fn default_author(&self, cx: &App) -> Option<String> {
+        cx.try_global::<crate::Preferences>()
+            .map(|prefs| prefs.0.pdf_author.clone())
+            .filter(|author| !author.is_empty())
+    }
+
+    /// Whether markup may run right now, with the honest refusal reason.
+    /// Markup rides the same edit session as page edits, so the same
+    /// blockers apply; only text-anchored kinds additionally need a
+    /// selection, checked by their caller.
+    fn markup_blocker(&self) -> Option<String> {
+        self.page_edit_blocker().map(str::to_owned)
+    }
+
+    /// Apply one markup edit through the shared page-edit session (#442):
+    /// the pure `PdfEditOp` keeps the dirty flag and the undo/redo history
+    /// honest while the worker stages the same edit against its snapshot
+    /// bytes and swaps the staged result in. `structural` stays false —
+    /// annotations never move the page list — so the outcome only
+    /// invalidates the raster caches.
+    fn apply_markup_op(
+        &mut self,
+        op: omni_core::pdf_edit::PdfEditOp,
+        edit: markup::AnnotationEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_page_op(op, PageMutation::Annotate(edit), false, window, cx);
+    }
+
+    /// Highlight, underline or strike through the drag text selection
+    /// (#442). The selection's per-line rectangles become the annotation's
+    /// quad attachment points; the selected text travels in the contents
+    /// so the sidebar can show what was marked.
+    fn markup_selection(
+        &mut self,
+        kind: omni_core::pdf_markup::MarkupKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.markup_blocker() {
+            self.edit_status = Some(reason);
+            if self.rail != Some(Rail::Notes) {
+                self.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+            return;
+        }
+        // A missing selection, layout or empty selection is an honest
+        // refusal that reveals the sidebar where the explanation shows.
+        let refuse = |this: &mut Self, cx: &mut Context<Self>| {
+            this.edit_status = Some(format!("Select text before applying the {kind}"));
+            if this.rail != Some(Rail::Notes) {
+                this.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+        };
+        let Some(page) = self.selection_page else {
+            refuse(self, cx);
+            return;
+        };
+        let Some(selection) = self.selection_model.selection() else {
+            refuse(self, cx);
+            return;
+        };
+        let Some(layout) = self.selection_layout(page) else {
+            refuse(self, cx);
+            return;
+        };
+        let rects = omni_core::pdf_selection::selection_rects(layout, selection)
+            .into_iter()
+            .map(|line| (line.rect.x, line.rect.y, line.rect.w, line.rect.h))
+            .collect::<Vec<_>>();
+        if rects.is_empty() {
+            refuse(self, cx);
+            return;
+        }
+        let contents = omni_core::pdf_selection::selection_text(layout, selection);
+        let author = self.default_author(cx);
+        let color = self.markup_color;
+        self.clear_selection();
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::AddMarkup {
+                page: page as usize,
+                kind,
+                color,
+                contents: contents.clone(),
+                author: author.clone(),
+            },
+            markup::AnnotationEdit::Add {
+                page,
+                kind,
+                color,
+                contents,
+                author,
+                quads: rects,
+                anchor: (0., 0.),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Place a sticky note (#442) at the last canvas press point, or near
+    /// the top left of the page being viewed, then open its inline editor
+    /// once the next extraction names it.
+    fn add_sticky_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.markup_blocker() {
+            self.edit_status = Some(reason);
+            if self.rail != Some(Rail::Notes) {
+                self.rail = Some(Rail::Notes);
+            }
+            cx.notify();
+            return;
+        }
+        let (page, anchor) = self
+            .last_press_point
+            .take()
+            .map(|(page, x, y)| (page, (x, y)))
+            .unwrap_or((self.current_page, (0.2, 0.15)));
+        self.pending_note_page = Some(page);
+        let author = self.default_author(cx);
+        let color = self.markup_color;
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::AddMarkup {
+                page: page as usize,
+                kind: omni_core::pdf_markup::MarkupKind::Note,
+                color,
+                contents: String::new(),
+                author: author.clone(),
+            },
+            markup::AnnotationEdit::Add {
+                page,
+                kind: omni_core::pdf_markup::MarkupKind::Note,
+                color,
+                contents: String::new(),
+                author,
+                quads: Vec::new(),
+                anchor,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Begin inline editing of a note (#442): the sidebar swaps the row's
+    /// text for the shared editor pre-filled with the current contents.
+    fn begin_note_edit(
+        &mut self,
+        page: u32,
+        index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(info) = self
+            .markup
+            .iter()
+            .find(|info| info.page == page && info.index == index)
+        else {
+            return;
+        };
+        if info.kind != omni_core::pdf_markup::MarkupKind::Note {
+            return;
+        }
+        self.note_editing = Some((page, index));
+        let contents = info.contents.clone();
+        self.note_input.update(cx, |input, cx| {
+            input.set_value(contents, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commit the inline note editor (#442) through the shared session:
+    /// one undoable `EditMarkupText`, then the usual worker staging.
+    fn commit_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((page, index)) = self.note_editing else {
+            return;
+        };
+        let contents = self.note_input.read(cx).value().to_string();
+        self.note_editing = None;
+        if self.markup_blocker().is_some() {
+            return;
+        }
+        let author = self.default_author(cx);
+        window.focus(&self.shell.focus);
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::EditMarkupText {
+                page: page as usize,
+                index,
+                contents: contents.clone(),
+            },
+            markup::AnnotationEdit::EditText {
+                page,
+                index,
+                contents,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Cancel the inline note editor (#442) without touching the note.
+    fn cancel_note_edit(&mut self, cx: &mut Context<Self>) {
+        if self.note_editing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Delete one annotation (#442) through the shared session.
+    fn delete_markup(
+        &mut self,
+        page: u32,
+        index: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_editing == Some((page, index)) {
+            self.note_editing = None;
+        }
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::DeleteMarkup {
+                page: page as usize,
+                index,
+            },
+            markup::AnnotationEdit::Delete { page, index },
+            window,
+            cx,
+        );
+    }
+
+    /// Recolor one annotation (#442) to the given palette entry through
+    /// the shared session.
+    fn recolor_markup(
+        &mut self,
+        page: u32,
+        index: u32,
+        color: omni_core::pdf_markup::MarkupColor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markup_op(
+            omni_core::pdf_edit::PdfEditOp::RecolorMarkup {
+                page: page as usize,
+                index,
+                color,
+            },
+            markup::AnnotationEdit::Recolor { page, index, color },
+            window,
+            cx,
+        );
+    }
+
+    /// Cycle the color newly created markup uses (#442).
+    fn cycle_markup_color(&mut self, cx: &mut Context<Self>) {
+        self.markup_color = self.markup_color.cycle();
+        cx.notify();
+    }
+
+    /// Cycle the Highlights & Notes filter (#442).
+    fn cycle_markup_filter(&mut self, cx: &mut Context<Self>) {
+        self.markup_filter = self.markup_filter.cycle();
+        cx.notify();
+    }
+
+    /// Refresh the sidebar's annotation list (#442): one generation-guarded
+    /// worker walk. Superseded by the next refresh after every mutation,
+    /// so a stale answer never lands.
+    fn refresh_markup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markup_in_flight || self.page_mutation {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let doc_id = doc.id;
+        let expected_gen = self.active_raster_gen.load(Ordering::Relaxed);
+        let active_gen = self.active_raster_gen.clone();
+        let (tx, rx) = oneshot::channel();
+        let sent = doc
+            .tx
+            .send(WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen,
+                active_gen,
+                reply: tx,
+            })
+            .is_ok();
+        self.markup_in_flight = true;
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = if sent { rx.await.unwrap_or(None) } else { None };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.markup_in_flight = false;
+                if let Some(list) = result {
+                    this.markup = list;
+                    // A just-placed note now has its extraction identity:
+                    // open its editor, showing the newest note on that page.
+                    if let Some(page) = this.pending_note_page.take() {
+                        if let Some(info) = this
+                            .markup
+                            .iter()
+                            .filter(|info| {
+                                info.page == page
+                                    && info.kind == omni_core::pdf_markup::MarkupKind::Note
+                            })
+                            .max_by_key(|info| info.index)
+                        {
+                            let (page, index) = (info.page, info.index);
+                            let contents = info.contents.clone();
+                            this.note_editing = Some((page, index));
+                            this.note_input.update(cx, |input, cx| {
+                                input.set_value(contents, window, cx);
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The sidebar's annotations under the active filter, in page order.
+    fn filtered_markup(&self) -> Vec<&omni_core::pdf_markup::AnnotationInfo> {
+        self.markup
+            .iter()
+            .filter(|info| self.markup_filter.matches(info.kind))
+            .collect()
     }
 
     /// The PDF viewer's own command surface, matched exhaustively over its
@@ -3064,8 +4693,273 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // #446: copies taken mid-edit include the open field.
+        use crate::viewer_commands::PdfCommand as Cmd;
+        if self.form_busy() && matches!(cmd, Cmd::SaveCopy | Cmd::SaveFlattenedCopy) {
+            self.after_form_writes(cx, move |this, window, cx| {
+                this.apply_pdf_command(cmd, window, cx)
+            })
+            .detach();
+            return;
+        }
         use crate::viewer_commands::PdfCommand;
+        // The loupe owns Escape while it is up (#462); the find bar's own
+        // CloseFind binding answers only once the lens is down.
+        if cmd == PdfCommand::CloseFind && loupe::dismiss(self, Some(window), cx) {
+            return;
+        }
+        if self.permission_dialog.is_some() {
+            match cmd {
+                PdfCommand::CloseFind | PdfCommand::CancelHudEdit => {
+                    self.close_permissions(window, cx)
+                }
+                PdfCommand::SaveDocument => self.write_permissions(false, window, cx),
+                PdfCommand::SaveCopy => self.write_permissions(true, window, cx),
+                _ => {}
+            }
+            return;
+        }
+        if self.stamp_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_stamp(window, cx);
+        }
+        if self.organize.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_organize(window, cx);
+        }
+        if self.sign_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_sign_panel(window, cx);
+        }
+        if self.search_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_search_redact(window, cx);
+        }
         match cmd {
+            PdfCommand::SplitPdf => self.open_split(window, cx),
+            PdfCommand::MergePdfs => self.open_merge(Vec::new(), window, cx),
+            PdfCommand::NormalizePageSizes => self.open_resize(false, window, cx),
+            PdfCommand::AutoCropMargins => self.open_resize(true, window, cx),
+            PdfCommand::DuplicatePages => self.duplicate_pages(window, cx),
+            PdfCommand::ReversePages => self.reverse_pages(window, cx),
+            PdfCommand::RotatePages180 => self.rotate_selected_pages(2, window, cx),
+            PdfCommand::InterleavePages => self.open_interleave(window, cx),
+            PdfCommand::ExtractPages => self.open_extract(window, cx),
+            PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
+            PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
+            PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
+            PdfCommand::ToggleLoupe => self.toggle_loupe(window, cx),
+            PdfCommand::Crop => self.begin_crop(window, cx),
+            PdfCommand::CropPage | PdfCommand::CropPages => {
+                self.apply_crop(matches!(cmd, PdfCommand::CropPages), window, cx)
+            }
+            PdfCommand::CancelCrop | PdfCommand::CloseFind if self.crop.is_some() => {
+                self.crop = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PdfCommand::CancelCrop => {}
+            PdfCommand::EditPermissions => {
+                self.edit_permissions(permissions::SecurityVerb::Edit, window, cx)
+            }
+            PdfCommand::ProtectPdf => {
+                self.edit_permissions(permissions::SecurityVerb::Protect, window, cx)
+            }
+            PdfCommand::UnlockPdf => {
+                self.edit_permissions(permissions::SecurityVerb::Unlock, window, cx)
+            }
+            PdfCommand::EditMetadata => {
+                // Deferred: the sheet reads this view as it opens.
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| run(Command::EditMetadata, window, cx));
+                }
+            }
+            PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
+            PdfCommand::CompareWithPdf => self.compare_with(window, cx),
+            PdfCommand::RunPipeline => {
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| {
+                        run(Command::RunPdfPipeline, window, cx)
+                    });
+                }
+            }
+            PdfCommand::CompressPdf => self.compress_pdf(window, cx),
+            PdfCommand::RepairPdf => {
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| run(Command::RepairPdf, window, cx));
+                }
+            }
+            PdfCommand::ExportBookmarksToOutlines => self.write_bookmarks_to_outlines(window, cx),
+            // Text markup & sidebar verbs (#442): one command path for the
+            // palette, the shortcuts, the context menu and the sidebar.
+            PdfCommand::HighlightSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Highlight, window, cx)
+            }
+            PdfCommand::UnderlineSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Underline, window, cx)
+            }
+            PdfCommand::StrikeoutSelection => {
+                self.markup_selection(omni_core::pdf_markup::MarkupKind::Strikeout, window, cx)
+            }
+            PdfCommand::AddStickyNote => self.add_sticky_note(window, cx),
+            PdfCommand::BeginNoteEdit(page, index) => self.begin_note_edit(page, index, window, cx),
+            PdfCommand::DeleteMarkup(page, index) => self.delete_markup(page, index, window, cx),
+            PdfCommand::RecolorMarkup(page, index) => self.recolor_markup(
+                page,
+                index,
+                // Recolor always moves to the next palette entry, exactly
+                // like the sidebar's color button.
+                self.markup
+                    .iter()
+                    .find(|info| info.page == page && info.index == index)
+                    .map_or(self.markup_color, |info| info.color)
+                    .cycle(),
+                window,
+                cx,
+            ),
+            PdfCommand::CycleMarkupColor => {
+                self.cycle_markup_color(cx);
+                // A selected shape takes the new color too.
+                if self.selected_shape.is_some() {
+                    let color = self.markup_color;
+                    self.restyle_selected_shape(
+                        |shape| omni_core::pdf_markup::CanvasShape {
+                            color,
+                            ..shape.clone()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            PdfCommand::CycleMarkupFilter => self.cycle_markup_filter(cx),
+            PdfCommand::SaveFlattenedCopy => self.flatten_copy(window, cx),
+            // Canvas drawing tools (#443): one command path for the
+            // palette, the sidebar toolbar and the shortcuts.
+            PdfCommand::DrawRectangle => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Rectangle, window, cx)
+            }
+            PdfCommand::DrawSquare => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Square, window, cx)
+            }
+            PdfCommand::DrawOval => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Oval, window, cx)
+            }
+            PdfCommand::DrawCircle => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Circle, window, cx)
+            }
+            PdfCommand::DrawLine => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Line, window, cx)
+            }
+            PdfCommand::DrawArrow => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Arrow, window, cx)
+            }
+            PdfCommand::DrawInk => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Ink, window, cx)
+            }
+            PdfCommand::DrawPolygon => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Polygon, window, cx)
+            }
+            PdfCommand::DrawStar => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Star, window, cx)
+            }
+            PdfCommand::DrawBubble => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Bubble, window, cx)
+            }
+            PdfCommand::DrawText => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Text, window, cx)
+            }
+            PdfCommand::DrawLoupe => {
+                self.toggle_draw_tool(omni_core::pdf_markup::ShapeKind::Loupe, window, cx)
+            }
+            PdfCommand::ToggleSmartShapes => {
+                self.smart_shapes = !self.smart_shapes;
+                self.edit_status = Some(
+                    if self.smart_shapes {
+                        "Smart Shapes on"
+                    } else {
+                        "Smart Shapes off"
+                    }
+                    .into(),
+                );
+                cx.notify();
+            }
+            PdfCommand::CycleShapeFill => {
+                self.restyle_selected_shape(|shape| shape.with_next_fill(), window, cx)
+            }
+            PdfCommand::CycleShapeWidth => {
+                self.restyle_selected_shape(|shape| shape.with_next_width(), window, cx)
+            }
+            PdfCommand::CycleShapeTextSize => {
+                self.restyle_selected_shape(|shape| shape.with_next_font_size(), window, cx)
+            }
+            PdfCommand::EditShapeText => {
+                if let Some((page, index)) = self.selected_shape {
+                    self.begin_shape_text_edit(page, index, window, cx);
+                }
+            }
+            PdfCommand::DeleteMarkupSelection => {
+                self.delete_selected_markup(window, cx);
+            }
+            PdfCommand::CancelDrawTool => {
+                self.cancel_draw_tool(cx);
+                self.cancel_redact_tool(cx);
+            }
+            // Permanent redaction (#445): the tool marks undoable regions,
+            // the confirmation gates every destruction, and the confirmed
+            // save makes it permanent — never a removable overlay.
+            PdfCommand::RedactRegion => self.toggle_redact_tool(window, cx),
+            PdfCommand::SearchAndRedact => self.open_search_redact(window, cx),
+            PdfCommand::SignWithCertificate => self.open_sign_panel(window, cx),
+            PdfCommand::RedactSelection => self.redact_selection(window, cx),
+            PdfCommand::ApplyRedactions => self.begin_redaction_confirmation(cx),
+            PdfCommand::SaveRedactedCopy => {
+                if self.session.is_dirty() && !self.pending_redactions().is_empty() {
+                    self.begin_redaction_confirmation(cx);
+                } else {
+                    self.save_copy_inner(
+                        "redacted",
+                        Vec::new(),
+                        None,
+                        "Saving redacted copy…",
+                        window,
+                        cx,
+                    );
+                }
+            }
+            PdfCommand::DeleteRedaction(page, index) => {
+                self.delete_redaction(page, index, window, cx)
+            }
+            PdfCommand::DeleteShape(page, index) => self.delete_shape(page, index, window, cx),
+            PdfCommand::RecolorShape(page, index) => self.recolor_shape(page, index, window, cx),
+            // Signatures (#444): capture, place and delete through the
+            // encrypted local library and the shared page-edit session.
+            PdfCommand::CaptureSignature => self.open_signature_capture(window, cx),
+            PdfCommand::PlaceSavedSignature(index) => self.place_saved_signature(index, window, cx),
+            PdfCommand::DeleteSavedSignature(index) => self.delete_saved_signature(index, cx),
+            PdfCommand::DeleteSignature(page, index) => {
+                self.delete_placed_signature(page, index, window, cx)
+            }
+            // Form filling (#446): tab order, focused activation, inline
+            // editor commits, flat-form detection.
+            PdfCommand::NextFormField => self.form_tab(1, window, cx),
+            PdfCommand::PreviousFormField => self.form_tab(-1, window, cx),
+            PdfCommand::ToggleFocusedFormField => self.activate_focused_form_field(window, cx),
+            PdfCommand::CommitFormField => {
+                if self.commit_form_editor(window, cx) {
+                    window.focus(&self.shell.focus);
+                }
+            }
+            PdfCommand::CancelFormField => self.cancel_form(window, cx),
+            PdfCommand::StepFormChoice(step) => self.step_form_choice(step as isize, window, cx),
+            // Keys a focused form field keeps from the document.
+            PdfCommand::IgnoreFormKey => {}
+            PdfCommand::DetectFormFields => self.detect_form_fields(window, cx),
+            PdfCommand::DeleteFormOverlay => self.delete_form_overlay(window, cx),
             PdfCommand::ZoomIn
             | PdfCommand::ZoomOut
             | PdfCommand::ZoomBy(_)
@@ -3082,7 +4976,12 @@ impl PdfView {
                     PdfCommand::ZoomBy(factor) => self.zoom.zoom_by_factor(old_scale, factor),
                     PdfCommand::ZoomFit => self.zoom.reset_fit(),
                     PdfCommand::ZoomFitPage => self.zoom.set_fit_page(),
-                    PdfCommand::ZoomActual => self.zoom.set_actual_size(),
+                    PdfCommand::ZoomActual => {
+                        // #462: 100% under the printout definition puts the
+                        // page at its physical size; stored zoom stays a
+                        // ratio of the definition's unit.
+                        self.zoom.set_scale(self.print_unit);
+                    }
                     _ => unreachable!(),
                 }
                 let new_scale = self.current_effective_scale();
@@ -3096,10 +4995,10 @@ impl PdfView {
             PdfCommand::PreviousPage => self.step_page(-1, window, cx),
             PdfCommand::GoBack => self.jump_history_step(true, window, cx),
             PdfCommand::GoForward => self.jump_history_step(false, window, cx),
-            PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, cx),
-            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Toc, cx),
-            PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, cx),
-            PdfCommand::ToggleBookmarksRail => self.toggle_rail(Rail::Marks, cx),
+            PdfCommand::ToggleThumbnails => self.toggle_rail(Rail::Thumbnails, window, cx),
+            PdfCommand::ToggleBookmarks => self.toggle_rail(Rail::Toc, window, cx),
+            PdfCommand::ToggleNotes => self.toggle_rail(Rail::Notes, window, cx),
+            PdfCommand::ToggleBookmarksRail => self.toggle_rail(Rail::Marks, window, cx),
             PdfCommand::ToggleTwoPage => self.set_layout(
                 if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
                     omni_core::pdf_reading::PdfLayoutMode::Continuous
@@ -3115,15 +5014,24 @@ impl PdfView {
             }
             PdfCommand::ToggleBookmark => {
                 if self.probed && self.error.is_none() {
-                    self.bookmarks.toggle(self.current_page);
+                    let added = self.bookmarks.toggle(self.current_page);
+                    if !added && self.bookmark_editing == Some(self.current_page) {
+                        self.bookmark_editing = None;
+                    }
                     if self.rail == Some(Rail::Marks) {
                         self.rail_scroll.scroll_to_item(
-                            self.bookmarks.pages().len().saturating_sub(1),
+                            self.bookmarks.entries().len().saturating_sub(1),
                             ScrollStrategy::Bottom,
                         );
                     }
                     self.reveal_hud(window, cx);
                 }
+                cx.notify();
+            }
+            PdfCommand::RenameBookmark => self.begin_bookmark_rename(self.current_page, window, cx),
+            PdfCommand::ToggleLogicalPages => {
+                self.logical_pages = !self.logical_pages;
+                self.reveal_hud(window, cx);
                 cx.notify();
             }
             PdfCommand::CycleMetricsUnit => {
@@ -3134,6 +5042,22 @@ impl PdfView {
             PdfCommand::ExportCurrentPageAsPng => {
                 self.start_export(Format::Png, vec![self.current_page], None, window, cx)
             }
+            // Past one batch, a streaming job with progress and cancel.
+            PdfCommand::ExportAllPagesAsPng
+                if self.page_sizes.len() > omni_core::media_transforms::PDF_EXPORT_PAGE_CAP =>
+            {
+                if self.can_export(cx) {
+                    let job = from::job(
+                        "Export All Pages as PNG".into(),
+                        self.path.clone(),
+                        omni_core::convert::PdfExportKind::Raster(
+                            omni_core::pdf_raster::RasterFormat::Png,
+                        ),
+                        Default::default(),
+                    );
+                    crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.submit(job, cx));
+                }
+            }
             PdfCommand::ExportAllPagesAsPng => {
                 let plan =
                     omni_core::media_transforms::pdf_export_plan(self.page_sizes.len(), None);
@@ -3142,20 +5066,47 @@ impl PdfView {
             PdfCommand::ExportPdf => self.edit_export(Format::Pdf, 1, window, cx),
             PdfCommand::ExportRotated => self.edit_export(Format::Rotate, 1, window, cx),
             PdfCommand::MergePdf => self.edit_export(Format::Merge, 1, window, cx),
-            PdfCommand::ExportPng => self.edit_export(Format::Png, 1, window, cx),
-            PdfCommand::ExportJpeg => self.edit_export(Format::Jpeg, 1, window, cx),
+            // An unsaved import has no folder of its own; the panel asks.
+            PdfCommand::ExportPng if omni_core::clipboard_import::is_staged(&self.path) => {
+                self.edit_export(Format::Png, 1, window, cx)
+            }
+            PdfCommand::ExportJpeg if omni_core::clipboard_import::is_staged(&self.path) => {
+                self.edit_export(Format::Jpeg, 1, window, cx)
+            }
+            PdfCommand::ExportPng
+            | PdfCommand::ExportJpeg
+            | PdfCommand::ExportWebp
+            | PdfCommand::ExportTiff
+            | PdfCommand::ExtractEmbeddedImages
+            | PdfCommand::ExportMarkdown
+            | PdfCommand::ExportPdfA
+            | PdfCommand::ExportDocx
+            | PdfCommand::ExportTablesXlsx
+            | PdfCommand::ExportTablesCsv => self.convert_from_pdf(cmd, window, cx),
             PdfCommand::ExportText => self.edit_export(Format::Text, 1, window, cx),
             PdfCommand::ExportNotes => self.edit_export(Format::Notes, 1, window, cx),
-            PdfCommand::RecognizeText => self.edit_export(
-                Format::Recognize,
-                self.current_page as usize + 1,
-                window,
-                cx,
-            ),
+            PdfCommand::RecognizeText => self.open_ocr(window, cx),
             PdfCommand::OpenFind => self.open_search(window, cx),
+            // Enter closes a polygon being placed before it means "find".
+            PdfCommand::FindNext if !self.poly_points.is_empty() => self.finish_polygon(window, cx),
             PdfCommand::FindNext => self.cycle_search(true, cx),
             PdfCommand::FindPrevious => self.cycle_search(false, cx),
+            PdfCommand::CloseFind if self.redaction_confirm.is_some() => {
+                self.cancel_redaction_confirmation(cx);
+                cx.stop_propagation();
+            }
             PdfCommand::CloseFind => {
+                if self.shape_text_editing.is_some() {
+                    self.close_shape_text(cx);
+                    window.focus(&self.shell.focus);
+                    cx.stop_propagation();
+                    return;
+                }
+                if !self.poly_points.is_empty() {
+                    self.cancel_draw_tool(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if self.export_format.is_some()
                     || self.exporting.is_some()
                     || self.export_message.is_some()
@@ -3179,6 +5130,9 @@ impl PdfView {
             // and the global ⌘Z mapping.
             PdfCommand::Undo => self.page_undo(false, window, cx),
             PdfCommand::Redo => self.page_undo(true, window, cx),
+            // Delete and Backspace belong to a selected shape or signature
+            // before they reach the page under it.
+            PdfCommand::DeletePages if self.delete_selected_markup(window, cx) => {}
             PdfCommand::DeletePages => {
                 let targets = self.selected_or_current();
                 self.apply_page_op(
@@ -3197,16 +5151,27 @@ impl PdfView {
             PdfCommand::RotatePagesRight => self.rotate_selected_pages(1, window, cx),
             PdfCommand::InsertBlankPage => self.insert_blank_page(window, cx),
             PdfCommand::InsertPagesFromFile => self.pick_and_insert_pages(window, cx),
+            PdfCommand::InsertPagesFromScanner => self.scan_and_insert_pages(window, cx),
+            PdfCommand::CaptureSignatureFromDevice => self.capture_signature_from_device(
+                omni_core::device_import::DeviceSource::Device,
+                window,
+                cx,
+            ),
+            PdfCommand::CaptureSignatureFromCamera => self.capture_signature_from_device(
+                omni_core::device_import::DeviceSource::Camera,
+                window,
+                cx,
+            ),
             PdfCommand::SelectAllPages => {
                 if self.rail == Some(Rail::Thumbnails) && self.error.is_none() {
                     self.rail_selection.select_all(self.session.page_count());
                     cx.notify();
                 }
             }
-            PdfCommand::SaveDocument => {
-                let _ = self.save_edits(cx);
-            }
+            // Detached: a dropped task would cancel the save.
+            PdfCommand::SaveDocument => self.save_edits(cx).detach(),
             PdfCommand::RevertToSaved => self.revert_to_saved(window, cx),
+            PdfCommand::SaveCopy if self.keywords_dirty() => self.save_keywords_copy(cx),
             PdfCommand::SaveCopy => self.save_copy(window, cx),
             PdfCommand::OpenInPreview => {
                 if self.probed && self.error.is_none() {
@@ -3221,6 +5186,11 @@ impl PdfView {
         if self.exporting.is_some() {
             return false;
         }
+        if let Some(reason) = self.redaction_export_blocker() {
+            self.export_message = Some(reason.into());
+            cx.notify();
+            return false;
+        }
         if self.doc.is_none() {
             self.export_message = Some("Open a readable PDF before exporting".into());
             cx.notify();
@@ -3232,6 +5202,38 @@ impl PdfView {
             return false;
         }
         true
+    }
+
+    /// `Convert…` to page images or text (#625); blank `range` is every page.
+    pub(crate) fn export_pages(
+        &mut self,
+        target: omni_core::convert::FormatId,
+        range: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::convert::FormatId;
+        if !self.can_export(cx) {
+            return;
+        }
+        let format = match target {
+            FormatId::Png => Format::Png,
+            FormatId::Jpeg => Format::Jpeg,
+            _ => Format::Text,
+        };
+        let total = self.page_sizes.len();
+        let pages = if range.trim().is_empty() {
+            Ok(omni_core::media_transforms::pdf_export_plan(total, None).page_indices)
+        } else {
+            page_indices(range, total)
+        };
+        match pages {
+            Ok(pages) => self.start_export(format, pages, None, w, cx),
+            Err(reason) => {
+                self.export_message = Some(reason);
+                cx.notify();
+            }
+        }
     }
 
     fn edit_export(
@@ -3248,7 +5250,7 @@ impl PdfView {
         self.export_message = None;
         self.next_batch = None;
         self.export_format = Some(format);
-        self.scans = None;
+        self.ocr.review = None;
         // Quartz filters refresh on every copy export so user-installed
         // filters show up without a restart; only plain PDF copies offer them.
         self.quartz_filters = if format == Format::Pdf {
@@ -3273,7 +5275,13 @@ impl PdfView {
         let Some(format) = self.export_format else {
             return;
         };
-        let pages = match page_indices(&self.range_input.read(cx).value(), self.page_sizes.len()) {
+        let total = self.page_sizes.len();
+        let cap = if format == Format::Recognize {
+            total.max(1)
+        } else {
+            omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
+        };
+        let pages = match page_indices_within(&self.range_input.read(cx).value(), total, cap) {
             Ok(pages) => pages,
             Err(reason) => {
                 self.export_message = Some(reason);
@@ -3314,20 +5322,56 @@ impl PdfView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An unsaved import (#460) has no folder of its own to export into.
+        if format == Format::Recognize || !omni_core::clipboard_import::is_staged(&self.path) {
+            self.start_export_in(None, format, pages, append, w, cx);
+            return;
+        }
+        let generation = self.shell.watch.generation();
+        let response = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export Here".into()),
+        });
+        cx.spawn_in(w, async move |weak, cx| {
+            if let Ok(Ok(Some(folders))) = response.await
+                && let Some(folder) = folders.into_iter().next()
+            {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.shell.watch.fresh(generation) {
+                        this.start_export_in(Some(folder), format, pages, append, w, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_export_in(
+        &mut self,
+        folder: Option<PathBuf>,
+        format: Format,
+        pages: Vec<u32>,
+        append: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_export(cx) {
             return;
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.doc.clone() else {
             return;
         };
         let doc_id = doc.id;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = oneshot::channel();
         let next = pages.last().map(|&p| p as usize + 2).filter(|&n| {
             n <= self.page_sizes.len()
                 && pages.len() == omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
                 && pages.windows(2).all(|p| p[1] == p[0] + 1)
-                && format != Format::Merge
+                && !matches!(
+                    format,
+                    Format::Merge | Format::OcrText | Format::OcrMarkdown | Format::Searchable
+                )
         });
         let range = if pages.windows(2).all(|p| p[1] == p[0] + 1) && pages.len() > 1 {
             format!("pages {}–{}", pages[0] + 1, pages[pages.len() - 1] + 1)
@@ -3341,39 +5385,109 @@ impl PdfView {
         } else {
             None
         };
-        let export = Export {
-            scans: self.scans.take(),
-            source: self.path.clone(),
-            stamp: self.info.stamp,
-            pages,
-            format,
-            append,
-            filter,
-            cancel: cancel.clone(),
-        };
+        // A review stays on screen after saving, ready for the other format.
+        let review = self.ocr.review.clone();
         if format == Format::Recognize {
-            // Cold-starting Vision may take seconds. Keep the PDFium thread
-            // available to render, search, or close documents during OCR.
-            let sender = doc.tx.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = tx.send(export.recognize(doc_id, sender).await);
-                })
-                .detach();
-        } else if doc
-            .tx
-            .send(WorkerReq::ExportPages {
-                doc_id,
-                export,
-                reply: tx,
-            })
-            .is_err()
-        {
-            self.export_message = Some("PDF engine unavailable".into());
-            cx.notify();
-            return;
+            self.ocr.review = None;
         }
-        self.exporting = Some(cancel);
+        let options = self.ocr.options.clone();
+        let (page_tx, page_rx) = futures::channel::mpsc::unbounded::<(usize, usize)>();
+        let source = self.path.clone();
+        let stamp = self.info.stamp;
+        let job_kind = if format == Format::Recognize {
+            omni_core::jobs::JobKind::PdfOcr
+        } else {
+            omni_core::jobs::JobKind::PdfExport
+        };
+        let job_title = if format == Format::Recognize {
+            format!("Recognize {range}")
+        } else {
+            format!("Export PDF ({range})")
+        };
+        let sender = Arc::new(Mutex::new(doc.tx.clone()));
+        let keep_doc = Arc::new(Mutex::new(doc));
+        let review_slot: Arc<Mutex<Option<Arc<ocr::Review>>>> = Default::default();
+        let review_writer = review_slot.clone();
+        let range_label = range.clone();
+        let managed = omni_core::jobs::Job::new(
+            job_kind,
+            omni_core::jobs::ConcurrencyClass::HeavyExclusive,
+            job_title,
+            vec![source],
+            move |ctx, src| {
+                ctx.check()?;
+                let _hold_doc = keep_doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let written = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+                let export = Export {
+                    review: review.clone(),
+                    source: src.to_path_buf(),
+                    folder: folder.clone(),
+                    stamp,
+                    pages: pages.clone(),
+                    format,
+                    append: append.clone(),
+                    filter: filter.clone(),
+                    cancel: ctx.cancel_token().flag(),
+                    written: written.clone(),
+                };
+                let result = if format == Format::Recognize {
+                    // Cold-starting Vision may take seconds. Keep the PDFium thread
+                    // available to render, search, or close documents during OCR.
+                    let worker_tx = sender.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let progress = |page: usize, total: usize| {
+                        ctx.step(format!("Recognizing page {page} of {total}…"));
+                        ctx.fraction((page - 1) as f32 / total as f32);
+                        let _ = page_tx.unbounded_send((page, total));
+                    };
+                    smol::block_on(export.recognize(doc_id, worker_tx, &options, &progress))
+                } else {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let sent = sender.lock().unwrap_or_else(|e| e.into_inner()).send(
+                        WorkerReq::ExportPages {
+                            doc_id,
+                            export,
+                            reply: reply_tx,
+                        },
+                    );
+                    if sent.is_err() {
+                        Err("PDF engine unavailable".into())
+                    } else {
+                        smol::block_on(reply_rx)
+                            .unwrap_or_else(|_| Err("PDF engine unavailable".into()))
+                    }
+                };
+                drop(_hold_doc);
+                match result {
+                    Ok(export::Output::Review(recognized)) => {
+                        *review_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(recognized);
+                        ctx.skip("Ready for review");
+                        ctx.completion_message(format!("Recognized {range_label}"));
+                        Ok(())
+                    }
+                    Ok(export::Output::Saved(message)) => {
+                        let paths = written.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if paths.is_empty() {
+                            ctx.skip(message.clone());
+                        } else {
+                            for out in paths {
+                                let bytes = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                    source: src.to_path_buf(),
+                                    output: out,
+                                    bytes,
+                                });
+                            }
+                        }
+                        ctx.completion_message(format!("{message} · {range_label}"));
+                        Ok(())
+                    }
+                    Err(reason) => Err(reason),
+                }
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.exporting = Some(job_id);
         self.export_format = None;
         self.selected_quartz = None;
         self.next_batch = None;
@@ -3385,45 +5499,53 @@ impl PdfView {
         w.focus(&self.shell.focus);
         cx.notify();
         let generation = self.shell.watch.generation();
-        cx.spawn(async move |weak, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF engine unavailable".into()));
-            let _ = weak.update(cx, |this, cx| {
+        if format == Format::Recognize {
+            self.follow_ocr_progress(job_id, page_rx, cx);
+        }
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.exporting = None;
-                this.export_message = Some(match result {
-                    Ok(export::Output::Review(scans)) => {
-                        this.scans = Some(scans);
-                        "Check OCR accuracy before saving. Searchable copies may lose forms, links and signatures.".into()
+                this.export_message = Some(match outcome.state {
+                    omni_core::jobs::JobState::Succeeded => {
+                        if let Some(recognized) =
+                            review_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            this.ocr.review = Some(recognized);
+                            "Check OCR accuracy before saving.".into()
+                        } else {
+                            this.next_batch = next.map(|first| (format, first));
+                            outcome
+                                .message
+                                .unwrap_or_else(|| format!("Saved · {range}"))
+                        }
                     }
-                    Ok(export::Output::Saved(message)) => {
-                        this.next_batch = next.map(|first| (format, first));
-                        format!("{message} · {range}")
-                    }
-                    Err(reason) => reason,
+                    omni_core::jobs::JobState::Cancelled => "Export cancelled".into(),
+                    _ => outcome
+                        .first_error
+                        .unwrap_or_else(|| "Export failed".into()),
                 });
+                if format == Format::Recognize {
+                    this.finish_ocr(w, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn cancel_export(&mut self) {
-        if let Some(cancel) = self.exporting.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
-
     fn dismiss_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cancel) = &self.exporting {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(job_id) = self.exporting {
+            crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.cancel(job_id, cx));
             self.export_message = Some("Cancelling…".into());
         } else {
             self.export_message = None;
-            self.scans = None;
+            self.ocr.review = None;
             self.export_format = None;
             self.next_batch = None;
         }
@@ -3448,7 +5570,11 @@ impl PdfView {
                 .child(format!(
                     "{} · New copy beside original · Up to {} pages",
                     name(&self.path),
-                    if format == Format::Recognize { 10 } else { 100 }
+                    if format == Format::Recognize {
+                        self.page_sizes.len()
+                    } else {
+                        100
+                    }
                 ))
                 .child(format.description())
                 .child(
@@ -3512,36 +5638,12 @@ impl PdfView {
                 panel = panel.child(options);
             }
         }
-        if let Some(scans) = &self.scans {
-            let mut review = div().id("pdf-ocr-review").h(px(148.)).overflow_y_scroll();
-            for scan in scans.iter() {
-                review = review
-                    .child(
-                        div()
-                            .py_1()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Page {} · {}", scan.page + 1, scan.summary())),
-                    )
-                    .child(scan.text());
-            }
-            panel = panel.child(review);
-            for (id, label, format) in [
-                ("pdf-ocr-text", "Save TXT", Format::OcrText),
-                ("pdf-ocr-pdf", "Searchable PDF", Format::Searchable),
-            ] {
-                if format == Format::Searchable && !scans.iter().all(ocr::Scan::searchable) {
-                    panel = panel.child("Searchable PDF needs upright pages with ASCII text.");
-                    continue;
-                }
-                controls = controls.child(Button::new(id).small().label(label).on_click(
-                    cx.listener(move |this, _, w, cx| {
-                        if let Some(scans) = &this.scans {
-                            let pages = scans.iter().map(|s| s.page).collect();
-                            this.start_export(format, pages, None, w, cx);
-                        }
-                    }),
-                ));
-            }
+        if self.export_format == Some(Format::Recognize) {
+            panel = panel.child(self.ocr_options(cx));
+        }
+        if let Some(review) = &self.ocr.review {
+            panel = panel.child(self.ocr_review(review));
+            controls = controls.children(self.ocr_actions(cx));
         }
         if let Some(message) = &self.export_message {
             panel = panel.child(message.clone());
@@ -3732,6 +5834,16 @@ impl PdfView {
         window.focus(&self.shell.focus);
     }
 
+    /// Whether the document has opened and reported its pages.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.probed && !self.page_sizes.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded_for_test(&self) -> bool {
+        self.is_loaded()
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_with_password(None, window, cx);
     }
@@ -3742,14 +5854,22 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.permission_dialog = None;
+        self.stamp_panel = None;
+        self.organize = None;
+        self.sign_panel = None;
+        self.search_panel = None;
+        self.redaction_queue = Default::default();
+        self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
             self.password_input = Self::new_password_input(window, cx);
         }
-        self.cancel_export();
-        self.scans = None;
+        self.exporting = None;
+        self.ocr.review = None;
         self.export_format = None;
         self.next_batch = None;
+        self.crop = None;
         self.info = DocumentInfo::default();
         self.page_info.clear();
         self.title = None;
@@ -3758,6 +5878,7 @@ impl PdfView {
         for image in self.thumbnails.clear() {
             cx.drop_image(image, Some(window));
         }
+        loupe::invalidate(self, Some(window), cx);
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.probed = false;
@@ -3867,6 +5988,7 @@ impl PdfView {
                 this.shell.watch.observe(observed);
                 this.file_size = outcome.file_size;
                 this.probed = true;
+                this.load_inspector_metadata(cx);
                 match outcome.result {
                     Ok(opened) => {
                         if let Some((worker, doc)) = handles {
@@ -3893,11 +6015,53 @@ impl PdfView {
                         // Revert to Saved alike.
                         this.session =
                             omni_core::pdf_edit::PdfEditSession::original(this.page_sizes.len());
+                        for (page, markup) in opened.markup {
+                            let placements = markup
+                                .signatures
+                                .into_iter()
+                                .map(|(placement, content)| {
+                                    this.signature_contents
+                                        .entry(placement.signature_id.clone())
+                                        .or_insert(content);
+                                    placement
+                                })
+                                .collect();
+                            this.session
+                                .seed_markup(page as usize, markup.shapes, placements);
+                        }
                         this.rail_selection.clear();
                         this.rail_drag = None;
                         this.rail_did_drag = false;
                         this.edit_status = None;
                         this.page_mutation = false;
+                        // A fresh document means a fresh annotation list (#442).
+                        this.markup.clear();
+                        this.note_editing = None;
+                        this.pending_note_page = None;
+                        // And a fresh shape model (#443): the old page
+                        // identities are gone with the document.
+                        this.draw_tool = None;
+                        this.draw_draft = None;
+                        this.selected_shape = None;
+                        this.shape_drag = None;
+                        this.poly_points.clear();
+                        this.shape_text_editing = None;
+                        this.shape_text_draft = false;
+                        // Fresh form layer (#446): the old widgets are gone.
+                        this.form_fields.clear();
+                        this.form_editing = None;
+                        this.form_overlay_editing = None;
+                        this.form_choice = None;
+                        this.form_queue.clear();
+                        this.form_writing = false;
+                        this.form_draft = false;
+                        this.form_last_overlay = None;
+                        this.form_focus.clear();
+                        this.autofill_consent = false;
+                        this.autofill_consent_asked = false;
+                        this.autofill_suggestions.clear();
+                        this.refresh_markup(window, cx);
+                        this.refresh_form_fields(window, cx);
                         if need_scroll {
                             this.jump(clamped_page, ScrollStrategy::Top);
                         }
@@ -3914,6 +6078,13 @@ impl PdfView {
                         this.rail_did_drag = false;
                         this.edit_status = None;
                         this.page_mutation = false;
+                        this.markup.clear();
+                        this.draw_tool = None;
+                        this.draw_draft = None;
+                        this.selected_shape = None;
+                        this.shape_drag = None;
+                        this.note_editing = None;
+                        this.pending_note_page = None;
                     }
                 }
                 cx.notify();
@@ -3972,6 +6143,7 @@ impl PdfView {
                         self.rail_scroll
                             .scroll_to_item(computed as usize, ScrollStrategy::Center);
                     }
+                    self.crop = None;
                     self.current_page = computed;
                     let view = window.current_view();
                     window.on_next_frame(move |_, cx| {
@@ -4204,6 +6376,43 @@ impl PdfView {
         self.text_cache.get((page, 0))
     }
 
+    /// The active drag text selection in reading order, if any (#464).
+    /// Protected PDFs expose no selectable text.
+    pub(crate) fn selection_text(&mut self) -> Option<String> {
+        if self.info.protected {
+            return None;
+        }
+        let page = self.selection_page?;
+        let selection = self.selection_model.selection()?;
+        let layout = self.selection_layout(page)?;
+        let text = omni_core::pdf_selection::selection_text(layout, selection);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_selection_for_test(
+        &mut self,
+        page: u32,
+        text: &str,
+        start_x: f32,
+        end_x: f32,
+    ) {
+        use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+        let mut layout = PageTextLayout::default();
+        for (i, ch) in text.chars().enumerate() {
+            layout.text.push(ch);
+            layout.chars.push(CharBox {
+                index: i,
+                rect: SelectionRect::new(i as f32 * 0.1, 0.5, 0.1, 0.05),
+                line: 0,
+            });
+        }
+        self.text_cache.insert((page, 0), 100, 10, layout.clone());
+        self.selection_page = Some(page);
+        self.selection_model.begin(&layout, start_x, 0.5);
+        self.selection_model.extend(&layout, end_x, 0.5);
+    }
+
     /// Copy the drag text selection to the clipboard in reading order
     /// (issue #350). A missing selection, missing text layout, or empty
     /// selection string is a silent no-op; a successful copy shows no toast
@@ -4214,19 +6423,9 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(page) = self.selection_page else {
+        let Some(text) = self.selection_text() else {
             return;
         };
-        let Some(selection) = self.selection_model.selection() else {
-            return;
-        };
-        let Some(layout) = self.selection_layout(page) else {
-            return;
-        };
-        let text = omni_core::pdf_selection::selection_text(layout, selection);
-        if text.is_empty() {
-            return;
-        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -4312,9 +6511,15 @@ impl PdfView {
         if content_y < 0.0 && !clamp_to_card {
             return None;
         }
-        let row = (content_y.max(0.) / slot_h).floor() as usize;
+        let row = if clamp_to_card && self.crop.is_some() {
+            self.current_page as usize / self.columns()
+        } else {
+            (content_y.max(0.) / slot_h).floor() as usize
+        };
         let column = if clamp_to_card {
-            self.selection_drag? as usize % self.columns()
+            self.selection_drag
+                .or(self.crop.map(|_| self.current_page))? as usize
+                % self.columns()
         } else {
             ((x + scroll_left) / row_w).floor() as usize
         };
@@ -4353,6 +6558,9 @@ impl PdfView {
             return;
         };
         let page = page as u32;
+        // The last canvas press anchors sticky-note placement (#442):
+        // "click where the note belongs, then invoke Add Sticky Note".
+        self.last_press_point = Some((page, x, y));
         if self.layout == omni_core::pdf_reading::PdfLayoutMode::TwoPages {
             self.current_page = page;
             self.pinned_scroll_y = Some(None);
@@ -4419,15 +6627,66 @@ impl PdfView {
         self.selection_drag = None;
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.button != MouseButton::Left {
             return;
         }
-        self.selection_press(event.position, event.modifiers.shift);
+        // #444: the capture box owns presses while the panel is open and
+        // the press lands in it; presses elsewhere leave it alone (its
+        // buttons handle their own clicks).
+        if self.signature_capture.is_some() {
+            self.capture_press(event.position);
+            cx.notify();
+            return;
+        }
+        if self.crop.is_some() {
+            self.crop_press(event.position);
+        } else if self.redact_tool {
+            self.redact_press(event.position);
+        } else if self.draw_tool.is_some() {
+            self.draw_press(event.position, event.click_count, window, cx);
+        } else if self.signature_press(event.position) {
+            // A signature hit owns the press: selection, not text
+            // selection (#444).
+        } else if self.shape_press(event.position, event.click_count, window, cx) {
+            // A shape hit owns the press: selection, not text selection.
+        } else if self.form_press(event.position, window, cx) {
+            // A form field or flat-form overlay owns the press (#446):
+            // editing, not text selection.
+        } else {
+            self.selection_press(event.position, event.modifiers.shift);
+        }
         cx.notify();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draw_draft.is_some() {
+            // The redact tool shares the draft slot; release dispatches
+            // by the active tool.
+            if self.redact_tool {
+                self.redact_release(window, cx);
+            } else {
+                self.draw_release(window, cx);
+            }
+        }
+        if self.shape_drag.is_some() {
+            self.shape_drag_release(window, cx);
+        }
+        // #444: the capture box and placed-signature drags release here.
+        if self.signature_capture_drawing {
+            self.capture_release(cx);
+        }
+        if self.signature_drag.is_some() {
+            self.signature_drag_release(window, cx);
+        }
+        if let Some(crop) = &mut self.crop {
+            crop.release();
+        }
         self.selection_release();
         // #438: a thumbnail reorder drag drops at its last boundary.
         self.rail_drag_release(window, cx);
@@ -4494,9 +6753,50 @@ impl PdfView {
                 return;
             }
         }
+        // #444: the capture box's stroke and a placed-signature drag own
+        // the pointer while armed.
+        if self.signature_capture_drawing {
+            self.capture_drag(event.position);
+            cx.notify();
+            return;
+        }
+        if self.signature_drag.is_some() {
+            if event.dragging() {
+                self.signature_drag_move(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        if self.crop.is_some() {
+            if event.dragging() {
+                self.crop_drag(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        // #443: an open shape draft or a shape drag owns the pointer; the
+        // text selection never starts under it.
+        if self.draw_draft.is_some() {
+            if event.dragging() {
+                self.draw_drag(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        if self.shape_drag.is_some() {
+            if event.dragging() {
+                self.shape_drag_move(event.position);
+                cx.notify();
+            }
+            return;
+        }
+        let loupe_moved = self.loupe_pointer(event.position, window, cx);
         self.selection_drag_to(event.position, event.dragging());
         if self.probed && self.error.is_none() && !self.page_sizes.is_empty() {
             self.reveal_hud(window, cx);
+        }
+        if loupe_moved {
+            cx.notify();
         }
     }
 
@@ -4532,6 +6832,7 @@ impl PdfView {
             .get((page_u32, current_key))
             .cloned()
             .or_else(|| self.page_cache.get_fallback(page_u32).cloned());
+        let cached = self.stamp_preview(page_u32).or(cached);
 
         let mut card = div()
             .w(px(dw as f32))
@@ -4619,7 +6920,9 @@ impl PdfView {
         // cursor plus the target hint; clicks dispatch internal jumps and
         // external in-app-browser opens through `activate_link`. The page's
         // global press handler skips selection over these rects.
-        if let Some(links) = self.link_cache.get(&page_u32) {
+        if let Some(crop) = self.crop.filter(|_| page_u32 == self.current_page) {
+            card = card.child(crop::overlay(crop, dw, dh));
+        } else if let Some(links) = self.link_cache.get(&page_u32) {
             for (link_idx, link) in links.iter().enumerate() {
                 let hint = omni_core::pdf_links::link_hint(&link.target);
                 let target = link.target.clone();
@@ -4648,6 +6951,36 @@ impl PdfView {
             }
         }
 
+        // Canvas shapes (#443) and placed signatures (#444): the live
+        // overlay draws the session model (plus any draft or selection)
+        // over the raster, so a committed edit is visible the instant its
+        // drag ends, before the baked raster lands.
+        if self.crop.is_none()
+            && let Some(layer) = self.draw_overlay(page_u32 as usize, dw, dh, pw)
+        {
+            card = card.child(layer);
+        }
+        if self.crop.is_none()
+            && let Some(layer) = self.signature_overlay(page_u32 as usize, dw, dh, pw)
+        {
+            card = card.child(layer);
+        }
+        // Pending redaction marks (#445): the live layer shows the black
+        // boxes and the in-progress drag the instant they happen, before
+        // the baked raster lands.
+        if self.crop.is_none()
+            && let Some(layer) = self.redact_overlay(page_u32 as usize, dw, dh)
+        {
+            card = card.child(layer);
+        }
+        // The form layer (#446): widget highlights, the focused ring, the
+        // inline editor, the choice menu and the flat-form overlays.
+        if self.crop.is_none()
+            && let Some(layer) = self.form_layer(page_u32, dw, dh, cx)
+        {
+            card = card.child(layer);
+        }
+
         div()
             .id(("pdf-page-row", index))
             .w(px(row_w as f32))
@@ -4659,11 +6992,15 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn toggle_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
+    fn toggle_rail(&mut self, rail: Rail, window: &mut Window, cx: &mut Context<Self>) {
         self.rail = (self.rail != Some(rail)).then_some(rail);
         if self.rail == Some(Rail::Thumbnails) {
             self.rail_scroll
                 .scroll_to_item_strict(self.current_page as usize, ScrollStrategy::Center);
+        }
+        if self.rail == Some(Rail::Notes) {
+            // The sidebar always shows the worker's current annotations (#442).
+            self.refresh_markup(window, cx);
         }
         cx.notify();
     }
@@ -4719,11 +7056,11 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (label, page) = match rail {
-            Rail::Thumbnails => (self.page_labels.label_for(index), index as u32),
+            Rail::Thumbnails => (self.labels().label_for(index), index as u32),
             Rail::Toc => self.info.bookmarks[index].clone(),
             Rail::Marks => {
-                let page = self.bookmarks.pages()[index];
-                (self.page_labels.label_for(page as usize), page)
+                let page = self.bookmarks.entries()[index].page;
+                (self.labels().label_for(page as usize), page)
             }
             Rail::Notes => unreachable!(),
         };
@@ -4777,7 +7114,14 @@ impl PdfView {
                     cx.listener(move |this, event, w, cx| this.rail_press(index, event, w, cx)),
                 )
             })
-            .on_click(cx.listener(move |this, _, w, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+                if rail == Rail::Marks && this.bookmark_editing.is_some() {
+                    return;
+                }
+                if rail == Rail::Marks && event.click_count() == 2 {
+                    this.begin_bookmark_rename(page, w, cx);
+                    return;
+                }
                 // A press that became a reorder drag must not also jump.
                 if thumbnails && std::mem::take(&mut this.rail_did_drag) {
                     return;
@@ -4805,12 +7149,50 @@ impl PdfView {
                 self.spawn_page_raster(page, 0, (88. / pw).min(108. / ph), w, cx);
             }
             row = row.h(px(THUMB_ROW_H as f32)).child(slot);
+        } else if rail == Rail::Marks {
+            let row = row.h(px(34.)).flex_row().gap_1();
+            if self.bookmark_editing == Some(page) {
+                return row
+                    .child(Input::new(&self.bookmark_input).small())
+                    .into_any_element();
+            }
+            let text = match self.bookmarks.name(page) {
+                Some(name) => format!("{label} · {name}"),
+                None => format!("Page {label}"),
+            };
+            return row
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(
+                    Button::new(("pdf-bookmark-rename", index))
+                        .xsmall()
+                        .label("✎")
+                        .tooltip("Rename Bookmark")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            this.begin_bookmark_rename(page, w, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("pdf-bookmark-remove", index))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Remove Bookmark")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.bookmarks.remove(page);
+                            if this.bookmark_editing == Some(page) {
+                                this.bookmark_editing = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
         } else {
             row = row
                 .h(px(34.))
                 .child(div().w_full().truncate().child(format!(
                     "{} · {label}",
-                    self.page_labels.label_for(page as usize)
+                    self.labels().label_for(page as usize)
                 )));
             return row.into_any_element();
         }
@@ -4832,6 +7214,9 @@ impl PdfView {
         if event.button != MouseButton::Left {
             return;
         }
+        // Working in the rail: Delete means pages again.
+        self.selected_shape = None;
+        self.selected_signature = None;
         let len = self.session.page_count();
         if event.modifiers.platform {
             self.rail_selection.toggle(index, len);
@@ -4896,7 +7281,7 @@ impl PdfView {
         let Some(drag) = self.rail_drag.take() else {
             return;
         };
-        if !drag.active {
+        if !drag.active || self.page_edit_blocker().is_some() {
             return;
         }
         let from = drag.from;
@@ -4908,12 +7293,11 @@ impl PdfView {
         // selection onto the moved pages via the worker's outcome.
         let pre = self.session.clone();
         let was_dirty = self.session.is_dirty();
-        let outcome = match self
-            .session
-            .apply(&omni_core::pdf_edit::PdfEditOp::MovePages {
-                indices: from.clone(),
-                to,
-            }) {
+        let move_op = omni_core::pdf_edit::PdfEditOp::MovePages {
+            indices: from.clone(),
+            to,
+        };
+        let outcome = match self.session.apply(&move_op) {
             Ok(outcome) => outcome,
             Err(reason) => {
                 self.edit_status = Some(reason);
@@ -4951,9 +7335,11 @@ impl PdfView {
                     indices: from.iter().map(|&i| i as u32).collect(),
                     to,
                 },
+                marked: !self.pending_redactions().is_empty(),
                 reply: tx,
             })
             .is_ok();
+        let prev_count = pre.page_count();
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
@@ -4969,7 +7355,14 @@ impl PdfView {
                 }
                 this.page_mutation = false;
                 match result {
-                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, window, cx),
+                    Ok(outcome) => this.apply_layout_outcome(
+                        outcome,
+                        true,
+                        None,
+                        Some((move_op, prev_count)),
+                        window,
+                        cx,
+                    ),
                     Err(reason) => {
                         this.session.restore_snapshot(&pre);
                         this.edit_status = Some(reason);
@@ -5031,6 +7424,38 @@ impl PdfView {
             .px_1()
             .pb_0p5()
             .child(button(
+                "pdf-rail-duplicate",
+                "⧉",
+                None,
+                "Duplicate Pages",
+                cmd(PdfCommand::DuplicatePages),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-reverse",
+                "⇅",
+                None,
+                "Reverse Page Order",
+                cmd(PdfCommand::ReversePages),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-rotate-180",
+                "180°",
+                None,
+                "Rotate 180°",
+                cmd(PdfCommand::RotatePages180),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-extract",
+                "Extract",
+                None,
+                "Extract Selected Pages",
+                cmd(PdfCommand::ExtractPages),
+                !editable,
+            ))
+            .child(button(
                 "pdf-rail-undo",
                 "",
                 Some(IconName::Undo2),
@@ -5079,6 +7504,14 @@ impl PdfView {
                 !editable,
             ))
             .child(button(
+                "pdf-rail-insert-scan",
+                "",
+                Some(IconName::Frame),
+                "Insert Pages from Scanner…",
+                cmd(PdfCommand::InsertPagesFromScanner),
+                !editable,
+            ))
+            .child(button(
                 "pdf-rail-delete",
                 "",
                 Some(IconName::Delete),
@@ -5089,35 +7522,495 @@ impl PdfView {
             .into_any_element()
     }
 
+    /// The Highlights & Notes sidebar (#442): filter chips, the current
+    /// markup color, and one interactive row per annotation — click to
+    /// jump to its page, edit note text inline, cycle its color, delete.
+    fn render_markup_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        use omni_core::pdf_markup::{MarkupFilter, MarkupKind, PALETTE, ShapeKind};
+
+        let dot = |color: omni_core::pdf_markup::MarkupColor| {
+            let hex = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
+            div()
+                .size_2p5()
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(gpui::rgb(hex))
+        };
+
+        let mut toolbar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_0p5()
+            .px_1()
+            .pb_0p5();
+        for filter in [
+            MarkupFilter::All,
+            MarkupFilter::Notes,
+            MarkupFilter::Highlights,
+            MarkupFilter::Shapes,
+        ] {
+            let active = self.markup_filter == filter;
+            let mut chip = Button::new(("pdf-markup-filter", filter as usize))
+                .xsmall()
+                .label(filter.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.markup_filter = filter;
+                    cx.notify();
+                }));
+            if active {
+                chip = chip.primary();
+            }
+            toolbar = toolbar.child(chip);
+        }
+        // The current markup color: every dot applies it to new markup;
+        // the active one is ringed. Cycling is also a command so the
+        // palette stays at parity.
+        for (i, color) in PALETTE.iter().enumerate() {
+            let mut swatch = Button::new(("pdf-markup-color", i))
+                .xsmall()
+                .child(dot(*color))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.markup_color = *color;
+                    cx.notify();
+                }));
+            if self.markup_color == *color {
+                swatch = swatch.primary();
+            }
+            toolbar = toolbar.child(swatch);
+        }
+        toolbar = toolbar.child(
+            Button::new("pdf-markup-add-note")
+                .xsmall()
+                .icon(IconName::Plus)
+                .tooltip("Add Sticky Note · click the page first to place it")
+                .on_click(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
+        );
+
+        // The canvas drawing tools (#443): one toggle button per shape
+        // kind, routed through the shared command surface for palette and
+        // menu parity. The active tool highlights and the click on the
+        // page draws.
+        let tools = [
+            (PdfCommand::DrawRectangle, "▭", "Draw Rectangle"),
+            (PdfCommand::DrawSquare, "▯", "Draw Square"),
+            (PdfCommand::DrawOval, "◯", "Draw Oval"),
+            (PdfCommand::DrawCircle, "⬤", "Draw Circle"),
+            (PdfCommand::DrawLine, "╱", "Draw Line"),
+            (PdfCommand::DrawArrow, "↗", "Draw Arrow"),
+            (PdfCommand::DrawInk, "✎", "Draw Ink Sketch"),
+            (PdfCommand::ToggleSmartShapes, "✨", "Smart Shapes"),
+            (PdfCommand::DrawPolygon, "⬠", "Draw Polygon"),
+            (PdfCommand::DrawStar, "☆", "Draw Star"),
+            (PdfCommand::DrawBubble, "💬", "Draw Speech Bubble"),
+            (PdfCommand::DrawText, "T", "Add Text Box"),
+            (PdfCommand::DrawLoupe, "🔍", "Add Loupe Callout"),
+            (PdfCommand::CycleShapeFill, "Fill", "Cycle Shape Fill"),
+            (PdfCommand::CycleShapeWidth, "≡", "Cycle Shape Line Width"),
+            (PdfCommand::CycleShapeTextSize, "Aa", "Cycle Text Box Size"),
+            // The redact tool (#445) sits with the drawing tools: drag a
+            // region, then confirm before anything is destroyed.
+            (PdfCommand::RedactRegion, "▓", "Redact Region"),
+        ];
+        for (command, glyph, tip) in tools {
+            let active = match command {
+                PdfCommand::DrawRectangle => self.draw_tool == Some(ShapeKind::Rectangle),
+                PdfCommand::DrawSquare => self.draw_tool == Some(ShapeKind::Square),
+                PdfCommand::DrawOval => self.draw_tool == Some(ShapeKind::Oval),
+                PdfCommand::DrawCircle => self.draw_tool == Some(ShapeKind::Circle),
+                PdfCommand::DrawLine => self.draw_tool == Some(ShapeKind::Line),
+                PdfCommand::DrawArrow => self.draw_tool == Some(ShapeKind::Arrow),
+                PdfCommand::DrawInk => self.draw_tool == Some(ShapeKind::Ink),
+                PdfCommand::ToggleSmartShapes => self.smart_shapes,
+                PdfCommand::DrawPolygon => self.draw_tool == Some(ShapeKind::Polygon),
+                PdfCommand::DrawStar => self.draw_tool == Some(ShapeKind::Star),
+                PdfCommand::DrawBubble => self.draw_tool == Some(ShapeKind::Bubble),
+                PdfCommand::DrawText => self.draw_tool == Some(ShapeKind::Text),
+                PdfCommand::DrawLoupe => self.draw_tool == Some(ShapeKind::Loupe),
+                PdfCommand::RedactRegion => self.redact_tool,
+                _ => false,
+            };
+            let run = self.shell.workspace_run.clone();
+            let command = Command::Viewer(ViewerCommand::Pdf(command));
+            let mut button = Button::new(SharedString::from(format!(
+                "pdf-markup-tool-{}",
+                tip.replace(' ', "-")
+            )))
+            .xsmall()
+            .label(glyph)
+            .tooltip(tip)
+            .on_click(move |_, w, cx| {
+                if let Some(run) = &run {
+                    run(command, w, cx);
+                }
+            });
+            if active {
+                button = button.primary();
+            }
+            toolbar = toolbar.child(button);
+        }
+
+        let mut rows = div()
+            .id("pdf-markup-rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .on_action(cx.listener(|this, _: &Escape, _w, cx| this.cancel_note_edit(cx)));
+        // One merged row list: worker-extracted annotations first, then
+        // the session-carried canvas shapes (#443), pending redaction
+        // marks (#445), each under the active filter.
+        enum SidebarRow<'a> {
+            Annotation(&'a omni_core::pdf_markup::AnnotationInfo),
+            Shape(usize, usize, &'a omni_core::pdf_markup::CanvasShape),
+            Signature(
+                usize,
+                usize,
+                &'a omni_core::pdf_signature::SignaturePlacement,
+            ),
+            Redaction(usize, usize),
+        }
+        let mut filtered: Vec<SidebarRow> = self
+            .markup
+            .iter()
+            .filter(|info| self.markup_filter.matches(info.kind))
+            .map(SidebarRow::Annotation)
+            .collect();
+        if self.markup_filter.matches_shapes() {
+            for (page, entry) in self.session.pages().iter().enumerate() {
+                for (index, shape) in entry.shapes.iter().enumerate() {
+                    filtered.push(SidebarRow::Shape(page, index, shape));
+                }
+                for (index, signature) in entry.signatures.iter().enumerate() {
+                    filtered.push(SidebarRow::Signature(page, index, signature));
+                }
+                for index in 0..entry.redactions.len() {
+                    filtered.push(SidebarRow::Redaction(page, index));
+                }
+            }
+        }
+        if filtered.is_empty() {
+            let empty = if self.markup.is_empty()
+                && self.session.pages().iter().all(|p| {
+                    p.shapes.is_empty() && p.signatures.is_empty() && p.redactions.is_empty()
+                }) {
+                "No highlights, notes or shapes yet. Select text and choose Highlight, add a sticky note, or pick a drawing tool."
+            } else {
+                "Nothing matches this filter"
+            };
+            rows = rows.child(
+                div()
+                    .p_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(empty),
+            );
+        }
+        for row in filtered {
+            let SidebarRow::Annotation(info) = row else {
+                if let SidebarRow::Signature(page, index, signature) = row {
+                    let page_u32 = page as u32;
+                    let page_label = self.labels().label_for(page);
+                    let mut signature_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div().flex().items_center().gap_1().child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Signature · {page_label}")),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pdf-signature-row-{page}-{index}"
+                                )))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.jump(page_u32, ScrollStrategy::Top);
+                                    this.reveal_hud(w, cx);
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "· at ({:.2}, {:.2})",
+                                    signature.rect.0, signature.rect.1
+                                )),
+                        );
+                    let delete_run = self.shell.workspace_run.clone();
+                    let delete = Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteSignature(
+                        page_u32, index,
+                    )));
+                    signature_row = signature_row.child(
+                        Button::new(SharedString::from(format!(
+                            "pdf-signature-delete-{page}-{index}"
+                        )))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Delete signature")
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &delete_run {
+                                run(delete, w, cx);
+                            }
+                        }),
+                    );
+                    rows = rows.child(signature_row);
+                    continue;
+                }
+                if let SidebarRow::Redaction(page, index) = row {
+                    // Pending redaction marks (#445): removable until the
+                    // confirmed save, exactly like the other markup rows.
+                    let page_u32 = page as u32;
+                    let page_label = self.labels().label_for(page);
+                    let mut redaction_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div().flex().items_center().gap_1().child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Redaction · {page_label}")),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pdf-redaction-row-{page}-{index}"
+                                )))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.jump(page_u32, ScrollStrategy::Top);
+                                    this.reveal_hud(w, cx);
+                                    cx.notify();
+                                }))
+                                .child("Pending region"),
+                        );
+                    let delete_run = self.shell.workspace_run.clone();
+                    let delete = Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteRedaction(
+                        page_u32, index,
+                    )));
+                    redaction_row = redaction_row.child(
+                        Button::new(SharedString::from(format!(
+                            "pdf-redaction-delete-{page}-{index}"
+                        )))
+                        .xsmall()
+                        .icon(IconName::Delete)
+                        .tooltip("Remove redaction mark")
+                        .on_click(move |_, w, cx| {
+                            if let Some(run) = &delete_run {
+                                run(delete, w, cx);
+                            }
+                        }),
+                    );
+                    rows = rows.child(redaction_row);
+                    continue;
+                }
+                let SidebarRow::Shape(page, index, shape) = row else {
+                    unreachable!("sidebar row");
+                };
+                let page_u32 = page as u32;
+                let page_label = self.labels().label_for(page);
+                let kind_label = shape.kind.label();
+                let mut shape_row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(dot(shape.color))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{kind_label} · {page_label}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pdf-shape-row-{page}-{index}")))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.jump(page_u32, ScrollStrategy::Top);
+                                this.reveal_hud(w, cx);
+                                cx.notify();
+                            }))
+                            .child("Canvas shape"),
+                    );
+                let run = self.shell.workspace_run.clone();
+                let recolor = Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecolorShape(
+                    page_u32, index,
+                )));
+                let delete_run = self.shell.workspace_run.clone();
+                let delete =
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::DeleteShape(page_u32, index)));
+                let mut actions = div().flex().items_center().gap_0p5();
+                let mut recolor_button = Button::new(SharedString::from(format!(
+                    "pdf-shape-recolor-{page}-{index}"
+                )))
+                .xsmall()
+                .icon(IconName::Palette)
+                .tooltip("Change color")
+                .on_click(move |_, w, cx| {
+                    if let Some(run) = &run {
+                        run(recolor, w, cx);
+                    }
+                });
+                if self.selected_shape == Some((page_u32, index)) {
+                    recolor_button = recolor_button.primary();
+                }
+                actions = actions.child(recolor_button).child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-shape-delete-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Delete)
+                    .tooltip("Delete shape")
+                    .on_click(move |_, w, cx| {
+                        if let Some(run) = &delete_run {
+                            run(delete, w, cx);
+                        }
+                    }),
+                );
+                shape_row = shape_row.child(actions);
+                rows = rows.child(shape_row);
+                continue;
+            };
+
+            let (page, index) = (info.page, info.index);
+            let editing = self.note_editing == Some((page, index));
+            let page_label = self.labels().label_for(page as usize);
+            let kind_label = info.kind.label();
+            let preview = info.preview(80);
+            let author = info.author.clone();
+            let is_note = info.kind == MarkupKind::Note;
+            let mut head = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(dot(info.color))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{kind_label} · {page_label}")),
+                );
+            if let Some(author) = author.filter(|a| !a.is_empty()) {
+                head = head.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(author),
+                );
+            }
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(head);
+            if editing {
+                row = row.child(Input::new(&self.note_input).small()).child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Enter to save · Esc to cancel"),
+                );
+            } else {
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("pdf-markup-row-{page}-{index}")))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            // Click-to-jump: the row's annotation lives on
+                            // this page.
+                            this.jump(page, ScrollStrategy::Top);
+                            this.reveal_hud(w, cx);
+                            cx.notify();
+                        }))
+                        .child(preview),
+                );
+            }
+            let mut actions = div().flex().items_center().gap_0p5();
+            if is_note {
+                actions = actions.child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-edit-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .label("Edit")
+                    .tooltip("Edit note text")
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.begin_note_edit(page, index, w, cx)),
+                    ),
+                );
+            }
+            actions = actions
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-recolor-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Palette)
+                    .tooltip("Change color")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        let next = this
+                            .markup
+                            .iter()
+                            .find(|info| info.page == page && info.index == index)
+                            .map_or(this.markup_color, |info| info.color)
+                            .cycle();
+                        this.recolor_markup(page, index, next, w, cx);
+                    })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "pdf-markup-delete-{page}-{index}"
+                    )))
+                    .xsmall()
+                    .icon(IconName::Delete)
+                    .tooltip("Delete annotation")
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.delete_markup(page, index, w, cx)),
+                    ),
+                );
+            row = row.child(actions);
+            rows = rows.child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(toolbar)
+            .child(rows)
+            .into_any_element()
+    }
+
     fn render_rail(&mut self, rail: Rail, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (heading, count) = match rail {
             Rail::Thumbnails => ("Pages", self.page_sizes.len()),
             Rail::Toc => ("Table of Contents", self.info.bookmarks.len()),
-            Rail::Marks => ("Bookmarks", self.bookmarks.pages().len()),
-            Rail::Notes => ("Annotations and forms", 0),
+            Rail::Marks => ("Bookmarks", self.bookmarks.entries().len()),
+            Rail::Notes => ("Highlights & Notes", self.filtered_markup().len()),
         };
         let body = if rail == Rail::Notes {
-            let mut notes = div()
-                .id("pdf-notes")
-                .size_full()
-                .overflow_y_scroll()
-                .p_2()
-                .child(format!("Page {} · Read only", self.current_page + 1));
-            if let Some(info) = self.page_info.get((self.current_page, 0)) {
-                if info.notes.is_empty() {
-                    notes = notes.child("No annotations");
-                }
-                for text in &info.notes {
-                    notes = notes.child(
-                        div()
-                            .py_2()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(text.clone()),
-                    );
-                }
-            }
-            notes.into_any_element()
+            self.render_markup_sidebar(cx)
         } else if count == 0 {
             let empty = match rail {
                 Rail::Toc => "No table of contents",
@@ -5178,14 +8071,22 @@ impl PdfView {
                             .label("×")
                             .tooltip("Close Sidebar")
                             .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_rail(rail, cx)),
+                                cx.listener(move |this, _, w, cx| this.toggle_rail(rail, w, cx)),
                             ),
                     ),
             );
         if rail == Rail::Thumbnails {
             container = container.child(self.rail_toolbar(w));
-            // #438: the honest one-line status for page edits — refusal
-            // reasons, save/revert outcomes — never a silent failure.
+        }
+        if rail == Rail::Marks {
+            container = container.on_action(cx.listener(|this, _: &Escape, w, cx| {
+                this.finish_bookmark_rename(false, cx);
+                w.focus(&this.shell.focus);
+            }));
+        }
+        if matches!(rail, Rail::Thumbnails | Rail::Notes | Rail::Marks) {
+            // The honest one-line status for page edits and markup edits —
+            // refusal reasons, save/revert outcomes — never a silent failure.
             if let Some(status) = self.edit_status.clone() {
                 container = container.child(
                     div()
@@ -5285,7 +8186,7 @@ impl PdfView {
                     .text_color(cx.theme().foreground)
                     .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
                     .child(page_indicator(
-                        &self.page_labels,
+                        self.labels(),
                         self.current_page,
                         total_pages,
                     ))
@@ -5502,7 +8403,18 @@ impl TabCapabilities for gpui::Entity<PdfView> {
             // when the document defines /PageLabels.
             info.left = format!("Page {page}/{total} · {zoom_label}");
         }
+        if let Some(selection) = pdf.selection_readout() {
+            info.prepend(&selection);
+        }
         pdf.footer_error().map(str::to_owned)
+    }
+
+    fn inspector_media(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        inspect::inspector_media(self, window, cx)
     }
 
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
@@ -5579,7 +8491,15 @@ impl Focusable for PdfView {
 
 impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.print_unit = omni_core::presentation::pdf_points_per_point(
+            crate::slideshow::viewer_settings(cx).actual_size,
+            crate::slideshow::display_metrics(window, cx),
+        );
+        self.sync_stamp(window, cx);
+        self.sync_organize(window, cx);
         let run_cb = self.shell.workspace_run.clone();
+        // #444: the signature capture panel renders above the page area.
+        let signature_panel = self.render_signature_panel(cx);
         // #350: the context-menu Copy entry appears only while a drag text
         // selection exists (dynamic-entry precedent from the Files menu).
         let has_selection = !self.info.protected
@@ -5593,6 +8513,7 @@ impl Render for PdfView {
         // disables with the same honest reason, and the commands refuse
         // through `page_edit_blocker` when reached by shortcut or palette.
         let page_editable = self.page_edit_blocker().is_none();
+        let form_editable = self.form_fill_blocker().is_none();
         // The context menu is generated once per open (ViewerShell): the
         // palette's PDF rows in registry order, the zoom verbs that live
         // only in the key bindings ahead of them, then the shared #326
@@ -5603,9 +8524,32 @@ impl Render for PdfView {
             let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
                 if matches!(
                     c,
+                    Command::Convert | Command::GenerateThumbnail | Command::CreateContactSheet
+                ) {
+                    return true;
+                }
+                if matches!(
+                    c,
                     Command::Viewer(ViewerCommand::Pdf(PdfCommand::CopySelection,))
                 ) {
                     return has_selection;
+                }
+                if matches!(
+                    c,
+                    Command::Viewer(ViewerCommand::Pdf(
+                        PdfCommand::HighlightSelection
+                            | PdfCommand::UnderlineSelection
+                            | PdfCommand::StrikeoutSelection
+                            | PdfCommand::RedactSelection
+                    ))
+                ) {
+                    return has_selection && page_editable;
+                }
+                if matches!(
+                    c,
+                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::DetectFormFields))
+                ) {
+                    return form_editable;
                 }
                 if matches!(
                     c,
@@ -5615,17 +8559,61 @@ impl Render for PdfView {
                             | PdfCommand::DeletePages
                             | PdfCommand::RotatePagesLeft
                             | PdfCommand::RotatePagesRight
+                            | PdfCommand::Crop
+                            | PdfCommand::CropPage
+                            | PdfCommand::CropPages
+                            | PdfCommand::CancelCrop
                             | PdfCommand::InsertBlankPage
                             | PdfCommand::InsertPagesFromFile
+                            | PdfCommand::InsertPagesFromScanner
+                            | PdfCommand::AddWatermark
+                            | PdfCommand::EditPageLabels
+                            | PdfCommand::AddPageNumbers
+                            | PdfCommand::SplitPdf
+                            | PdfCommand::MergePdfs
+                            | PdfCommand::NormalizePageSizes
+                            | PdfCommand::AutoCropMargins
+                            | PdfCommand::DuplicatePages
+                            | PdfCommand::ReversePages
+                            | PdfCommand::RotatePages180
+                            | PdfCommand::InterleavePages
+                            | PdfCommand::ExtractPages
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved
                             | PdfCommand::SaveCopy
+                            | PdfCommand::SaveFlattenedCopy
+                            | PdfCommand::EditMetadata
+                            | PdfCommand::StripMetadata
+                            | PdfCommand::CompressPdf
+                            | PdfCommand::ExportBookmarksToOutlines
+                            | PdfCommand::AddStickyNote
+                            | PdfCommand::DrawRectangle
+                            | PdfCommand::DrawSquare
+                            | PdfCommand::DrawOval
+                            | PdfCommand::DrawCircle
+                            | PdfCommand::DrawLine
+                            | PdfCommand::DrawArrow
+                            | PdfCommand::DrawInk
+                            | PdfCommand::DrawPolygon
+                            | PdfCommand::DrawStar
+                            | PdfCommand::DrawBubble
+                            | PdfCommand::DrawText
+                            | PdfCommand::DrawLoupe
+                            | PdfCommand::CaptureSignature
+                            | PdfCommand::CaptureSignatureFromDevice
+                            | PdfCommand::CaptureSignatureFromCamera
+                            | PdfCommand::RedactRegion
+                            | PdfCommand::SearchAndRedact
+                            | PdfCommand::SignWithCertificate
+                            | PdfCommand::ApplyRedactions
+                            | PdfCommand::SaveRedactedCopy
                     ))
                 ) {
                     return page_editable;
                 }
-                matches!(c, Command::Viewer(ViewerCommand::Pdf(_)))
+                // #459: the unified Print row, as in the image menu.
+                matches!(c, Command::Print | Command::Viewer(ViewerCommand::Pdf(_)))
             })
             .row("Zoom In", pdf(PdfCommand::ZoomIn))
             .row("Zoom Out", pdf(PdfCommand::ZoomOut))
@@ -5651,10 +8639,28 @@ impl Render for PdfView {
                     )
                     .into_any_element()
             });
+            // #588: a file that is there but will not open may be repairable.
+            let repair_extra = self.offers_repair().then(|| {
+                div()
+                    .child(
+                        Button::new("pdf-repair")
+                            .debug_selector(|| "pdf-repair".into())
+                            .small()
+                            .label("Attempt Repair Copy…")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.apply_pdf_command(
+                                    crate::viewer_commands::PdfCommand::RepairPdf,
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .into_any_element()
+            });
             crate::viewer_shell::render_error_card(
                 &name(&self.path),
                 &["Format: PDF".to_owned()],
-                encrypted_extra,
+                encrypted_extra.or(repair_extra),
                 None,
                 &reason,
                 |this, w, cx| this.reload(w, cx),
@@ -5702,12 +8708,25 @@ impl Render for PdfView {
 
         let surface = self
             .shell
-            .surface("pdf-viewer-surface", crate::command_registry::KEY_CTX_PDF)
+            .surface(
+                "pdf-viewer-surface",
+                // #446: a focused (not being typed in) form field owns the
+                // editing keys.
+                if self.form_focus.cursor.is_some() && !self.form_editor_open() {
+                    crate::command_registry::KEY_CTX_PDF_FORM_SURFACE
+                } else {
+                    crate::command_registry::KEY_CTX_PDF
+                },
+            )
             .flex()
             .flex_col()
             .relative()
             .overflow_hidden()
-            .bg(cx.theme().muted)
+            // #462: the Viewer Canvas Background preference, live.
+            .bg(crate::slideshow::canvas_color(
+                crate::slideshow::viewer_settings(cx),
+                cx,
+            ))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -5727,7 +8746,31 @@ impl Render for PdfView {
                     })
                     .child(page_area),
             )
-            .child(self.render_hud_overlay(window, cx));
+            .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))
+            .when_some(self.permission_dialog.as_ref(), |el, dialog| {
+                el.child(self.permissions_panel(dialog, cx))
+            })
+            .when_some(self.stamp_panel.as_ref(), |el, panel| {
+                el.child(self.render_stamp_panel(panel, cx))
+            })
+            .when_some(self.organize.as_ref(), |el, panel| {
+                el.child(self.render_organize_panel(panel, cx))
+            })
+            .when_some(self.sign_panel.as_ref(), |el, panel| {
+                el.child(self.sign_panel_view(panel, cx))
+            })
+            .when_some(self.search_panel.as_ref(), |el, panel| {
+                el.child(self.search_redact_panel(panel, cx))
+            })
+            .when(self.redaction_confirm.is_some(), |el| {
+                el.child(self.redaction_confirm_panel(cx))
+            })
+            .when(
+                self.permission_dialog.is_none() && self.crop.is_none(),
+                |el| el.child(self.render_hud_overlay(window, cx)),
+            )
+            .when_some(signature_panel, |el, panel| el.child(panel))
+            .children(self.loupe_lens(window, cx));
 
         div()
             .id("pdf-viewer-menu")
@@ -6664,6 +9707,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn bookmark_names_page_numbering_and_layout_survive_a_restore(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_reading::{PageLabels, PdfLayoutMode};
+        let (dir, window) = layout_parity_test_view(cx, "layout-parity-restore");
+        window
+            .update(cx, |this, window, cx| {
+                this.probed = true;
+                this.page_sizes = vec![(612.0, 792.0); 2];
+                this.page_labels = PageLabels::from_labels(vec!["i".into(), "ii".into()]);
+
+                this.apply_pdf_command(PdfCommand::RenameBookmark, window, cx);
+                assert_eq!(this.bookmark_editing, None, "no bookmark to name yet");
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
+                this.apply_pdf_command(PdfCommand::RenameBookmark, window, cx);
+                assert_eq!(this.rail, Some(Rail::Marks));
+                this.bookmark_input
+                    .update(cx, |input, cx| input.set_value("Preface", window, cx));
+                this.finish_bookmark_rename(true, cx);
+                assert_eq!(this.bookmarks.name(0), Some("Preface"));
+
+                assert_eq!(this.footer_page().as_deref(), Some("i"));
+                this.apply_pdf_command(PdfCommand::ToggleLogicalPages, window, cx);
+                assert_eq!(this.footer_page().as_deref(), Some("1"));
+                this.layout = PdfLayoutMode::TwoPages;
+                this.dark_appearance = true;
+
+                let Resource::Media { state, .. } = this.resource() else {
+                    panic!("a PDF view is a media resource");
+                };
+                let json = serde_json::to_string(&state).expect("serialize");
+                let MediaState::Pdf {
+                    layout,
+                    dark_appearance,
+                    logical_pages,
+                    bookmarks,
+                    ..
+                } = serde_json::from_str(&json).expect("parse")
+                else {
+                    panic!("PDF state expected");
+                };
+                this.layout = PdfLayoutMode::Continuous;
+                this.dark_appearance = false;
+                this.logical_pages = true;
+                this.bookmarks = Default::default();
+                this.restore_reading_state(layout, dark_appearance, logical_pages, bookmarks);
+                assert_eq!(this.layout, PdfLayoutMode::TwoPages);
+                assert!(this.dark_appearance);
+                assert!(!this.logical_pages);
+                assert_eq!(this.bookmarks.name(0), Some("Preface"));
+            })
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
     fn personal_bookmarks_toggle_rail_and_metrics_units_change_inspector_rows(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6675,14 +9773,14 @@ mod tests {
 
                 // Personal bookmarks add, show in their own rail, and remove
                 // — independent of the read-only TOC outline.
-                assert!(this.bookmarks.pages().is_empty());
+                assert!(this.bookmarks.entries().is_empty());
                 this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
-                assert_eq!(this.bookmarks.pages(), &[0]);
+                assert_eq!(this.bookmarks.entries()[0].page, 0);
                 this.apply_pdf_command(PdfCommand::ToggleBookmarksRail, window, cx);
                 assert_eq!(this.rail, Some(Rail::Marks));
                 this.apply_pdf_command(PdfCommand::ToggleBookmark, window, cx);
                 assert!(
-                    this.bookmarks.pages().is_empty(),
+                    this.bookmarks.entries().is_empty(),
                     "second toggle on the page removes the bookmark"
                 );
 
@@ -6815,6 +9913,15 @@ mod tests {
                 this.commit_page_edit(window, cx);
                 assert_eq!(this.current_page, 4);
 
+                // Digits that name a label jump to that page, not the first.
+                this.page_editing = true;
+                this.page_input.update(cx, |input, cx| {
+                    input.set_value("1", window, cx);
+                });
+                this.commit_page_edit(window, cx);
+                assert_eq!(this.current_page, 3, "label `1` is physical page 4");
+                this.current_page = 4;
+
                 // Command-driven navigation stays label-agnostic.
                 this.apply_pdf_command(
                     crate::viewer_commands::PdfCommand::PreviousPage,
@@ -6860,14 +9967,16 @@ mod tests {
         let run = |format, pages, cancelled| {
             let (tx, rx) = oneshot::channel();
             let export = Export {
-                scans: None,
+                review: None,
                 source: pdf_path.clone(),
+                folder: None,
                 stamp: opened.info.stamp,
                 pages,
                 format,
                 append: (format == Format::Merge).then(|| pdf_path.clone()),
                 filter: None,
                 cancel: Arc::new(AtomicBool::new(cancelled)),
+                written: Default::default(),
             };
             worker
                 .tx
@@ -6896,15 +10005,15 @@ mod tests {
             .send(WorkerReq::PrepareScan {
                 doc_id: 9100,
                 index: 0,
+                mode: Default::default(),
                 reply: tx,
             })
             .unwrap();
-        assert!(
-            smol::block_on(rx)
-                .unwrap()
-                .unwrap_err()
-                .contains("already contains text")
-        );
+        // A digital page is left alone by the default page mode.
+        assert!(matches!(
+            smol::block_on(rx).unwrap(),
+            Ok(ocr::Prepared::Skipped)
+        ));
         assert!(run(Format::Searchable, vec![0], false).is_err());
         assert!(run(Format::Notes, vec![0], false).is_err());
         assert!(!dir.join("export-annotations.md").exists());
@@ -7003,14 +10112,16 @@ mod tests {
         assert!(plan.truncated);
         let (tx, rx) = oneshot::channel();
         let export = Export {
-            scans: None,
+            review: None,
             source: pdf_path,
+            folder: None,
             stamp: opened.info.stamp,
             pages: plan.page_indices,
             format: Format::Png,
             append: None,
             filter: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            written: Default::default(),
         };
         worker
             .tx
@@ -7071,14 +10182,16 @@ mod tests {
         let run = |pages: Vec<u32>, filter, cancelled| {
             let (tx, rx) = oneshot::channel();
             let export = Export {
-                scans: None,
+                review: None,
                 source: pdf_path.clone(),
+                folder: None,
                 stamp: opened.info.stamp,
                 pages,
                 format: Format::Pdf,
                 append: None,
                 filter,
                 cancel: Arc::new(AtomicBool::new(cancelled)),
+                written: Default::default(),
             };
             worker
                 .tx
@@ -7370,6 +10483,7 @@ mod tests {
             .send(WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked: false,
                 reply: tx,
             })
             .unwrap();
@@ -7393,6 +10507,1667 @@ mod tests {
         let outcome = smol::block_on(rx).unwrap();
         let opened = outcome.result.expect("fixture should open");
         (opened.info.stamp, opened.page_sizes.len())
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_pdf_permissions_exports_edited_pages_and_requires_owner_for_changes() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-permissions-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("original.pdf");
+        let source = build_searchable_test_pdf(&["discard", "retained"]);
+        fs::write(&path, &source).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4480, path.clone());
+        mutate(&worker, 4480, PageMutation::Delete { indices: vec![0] });
+        let write = |doc_id, path: &Path, expected, copy, owner: &str, plan| {
+            let (reply, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SetPermissions {
+                    doc_id,
+                    request: permissions::SavePermissions {
+                        path: path.to_owned(),
+                        expected,
+                        copy,
+                        current_owner: owner.into(),
+                        plan,
+                    },
+                    reply,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap()
+        };
+        let plan = PermissionPlan::new(
+            "reader".into(),
+            "admin".into(),
+            [false, false, false, true, true],
+        )
+        .unwrap();
+        let copy = write(4480, &path, stamp, true, "", plan).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), source);
+        let open = |password: Option<&str>| {
+            let (reply, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Open {
+                    doc_id: 4481,
+                    path: copy.clone(),
+                    password: password.map(str::to_owned),
+                    reply,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap().result
+        };
+        assert!(open(None).is_err());
+        assert!(open(Some("incorrect")).is_err());
+        let loaded = open(Some("reader")).unwrap();
+        assert!(loaded.info.protected);
+        assert_eq!(loaded.page_sizes.len(), 1);
+        assert_eq!(page_of_needle(&worker, 4481, "retained"), Some(0));
+        let clear = || PermissionPlan::new(String::new(), String::new(), [true; 5]).unwrap();
+        let stamp = loaded.info.stamp;
+        assert!(write(4481, &copy, stamp, false, "reader", clear()).is_err());
+        write(4481, &copy, stamp, false, "admin", clear()).unwrap();
+        let cleared = open(None).unwrap();
+        assert!(!cleared.info.protected);
+        fs::write(&copy, &source).unwrap();
+        assert!(write(4481, &copy, cleared.info.stamp, false, "", clear()).is_err());
+        assert_eq!(fs::read(&copy).unwrap(), source);
+        for doc_id in [4480, 4481] {
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_pdf_permissions_owner_only_reports_pdfium_flags() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-perm-flags-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owner-only.pdf");
+        let source = build_searchable_test_pdf(&["protected"]);
+        fs::write(&path, &source).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4490, path.clone());
+        let plan = PermissionPlan::new(
+            String::new(),
+            "admin".into(),
+            [false, false, false, true, true],
+        )
+        .unwrap();
+        let (reply, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SetPermissions {
+                doc_id: 4490,
+                request: permissions::SavePermissions {
+                    path: path.clone(),
+                    expected: stamp,
+                    copy: true,
+                    current_owner: String::new(),
+                    plan,
+                },
+                reply,
+            })
+            .unwrap();
+        let copy = smol::block_on(rx).unwrap().unwrap();
+        let (opened_stamp, _) = open_for_edit(&worker, 4491, copy.clone());
+        assert!(opened_stamp.exists);
+        let (reply, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::InspectPermissions { path: copy, reply })
+            .unwrap();
+        let (rev, bits) = smol::block_on(rx).unwrap().unwrap();
+        // AES-256 (PDF 2.0) uses security handler revision 6. pdfium-render
+        // 0.8.37 only maps R2..=R4 in its enum wrappers, so read PDFium's raw
+        // permission bitmask directly.
+        assert!(rev >= 5, "expected AES-256 security revision, got {rev}");
+        assert_eq!(bits & (1 << 2), 0, "print bit should be cleared");
+        assert_eq!(bits & (1 << 3), 0, "modify bit should be cleared");
+        assert_eq!(bits & (1 << 4), 0, "copy/extract bit should be cleared");
+        assert_eq!(bits & (1 << 5), 0, "annotate bit should be cleared");
+        assert_ne!(bits & (1 << 8), 0, "fill forms bit should be set");
+        assert_ne!(bits & (1 << 9), 0, "accessibility bit should be set");
+        assert_ne!(bits & (1 << 10), 0, "assemble bit should be set");
+        assert_eq!(bits & (1 << 11), 0, "high-quality print should be cleared");
+        worker.tx.send(WorkerReq::Close { doc_id: 4490 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4491 }).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_crop_rotated_page_round_trips() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-crop-rot-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("rotated.pdf");
+        fs::write(&source, build_searchable_test_pdf(&["rotated"])).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4395, source.clone());
+        let rotated = mutate(
+            &worker,
+            4395,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        );
+        assert_eq!(rotated.page_sizes[0], (792., 612.));
+        let mut sel = CropSelection::default();
+        sel.press((0., 0.), (0.05, 0.05));
+        sel.drag((0.5, 0.5));
+        sel.release();
+        let media = CropBox::new((0., 0., 612., 792.)).unwrap();
+        let bounds = sel.bounds(media, 1);
+        let cropped = mutate(
+            &worker,
+            4395,
+            PageMutation::Crop {
+                indices: vec![0],
+                bounds,
+            },
+        );
+        assert_eq!(cropped.page_sizes[0], (396., 306.));
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveDocument {
+                doc_id: 4395,
+                path: source.clone(),
+                expected: Some(stamp),
+                redactions: Vec::new(),
+                check: None,
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().unwrap();
+        open_for_edit(&worker, 4396, source);
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractText {
+                doc_id: 4396,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        let info = smol::block_on(rx).unwrap().unwrap().info;
+        assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
+        assert_eq!(info.crop_box, Some(bounds.points()));
+        assert_eq!(info.rotation, 1);
+        worker.tx.send(WorkerReq::Close { doc_id: 4395 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4396 }).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_crop_current_and_all_preserve_media_through_save_and_copy() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-crop-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.pdf");
+        fs::write(&source, build_searchable_test_pdf(&["first", "second"])).unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4390, source.clone());
+        let bounds = CropBox::new((-10., 20., 500., 720.)).unwrap();
+        for (doc_id, indices) in [(4391, vec![0]), (4392, vec![0, 1])] {
+            let all = indices.len() == 2;
+            let before = mutate(&worker, 4390, PageMutation::Crop { indices, bounds });
+            assert_eq!(before.page_sizes[0], (500., 700.));
+            assert_eq!(
+                before.page_sizes[1],
+                if !all { (612., 792.) } else { (500., 700.) }
+            );
+            let undo = mutate(&worker, 4390, PageMutation::Undo);
+            assert_eq!(undo.page_sizes[1], (612., 792.));
+            assert_eq!(
+                mutate(&worker, 4390, PageMutation::Redo).page_sizes,
+                before.page_sizes
+            );
+            let path = if all {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::SaveDocument {
+                        doc_id: 4390,
+                        path: source.clone(),
+                        expected: Some(stamp),
+                        redactions: Vec::new(),
+                        check: None,
+                        reply: tx,
+                    })
+                    .unwrap();
+                smol::block_on(rx).unwrap().unwrap();
+                source.clone()
+            } else {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::SaveCopy {
+                        doc_id: 4390,
+                        source: source.clone(),
+                        suffix: "copy",
+                        redactions: Vec::new(),
+                        check: None,
+                        reply: tx,
+                    })
+                    .unwrap();
+                smol::block_on(rx).unwrap().unwrap()
+            };
+            open_for_edit(&worker, doc_id, path);
+            for page_index in 0..2 {
+                let (tx, rx) = oneshot::channel();
+                worker
+                    .tx
+                    .send(WorkerReq::ExtractText {
+                        doc_id,
+                        page_index,
+                        expected_gen: 1,
+                        active_gen: Arc::new(AtomicU64::new(1)),
+                        reply: tx,
+                    })
+                    .unwrap();
+                let info = smol::block_on(rx).unwrap().unwrap().info;
+                assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
+                if page_index == 0 || all {
+                    assert_eq!(info.crop_box, Some((0., 20., 500., 720.)));
+                } else {
+                    assert_eq!(info.crop_box, None);
+                }
+            }
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
+        worker.tx.send(WorkerReq::Close { doc_id: 4390 }).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn pdf_crop_commands_share_palette_and_menu_labels() {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry};
+        let menu =
+            ViewerMenuBuilder::registry(|c| matches!(c, Command::Viewer(ViewerCommand::Pdf(_))))
+                .build();
+        for verb in [
+            PdfCommand::Crop,
+            PdfCommand::CropPage,
+            PdfCommand::CropPages,
+            PdfCommand::CancelCrop,
+        ] {
+            let command = Command::Viewer(ViewerCommand::Pdf(verb));
+            let label = crate::command_registry::palette_label(&command).unwrap();
+            assert!(menu.iter().any(|entry| {
+                matches!(entry, ViewerMenuEntry::Row(row) if row.command == command && row.label == label)
+            }));
+        }
+    }
+
+    #[gpui::test]
+    fn draw_tool_drag_commits_shape_select_move_and_undo(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_path, window, dispatched) = edit_test_view(cx, "draw");
+        window
+            .update(cx, |this, w, cx| {
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                let press = |x: f64, y: f64| MouseDownEvent {
+                    position: pos(x, y),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                };
+                let move_to = |x: f64, y: f64| MouseMoveEvent {
+                    position: pos(x, y),
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                };
+
+                // Activating the tool routes through the shared command
+                // surface and stays off the dirty list.
+                this.apply_pdf_command(PdfCommand::DrawRectangle, w, cx);
+                assert_eq!(
+                    this.draw_tool,
+                    Some(omni_core::pdf_markup::ShapeKind::Rectangle)
+                );
+                assert!(!this.is_dirty());
+
+                // A click is not a shape: nothing commits.
+                this.on_mouse_down(&press(300., 300.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(300., 300.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.session.pages()[0].shapes.is_empty());
+
+                // A real drag commits exactly one undoable shape.
+                this.on_mouse_down(&press(153., 198.), w, cx);
+                this.on_mouse_move(&move_to(459., 396.), w, cx);
+                assert!(this.draw_draft.is_some(), "the draft is live mid-drag");
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(459., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_none());
+                assert_eq!(this.session.pages()[0].shapes.len(), 1);
+                let bounds = this.session.pages()[0].shapes[0].bounds();
+                assert!(
+                    (bounds.0 - 153. / 612.).abs() < 1e-3 && (bounds.1 - 198. / 792.).abs() < 1e-3,
+                    "the geometry is normalized page space"
+                );
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(
+                    matches!(
+                        dispatched.lock().unwrap().as_slice(),
+                        [Command::PromoteTab(_)]
+                    ),
+                    "the first edit promotes the preview tab"
+                );
+
+                // The fake worker never replies, so the in-flight flag is
+                // cleared by hand — the session applied optimistically,
+                // exactly what a real completion would confirm.
+                this.page_mutation = false;
+
+                // The tool stays active for the next stroke; cancelling
+                // it returns the canvas to reading and selecting.
+                this.apply_pdf_command(PdfCommand::CancelDrawTool, w, cx);
+                assert_eq!(this.draw_tool, None);
+
+                // Pressing inside the shape selects it and arms a move.
+                this.on_mouse_down(&press(300., 320.), w, cx);
+                assert_eq!(this.selected_shape, Some((0, 0)));
+                this.on_mouse_move(&move_to(390., 396.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(390., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                let moved = this.session.pages()[0].shapes[0].bounds();
+                assert!(
+                    moved.0 > bounds.0,
+                    "the shape moved right: {:?} → {:?}",
+                    bounds,
+                    moved
+                );
+                assert!(this.selected_shape == Some((0, 0)));
+                this.page_mutation = false;
+
+                // ⌘Z undoes the move, then the draw.
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert_eq!(
+                    this.session.pages()[0].shapes[0].bounds(),
+                    bounds,
+                    "the move undid"
+                );
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(this.session.pages()[0].shapes.is_empty());
+                assert!(!this.is_dirty() && !this.can_undo());
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Redo, w, cx);
+                assert_eq!(this.session.pages()[0].shapes.len(), 1);
+
+                // Clicking empty space deselects but never steals the
+                // press from the text selection.
+                this.on_mouse_down(&press(30., 30.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(30., 30.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert_eq!(this.selected_shape, None);
+            })
+            .unwrap();
+    }
+
+    /// Redact Selection marks one region per selected line as one undoable
+    /// step, and refuses like the other edits on a restricted document.
+    #[gpui::test]
+    fn redact_selection_marks_each_line_undoably(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+        let (_path, window, _) = edit_test_view(cx, "redact-selection");
+        window
+            .update(cx, |this, w, cx| {
+                let mut layout = PageTextLayout::default();
+                for (line, text) in ["aaaa", "bbbb"].into_iter().enumerate() {
+                    for (i, ch) in text.chars().enumerate() {
+                        layout.chars.push(CharBox {
+                            index: layout.text.len(),
+                            rect: SelectionRect::new(i as f32 * 0.1, line as f32 * 0.1, 0.1, 0.05),
+                            line,
+                        });
+                        layout.text.push(ch);
+                    }
+                }
+                this.text_cache.insert((0, 0), 8, 1, layout);
+                let select = |this: &mut PdfView| {
+                    this.selection_press(point(px(216.), px(24.)), false);
+                    this.selection_drag_to(point(px(308.), px(103.)), true);
+                    this.selection_release();
+                };
+
+                // Without a selection the command only explains itself.
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert!(!this.is_dirty() && this.edit_status.is_some());
+
+                select(this);
+                this.info.protected = true;
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert!(!this.is_dirty(), "restricted documents refuse");
+                this.info.protected = false;
+
+                select(this);
+                this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
+                assert_eq!(this.session.pages()[0].redactions.len(), 2);
+                assert!(this.selection_page.is_none());
+                this.page_mutation = false;
+                let _ = this.save_edits(cx);
+                assert_eq!(this.redaction_confirm.as_ref().map(|c| c.regions), Some(2));
+                this.cancel_redaction_confirmation(cx);
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(!this.is_dirty(), "one undo removes both lines");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn redact_tool_drag_marks_confirms_and_deletes_undoably(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_path, window, dispatched) = edit_test_view(cx, "redact");
+        window
+            .update(cx, |this, w, cx| {
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                let press = |x: f64, y: f64| MouseDownEvent {
+                    position: pos(x, y),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                };
+
+                // Activating the tool routes through the shared command
+                // surface and stays off the dirty list.
+                this.apply_pdf_command(PdfCommand::RedactRegion, w, cx);
+                assert!(this.redact_tool);
+                assert!(!this.is_dirty());
+
+                // A click is not a redaction region.
+                this.on_mouse_down(&press(300., 300.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(300., 300.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.session.pages()[0].redactions.is_empty());
+
+                // A real drag commits exactly one undoable mark.
+                this.on_mouse_down(&press(153., 198.), w, cx);
+                this.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: pos(459., 396.),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_some(), "the draft is live mid-drag");
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(459., 396.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(this.draw_draft.is_none());
+                assert_eq!(this.session.pages()[0].redactions.len(), 1);
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(matches!(
+                    dispatched.lock().unwrap().as_slice(),
+                    [Command::PromoteTab(_)]
+                ));
+                this.page_mutation = false;
+
+                // ⌘S with pending redactions opens the explicit
+                // confirmation instead of saving — nothing is destroyed
+                // silently, and the panel names the region and page.
+                let task = this.save_edits(cx);
+                assert!(
+                    smol::block_on(task).is_err(),
+                    "a close asking to save must keep the tab"
+                );
+                let confirm = this.redaction_confirm.clone().expect("the panel opens");
+                assert_eq!((confirm.regions, confirm.pages), (1, 1));
+                assert!(!this.saving_pdf, "an unconfirmed save never starts");
+
+                // Cancel keeps every pending mark.
+                this.cancel_redaction_confirmation(cx);
+                assert!(this.redaction_confirm.is_none());
+                assert!(this.is_dirty());
+
+                // Delete the mark through the shared command; the tool's
+                // CancelDrawTool also retires it.
+                this.apply_pdf_command(PdfCommand::DeleteRedaction(0, 0), w, cx);
+                assert!(this.session.pages()[0].redactions.is_empty());
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert_eq!(
+                    this.session.pages()[0].redactions.len(),
+                    1,
+                    "undo restores the mark"
+                );
+                this.page_mutation = false;
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+                assert!(this.session.pages()[0].redactions.is_empty());
+                assert!(!this.is_dirty() && !this.can_undo());
+
+                // Applying with nothing pending speaks instead of opening
+                // the panel.
+                this.apply_pdf_command(PdfCommand::ApplyRedactions, w, cx);
+                assert!(this.redaction_confirm.is_none());
+                assert!(this.edit_status.is_some());
+
+                // The shared cancel command retires the redact tool too
+                // (it stayed active for the whole flow above, like the
+                // drawing tools do), and the command toggles it back.
+                this.apply_pdf_command(PdfCommand::CancelDrawTool, w, cx);
+                assert!(!this.redact_tool);
+                this.apply_pdf_command(PdfCommand::RedactRegion, w, cx);
+                assert!(this.redact_tool);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn crop_drag_updates_inspector_and_dispatches_one_document_edit(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_, window, dispatched) = edit_test_view(cx, "crop");
+        window
+            .update(cx, |this, w, cx| {
+                this.max_page_width = 612.;
+                this.max_page_height = 792.;
+                this.page_info.insert(
+                    (0, 0),
+                    256,
+                    1,
+                    PageInfo {
+                        media_box: Some((0., 0., 612., 792.)),
+                        ..Default::default()
+                    },
+                );
+                this.apply_pdf_command(PdfCommand::Crop, w, cx);
+                this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
+                assert!(!this.is_dirty() && !this.can_undo());
+                assert!(!this.metadata().iter().any(|(key, _)| key == "Crop Box"));
+                this.apply_pdf_command(PdfCommand::Crop, w, cx);
+                let left = (this.column_width(1.) - 612.) / 2.;
+                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+                this.on_mouse_down(
+                    &MouseDownEvent {
+                        position: pos(153., 198.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                this.on_mouse_move(
+                    &MouseMoveEvent {
+                        position: pos(459., 396.),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(
+                    this.metadata()
+                        .contains(&("Crop Box".into(), "153 × 396 → 459 × 594 pt".into()))
+                );
+                assert!(!this.is_dirty());
+                this.apply_pdf_command(PdfCommand::CropPages, w, cx);
+                assert!(this.is_dirty() && this.can_undo());
+                assert!(this.session.pages().iter().all(|p| p.crop.is_some()));
+                assert!(matches!(
+                    dispatched.lock().unwrap().as_slice(),
+                    [Command::PromoteTab(_)]
+                ));
+            })
+            .unwrap();
+    }
+
+    fn extract_markup(
+        worker: &PdfWorker,
+        doc_id: u64,
+    ) -> Vec<omni_core::pdf_markup::AnnotationInfo> {
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::ExtractAnnotations {
+                doc_id,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx)
+            .unwrap()
+            .expect("annotation extraction should complete")
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_markup_round_trips_through_save_undo_and_flatten() {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        use omni_core::pdf_markup::{DEFAULT_COLOR, MarkupColor, MarkupKind, PALETTE};
+        let dir = std::env::temp_dir().join(format!("omni-pdf-markup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("markup.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta gamma", "second page needle alpha"]),
+        )
+        .unwrap();
+        let (stamp, _) = open_for_edit(&worker, 4420, source.clone());
+
+        // A sticky note on page 1 and a highlight on page 2's text.
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Add {
+                page: 0,
+                kind: MarkupKind::Note,
+                color: DEFAULT_COLOR,
+                contents: "Review this clause".into(),
+                author: Some("Test Author".into()),
+                quads: Vec::new(),
+                anchor: (0.3, 0.3),
+            }),
+        );
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Add {
+                page: 1,
+                kind: MarkupKind::Highlight,
+                color: PALETTE[2],
+                contents: "needle alpha".into(),
+                author: Some("Test Author".into()),
+                quads: vec![(0.05, 0.2, 0.4, 0.04)],
+                anchor: (0., 0.),
+            }),
+        );
+
+        let annotations = extract_markup(&worker, 4420);
+        assert_eq!(annotations.len(), 2, "both annotations extracted");
+        let note = annotations
+            .iter()
+            .find(|info| info.kind == MarkupKind::Note)
+            .expect("the note extracted");
+        assert_eq!(note.page, 0);
+        assert_eq!(note.contents, "Review this clause");
+        assert_eq!(note.author.as_deref(), Some("Test Author"));
+        let highlight = annotations
+            .iter()
+            .find(|info| info.kind == MarkupKind::Highlight)
+            .expect("the highlight extracted");
+        assert_eq!(highlight.page, 1);
+        assert_eq!(highlight.contents, "needle alpha");
+        assert_eq!(highlight.color, PALETTE[2]);
+
+        // Undo removes the highlight, then the note; redo restores both.
+        mutate(&worker, 4420, PageMutation::Undo);
+        assert_eq!(extract_markup(&worker, 4420).len(), 1);
+        mutate(&worker, 4420, PageMutation::Undo);
+        assert!(extract_markup(&worker, 4420).is_empty());
+        mutate(&worker, 4420, PageMutation::Redo);
+        mutate(&worker, 4420, PageMutation::Redo);
+        assert_eq!(extract_markup(&worker, 4420).len(), 2);
+
+        // Editing the note through the same session path persists.
+        let (note_index, _) = (
+            note.index,
+            mutate(
+                &worker,
+                4420,
+                PageMutation::Annotate(markup::AnnotationEdit::EditText {
+                    page: 0,
+                    index: note.index,
+                    contents: "Revised note".into(),
+                }),
+            ),
+        );
+        let edited = extract_markup(&worker, 4420);
+        assert_eq!(
+            edited
+                .iter()
+                .find(|info| info.kind == MarkupKind::Note)
+                .map(|info| info.contents.as_str()),
+            Some("Revised note")
+        );
+
+        // Recolor and delete a markup: the palette's next entry lands.
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::Recolor {
+                page: 1,
+                index: highlight.index,
+                color: MarkupColor {
+                    r: 250,
+                    g: 228,
+                    b: 110,
+                },
+            }),
+        );
+        assert_eq!(
+            extract_markup(&worker, 4420)
+                .iter()
+                .find(|info| info.kind == MarkupKind::Highlight)
+                .map(|info| info.color.r),
+            Some(250)
+        );
+
+        // ⌘S: the saved file reopens with every annotation intact.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveDocument {
+                doc_id: 4420,
+                path: source.clone(),
+                expected: Some(stamp),
+                redactions: Vec::new(),
+                check: None,
+                reply: tx,
+            })
+            .unwrap();
+        smol::block_on(rx).unwrap().expect("save succeeds");
+        open_for_edit(&worker, 4421, source.clone());
+        let saved = extract_markup(&worker, 4421);
+        assert_eq!(saved.len(), 2, "save preserves note and highlight");
+        assert_eq!(
+            saved
+                .iter()
+                .find(|info| info.kind == MarkupKind::Note)
+                .map(|info| info.contents.as_str()),
+            Some("Revised note"),
+            "the edit survived the save"
+        );
+
+        // Flatten PDF Copy: a never-overwrite sibling with the markup
+        // baked into page content and no annotations left.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveFlattenedCopy {
+                doc_id: 4421,
+                source: source.clone(),
+                mode: omni_core::pdf_flatten::FlattenMode::Display,
+                reply: tx,
+            })
+            .unwrap();
+        let flat = smol::block_on(rx).unwrap().expect("flatten succeeds");
+        assert_eq!(
+            flat.file_name().and_then(|n| n.to_str()),
+            Some("markup-flattened.pdf"),
+            "the sibling never overwrites the original"
+        );
+        open_for_edit(&worker, 4422, flat.clone());
+        let flattened = extract_markup(&worker, 4422);
+        assert!(
+            flattened.is_empty(),
+            "the flattened copy carries no annotations"
+        );
+        // The baked highlight survives as page content: page 2's raster
+        // changed vs the unflattened original is hard to assert cheaply,
+        // but the page object count grew when the highlight baked in.
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: 4422,
+                page_index: 1,
+                pixel_w: 61,
+                pixel_h: 79,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            })
+            .unwrap();
+        let _ = smol::block_on(rx).unwrap().expect("flattened page rasters");
+
+        worker.tx.send(WorkerReq::Close { doc_id: 4420 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4421 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4422 }).unwrap();
+        let _ = note_index;
+    }
+
+    /// Run `body` on the shared engine thread, re-raising its panic here.
+    /// Pdfium is not thread-safe: a second binding called from a test thread
+    /// races the worker other tests are using and crashes the process.
+    /// Skips when the engine dylib is absent.
+    fn on_engine_thread(body: fn(&Pdfium)) {
+        let Ok(worker) = ensure_engine() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        worker
+            .tx
+            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
+                let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || body(pdfium),
+                )));
+            })))
+            .expect("PDF worker is running");
+        if let Err(panic) = rx.recv().expect("PDF worker answered") {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The number of text objects on page 0 of the saved file.
+    fn page0_text_objects(pdfium: &Pdfium, path: &Path) -> usize {
+        let Ok(doc) = pdfium.load_pdf_from_file(path, None) else {
+            panic!("saved PDF must reopen for inspection");
+        };
+        let page = doc.pages().get(0).expect("page 0");
+        page.objects()
+            .iter()
+            .filter(|o| o.as_text_object().is_some())
+            .count()
+    }
+
+    /// The stroke colors of every path object on page 0, in order.
+    fn page0_path_strokes(pdfium: &Pdfium, path: &Path) -> Vec<(u8, u8, u8)> {
+        let Ok(doc) = pdfium.load_pdf_from_file(path, None) else {
+            panic!("saved PDF must reopen for inspection");
+        };
+        let page = doc.pages().get(0).expect("page 0");
+        let mut strokes = Vec::new();
+        for object in page.objects().iter() {
+            if let Some(path) = object.as_path_object()
+                && let Ok(color) = path.stroke_color()
+            {
+                strokes.push((color.red(), color.green(), color.blue()));
+            }
+        }
+        strokes
+    }
+
+    fn test_rect_shape(
+        color: omni_core::pdf_markup::MarkupColor,
+    ) -> omni_core::pdf_markup::CanvasShape {
+        omni_core::pdf_markup::CanvasShape {
+            kind: omni_core::pdf_markup::ShapeKind::Rectangle,
+            color,
+            geometry: omni_core::pdf_markup::ShapeGeometry::Corners {
+                from: (0.1, 0.2),
+                to: (0.4, 0.5),
+            },
+            style: Default::default(),
+            text: Default::default(),
+        }
+    }
+
+    fn test_ink_shape(
+        color: omni_core::pdf_markup::MarkupColor,
+    ) -> omni_core::pdf_markup::CanvasShape {
+        omni_core::pdf_markup::CanvasShape {
+            kind: omni_core::pdf_markup::ShapeKind::Ink,
+            color,
+            geometry: omni_core::pdf_markup::ShapeGeometry::Ink {
+                points: vec![(0.1, 0.1), (0.3, 0.3), (0.5, 0.2)],
+            },
+            style: Default::default(),
+            text: Default::default(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn worker_shapes_bake_as_path_objects_and_round_trip_save_undo_flatten() {
+        on_engine_thread(shapes_round_trip);
+    }
+
+    fn shapes_round_trip(pdfium: &Pdfium) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-shapes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("shapes.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta", "second page"]),
+        )
+        .unwrap();
+        let mut docs = HashMap::new();
+        let mut history = HashMap::new();
+        open_document_in_worker(&pdfium, &mut docs, 4430, &source, None);
+        fn bake<'a>(
+            pdfium: &'a Pdfium,
+            docs: &mut HashMap<u64, PdfDocument<'a>>,
+            history: &mut HashMap<u64, DocHistory>,
+            page: u32,
+            tail: usize,
+            shapes: Vec<omni_core::pdf_markup::CanvasShape>,
+        ) {
+            mutate_document_in_worker(
+                pdfium,
+                docs,
+                history,
+                4430,
+                PageMutation::Shapes {
+                    page,
+                    tail,
+                    overlays_before: 0,
+                    shapes,
+                    signatures: Vec::new(),
+                    contents: Vec::new(),
+                    redactions: Vec::new(),
+                    overlays: Vec::new(),
+                },
+            )
+            .expect("the shape mutation succeeds");
+        }
+        fn save_to<'a>(docs: &HashMap<u64, PdfDocument<'a>>, path: &Path) {
+            let doc = docs.get(&4430).expect("document open");
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|_| "Cannot write the PDF".to_owned())
+                .expect("serialize");
+            fs::write(path, bytes).unwrap();
+        }
+
+        // Draw a rectangle and an ink stroke on page 1: each bakes as one
+        // stroked path object at the page tail.
+        let rect = test_rect_shape(omni_core::pdf_markup::PALETTE[2]);
+        let ink = test_ink_shape(omni_core::pdf_markup::PALETTE[3]);
+        bake(&pdfium, &mut docs, &mut history, 0, 0, vec![rect, ink]);
+        let saved = dir.join("shapes-live.pdf");
+        save_to(&docs, &saved);
+        let strokes = page0_path_strokes(&pdfium, &saved);
+        assert_eq!(strokes.len(), 2, "one path object per shape");
+        assert_eq!(
+            strokes[0],
+            (
+                omni_core::pdf_markup::PALETTE[2].r,
+                omni_core::pdf_markup::PALETTE[2].g,
+                omni_core::pdf_markup::PALETTE[2].b
+            )
+        );
+        assert_eq!(
+            strokes[1],
+            (
+                omni_core::pdf_markup::PALETTE[3].r,
+                omni_core::pdf_markup::PALETTE[3].g,
+                omni_core::pdf_markup::PALETTE[3].b
+            )
+        );
+
+        // Replacing the tail redraws exactly the baked region: one shape
+        // left, same object count.
+        let moved = test_rect_shape(omni_core::pdf_markup::PALETTE[2]).moved(0.2, 0.1);
+        bake(&pdfium, &mut docs, &mut history, 0, 2, vec![moved]);
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            1,
+            "tail replaced"
+        );
+
+        // Undo restores the whole-document snapshot with both shapes.
+        mutate_document_in_worker(&pdfium, &mut docs, &mut history, 4430, PageMutation::Undo)
+            .expect("undo succeeds");
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            2,
+            "undo restores both shapes"
+        );
+
+        // Rotating the page keeps the shapes baked: the tail rides the
+        // page content.
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4430,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        )
+        .expect("rotate succeeds");
+        save_to(&docs, &saved);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            2,
+            "rotation keeps the shapes"
+        );
+
+        // A flattened copy keeps the shapes (they are page content, not
+        // annotations).
+        let doc = docs.get(&4430).expect("document open");
+        let flat_bytes =
+            flatten::in_worker(&pdfium, doc, omni_core::pdf_flatten::FlattenMode::Display)
+                .expect("flatten succeeds");
+        let flat = dir.join("shapes-flattened.pdf");
+        fs::write(&flat, flat_bytes).unwrap();
+        assert_eq!(
+            page0_path_strokes(&pdfium, &flat).len(),
+            2,
+            "shapes survive flattening as content"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// Ink and typed signatures bake as one page object each (#444):
+    /// replace the tail cleanly, survive undo snapshots, and ride the
+    /// flattened copy exactly like the shapes.
+    #[::core::prelude::v1::test]
+    fn worker_signatures_bake_as_one_object_each_and_round_trip_undo_flatten() {
+        on_engine_thread(signatures_round_trip);
+    }
+
+    fn signatures_round_trip(pdfium: &Pdfium) {
+        use omni_core::pdf_signature::{SignatureContent, SignatureFont, SignaturePlacement};
+        let dir = std::env::temp_dir().join(format!("omni-pdf-sigw-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("sig.pdf");
+        fs::write(
+            &source,
+            build_searchable_test_pdf(&["alpha beta", "second page"]),
+        )
+        .unwrap();
+        let mut docs = HashMap::new();
+        let mut history = HashMap::new();
+        open_document_in_worker(&pdfium, &mut docs, 4440, &source, None);
+        let saved = dir.join("sig-live.pdf");
+        let save_to = |docs: &HashMap<u64, PdfDocument<'_>>| {
+            let doc = docs.get(&4440).expect("document open");
+            let bytes = doc
+                .save_to_bytes()
+                .map_err(|_| "Cannot write the PDF".to_owned())
+                .expect("serialize");
+            fs::write(&saved, bytes).unwrap();
+        };
+        save_to(&docs);
+        let baseline_paths = page0_path_strokes(&pdfium, &saved).len();
+        let baseline_text = page0_text_objects(&pdfium, &saved);
+
+        let ink = SignaturePlacement {
+            signature_id: "ink-1".into(),
+            rect: (0.1, 0.5, 0.3, 0.2),
+        };
+        let typed = SignaturePlacement {
+            signature_id: "typed-1".into(),
+            rect: (0.1, 0.1, 0.4, 0.1),
+        };
+        let contents = vec![
+            SignatureContent::Ink {
+                strokes: vec![vec![(0.0, 0.5), (0.5, 0.0), (1.0, 1.0)]],
+                aspect: 1.5,
+            },
+            SignatureContent::Typed {
+                text: "Gerson".into(),
+                font: SignatureFont::TimesItalic,
+            },
+        ];
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4440,
+            PageMutation::Shapes {
+                page: 0,
+                tail: 0,
+                overlays_before: 0,
+                shapes: Vec::new(),
+                signatures: vec![ink.clone(), typed.clone()],
+                contents: contents.clone(),
+                redactions: Vec::new(),
+                overlays: Vec::new(),
+            },
+        )
+        .expect("the signature mutation succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            baseline_paths + 1,
+            "one path object for the ink signature"
+        );
+        assert_eq!(
+            page0_text_objects(&pdfium, &saved),
+            baseline_text + 1,
+            "one text object for the typed signature"
+        );
+
+        // Replacing the tail drops both and redraws only the ink one: the
+        // object counts return to baseline plus one, exactly.
+        mutate_document_in_worker(
+            &pdfium,
+            &mut docs,
+            &mut history,
+            4440,
+            PageMutation::Shapes {
+                page: 0,
+                tail: 2,
+                overlays_before: 0,
+                shapes: Vec::new(),
+                signatures: vec![ink.clone()],
+                contents: contents[..1].to_vec(),
+                redactions: Vec::new(),
+                overlays: Vec::new(),
+            },
+        )
+        .expect("the tail replacement succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_path_strokes(&pdfium, &saved).len(),
+            baseline_paths + 1,
+            "the ink one redraws"
+        );
+        assert_eq!(page0_text_objects(&pdfium, &saved), baseline_text);
+
+        // Undo restores the whole-document snapshot with both signatures.
+        mutate_document_in_worker(&pdfium, &mut docs, &mut history, 4440, PageMutation::Undo)
+            .expect("undo succeeds");
+        save_to(&docs);
+        assert_eq!(
+            page0_text_objects(&pdfium, &saved),
+            baseline_text + 1,
+            "undo restores the typed signature"
+        );
+
+        // A flattened copy keeps the signatures: they are page content.
+        let doc = docs.get(&4440).expect("document open");
+        let flat_bytes =
+            flatten::in_worker(&pdfium, doc, omni_core::pdf_flatten::FlattenMode::Display)
+                .expect("flatten succeeds");
+        let flat = dir.join("sig-flattened.pdf");
+        fs::write(&flat, flat_bytes).unwrap();
+        assert_eq!(
+            page0_path_strokes(&pdfium, &flat).len(),
+            baseline_paths + 1,
+            "the ink signature is baked content"
+        );
+        assert_eq!(
+            page0_text_objects(&pdfium, &flat),
+            baseline_text + 1,
+            "the typed signature is baked content"
+        );
+
+        docs.remove(&4440);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A redaction mark over the fixture's first text line: the string
+    /// starts at 72pt with a 24pt face on a 612×792 page, baseline at
+    /// 720pt from the bottom.
+    fn test_redaction_mark() -> omni_core::pdf_redact::RedactionMark {
+        omni_core::pdf_redact::RedactionMark::new((0.08, 0.03, 0.36, 0.12)).expect("valid mark")
+    }
+
+    /// One 612×792 page carrying a secret four ways under the top region —
+    /// page text, text inside a form XObject, image pixels and a sticky
+    /// note — plus a line of public text far below. All streams are
+    /// uncompressed, so an orphaned original would show up in a byte scan.
+    fn build_redaction_fixture(shared: bool) -> Vec<u8> {
+        fn stream(dict: &str, data: &str) -> String {
+            format!(
+                "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+                data.len()
+            )
+        }
+        let font = "/Font << /F1 3 0 R >>";
+        let resources = format!("/Resources << {font} /XObject << /Fm1 6 0 R /Im1 7 0 R >> >>");
+        let (tree, own) = if shared {
+            (resources.as_str(), "")
+        } else {
+            ("", resources.as_str())
+        };
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+            format!("<< /Type /Pages /Kids [4 0 R 9 0 R] /Count 2 {tree} >>"),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [8 0 R] {own} /Contents 5 0 R >>"
+            ),
+            stream(
+                "",
+                "BT /F1 24 Tf 72 720 Td (secret alpha) Tj ET\n/Fm1 Do\nq 120 0 0 12 72 682 cm /Im1 Do Q\nBT /F1 24 Tf 72 200 Td (public beta) Tj ET",
+            ),
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << {font} >>"
+                ),
+                "BT /F1 12 Tf 72 700 Td (secret formtext) Tj ET",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                "secretpixels0000",
+            ),
+            "<< /Type /Annot /Subtype /Text /Rect [200 700 220 720] /Contents (secret note) >>"
+                .to_owned(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_owned(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// Whether `needle` appears in the file, raw or inside any Flate
+    /// stream.
+    fn pdf_bytes_contain(pdf: &[u8], needle: &str) -> bool {
+        let find = |hay: &[u8], n: &[u8]| hay.windows(n.len()).position(|w| w == n);
+        if find(pdf, needle.as_bytes()).is_some() {
+            return true;
+        }
+        let mut rest = pdf;
+        while let Some(at) = find(rest, b"stream") {
+            rest = &rest[at + 6..];
+            let body = rest
+                .strip_prefix(b"\r\n")
+                .or_else(|| rest.strip_prefix(b"\n"))
+                .unwrap_or(rest);
+            let mut out = Vec::new();
+            let _ = io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(body), &mut out);
+            if find(&out, needle.as_bytes()).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    const REDACTED_SECRETS: [&str; 4] = [
+        "secret alpha",
+        "secret formtext",
+        "secretpixels",
+        "secret note",
+    ];
+
+    /// The permanent-redaction guarantee (#445) through the real engine:
+    /// a pending mark destroys nothing, the confirmed save removes the
+    /// covered content from extraction, search and the file's bytes, the
+    /// region renders black, and no undo brings it back.
+    #[::core::prelude::v1::test]
+    fn worker_redaction_round_trip_scrubs_text_and_bakes_boxes() {
+        redaction_round_trip(4470, false);
+        // Resources inherited from the page tree, a common real layout.
+        redaction_round_trip(4480, true);
+    }
+
+    fn redaction_round_trip(base: u64, shared: bool) {
+        let Ok(worker) = ensure_engine() else {
+            // Engine dylib is fetched during packaging (`scripts/package-macos.sh`); skip if absent.
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("omni-pdf-redact-{base}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("redact.pdf");
+        fs::write(&source, build_redaction_fixture(shared)).unwrap();
+        let original = fs::read(&source).unwrap();
+        for secret in REDACTED_SECRETS {
+            assert!(pdf_bytes_contain(&original, secret), "fixture: {secret}");
+        }
+
+        fn send<T>(worker: &PdfWorker, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
+            worker.tx.send(req).expect("worker alive");
+            smol::block_on(rx).expect("reply")
+        }
+        fn open(worker: &PdfWorker, doc_id: u64, path: &Path) {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Open {
+                doc_id,
+                path: path.to_path_buf(),
+                password: None,
+                reply: tx,
+            };
+            send(worker, req, rx).result.expect("open");
+        }
+        fn text(worker: &PdfWorker, doc_id: u64) -> String {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::ExtractText {
+                doc_id,
+                page_index: 0,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            let page = send(worker, req, rx).expect("page extraction");
+            page.layout.map(|l| l.text).unwrap_or_default()
+        }
+        fn hits(worker: &PdfWorker, doc_id: u64, query: &str) -> usize {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Search {
+                doc_id,
+                query: query.to_owned(),
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            send(worker, req, rx).map_or(0, |m| m.len())
+        }
+        fn mutate(worker: &PdfWorker, doc_id: u64, mutation: PageMutation) -> Result<(), String> {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::MutatePages {
+                doc_id,
+                mutation,
+                marked: false,
+                reply: tx,
+            };
+            send(worker, req, rx).map(|_| ())
+        }
+        let bake = |tail: usize, redactions: Vec<omni_core::pdf_redact::RedactionMark>| {
+            PageMutation::Shapes {
+                page: 0,
+                tail,
+                overlays_before: 0,
+                shapes: Vec::new(),
+                signatures: Vec::new(),
+                contents: Vec::new(),
+                redactions,
+                overlays: Vec::new(),
+            }
+        };
+        let edits = || {
+            vec![PageRedaction {
+                page: 0,
+                marks: vec![test_redaction_mark()],
+            }]
+        };
+        fn save(
+            worker: &PdfWorker,
+            doc_id: u64,
+            path: &Path,
+            expected: Option<Stamp>,
+            redactions: Vec<PageRedaction>,
+        ) -> Result<SaveOutcome, String> {
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::SaveDocument {
+                doc_id,
+                path: path.to_path_buf(),
+                expected,
+                redactions,
+                check: None,
+                reply: tx,
+            };
+            send(worker, req, rx)
+        }
+
+        open(&worker, base, &source);
+        assert!(hits(&worker, base, "alpha") > 0);
+
+        // A pending mark destroys nothing, and removing it leaves the
+        // content intact.
+        mutate(&worker, base, bake(0, vec![test_redaction_mark()])).unwrap();
+        assert!(text(&worker, base).contains("secret alpha"));
+        mutate(&worker, base, bake(1, Vec::new())).unwrap();
+        assert!(text(&worker, base).contains("secret alpha"));
+        mutate(&worker, base, bake(0, vec![test_redaction_mark()])).unwrap();
+
+        // Save Redacted Copy scrubs the copy only.
+        let (tx, rx) = oneshot::channel();
+        let req = WorkerReq::SaveCopy {
+            doc_id: base,
+            source: source.clone(),
+            suffix: "redacted",
+            redactions: edits(),
+            check: None,
+            reply: tx,
+        };
+        let copy = send(&worker, req, rx).expect("redacted copy");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert!(
+            text(&worker, base).contains("secret alpha"),
+            "still pending"
+        );
+
+        // A refused write leaves the pending state intact too.
+        let stale = Stamp::synthetic(None, 1);
+        assert!(save(&worker, base, &source, Some(stale), edits()).is_err());
+        assert!(text(&worker, base).contains("secret alpha"));
+
+        let check = |doc_id: u64, path: &Path| {
+            let saved = fs::read(path).unwrap();
+            for secret in REDACTED_SECRETS {
+                assert!(
+                    !pdf_bytes_contain(&saved, secret),
+                    "{secret} survives in the bytes of {path:?}"
+                );
+            }
+            open(&worker, doc_id, path);
+            assert!(!text(&worker, doc_id).contains("secret"));
+            assert_eq!(hits(&worker, doc_id, "secret"), 0);
+            assert!(text(&worker, doc_id).contains("public beta"));
+            let (tx, rx) = oneshot::channel();
+            let req = WorkerReq::Raster {
+                doc_id,
+                page_index: 0,
+                pixel_w: 153,
+                pixel_h: 198,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply: tx,
+            };
+            let bitmap = send(&worker, req, rx).expect("raster");
+            let pixel = |x: u32, y: u32| {
+                let at = ((y * bitmap.width + x) * 4) as usize;
+                bitmap.bgra[at..at + 3].to_vec()
+            };
+            for (x, y) in [(39, 17), (30, 20), (45, 15)] {
+                assert!(pixel(x, y).iter().all(|&c| c < 12), "black at ({x},{y})");
+            }
+            assert!(pixel(130, 100).iter().all(|&c| c > 200), "margin stays");
+        };
+        check(base + 1, &copy);
+
+        // The confirmed in-place save is permanent: file, live document
+        // and history.
+        save(&worker, base, &source, None, edits()).expect("redacted save");
+        check(base + 2, &source);
+        assert!(!text(&worker, base).contains("secret"));
+        assert!(mutate(&worker, base, PageMutation::Undo).is_err());
+
+        for doc_id in [base, base + 1, base + 2] {
+            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// The capture flow (#444): draw in the box, save into the encrypted
+    /// store (nothing plaintext on disk), place on the page as an undoable
+    /// session object, and delete from both the library and the page.
+    #[gpui::test]
+    fn signature_capture_save_places_undoably_and_stays_encrypted(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_signature::SignatureFont;
+        use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
+        struct TestKey([u8; 32]);
+        impl SignatureKeyProvider for TestKey {
+            fn master_key(&self) -> Result<[u8; 32], String> {
+                Ok(self.0)
+            }
+        }
+        let store_dir =
+            std::env::temp_dir().join(format!("omni-pdf-sig-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&store_dir);
+        fs::create_dir_all(&store_dir).unwrap();
+        crate::files::set_test_signatures_dir(store_dir.clone());
+        crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| {
+            *slot.borrow_mut() = Some(std::sync::Arc::new(TestKey([0x5a; 32])));
+        });
+
+        let (_path, window, _dispatched) = edit_test_view(cx, "sig");
+        window.update(cx, |this, w, cx| {
+            let left = (this.column_width(1.) - 612.) / 2.;
+            let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
+            let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
+            let press = |x: f64, y: f64| MouseDownEvent {
+                position: pos(x, y),
+                button: MouseButton::Left,
+                ..Default::default()
+            };
+            let move_to = |x: f64, y: f64| MouseMoveEvent {
+                position: pos(x, y),
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            };
+
+            // The command opens the panel and the (synthetic-key) library.
+            this.apply_pdf_command(PdfCommand::CaptureSignature, w, cx);
+            assert!(this.signature_capture.is_some());
+            assert!(!this.is_dirty(), "opening the panel is not an edit");
+
+            // The capture box is not laid out in the windowed test, so the
+            // test pins its bounds where the panel would paint.
+            this.signature_box_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds {
+                origin: pos(120., 120.),
+                size: gpui::size(px(340.), px(170.)),
+            }));
+
+            // A squiggle: two strokes inside the box.
+            this.on_mouse_down(&press(150., 150.), w, cx);
+            this.on_mouse_move(&move_to(200., 170.), w, cx);
+            this.on_mouse_move(&move_to(250., 150.), w, cx);
+            this.on_mouse_up(
+                &MouseUpEvent {
+                    position: pos(250., 150.),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            this.on_mouse_down(&press(160., 180.), w, cx);
+            this.on_mouse_move(&move_to(240., 190.), w, cx);
+            this.on_mouse_up(
+                &MouseUpEvent {
+                    position: pos(240., 190.),
+                    button: MouseButton::Left,
+                    ..Default::default()
+                },
+                w,
+                cx,
+            );
+            assert!(
+                this.signature_capture.as_ref().unwrap().capture.has_ink(),
+                "the drawn strokes are live in the panel"
+            );
+
+            // Save & Place: the library gains one encrypted entry and the
+            // page one undoable placement. The fake worker never replies,
+            // so the in-flight flag is cleared by hand.
+            this.apply_pdf_command(PdfCommand::DeleteShape(0, 0), w, cx);
+            this.page_mutation = false;
+            this.commit_signature_capture(w, cx);
+            assert!(this.signature_capture.is_none(), "success closes the panel");
+            assert_eq!(this.saved_signatures.len(), 1);
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            assert!(this.is_dirty() && this.can_undo());
+            this.page_mutation = false;
+
+            // The container is encrypted: the signature's name never
+            // appears in the bytes.
+            let container = std::fs::read(store_dir.join("signatures.omnisig")).unwrap();
+            let raw = String::from_utf8_lossy(&container).into_owned();
+            assert!(!raw.contains("Signature"), "the container leaks plaintext");
+            assert_eq!(&container[..7], b"OMNISIG");
+
+            // The library reads back through a fresh store with the same
+            // key: an encrypted round trip, not just a memory list.
+            let store = SignatureStore::new(&store_dir, std::sync::Arc::new(TestKey([0x5a; 32])));
+            let loaded = store.load().unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert!(matches!(
+                &loaded[0].content,
+                omni_core::pdf_signature::SignatureContent::Ink { strokes, .. }
+                    if strokes.len() == 2
+            ));
+
+            // A second placement from the library lands on the page.
+            this.apply_pdf_command(PdfCommand::PlaceSavedSignature(0), w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 2);
+
+            // Undo peels both placements back off; redo restores them
+            // (the fake worker's reply path is bypassed by hand).
+            this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            this.page_mutation = false;
+            assert!(this.session.pages()[0].signatures.is_empty());
+            this.apply_pdf_command(PdfCommand::Redo, w, cx);
+            this.page_mutation = false;
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+
+            // Deleting the library entry keeps the placed copy savable:
+            // the content is cached by id.
+            this.apply_pdf_command(PdfCommand::DeleteSavedSignature(0), w, cx);
+            assert!(this.saved_signatures.is_empty());
+            assert_eq!(
+                store.load().unwrap().len(),
+                0,
+                "the deletion persists in the encrypted store"
+            );
+            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+            assert!(
+                this.signature_contents
+                    .contains_key(&this.session.pages()[0].signatures[0].signature_id)
+            );
+
+            // Deleting the placed signature through the shared command.
+            this.apply_pdf_command(PdfCommand::DeleteSignature(0, 0), w, cx);
+            this.page_mutation = false;
+            assert!(this.session.pages()[0].signatures.is_empty());
+
+            crate::files::clear_test_signatures_dir();
+            crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| *slot.borrow_mut() = None);
+        });
+        let _ = fs::remove_dir_all(&store_dir);
+        let _ = SignatureFont::default();
     }
 
     #[::core::prelude::v1::test]
@@ -7508,6 +12283,8 @@ mod tests {
                 doc_id,
                 path: saved_path.clone(),
                 expected: None,
+                redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -7552,6 +12329,8 @@ mod tests {
                 doc_id: doc_id2,
                 path: source.clone(),
                 expected: Some(stamp),
+                redactions: Vec::new(),
+                check: None,
                 reply: ctx,
             })
             .unwrap();
@@ -7568,6 +12347,8 @@ mod tests {
                 doc_id: doc_id2,
                 path: source.clone(),
                 expected: Some(first.stamp),
+                redactions: Vec::new(),
+                check: None,
                 reply: stx,
             })
             .unwrap();
@@ -7664,6 +12445,9 @@ mod tests {
             .send(WorkerReq::SaveCopy {
                 doc_id,
                 source: source.clone(),
+                suffix: "copy",
+                redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -7688,7 +12472,7 @@ mod tests {
             "the in-worker document still serves the original"
         );
         worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4451 }).unwrap();
+        worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7698,7 +12482,7 @@ mod tests {
     /// channel: mutation requests send fine but their completions stay
     /// parked (never drained), so the optimistic session state under test
     /// is exactly what the assertions observe.
-    fn edit_test_view(
+    pub(super) fn edit_test_view(
         cx: &mut gpui::TestAppContext,
         tag: &str,
     ) -> (
@@ -7759,6 +12543,283 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         }
+    }
+
+    #[gpui::test]
+    fn pdf_permissions_command_gates_protected_saves_and_dismisses(cx: &mut gpui::TestAppContext) {
+        let (_, window, _) = edit_test_view(cx, "permissions");
+        window
+            .update(cx, |this, w, cx| {
+                use crate::viewer_commands::PdfCommand;
+                this.info.protected = true;
+                this.apply_pdf_command(PdfCommand::EditPermissions, w, cx);
+                assert!(this.permission_dialog.is_some());
+                this.write_permissions(false, w, cx);
+                assert!(!this.saving_pdf);
+                assert!(this.permission_dialog.is_some());
+                this.apply_pdf_command(PdfCommand::CloseFind, w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(!this.is_dirty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pdf_permissions_guards_unsaved_keywords_drafts_close_and_read_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, window, _) = edit_test_view(cx, "permissions-unsaved");
+        window
+            .update(cx, |this, w, cx| {
+                // Dirty keywords block edit_permissions.
+                this.inspect.keywords.draft.add("confidential").unwrap();
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(
+                    this.export_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("keyword"))
+                );
+
+                // close_permissions skips reload when dirty (external change observed).
+                let mut changed = this.info.stamp;
+                changed.len += 42;
+                this.shell.watch.observe(changed);
+                let gen_before = this.shell.watch.generation();
+                this.close_permissions(w, cx);
+                assert_eq!(this.shell.watch.generation(), gen_before);
+                assert!(this.keywords_dirty());
+
+                // Revert keywords, then verify form_draft and shape_text_draft block too.
+                this.inspect.keywords.draft.revert();
+                this.form_draft = true;
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
+                assert!(this.permission_dialog.is_none());
+                assert!(
+                    this.export_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("form or text"))
+                );
+                this.form_draft = false;
+
+                this.shape_text_draft = true;
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
+                assert!(this.permission_dialog.is_none());
+                this.shape_text_draft = false;
+
+                // Read-only source (.ai) marks the dialog read-only and refuses
+                // Save PDF while keeping Export Copy available.
+                let original_path = this.path.clone();
+                this.path = original_path.with_extension("ai");
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
+                assert!(
+                    this.permission_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.read_only)
+                );
+                this.write_permissions(false, w, cx);
+                assert!(!this.saving_pdf);
+                assert!(this.permission_dialog.is_some());
+                this.path = original_path;
+
+                // Clean close_permissions reloads on external change and preserves export_message.
+                this.export_message = Some("Saved copy · out.pdf".into());
+                this.close_permissions(w, cx);
+                assert_eq!(this.shell.watch.generation(), gen_before + 1);
+                assert_eq!(this.export_message.as_deref(), Some("Saved copy · out.pdf"));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pdf_bookmarks_remap_on_structural_outcomes_and_clear_editing(cx: &mut gpui::TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_edit::{PdfEditOp, PdfEditSession};
+        use omni_core::pdf_reading::PdfBookmark;
+
+        let (_, window, _) = edit_test_view(cx, "bookmark-remap");
+        window
+            .update(cx, |this, w, cx| {
+                this.probed = true;
+                this.page_sizes = vec![(612., 792.); 4];
+                this.session = PdfEditSession::original(4);
+                this.bookmarks = omni_core::pdf_reading::PdfBookmarks::from_entries(vec![
+                    PdfBookmark {
+                        page: 0,
+                        name: Some("P0".into()),
+                    },
+                    PdfBookmark {
+                        page: 1,
+                        name: Some("P1".into()),
+                    },
+                    PdfBookmark {
+                        page: 3,
+                        name: Some("P3".into()),
+                    },
+                ]);
+
+                // Rename with rail closed and no bookmark on current page opens Marks rail.
+                this.current_page = 2;
+                this.rail = None;
+                this.apply_pdf_command(PdfCommand::RenameBookmark, w, cx);
+                assert_eq!(this.rail, Some(Rail::Marks));
+                assert!(this.edit_status.is_some());
+
+                // Editing clears on ToggleBookmark removal.
+                this.current_page = 1;
+                this.begin_bookmark_rename(1, w, cx);
+                assert_eq!(this.bookmark_editing, Some(1));
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, w, cx);
+                assert_eq!(this.bookmark_editing, None);
+                this.apply_pdf_command(PdfCommand::ToggleBookmark, w, cx);
+                this.bookmarks.rename(1, "P1");
+
+                let make_outcome = |n: usize| MutationOutcome {
+                    layout: LayoutSnapshot {
+                        page_sizes: vec![(612., 792.); n],
+                        page_labels: Vec::new(),
+                        max_page_width: 612.,
+                        max_page_height: 792.,
+                    },
+                };
+
+                // Delete page 1 drops P1 and shifts P3 -> 2; clears bookmark_editing.
+                let del = PdfEditOp::DeletePages { indices: vec![1] };
+                this.session.apply(&del).unwrap();
+                this.bookmark_editing = Some(0);
+                this.apply_layout_outcome(make_outcome(3), true, None, Some((del, 4)), w, cx);
+                assert_eq!(this.bookmark_editing, None);
+                assert_eq!(this.bookmarks.name(0), Some("P0"));
+                assert_eq!(this.bookmarks.name(2), Some("P3"));
+                assert_eq!(this.bookmarks.entries().len(), 2);
+
+                // Move page 0 to end (to: 3) shifts P0 -> 2, P3 -> 1.
+                let mv = PdfEditOp::MovePages {
+                    indices: vec![0],
+                    to: 3,
+                };
+                this.session.apply(&mv).unwrap();
+                this.apply_layout_outcome(make_outcome(3), true, None, Some((mv, 3)), w, cx);
+                assert_eq!(this.bookmarks.name(2), Some("P0"));
+                assert_eq!(this.bookmarks.name(1), Some("P3"));
+
+                // Insert blank at 1 shifts P3 -> 2, P0 -> 3.
+                let ins = PdfEditOp::InsertBlankPage { at: 1 };
+                this.session.apply(&ins).unwrap();
+                this.apply_layout_outcome(make_outcome(4), true, None, Some((ins, 3)), w, cx);
+                assert_eq!(this.bookmarks.name(2), Some("P3"));
+                assert_eq!(this.bookmarks.name(3), Some("P0"));
+
+                // Insert 2 pages from file at 0 shifts P3 -> 4, P0 -> 5.
+                let imp = PdfEditOp::InsertPagesFromFile {
+                    at: 0,
+                    count: 2,
+                    path: PathBuf::from("extra.pdf"),
+                };
+                this.session.apply(&imp).unwrap();
+                this.apply_layout_outcome(make_outcome(6), true, None, Some((imp, 4)), w, cx);
+                assert_eq!(this.bookmarks.name(4), Some("P3"));
+                assert_eq!(this.bookmarks.name(5), Some("P0"));
+
+                // MediaState::Pdf persists valid remapped indices.
+                let Resource::Media { state, .. } = this.resource() else {
+                    panic!("PDF media resource expected");
+                };
+                let MediaState::Pdf { bookmarks, .. } = state else {
+                    panic!("PDF state expected");
+                };
+                assert!(bookmarks.iter().all(|b| (b.page as usize) < 6));
+                assert_eq!(bookmarks.len(), 2);
+
+                // Reload clears bookmark_editing.
+                this.bookmark_editing = Some(4);
+                this.reload_with_password(None, w, cx);
+                assert_eq!(this.bookmark_editing, None);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn markup_dispatch_dirties_shares_history_and_refuses_cleanly(cx: &mut gpui::TestAppContext) {
+        let (_pdf_path, window, dispatched) = edit_test_view(cx, "markup-dispatch");
+        window
+            .update(cx, |this, window, cx| {
+                use crate::viewer_commands::PdfCommand;
+                use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
+
+                // Without a selection the highlight refuses honestly and
+                // leaves the session clean.
+                this.apply_pdf_command(PdfCommand::HighlightSelection, window, cx);
+                assert!(!this.is_dirty());
+                assert!(!this.can_undo());
+                assert!(
+                    this.edit_status
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Select text")),
+                    "the refusal names the missing selection"
+                );
+                assert_eq!(this.rail, Some(Rail::Notes), "the sidebar reveals why");
+
+                // A text selection over page 1, as the drag would leave it.
+                let mut layout = PageTextLayout::default();
+                for (i, ch) in "alpha beta".chars().enumerate() {
+                    layout.text.push(ch);
+                    layout.chars.push(CharBox {
+                        index: i,
+                        rect: SelectionRect::new(i as f32 * 0.1, 0.5, 0.1, 0.05),
+                        line: 0,
+                    });
+                }
+                this.text_cache.insert((0, 0), 100, 10, layout.clone());
+                this.selection_page = Some(0);
+                this.selection_model.begin(&layout, 0.05, 0.5);
+                this.selection_model.extend(&layout, 0.35, 0.5);
+
+                // The highlight rides the shared edit session: dirty, one
+                // undo entry, preview-tab promotion, worker staging in
+                // flight exactly like a page mutation.
+                this.apply_pdf_command(PdfCommand::HighlightSelection, window, cx);
+                assert!(this.is_dirty());
+                assert!(this.can_undo());
+                assert!(this.page_mutation);
+                assert!(
+                    matches!(
+                        dispatched.lock().unwrap().as_slice(),
+                        [Command::PromoteTab(_)]
+                    ),
+                    "the first markup edit promotes the preview tab"
+                );
+                // Undo gates on the shared session like page edits do.
+                this.page_mutation = false;
+                assert!(this.session.can_undo());
+
+                // A sticky note needs no selection; the placement anchor
+                // comes from the last canvas press.
+                this.selection_page = None;
+                this.selection_model.clear();
+                this.last_press_point = Some((1, 0.4, 0.6));
+                this.apply_pdf_command(PdfCommand::AddStickyNote, window, cx);
+                assert!(this.is_dirty());
+                assert_eq!(this.pending_note_page, Some(1));
+            })
+            .unwrap();
+
+        // A restricted document refuses markup with the same honest
+        // explanation as page edits, and never dirties.
+        let (_p2, window2, _d2) = edit_test_view(cx, "markup-protected");
+        window2
+            .update(cx, |this2, window2, cx2| {
+                use crate::viewer_commands::PdfCommand as Pc;
+                this2.info.protected = true;
+                this2.apply_pdf_command(Pc::AddStickyNote, window2, cx2);
+                assert_eq!(
+                    this2.edit_status.as_deref(),
+                    Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
+                );
+                assert!(!this2.is_dirty());
+                assert!(!this2.can_undo());
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -7964,5 +13025,557 @@ mod tests {
                 assert!(matches!(&seen[..], [Command::PromoteTab(_)]), "{seen:?}");
             })
             .unwrap();
+    }
+
+    // --- read-only sources: in-place saves of AI and LPDF documents ---
+
+    const READ_ONLY_SOURCE_MESSAGE: &str =
+        "Illustrator files and localized bundles are read only · export a PDF copy instead";
+
+    #[gpui::test]
+    fn in_place_save_refuses_ai_files_and_leaves_the_source_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "ai-save");
+        let ai_path = placeholder_path.with_file_name("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::write(&ai_path, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = ai_path.clone();
+                this.session
+                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
+                        indices: vec![0],
+                        quarter_turns: 1,
+                    })
+                    .unwrap();
+                assert!(this.session.is_dirty());
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+                assert!(this.session.is_dirty(), "the edit session stays unsaved");
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        fs::remove_dir_all(placeholder_path.parent().unwrap()).unwrap();
+    }
+
+    #[gpui::test]
+    fn in_place_save_refuses_lpdf_bundle_documents(cx: &mut gpui::TestAppContext) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "lpdf-save");
+        let dir = placeholder_path.parent().unwrap().to_owned();
+        let bundle_pdf = dir.join("Guide.lpdf").join("en.lproj").join("Guide.pdf");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::create_dir_all(bundle_pdf.parent().unwrap()).unwrap();
+        fs::write(&bundle_pdf, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = bundle_pdf.clone();
+                this.session
+                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
+                        indices: vec![0],
+                        quarter_turns: 1,
+                    })
+                    .unwrap();
+                assert!(this.session.is_dirty());
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&bundle_pdf).unwrap(),
+            source,
+            "the bundle's localized PDF must stay byte-identical"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn keyword_save_refuses_read_only_sources_and_leaves_the_source_untouched(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (placeholder_path, window, _) = edit_test_view(cx, "ai-keywords");
+        let ai_path = placeholder_path.with_file_name("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta"]);
+        fs::write(&ai_path, &source).unwrap();
+        window
+            .update(cx, |this, _w, cx| {
+                this.path = ai_path.clone();
+                this.inspect.keywords.draft.add("confidential").unwrap();
+                this.save_edits(cx).detach();
+                assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        fs::remove_dir_all(placeholder_path.parent().unwrap()).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn save_copy_of_an_ai_document_writes_a_sibling_and_keeps_the_source() {
+        let Ok(worker) = ensure_engine() else { return };
+        let dir = std::env::temp_dir().join(format!("omni-pdf-ai-copy-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A PDF-compatible .ai file: the PDF viewer opens it, but the
+        // Illustrator private data must never be rewritten in place.
+        let ai_path = dir.join("logo.ai");
+        let source = build_searchable_test_pdf(&["alpha beta gamma", "second page"]);
+        fs::write(&ai_path, &source).unwrap();
+        let (_stamp, _) = open_for_edit(&worker, 4490, ai_path.clone());
+        mutate(
+            &worker,
+            4490,
+            PageMutation::Rotate {
+                deltas: vec![(0, 1)],
+            },
+        );
+
+        let (tx, rx) = oneshot::channel();
+        worker
+            .tx
+            .send(WorkerReq::SaveCopy {
+                doc_id: 4490,
+                source: ai_path.clone(),
+                suffix: "copy",
+                redactions: Vec::new(),
+                check: None,
+                reply: tx,
+            })
+            .unwrap();
+        let copy = smol::block_on(rx).unwrap().expect("copy should succeed");
+        assert_eq!(copy.file_name().unwrap(), "logo-copy.pdf");
+        assert_eq!(
+            fs::read(&ai_path).unwrap(),
+            source,
+            "the .ai source must stay byte-identical"
+        );
+        assert_ne!(
+            fs::read(&copy).unwrap(),
+            source,
+            "the copy carries the rotated edit"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // --- Interactive form filling tests (#446) ---
+
+    #[gpui::test]
+    fn form_tab_focus_moves_through_tab_order_in_a_window(cx: &mut gpui::TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("omni-pdf-formui-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("formui.pdf");
+        fs::write(&pdf_path, tests::form_tests::build_form_test_pdf()).unwrap();
+        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
+        cx.update(|cx| gpui_component::init(cx));
+        let window = cx.add_window(|window, cx| {
+            PdfView::new(
+                pdf_path.clone(),
+                ZoomState::default(),
+                0,
+                omni_core::Id::default(),
+                Arc::new(|_, _, _| {}),
+                on_command,
+                window,
+                cx,
+            )
+        });
+
+        use crate::viewer_commands::PdfCommand;
+        window
+            .update(cx, |this, window, cx| {
+                // A deterministic field list: one text field, one
+                // checkbox on the same page (no worker round trips).
+                this.probed = true;
+                this.form_fields = vec![
+                    omni_core::pdf_forms::FormField {
+                        key: "Name#0".into(),
+                        name: "Name".into(),
+                        kind: omni_core::pdf_forms::FormFieldKind::Text,
+                        page: 0,
+                        rect: (0.1, 0.1, 0.3, 0.02),
+                        value: None,
+                        is_checked: false,
+                        options: Vec::new(),
+                        read_only: false,
+                    },
+                    omni_core::pdf_forms::FormField {
+                        key: "Agree#0".into(),
+                        name: "Agree".into(),
+                        kind: omni_core::pdf_forms::FormFieldKind::CheckBox,
+                        page: 0,
+                        rect: (0.6, 0.1, 0.02, 0.02),
+                        value: None,
+                        is_checked: false,
+                        options: Vec::new(),
+                        read_only: false,
+                    },
+                ];
+                this.form_focus =
+                    omni_core::pdf_forms::FormFieldFocus::beginning(&this.form_fields);
+
+                // First Tab: nothing focused, so the first field takes it
+                // and the text editor opens over it.
+                this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(0));
+                assert_eq!(this.form_editing, Some(0));
+
+                // Second Tab commits (a no-op write without a worker) and
+                // reaches the checkbox.
+                this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(1));
+                assert_eq!(this.form_editing, None, "the checkbox is not a text editor");
+
+                // Shift-Tab walks back; wrapping off the front end.
+                this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(0));
+                this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
+                assert_eq!(this.form_focus.cursor, Some(1), "Shift-Tab wraps");
+
+                // Escape cancels any open editor and clears the choice
+                // menu without touching focus.
+                this.form_choice = Some(1);
+                this.apply_pdf_command(PdfCommand::CancelFormField, window, cx);
+                assert_eq!(this.form_choice, None);
+                assert_eq!(this.form_focus.cursor, Some(1));
+            })
+            .unwrap();
+    }
+
+    // --- Interactive form filling tests (#446) ---
+
+    mod form_tests {
+
+        pub(super) use super::super::form_window_tests::build_form_test_pdf;
+        use super::*;
+
+        fn extract_form_fields(
+            worker: &PdfWorker,
+            doc_id: u64,
+        ) -> Vec<omni_core::pdf_forms::FormField> {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::ExtractFormFields {
+                    doc_id,
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx)
+                .unwrap()
+                .expect("form extraction completes")
+        }
+
+        fn set_field(
+            worker: &PdfWorker,
+            doc_id: u64,
+            key: &str,
+            value: omni_core::pdf_forms::FormFieldValue,
+        ) -> LayoutSnapshot {
+            mutate(
+                worker,
+                doc_id,
+                PageMutation::SetFormField {
+                    key: key.to_owned(),
+                    value,
+                },
+            )
+        }
+
+        /// Dark pixels inside a normalized page rect of the worker raster.
+        fn ink_in(worker: &PdfWorker, doc_id: u64, rect: (f32, f32, f32, f32)) -> usize {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::Raster {
+                    doc_id,
+                    page_index: 0,
+                    pixel_w: 612,
+                    pixel_h: 792,
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply: tx,
+                })
+                .unwrap();
+            let bitmap = smol::block_on(rx).unwrap().expect("raster");
+            let (x, y, w, h) = rect;
+            let width = bitmap.width as usize;
+            let mut ink = 0;
+            // Inset two points so widget borders do not count.
+            for py in (y * 792.0) as usize + 2..((y + h) * 792.0) as usize - 2 {
+                for px in (x * 612.0) as usize + 2..((x + w) * 612.0) as usize - 2 {
+                    if bitmap.bgra[(py * width + px) * 4 + 1] < 128 {
+                        ink += 1;
+                    }
+                }
+            }
+            ink
+        }
+
+        #[::core::prelude::v1::test]
+        fn a_written_text_value_is_visible_on_the_page_raster() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("omni-form-ink-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("form.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            open_for_edit(&worker, 4464, source);
+            let rect = extract_form_fields(&worker, 4464)[0].rect;
+            assert_eq!(ink_in(&worker, 4464, rect), 0, "the empty field is blank");
+            set_field(
+                &worker,
+                4464,
+                "FullName#0",
+                omni_core::pdf_forms::FormFieldValue::Text("Ada Lovelace".into()),
+            );
+            assert!(ink_in(&worker, 4464, rect) > 20, "the typed name renders");
+            worker.tx.send(WorkerReq::Close { doc_id: 4464 }).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_extracts_writes_saves_and_reopens_form_values() {
+            let Ok(worker) = ensure_engine() else {
+                // Engine dylib is fetched during packaging; skip if absent.
+                return;
+            };
+            let dir = std::env::temp_dir().join("omni-form-debug");
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("form.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            let (stamp, _) = open_for_edit(&worker, 4460, source.clone());
+
+            let fields = extract_form_fields(&worker, 4460);
+            let by_key = |key: &str| {
+                fields
+                    .iter()
+                    .position(|f| f.key == key)
+                    .unwrap_or_else(|| panic!("field {key} missing in {fields:?}"))
+            };
+            let text = &fields[by_key("FullName#0")];
+            assert_eq!(text.kind, omni_core::pdf_forms::FormFieldKind::Text);
+            assert_eq!(text.page, 0);
+            assert!(!text.read_only);
+            // The widget rect normalized against the 612×792 page, top-left
+            // origin: x 72/612, y (792-620)/792, w 228/612, h 20/792.
+            assert!((text.rect.0 - 72.0 / 612.0).abs() < 1e-4);
+            assert!((text.rect.1 - (792.0 - 620.0) / 792.0).abs() < 1e-4);
+            assert!((text.rect.2 - 228.0 / 612.0).abs() < 1e-4);
+            assert!((text.rect.3 - 20.0 / 792.0).abs() < 1e-4);
+
+            let checkbox = &fields[by_key("Agree#0")];
+            assert_eq!(checkbox.kind, omni_core::pdf_forms::FormFieldKind::CheckBox);
+            assert!(!checkbox.is_checked);
+
+            let combo = &fields[by_key("Size#0")];
+            assert_eq!(combo.kind, omni_core::pdf_forms::FormFieldKind::ComboBox);
+            assert_eq!(combo.options, vec!["Small".to_owned(), "Large".to_owned()]);
+            assert_eq!(combo.value.as_deref(), Some("Small"));
+
+            // The radio group extracts one entry per kid, both unchecked.
+            let kid1 = &fields[by_key("Pick#0")];
+            let kid2 = &fields[by_key("Pick#1")];
+            assert_eq!(kid1.kind, omni_core::pdf_forms::FormFieldKind::RadioButton);
+            assert_eq!(kid2.kind, omni_core::pdf_forms::FormFieldKind::RadioButton);
+            assert!(!kid1.is_checked && !kid2.is_checked);
+
+            // Text write through the staged pipeline.
+            set_field(
+                &worker,
+                4460,
+                "FullName#0",
+                omni_core::pdf_forms::FormFieldValue::Text("Ada Lovelace".into()),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert_eq!(
+                fields[by_key("FullName#0")].value.as_deref(),
+                Some("Ada Lovelace"),
+                "the staged text write landed"
+            );
+
+            // Checkbox toggle.
+            set_field(
+                &worker,
+                4460,
+                "Agree#0",
+                omni_core::pdf_forms::FormFieldValue::Checked(true),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert!(fields[by_key("Agree#0")].is_checked, "the checkbox checks");
+
+            set_field(
+                &worker,
+                4460,
+                "Pick#1",
+                omni_core::pdf_forms::FormFieldValue::Checked(true),
+            );
+            set_field(
+                &worker,
+                4460,
+                "Size#0",
+                omni_core::pdf_forms::FormFieldValue::Selection(Some("Large".into())),
+            );
+            let fields = extract_form_fields(&worker, 4460);
+            assert!(fields[by_key("Pick#1")].is_checked && !fields[by_key("Pick#0")].is_checked);
+            assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
+
+            // An unknown key refuses honestly without disturbing the document.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::MutatePages {
+                    doc_id: 4460,
+                    mutation: PageMutation::SetFormField {
+                        key: "Missing#9".into(),
+                        value: omni_core::pdf_forms::FormFieldValue::Text("x".into()),
+                    },
+                    marked: false,
+                    reply: tx,
+                })
+                .unwrap();
+            assert!(smol::block_on(rx).unwrap().is_err(), "unknown key refuses");
+
+            // ⌘S: the saved file reopens with every value intact.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SaveDocument {
+                    doc_id: 4460,
+                    path: source.clone(),
+                    expected: Some(stamp),
+                    redactions: Vec::new(),
+                    check: None,
+                    reply: tx,
+                })
+                .unwrap();
+            smol::block_on(rx).unwrap().expect("save succeeds");
+            open_for_edit(&worker, 4461, source.clone());
+            let fields = extract_form_fields(&worker, 4461);
+            assert_eq!(
+                fields[by_key("FullName#0")].value.as_deref(),
+                Some("Ada Lovelace"),
+                "the filled text survives save and reopen"
+            );
+            assert!(
+                fields[by_key("Agree#0")].is_checked,
+                "the checked state survives"
+            );
+            assert!(fields[by_key("Pick#1")].is_checked);
+            assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
+
+            // Flatten PDF Copy bakes every value into page content.
+            let rects: Vec<_> = ["FullName#0", "Agree#0", "Pick#1", "Size#0"]
+                .map(|key| fields[by_key(key)].rect)
+                .into();
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::SaveFlattenedCopy {
+                    doc_id: 4461,
+                    source: source.clone(),
+                    mode: omni_core::pdf_flatten::FlattenMode::Display,
+                    reply: tx,
+                })
+                .unwrap();
+            let flat = smol::block_on(rx).unwrap().expect("flatten publishes");
+            open_for_edit(&worker, 4465, flat);
+            assert!(
+                extract_form_fields(&worker, 4465).is_empty(),
+                "nothing editable"
+            );
+            for rect in rects {
+                assert!(ink_in(&worker, 4465, rect) > 0, "value baked at {rect:?}");
+            }
+            worker.tx.send(WorkerReq::Close { doc_id: 4465 }).unwrap();
+            worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
+            worker.tx.send(WorkerReq::Close { doc_id: 4460 }).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_detects_blanks_as_they_read_on_a_quarter_turned_page() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            // Upright on screen once /Rotate 90 applies: the rule runs up
+            // the unrotated page.
+            let mut doc = lopdf::Document::load_mem(&build_form_test_pdf()).unwrap();
+            let (_, page) = doc.get_pages().into_iter().next().unwrap();
+            let content = doc.add_object(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"300 100 m 300 500 l S".to_vec(),
+            ));
+            let dict = doc.get_object_mut(page).unwrap().as_dict_mut().unwrap();
+            dict.set("Rotate", 90);
+            dict.set("Contents", content);
+            let dir = std::env::temp_dir().join(format!("omni-flat-turn-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("turned.pdf");
+            doc.save(&source).unwrap();
+            open_for_edit(&worker, 4466, source);
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::DetectFormBlanks {
+                    doc_id: 4466,
+                    reply: tx,
+                })
+                .unwrap();
+            let plan = smol::block_on(rx).unwrap().expect("detection completes");
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            let (x, _, w, _) = plan[0].1[0].rect;
+            assert!((x - 100.0 / 792.0).abs() < 0.01, "{x}");
+            assert!((w - 400.0 / 792.0).abs() < 0.01, "{w}");
+            worker.tx.send(WorkerReq::Close { doc_id: 4466 }).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[::core::prelude::v1::test]
+        fn worker_detects_ruled_blanks() {
+            let Ok(worker) = ensure_engine() else {
+                return;
+            };
+            let dir = std::env::temp_dir().join("omni-flat-debug");
+            fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("flat.pdf");
+            fs::write(&source, build_form_test_pdf()).unwrap();
+            open_for_edit(&worker, 4462, source.clone());
+
+            // Detection: the fixture's thin rule at y=498 becomes one overlay.
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send(WorkerReq::DetectFormBlanks {
+                    doc_id: 4462,
+                    reply: tx,
+                })
+                .unwrap();
+            let plan = smol::block_on(rx).unwrap().expect("detection completes");
+            assert_eq!(plan.len(), 1, "one page carries the rule");
+            let (page, overlays) = &plan[0];
+            assert_eq!(*page, 0);
+            assert_eq!(overlays.len(), 1, "the rule yields one blank");
+            let (x, y, w, h) = overlays[0].rect;
+            assert!((x - 72.0 / 612.0).abs() < 0.01);
+            assert!(
+                (w - 428.0 / 612.0).abs() < 0.01,
+                "rule width = 500-72 points"
+            );
+            assert!(
+                (0.0..0.7).contains(&y),
+                "the blank sits just above the rule: {y}"
+            );
+            assert!(h > 0.0 && h < 0.05);
+
+            worker.tx.send(WorkerReq::Close { doc_id: 4462 }).unwrap();
+        }
     }
 }

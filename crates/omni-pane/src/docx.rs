@@ -1,4 +1,8 @@
 use super::name;
+mod print;
+#[cfg(test)]
+pub(crate) use print::print_document;
+
 use crate::docx_edit::{self, EditMode};
 use crate::docx_patch;
 use crate::file_watch::Revision;
@@ -10,9 +14,9 @@ use gpui::{
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Disableable, Sizable,
     button::Button,
-    menu::{ContextMenuExt, PopupMenu},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use omni_core::document_draft::DocumentDraft;
 use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
@@ -29,7 +33,7 @@ use quick_xml::{
 };
 use std::io::Write as _;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Read as _,
     path::{Path, PathBuf},
@@ -87,7 +91,7 @@ impl Heading {
 }
 
 /// A styled run of text; `link` carries the external URL for hyperlink runs.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Run {
     pub text: String,
     pub bold: bool,
@@ -103,7 +107,7 @@ pub(crate) struct Run {
     pub source: Source,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Paragraph {
     pub runs: Vec<Run>,
     pub heading: Option<Heading>,
@@ -154,6 +158,12 @@ pub(crate) struct DocxDocument {
     /// The paragraph style this document uses for each heading level.
     pub(crate) heading_styles: docx_patch::HeadingStyles,
     review: Review,
+    /// Run sources the document hides (ordinals of `w:r` elements for Word);
+    /// print output omits them.
+    pub(crate) vanished: HashSet<usize>,
+    /// Hidden pictures, by their order among the image blocks (ODT; Word
+    /// hidden pictures never become blocks).
+    pub(crate) vanished_pictures: HashSet<usize>,
     /// Index into the images by package path (ODT), kept so a saved
     /// document finds the images decoded when it was opened.
     pictures: Pictures,
@@ -172,13 +182,13 @@ pub(crate) struct DocxDocument {
 type Pictures = std::collections::BTreeMap<String, usize>;
 
 /// Which word-processor format a doc tab holds (#402). DOCX keeps its
-/// review panels and Word exports; ODT shares the reading/edit/save
+/// review panels and Word exports; ODT and RTF share the reading/edit/save
 /// lifecycle with per-format gating for the DOCX-only verbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DocFormat {
     Docx,
     Odt,
-    /// Open-only (#542): no Edit mode and no save path.
+    /// Edits and saves in place through the omni-core RTF writer (#404).
     Rtf,
 }
 
@@ -189,10 +199,6 @@ impl DocFormat {
             Some("RTF") => Self::Rtf,
             _ => Self::Docx,
         }
-    }
-
-    pub(crate) fn is_editable(self) -> bool {
-        self != Self::Rtf
     }
 
     /// Label used in viewer status messages ("Word document"/"ODT document").
@@ -206,8 +212,9 @@ impl DocFormat {
 }
 
 /// #402 per-format applicability for doc viewer menu rows: the shared rows
-/// (zoom, edit/preview toggle, save) apply on every doc tab, while the
-/// DOCX-only review panels and Word exports never appear on ODT tabs.
+/// (zoom, edit/preview toggle, save, formatting) apply on every doc tab,
+/// while the DOCX-only review panels and Word exports never appear on ODT
+/// or RTF tabs.
 pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands::Command) -> bool {
     let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(cmd)) = command
     else {
@@ -215,10 +222,70 @@ pub(crate) fn doc_menu_row_applies(format: DocFormat, command: &crate::commands:
     };
     match cmd {
         DocCommand::Review(DocPanel::Outline) => true,
+        // #645: text, Markdown, HTML and table CSV come from the shared model.
+        DocCommand::Export(
+            DocExport::Pdf
+            | DocExport::Text
+            | DocExport::Markdown
+            | DocExport::Html
+            | DocExport::Csv,
+        ) => true,
         DocCommand::Review(_) | DocCommand::Export(_) => format == DocFormat::Docx,
-        DocCommand::ToggleEdit | DocCommand::SaveEdits => format.is_editable(),
-        command if command.needs_edit_mode() => format.is_editable(),
+        // #405: the title level only appears where a format can store it
+        // (the cycle hides it on ODT for the same reason).
+        DocCommand::SetHeading(0) => format != DocFormat::Odt,
         _ => true,
+    }
+}
+
+/// #405: the Edit-mode heading picker's rows — the registry's own labels
+/// and commands, with the title hidden where the format cannot store one.
+pub(crate) fn heading_picker_rows(format: DocFormat) -> Vec<(&'static str, DocCommand)> {
+    let mut rows: Vec<(&'static str, DocCommand)> = Vec::with_capacity(8);
+    if format != DocFormat::Odt {
+        rows.push(("Title", DocCommand::SetHeading(0)));
+    }
+    for level in 1..=6u8 {
+        rows.push((level_label(level), DocCommand::SetHeading(level)));
+    }
+    rows.push(("Body Text", DocCommand::ClearHeading));
+    rows
+}
+
+/// #405: the Edit-mode list-kind picker's rows — registry labels and
+/// commands, with the explicit none last.
+pub(crate) fn list_picker_rows() -> Vec<(&'static str, DocCommand)> {
+    use omni_core::document_text::ListKind;
+    vec![
+        (
+            level_list_label(ListKind::Bullet),
+            DocCommand::SetListKind(ListKind::Bullet),
+        ),
+        (
+            level_list_label(ListKind::Ordered),
+            DocCommand::SetListKind(ListKind::Ordered),
+        ),
+        ("No List", DocCommand::ClearList),
+    ]
+}
+
+/// Heading picker labels for levels 1..=6.
+fn level_label(level: u8) -> &'static str {
+    match level {
+        1 => "Heading 1",
+        2 => "Heading 2",
+        3 => "Heading 3",
+        4 => "Heading 4",
+        5 => "Heading 5",
+        _ => "Heading 6",
+    }
+}
+
+/// List picker labels per kind.
+fn level_list_label(kind: omni_core::document_text::ListKind) -> &'static str {
+    match kind {
+        omni_core::document_text::ListKind::Bullet => "Bulleted List",
+        omni_core::document_text::ListKind::Ordered => "Numbered List",
     }
 }
 
@@ -256,6 +323,21 @@ impl Numbering {
 struct StyleDef {
     name: Option<String>,
     outline: Option<u8>,
+    vanish: Option<bool>,
+    based_on: Option<String>,
+}
+
+/// Whether `style`, or the style it is based on, hides its text.
+fn style_vanish(style: Option<&str>, styles: &HashMap<String, StyleDef>) -> Option<bool> {
+    let mut style = styles.get(style?)?;
+    // Bounded against a cycle.
+    for _ in 0..16 {
+        if style.vanish.is_some() {
+            return style.vanish;
+        }
+        style = styles.get(style.based_on.as_deref()?)?;
+    }
+    None
 }
 
 fn resolve_heading(style_id: &str, styles: &HashMap<String, StyleDef>) -> Option<Heading> {
@@ -368,6 +450,7 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
     let mut current: Option<String> = None;
     let mut name: Option<String> = None;
     let mut outline: Option<u8> = None;
+    let (mut vanish, mut based_on) = (None, None);
     while let Ok(event) = reader.read_event() {
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => match local_name(start).as_ref() {
@@ -375,7 +458,10 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                     current = attr(decoder, start, b"styleId");
                     name = None;
                     outline = None;
+                    (vanish, based_on) = (None, None);
                 }
+                b"vanish" => vanish = Some(is_on(attr(decoder, start, b"val").as_deref())),
+                b"basedOn" => based_on = attr(decoder, start, b"val"),
                 b"name" => {
                     name = attr(decoder, start, b"val");
                 }
@@ -393,6 +479,8 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                         StyleDef {
                             name: name.take(),
                             outline: outline.take(),
+                            vanish: vanish.take(),
+                            based_on: based_on.take(),
                         },
                     );
                 }
@@ -708,6 +796,10 @@ impl DocxDocument {
             if self.truncated {
                 notes.push("Preview truncated. The rest of this file is not shown.".to_owned());
             }
+            // A copy-only verdict names what a save would drop (#404).
+            if let Some(refusal) = &self.save_refusal {
+                notes.push(refusal.clone());
+            }
             if !self.review.omitted.is_empty() {
                 notes.push(format!("Not shown: {}.", self.review.omitted.join(", ")));
             }
@@ -876,6 +968,8 @@ struct Parser {
     frames: Vec<Frame>,
     para: Option<ParaDraft>,
     run: Option<Run>,
+    /// The current run's own `w:vanish`, and its character style.
+    run_vanish: (Option<bool>, Option<String>),
     seen: Seen,
     table_source: Source,
     /// External http(s) target for runs inside the current w:hyperlink.
@@ -907,6 +1001,8 @@ impl Parser {
                 raw: Default::default(),
                 heading_styles: Default::default(),
                 review: Review::default(),
+                vanished: Default::default(),
+                vanished_pictures: Default::default(),
                 pictures: Default::default(),
                 images: Vec::new(),
                 title: None,
@@ -924,6 +1020,7 @@ impl Parser {
             frames: vec![Frame::Body],
             para: None,
             run: None,
+            run_vanish: (None, None),
             seen: Seen::default(),
             table_source: Source::default(),
             pending_hyperlink: None,
@@ -951,12 +1048,27 @@ impl Parser {
         self.doc.blocks.push(block);
     }
 
+    fn run_hidden(&self) -> bool {
+        if self.run.is_none() {
+            return false;
+        }
+        let (own, style) = &self.run_vanish;
+        let paragraph = self.para.as_ref().and_then(|p| p.style.as_deref());
+        own.or_else(|| style_vanish(style.as_deref(), &self.styles))
+            .or_else(|| style_vanish(paragraph, &self.styles))
+            .unwrap_or(false)
+    }
+
     fn finish_run(&mut self) {
+        let hidden = self.run_hidden();
         let Some(run) = self.run.take() else {
             return;
         };
         if run.text.is_empty() {
             return;
+        }
+        if hidden && let Some(index) = run.source.index() {
+            self.doc.vanished.insert(index);
         }
         if let Some(para) = self.para.as_mut() {
             para.runs.push(run);
@@ -1079,7 +1191,14 @@ impl Parser {
                     Source::at(self.seen.paragraphs - 1),
                 ));
             }
+            b"vanish" if self.run.is_some() => {
+                self.run_vanish.0 = Some(is_on(attr(decoder, start, b"val").as_deref()));
+            }
+            b"rStyle" if self.run.is_some() => {
+                self.run_vanish.1 = attr(decoder, start, b"val");
+            }
             b"r" if !empty => {
+                self.run_vanish = (None, None);
                 self.run = Some(Run {
                     text: String::new(),
                     bold: false,
@@ -1218,7 +1337,9 @@ impl Parser {
             }
             b"drawing" => self.in_drawing = !empty,
             b"blip" => {
-                if self.in_drawing
+                if self.run_hidden() {
+                    // A picture in hidden text is hidden with it.
+                } else if self.in_drawing
                     && !self.in_cell()
                     && let Some(embed) = attr(decoder, start, b"embed")
                 {
@@ -1291,6 +1412,15 @@ impl Parser {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
+/// The DOCX body as the shared text model, for EPUB creation (#635).
+pub(crate) fn read_text_model(path: &Path) -> Result<document_text::Document, String> {
+    let (doc, _) = load_docx(path)?;
+    if doc.truncated {
+        return Err("This document is too large to make an EPUB from".into());
+    }
+    Ok(shared_document(&doc.blocks))
+}
+
 pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
@@ -1547,11 +1677,24 @@ fn load_rtf(path: &Path) -> Result<(DocxDocument, Revision), String> {
         .read_to_end(&mut bytes)
         .map_err(failed)?;
     let rtf = omni_core::rtf::read_rtf(&bytes).map_err(|err| err.to_string())?;
-    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
-    doc.truncated = rtf.truncated;
-    doc.review.omitted = rtf.omissions;
+    let doc = doc_document_from_rtf(rtf);
     revision.check(path)?;
     Ok((doc, revision))
+}
+
+/// Maps an RTF document into the viewer, with its save verdict and the
+/// omission notices the reader reported (#404).
+fn doc_document_from_rtf(rtf: omni_core::rtf::RtfDocument) -> DocxDocument {
+    let mut doc = doc_document_from_model(DocFormat::Rtf, &rtf.model, &Pictures::new());
+    (doc.mode, doc.save_refusal) = match omni_core::rtf::save_verdict(&rtf) {
+        omni_core::document_text::SaveVerdict::Editable => (EditMode::Styled, None),
+        omni_core::document_text::SaveVerdict::CopyOnly { reason } => {
+            (EditMode::CopyOnly, Some(reason))
+        }
+    };
+    doc.truncated = rtf.truncated;
+    doc.review.omitted = rtf.omissions;
+    doc
 }
 
 /// Loads an `.odt` package through `omni_core::odt` and maps the shared
@@ -1629,6 +1772,21 @@ fn odt_pictures(bytes: &[u8], model: &SharedDocument) -> (Vec<image::RgbaImage>,
 /// Maps an ODT document into the viewer, with its save verdict.
 fn doc_document_from_odt(odt: omni_core::odt::OdtDocument, pictures: &Pictures) -> DocxDocument {
     let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model, pictures);
+    doc.vanished_pictures = odt
+        .model
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, document_text::Block::Frame { .. }))
+        .enumerate()
+        .filter(|(_, block)| {
+            block
+                .source()
+                .index()
+                .is_some_and(|i| odt.hidden.contains(&i))
+        })
+        .map(|(order, _)| order)
+        .collect();
+    doc.vanished = odt.hidden.clone();
     (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
         omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
         omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
@@ -1736,6 +1894,8 @@ fn doc_document_from_model(
         raw: Default::default(),
         heading_styles: Default::default(),
         review: Review::default(),
+        vanished: Default::default(),
+        vanished_pictures: Default::default(),
         pictures: pictures.clone(),
         images: Vec::new(),
         title: None,
@@ -1783,8 +1943,6 @@ const BODY_LINE_HEIGHT: f32 = 1.55;
 const IMAGE_MAX_HEIGHT: f32 = 480.;
 const LIST_LEVEL_INDENT: f32 = 20.;
 const LIST_MARKER_WIDTH: f32 = 26.;
-
-const RTF_READ_ONLY: &str = "RTF files are read-only.";
 
 /// The authored size the reading size stands for: Word's default body size.
 const BODY_POINTS: f32 = 11.;
@@ -1853,6 +2011,7 @@ pub(crate) enum DocPanel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum DocExport {
+    Pdf,
     Text,
     Simplified,
     Markdown,
@@ -1876,6 +2035,7 @@ impl EditMode {
 impl DocExport {
     fn extension(self) -> &'static str {
         match self {
+            Self::Pdf => "pdf",
             Self::Text => "txt",
             Self::Simplified => "docx",
             Self::Markdown => "md",
@@ -1896,7 +2056,7 @@ impl DocExport {
             ));
         }
         if doc.truncated {
-            return Err("Cannot export text from a truncated Word preview.");
+            return Err("Cannot export text from a truncated preview.");
         }
         if self == Self::Csv && doc.tables == 0 {
             return Err("No tables to export.");
@@ -1938,6 +2098,7 @@ impl DocExport {
     ) -> anyhow::Result<()> {
         let text = draft.unwrap_or(&doc.text);
         match self {
+            Self::Pdf => anyhow::bail!("PDF export renders through WebKit"),
             Self::Text => file.write_all(text.as_bytes())?,
             Self::Simplified => docx_edit::simplified_copy(file, text)?,
             Self::Csv => file.write_all(doc.csv().as_bytes())?,
@@ -1981,6 +2142,27 @@ impl DocExport {
     }
 }
 
+/// `Convert…` from the saved file (#625), under the export menu's limits.
+pub(crate) fn convert_file(
+    source: &Path,
+    target: omni_core::convert::FormatId,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use omni_core::convert::FormatId;
+    let format = match target {
+        FormatId::PlainText => DocExport::Text,
+        FormatId::Markdown => DocExport::Markdown,
+        FormatId::Html => DocExport::Html,
+        FormatId::Csv => DocExport::Csv,
+        FormatId::Zip => DocExport::Media,
+        _ => anyhow::bail!("Documents cannot export {}", target.label()),
+    };
+    let (doc, revision) = load_docx(source).map_err(anyhow::Error::msg)?;
+    format.warning(&doc, false).map_err(anyhow::Error::msg)?;
+    let mut file = fs::File::create(staged)?;
+    format.write(&mut file, &doc, None, source, revision)
+}
+
 impl DocxDocument {
     fn csv(&self) -> String {
         let mut out = String::new();
@@ -2016,7 +2198,7 @@ impl DocxDocument {
         use std::fmt::Write as _;
         let mut out = String::new();
         if html {
-            out.push_str("<!doctype html><meta charset=\"utf-8\"><title>Word export</title>\n");
+            out.push_str("<!doctype html><meta charset=\"utf-8\"><title>Document export</title>\n");
         }
         // Escape user text before adding any generated markup. Markdown
         // supports inline HTML and HTML tables, even with uneven rows.
@@ -2425,6 +2607,10 @@ impl DocxView {
             ),
             DocCommand::CycleHeading => self.cycle_heading(window, cx),
             DocCommand::ToggleList => self.toggle_list(window, cx),
+            DocCommand::SetHeading(level) => self.set_heading_level(Some(level), window, cx),
+            DocCommand::ClearHeading => self.set_heading_level(None, window, cx),
+            DocCommand::SetListKind(kind) => self.set_list_kind(Some(kind), window, cx),
+            DocCommand::ClearList => self.set_list_kind(None, window, cx),
             DocCommand::AddParagraph => self.add_paragraph(window, cx),
             DocCommand::RemoveParagraph => self.remove_paragraph(window, cx),
             DocCommand::NextCell => self.step_cell(true, window, cx),
@@ -2630,6 +2816,91 @@ impl DocxView {
         self.status(message, cx);
     }
 
+    /// #405: the compact Edit-mode control row — bold, italic and the
+    /// heading/list pickers, every button dispatching a registry command
+    /// through the same funnel as the palette and context menu.
+    fn control_row(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use crate::commands::Command;
+        use crate::viewer_commands::ViewerCommand;
+        let run = self.shell.workspace_run.clone();
+        // #405: on copy-only documents the row renders disabled with the
+        // copy-only explanation that the status area already carries.
+        let disabled = self.formatting_controls_disabled();
+        let button = |id: &'static str, label: &'static str, command: DocCommand| {
+            let run = run.clone();
+            let command = Command::Viewer(ViewerCommand::Doc(command));
+            let name = crate::command_registry::palette_label(&command).unwrap_or(label);
+            Button::new(id)
+                .label(label)
+                .small()
+                .disabled(disabled)
+                .tooltip(crate::commands::tooltip_text(name, command, window))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        };
+        let picker =
+            |id: &'static str, label: &'static str, rows: Vec<(&'static str, DocCommand)>| {
+                let run = run.clone();
+                let commands: Vec<(String, Command)> = rows
+                    .into_iter()
+                    .map(|(label, command)| {
+                        (
+                            crate::command_registry::palette_label(&Command::Viewer(
+                                ViewerCommand::Doc(command),
+                            ))
+                            .unwrap_or(label)
+                            .to_owned(),
+                            Command::Viewer(ViewerCommand::Doc(command)),
+                        )
+                    })
+                    .collect();
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .disabled(disabled)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        let run = run.clone();
+                        for (name, command) in commands.iter() {
+                            let run = run.clone();
+                            let command = *command;
+                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
+                                move |_, window, cx| {
+                                    if let Some(run) = &run {
+                                        run(command, window, cx);
+                                    }
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            };
+        div()
+            .id("docx-controls")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(button("doc-control-bold", "B", DocCommand::Bold))
+            .child(button("doc-control-italic", "I", DocCommand::Italic))
+            .child(picker(
+                "doc-control-heading",
+                "Heading",
+                heading_picker_rows(self.format),
+            ))
+            .child(picker("doc-control-list", "List", list_picker_rows()))
+            .into_any_element()
+    }
+
     fn find_bar(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         use crate::commands::Command;
         use crate::viewer_commands::ViewerCommand;
@@ -2799,15 +3070,37 @@ impl DocxView {
         let Some(range) = self.edit_target(window, cx) else {
             return;
         };
-        // ODT has no title level to store.
-        let title = self.format == DocFormat::Docx;
-        let mut level = None;
+        // ODT has no title level to store; DOCX and RTF do.
+        let title = self.format != DocFormat::Odt;
         let _ = self.draft.edit(range.clone(), |doc| {
-            level = document_text::cycle_heading(doc, range.clone(), title);
+            document_text::cycle_heading(doc, range.clone(), title);
             Ok(range.clone())
         });
+        self.report_heading(range.start, cx);
+    }
+
+    /// The explicit heading setter behind `SetHeading`/`ClearHeading`
+    /// (#405): same model op, same report as the cycle.
+    fn set_heading_level(
+        &mut self,
+        level: Option<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        let _ = self.draft.edit(range.clone(), |doc| {
+            document_text::set_heading(doc, range.clone(), level);
+            Ok(range.clone())
+        });
+        self.report_heading(range.start, cx);
+    }
+
+    /// What landed on the first paragraph the caret touches.
+    fn report_heading(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.status(
-            match level {
+            match document_text::heading_at(self.draft.document(), offset) {
                 None => "Headings do not apply inside tables.".to_owned(),
                 Some(None) => "Paragraph is body text.".to_owned(),
                 Some(Some(0)) => "Paragraph is the title.".to_owned(),
@@ -2821,13 +3114,35 @@ impl DocxView {
         let Some(range) = self.edit_target(window, cx) else {
             return;
         };
-        let mut kind = None;
         let _ = self.draft.edit(range.clone(), |doc| {
-            kind = document_text::toggle_list(doc, range.clone());
+            document_text::toggle_list(doc, range.clone());
             Ok(range.clone())
         });
+        self.report_list(range.start, cx);
+    }
+
+    /// The explicit list-kind setter behind `SetListKind`/`ClearList`
+    /// (#405): same model op, same report as the toggle.
+    fn set_list_kind(
+        &mut self,
+        kind: Option<document_text::ListKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.edit_target(window, cx) else {
+            return;
+        };
+        let _ = self.draft.edit(range.clone(), |doc| {
+            document_text::set_list(doc, range.clone(), kind);
+            Ok(range.clone())
+        });
+        self.report_list(range.start, cx);
+    }
+
+    /// What landed on the first paragraph the caret touches.
+    fn report_list(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.status(
-            match kind {
+            match document_text::list_at(self.draft.document(), offset) {
                 None => "Lists apply to body paragraphs only.",
                 Some(None) => "Paragraph is outside any list.",
                 Some(Some(document_text::ListKind::Bullet)) => "Paragraph is in a bulleted list.",
@@ -3019,13 +3334,50 @@ impl DocxView {
         self.editor.read(cx).value().to_string()
     }
 
+    /// The text Start Speaking reads (#464). Reading mode speaks the
+    /// parsed document's plain text; Edit mode prefers the live selection
+    /// and falls back to the editor buffer — the same text the tab already
+    /// exposes. An empty surface honestly offers nothing.
+    pub(crate) fn speech_text(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        use gpui::EntityInputHandler as _;
+        if !self.editing {
+            let doc = self.doc.as_ref()?;
+            let text = doc.text.trim().to_owned();
+            return (!text.is_empty()).then_some(text);
+        }
+        let selection = self
+            .editor
+            .update(cx, |input, cx| {
+                input.selected_text_range(true, window, cx).map(|sel| {
+                    let value = input.value().to_string();
+                    let start = omni_core::buffers::utf16_offset_to_byte(&value, sel.range.start);
+                    let end = omni_core::buffers::utf16_offset_to_byte(&value, sel.range.end);
+                    (start < end).then(|| value[start..end].to_owned())
+                })
+            })
+            .flatten();
+        let full = self.editor.read(cx).value().to_string();
+        let text = omni_core::speech::speech_text(selection.as_deref(), &full)?;
+        (!text.is_empty()).then_some(text)
+    }
+
     #[cfg(test)]
     pub(crate) fn status_for_test(&self) -> String {
         self.save_status.clone().unwrap_or_default()
     }
 
+    /// Whether there is a document for the exports to read.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.doc.is_some() && self.loaded.is_some()
+    }
+
     /// Whether an editing row has something to act on: only in Edit mode, and
-    /// structural rows only where the classifier admits the save.
+    /// structural, cell and formatting rows (#405) only where the classifier
+    /// admits the save.
     pub(crate) fn row_is_live(&self, command: &crate::commands::Command) -> bool {
         let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Doc(command)) =
             command
@@ -3033,8 +3385,53 @@ impl DocxView {
             return true;
         };
         (self.editing || !command.needs_edit_mode())
-            && (self.saves_in_place() || !(command.is_structural() || command.is_cell()))
+            && (self.saves_in_place()
+                || !(command.is_structural() || command.is_cell() || command.is_formatting()))
             && (self.has_tables() || !command.is_cell())
+    }
+
+    /// Whether the shared #405 control row renders its buttons disabled: on
+    /// copy-only documents the formatting verbs cannot be kept by a save, so
+    /// the row stays visible but inert behind the copy-only explanation.
+    pub(crate) fn formatting_controls_disabled(&self) -> bool {
+        !self.saves_in_place()
+    }
+
+    /// The status-area lines shown above the document: the latest status
+    /// message, the edit-mode explanation and any document notices.
+    pub(crate) fn status_messages(&self, cx: &App) -> Vec<String> {
+        let mut messages = Vec::new();
+        if let Some(message) = &self.save_status {
+            messages.push(message.clone());
+        }
+        if self.editing
+            && let Some(refusal) = self.draft.refusal()
+        {
+            messages.push(format!("This edit cannot be saved: {refusal}"));
+        }
+        if let Some(doc) = &self.doc {
+            if self.editing {
+                // The CopyOnly label's "export a copy" guidance is a DOCX
+                // verb; ODT and RTF refusals point at the save-honesty reason.
+                match (self.format, doc.mode) {
+                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => messages
+                        .push("Save refused — this document has features that would drop.".into()),
+                    _ => messages.push(doc.mode.label().to_string()),
+                }
+                if self.format == DocFormat::Docx
+                    && let Some(refusal) = &doc.save_refusal
+                {
+                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
+                }
+            } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
+                messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
+            }
+            let notice = doc.notice();
+            if !notice.is_empty() {
+                messages.push(notice);
+            }
+        }
+        messages
     }
 
     /// The editor's focus while editing: where ⌘Z and typing belong.
@@ -3052,10 +3449,6 @@ impl DocxView {
     }
 
     pub fn toggle_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.format.is_editable() {
-            self.status(RTF_READ_ONLY, cx);
-            return;
-        }
         self.panel = None;
         if !self.editing && !self.edit_loaded {
             let Some(doc) = self.doc.clone() else {
@@ -3111,9 +3504,7 @@ impl DocxView {
                 .clone()
                 .unwrap_or_else(|| format!("Cannot save this {}.", format.label())),
         };
-        let failure = if !self.format.is_editable() {
-            Some(RTF_READ_ONLY.to_owned())
-        } else if self.shell.flow.is_saving() {
+        let failure = if self.shell.flow.is_saving() {
             Some("A save is already in progress.".to_owned())
         } else if !self.edit_loaded || self.basis.is_none() || self.loaded.is_none() {
             Some("Load the document in Edit before saving.".to_owned())
@@ -3168,7 +3559,11 @@ impl DocxView {
                     .map(|(saved, revision)| {
                         (doc_document_from_odt(saved, &basis.pictures), revision)
                     }),
-                    DocFormat::Rtf => Err(RTF_READ_ONLY.to_owned()),
+                    // The guarded RTF save rewrites the file, verifies the
+                    // staged bytes by reparsing them, and hands back the
+                    // saved document (#404).
+                    DocFormat::Rtf => crate::rtf_edit::save_rtf_atomic(&path, expected, &draft)
+                        .map(|(saved, revision)| (doc_document_from_rtf(saved), revision)),
                 };
                 result
                     .map(|(mut doc, revision)| {
@@ -3271,8 +3666,9 @@ impl DocxView {
             rows.push((
                 "Editing".into(),
                 match (self.format, doc.mode) {
-                    (DocFormat::Rtf, _) => "Read-only".into(),
-                    (DocFormat::Odt, EditMode::CopyOnly) => "Save refused".into(),
+                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => {
+                        "Save refused".into()
+                    }
                     _ => doc.mode.label().into(),
                 },
             ));
@@ -3407,8 +3803,12 @@ impl DocxView {
     }
 
     fn export(&mut self, format: DocExport, window: &mut Window, cx: &mut Context<Self>) {
+        if format == DocExport::Pdf {
+            self.export_pdf(None, window, cx);
+            return;
+        }
         let (Some(doc), Some(revision)) = (self.doc.clone(), self.loaded) else {
-            self.status("Wait for the Word document to load before exporting.", cx);
+            self.status("Wait for the document to load before exporting.", cx);
             return;
         };
         let dirty = self.is_dirty(cx);
@@ -3442,19 +3842,59 @@ impl DocxView {
             };
             let result = match choice.await {
                 Ok(Ok(Some(path))) => {
-                    cx.background_executor()
-                        .spawn(async move {
-                            docx_edit::export_new(&path, extension, |file| {
-                                format.write(file, &doc, draft.as_deref(), &source, revision)
-                            })
-                            .map(|_| {
+                    let Ok(rx) = cx.update(|cx| {
+                        let dest = path.clone();
+                        let title = format!("Export as .{extension}");
+                        let managed = omni_core::jobs::Job::new(
+                            omni_core::jobs::JobKind::Convert,
+                            omni_core::jobs::ConcurrencyClass::CpuBounded,
+                            title,
+                            vec![source],
+                            move |ctx, src| {
+                                ctx.check()?;
+                                docx_edit::export_new(&dest, extension, |file| {
+                                    format.write(file, &doc, draft.as_deref(), src, revision)
+                                })
+                                .map_err(|e| format!("{e:#}"))?;
+                                let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                    source: src.to_path_buf(),
+                                    output: dest.clone(),
+                                    bytes,
+                                });
+                                ctx.completion_message(format!(
+                                    "Exported {}. The original and draft are unchanged.",
+                                    name(&dest)
+                                ));
+                                Ok(())
+                            },
+                        );
+                        crate::jobs::JobManager::global(cx)
+                            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1)
+                    }) else {
+                        return;
+                    };
+                    let Ok(outcome) = rx.await else {
+                        return;
+                    };
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            Ok(outcome.message.unwrap_or_else(|| {
                                 format!(
                                     "Exported {}. The original and draft are unchanged.",
                                     name(&path)
                                 )
-                            })
-                        })
-                        .await
+                            }))
+                        }
+                        omni_core::jobs::JobState::Cancelled => {
+                            Err(anyhow::Error::msg("Cancelled"))
+                        }
+                        _ => Err(anyhow::Error::msg(
+                            outcome
+                                .first_error
+                                .unwrap_or_else(|| "Export failed".into()),
+                        )),
+                    }
                 }
                 Ok(Err(error)) => Err(error),
                 _ => return,
@@ -3885,9 +4325,6 @@ impl TabCapabilities for gpui::Entity<DocxView> {
     ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
         use omni_core::tab_toolbar::ToolbarViewKind;
         let view = self.read(cx);
-        if !view.format.is_editable() {
-            return None;
-        }
         Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
     }
 
@@ -3963,6 +4400,9 @@ impl Render for DocxView {
                     .flex_col()
                     .when(self.find.open, |frame| {
                         frame.child(self.find_bar(window, cx))
+                    })
+                    .when(self.edit_loaded, |frame| {
+                        frame.child(self.control_row(window, cx))
                     })
                     .child(editor)
                     .into_any_element()
@@ -4087,37 +4527,7 @@ impl Render for DocxView {
                     .into_any_element()
             };
 
-        let mut messages = Vec::new();
-        if let Some(message) = &self.save_status {
-            messages.push(message.clone());
-        }
-        if self.editing
-            && let Some(refusal) = self.draft.refusal()
-        {
-            messages.push(format!("This edit cannot be saved: {refusal}"));
-        }
-        if let Some(doc) = &self.doc {
-            if self.editing {
-                // The CopyOnly label's "export a copy" guidance is a DOCX
-                // verb; ODT refusals point at the save-honesty reason.
-                match (self.format, doc.mode) {
-                    (DocFormat::Odt, EditMode::CopyOnly) => messages
-                        .push("Save refused — this document has features that would drop.".into()),
-                    _ => messages.push(doc.mode.label().to_string()),
-                }
-                if self.format == DocFormat::Docx
-                    && let Some(refusal) = &doc.save_refusal
-                {
-                    messages.push(format!("{refusal} {}", docx_edit::COPY_GUIDANCE));
-                }
-            } else if self.is_dirty(cx) && self.panel != Some(DocPanel::Compare) {
-                messages.push("Showing the loaded version. Unsaved edits remain in Edit.".into());
-            }
-            let notice = doc.notice();
-            if !notice.is_empty() {
-                messages.push(notice);
-            }
-        }
+        let messages = self.status_messages(cx);
         let mut body = div().size_full().flex().flex_col();
         if !messages.is_empty() {
             body = body.child(
@@ -4147,7 +4557,12 @@ impl Render for DocxView {
             "Edit Document".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            doc_menu_row_applies(self.format, c) && self.row_is_live(c)
+            // #625: the unified conversion sheet.
+            (matches!(c, crate::commands::Command::Convert) && self.format == DocFormat::Docx)
+                // #650: document properties, from the file on disk.
+                || (matches!(c, crate::commands::Command::EditMetadata)
+                && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
+                || (doc_menu_row_applies(self.format, c) && self.row_is_live(c))
         })
         .label_for(toggle_edit, edit_label)
         .separator_before(crate::commands::Command::Viewer(
@@ -4255,6 +4670,59 @@ mod tests {
     <w:outlineLvl w:val="1"/>
   </w:style>
 </w:styles>"#
+    }
+
+    #[test]
+    fn odt_and_rtf_tables_and_text_export_through_the_shared_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let rtf = dir.path().join("t.rtf");
+        fs::write(
+            &rtf,
+            br"{\rtf1 {\b Head}\par\trowd\cellx1000\cellx2000 007\cell =x\cell\row\pard tail\par}",
+        )
+        .unwrap();
+        let odt = dir.path().join("t.odt");
+        fs::write(
+            &odt,
+            omni_core_odt_fixture(
+                "<text:p>Head</text:p><table:table><table:table-row><table:table-cell><text:p>007</text:p></table:table-cell><table:table-cell><text:p>=x</text:p></table:table-cell></table:table-row></table:table>",
+            ),
+        )
+        .unwrap();
+        for path in [rtf, odt] {
+            let (doc, revision) = load_doc(&path).unwrap();
+            assert_eq!(doc.csv(), "\"007\",\"'=x\"\r\n", "{path:?}");
+            for format in [
+                DocExport::Text,
+                DocExport::Markdown,
+                DocExport::Html,
+                DocExport::Csv,
+            ] {
+                assert!(format.warning(&doc, false).is_ok());
+                let out = dir.path().join("out");
+                let mut file = fs::File::create(&out).unwrap();
+                format
+                    .write(&mut file, &doc, None, &path, revision)
+                    .unwrap();
+                assert!(fs::read_to_string(out).unwrap().contains("007"));
+            }
+        }
+    }
+
+    fn omni_core_odt_fixture(body: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("mimetype", options).unwrap();
+        zip.write_all(omni_core::odt::ODT_MIMETYPE.as_bytes())
+            .unwrap();
+        zip.start_file("content.xml", options).unwrap();
+        write!(
+            zip,
+            "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:text>{body}</office:text></office:body></office:document-content>"
+        )
+        .unwrap();
+        zip.finish().unwrap().into_inner()
     }
 
     #[test]
@@ -5055,7 +5523,7 @@ mod tests {
         // stay out of the doc context menu entirely.
         for command in [
             cmd(DocCommand::Review(DocPanel::Comments)),
-            cmd(DocCommand::Export(DocExport::Text)),
+            cmd(DocCommand::Export(DocExport::Media)),
         ] {
             assert!(!doc_menu_row_applies(DocFormat::Odt, &command));
             assert!(doc_menu_row_applies(DocFormat::Docx, &command));

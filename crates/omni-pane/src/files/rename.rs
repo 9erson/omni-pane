@@ -32,14 +32,12 @@ pub(crate) fn validate_rename(current: &str, candidate: &str) -> RenameValidatio
     RenameValidation::Valid(candidate.to_owned())
 }
 
-/// #406: pure stem-selection rule for the sidebar inline rename. Returns the
-/// byte range of the filename stem (everything before the final dot) when the
-/// name carries a non-empty extension, so typing replaces only the stem and
-/// keeps the extension; `None` means there is nothing to protect (no
-/// extension, a plain dotfile, or a trailing dot) and the caller keeps the
-/// full-name selection. Rust `Path` last-dot semantics decide the split,
-/// mirroring `file_stem`/`extension`.
-pub(crate) fn rename_preselect(name: &str) -> Option<Range<usize>> {
+/// Select the stem of a file with a non-empty extension, using the last dot.
+/// Folders and names without an extension keep the full-name selection.
+pub(crate) fn rename_preselect(name: &str, is_dir: bool) -> Option<Range<usize>> {
+    if is_dir {
+        return None;
+    }
     let path = Path::new(name);
     let ext = path.extension()?;
     if ext.is_empty() {
@@ -157,20 +155,20 @@ mod tests {
     fn rename_preselect_returns_stem_range_only_for_extensions() {
         // Rust `Path` last-dot semantics: the final dot splits stem and
         // extension, so multi-dot names keep everything before the last dot.
-        assert_eq!(rename_preselect("report.final.pdf"), Some(0..12));
-        assert_eq!(rename_preselect("archive.tar.gz"), Some(0..11));
-        assert_eq!(rename_preselect("note.txt"), Some(0..4));
+        assert_eq!(rename_preselect("report.final.pdf", false), Some(0..12));
+        assert_eq!(rename_preselect("archive.tar.gz", false), Some(0..11));
+        assert_eq!(rename_preselect("note.txt", false), Some(0..4));
 
-        // Nothing to protect: no extension, plain or multi-dot dotfiles,
-        // trailing dots, folders — the caller keeps the full-name selection.
-        assert_eq!(rename_preselect("Makefile"), None);
-        assert_eq!(rename_preselect(".env"), None);
-        assert_eq!(rename_preselect(".env.local"), Some(0..4));
-        assert_eq!(rename_preselect("notes."), None);
-        assert_eq!(rename_preselect("Documents"), None);
+        assert_eq!(rename_preselect("project.v2", true), None);
+        assert_eq!(rename_preselect("project.v2", false), Some(0..7));
+        assert_eq!(rename_preselect("Makefile", false), None);
+        assert_eq!(rename_preselect(".env", false), None);
+        assert_eq!(rename_preselect(".env.local", false), Some(0..4));
+        assert_eq!(rename_preselect("notes.", false), None);
+        assert_eq!(rename_preselect("Documents", true), None);
 
-        // Counts per character, not per byte: Unicode stems keep byte ranges.
-        assert_eq!(rename_preselect("日本語.txt"), Some(0..9));
+        // The range is in bytes, including for Unicode stems.
+        assert_eq!(rename_preselect("日本語.txt", false), Some(0..9));
     }
 
     #[test]

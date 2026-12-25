@@ -32,11 +32,13 @@ mod sort_test;
 #[cfg(test)]
 mod tree_selection_test;
 mod view;
+pub(crate) mod volumes;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 #[cfg(test)]
 pub(crate) use view::QUICK_LOOKED;
+pub(crate) use view::SelectionGate;
 pub(crate) use view::quick_look_path;
 
 /// #355: the path-bar dotfiles eye's tooltip — the next action's label plus
@@ -58,7 +60,7 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::PopupMenu;
 #[cfg(test)]
 use listing::ItemCount;
-use listing::{FsDirSource, Listing, ListingCache, Row};
+use listing::{FsDirSource, Listing, ListingCache, Row, SidebarSpec};
 use notify::{RecursiveMode, Watcher};
 use omni_core::add_folder::{
     ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
@@ -77,6 +79,7 @@ use omni_core::explorer_state::{
 use omni_core::favorites::{Favorites, RowSection};
 use omni_core::image_view::{FolderStep, folder_neighbor};
 use omni_core::nav_gesture::{NavArrow, NavGestureAction, NavGestureState};
+use omni_core::sidebar::SidebarSection;
 use operations::{Operation, Undo, child};
 use std::{
     cell::RefCell,
@@ -213,6 +216,8 @@ impl Focusable for Files {
     }
 }
 
+const VOLUME_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
 thread_local! {static CLIP:RefCell<Option<(Vec<PathBuf>,bool)>>=const{RefCell::new(None)};}
 /// #333 windowed-test seam: the current internal Copy/Cut clipboard.
 #[cfg(test)]
@@ -234,8 +239,46 @@ pub(crate) fn image_neighbor(current: &Path, hidden: bool, step: FolderStep) -> 
     folder_neighbor(current, &entries, step, is_image_file)
 }
 
+// Shared across windows. Ordinary operations retain their per-surface busy
+// guards and undo sequencing. Extraction needs exclusive access to all of them.
+#[derive(Default)]
+struct Operations(Arc<std::sync::atomic::AtomicIsize>);
+impl gpui::Global for Operations {}
+
+pub(crate) struct OperationGuard(Arc<std::sync::atomic::AtomicIsize>, isize);
+
+impl OperationGuard {
+    pub(crate) fn acquire(cx: &mut gpui::App, extraction: bool) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let state = &cx.default_global::<Operations>().0;
+        let delta = if extraction { -1 } else { 1 };
+        state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active == 0 || (!extraction && active > 0)).then_some(active + delta)
+            })
+            .ok()?;
+        Some(Self(state.clone(), delta))
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        self.0
+            .fetch_sub(self.1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Whether `current`'s folder offers another visible image. Cheap enough for
 /// applicability checks: no sort, and it stops at the first hit.
+/// #462: the folder's images in listing order (hidden files off, current
+/// included), for the slideshow's lone-image folder mode.
+pub(crate) fn folder_images_in_listing_order(dir: &Path, keep: &Path) -> Vec<PathBuf> {
+    listing::files_in_listing_order(dir, false, keep)
+        .into_iter()
+        .filter(|path| is_image_file(path))
+        .collect()
+}
+
 pub(crate) fn has_image_neighbor(current: &Path, hidden: bool) -> bool {
     let Some(entries) = current.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
         return false;
@@ -281,6 +324,43 @@ pub(crate) fn set_test_state_file(path: PathBuf) {
 pub(crate) fn clear_test_state_file() {
     TEST_STATE_FILE.with(|slot| *slot.borrow_mut() = None);
 }
+/// The home folder Locations are listed under.
+#[cfg(not(test))]
+fn locations_home() -> PathBuf {
+    home()
+}
+// Tests never list, let alone act on, the real user folders: without an
+// override the home-relative Locations point nowhere.
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCATIONS_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_locations_home(path: PathBuf) {
+    TEST_LOCATIONS_HOME.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+fn locations_home() -> PathBuf {
+    TEST_LOCATIONS_HOME
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| PathBuf::from("/nonexistent-omni-test-home"))
+}
+#[cfg(not(test))]
+fn default_volume_source() -> Arc<dyn volumes::VolumeSource> {
+    Arc::new(volumes::SystemVolumes)
+}
+// Windowed tests see no volumes unless they install a fake source, so they
+// never depend on what the host has mounted.
+#[cfg(test)]
+fn default_volume_source() -> Arc<dyn volumes::VolumeSource> {
+    struct NoVolumes;
+    impl volumes::VolumeSource for NoVolumes {
+        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
+            Vec::new()
+        }
+    }
+    Arc::new(NoVolumes)
+}
 fn explorer_state_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
@@ -290,6 +370,32 @@ fn explorer_state_file() -> PathBuf {
 }
 /// Root directory of the per-book EPUB reader-preference sidecars (#396),
 /// inside the app's Application Support directory.
+/// The encrypted signature store directory (#444), inside the app's
+/// Application Support. The container file inside it is always encrypted
+/// (see `omni_core::signature_store`); the directory is created 0700 on
+/// first write.
+pub(crate) fn signatures_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_SIGNATURES_DIR.with(|slot| slot.borrow().clone()) {
+        return p;
+    }
+    home().join("Library/Application Support/Omni Pane/signatures")
+}
+// Windowed tests redirect the signature store to a temp directory so they
+// never read or write the real user state (thread-local, like the
+// reader-prefs override above).
+#[cfg(test)]
+thread_local! {
+    static TEST_SIGNATURES_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_signatures_dir(path: PathBuf) {
+    TEST_SIGNATURES_DIR.with(|slot| *slot.borrow_mut() = Some(path));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_signatures_dir() {
+    TEST_SIGNATURES_DIR.with(|slot| *slot.borrow_mut() = None);
+}
 pub(crate) fn reader_prefs_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_READER_PREFS_DIR.with(|slot| slot.borrow().clone()) {
@@ -391,9 +497,17 @@ pub struct Files {
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
     favorites: Favorites,
-    /// Whether the Favorites group renders expanded; persisted beside the
-    /// favorites store. Toggling it re-renders without any directory read.
-    favorites_expanded: bool,
+    /// Collapsed sidebar sections (#571): session state of this surface
+    /// only. Toggling re-renders without any directory read.
+    collapsed: HashSet<SidebarSection>,
+    /// Where Mounted Volumes come from; swapped for a fake in tests.
+    volume_source: Arc<dyn volumes::VolumeSource>,
+    /// The volumes the current listing shows.
+    volumes: Vec<omni_core::sidebar::Volume>,
+    /// True once the initial sidebar refresh has read `volume_source`.
+    volumes_loaded: bool,
+    /// Watches the volume source while the sidebar is on screen (#658).
+    volume_poll: Option<Task<()>>,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -404,6 +518,9 @@ pub struct Files {
     /// Which band the selection lives in, so a path that is both a favorite
     /// and a workspace root resolves to the row the user clicked (#269).
     selected_section: RowSection,
+    /// The sidebar section of the selected row; tells apart the copies of a
+    /// shared expanded folder.
+    selected_band: SidebarSection,
     /// Pure multi-selection state for directory tabs (#327): the selected
     /// set plus a fixed anchor and primary row. `selected` mirrors the
     /// primary so every single-path consumer keeps working.
@@ -581,9 +698,8 @@ impl Files {
             },
         )
         .detach();
-        let favorites = Favorites::load(&pins_file(), &home());
+        let favorites = Favorites::load(&pins_file());
         let persisted = load_explorer_state(&explorer_state_file());
-        let favorites_expanded = persisted.favorites_expanded;
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -665,8 +781,13 @@ impl Files {
             expanded: HashSet::new(),
             roots,
             favorites,
-            favorites_expanded,
+            collapsed: HashSet::new(),
+            volume_source: default_volume_source(),
+            volumes: vec![],
+            volumes_loaded: false,
+            volume_poll: None,
             selected_section: RowSection::Entry,
+            selected_band: SidebarSection::Workspace,
             selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
             // #354: every new surface — Explorer sidebar, new directory tab,
@@ -720,10 +841,9 @@ impl Files {
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
-    /// Windowed-test accessors for Favorites expansion state (#315).
     #[cfg(test)]
-    pub(crate) fn favorites_expanded(&self) -> bool {
-        self.favorites_expanded
+    pub(crate) fn section_collapsed(&self, section: SidebarSection) -> bool {
+        self.collapsed.contains(&section)
     }
     /// The ordered favorite list (test and shell seam for #272).
     pub(crate) fn favorite_paths(&self) -> Vec<PathBuf> {
@@ -814,6 +934,9 @@ impl Files {
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.is_fixed(&path) {
+            return;
+        }
         if let Some(op) = operations::resolve_trash(Some(&path)) {
             self.run(op, None, cx);
         }
@@ -823,6 +946,9 @@ impl Files {
     /// the duplicate when it lands, and pushes the Trash inverse so undo
     /// removes the duplicate.
     pub fn duplicate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.is_fixed(&path) {
+            return;
+        }
         match operations::duplicate(&path) {
             Ok(to) => self.run(Operation::Copy(path, to), None, cx),
             Err(e) => {
@@ -933,7 +1059,12 @@ impl Files {
     /// (#372), resolved through the same pure function render uses.
     #[cfg(test)]
     pub(crate) fn inline_rename_slot_for_test(&self) -> Option<usize> {
-        view::inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
+        view::inline_rename_slot(
+            self.edit.as_ref(),
+            self.selected_section,
+            self.selected_band,
+            &self.rows,
+        )
     }
     #[cfg(test)]
     pub(crate) fn inline_input_for_test(&self) -> Entity<InputState> {
@@ -1105,6 +1236,71 @@ impl Files {
         }
         self.expanded.insert(path);
         self.refresh(cx)
+    }
+    /// Poll the volume source while the sidebar is visible and refresh only
+    /// when the listed volumes change. Hiding the sidebar stops the poll.
+    pub(crate) fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            self.volume_poll = None;
+            return;
+        }
+        if self.volume_poll.is_some() || self.history.current().is_some() {
+            return;
+        }
+        let source = self.volume_source.clone();
+        self.volume_poll = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(VOLUME_POLL).await;
+                let source = source.clone();
+                let volumes = cx
+                    .background_executor()
+                    .spawn(async move { omni_core::sidebar::listed_volumes(source.volumes()) })
+                    .await;
+                let alive = weak.update(cx, |this, cx| {
+                    if this.volumes != volumes {
+                        this.refresh_with_volumes(
+                            omni_core::scan_generation::ScrollIntent::Keep,
+                            Some(volumes),
+                            cx,
+                        );
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    /// Swap in a fake volume source and relist.
+    #[cfg(test)]
+    pub(crate) fn set_volume_source_for_test(
+        &mut self,
+        source: Arc<dyn volumes::VolumeSource>,
+        cx: &mut Context<Self>,
+    ) {
+        self.volume_source = source;
+        self.volumes_loaded = false;
+        self.refresh(cx)
+    }
+    #[cfg(test)]
+    pub(crate) fn folder_count_cached_for_test(&self, path: &Path) -> bool {
+        self.folder_counts.lock().is_ok_and(|c| c.contains(path))
+    }
+    #[cfg(test)]
+    pub(crate) fn error_for_test(&self) -> Option<String> {
+        self.error.clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn missing_rows_for_test(&self) -> Vec<PathBuf> {
+        self.rows
+            .iter()
+            .filter(|r| r.missing && !r.section.is_fixed())
+            .map(|r| r.path.clone())
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn watched_for_test(&self) -> &HashSet<PathBuf> {
+        &self.watched
     }
     /// Refresh the git status dots in background work; missing git or
     /// non-repository roots degrade silently to no badges. Previously
@@ -1278,6 +1474,13 @@ impl Files {
             }
         }
     }
+    fn invalidate_folder_counts_under<'a>(&self, prefixes: impl IntoIterator<Item = &'a Path>) {
+        if let Ok(mut counts) = self.folder_counts.lock() {
+            for p in prefixes {
+                counts.invalidate_under(p);
+            }
+        }
+    }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         // #276: ordinary refreshes (watcher, operations, toggles) leave any
         // pending navigation scroll reset alone.
@@ -1294,14 +1497,31 @@ impl Files {
         intent: omni_core::scan_generation::ScrollIntent,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_with_volumes(intent, None, cx)
+    }
+
+    fn refresh_with_volumes(
+        &mut self,
+        intent: omni_core::scan_generation::ScrollIntent,
+        prefetched_volumes: Option<Vec<omni_core::sidebar::Volume>>,
+        cx: &mut Context<Self>,
+    ) {
         use omni_core::scan_generation::{ScanDecision, ScrollIntent as Intent};
         self.refresh_git_badges(cx);
         let roots = self.roots.clone();
-        let favorites_expanded = self.favorites_expanded;
+        let sidebar = SidebarSpec {
+            collapsed: self.collapsed.clone(),
+            locations: omni_core::sidebar::locations(&locations_home()),
+            volumes: Vec::new(),
+        };
+        let volume_source = self.volume_source.clone();
+        let previous = self.volumes.clone();
+        let poll_volumes = self.history.current().is_none()
+            && (self.volume_poll.is_some() || !self.volumes_loaded);
         // Favorites render in their own section even when the same path is
         // also a workspace root: both rows appear, each with its own identity.
         let pins: Vec<PathBuf> = self.favorites.paths().to_vec();
-        let (dir, expanded, hidden) = (
+        let (dir, mut expanded, hidden) = (
             self.history.current().map(Path::to_path_buf),
             self.expanded.clone(),
             self.hidden,
@@ -1315,33 +1535,55 @@ impl Files {
             .collect();
         let cache = self.cache.clone();
         let load = cx.background_executor().spawn(async move {
+            let mut sidebar = sidebar;
+            let loaded_volumes = if dir.is_none() {
+                if let Some(volumes) = prefetched_volumes {
+                    sidebar.volumes = volumes;
+                    true
+                } else if poll_volumes {
+                    sidebar.volumes = omni_core::sidebar::listed_volumes(volume_source.volumes());
+                    true
+                } else {
+                    sidebar.volumes = previous.clone();
+                    false
+                }
+            } else {
+                false
+            };
+            // Forget everything under an ejected volume before listing, so
+            // nothing tries to read it and report an error.
+            let ejected = omni_core::sidebar::ejected_volumes(&previous, &sidebar.volumes);
+            if !ejected.is_empty() {
+                expanded.retain(|p| !ejected.iter().any(|gone| p.starts_with(gone)));
+                if let Ok(mut cache) = cache.lock() {
+                    for gone in &ejected {
+                        cache.invalidate_under(gone);
+                        if let Some(mount_dir) = gone.parent() {
+                            cache.invalidate(mount_dir);
+                        }
+                    }
+                }
+            }
             let list = match cache.lock() {
                 Ok(mut c) => c.load(
                     &roots,
                     &pins,
                     dir.as_deref(),
                     &expanded,
-                    favorites_expanded,
+                    &sidebar,
                     hidden,
                     &FsDirSource,
                 ),
-                Err(_) => Listing::load(
-                    roots.clone(),
-                    pins,
-                    dir,
-                    expanded,
-                    favorites_expanded,
-                    hidden,
-                ),
+                Err(_) => Listing::load(roots.clone(), pins, dir, expanded, &sidebar, hidden),
             };
             // Index and HEAD changes (staging, commits, checkouts, branch
             // switches) re-token badges even when no browsed file moved.
             let git_watch = git_status::watch_paths_for_roots(&roots_for_git);
-            (list, git_watch)
+            (list, git_watch, sidebar.volumes, ejected, loaded_volumes)
         });
         let generation = self.scan_coord.begin(intent);
         self.scan = Some(cx.spawn(async move |weak, cx| {
-            let (list, git_watch) = load.await;
+            let (list, git_watch, volumes, ejected, loaded_volumes) = load.await;
             let _ = weak.update(cx, |this, cx| {
                 // #276: an out-of-order completion from an older generation
                 // is silently discarded — rows, selection and scroll stay.
@@ -1364,6 +1606,14 @@ impl Files {
                     }
                 }
                 this.watched = list.watched;
+                this.volumes = volumes;
+                if loaded_volumes {
+                    this.volumes_loaded = true;
+                }
+                for gone in &ejected {
+                    this.expanded.retain(|p| !p.starts_with(gone));
+                    this.invalidate_folder_counts_under([gone.as_path()]);
+                }
                 if list.error.is_some() {
                     this.error = list.error
                 }
@@ -1446,26 +1696,46 @@ impl Files {
         if self.selected.as_deref() != Some(primary) {
             self.selected = Some(primary.to_path_buf());
         }
-        if self
-            .rows
-            .iter()
-            .any(|r| &r.path == primary && r.section == self.selected_section)
-        {
-            return;
-        }
-        if let Some(row) = self.rows.iter().find(|r| &r.path == primary) {
-            self.selected_section = row.section;
+        let primary = primary.to_path_buf();
+        if let Some(i) = self.row_index(&primary) {
+            self.selected_section = self.rows[i].section;
+            self.selected_band = self.rows[i].band;
         }
     }
 
     fn index(&self) -> Option<usize> {
-        let p = self.selected.as_ref()?;
-        // Section-aware identity: prefer the row in the selected band, then
-        // any row with the same path.
-        self.rows
-            .iter()
-            .position(|r| &r.path == p && r.section == self.selected_section)
-            .or_else(|| self.rows.iter().position(|r| &r.path == p))
+        self.row_index(self.selected.as_ref()?)
+    }
+
+    /// The row `path` means: the one in the selected section and band, else
+    /// in the selected section, else the first one.
+    fn row_index(&self, path: &Path) -> Option<usize> {
+        let at = |exact: &dyn Fn(&Row) -> bool| {
+            self.rows.iter().position(|r| r.path == path && exact(r))
+        };
+        at(&|r| r.section == self.selected_section && r.band == self.selected_band)
+            .or_else(|| at(&|r| r.section == self.selected_section))
+            .or_else(|| at(&|_| true))
+    }
+
+    /// Whether renaming, trashing, moving or cutting `path` would hit a fixed
+    /// Location row (#571). A multi-selection carries only paths, so any
+    /// member that names a fixed row refuses the whole selection.
+    pub(crate) fn is_fixed(&self, path: &Path) -> bool {
+        if self.selection.len() > 1 && self.selection.contains(path) {
+            self.rows
+                .iter()
+                .any(|r| r.section.is_fixed() && self.selection.contains(&r.path))
+        } else {
+            self.row_index(path)
+                .is_some_and(|i| self.rows[i].section.is_fixed())
+        }
+    }
+
+    /// Point the single selection at the clicked `row`'s section.
+    fn mark_selected_row(&mut self, section: RowSection, band: SidebarSection) {
+        self.selected_section = section;
+        self.selected_band = band;
     }
 
     /// Row index of `path` in the current listing (top = 0), if visible.
@@ -1557,20 +1827,11 @@ impl Files {
         Some(SelectedItemSummary { name, size, kind })
     }
 
-    /// Collapse or expand the Favorites group header. Zero directory reads:
-    /// no expansion-set or cache entry changes, only the flag and a re-render.
-    pub fn toggle_favorites_group(&mut self, cx: &mut Context<Self>) {
-        self.favorites_expanded = !self.favorites_expanded;
-        let mut state = load_explorer_state(&explorer_state_file());
-        state.favorites_expanded = self.favorites_expanded;
-        if let Err(e) = save_explorer_state(&explorer_state_file(), &state) {
-            omni_core::observability::warn(
-                "omni_pane::files",
-                "explorer_state_save_error",
-                format!("Failed to save explorer state: {e}"),
-                Some(serde_json::json!({ "error": e.to_string() })),
-            );
-            self.error = Some(e.to_string());
+    /// Collapse or expand one sidebar section. Zero directory reads: no
+    /// expansion-set or cache entry changes, only the flag and a re-render.
+    pub fn toggle_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&section) {
+            self.collapsed.insert(section);
         }
         self.refresh(cx)
     }
@@ -1693,11 +1954,11 @@ impl Files {
     /// success (an explicit undo); `None` pushes the inverse as a new
     /// undoable entry instead.
     fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) {
-        if self.busy {
+        let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
             return;
-        }
+        };
         self.busy = true;
         // An accepted undo run registers its paths on the process-wide
         // sequencer first, so every operation task dispatched earlier — on
@@ -1708,6 +1969,7 @@ impl Files {
         }
         let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
+            let _guard = guard;
             let result = {
                 let touched = op.touched_paths();
                 // The outer Result guards sequencer observation ("superseded
@@ -1925,15 +2187,16 @@ impl Files {
         if ops.is_empty() {
             return;
         }
-        if self.busy {
+        let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
             self.error = Some("Another file operation is in progress".into());
             cx.notify();
             return;
-        }
+        };
         self.busy = true;
         let total = ops.len();
         let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
+            let _guard = guard;
             let touched: Vec<PathBuf> = ops.iter().flat_map(|op| op.touched_paths()).collect();
             match operations::sequencer_exclusive(ticket, &touched, || operations::run_batch(ops)) {
                 Ok(outcome) => (outcome, None),
@@ -2014,6 +2277,9 @@ impl Files {
     /// operation. A selected ancestor folder subsumes its selected
     /// descendants first; same-stem items get distinct copy names.
     pub fn duplicate_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.iter().any(|p| self.is_fixed(p)) {
+            return;
+        }
         // Workspace roots cannot be duplicated: skip them instead of
         // failing the whole batch.
         let paths: Vec<PathBuf> = paths
@@ -2078,6 +2344,9 @@ impl Files {
     /// stay blocked: a batch naming one surfaces the rejection without
     /// trashing anything.
     pub fn trash_many(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.iter().any(|p| self.is_fixed(p)) {
+            return;
+        }
         let protected: Vec<PathBuf> = paths
             .iter()
             .filter(|p| self.roots.contains(p) || **p == home())

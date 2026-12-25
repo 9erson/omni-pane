@@ -127,6 +127,32 @@ impl Terminal {
             .filter(|s| !s.is_empty())
     }
 
+    /// Whether there is selected output, without copying it.
+    pub(super) fn has_selection(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let grid = session.grid.lock();
+            grid.selection
+                .as_ref()
+                .is_some_and(|selection| selection.to_range(&grid).is_some())
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_all_for_test(&self, cx: &mut Context<Self>) {
+        let mut grid = self.session.as_ref().unwrap().grid.lock();
+        let mut selection = Selection::new(
+            SelectionType::Lines,
+            GridPoint::new(Line(0), Column(0)),
+            alacritty_terminal::index::Side::Left,
+        );
+        selection.update(
+            GridPoint::new(Line(1), Column(0)),
+            alacritty_terminal::index::Side::Right,
+        );
+        grid.selection = Some(selection);
+        cx.notify();
+    }
+
     pub fn cwd(&self) -> PathBuf {
         self.cwd.clone()
     }

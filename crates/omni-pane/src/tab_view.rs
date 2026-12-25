@@ -7,10 +7,14 @@ use crate::{
     docx::DocxView,
     epub::EpubView,
     files::Files,
+    font::FontView,
     json_tree::JsonTreeView,
     large_file::LargeFile,
     markdown::MarkdownView,
-    pdf::PdfView,
+    model3d::ModelView,
+    pdf::{CompareView, PdfView},
+    score::ScoreView,
+    slides::SlidesView,
     terminal::Terminal,
     video::VideoView,
     viewer::{ImageView, Stepped},
@@ -208,6 +212,26 @@ impl InspectorPreview {
                     subtitle: join(vec![format_bytes(*file_size), file_type.clone()]),
                 }
             }
+            TabSummary::Font { format, family, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: family.clone(),
+            },
+            TabSummary::Slides { format, slides, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: slides.map_or_else(String::new, |n| format!("{n} slides")),
+            },
+            TabSummary::Score { format, title, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: title.clone().unwrap_or_default(),
+            },
+            TabSummary::Model3d { metadata, .. } => Self::Card {
+                icon: IconName::Frame,
+                badge: metadata.format.into(),
+                subtitle: metadata.summary(),
+            },
             TabSummary::Video {
                 container,
                 file_size,
@@ -325,8 +349,13 @@ pub(super) enum TabView {
     Doc(Entity<DocxView>),
     Markdown(Entity<MarkdownView>),
     JsonTree(Entity<JsonTreeView>),
+    Model3d(Entity<ModelView>),
+    Font(Entity<FontView>),
+    Slides(Entity<SlidesView>),
+    Score(Entity<ScoreView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
+    Compare(Entity<CompareView>),
     Editor(Entity<InputState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
@@ -345,6 +374,16 @@ pub(super) fn command_callback(
     tab: Id,
 ) -> Arc<dyn Fn(Command, &mut Window, &mut App)> {
     Arc::new(move |cmd, w, cx| {
+        // A viewer promotes its own preview tab from inside its update, so
+        // the workspace (which reads the viewer back) must run after it.
+        // Promotion also never moves focus to that tab.
+        if matches!(cmd, Command::PromoteTab(_)) {
+            let weak = weak.clone();
+            w.defer(cx, move |w, cx| {
+                let _ = weak.update(cx, |this, cx| this.run(cmd, w, cx));
+            });
+            return;
+        }
         let _ = weak.update(cx, |this, cx| {
             this.activate(tab, w, cx);
             this.run(cmd, w, cx);
@@ -360,6 +399,20 @@ pub(super) fn browser_opener(
             this.add(Resource::Browser(url.to_owned()), false, w, cx)
         });
     })
+}
+
+/// The footer a view derives from its own summary.
+pub(super) fn viewer_footer(
+    view: &dyn TabCapabilities,
+    path: Option<&std::path::Path>,
+    cx: &App,
+) -> omni_core::tab_footer::TabFooterInfo {
+    let summary = view.summary(path, cx);
+    let mut info = TabFooterInfo::from_summary(&summary);
+    if let Some(message) = view.footer_detail(&summary, &mut info, cx) {
+        info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
+    }
+    info
 }
 
 fn observe_changed<T: 'static>(view: &Entity<T>, cx: &mut Context<Workspace>) {
@@ -385,13 +438,19 @@ impl TabView {
         path: PathBuf,
         zoom: ZoomState,
         orientation: omni_core::image_view::ViewOrientation,
+        page: usize,
+        frame: Option<usize>,
         tab: Id,
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
         let on_command = command_callback(cx.weak_entity(), tab);
-        let view = cx
-            .new(|cx| ImageView::new(path, zoom, on_command, w, cx).with_orientation(orientation));
+        let view = cx.new(|cx| {
+            ImageView::new(path, zoom, page, on_command, w, cx)
+                .with_orientation(orientation)
+                .with_frame(frame)
+                .with_tab_id(tab)
+        });
         observe_changed(&view, cx);
         // A step changes which file the tab is: record it at once, so title,
         // restore and Reopen Closed Tab never lag behind the canvas.
@@ -533,8 +592,28 @@ impl TabView {
         cx: &mut Context<Workspace>,
     ) -> Self {
         match state {
-            MediaState::Image { zoom, view } => Self::image(path, zoom, view, tab, w, cx),
-            MediaState::Pdf { zoom, page } => Self::pdf(path, zoom, page, tab, w, cx),
+            MediaState::Image {
+                zoom,
+                view,
+                page,
+                frame,
+            } => Self::image(path, zoom, view, page, frame, tab, w, cx),
+            MediaState::Pdf {
+                zoom,
+                page,
+                layout,
+                dark_appearance,
+                logical_pages,
+                bookmarks,
+            } => {
+                let view = Self::pdf(path, zoom, page, tab, w, cx);
+                if let Self::Pdf(pdf) = &view {
+                    pdf.update(cx, |pdf, _| {
+                        pdf.restore_reading_state(layout, dark_appearance, logical_pages, bookmarks)
+                    });
+                }
+                view
+            }
             MediaState::Sheet { sheet, zoom } => Self::sheet(path, sheet, zoom, tab, w, cx),
             MediaState::Audio { position_ms, speed } => {
                 Self::audio(path, position_ms, speed, tab, w, cx)
@@ -545,8 +624,38 @@ impl TabView {
             // only covers a restored record whose path no longer reads as HTML.
             MediaState::Html {} => Self::paged(path, tab, w, cx),
             MediaState::Json {} => Self::json_tree(path, tab, w, cx),
+            MediaState::Model3d { .. } => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| ModelView::new(path, state, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Model3d(view)
+            }
             MediaState::Video {} => Self::video(path, tab, w, cx),
             MediaState::Epub {} => Self::epub(path, tab, w, cx),
+            MediaState::Slides {} => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| SlidesView::new(path, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Slides(view)
+            }
+            MediaState::Score { zoom, page, layout } => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| ScoreView::new(path, zoom, page, layout, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Score(view)
+            }
+            MediaState::Compare { other } => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| CompareView::new(path, other, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Compare(view)
+            }
+            MediaState::Font {} => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| FontView::new(path, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Font(view)
+            }
         }
     }
 
@@ -564,8 +673,13 @@ impl TabView {
             Self::Doc(view) => view,
             Self::Markdown(view) => view,
             Self::JsonTree(view) => view,
+            Self::Model3d(view) => view,
+            Self::Font(view) => view,
+            Self::Slides(view) => view,
+            Self::Score(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
+            Self::Compare(view) => view,
             Self::Editor(view) => view,
             Self::Directory(view) => view,
             Self::Terminal(view) => view,
@@ -601,6 +715,14 @@ impl TabView {
 
     pub(super) fn inspector_metadata(&self, cx: &App) -> Vec<(String, String)> {
         self.capabilities().inspector_metadata(cx)
+    }
+
+    pub(super) fn inspector_media(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        self.capabilities().inspector_media(window, cx)
     }
 
     pub(super) fn summary(&self, path: Option<&std::path::Path>, cx: &App) -> TabSummary {
@@ -668,7 +790,31 @@ impl TabView {
         }
     }
 
+    /// The large-file view, for the #416 password card's archive gate.
+    pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
+        match self {
+            Self::Large(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The PDF view, for #446 windowed tests.
+    #[cfg(test)]
+    pub(super) fn as_pdf(&self) -> Option<&Entity<PdfView>> {
+        match self {
+            Self::Pdf(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// The spreadsheet view, for #417 windowed tests and dispatch seams.
+    pub(super) fn as_doc(&self) -> Option<&Entity<DocxView>> {
+        match self {
+            Self::Doc(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_sheet(&self) -> Option<&Entity<crate::xlsx::SheetView>> {
         match self {
             Self::Sheet(view) => Some(view),
@@ -720,13 +866,7 @@ impl TabView {
             return info;
         }
 
-        let summary = self.summary(path, cx);
-        let mut info = TabFooterInfo::from_summary(&summary);
-        let error = self.capabilities().footer_detail(&summary, &mut info, cx);
-        if let Some(message) = error {
-            info.left = message.lines().next().unwrap_or("Unavailable").to_owned();
-        }
-        info
+        viewer_footer(self.capabilities(), path, cx)
     }
 
     // --- Minimal typed accessors for callers that legitimately need the entity ---
@@ -761,6 +901,13 @@ impl TabView {
 
     /// The video view, for the #408 host-policy sync: the workspace
     /// delivers tab-active/pane-visible inputs to every live video tab.
+    pub(super) fn as_audio(&self) -> Option<&Entity<AudioView>> {
+        match self {
+            Self::Audio(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_video(&self) -> Option<&Entity<VideoView>> {
         match self {
             Self::Video(view) => Some(view),
@@ -790,6 +937,9 @@ impl TabView {
             ToolbarAction::HtmlEdit => Command::EditHtmlSource,
             ToolbarAction::HtmlSplit => Command::SplitHtml,
             ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
+            ToolbarAction::ScorePreview => Command::PreviewScore,
+            ToolbarAction::ScoreEdit => Command::EditScoreSource,
+            ToolbarAction::ScoreSplit => Command::SplitScore,
             ToolbarAction::WordToggleEdit => {
                 Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
             }

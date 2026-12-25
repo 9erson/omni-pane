@@ -1,25 +1,42 @@
 pub mod active_search;
 pub mod add_folder;
 pub mod address_bar;
+pub mod animation;
+pub mod animation_convert;
+pub mod archive_convert;
+pub mod archive_create;
 pub mod archive_extract;
 pub mod audio_edit;
+pub mod audio_tags;
 pub mod auto_pair;
+pub mod bitmap_decode;
+pub mod book_convert;
 pub mod browser_visibility;
 pub mod buffers;
 pub mod bundles;
+pub mod cad;
+pub mod capture;
 pub mod checksum;
+pub mod clipboard_import;
+pub mod comics;
+pub mod convert;
 pub mod copy_name;
 pub mod copy_path;
 pub mod creation_menu;
 pub mod csv;
+pub mod device_import;
 pub mod dir_history;
 pub mod dir_history_menu;
 pub mod directory_columns;
 pub mod document_draft;
 pub mod document_text;
+pub mod ebook_convert;
+pub mod engraving_assets;
 pub mod epub_pdf;
 pub mod epub_prefs;
+pub mod epub_rich;
 pub mod epub_selection;
+pub mod epub_write;
 pub mod explorer_keyboard;
 pub mod explorer_menu;
 pub mod explorer_row_style;
@@ -27,56 +44,130 @@ pub mod explorer_state;
 pub mod export;
 pub mod external_open;
 pub mod favorites;
+pub mod fb2;
 pub mod finder_metadata;
+pub mod fonts;
 pub mod html;
+pub mod icon_bundle;
+pub mod image_adjust;
+pub mod image_color;
+pub mod image_colorsync;
+mod image_container;
 pub mod image_decoder;
+pub mod image_edit;
+pub mod image_encode;
+pub mod image_export;
+pub mod image_keywords;
+pub mod image_location;
+pub mod image_markup;
 pub mod image_metadata;
 pub mod image_reps;
+pub mod image_selection;
 pub mod image_view;
+pub mod image_vision;
+pub mod images_to_pdf;
 pub mod inspector_target;
+pub mod jobs;
 pub mod json;
+#[cfg(target_os = "macos")]
+pub mod keychain;
+pub mod keywords;
 pub mod languages;
 mod layout;
 pub mod markdown;
 pub mod marquee;
 pub mod media_transforms;
+pub mod mesh_convert;
+pub mod metadata_groups;
+pub mod metadata_io;
+pub mod model3d;
 pub mod nav_gesture;
 pub mod observability;
+pub mod ods_write;
 pub mod odt;
 pub mod odt_patch;
+pub mod office_convert;
 pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
+pub mod pdf_archive;
+pub mod pdf_assembly;
+pub mod pdf_autocrop;
+pub mod pdf_compare;
+pub mod pdf_compress;
 pub mod pdf_edit;
 pub mod pdf_export;
+pub mod pdf_extract;
+pub mod pdf_flatten;
+pub mod pdf_form_write;
+pub mod pdf_forms;
+pub mod pdf_hidden_layers;
+pub mod pdf_keywords;
+pub mod pdf_layout;
 pub mod pdf_links;
+pub mod pdf_markup;
+pub mod pdf_markup_record;
+pub mod pdf_merge;
+pub mod pdf_metadata;
+pub mod pdf_normalize;
+pub mod pdf_ocr;
+pub mod pdf_permissions;
+pub mod pdf_raster;
 pub mod pdf_reading;
+pub mod pdf_redact;
+pub mod pdf_redact_patterns;
+pub mod pdf_repair;
 pub mod pdf_selection;
+pub mod pdf_signature;
+pub mod pdf_signing;
+pub mod pdf_split;
+pub mod pdf_stamp;
+pub mod pipeline;
+pub mod presentation;
+pub mod presets;
+pub mod print_options;
 pub mod python_completions;
 pub mod python_indent;
 pub mod python_run;
 pub mod quartz_filters;
+pub mod raster_optimize;
 pub mod reading;
 pub mod row_click;
 pub mod rtf;
 pub mod scan_generation;
+pub mod score;
 pub mod secondary_click;
 pub mod selection_model;
 pub mod settings;
+pub mod sheet_convert;
 pub mod sheet_edit;
+pub mod sidebar;
+pub mod signature_photo;
+pub mod signature_store;
+pub mod slides;
+pub mod smart_lasso;
 pub mod source_info;
 pub mod source_preview;
+pub mod speech;
 pub mod store;
 pub mod subtitles;
+pub mod svg_render;
 pub mod tab_close_slot;
 pub mod tab_footer;
 pub mod tab_reveal;
 pub mod tab_title;
 pub mod tab_toolbar;
+pub mod table_pdf;
+pub mod thumbnail;
+pub mod tools;
 pub mod transforms;
 pub mod ui_state;
+pub mod vector_convert;
+pub mod video_convert;
 pub mod video_host_policy;
 pub mod viewer;
+pub mod watermark;
+pub mod web_pdf;
 pub mod window_chrome;
 pub mod xml_tree;
 use anyhow::{Result, ensure};
@@ -566,6 +657,14 @@ impl Session {
         }
         let mut updates = Vec::new();
         for (&id, tab) in &mut self.tabs {
+            if let Resource::Media {
+                state: MediaState::Compare { other },
+                ..
+            } = &mut tab.resource
+                && let Some(updated) = remap(other)
+            {
+                *other = updated;
+            }
             match &mut tab.resource {
                 Resource::Media { path, .. } | Resource::File(path) | Resource::Directory(path) => {
                     if let Some(updated) = remap(path) {
@@ -1489,8 +1588,10 @@ mod tests {
         a.push_closed(entry(ClosedTabDescriptor::Media {
             path: PathBuf::from("/a/pic.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                frame: None,
             },
         }));
         a.push_closed(entry(ClosedTabDescriptor::Directory(PathBuf::from(
@@ -1814,6 +1915,11 @@ font_size = 16
                 log_to_file: true,
                 log_to_stderr: false,
                 show_hidden_files: false,
+                model3d: Default::default(),
+                pdf_author: String::new(),
+                pdf_contacts_autofill: false,
+                canvas_background: Default::default(),
+                actual_size: Default::default(),
                 shortcuts: BTreeMap::new(),
             }
         );
@@ -1851,6 +1957,11 @@ font_size = 16
             log_to_file: true,
             log_to_stderr: false,
             show_hidden_files: true,
+            model3d: Default::default(),
+            pdf_author: String::new(),
+            pdf_contacts_autofill: false,
+            canvas_background: Default::default(),
+            actual_size: Default::default(),
             shortcuts: BTreeMap::from([("save".into(), "cmd-s".into())]),
         };
         let encoded = toml::to_string(&settings)?;
@@ -1888,8 +1999,9 @@ dark_theme = "one-dark-pro"
             tab_id,
             Tab {
                 resource: Resource::Media {
-                    path: PathBuf::from("/nonexistent/stale/photo.png"),
+                    path: PathBuf::from("/nonexistent/stale/photo.tiff"),
                     state: MediaState::Image {
+                        page: 7,
                         zoom: ZoomState {
                             scale: Some(2.5),
                             fit_page: false,
@@ -1897,6 +2009,7 @@ dark_theme = "one-dark-pro"
                             pan_y: 18.0,
                         },
                         view: Default::default(),
+                        frame: None,
                     },
                 },
                 pinned: true,
@@ -1929,6 +2042,7 @@ dark_theme = "one-dark-pro"
         session.tabs.get_mut(&tab_id).unwrap().resource = Resource::Media {
             path: PathBuf::from("/tmp/bad-zoom.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState {
                     scale: Some(99.0),
                     fit_page: false,
@@ -1936,6 +2050,7 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 view: Default::default(),
+                frame: None,
             },
         };
         assert!(session.validate().is_err());
@@ -1951,6 +2066,10 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 page: 420,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
         };
         session.validate()?;
@@ -1966,6 +2085,10 @@ dark_theme = "one-dark-pro"
                 state: MediaState::Pdf {
                     zoom: ZoomState::default(),
                     page: 0,
+                    layout: Default::default(),
+                    dark_appearance: false,
+                    logical_pages: true,
+                    bookmarks: Vec::new(),
                 },
             }
         );
@@ -1981,6 +2104,10 @@ dark_theme = "one-dark-pro"
                     pan_y: 0.0,
                 },
                 page: 3,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
         };
         assert!(session.validate().is_err());
@@ -2721,3 +2848,4 @@ mod editor_view_tests {
         assert_eq!(session.docs()[&scratch].view, None);
     }
 }
+mod xmp;

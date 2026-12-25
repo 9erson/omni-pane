@@ -11,9 +11,9 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Sizable,
     button::Button,
-    input::{Input, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
+use omni_core::audio_edit::structure::{AudioSplitPlan, SplitMarker};
 use omni_core::audio_edit::{
     AudioBuffer, AudioSelection, BufferAnalysis, CLIP_THRESHOLD, Handle, MAX_EDIT_BYTES,
     MAX_EDIT_SAMPLES, PressKind, SPECTRUM_BANDS, WavInfo,
@@ -127,7 +127,6 @@ pub(crate) struct ControlGating {
     artwork: bool,
     exporting: bool,
     spectrum: bool,
-    show_tags: bool,
     /// Fixed-timeline lock hides Cut/Trim/Paste (#371).
     fixed_timeline: bool,
 }
@@ -170,11 +169,6 @@ impl ControlGating {
 
     pub(crate) fn spectrum(mut self, on: bool) -> Self {
         self.spectrum = on;
-        self
-    }
-
-    pub(crate) fn show_tags(mut self, on: bool) -> Self {
-        self.show_tags = on;
         self
     }
 
@@ -333,16 +327,6 @@ pub(crate) fn control_groups(mode: AudioMode, gating: ControlGating) -> Vec<Cont
                 true,
             ),
             entry(
-                "audio-tags",
-                if gating.show_tags {
-                    "Hide tags"
-                } else {
-                    "Edit tags for copy"
-                },
-                AudioCommand::EditTags,
-                true,
-            ),
-            entry(
                 "audio-cover",
                 "Export cover PNG",
                 AudioCommand::ExportArtwork,
@@ -368,17 +352,22 @@ pub(crate) fn control_groups(mode: AudioMode, gating: ControlGating) -> Vec<Cont
 static OUTPUT: Mutex<Option<Arc<MixerDeviceSink>>> = Mutex::new(None);
 
 fn ensure_output() -> Result<Mixer, String> {
+    Ok(shared_output()?.mixer().clone())
+}
+
+/// The shared output stream, also played through by the Score tab (#669).
+pub(crate) fn shared_output() -> Result<Arc<MixerDeviceSink>, String> {
     let mut guard = OUTPUT
         .lock()
         .map_err(|_| "Audio output lock poisoned".to_owned())?;
     if let Some(sink) = guard.as_ref() {
-        return Ok(sink.mixer().clone());
+        return Ok(sink.clone());
     }
     let sink =
         DeviceSinkBuilder::open_default_sink().map_err(|_| AUDIO_OUTPUT_UNAVAILABLE.to_owned())?;
-    let mixer = sink.mixer().clone();
-    *guard = Some(Arc::new(sink));
-    Ok(mixer)
+    let sink = Arc::new(sink);
+    *guard = Some(sink.clone());
+    Ok(sink)
 }
 
 // ---- Probe (metadata only) -------------------------------------------------
@@ -527,6 +516,9 @@ fn inspect_source(path: &Path, meta: &mut AudioMeta, stream: usize, cancelled: &
     let Ok(report) = convert::probe(path, cancelled) else {
         return;
     };
+    // Warm the shared cache here, off the main thread: the Edit-mode badge
+    // asks for the encoders while rendering.
+    probe_encoders();
     let Some(streams) = report["streams"].as_array() else {
         return;
     };
@@ -1070,7 +1062,6 @@ fn playback(
                 stream,
                 solo,
                 range_ms: None,
-                tags: None,
             };
             play_path = job
                 .execute(path, &temp, cancelled)
@@ -1174,8 +1165,6 @@ pub struct AudioView {
     edit_peaks: Vec<f32>,
     edit_bounds: Rc<Cell<Bounds<Pixels>>>,
     timeline_drag: Option<TimelineDrag>,
-    tag_fields: Option<[gpui::Entity<InputState>; 3]>,
-    show_tags: bool,
 
     peaks_generation: u64,
     active_peaks_gen: Arc<AtomicU64>,
@@ -1242,8 +1231,6 @@ impl AudioView {
             edit_peaks: vec![],
             edit_bounds: Rc::new(Cell::new(Bounds::default())),
             timeline_drag: None,
-            tag_fields: None,
-            show_tags: false,
             peaks_generation: 1,
             active_peaks_gen: Arc::new(AtomicU64::new(1)),
             hud_visible: false,
@@ -1259,9 +1246,6 @@ impl AudioView {
         };
         cx.on_release(|this, _| {
             this.bump_peaks_generation();
-            if let Some(cancel) = this.shell.load.exporting.take() {
-                cancel.store(true, Ordering::Relaxed);
-            }
             // Dropping the Player stops its source on the audio thread.
             this.player = None;
             this.playing = false;
@@ -1505,65 +1489,101 @@ impl AudioView {
         } else {
             self.selection.range_ms().filter(|(a, b)| b > a)
         };
-        let job = Conversion {
-            target,
-            stream: if clip.is_some() { 0 } else { self.stream },
-            solo: None,
-            range_ms,
-            tags: if target == Target::TaggedFlac {
-                self.tag_fields
-                    .as_ref()
-                    .map(|fields| std::array::from_fn(|i| fields[i].read(cx).value().to_string()))
-            } else {
-                None
-            },
+        let clip = clip.map(Arc::new);
+        let stream = if clip.is_some() { 0 } else { self.stream };
+        let class = if target == Target::Json {
+            omni_core::jobs::ConcurrencyClass::CpuBounded
+        } else {
+            omni_core::jobs::ConcurrencyClass::HeavyExclusive
         };
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.shell.load.exporting = Some(cancel.clone());
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::AudioExport,
+            class,
+            "Export audio copy",
+            vec![source.clone()],
+            move |ctx, src| {
+                ctx.check()?;
+                let cancelled = || ctx.is_cancelled();
+                let job = Conversion {
+                    target,
+                    stream,
+                    solo: None,
+                    range_ms,
+                };
+                let stage = Stage::new(src.parent().ok_or_else(|| "Missing folder".to_owned())?)
+                    .map_err(|e| e.to_string())?;
+                let check = || crate::file_watch::check_save_conflict(src, expected);
+                if clip.is_none() {
+                    check()?;
+                }
+                let staged = if let Some(report) = &report {
+                    let bytes = serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?;
+                    stage
+                        .write("tags.json", &bytes)
+                        .map_err(|e| e.to_string())?
+                } else if let Some(clip) = &clip {
+                    let encoded = clip.encode_wav_pcm16().map_err(|e| e.to_string())?;
+                    let wav = stage
+                        .write("selection.wav", &encoded)
+                        .map_err(|e| e.to_string())?;
+                    if matches!(target, Target::EditWav | Target::Wav(_)) {
+                        wav
+                    } else {
+                        job.execute(&wav, &stage, &cancelled)
+                            .map_err(|e| e.to_string())?
+                    }
+                } else if matches!(target, Target::EditWav | Target::Wav(16))
+                    && job.stream == 0
+                    && !convert::available()
+                {
+                    let bytes =
+                        native_wav_copy(src, range_ms, &cancelled).map_err(|e| e.to_string())?;
+                    stage
+                        .write("decoded.wav", &bytes)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    job.execute(src, &stage, &cancelled)
+                        .map_err(|e| e.to_string())?
+                };
+                if clip.is_none() {
+                    check()?;
+                }
+                if cancelled() {
+                    return Err("Export cancelled".into());
+                }
+                let out = convert::publish(&staged, src, target).map_err(|e| e.to_string())?;
+                let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                    source: src.to_path_buf(),
+                    output: out.clone(),
+                    bytes,
+                });
+                ctx.completion_message(format!("Created {}", name(&out)));
+                Ok(())
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.shell.load.exporting = Some(job_id);
         self.edit_status = Some("Exporting a sibling copy…".into());
         cx.notify();
-        let work = cx.background_executor().spawn(async move {
-            let cancelled = || cancel.load(Ordering::Relaxed);
-            let stage = Stage::new(
-                source
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("Missing folder"))?,
-            )?;
-            let check = || {
-                crate::file_watch::check_save_conflict(&source, expected)
-                    .map_err(anyhow::Error::msg)
-            };
-            if clip.is_none() {
-                check()?;
-            }
-            let staged = if let Some(report) = report {
-                stage.write("tags.json", &serde_json::to_vec_pretty(&report)?)?
-            } else if let Some(clip) = &clip {
-                let wav = stage.write("selection.wav", &clip.encode_wav_pcm16()?)?;
-                if matches!(target, Target::EditWav | Target::Wav(_)) {
-                    wav
-                } else {
-                    job.execute(&wav, &stage, &cancelled)?
-                }
-            } else if matches!(target, Target::EditWav | Target::Wav(16))
-                && job.stream == 0
-                && !convert::available()
-            {
-                let bytes = native_wav_copy(&source, range_ms, &cancelled)?;
-                stage.write("decoded.wav", &bytes)?
-            } else {
-                job.execute(&source, &stage, &cancelled)?
-            };
-            if clip.is_none() {
-                check()?;
-            }
-            anyhow::ensure!(!cancelled(), "Export cancelled");
-            convert::publish(&staged, &source, target)
-        });
         let workspace = self.workspace.clone();
         let source_for_open = self.path.clone();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let result: Result<PathBuf, String> = match outcome.state {
+                omni_core::jobs::JobState::Succeeded => outcome
+                    .outputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "Export produced no output".into()),
+                omni_core::jobs::JobState::Cancelled => Err("Export cancelled".into()),
+                _ => Err(outcome
+                    .first_error
+                    .unwrap_or_else(|| "Export failed".into())),
+            };
             let opened = weak.update(cx, |this, cx| {
                 this.shell.load.exporting = None;
                 this.edit_status = Some(match &result {
@@ -1590,8 +1610,64 @@ impl AudioView {
         .detach();
     }
 
+    /// The active selection as `ConvertSheet` trim values, with the timeline
+    /// it was made on. Unsaved edits are not in the file being converted, so
+    /// their timeline is never applied to it.
+    pub(crate) fn convert_prefill(&self) -> Option<(u64, u64, u64)> {
+        let (start, end) = self.selection.range_ms().filter(|(a, b)| b > a)?;
+        (!self.is_dirty()).then(|| (start, end, self.timeline_ms().max(end)))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place_marker(&mut self, at_ms: u64) {
+        self.markers.push(at_ms);
+    }
+
+    /// Tracks between the file's cues or chapters and the user's markers.
+    pub(crate) fn split_plan(&self) -> Result<(PathBuf, AudioSplitPlan), String> {
+        if self.is_dirty() {
+            return Err("Save or undo your edits before splitting".into());
+        }
+        let from_file = self.meta.markers.iter().map(|(at_ms, title)| SplitMarker {
+            at_ms: *at_ms,
+            // Placeholder labels would only repeat the track number.
+            title: (!["Cue ", "Track "].iter().any(|p| title.starts_with(p)) && title != "Chapter")
+                .then(|| title.clone()),
+        });
+        let placed = self
+            .markers
+            .iter()
+            .map(|&at_ms| SplitMarker { at_ms, title: None });
+        let markers: Vec<_> = from_file.chain(placed).collect();
+        let duration = match self.meta.duration_ms {
+            0 => self.timeline_ms(),
+            known => known,
+        };
+        Ok((self.path.clone(), AudioSplitPlan::new(&markers, duration)?))
+    }
+
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    /// Whether the probed source can serve `command`: stream copies need AAC
+    /// in the matching container and cover export needs a cover.
+    pub(crate) fn offers(&self, command: crate::viewer_commands::AudioCommand) -> bool {
+        use crate::viewer_commands::AudioCommand;
+        let aac_in = |format| self.meta.codec.as_deref() == Some("AAC") && self.format == format;
+        match command {
+            AudioCommand::ExtractAac => aac_in("M4A"),
+            AudioCommand::RemuxM4a => aac_in("AAC"),
+            AudioCommand::ExportArtwork => self.meta.artwork,
+            AudioCommand::SplitByMarkers => {
+                !self.markers.is_empty() || !self.meta.markers.is_empty()
+            }
+            _ => true,
+        }
+    }
+
     pub fn apply_audio_command(
         &mut self,
         cmd: crate::viewer_commands::AudioCommand,
@@ -1609,36 +1685,15 @@ impl AudioView {
             ExportMp3 => self.export(Target::Mp3, window, cx),
             ExportOpus => self.export(Target::Opus, window, cx),
             ExportArtwork => self.export(Target::Artwork, window, cx),
+            // Opens a workspace sheet, so `Workspace::run` handles it.
+            ConvertWithOptions | SplitByMarkers => {}
             ExportTags => self.export(Target::Json, window, cx),
-            EditTags | ExportTaggedFlac => {
-                if self.tag_fields.is_none() {
-                    self.tag_fields = Some(["Title", "Artist", "Album"].map(|key| {
-                        let text = self
-                            .meta
-                            .details
-                            .iter()
-                            .find(|(label, _)| label.eq_ignore_ascii_case(key))
-                            .map(|(_, v)| v.clone())
-                            .unwrap_or_default();
-                        cx.new(|cx| {
-                            InputState::new(window, cx)
-                                .placeholder(key)
-                                .default_value(text)
-                        })
-                    }));
-                }
-                if cmd == ExportTaggedFlac && self.show_tags {
-                    self.export(Target::TaggedFlac, window, cx);
-                } else {
-                    self.show_tags = !self.show_tags;
-                }
-                cx.notify();
-            }
             ExtractAac => self.export(Target::ExtractAac, window, cx),
             RemuxM4a => self.export(Target::RemuxM4a, window, cx),
             CancelExport => {
-                if let Some(cancel) = &self.shell.load.exporting {
-                    cancel.store(true, Ordering::Relaxed);
+                if let Some(job_id) = self.shell.load.exporting {
+                    crate::jobs::JobManager::global(cx)
+                        .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
                 }
             }
             CopyDetails => {
@@ -2051,24 +2106,6 @@ impl AudioView {
         self.edit_status.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn tag_input_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
-        self.tag_fields
-            .as_ref()
-            .and_then(|fields| fields.first())
-            .map(|field| field.read(cx).focus_handle(cx))
-    }
-
-    /// Test seam for #428: the Title tag field's current text, so dispatch
-    /// tests can observe that Space reaches the input as text entry.
-    #[cfg(test)]
-    pub(crate) fn tag_input_text(&self, cx: &App) -> Option<String> {
-        self.tag_fields
-            .as_ref()
-            .and_then(|fields| fields.first())
-            .map(|field| field.read(cx).value().to_string())
-    }
-
     fn edit_frame_range(&self) -> (usize, usize) {
         let Some(buf) = self.edit_buffer.as_ref() else {
             return (0, 0);
@@ -2243,6 +2280,19 @@ impl AudioView {
             })
     }
 
+    /// #632: opens the workspace tag and cover sheet for this file.
+    fn edit_metadata_button(&self) -> Button {
+        let run = self.shell.workspace_run.clone();
+        Button::new("audio-tags")
+            .small()
+            .label("Edit Audio Metadata…")
+            .on_click(move |_, w, cx| {
+                if let Some(run) = &run {
+                    run(Command::EditAudioMetadata, w, cx);
+                }
+            })
+    }
+
     /// Live gating for the Play-mode descriptor — the same flags the flat
     /// rows read before the grouped regrouping (#429).
     fn play_gating(&self) -> ControlGating {
@@ -2255,7 +2305,6 @@ impl AudioView {
             .artwork(self.meta.artwork)
             .exporting(self.shell.load.exporting.is_some())
             .spectrum(self.spectrum)
-            .show_tags(self.show_tags)
     }
 
     /// Edit mode adds the fixed-timeline lock that hides Cut/Trim/Paste.
@@ -2338,7 +2387,6 @@ impl AudioView {
             .gap_3()
             .child(self.render_selection_bar(cx))
             .child(controls)
-            .child(self.render_tags())
             .when(fixed, |el| el.child(lock_reason))
             .child("[ pins start · ] pins end · Shift+Click extends · drag a handle to adjust")
             .child(self.render_analysis(cx))
@@ -2599,8 +2647,6 @@ impl AudioView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_dirty() && !self.shell.flow.is_saving() {
             self.edit_buffer = None;
-            self.tag_fields = None;
-            self.show_tags = false;
             self.edit_baseline = None;
             self.editing = false;
             self.edit_peaks.clear();
@@ -3084,36 +3130,6 @@ impl AudioView {
             .into_any_element()
     }
 
-    fn render_tags(&self) -> AnyElement {
-        let Some(fields) = self.tag_fields.as_ref().filter(|_| self.show_tags) else {
-            return div().into_any_element();
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child("Tags for a new FLAC copy · other tags and artwork omitted")
-            .children(
-                ["Title", "Artist", "Album"]
-                    .into_iter()
-                    .zip(fields)
-                    .map(|(label, field)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().w(px(64.)).child(label))
-                            .child(Input::new(field))
-                    }),
-            )
-            .child(self.command_button(
-                "audio-tag-export",
-                "Export tagged FLAC",
-                AudioCommand::ExportTaggedFlac,
-            ))
-            .into_any_element()
-    }
-
     fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut parts: Vec<String> = Vec::new();
         if let Some(codec) = &self.meta.codec {
@@ -3180,6 +3196,7 @@ impl AudioView {
             .child(self.render_selection_bar(cx))
             .child(self.render_analysis(cx))
             .child(controls)
+            .child(div().child(self.edit_metadata_button()))
             .when_some(self.meta.edit_refusal.clone(), |el, reason| {
                 el.child(
                     div()
@@ -3187,7 +3204,6 @@ impl AudioView {
                         .child(format!("In-place editing unavailable · {reason}")),
                 )
             })
-            .child(self.render_tags())
             .child(
                 div()
                     .text_size(px(12.))
@@ -3525,6 +3541,8 @@ impl Render for AudioView {
             matches!(
                 c,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
+                    | Command::MergeAudio
+                    | Command::EditAudioMetadata
             )
         })
         .build();
@@ -3645,7 +3663,6 @@ fn load_edit_source(
         stream: 0,
         solo: None,
         range_ms: None,
-        tags: None,
     };
     let staged = job
         .execute(path, &stage, cancelled)
@@ -3762,7 +3779,6 @@ fn ffmpeg_transcode(
         stream: 0,
         solo: None,
         range_ms: None,
-        tags: None,
     };
     let staged = job
         .execute(&input, &stage, &|| false)
@@ -4446,7 +4462,6 @@ mod tests {
         artwork: bool,
         exporting: bool,
         spectrum: bool,
-        show_tags: bool,
         fixed_timeline: bool,
     ) -> ControlGating {
         ControlGating {
@@ -4458,7 +4473,6 @@ mod tests {
             artwork,
             exporting,
             spectrum,
-            show_tags,
             fixed_timeline,
         }
     }
@@ -4467,7 +4481,7 @@ mod tests {
     /// membership is per group, in the spec's order, one group per button.
     #[test]
     fn control_groups_pin_play_mode_membership_and_ordering() {
-        let state = gating(true, true, true, true, true, true, true, true, true, false);
+        let state = gating(true, true, true, true, true, true, true, true, false);
         let groups = control_groups(AudioMode::Play, state);
         let names = |g: &ControlGroup| -> Vec<(&'static str, AudioCommand)> {
             g.controls
@@ -4507,7 +4521,6 @@ mod tests {
             vec![
                 ("Edit a WAV Copy", AudioCommand::EditWavCopy),
                 ("Copy details", AudioCommand::CopyDetails),
-                ("Hide tags", AudioCommand::EditTags),
                 ("Export cover PNG", AudioCommand::ExportArtwork),
                 ("Cancel export", AudioCommand::CancelExport),
             ]
@@ -4523,7 +4536,7 @@ mod tests {
 
     #[test]
     fn control_groups_pin_edit_mode_membership_and_ordering() {
-        let state = gating(true, true, true, true, true, true, true, false, true, false);
+        let state = gating(true, true, true, true, true, true, true, false, false);
         let groups = control_groups(AudioMode::Edit, state);
         assert_eq!(
             groups.iter().map(|g| (g.title, g.kind)).collect::<Vec<_>>(),
@@ -4559,9 +4572,7 @@ mod tests {
 
     #[test]
     fn control_groups_hide_cut_trim_paste_on_a_fixed_timeline() {
-        let locked = gating(
-            false, false, false, false, false, false, false, false, false, true,
-        );
+        let locked = gating(false, false, false, false, false, false, false, false, true);
         let groups = control_groups(AudioMode::Edit, locked);
         let hidden: Vec<&str> = groups[0]
             .controls
@@ -4592,7 +4603,6 @@ mod tests {
                 "Spectrogram",
                 "Edit a WAV Copy",
                 "Copy details",
-                "Edit tags for copy",
             ]
         );
         // Marker buttons need markers; streams and solo need the media to
@@ -4617,26 +4627,20 @@ mod tests {
         );
 
         // State labels resolve from the same live flags the flat rows used:
-        // loop state, spectrogram toggle, tags toggle.
+        // loop state and spectrogram toggle.
         let set_b = control_groups(
             AudioMode::Play,
-            gating(
-                true, false, false, false, false, false, false, false, false, false,
-            ),
+            gating(true, false, false, false, false, false, false, false, false),
         );
         assert_eq!(set_b[0].controls[0].label, "Set B");
         assert!(set_b[0].controls[0].visible);
 
         let spectrum_on = control_groups(
             AudioMode::Play,
-            gating(
-                false, false, false, false, false, false, false, true, true, false,
-            ),
+            gating(false, false, false, false, false, false, false, true, false),
         );
         let playback = &spectrum_on[1];
         assert_eq!(playback.controls[2].label, "Waveform");
         assert_eq!(playback.controls[2].command, AudioCommand::ToggleSpectrum);
-        let file = &spectrum_on[2];
-        assert_eq!(file.controls[2].label, "Hide tags");
     }
 }

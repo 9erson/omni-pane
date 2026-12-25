@@ -641,3 +641,104 @@ fn palette_opened_from_the_sidebar_acts_on_the_sidebar(cx: &mut TestAppContext) 
     assert!(f.root.join("a copy.txt").exists(), "sidebar selection");
     assert!(!f.root.join("b copy.txt").exists(), "directory untouched");
 }
+
+/// The palette's rows without the preset and pipeline projections, which
+/// have no registry entry.
+fn registry_rows(mut rows: Vec<(String, Command)>) -> Vec<(String, Command)> {
+    rows.retain(|(_, command)| !matches!(command, Command::RunPreset(_) | Command::RunPipeline(_)));
+    rows
+}
+
+#[gpui::test]
+fn shared_command_gate_evaluates_with_palette_closed(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let png = f.root.join("sample.png");
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+    img.save(&png).unwrap();
+
+    // 1. Directory tab with selection, palette closed.
+    let dir = focus_directory(&f, cx);
+    select(&f, &dir, std::slice::from_ref(&f.a), cx);
+    f.window
+        .update(cx, |_, window, cx| {
+            let ws = f.workspace.read(cx);
+            assert!(ws.overlay().is_none(), "palette overlay must be closed");
+            let gate = ws.command_gate(window, cx);
+            let from_gate: Vec<_> = crate::command_registry::palette_iter()
+                .filter(|(_, cmd)| gate.allows(cmd))
+                .map(|(label, cmd)| (label.to_owned(), cmd))
+                .collect();
+            assert_eq!(from_gate, registry_rows(ws.palette_matches(window, cx)));
+            assert!(gate.allows(&Command::NewTab));
+            assert!(gate.allows(&Command::DeleteFile));
+            assert!(!gate.allows(&Command::Convert));
+            assert!(!gate.allows(&Command::Optimize));
+        })
+        .unwrap();
+
+    // 2. Editor tab (text file), palette closed: both Convert… and Optimize
+    // (line-ending / encoding normalization) are offered.
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.open_path(f.a.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            let ws = f.workspace.read(cx);
+            assert!(ws.overlay().is_none());
+            let gate = ws.command_gate(window, cx);
+            let from_gate: Vec<_> = crate::command_registry::palette_iter()
+                .filter(|(_, cmd)| gate.allows(cmd))
+                .map(|(label, cmd)| (label.to_owned(), cmd))
+                .collect();
+            assert_eq!(from_gate, registry_rows(ws.palette_matches(window, cx)));
+            assert!(gate.allows(&Command::Convert));
+            assert!(gate.allows(&Command::Optimize));
+            assert!(!gate.allows(&Command::DeleteFile));
+        })
+        .unwrap();
+
+    // 3. PNG image tab, palette closed: both Convert… and Optimize are offered,
+    // and evaluating twice keeps the exact same rows and order.
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.open_path(png.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    f.window
+        .update(cx, |_, window, cx| {
+            let ws = f.workspace.read(cx);
+            assert!(ws.overlay().is_none());
+            let first = ws.command_gate(window, cx);
+            let first_rows: Vec<_> = crate::command_registry::palette_iter()
+                .filter(|(_, cmd)| first.allows(cmd))
+                .map(|(label, cmd)| (label.to_owned(), cmd))
+                .collect();
+            drop(first);
+            let second = ws.command_gate(window, cx);
+            let second_rows: Vec<_> = crate::command_registry::palette_iter()
+                .filter(|(_, cmd)| second.allows(cmd))
+                .map(|(label, cmd)| (label.to_owned(), cmd))
+                .collect();
+            assert_eq!(first_rows, second_rows);
+            assert_eq!(second_rows, registry_rows(ws.palette_matches(window, cx)));
+            assert!(second.allows(&Command::Convert));
+            assert!(second.allows(&Command::Optimize));
+            assert!(second.allows(&Command::Viewer(
+                crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::ConvertToJpeg,
+                ),
+            )));
+            assert!(!second.allows(&Command::Viewer(
+                crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::ConvertToPng,
+                ),
+            )));
+        })
+        .unwrap();
+}

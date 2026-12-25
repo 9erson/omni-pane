@@ -45,6 +45,53 @@ use omni_core::secondary_click::{
     PointerButton, PointerModifiers, SecondaryClick, SelectionTransition, classify_secondary_click,
     selection_transition as secondary_selection_transition,
 };
+use omni_core::sidebar::SidebarSection;
+
+/// Precomputed Explorer-menu enablement flags for the current selection,
+/// built once per command-gate evaluation so checking every selection-gated
+/// registry row avoids re-probing targets and rebuilding the menu descriptor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionGate {
+    rename: bool,
+    move_to_folder: bool,
+    quick_look: bool,
+    copy: bool,
+    cut: bool,
+    terminal_here: bool,
+    delete_or_duplicate: bool,
+}
+
+impl SelectionGate {
+    /// Whether `cmd` is one [`Self::allows`] can refuse.
+    pub(crate) fn covers(cmd: &crate::commands::Command) -> bool {
+        use crate::commands::Command as Verb;
+        matches!(
+            cmd,
+            Verb::RenameFile
+                | Verb::MoveToFolder
+                | Verb::QuickLook
+                | Verb::CopyFiles
+                | Verb::CutFiles
+                | Verb::TerminalHere
+                | Verb::DeleteFile
+                | Verb::Duplicate
+        )
+    }
+
+    pub(crate) fn allows(&self, cmd: &crate::commands::Command) -> bool {
+        use crate::commands::Command as Verb;
+        match cmd {
+            Verb::RenameFile => self.rename,
+            Verb::MoveToFolder => self.move_to_folder,
+            Verb::QuickLook => self.quick_look,
+            Verb::CopyFiles => self.copy,
+            Verb::CutFiles => self.cut,
+            Verb::TerminalHere => self.terminal_here,
+            Verb::DeleteFile | Verb::Duplicate => self.delete_or_duplicate,
+            _ => true,
+        }
+    }
+}
 
 /// An internal drag: the dragged paths (the whole ordered selection when the
 /// dragged row belongs to it, #334; a single path otherwise) plus whether
@@ -415,13 +462,18 @@ impl Files {
             // grapheme, not per byte or scalar — multi-scalar
             // graphemes (combining accents, ZWJ emoji, flags) move one
             // step each, matching gpui's shift-left granularity.
-            let stem_graphemes = rename::rename_preselect(&rename_value)
+            let slot = inline_rename_slot(
+                self.edit.as_ref(),
+                self.selected_section,
+                self.selected_band,
+                &self.rows,
+            );
+            let is_dir = slot.is_some_and(|i| self.rows[i].folder);
+            let stem_graphemes = rename::rename_preselect(&rename_value, is_dir)
                 .map(|r| rename_value[..r.end].graphemes(true).count())
                 .unwrap_or_else(|| rename_value.graphemes(true).count());
             let shift_lefts = rename_value.graphemes(true).count() - stem_graphemes;
-            if let Some(i) =
-                inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows)
-            {
+            if let Some(i) = slot {
                 self.scroll.scroll_to_item(i, ScrollStrategy::Center);
             }
             if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
@@ -468,6 +520,11 @@ impl Files {
     ) {
         use crate::commands::Command as Verb;
         self.error = None;
+        if matches!(cmd, Verb::RenameFile | Verb::MoveToFolder | Verb::CutFiles)
+            && self.is_fixed(&p)
+        {
+            return;
+        }
         match cmd {
             Verb::NewFile => self.begin_edit(EditKind::NewFile, p, w, cx),
             Verb::NewFolder => self.begin_edit(EditKind::NewFolder, p, w, cx),
@@ -718,7 +775,7 @@ impl Files {
                 NavDecision::Unhandled => return,
                 NavDecision::Select { index, preview } => {
                     self.selected = Some(self.rows[index].path.clone());
-                    self.selected_section = self.rows[index].section;
+                    self.mark_selected_row(self.rows[index].section, self.rows[index].band);
                     // #327/#329: plain arrows collapse the selection back
                     // to one row on both surfaces.
                     let selectable = super::listing::selectable_paths(&self.rows);
@@ -737,7 +794,8 @@ impl Files {
                     self.scroll.scroll_to_item(index, strategy);
                     // #229: instant preview on file steps rides #228's
                     // non-focus-stealing seam; folder steps stay select-only.
-                    if let Some(p) = preview {
+                    let row = &self.rows[index];
+                    if let Some(p) = preview.filter(|_| !row.unavailable()) {
                         cx.emit(FileEvent::SidebarPreview(p));
                     }
                     cx.notify();
@@ -775,6 +833,10 @@ impl Files {
                     // ⌘Down on a file: permanent open-and-focus.
                     // #228: the sidebar goes through the non-focus-stealing
                     // seam.
+                    if self.index().is_some_and(|i| self.rows[i].unavailable()) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if tree {
                         cx.emit(FileEvent::SidebarOpen(p))
                     } else {
@@ -787,6 +849,10 @@ impl Files {
                 NavDecision::OpenFolder(p) => {
                     // ⌘Down on a folder keeps opening it in a directory
                     // tab; directory-tab Enter drills in.
+                    if self.index().is_some_and(|i| self.rows[i].unavailable()) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if tree {
                         cx.emit(FileEvent::Navigate(p));
                     } else {
@@ -1036,6 +1102,7 @@ fn inline_new_folder_slot(
 pub(crate) fn inline_rename_slot(
     edit: Option<&(EditKind, PathBuf)>,
     selected_section: RowSection,
+    selected_band: SidebarSection,
     rows: &[Row],
 ) -> Option<usize> {
     let (cmd, target) = edit?;
@@ -1043,7 +1110,11 @@ pub(crate) fn inline_rename_slot(
         return None;
     }
     rows.iter()
-        .position(|r| &r.path == target && r.section == selected_section)
+        .position(|r| &r.path == target && r.section == selected_section && r.band == selected_band)
+        .or_else(|| {
+            rows.iter()
+                .position(|r| &r.path == target && r.section == selected_section)
+        })
         .or_else(|| rows.iter().position(|r| &r.path == target))
 }
 
@@ -1079,8 +1150,16 @@ impl Files {
         // comparison could collide distinct non-UTF-8 paths — so the mirror
         // strings are only surfaced for the exactly-matching row. Multi-
         // selection membership already compares `PathBuf`s exactly.
-        let selected_str =
-            (self.selected.as_deref() == Some(row.path.as_path())).then_some(path_str.as_str());
+        // A shared expanded folder renders once per section; only the copy in
+        // the selected band lights up.
+        let other_copy = row.band != self.selected_band
+            && self.rows.iter().any(|r| {
+                r.path == row.path
+                    && r.section == self.selected_section
+                    && r.band == self.selected_band
+            });
+        let selected_str = (!other_copy && self.selected.as_deref() == Some(row.path.as_path()))
+            .then_some(path_str.as_str());
         let primary_str = self
             .selection
             .primary()
@@ -1107,13 +1186,20 @@ impl Files {
     }
 
     /// #239 fix: section header rows are display-only — no selection,
-    /// preview, context menu or drag, and no empty-path payload. The
-    /// Favorites header carries a chevron wired to the group toggle; the
-    /// workspace divider renders its label above the roots.
-    fn header_row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
-        let section = self.rows[i].section;
-        let muted = cx.theme().muted_foreground;
-        let mut line = div()
+    /// preview, context menu or drag, and no empty-path payload. Every header
+    /// carries a chevron and toggles its own section (#571).
+    fn header_row(
+        &mut self,
+        i: usize,
+        section: SidebarSection,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chevron = if self.collapsed.contains(&section) {
+            "›"
+        } else {
+            "⌄"
+        };
+        div()
             .id(("header", i))
             .flex()
             .items_center()
@@ -1123,41 +1209,29 @@ impl Files {
             .rounded_sm()
             .pr_2()
             .pl(px(7.))
-            .text_color(muted);
-        if section == RowSection::FavoritesHeader {
-            let chevron = if self.favorites_expanded {
-                "⌄"
-            } else {
-                "›"
-            };
-            line = line
-                .cursor_pointer()
-                .child(chevron)
-                .child(div().flex_1().min_w_0().truncate().child("Favorites"))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_favorites_group(cx);
-                        cx.stop_propagation();
-                    }),
-                );
-        } else {
-            line = line
-                .mt_1()
-                .child(div().flex_1().min_w_0().truncate().child("Workspace"));
-        }
-        line.into_any_element()
+            .text_color(cx.theme().muted_foreground)
+            .when(section != SidebarSection::Favorites, |s| s.mt_1())
+            .cursor_pointer()
+            .child(chevron)
+            .child(div().flex_1().min_w_0().truncate().child(section.title()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.toggle_section(section, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
     }
-
     fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let tree = self.history.current().is_none();
         // #239 fix: section header rows are display-only — no selection,
-        // preview, context menu, drag or drop; the Favorites header carries
-        // the collapse/expand chevron instead.
-        if row.section.is_header() {
-            return self.header_row(i, cx);
+        // preview, context menu, drag or drop; headers only toggle their
+        // section.
+        if let Some(section) = row.section.header() {
+            return self.header_row(i, section, cx);
         }
         // #265: `Empty` placeholder rows are fully inert — no icon, star,
         // chevron, git dot, favorite star, hover/selection highlight,
@@ -1198,6 +1272,8 @@ impl Files {
         let external = p.clone();
         let secondary_target = p.clone();
         let secondary_section = row.section;
+        let unavailable = row.unavailable();
+        let band = row.band;
         // #372: this row hosts the inline rename field when it matches the
         // active `Command::Rename` target. Section-aware disambiguation: a
         // favorited file renders in both the Favorites and Workspace bands,
@@ -1210,7 +1286,11 @@ impl Files {
                     .rows
                     .iter()
                     .any(|r| &r.path == t && r.section == self.selected_section);
-                inline_rename = row.section == self.selected_section || !section_match;
+                inline_rename = if section_match {
+                    self.row_index(t) == Some(i)
+                } else {
+                    true
+                };
             }
         }
         // #210: resolve the column layout once per row; directory-tab rows
@@ -1311,7 +1391,7 @@ impl Files {
                         == SecondaryClick::Yes
                     {
                         w.focus(&this.focus);
-                        this.secondary_select(&p, secondary_section, cx);
+                        this.secondary_select(&p, secondary_section, band, cx);
                         // #337: hold the menu for the mouse-up — see the
                         // right-click handler below.
                         this.pending_row_menu = Some((p.clone(), row.folder, e.position));
@@ -1329,6 +1409,9 @@ impl Files {
                             this.selected = this.selection.primary().map(Path::to_path_buf);
                             // #358: toggling down to one row re-syncs the mirror.
                             this.sync_collapse_section();
+                            if this.selected.as_deref() == Some(p.as_path()) {
+                                this.mark_selected_row(row.section, band);
+                            }
                             cx.emit(FileEvent::Selected);
                             cx.stop_propagation();
                             cx.notify();
@@ -1346,6 +1429,7 @@ impl Files {
                         }
                     }
                     this.select(&p.clone(), row.section, cx);
+                    this.mark_selected_row(row.section, band);
                     // #259: evaluate multi-click gestures on mouse-down so
                     // pointer movement, drag tracking or re-layout cannot
                     // swallow the second click. Folder navigation routes
@@ -1355,6 +1439,11 @@ impl Files {
                     } else {
                         RowSurface::DirectoryTab
                     };
+                    // A missing root or Location is unavailable, not a file (#571).
+                    if unavailable {
+                        cx.notify();
+                        return;
+                    }
                     let kind = if row.folder {
                         RowKind::Folder
                     } else {
@@ -1405,6 +1494,7 @@ impl Files {
                 };
                 if classify_secondary_click(PointerButton::Left, pointer_mods)
                     == SecondaryClick::Yes
+                    || unavailable
                 {
                     return;
                 }
@@ -1458,7 +1548,7 @@ impl Files {
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
                     w.focus(&this.focus);
-                    this.secondary_select(&secondary_target, secondary_section, cx);
+                    this.secondary_select(&secondary_target, secondary_section, band, cx);
                     this.pending_row_menu =
                         Some((secondary_target.clone(), row.folder, e.position));
                     cx.stop_propagation();
@@ -1469,8 +1559,10 @@ impl Files {
                 cx.listener(move |this, _: &MouseUpEvent, w, cx| {
                     this.present_pending_row_menu(w, cx);
                 }),
-            )
-            .on_drag(
+            );
+        // Fixed Location rows are never a drag source (#571).
+        if !row.section.is_fixed() {
+            line = line.on_drag(
                 Drag {
                     paths: drag_payload(&row.path, &self.selected_paths()),
                     favorite_origin: row.section.is_favorite(),
@@ -1489,6 +1581,7 @@ impl Files {
                     }
                 },
             );
+        }
         // Drop targets: folders accept transfers (and favorite-to-favorite
         // reorders, #271); Favorites-section rows accept reorders even when
         // they are files, so a pin can drop onto any pin. Workspace rows
@@ -1563,7 +1656,7 @@ impl Files {
         // the tooltip carries the complete untruncated case-exact filename.
         // Header rows take another render path and `Empty` placeholders are
         // non-interactive, so only selectable rows get a tooltip.
-        let full_name = name(&row.path);
+        let full_name = row.label.clone().unwrap_or_else(|| name(&row.path));
         // #358: the primary label uses the theme-aware selected foreground
         // (brightened in Dark mode for AA contrast); unselected rows resolve
         // to the ambient foreground, so resting rows are unchanged.
@@ -1818,7 +1911,13 @@ impl Files {
     /// with zero filesystem side effects (#295).
     /// #304: apply the pure selection transition for a secondary click —
     /// replace the selection with the clicked row unless it already holds it.
-    fn secondary_select(&mut self, p: &Path, section: RowSection, cx: &mut Context<Self>) {
+    fn secondary_select(
+        &mut self,
+        p: &Path,
+        section: RowSection,
+        band: SidebarSection,
+        cx: &mut Context<Self>,
+    ) {
         // #332: a secondary click on any member of a multi-selection
         // preserves the whole selection — the primary-only comparison in
         // `selection_transition` would otherwise collapse it.
@@ -1833,9 +1932,14 @@ impl Files {
         if secondary_selection_transition(current.as_deref(), &clicked)
             == SelectionTransition::Preserve
         {
+            // Same path, maybe another section's row: the menu and its
+            // protection follow the row that was clicked.
+            self.mark_selected_row(section, band);
+            cx.notify();
             return;
         }
         self.select(p, section, cx);
+        self.mark_selected_row(section, band);
         cx.notify();
     }
 
@@ -1922,10 +2026,42 @@ impl Files {
                 _ => None,
             })
             .collect();
+        let applies = |operation| omni_core::convert::batch_applicable(&ordered, operation);
+        let flags = ExplorerMenuFlags {
+            batch_convert_available: applies(omni_core::convert::OperationKind::Convert),
+            batch_optimize_available: applies(omni_core::convert::OperationKind::Optimize),
+            compress_pdfs_available: omni_core::pdf_compress::selection_applicable(&ordered),
+            repair_pdf_available: ordered.first().is_some_and(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    && path.is_file()
+            }),
+            watermark_available: applies(omni_core::convert::OperationKind::Watermark),
+            stills_available: omni_core::thumbnail::applicable(&ordered),
+            merge_sheets_available: omni_core::sheet_convert::merge_applicable(&ordered),
+            bates_available: omni_core::pdf_stamp::numberable(&ordered),
+            combine_images_available: omni_core::images_to_pdf::combinable(&ordered),
+            merge_pdfs_available: omni_core::pdf_merge::selection_applicable(&ordered),
+            pdf_pipeline_available: ordered.iter().all(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    && path.is_file()
+            }),
+            compare_pdfs_available: omni_core::pdf_compare::selection_applicable(&ordered),
+            metadata_edit_available: ordered
+                .iter()
+                .all(|path| omni_core::metadata_io::EditTarget::of(path).is_some()),
+            audio_tags_available: ordered
+                .iter()
+                .all(|path| omni_core::audio_tags::is_taggable(path)),
+            merge_audio_available: ordered.len() >= 2
+                && ordered.iter().all(|path| crate::audio_join::is_audio(path)),
+            ..self.explorer_menu_flags()
+        };
         let descriptor = build_explorer_menu_multi(
             surface,
             &targets,
-            self.explorer_menu_flags(),
+            flags,
             &open_with_apps,
             &mut |action, hint| explorer_menu_hint(action, hint, w),
         );
@@ -1934,42 +2070,59 @@ impl Files {
 
     /// Per-item menu metadata for `paths`.
     fn explorer_targets(&self, paths: &[PathBuf]) -> Vec<ExplorerTarget> {
+        #[cfg(test)]
+        crate::file_target::STATTED.set(crate::file_target::STATTED.get() + paths.len());
         paths
             .iter()
             .map(|path| {
-                ExplorerTarget::for_path(
-                    path,
-                    path.is_dir(),
-                    self.roots.contains(path),
-                    self.favorites.contains(path),
-                )
+                let fixed_location = self.is_fixed(path);
+                ExplorerTarget {
+                    fixed_location,
+                    ..ExplorerTarget::for_path(
+                        path,
+                        path.is_dir(),
+                        !fixed_location && self.roots.contains(path),
+                        self.favorites.contains(path),
+                    )
+                }
             })
             .collect()
+    }
+
+    /// Snapshot of whether the current selection enables each mirrored
+    /// Explorer command, built with one target probe and menu pass.
+    pub(crate) fn selection_gate(&self) -> SelectionGate {
+        let paths = self.selected_paths();
+        let delete_or_duplicate = !paths.iter().any(|p| self.is_fixed(p));
+        let descriptor = build_explorer_menu_multi(
+            ExplorerSurface::Sidebar,
+            &self.explorer_targets(&paths),
+            self.explorer_menu_flags(),
+            &[],
+            &mut |_, _| None,
+        );
+        let enabled = |action| {
+            descriptor
+                .items()
+                .any(|item| item.command == action && item.enabled)
+        };
+        SelectionGate {
+            rename: enabled(ExplorerMenuAction::Rename),
+            move_to_folder: enabled(ExplorerMenuAction::MoveToFolder),
+            quick_look: enabled(ExplorerMenuAction::QuickLook),
+            copy: enabled(ExplorerMenuAction::Copy),
+            cut: enabled(ExplorerMenuAction::Cut),
+            terminal_here: enabled(ExplorerMenuAction::TerminalHere),
+            delete_or_duplicate,
+        }
     }
 
     /// Whether the current selection's context menu would enable the item a
     /// unified command mirrors, so palette rows apply exactly when it does.
     /// Commands without such an item are always allowed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn selection_allows(&self, cmd: &crate::commands::Command) -> bool {
-        use crate::commands::Command as Verb;
-        let action = match cmd {
-            Verb::RenameFile => ExplorerMenuAction::Rename,
-            Verb::MoveToFolder => ExplorerMenuAction::MoveToFolder,
-            Verb::QuickLook => ExplorerMenuAction::QuickLook,
-            Verb::CopyFiles => ExplorerMenuAction::Copy,
-            Verb::CutFiles => ExplorerMenuAction::Cut,
-            Verb::TerminalHere => ExplorerMenuAction::TerminalHere,
-            _ => return true,
-        };
-        build_explorer_menu_multi(
-            ExplorerSurface::Sidebar,
-            &self.explorer_targets(&self.selected_paths()),
-            self.explorer_menu_flags(),
-            &[],
-            &mut |_, _| None,
-        )
-        .items()
-        .any(|item| item.command == action && item.enabled)
+        self.selection_gate().allows(cmd)
     }
 
     /// Live capability flags shared by the row and background menus (#310).
@@ -2162,6 +2315,123 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExplorerMenuAction::EditMetadata => self.dispatch_explicit(
+                crate::commands::Command::EditMetadata,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::ExportMetadata => self.dispatch_explicit(
+                crate::commands::Command::ExportMetadata,
+                vec![p.to_path_buf()],
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::ExportMetadataCsv | ExplorerMenuAction::ExportMetadataJson => {
+                let json = action == ExplorerMenuAction::ExportMetadataJson;
+                self.dispatch_explicit(
+                    crate::commands::Command::ExportSelectionMetadata(json),
+                    self.menu_targets(p),
+                    w,
+                    cx,
+                )
+            }
+            ExplorerMenuAction::CreateArchive => self.dispatch_explicit(
+                crate::commands::Command::CreateArchive,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::BatchConvert => self.dispatch_explicit(
+                crate::commands::Command::BatchConvert,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CombineImages => self.dispatch_explicit(
+                crate::commands::Command::CombineImagesToPdf,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::MergePdfs => self.dispatch_explicit(
+                crate::commands::Command::MergeSelectedPdfs,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::PdfPipeline => self.dispatch_explicit(
+                crate::commands::Command::RunPdfPipeline,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::ComparePdfs => self.dispatch_explicit(
+                crate::commands::Command::ComparePdfs,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::BatesNumber => self.dispatch_explicit(
+                crate::commands::Command::BatesNumberPdfs,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::MergeSheets => self.dispatch_explicit(
+                crate::commands::Command::MergeSheets,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::Watermark => self.dispatch_explicit(
+                crate::commands::Command::WatermarkImage,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::GenerateThumbnail => self.dispatch_explicit(
+                crate::commands::Command::GenerateThumbnail,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CreateContactSheet => self.dispatch_explicit(
+                crate::commands::Command::CreateContactSheet,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::EditAudioMetadata => self.dispatch_explicit(
+                crate::commands::Command::EditAudioMetadata,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::MergeAudio => self.dispatch_explicit(
+                crate::commands::Command::MergeAudio,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::BatchOptimize => self.dispatch_explicit(
+                crate::commands::Command::BatchOptimize,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::CompressPdfs => self.dispatch_explicit(
+                crate::commands::Command::CompressSelectedPdfs,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::RepairPdf => self.dispatch_explicit(
+                crate::commands::Command::RepairPdf,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
             ExplorerMenuAction::Open => {
                 // #335: a multi-selection opens as one batch through the
                 // same seam the keyboard and command paths use; single-item
@@ -2206,6 +2476,12 @@ impl Files {
                 w,
                 cx,
             ),
+            ExplorerMenuAction::Share => {
+                // #464: the native Share Sheet over the menu targets — the
+                // unified dispatch resolves and gates exactly like Show in
+                // Finder; the system picker owns the actual sharing.
+                self.dispatch_explicit(crate::commands::Command::Share, self.menu_targets(p), w, cx)
+            }
             ExplorerMenuAction::CopyPath => {
                 // #319/#335: the whole menu-target slice — a single row or a
                 // preserved multi-selection — rides the unified dispatch, so
@@ -2391,6 +2667,10 @@ impl Files {
             return;
         }
         if !target_is_folder || sources.is_empty() {
+            return;
+        }
+        if !alt && sources.iter().any(|p| self.is_fixed(p)) {
+            cx.emit(FileEvent::Error("Can't move a sidebar location".to_owned()));
             return;
         }
         self.transfer_many(sources, dest, !alt, cx)
@@ -3056,8 +3336,13 @@ impl Render for Files {
         );
         // #372: an active Rename renders inline inside its row instead of
         // the top-bar input strip; every other command keeps the strip.
-        let rename_inline_active =
-            inline_rename_slot(self.edit.as_ref(), self.selected_section, &self.rows).is_some();
+        let rename_inline_active = inline_rename_slot(
+            self.edit.as_ref(),
+            self.selected_section,
+            self.selected_band,
+            &self.rows,
+        )
+        .is_some();
         if inline_slot.is_none()
             && !rename_inline_active
             && let Some((cmd, _)) = &self.edit
@@ -3566,6 +3851,8 @@ mod tests {
             depth,
             favorite: false,
             section: omni_core::favorites::RowSection::Entry,
+            band: SidebarSection::Workspace,
+            label: None,
             missing: false,
             kind: String::new(),
             size: String::new(),
@@ -3692,25 +3979,48 @@ mod tests {
         let edit = (EditKind::Rename, PathBuf::from("/root/note.txt"));
         // The selected section wins over order.
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::Entry, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::Entry,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(2)
         );
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::Favorite, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::Favorite,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(1)
         );
         // No section-matching row: fall back to the first path match.
         assert_eq!(
-            inline_rename_slot(Some(&edit), RowSection::FavoritesHeader, &rows),
+            inline_rename_slot(
+                Some(&edit),
+                RowSection::FavoritesHeader,
+                SidebarSection::Workspace,
+                &rows
+            ),
             Some(1)
         );
         // Non-rename edits never host an inline rename field.
         let other = (EditKind::NewFile, PathBuf::from("/root/note.txt"));
         assert_eq!(
-            inline_rename_slot(Some(&other), RowSection::Entry, &rows),
+            inline_rename_slot(
+                Some(&other),
+                RowSection::Entry,
+                SidebarSection::Workspace,
+                &rows
+            ),
             None
         );
         // No edit at all.
-        assert_eq!(inline_rename_slot(None, RowSection::Entry, &rows), None);
+        assert_eq!(
+            inline_rename_slot(None, RowSection::Entry, SidebarSection::Workspace, &rows),
+            None
+        );
     }
 }

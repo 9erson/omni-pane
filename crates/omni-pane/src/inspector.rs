@@ -4,7 +4,7 @@
 //! registry's applicability guards, so palette, ⌘K and the Inspector agree
 //! on what a tab can do. No GPUI, window or workspace state involved.
 
-use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies};
+use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies, is_export};
 use crate::commands::Command;
 use omni_core::Tab;
 #[cfg(test)]
@@ -470,13 +470,15 @@ pub(crate) struct MetadataRowStyle {
     pub(crate) value_class: MetadataTextClass,
     /// The label ellipsizes inside its bounded column.
     pub(crate) label_truncates: bool,
-    /// The value ellipsizes on one line within the remaining width.
-    pub(crate) value_truncates: bool,
     /// #514: standard metadata values copy on click; headings and failure
     /// notices stay non-copyable so every Inspector surface agrees.
     pub(crate) copyable: bool,
-    /// The full untruncated value text when a hover tooltip is warranted.
-    pub(crate) tooltip_text: Option<String>,
+}
+
+impl MetadataRowStyle {
+    pub(crate) fn value_tooltip<'a>(&self, value: &'a str, displayed: &str) -> Option<&'a str> {
+        (self.role == MetadataRowRole::Standard && displayed != value).then_some(value)
+    }
 }
 
 /// #514: toast wording when clicking a copyable Inspector metadata value.
@@ -487,16 +489,6 @@ pub(crate) fn metadata_copy_toast(label: &str) -> String {
 /// Bounded width of the label column, in px. Fixed-capped so values keep
 /// most of the row and long labels ellipsize instead of widening the row.
 pub(crate) const METADATA_LABEL_COLUMN_PX: f32 = 96.0;
-
-/// Char budget past which a value is assumed to ellipsize in a narrow
-/// sidebar (value column ≈ sidebar width minus the bounded label column,
-/// at the Inspector's standard text size) and carries a hover tooltip.
-/// Approximation by design (GPUI-free): values are counted in scalars, so
-/// wide glyphs (CJK ≈ 13px/char) can show a tooltip while fully fitting,
-/// and a value that truncates in a very narrow sidebar under the budget
-/// goes without one. Render-side truncation is unconditional, so the only
-/// cost is tooltip accuracy.
-const METADATA_VALUE_TRUNCATE_CHARS: usize = 24;
 
 /// Label of the failure-notice row emitted by the multi-selection summary
 /// (and classified by `is_failure_notice`); one shared literal so a wording
@@ -513,9 +505,7 @@ fn is_failure_notice(label: &str) -> bool {
 
 /// Resolves the #399 two-column row style for one metadata row: a quiet
 /// muted small label in a bounded column and a strong full-size value
-/// filling the rest, with a tooltip warranted exactly when the value is
-/// expected to truncate. Heading rows (empty value) keep their current
-/// style; failure notices stay fully visible.
+/// filling the rest. Tooltip eligibility depends on the final text layout.
 pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
     let role = if value.is_empty() {
         MetadataRowRole::Heading
@@ -524,8 +514,6 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
     } else {
         MetadataRowRole::Standard
     };
-    let value_truncates =
-        role == MetadataRowRole::Standard && value.chars().count() > METADATA_VALUE_TRUNCATE_CHARS;
     MetadataRowStyle {
         role,
         label_class: if role == MetadataRowRole::Heading {
@@ -535,9 +523,7 @@ pub(crate) fn metadata_row_style(label: &str, value: &str) -> MetadataRowStyle {
         },
         value_class: MetadataTextClass::StrongStandard,
         label_truncates: role == MetadataRowRole::Standard,
-        value_truncates,
         copyable: role == MetadataRowRole::Standard,
-        tooltip_text: value_truncates.then(|| value.to_string()),
     }
 }
 
@@ -674,7 +660,7 @@ fn unix_group_name(gid: u32) -> String {
     gid.to_string()
 }
 
-fn local_time(time: std::time::SystemTime) -> Option<String> {
+pub(crate) fn local_time(time: std::time::SystemTime) -> Option<String> {
     let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut buf = [0u8; 64];
@@ -716,15 +702,71 @@ mod sections_tests {
     }
 }
 
+/// Everything the Transforms section lists: the tab's [`inspector_transforms`]
+/// plus the image viewer's rail verbs, which replace them for a multipage
+/// TIFF. Marked exports live in File > Export instead (#657).
+pub(crate) fn inspector_rows(
+    tab: Option<&Tab>,
+    sniffed_json_language: Option<&str>,
+    pathed_json_language: Option<&str>,
+    active_path: Option<&Path>,
+    image: Option<&crate::viewer::ImageView>,
+) -> Vec<(&'static str, Command)> {
+    let mut rows = if image.is_some_and(|view| view.is_multipage_tiff()) {
+        Vec::new()
+    } else {
+        inspector_transforms(
+            tab,
+            sniffed_json_language,
+            pathed_json_language,
+            active_path,
+        )
+    };
+    if let Some(view) = image {
+        rows.extend(view.rail_commands());
+    }
+    // #625: documents reach the conversion catalog from Transforms too.
+    if tab.is_some_and(converts_from_viewer) {
+        rows.extend(
+            PALETTE_COMMANDS
+                .iter()
+                .filter(|spec| spec.command == Command::Convert)
+                .map(|spec| (spec.label, spec.command)),
+        );
+    }
+    rows.retain(|(_, command)| !is_export(command));
+    rows
+}
+
+/// A PDF, spreadsheet, Word or EPUB tab.
+fn converts_from_viewer(tab: &Tab) -> bool {
+    matches!(
+        &tab.resource,
+        omni_core::Resource::Media { path, .. }
+            if omni_core::convert::SourceInfo::from_path_hint(path).is_some_and(|info| {
+                use omni_core::convert::FormatId::{Csv, Docx, Epub, Ods, Pdf, Tsv, Xlsx};
+                matches!(info.format, Pdf | Docx | Epub | Csv | Tsv | Ods | Xlsx)
+            })
+    )
+}
+
+/// An audio tab whose container `Edit Audio Metadata…` can write.
+fn is_taggable_audio(tab: &Tab) -> bool {
+    matches!(
+        &tab.resource,
+        omni_core::Resource::Media { path, .. }
+            if omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Audio)
+                && omni_core::audio_tags::is_taggable(path)
+    )
+}
+
 /// The applicable Inspector transform rows for the active tab, in registry
-/// order: the 8 text transforms on any editor tab, the 3 JSON verbs added
-/// on JSON editors (`.json` by path or JSON-sniffed content), the image
-/// transform presets on Image tabs (`convert_preset_applies` per source
-/// format, so no convert-to-self and no Compress on PNG) and the two PDF
-/// export presets on PDF tabs, and audio copies and reports on Audio tabs.
-/// Static raster and PDF buttons correspond to the presets from
-/// `omni_core::media_transforms::presets_for`. An empty list for every
-/// other tab kind hides the Transforms section entirely.
+/// order: the text transforms on any editor tab, the JSON and HTML verbs on
+/// those editors, the image transform presets on Image tabs
+/// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG), the
+/// PDF merge, permissions and recognition actions, and the WAV edit copy and
+/// technical details on Audio tabs. Marked exports are left to File > Export.
+/// An empty list for every other tab kind hides the Transforms section.
 pub(crate) fn inspector_transforms(
     tab: Option<&Tab>,
     sniffed_json_language: Option<&str>,
@@ -748,8 +790,7 @@ pub(crate) fn inspector_transforms(
                 CommandScope::Editor | CommandScope::JsonEditor | CommandScope::HtmlEditor
             ) && matches!(
                 spec.command,
-                Command::Export(_)
-                    | Command::SortLines
+                Command::SortLines
                     | Command::DeduplicateLines
                     | Command::TrimTrailingWhitespace
                     | Command::Base64Encode
@@ -764,33 +805,54 @@ pub(crate) fn inspector_transforms(
                     | Command::MinifyJson
                     | Command::CheckSchema
                     | Command::ValidateJson
+            ) || matches!(
+                spec.command,
+                Command::OptimizeSvg
+                    | Command::TraceImage
+                    | Command::WatermarkImage
+                    | Command::GenerateThumbnail
+                    | Command::CreateContactSheet
+            ) || matches!(spec.command,
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
+                    if verb.edits_file()
             ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
                     if image_cmd.preset().is_some()
             ) || matches!(
                 spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                    crate::viewer_commands::PdfCommand::ExportCurrentPageAsPng
-                        | crate::viewer_commands::PdfCommand::ExportAllPagesAsPng
-                        | crate::viewer_commands::PdfCommand::ExportPdf
-                        | crate::viewer_commands::PdfCommand::ExportRotated
+                    crate::viewer_commands::PdfCommand::EditPermissions
+                        | crate::viewer_commands::PdfCommand::ProtectPdf
+                        | crate::viewer_commands::PdfCommand::UnlockPdf
+                        | crate::viewer_commands::PdfCommand::SaveFlattenedCopy
+                        | crate::viewer_commands::PdfCommand::SearchAndRedact
+                        | crate::viewer_commands::PdfCommand::SignWithCertificate
+                        | crate::viewer_commands::PdfCommand::AddWatermark
+                        | crate::viewer_commands::PdfCommand::EditPageLabels
+                        | crate::viewer_commands::PdfCommand::AddPageNumbers
+                        | crate::viewer_commands::PdfCommand::EditMetadata
+                        | crate::viewer_commands::PdfCommand::StripMetadata
+                        | crate::viewer_commands::PdfCommand::CompressPdf
+                        | crate::viewer_commands::PdfCommand::RepairPdf
+                        | crate::viewer_commands::PdfCommand::ExportBookmarksToOutlines
                         | crate::viewer_commands::PdfCommand::MergePdf
-                        | crate::viewer_commands::PdfCommand::ExportPng
-                        | crate::viewer_commands::PdfCommand::ExportJpeg
-                        | crate::viewer_commands::PdfCommand::ExportText
-                        | crate::viewer_commands::PdfCommand::ExportNotes
+                        | crate::viewer_commands::PdfCommand::SplitPdf
+                        | crate::viewer_commands::PdfCommand::MergePdfs
+                        | crate::viewer_commands::PdfCommand::NormalizePageSizes
+                        | crate::viewer_commands::PdfCommand::AutoCropMargins
+                        | crate::viewer_commands::PdfCommand::DuplicatePages
+                        | crate::viewer_commands::PdfCommand::ReversePages
+                        | crate::viewer_commands::PdfCommand::RotatePages180
+                        | crate::viewer_commands::PdfCommand::InterleavePages
+                        | crate::viewer_commands::PdfCommand::ExtractPages
                         | crate::viewer_commands::PdfCommand::RecognizeText
                 )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                     crate::viewer_commands::AudioCommand::EditWavCopy
-                        | crate::viewer_commands::AudioCommand::ExportWav
-                        | crate::viewer_commands::AudioCommand::ExportFlac
-                        | crate::viewer_commands::AudioCommand::ExportAac
-                        | crate::viewer_commands::AudioCommand::ExportMp3
-                        | crate::viewer_commands::AudioCommand::ExportTags
                         | crate::viewer_commands::AudioCommand::CopyDetails
                 ))
             )
         })
+        .filter(|spec| !spec.export)
         .filter(|spec| {
             command_applies(
                 tab,
@@ -803,6 +865,10 @@ pub(crate) fn inspector_transforms(
             )
         })
         .map(|spec| (spec.label, spec.command))
+        .chain(
+            tab.filter(|tab| is_taggable_audio(tab))
+                .map(|_| ("Edit Audio Metadata…", Command::EditAudioMetadata)),
+        )
         .collect()
 }
 
@@ -832,7 +898,7 @@ mod tests {
         }
     }
 
-    const TEXT_TRANSFORMS: [&str; 12] = [
+    const TEXT_TRANSFORMS: [&str; 8] = [
         "Sort Lines",
         "Deduplicate Lines",
         "Trim Trailing Whitespace",
@@ -841,21 +907,17 @@ mod tests {
         "URL Encode",
         "URL Decode",
         "Convert Timestamp",
-        "Export Source as Markdown Code Block…",
-        "Export Text with LF…",
-        "Export Text with CRLF…",
-        "Export Text as UTF-16 LE…",
     ];
 
     #[test]
-    fn text_editor_tab_lists_exactly_the_eight_text_transforms() {
+    fn text_editor_tab_lists_exactly_the_text_transforms() {
         let rows = inspector_transforms(Some(&editor()), Some("text"), Some("text"), None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, TEXT_TRANSFORMS);
     }
 
     #[test]
-    fn html_editor_adds_its_exports_and_format_after_the_text_transforms() {
+    fn html_editor_adds_format_and_entity_verbs_after_the_text_transforms() {
         let rows = inspector_transforms(
             Some(&editor()),
             Some("text"),
@@ -866,9 +928,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                &TEXT_TRANSFORMS[..8],
-                &["Export HTML as Plain Text…", "Export HTML as Markdown…"],
-                &TEXT_TRANSFORMS[8..],
+                &TEXT_TRANSFORMS[..],
                 &[
                     "Format HTML",
                     "Encode HTML Entities",
@@ -880,21 +940,13 @@ mod tests {
     }
 
     #[test]
-    fn json_sniffed_editor_adds_the_three_json_verbs_after_the_text_transforms() {
+    fn json_sniffed_editor_adds_the_json_verbs_after_the_text_transforms() {
         let rows = inspector_transforms(Some(&editor()), Some("json"), Some("text"), None);
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
         assert_eq!(
             labels,
             [
-                &TEXT_TRANSFORMS[..9],
-                &[
-                    "Export JSON Array as JSON Lines…",
-                    "Export Records as CSV…",
-                    "Export Records as TSV…",
-                    "Export JSON as YAML…",
-                    "Export JSON as TOML…"
-                ],
-                &TEXT_TRANSFORMS[9..],
+                &TEXT_TRANSFORMS[..],
                 &[
                     "Validate Against Local JSON Schema…",
                     "Format JSON",
@@ -918,7 +970,7 @@ mod tests {
         assert!(labels.contains(&"Format JSON"));
         assert!(labels.contains(&"Minify JSON"));
         assert!(labels.contains(&"Validate JSON"));
-        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 9);
+        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 4);
     }
 
     #[test]
@@ -951,14 +1003,15 @@ mod tests {
             "Edit a WAV Copy",
             Command::Viewer(ViewerCommand::Audio(AudioCommand::EditWavCopy))
         )));
-        assert!(
-            rows.iter()
-                .all(|(_, command)| matches!(command, Command::Viewer(ViewerCommand::Audio(_))))
-        );
+        assert!(rows.contains(&("Edit Audio Metadata…", Command::EditAudioMetadata)));
+        assert!(rows.iter().all(|(_, command)| matches!(
+            command,
+            Command::Viewer(ViewerCommand::Audio(_)) | Command::EditAudioMetadata
+        )));
     }
 
     #[test]
-    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self_no_compress() {
+    fn png_tab_lists_exactly_the_applicable_presets_no_convert_to_self() {
         let rows = inspector_transforms(
             Some(&media("/tmp/a.png", ViewerKind::Image)),
             None,
@@ -969,8 +1022,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Convert to JPEG",
-                "Convert to WebP",
                 "Resize 50%",
                 "Resize 25%",
                 "Rotate 90° CW",
@@ -978,6 +1029,11 @@ mod tests {
                 "Rotate 180°",
                 "Crop Center Square",
                 "Strip Metadata Copy",
+                "Compress",
+                "Trace Image to SVG…",
+                "Watermark Image…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
             ]
         );
     }
@@ -994,8 +1050,6 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Convert to PNG",
-                "Convert to WebP",
                 "Resize 50%",
                 "Resize 25%",
                 "Rotate 90° CW",
@@ -1004,37 +1058,65 @@ mod tests {
                 "Crop Center Square",
                 "Strip Metadata Copy",
                 "Compress",
+                "Trace Image to SVG…",
+                "Watermark Image…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
             ]
         );
     }
 
     #[test]
-    fn heic_and_avif_tabs_list_cross_format_converts_only() {
+    fn heic_and_avif_tabs_offer_only_exports_so_transforms_hide() {
         for path in ["/tmp/photo.heic", "/tmp/photo.heif", "/tmp/photo.avif"] {
             let rows =
                 inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None);
-            let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
+            let labels: Vec<_> = rows.iter().map(|(label, _)| *label).collect();
+            // HEIC can be watermarked (#639); the others stay export-only.
+            let expected: &[&str] = if path.ends_with(".heic") {
+                &[
+                    "Watermark Image…",
+                    "Generate Thumbnail…",
+                    "Create Contact Sheet…",
+                ]
+            } else {
+                &["Generate Thumbnail…", "Create Contact Sheet…"]
+            };
+            assert_eq!(labels, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn non_raster_image_tabs_hide_transforms() {
+        let svg = media("/tmp/logo.svg", ViewerKind::Image);
+        let labels: Vec<_> = inspector_transforms(Some(&svg), None, None, None)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Optimize SVG Copy…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…"
+            ]
+        );
+        for path in ["/tmp/anim.gif"] {
+            let labels: Vec<_> =
+                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
+                    .iter()
+                    .map(|(label, _)| *label)
+                    .collect();
             assert_eq!(
                 labels,
-                ["Convert to PNG", "Convert to JPEG", "Convert to WebP"],
+                ["Generate Thumbnail…", "Create Contact Sheet…"],
                 "{path}"
             );
         }
     }
 
     #[test]
-    fn non_raster_image_tabs_hide_transforms() {
-        for path in ["/tmp/anim.gif", "/tmp/logo.svg"] {
-            assert!(
-                inspector_transforms(Some(&media(path, ViewerKind::Image)), None, None, None)
-                    .is_empty(),
-                "{path} must hide Transforms"
-            );
-        }
-    }
-
-    #[test]
-    fn pdf_tab_lists_presets_and_configurable_exports() {
+    fn pdf_tab_keeps_only_its_non_export_actions() {
         let rows = inspector_transforms(
             Some(&media("/tmp/a.pdf", ViewerKind::Pdf)),
             None,
@@ -1045,16 +1127,33 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Export Current Page as PNG",
-                "Export All Pages as PNG",
-                "Export Page Range as PDF…",
-                "Export Rotated PDF Copy…",
+                "Generate Thumbnail…",
+                "Create Contact Sheet…",
+                "Split PDF…",
+                "Duplicate Selected Pages",
+                "Reverse Page Order",
+                "Rotate Pages 180°",
+                "Interleave / Collate Pages…",
+                "Extract Selected Pages…",
+                "Normalize Page Sizes…",
+                "Auto-Crop Whitespace Margins…",
+                "Merge PDFs…",
                 "Merge PDF Copies…",
-                "Export Page Range as PNG…",
-                "Export Page Range as JPEG…",
-                "Export PDF Text as TXT…",
-                "Export PDF Annotations as Markdown…",
                 "Review PDF OCR…",
+                "Add Watermark…",
+                "Add Page Numbers / Headers & Footers…",
+                "Edit Page Labels…",
+                "Protect PDF…",
+                "Sign PDF with Certificate…",
+                "Unlock PDF…",
+                "Edit Permissions…",
+                "Edit PDF Metadata…",
+                "Strip PDF Metadata Copy",
+                "Write Personal Bookmarks to PDF Outlines…",
+                "Repair PDF…",
+                "Compress PDF…",
+                "Flatten PDF Copy…",
+                "Search & Redact…"
             ]
         );
     }
@@ -1134,7 +1233,31 @@ mod tests {
             if matches!(source, MediaSource::Pdf { .. }) {
                 rows.retain(|(label, _)| !label.ends_with('…'));
             }
-            let presets = presets_for(&source);
+            // Marked exports are File > Export's, not the Inspector's (#657).
+            let presets: Vec<_> = presets_for(&source)
+                .into_iter()
+                .filter(|p| !is_export(&preset_command(p)))
+                .collect();
+            // Tracing is a registry conversion (#630), not a one-click preset.
+            rows.retain(|(_, command)| {
+                !matches!(
+                    command,
+                    Command::TraceImage
+                        | Command::WatermarkImage
+                        | Command::GenerateThumbnail
+                        | Command::CreateContactSheet
+                        // Page edits, not media presets (#600).
+                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                            crate::viewer_commands::PdfCommand::DuplicatePages
+                                | crate::viewer_commands::PdfCommand::ReversePages
+                                | crate::viewer_commands::PdfCommand::RotatePages180
+                        ))
+                        // A rewrite of the document, not a media preset (#585).
+                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                            crate::viewer_commands::PdfCommand::StripMetadata
+                        ))
+                )
+            });
             assert_eq!(rows.len(), presets.len(), "{source:?}");
             for (_, cmd) in &rows {
                 assert!(matches!(
@@ -1339,29 +1462,19 @@ mod tests {
     }
 
     #[test]
-    fn long_values_ellipsize_and_preserve_the_full_text_for_the_tooltip() {
-        let long = "/Users/gerson/very/deeply/nested/library/project/folder/example.txt";
-        let style = metadata_row_style("Path", long);
-        assert!(style.value_truncates, "long values ellipsize on one line");
-        assert_eq!(style.tooltip_text.as_deref(), Some(long));
+    fn short_value_gets_a_tooltip_only_in_a_narrow_column() {
+        let value = "Folder";
+        let style = metadata_row_style("Kind", value);
+        assert_eq!(style.value_tooltip(value, "Folder"), None);
+        assert_eq!(style.value_tooltip(value, "Fol…"), Some(value));
     }
 
     #[test]
-    fn a_tooltip_is_warranted_exactly_when_the_value_truncates() {
-        for value in ["5 bytes", "", "Folder", "Video · H.264 · 1920×1080"] {
-            let style = metadata_row_style("Kind", value);
-            assert_eq!(
-                style.tooltip_text.is_some(),
-                style.value_truncates,
-                "no tooltip for untruncated {value:?}"
-            );
-        }
-        let style = metadata_row_style(
-            "Path",
-            "/usr/local/share/overly/long/path/that/certainly/ellipsizes",
-        );
-        assert!(style.value_truncates);
-        assert!(style.tooltip_text.is_some());
+    fn long_values_ellipsize_and_preserve_the_full_text_for_the_tooltip() {
+        let long = "/Users/gerson/very/deeply/nested/library/project/folder/example.txt";
+        let style = metadata_row_style("Path", long);
+        assert_eq!(style.value_tooltip(long, "/Users/gerson/…"), Some(long));
+        assert_eq!(style.value_tooltip(long, long), None);
     }
 
     #[test]
@@ -1379,9 +1492,8 @@ mod tests {
         // no tooltip — only the rows below adopt the two-column anatomy.
         assert_eq!(style.label_class, MetadataTextClass::StrongStandard);
         assert!(!style.label_truncates);
-        assert!(!style.value_truncates);
         assert!(!style.copyable);
-        assert_eq!(style.tooltip_text, None);
+        assert_eq!(style.value_tooltip("", ""), None);
     }
 
     #[test]
@@ -1392,9 +1504,8 @@ mod tests {
         // strong emphasis and is never truncated or hidden behind a
         // tooltip, so the count is always fully readable.
         assert_eq!(style.value_class, MetadataTextClass::StrongStandard);
-        assert!(!style.value_truncates);
         assert!(!style.copyable);
-        assert_eq!(style.tooltip_text, None);
+        assert_eq!(style.value_tooltip("2", "…"), None);
     }
 
     #[test]

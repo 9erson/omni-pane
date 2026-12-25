@@ -40,6 +40,9 @@ pub enum ExplorerMenuAction {
     ShowInFinder,
     /// Hand the file to its default handler, the system browser for HTML.
     OpenInDefaultBrowser,
+    /// #464: open the native macOS Share Sheet (`NSSharingServicePicker`)
+    /// over the menu targets; the system picker owns the sharing.
+    Share,
     CopyPath,
     /// #320: shell-safe POSIX single-quoted variant of Copy Path.
     CopyPosixPath,
@@ -61,6 +64,34 @@ pub enum ExplorerMenuAction {
     Paste,
     TerminalHere,
     Undo,
+    /// #624: convert the selected files; only present when one applies.
+    CreateArchive,
+    BatchConvert,
+    BatchOptimize,
+    CompressPdfs,
+    CombineImages,
+    RepairPdf,
+    /// #645: two or more CSV files or spreadsheets.
+    MergeSheets,
+    BatesNumber,
+    MergePdfs,
+    ComparePdfs,
+    PdfPipeline,
+    Watermark,
+    /// #643: only present when an image, PDF or video is selected.
+    GenerateThumbnail,
+    CreateContactSheet,
+    /// #650: edit or strip one file's metadata.
+    EditMetadata,
+    /// #644: the metadata report of one file.
+    ExportMetadata,
+    /// #644: a manifest of two or more selected rows.
+    ExportMetadataCsv,
+    ExportMetadataJson,
+    /// #640: join the selected audio files into one.
+    MergeAudio,
+    /// #632: tags and cover art of one or more audio files.
+    EditAudioMetadata,
 }
 
 /// Everything the builder needs to know about the right-clicked target.
@@ -73,6 +104,8 @@ pub struct ExplorerTarget {
     pub workspace_root: bool,
     /// The filesystem root (`/`): never renames, never trashes.
     pub filesystem_root: bool,
+    /// A fixed top-level sidebar row (Locations): protected like a root.
+    pub fixed_location: bool,
     /// The target still exists on disk (missing rows keep their menu).
     pub exists: bool,
     /// The containing directory accepts writes (rename/duplicate/trash).
@@ -93,6 +126,21 @@ pub struct ExplorerMenuFlags {
     pub open_with_available: bool,
     pub copy_name_available: bool,
     pub get_info_available: bool,
+    pub batch_convert_available: bool,
+    pub batch_optimize_available: bool,
+    pub compress_pdfs_available: bool,
+    pub repair_pdf_available: bool,
+    pub watermark_available: bool,
+    pub stills_available: bool,
+    pub merge_sheets_available: bool,
+    pub bates_available: bool,
+    pub combine_images_available: bool,
+    pub merge_pdfs_available: bool,
+    pub compare_pdfs_available: bool,
+    pub pdf_pipeline_available: bool,
+    pub merge_audio_available: bool,
+    pub audio_tags_available: bool,
+    pub metadata_edit_available: bool,
 }
 
 impl Default for ExplorerMenuFlags {
@@ -103,6 +151,21 @@ impl Default for ExplorerMenuFlags {
             open_with_available: false,
             copy_name_available: false,
             get_info_available: false,
+            batch_convert_available: false,
+            batch_optimize_available: false,
+            compress_pdfs_available: false,
+            repair_pdf_available: false,
+            watermark_available: false,
+            stills_available: false,
+            merge_sheets_available: false,
+            bates_available: false,
+            combine_images_available: false,
+            merge_pdfs_available: false,
+            compare_pdfs_available: false,
+            pdf_pipeline_available: false,
+            merge_audio_available: false,
+            audio_tags_available: false,
+            metadata_edit_available: false,
         }
     }
 }
@@ -136,6 +199,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::OpenWithOther => "Other…",
         ExplorerMenuAction::ShowInFinder => "Show in Finder",
         ExplorerMenuAction::OpenInDefaultBrowser => "Open in Default Browser",
+        ExplorerMenuAction::Share => "Share…",
         ExplorerMenuAction::CopyPath => "Copy Path",
         ExplorerMenuAction::CopyPosixPath => "Copy POSIX Path",
         ExplorerMenuAction::CopyName => "Copy Name",
@@ -155,6 +219,26 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::Paste => "Paste",
         ExplorerMenuAction::TerminalHere => "Terminal Here",
         ExplorerMenuAction::Undo => "Undo",
+        ExplorerMenuAction::CreateArchive => "Create Archive…",
+        ExplorerMenuAction::EditMetadata => "Edit Metadata…",
+        ExplorerMenuAction::ExportMetadata => "Export Metadata as JSON…",
+        ExplorerMenuAction::ExportMetadataCsv => "Export Selection Metadata as CSV…",
+        ExplorerMenuAction::ExportMetadataJson => "Export Selection Metadata as JSON…",
+        ExplorerMenuAction::BatchConvert => "Batch Convert…",
+        ExplorerMenuAction::BatchOptimize => "Batch Optimize…",
+        ExplorerMenuAction::CompressPdfs => "Compress Selected PDFs…",
+        ExplorerMenuAction::CombineImages => "Combine Selected Images to PDF…",
+        ExplorerMenuAction::RepairPdf => "Repair PDF…",
+        ExplorerMenuAction::MergeSheets => "Merge CSVs / Sheets into Workbook…",
+        ExplorerMenuAction::BatesNumber => "Bates Number Selected PDFs…",
+        ExplorerMenuAction::MergePdfs => "Merge Selected PDFs…",
+        ExplorerMenuAction::ComparePdfs => "Compare Selected PDFs",
+        ExplorerMenuAction::PdfPipeline => "Run PDF Pipeline…",
+        ExplorerMenuAction::Watermark => "Watermark Image…",
+        ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
+        ExplorerMenuAction::CreateContactSheet => "Create Contact Sheet…",
+        ExplorerMenuAction::MergeAudio => "Merge Audio Files…",
+        ExplorerMenuAction::EditAudioMetadata => "Edit Audio Metadata…",
     }
 }
 
@@ -181,6 +265,7 @@ impl ExplorerTarget {
             folder,
             workspace_root,
             filesystem_root,
+            fixed_location: false,
             exists,
             parent_writable,
             pinned,
@@ -240,6 +325,8 @@ pub fn build_explorer_menu(
             ExplorerMenuAction::ShowInFinder,
             target.exists,
         );
+        // #464: the native Share Sheet rides the Show in Finder group.
+        bg_item(&mut entries, ExplorerMenuAction::Share, target.exists);
         entries.push(MenuEntry::Separator);
         bg_item(
             &mut entries,
@@ -252,7 +339,7 @@ pub fn build_explorer_menu(
         return MenuDescriptor::new(entries);
     }
     let single = target.selection_count == 1;
-    let protected = target.workspace_root || target.filesystem_root;
+    let protected = target.workspace_root || target.filesystem_root || target.fixed_location;
     let mut entries: Vec<MenuEntry<ExplorerMenuAction>> = Vec::new();
     // The Open With submenu header's hint resolves before the `item`
     // closure takes its exclusive borrow of `resolve` (#324).
@@ -319,6 +406,8 @@ pub fn build_explorer_menu(
         open_with_enabled,
         None,
     );
+    // #464: the native Share Sheet sits in the Show in Finder group.
+    item(&mut entries, ExplorerMenuAction::Share, target.exists, None);
     entries.push(MenuEntry::Separator);
     item(
         &mut entries,
@@ -401,6 +490,87 @@ pub fn build_explorer_menu(
             None,
         );
     }
+    // #641: any existing selection can be packed.
+    item(
+        &mut entries,
+        ExplorerMenuAction::CreateArchive,
+        target.exists,
+        None,
+    );
+    // #650: one file, or (#651) a selection of supported files.
+    if !target.folder && target.exists && flags.metadata_edit_available {
+        item(&mut entries, ExplorerMenuAction::EditMetadata, true, None);
+    }
+    // #644: a report for one file, a manifest for a selection.
+    if single && !target.folder && target.exists {
+        item(&mut entries, ExplorerMenuAction::ExportMetadata, true, None);
+    } else if !single {
+        for action in [
+            ExplorerMenuAction::ExportMetadataCsv,
+            ExplorerMenuAction::ExportMetadataJson,
+        ] {
+            item(&mut entries, action, true, None);
+        }
+    }
+    // #624: conversions of the selection, hidden when nothing applies.
+    if flags.batch_convert_available {
+        item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);
+    }
+    if flags.pdf_pipeline_available {
+        item(&mut entries, ExplorerMenuAction::PdfPipeline, true, None);
+    }
+    if flags.compare_pdfs_available {
+        item(&mut entries, ExplorerMenuAction::ComparePdfs, true, None);
+    }
+    if flags.merge_pdfs_available {
+        item(&mut entries, ExplorerMenuAction::MergePdfs, true, None);
+    }
+    if flags.bates_available {
+        item(&mut entries, ExplorerMenuAction::BatesNumber, true, None);
+    }
+    if flags.combine_images_available {
+        item(&mut entries, ExplorerMenuAction::CombineImages, true, None);
+    }
+    if flags.merge_sheets_available {
+        item(&mut entries, ExplorerMenuAction::MergeSheets, true, None);
+    }
+    if flags.batch_optimize_available {
+        item(&mut entries, ExplorerMenuAction::BatchOptimize, true, None);
+    }
+    if flags.compress_pdfs_available && !single {
+        item(&mut entries, ExplorerMenuAction::CompressPdfs, true, None);
+    }
+    if flags.repair_pdf_available && single {
+        item(&mut entries, ExplorerMenuAction::RepairPdf, true, None);
+    }
+    if flags.watermark_available {
+        item(&mut entries, ExplorerMenuAction::Watermark, true, None);
+    }
+    if flags.stills_available {
+        item(
+            &mut entries,
+            ExplorerMenuAction::GenerateThumbnail,
+            true,
+            None,
+        );
+        item(
+            &mut entries,
+            ExplorerMenuAction::CreateContactSheet,
+            true,
+            None,
+        );
+    }
+    if flags.audio_tags_available {
+        item(
+            &mut entries,
+            ExplorerMenuAction::EditAudioMetadata,
+            true,
+            None,
+        );
+    }
+    if flags.merge_audio_available && !single {
+        item(&mut entries, ExplorerMenuAction::MergeAudio, true, None);
+    }
     // #332: batch move/copy actions also disable on a protected member or
     // an unwritable parent anywhere in the slice.
     item(
@@ -433,6 +603,18 @@ pub fn build_explorer_menu(
     if flags.undo_available {
         item(&mut entries, ExplorerMenuAction::Undo, true, None);
     }
+    // A single file is not a "batch" to the reader.
+    if single {
+        for entry in &mut entries {
+            if let MenuEntry::Item(item) = entry {
+                match item.command {
+                    ExplorerMenuAction::BatchConvert => item.label = "Convert…".into(),
+                    ExplorerMenuAction::BatchOptimize => item.label = "Optimize / Compress…".into(),
+                    _ => {}
+                }
+            }
+        }
+    }
     MenuDescriptor::new(entries)
 }
 
@@ -447,6 +629,7 @@ pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
         folder: false,
         workspace_root: false,
         filesystem_root: false,
+        fixed_location: false,
         exists: false,
         parent_writable: false,
         pinned: false,
@@ -459,6 +642,7 @@ pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
         folder: targets.iter().any(|t| t.folder),
         workspace_root: targets.iter().any(|t| t.workspace_root),
         filesystem_root: targets.iter().any(|t| t.filesystem_root),
+        fixed_location: targets.iter().any(|t| t.fixed_location),
         exists: targets.iter().all(|t| t.exists),
         parent_writable: targets.iter().all(|t| t.parent_writable),
         pinned: first.pinned,
@@ -508,6 +692,7 @@ mod tests {
             folder: false,
             workspace_root: false,
             filesystem_root: false,
+            fixed_location: false,
             exists: true,
             parent_writable: true,
             pinned: false,
@@ -517,6 +702,104 @@ mod tests {
 
     fn actions(descriptor: &MenuDescriptor<ExplorerMenuAction>) -> Vec<ExplorerMenuAction> {
         descriptor.items().map(|i| i.command).collect()
+    }
+
+    #[test]
+    fn batch_entries_appear_only_when_applicable_on_both_surfaces() {
+        let flags = ExplorerMenuFlags {
+            batch_convert_available: true,
+            batch_optimize_available: true,
+            watermark_available: true,
+            stills_available: true,
+            ..Default::default()
+        };
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            for (count, convert, optimize) in [
+                (1, "Convert…", "Optimize / Compress…"),
+                (3, "Batch Convert…", "Batch Optimize…"),
+            ] {
+                let mut selection = target();
+                selection.selection_count = count;
+                let labels: Vec<String> =
+                    build_explorer_menu_default(surface, &selection, flags, false, &[])
+                        .items()
+                        .map(|i| i.label.clone())
+                        .collect();
+                assert!(labels.iter().any(|l| l == convert), "{surface:?} {count}");
+                assert!(labels.iter().any(|l| l == optimize), "{surface:?} {count}");
+            }
+            let none =
+                build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
+            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
+            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        }
+    }
+
+    #[test]
+    fn compress_selected_pdfs_needs_a_multi_selection_on_both_surfaces() {
+        let flags = ExplorerMenuFlags {
+            compress_pdfs_available: true,
+            ..Default::default()
+        };
+        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
+            for (count, offered) in [(1, false), (2, true)] {
+                let mut selection = target();
+                selection.selection_count = count;
+                let menu = build_explorer_menu_default(surface, &selection, flags, false, &[]);
+                assert_eq!(
+                    actions(&menu).contains(&ExplorerMenuAction::CompressPdfs),
+                    offered
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edit_audio_metadata_is_offered_for_one_or_many_audio_files() {
+        for count in [1, 2] {
+            for offered in [false, true] {
+                let flags = ExplorerMenuFlags {
+                    audio_tags_available: offered,
+                    ..Default::default()
+                };
+                let mut selection = target();
+                selection.selection_count = count;
+                let menu = build_explorer_menu_default(
+                    ExplorerSurface::Sidebar,
+                    &selection,
+                    flags,
+                    false,
+                    &[],
+                );
+                assert_eq!(
+                    actions(&menu).contains(&ExplorerMenuAction::EditAudioMetadata),
+                    offered
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_audio_needs_an_audio_multi_selection() {
+        let flags = ExplorerMenuFlags {
+            merge_audio_available: true,
+            ..Default::default()
+        };
+        for (count, offered) in [(1, false), (2, true)] {
+            let mut selection = target();
+            selection.selection_count = count;
+            let menu = build_explorer_menu_default(
+                ExplorerSurface::Sidebar,
+                &selection,
+                flags,
+                false,
+                &[],
+            );
+            assert_eq!(
+                actions(&menu).contains(&ExplorerMenuAction::MergeAudio),
+                offered
+            );
+        }
     }
 
     #[test]
@@ -534,6 +817,8 @@ mod tests {
             // #324: Open With occupies canonical slot 2 as a submenu header.
             ExplorerMenuAction::ShowInFinder,
             ExplorerMenuAction::OpenInDefaultBrowser,
+            // #464: the Share Sheet joins the Show in Finder group.
+            ExplorerMenuAction::Share,
             ExplorerMenuAction::CopyPath,
             // #320: POSIX variant sits between Copy Path and Copy Name.
             ExplorerMenuAction::CopyPosixPath,
@@ -946,6 +1231,34 @@ mod tests {
     }
 
     #[test]
+    fn fixed_locations_refuse_destructive_actions_alone_or_in_a_selection() {
+        let mut fixed = target();
+        fixed.folder = true;
+        fixed.fixed_location = true;
+        for members in [vec![fixed.clone()], vec![target(), fixed]] {
+            let d = build_explorer_menu_multi(
+                ExplorerSurface::Sidebar,
+                &members,
+                ExplorerMenuFlags::default(),
+                &[],
+                &mut |_, _| None,
+            );
+            for action in [
+                ExplorerMenuAction::Rename,
+                ExplorerMenuAction::MoveToTrash,
+                ExplorerMenuAction::MoveToFolder,
+                ExplorerMenuAction::Cut,
+            ] {
+                let item = d.items().find(|i| i.command == action).unwrap();
+                assert!(!item.enabled, "{action:?}");
+            }
+            let all: Vec<_> = d.items().map(|i| i.command).collect();
+            assert!(!all.contains(&ExplorerMenuAction::RemoveFromWorkspace));
+            assert!(all.contains(&ExplorerMenuAction::NewFolder));
+        }
+    }
+
+    #[test]
     fn missing_targets_disable_read_and_write_entries_but_stay_visible() {
         let mut t = target();
         t.exists = false;
@@ -1114,6 +1427,7 @@ mod tests {
             open_with_available: true,
             copy_name_available: true,
             get_info_available: true,
+            ..Default::default()
         };
         let mut t = target();
         t.folder = true;
@@ -1124,6 +1438,8 @@ mod tests {
             ExplorerMenuAction::CopyPath,
             ExplorerMenuAction::CopyPosixPath,
             ExplorerMenuAction::ShowInFinder,
+            // #464: the Share Sheet rides the Show in Finder group.
+            ExplorerMenuAction::Share,
             ExplorerMenuAction::TerminalHere,
             ExplorerMenuAction::Undo,
         ];

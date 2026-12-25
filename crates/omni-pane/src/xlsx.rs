@@ -1,6 +1,9 @@
 use super::{Command, name};
+mod hidden;
+mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use omni_core::table_pdf::Orientation;
 
 use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
@@ -71,6 +74,16 @@ pub(crate) struct SheetCell {
 }
 
 impl SheetCell {
+    /// The loaded value with its type, for writing another workbook.
+    fn typed(&self) -> omni_core::ods_write::Cell {
+        use omni_core::ods_write::Cell;
+        match self.kind {
+            CellKind::Number(n) => Cell::Number(n),
+            CellKind::Bool(b) => Cell::Bool(b),
+            _ => Cell::Text(self.text.clone()),
+        }
+    }
+
     fn blank() -> Self {
         Self {
             text: String::new(),
@@ -106,6 +119,8 @@ struct Delimited {
 struct Inventory {
     formulas: BTreeMap<CellRef, String>,
     hidden: Vec<String>,
+    /// Hidden rows and columns; `None` when the format cannot say.
+    concealed: Option<hidden::Hidden>,
     names: Vec<String>,
     merges: Option<Vec<calamine::Dimensions>>,
     macros: String,
@@ -199,6 +214,28 @@ impl LoadedSheet {
                 Some(((r0 + to.row as u32, c0 + to.col as u32), formula))
             })
             .collect();
+        if let Some(concealed) = &mut sheet.inventory.concealed {
+            let rows = matches!(op, Op::InsertRows { .. } | Op::DeleteRows { .. });
+            let shift = |set: &mut std::collections::BTreeSet<u32>, start: u32, row: bool| {
+                *set = std::mem::take(set)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let at = (i - start) as usize;
+                        let to = op.map(if row {
+                            CellCoord { row: at, col: 0 }
+                        } else {
+                            CellCoord { row: 0, col: at }
+                        })?;
+                        Some(start + if row { to.row } else { to.col } as u32)
+                    })
+                    .collect();
+            };
+            if rows {
+                shift(&mut concealed.rows, r0, true);
+            } else {
+                shift(&mut concealed.cols, c0, false);
+            }
+        }
         if let Some(data) = &mut sheet.delimited {
             data.shape.apply(op);
         }
@@ -304,6 +341,30 @@ fn format_duration(value: f64) -> String {
     let total = (value * 86_400.0).round() as i64;
     let (hours, rem) = (total / 3600, total % 3600);
     format!("{}:{:02}:{:02}", hours, rem / 60, rem % 60)
+}
+
+/// Every sheet of a workbook as typed values (#645 merge).
+pub(crate) fn workbook_cells(path: &Path) -> Result<Vec<omni_core::ods_write::Sheet>, String> {
+    let mut sheets = Vec::new();
+    let mut index = 0;
+    loop {
+        let (_, sheet) = load_workbook_sheet(path, index)
+            .result
+            .map_err(|e| e.reason())?;
+        let count = sheet.sheet_names.len() as u32;
+        sheets.push(omni_core::ods_write::Sheet {
+            name: sheet.sheet_names[index as usize].clone(),
+            rows: sheet
+                .grid
+                .iter()
+                .map(|row| row.iter().map(SheetCell::typed).collect())
+                .collect(),
+        });
+        index += 1;
+        if index >= count {
+            return Ok(sheets);
+        }
+    }
 }
 
 /// Cached cell values as calamine returns them (formula results, never
@@ -470,6 +531,12 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
         .filter(|s| s.visible != calamine::SheetVisible::Visible)
         .map(|s| s.name.clone())
         .collect();
+    inventory.concealed = hidden::read(
+        path,
+        &active,
+        start.0..start.0 + rows as u32,
+        start.1..start.1 + cols as u32,
+    );
     inventory.names = workbook
         .defined_names()
         .iter()
@@ -691,6 +758,8 @@ enum Format {
     Markdown,
     Html,
     Xlsx,
+    Ods,
+    Pdf,
 }
 
 impl Format {
@@ -703,6 +772,8 @@ impl Format {
             Self::Markdown => "md",
             Self::Html => "html",
             Self::Xlsx => "xlsx",
+            Self::Ods => "ods",
+            Self::Pdf => "pdf",
         }
     }
 }
@@ -714,6 +785,10 @@ struct Export {
     nulls: bool,
     letters: bool,
     all_text: bool,
+    /// PDF only.
+    orientation: Orientation,
+    /// PDF only: wide tables continue on more pages instead of shrinking.
+    split_columns: bool,
 }
 
 struct ExportData<'a> {
@@ -809,10 +884,38 @@ impl ExportData<'_> {
             }
             return Ok(book.save_to_buffer()?);
         }
+        if options.format == Format::Ods && !preview {
+            use omni_core::ods_write::{self, Cell};
+            let cell = |r: usize, c: usize| {
+                let cell = &self.sheet.grid[r][c];
+                let text = self.value(r, c);
+                if options.all_text || text != cell.text {
+                    Cell::Text(text.to_owned())
+                } else {
+                    cell.typed()
+                }
+            };
+            return ods_write::write(&[ods_write::Sheet {
+                name: self
+                    .sheet
+                    .sheet_names
+                    .get(self.index as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+                rows: rows
+                    .iter()
+                    .map(|&r| self.cols.clone().map(|c| cell(r, c)).collect())
+                    .collect(),
+            }]);
+        }
         let mut out = String::new();
         match options.format {
-            Format::Csv | Format::Tsv | Format::Xlsx => {
-                let delimiter = if options.format == Format::Csv {
+            Format::Csv | Format::Tsv | Format::Xlsx | Format::Ods | Format::Pdf => {
+                anyhow::ensure!(
+                    preview || options.format != Format::Pdf,
+                    "PDF renders in WebKit"
+                );
+                let delimiter = if matches!(options.format, Format::Csv | Format::Pdf) {
                     ','
                 } else {
                     '\t'
@@ -883,36 +986,64 @@ impl ExportData<'_> {
     }
 }
 
+/// `Convert…` from the saved file (#625): one worksheet, every row and column.
+pub(crate) fn convert_file(
+    source: &Path,
+    target: omni_core::convert::FormatId,
+    sheet: u32,
+    header: bool,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use omni_core::convert::FormatId;
+    let format = match target {
+        FormatId::Csv => Format::Csv,
+        FormatId::Tsv => Format::Tsv,
+        FormatId::Json => Format::Json,
+        FormatId::JsonLines => Format::Jsonl,
+        FormatId::Markdown => Format::Markdown,
+        FormatId::Html => Format::Html,
+        FormatId::Xlsx => Format::Xlsx,
+        FormatId::Ods => Format::Ods,
+        _ => anyhow::bail!("Spreadsheets cannot export {}", target.label()),
+    };
+    let (index, loaded) = load_workbook_sheet(source, sheet)
+        .result
+        .map_err(|err| anyhow::Error::msg(err.reason()))?;
+    let rows = (0..loaded.rows as usize).collect::<Vec<_>>();
+    anyhow::ensure!(!rows.is_empty() && loaded.cols > 0, "Empty sheet");
+    let edits = SheetEdits::default();
+    let data = ExportData {
+        sheet: &loaded,
+        edits: &edits,
+        index,
+        rows: &rows,
+        cols: 0..loaded.cols as usize,
+        header,
+    };
+    let options = Export {
+        format,
+        ..Export::default()
+    };
+    fs::write(staged, data.encode(options, false)?)?;
+    Ok(())
+}
+
 fn publish_export(
     path: &Path,
     index: u32,
     format: Format,
     bytes: &[u8],
 ) -> anyhow::Result<PathBuf> {
-    let tmp = write_sibling(path, bytes)?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let result = (|| {
-        for i in 1..=10000 {
-            let suffix = if i == 1 {
-                String::new()
-            } else {
-                format!("-{i}")
-            };
-            let target = path.with_file_name(format!(
-                "{stem}-sheet-{}{suffix}.{}",
-                index + 1,
-                format.ext()
-            ));
-            match fs::hard_link(&tmp, &target) {
-                Ok(()) => return Ok(target),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        anyhow::bail!("No available export filename")
-    })();
-    let _ = fs::remove_file(tmp);
-    result
+    let requested = path.with_file_name(format!("{stem}-sheet-{}.{}", index + 1, format.ext()));
+    let stage = omni_core::jobs::JobStage::beside(&requested)?;
+    let staged = stage.file("sheet");
+    fs::write(&staged, bytes)?;
+    Ok(omni_core::jobs::publish_no_clobber(
+        &staged,
+        &requested,
+        omni_core::jobs::Collision::NumberFrom(2),
+    )?)
 }
 
 impl SheetView {
@@ -927,7 +1058,25 @@ impl SheetView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn export_copy_for_test(&mut self, cx: &mut Context<Self>) {
+        self.export_copy(cx);
+    }
+
+    /// The worksheet and header choice `Convert…` exports.
+    pub(crate) fn export_target(&self) -> (u32, bool) {
+        (self.sheet, self.header)
+    }
+
+    /// Whether there is a grid to export.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
+
     fn export_copy(&mut self, cx: &mut Context<Self>) {
+        if self.export.format == Format::Pdf {
+            return self.write_pdf(None, cx);
+        }
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
@@ -944,93 +1093,147 @@ impl SheetView {
         let header = self.header;
         let generation = self.shell.watch.generation();
         let stamp = self.loaded_stamp;
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.shell.load.exporting = Some(cancel.clone());
-        self.save_status = Some("Exporting values…".into());
-        let work = cx.background_executor().spawn(async move {
-            let mut written = Vec::new();
-            let workbook = options.scope == Scope::Workbook;
-            let indices = if workbook {
-                0..loaded.sheet_names.len() as u32
-            } else {
-                active..active + 1
-            };
-            for index in indices {
-                let write = || -> anyhow::Result<PathBuf> {
-                    let sheet = if index == active {
-                        loaded.clone()
-                    } else {
-                        crate::file_watch::check_save_conflict(&path, stamp)
-                            .map_err(anyhow::Error::msg)?;
-                        let (actual, s) = load_workbook_sheet(&path, index)
-                            .result
-                            .map_err(|err| anyhow::Error::msg(err.reason()))?;
-                        anyhow::ensure!(
-                            actual == index && s.sheet_names == loaded.sheet_names,
-                            "Workbook changed"
-                        );
-                        crate::file_watch::check_save_conflict(&path, stamp)
-                            .map_err(anyhow::Error::msg)?;
-                        s
-                    };
-                    let source;
-                    let (indices, cols) = match options.scope {
-                        Scope::Visible | Scope::Selection => (&order[rows.clone()], cols.clone()),
-                        _ => {
-                            source = (0..sheet.rows as usize).collect::<Vec<_>>();
-                            (&source[..], 0..sheet.cols as usize)
-                        }
-                    };
-                    anyhow::ensure!(
-                        !indices.is_empty() && !cols.is_empty(),
-                        "Empty sheet or range"
-                    );
-                    let data = ExportData {
-                        sheet: &sheet,
-                        edits: &edits,
-                        index,
-                        rows: indices,
-                        cols,
-                        header,
-                    };
-                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-                    let bytes = data.encode(options, false)?;
-                    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
-                    publish_export(&path, index, options.format, &bytes)
+        let revision_slot: Arc<std::sync::Mutex<Option<u64>>> = Default::default();
+        let revision_writer = revision_slot.clone();
+        let status_slot: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        let status_writer = status_slot.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            "Export spreadsheet copy",
+            vec![path],
+            move |ctx, src| {
+                let mut written = Vec::new();
+                let workbook = options.scope == Scope::Workbook;
+                let count = if workbook {
+                    loaded.sheet_names.len() as u32
+                } else {
+                    1
                 };
-                match write() {
-                    Ok(p) => written.push(p),
-                    Err(e) => {
-                        return (
-                            None,
-                            format!(
+                let indices = if workbook {
+                    0..count
+                } else {
+                    active..active + 1
+                };
+                for (step, index) in indices.enumerate() {
+                    if ctx.is_cancelled() {
+                        return Err("Cancelled".into());
+                    }
+                    ctx.step(format!("Sheet {}", index + 1));
+                    ctx.fraction(step as f32 / count.max(1) as f32);
+                    let write = || -> anyhow::Result<PathBuf> {
+                        let sheet = if index == active {
+                            loaded.clone()
+                        } else {
+                            crate::file_watch::check_save_conflict(src, stamp)
+                                .map_err(anyhow::Error::msg)?;
+                            let (actual, s) = load_workbook_sheet(src, index)
+                                .result
+                                .map_err(|err| anyhow::Error::msg(err.reason()))?;
+                            anyhow::ensure!(
+                                actual == index && s.sheet_names == loaded.sheet_names,
+                                "Workbook changed"
+                            );
+                            crate::file_watch::check_save_conflict(src, stamp)
+                                .map_err(anyhow::Error::msg)?;
+                            s
+                        };
+                        let source_rows;
+                        let (indices, cols) = match options.scope {
+                            Scope::Visible | Scope::Selection => {
+                                (&order[rows.clone()], cols.clone())
+                            }
+                            _ => {
+                                source_rows = (0..sheet.rows as usize).collect::<Vec<_>>();
+                                (&source_rows[..], 0..sheet.cols as usize)
+                            }
+                        };
+                        anyhow::ensure!(
+                            !indices.is_empty() && !cols.is_empty(),
+                            "Empty sheet or range"
+                        );
+                        let data = ExportData {
+                            sheet: &sheet,
+                            edits: &edits,
+                            index,
+                            rows: indices,
+                            cols,
+                            header,
+                        };
+                        anyhow::ensure!(!ctx.is_cancelled(), "Cancelled");
+                        let bytes = data.encode(options, false)?;
+                        anyhow::ensure!(!ctx.is_cancelled(), "Cancelled");
+                        let out = publish_export(src, index, options.format, &bytes)?;
+                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                            source: src.to_path_buf(),
+                            output: out.clone(),
+                            bytes: bytes.len() as u64,
+                        });
+                        Ok(out)
+                    };
+                    match write() {
+                        Ok(p) => written.push(p),
+                        Err(e) => {
+                            let msg = format!(
                                 "Export stopped at sheet {} · {} written · {e}",
                                 index + 1,
                                 written.len()
-                            ),
-                        );
+                            );
+                            *status_writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(msg.clone());
+                            return Err(msg);
+                        }
                     }
                 }
-            }
-            let complete =
-                matches!(options.scope, Scope::Sheet | Scope::Workbook).then_some(edits.revision());
-            (
-                complete,
-                format!(
+                let complete = matches!(options.scope, Scope::Sheet | Scope::Workbook)
+                    .then_some(edits.revision());
+                let msg = format!(
                     "Exported {} file(s) · revision {} · {}",
                     written.len(),
                     edits.revision(),
                     written[0].display()
-                ),
-            )
-        });
+                );
+                *revision_writer.lock().unwrap_or_else(|e| e.into_inner()) = complete;
+                *status_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                ctx.completion_message(msg);
+                Ok(())
+            },
+        );
+        let (job_id, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        self.shell.load.exporting = Some(job_id);
+        self.save_status = Some("Exporting values…".into());
         cx.spawn(async move |weak, cx| {
-            let (revision, msg) = work.await;
+            let Ok(outcome) = rx.await else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 this.shell.load.exporting = None;
                 if this.shell.watch.fresh(generation) {
-                    this.exported_revision = revision;
-                    this.save_status = Some(msg);
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            this.exported_revision = revision_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            this.save_status = status_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .or(outcome.message);
+                        }
+                        omni_core::jobs::JobState::Cancelled => {
+                            this.save_status = Some("Export cancelled".into());
+                        }
+                        _ => {
+                            this.exported_revision = None;
+                            this.save_status = status_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .or(outcome.first_error);
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1433,6 +1636,11 @@ impl SheetView {
     /// The spreadsheet viewer's own command surface, matched exhaustively
     /// over its sub-enum — no wildcard fallthrough over foreign viewer
     /// verbs.
+    #[cfg(test)]
+    pub(crate) fn export_panel_open(&self) -> bool {
+        self.panel == Panel::Export
+    }
+
     pub fn apply_sheet_command(
         &mut self,
         cmd: crate::viewer_commands::SheetCommand,
@@ -1441,6 +1649,10 @@ impl SheetView {
     ) {
         use crate::viewer_commands::SheetCommand;
         match cmd {
+            SheetCommand::ExportCopy => {
+                self.panel = Panel::Export;
+                cx.notify();
+            }
             SheetCommand::CopySelection => self.copy_selection(cx),
             SheetCommand::MoveSelection(dr, dc) => {
                 let head = self
@@ -1468,7 +1680,12 @@ impl SheetView {
                 cx.notify();
             }
             SheetCommand::ClearSelection => {
-                if self.selection.take().is_some() {
+                // Escape with an open session cancels it (#419): after
+                // Focus Grid the grid holds focus, and Escape cancels from
+                // either surface. No session: clear the selection as before.
+                if self.cell_edit.is_some() {
+                    self.cancel_cell_edit(window, cx);
+                } else if self.selection.take().is_some() {
                     cx.notify();
                 }
             }
@@ -1510,6 +1727,8 @@ impl SheetView {
                 self.commit_cell_edit(Some(omni_core::sheet_edit::CommitMove::Right), window, cx)
             }
             SheetCommand::CancelCellEdit => self.cancel_cell_edit(window, cx),
+            SheetCommand::FocusFormulaBar => self.focus_formula_bar(window, cx),
+            SheetCommand::FocusGrid => self.focus_grid(window, cx),
             SheetCommand::InsertRow => self.structural_from_selection(true, true, window, cx),
             SheetCommand::DeleteRow => self.structural_from_selection(true, false, window, cx),
             SheetCommand::InsertColumn => self.structural_from_selection(false, true, window, cx),
@@ -1632,8 +1851,7 @@ impl SheetView {
         self.edit_input =
             cx.new(|cx| gpui_component::input::InputState::new(window, cx).default_value(value));
         self.edit_input.update(cx, |input, cx| {
-            // Seeded edits append after the keystroke: park the cursor at
-            // the end of the seeded text (this also focuses the input).
+            // Focus without selecting the preserved text or the typed seed.
             input.set_cursor_position(
                 gpui_component::input::Position::new(0, u32::MAX),
                 window,
@@ -1731,6 +1949,17 @@ impl SheetView {
         // the input here is the final word at commit time.
         session.set_draft(self.edit_input.read(cx).value().to_string());
         let (_, r, c) = session.target();
+        // An untouched raw seed (#419): Enter on a session opened on a
+        // formula cell must not overwrite the cached result with the
+        // literal formula text, so the commit is a cancel-equivalent.
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|sheet| session.unchanged_raw_commit(&sheet.grid[r][c].text))
+        {
+            self.discard_cell_edit(session, window, cx);
+            return;
+        }
         let (_, _, _, value) = session.commit();
         self.close_editor();
         self.paste.clear();
@@ -1776,9 +2005,80 @@ impl SheetView {
         let Some(session) = self.cell_edit.take() else {
             return;
         };
+        self.discard_cell_edit(session, window, cx);
+    }
+
+    /// The write-less exit shared by Escape and the untouched raw-seed
+    /// Enter (#419): no write, no dirty flag, no undo entry, cell
+    /// unchanged; the grid takes focus back.
+    fn discard_cell_edit(
+        &mut self,
+        session: omni_core::sheet_edit::CellEditSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let _ = session.cancel();
         self.close_editor();
         self.paste.clear();
+        window.focus(&self.shell.focus);
+        cx.notify();
+    }
+
+    /// The raw formula-bar seed (#419): the formula text when the cell has
+    /// one, else the effective value including unsaved edits.
+    fn raw_value(&self, sheet: &LoadedSheet, r: usize, c: usize) -> String {
+        sheet
+            .formula(r, c)
+            .map(str::to_owned)
+            .unwrap_or_else(|| sheet.value(&self.edits, self.sheet, r, c).to_owned())
+    }
+
+    /// Move the shared session into the formula-bar slot (#419). An open
+    /// session re-hosts — the same per-target input entity moves with it,
+    /// so the draft and its per-cell text undo never restart; without one,
+    /// the bar opens a preserved session on the active cell seeded with the
+    /// raw value (formula text when present). Enter commits with the same
+    /// move-down semantics as an in-cell commit.
+    fn focus_formula_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        let Some(sheet) = self.loaded.clone() else {
+            return;
+        };
+        let Some((r, c)) = self.selected_source() else {
+            return;
+        };
+        let fresh = match &mut self.cell_edit {
+            Some(session) => {
+                session.rehost(omni_core::sheet_edit::EditHost::FormulaBar);
+                false
+            }
+            None => true,
+        };
+        if fresh {
+            let current = self.raw_value(&sheet, r, c);
+            let mut session = omni_core::sheet_edit::CellEditSession::preserved_raw(
+                self.sheet as usize,
+                r,
+                c,
+                &current,
+            );
+            session.rehost(omni_core::sheet_edit::EditHost::FormulaBar);
+            self.open_editor(session, window, cx);
+        }
+        self.edit_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Back to the grid (#419). An open session re-hosts into the cell
+    /// overlay with the draft intact — commit and cancel semantics are
+    /// unchanged — and the grid takes focus so its bindings resume.
+    fn focus_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.cell_edit {
+            session.rehost(omni_core::sheet_edit::EditHost::Cell);
+        }
         window.focus(&self.shell.focus);
         cx.notify();
     }
@@ -2162,32 +2462,6 @@ fn save_temp_sibling(path: &Path) -> PathBuf {
     ))
 }
 
-fn write_sibling(path: &Path, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    use std::io::Write;
-    for _ in 0..100 {
-        let tmp = save_temp_sibling(path);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&tmp) {
-            Ok(mut out) => {
-                if let Err(err) = out.write_all(bytes).and_then(|_| out.sync_all()) {
-                    let _ = fs::remove_file(tmp);
-                    return Err(err.into());
-                }
-                return Ok(tmp);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    anyhow::bail!("No available temporary file")
-}
-
 impl SheetView {
     fn first_cell(&self) -> Option<CellRef> {
         let sheet = self.loaded.as_ref()?;
@@ -2328,19 +2602,48 @@ impl SheetView {
 
     fn on_list_visible_window(
         &mut self,
-        _visible_range: Range<usize>,
+        visible_range: Range<usize>,
         bounds: Bounds<Pixels>,
         scroll_offset: Point<Pixels>,
         _item_height: Pixels,
         _item_count: usize,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let x_moved = (px_f64(self.scroll_offset.x) - px_f64(scroll_offset.x)).abs() > 0.5;
         // The list reports its bounds shifted by the scroll offset; keep the
         // on-screen viewport so hit-testing counts the scroll only once.
         self.viewport_bounds = Bounds::new(bounds.origin - scroll_offset, bounds.size);
         self.scroll_offset = scroll_offset;
+        if let Some((row, col)) = self.edit_target
+            // A formula-bar-hosted session (#419) outlives its cell
+            // leaving the viewport: only the in-cell overlay commits when
+            // virtualization unmounts it.
+            && self
+                .cell_edit
+                .as_ref()
+                .is_none_or(|s| s.host() == omni_core::sheet_edit::EditHost::Cell)
+        {
+            let x = self.screen_x(col);
+            let left =
+                GUTTER_WIDTH * self.zoom_scale() + if col == 0 { 0. } else { self.pinned_w() };
+            if !self
+                .order
+                .get(visible_range)
+                .is_some_and(|rows| rows.contains(&row))
+                || x + self.col_w(col) <= left
+                || x >= px_f64(bounds.size.width)
+            {
+                // Virtualization unmounts the editor. Finish after layout,
+                // and only for the input that just left the viewport.
+                let input = self.edit_input.entity_id();
+                cx.defer_in(window, move |this, window, cx| {
+                    if this.edit_input.entity_id() == input {
+                        this.commit_cell_edit(None, window, cx);
+                    }
+                });
+            }
+        }
         // Rows re-render from the fresh offset on every list layout; the sticky
         // header lives outside the list and needs one follow-up frame.
         if x_moved {
@@ -2547,7 +2850,27 @@ impl SheetView {
         } else {
             self.selection = Some((cell, cell));
         }
-        self.drag_last = Some(cell);
+        if self.editing
+            && event.click_count == 2
+            && !event.modifiers.shift
+            && let Some((r, c)) = self.selected_source()
+            && let Some(sheet) = &self.loaded
+        {
+            let current = sheet.value(&self.edits, self.sheet, r, c);
+            let session = omni_core::sheet_edit::CellEditSession::preserved(
+                self.sheet as usize,
+                r,
+                c,
+                current,
+            );
+            self.drag_last = None;
+            // Suppress the surface's automatic mouse-down focus transfer
+            // so the input keeps the focus assigned by open_editor.
+            window.prevent_default();
+            self.open_editor(session, window, cx);
+        } else {
+            self.drag_last = Some(cell);
+        }
         cx.notify();
     }
 
@@ -2597,6 +2920,129 @@ impl SheetView {
             rel(anchor.1.min(head.1), sheet.start.1),
             rel(anchor.1.max(head.1), sheet.start.1),
         ))
+    }
+
+    /// The shared session input's host wrapper (#419): the same key
+    /// context and Run interception in both the cell overlay and the
+    /// formula-bar slot, so Enter/Tab commit-and-move and Escape cancels
+    /// from either surface.
+    fn editor_host(&self, id: &'static str, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        div()
+            .id(id)
+            .debug_selector(|| id.to_owned())
+            .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
+            // A caret click must never bubble into commit-then-select.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_action(
+                cx.listener(|this, action: &crate::commands::Run, window, cx| {
+                    if let Command::Viewer(ViewerCommand::Sheet(
+                        cmd @ (SheetCommand::CommitCellEditDown
+                        | SheetCommand::CommitCellEditRight
+                        | SheetCommand::CancelCellEdit),
+                    )) = action.command
+                    {
+                        this.apply_sheet_command(cmd, window, cx);
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
+    }
+
+    fn cell_editor(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        self.editor_host("sheet-cell-editor", cx).size_full().child(
+            gpui_component::input::Input::new(&self.edit_input)
+                .appearance(false)
+                .h_full()
+                .py_0()
+                .px_1()
+                .text_size(px(13. * self.zoom_scale() as f32)),
+        )
+    }
+
+    /// The formula-bar slot (#419), the session's second host. When the
+    /// session hosts here it carries the live shared input; otherwise the
+    /// slot mirrors the draft (in-cell host) or the raw value of the active
+    /// cell (no session), and a click moves the session here without
+    /// losing the draft.
+    fn formula_bar(
+        &self,
+        r: usize,
+        c: usize,
+        sheet: &LoadedSheet,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let hosting = self
+            .cell_edit
+            .as_ref()
+            .is_some_and(|s| s.host() == omni_core::sheet_edit::EditHost::FormulaBar);
+        let slot: gpui::AnyElement = if hosting {
+            self.editor_host("sheet-formula-input", cx)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(
+                    gpui_component::input::Input::new(&self.edit_input)
+                        .appearance(false)
+                        .h_full(),
+                )
+                .into_any_element()
+        } else {
+            // Mirror, not a second editor: the draft or raw value renders
+            // as plain text so the two surfaces can never diverge.
+            let text = match self.cell_edit.as_ref() {
+                Some(session) => session.draft().to_owned(),
+                None => self.raw_value(sheet, r, c),
+            };
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .child(text)
+                .into_any_element()
+        };
+        div()
+            .id("sheet-formula-bar")
+            .debug_selector(|| "sheet-formula-bar".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_shrink_0()
+            .min_w_0()
+            .px_1()
+            .py_1()
+            .h(px(28.))
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(px(12.))
+            .overflow_x_scroll()
+            .whitespace_nowrap()
+            // Click-to-focus (#419): the session moves here without losing
+            // the draft, and the input keeps the focus — the surface's
+            // automatic mouse-down focus transfer must not take it back
+            // (the #418 double-click suppresses it for the same reason).
+            // The mounted input swallows its own caret clicks.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    this.focus_formula_bar(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(address((
+                        sheet.start.0 + r as u32,
+                        sheet.start.1 + c as u32,
+                    ))),
+            )
+            .child(slot)
     }
 
     fn render_sheet_row(&self, rel_row: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2649,7 +3095,26 @@ impl SheetView {
             } else if hit {
                 cell_el = cell_el.bg(tint);
             }
-            if !value.is_empty() {
+            // Host the single focused input in the source cell's normal
+            // paint layer so zoom, resizing and pinned columns apply to it
+            // — but only while the session hosts in-cell (#419); a
+            // formula-bar-hosted session mirrors its draft here instead.
+            let overlay = self.edit_target == Some((source_row, j));
+            if overlay
+                && self
+                    .cell_edit
+                    .as_ref()
+                    .is_none_or(|s| s.host() == omni_core::sheet_edit::EditHost::Cell)
+            {
+                cell_el = cell_el
+                    .p_0()
+                    .bg(cx.theme().background)
+                    .child(self.cell_editor(cx));
+            } else if overlay {
+                if let Some(session) = &self.cell_edit {
+                    cell_el = cell_el.child(session.draft().to_owned());
+                }
+            } else if !value.is_empty() {
                 cell_el = cell_el.child(value.to_owned());
             }
             // The selection outline paints with its own layer: scrolled
@@ -3029,6 +3494,8 @@ enum SheetAction {
     Keys,
     Types,
     Export,
+    Orientation,
+    Fit,
 }
 
 fn visible_text(text: &str) -> String {
@@ -3270,15 +3737,26 @@ impl SheetView {
                     Format::Jsonl => Format::Markdown,
                     Format::Markdown => Format::Html,
                     Format::Html => Format::Xlsx,
-                    Format::Xlsx => Format::Csv,
+                    Format::Xlsx => Format::Ods,
+                    Format::Ods => Format::Pdf,
+                    Format::Pdf => Format::Csv,
                 }
             }
             A::Nulls => self.export.nulls = !self.export.nulls,
             A::Keys => self.export.letters = !self.export.letters,
             A::Types => self.export.all_text = !self.export.all_text,
+            A::Orientation => {
+                self.export.orientation = match self.export.orientation {
+                    Orientation::Auto => Orientation::Portrait,
+                    Orientation::Portrait => Orientation::Landscape,
+                    Orientation::Landscape => Orientation::Auto,
+                }
+            }
+            A::Fit => self.export.split_columns = !self.export.split_columns,
             A::Export => {
-                if let Some(cancel) = &self.shell.load.exporting {
-                    cancel.store(true, Ordering::Relaxed);
+                if let Some(job_id) = self.shell.load.exporting {
+                    crate::jobs::JobManager::global(cx)
+                        .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
                 } else {
                     self.export_copy(cx);
                 }
@@ -3291,6 +3769,14 @@ impl SheetView {
         use SheetAction as A;
         let Some(sheet) = self.loaded.as_ref() else {
             return div().children(self.save_status.clone()).into_any_element();
+        };
+        // Built before the `button` helper captures `cx` (#419).
+        let formula_bar = if self.editing {
+            self.edit_target
+                .or_else(|| self.selected_source())
+                .map(|(r, c)| self.formula_bar(r, c, sheet, cx).into_any_element())
+        } else {
+            None
         };
         let button = |id: &'static str, label: String, action: A| {
             Button::new(id)
@@ -3403,71 +3889,26 @@ impl SheetView {
             }
             surface = surface.child(chips);
         }
-        if self.editing && self.edit_target.is_none() {
-            surface = surface.child(
-                bar("sheet-no-selection")
-                    .child("No visible cells")
-                    .child(button("sheet-undo", "Undo".into(), A::Undo))
-                    .child(button("sheet-redo", "Redo".into(), A::Redo)),
-            );
-        }
-        if let Some((r, c)) = self.edit_target {
-            let at = address((sheet.start.0 + r as u32, sheet.start.1 + c as u32));
-            // The cell-edit input's wrapper carries the SheetCellEdit key
-            // context: the registry's Enter/Tab/Escape rows (#417) are bound
-            // to `Input && SheetCellEdit`, which the keymap resolves ahead
-            // of the input's own newline/indent/clear actions. The wrapper's
-            // Run listener commits and stops propagation so the input never
-            // mutates the draft first.
+        if self.editing {
+            // Keep the controls the same height when the input moves into
+            // the grid. Otherwise the target jumps under the pointer.
+            let at = self
+                .edit_target
+                .or_else(|| self.selected_source())
+                .map(|(r, c)| address((sheet.start.0 + r as u32, sheet.start.1 + c as u32)))
+                .unwrap_or_else(|| "No visible cells".into());
             surface = surface.child(
                 bar("sheet-edit")
-                    .key_context(crate::command_registry::KEY_CTX_SHEET_EDIT_PRIMARY)
-                    .on_action(
-                        cx.listener(|this, action: &crate::commands::Run, window, cx| {
-                            let crate::commands::Command::Viewer(
-                                crate::viewer_commands::ViewerCommand::Sheet(sheet_cmd),
-                            ) = action.command
-                            else {
-                                return;
-                            };
-                            use crate::viewer_commands::SheetCommand;
-                            match sheet_cmd {
-                                SheetCommand::CommitCellEditDown => {
-                                    this.commit_cell_edit(
-                                        Some(omni_core::sheet_edit::CommitMove::Down),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }
-                                SheetCommand::CommitCellEditRight => {
-                                    this.commit_cell_edit(
-                                        Some(omni_core::sheet_edit::CommitMove::Right),
-                                        window,
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                }
-                                SheetCommand::CancelCellEdit => {
-                                    this.cancel_cell_edit(window, cx);
-                                    cx.stop_propagation();
-                                }
-                                _ => {}
-                            }
-                        }),
-                    )
                     .child(at)
-                    .child(
-                        div()
-                            .w(px(230.))
-                            .h(px(42.))
-                            .flex_shrink_0()
-                            .child(gpui_component::input::Input::new(&self.edit_input).small()),
-                    )
                     .child(button("sheet-undo", "Undo".into(), A::Undo))
                     .child(button("sheet-redo", "Redo".into(), A::Redo))
                     .child(button("sheet-paste", "Paste TSV…".into(), A::Paste)),
             );
+            // The formula bar (#419): cell reference plus the shared
+            // session's second host, whenever the sheet has a target cell.
+            if let Some(bar) = formula_bar {
+                surface = surface.child(bar);
+            }
             if !self.paste.is_empty() {
                 surface = surface.child(
                     bar("sheet-paste-confirm")
@@ -3688,7 +4129,7 @@ impl SheetView {
                             A::Keys,
                         ));
                 }
-                if e.format == Format::Xlsx {
+                if matches!(e.format, Format::Xlsx | Format::Ods) {
                     options = options.child(button(
                         "sheet-types",
                         if e.all_text {
@@ -3699,6 +4140,29 @@ impl SheetView {
                         .into(),
                         A::Types,
                     ));
+                }
+                if e.format == Format::Pdf {
+                    options = options
+                        .child(button(
+                            "sheet-pdf-orientation",
+                            match e.orientation {
+                                Orientation::Auto => "Auto orientation",
+                                Orientation::Portrait => "Portrait",
+                                Orientation::Landscape => "Landscape",
+                            }
+                            .into(),
+                            A::Orientation,
+                        ))
+                        .child(button(
+                            "sheet-pdf-fit",
+                            if e.split_columns {
+                                "Continue columns on more pages"
+                            } else {
+                                "Fit all columns on one page"
+                            }
+                            .into(),
+                            A::Fit,
+                        ));
                 }
                 surface = surface.child(options);
                 if let Some((rows, cols)) = self.export_bounds() {
@@ -3788,6 +4252,12 @@ impl SheetView {
         self.selected_source()
     }
 
+    /// The raw selection head, so tests can observe a cleared selection
+    /// (`selected_source` falls back to the first cell when it is `None`).
+    pub(crate) fn selection_head_for_test(&self) -> Option<CellRef> {
+        self.selection.map(|(_, head)| head)
+    }
+
     pub(crate) fn cell_value_for_test(&self, r: usize, c: usize) -> String {
         let sheet = self.loaded.as_ref().expect("sheet loaded");
         sheet.value(&self.edits, self.sheet, r, c).to_owned()
@@ -3800,6 +4270,24 @@ impl SheetView {
     ) -> Option<((usize, usize, usize), String)> {
         let target = self.cell_edit.as_ref()?.target();
         Some((target, self.edit_input.read(cx).value().to_string()))
+    }
+
+    /// Which surface hosts the open session, for the #419 swap tests.
+    pub(crate) fn cell_edit_host_for_test(&self) -> Option<omni_core::sheet_edit::EditHost> {
+        self.cell_edit.as_ref().map(|session| session.host())
+    }
+
+    /// The current status-pill message, so the #421 save/close matrix can
+    /// observe what the viewer reports.
+    pub(crate) fn save_status_for_test(&self) -> Option<String> {
+        self.save_status.clone()
+    }
+
+    /// The pure refusal verdict for this sheet as it stands (the same
+    /// evaluation `save_edits` runs before any byte exists), so tests can
+    /// compare the dispatched message against the pure one.
+    pub(crate) fn refusal_reason_for_test(&self) -> Option<String> {
+        self.loaded.as_ref().and_then(|l| l.refusal(&self.path))
     }
 
     pub(crate) fn editor_focus_for_test(&self, cx: &App) -> gpui::FocusHandle {
@@ -4127,10 +4615,15 @@ impl Render for SheetView {
             "Edit Spreadsheet".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            matches!(
-                c,
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(_))
-            )
+            matches!(c, crate::commands::Command::Convert)
+                || (matches!(c, crate::commands::Command::EditMetadata)
+                    && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
+                || matches!(
+                    c,
+                    crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
+                        _
+                    ))
+                )
         })
         .label_for(
             crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(
@@ -4247,6 +4740,17 @@ mod tests {
         sheet.grid = grid_from(&[&["a", "b"], &["c", "d"], &["e", "f"]]);
         (sheet.rows, sheet.cols) = (3, 2);
         sheet.inventory.formulas.insert((5, 2), "=X".into());
+
+        // Hidden rows move with their cells.
+        let mut concealed = sheet.clone();
+        let first = concealed.start.0;
+        concealed.inventory.concealed = Some(hidden::Hidden {
+            rows: [first + 1].into(),
+            ..Default::default()
+        });
+        let moved = concealed.restructured(Op::InsertRows { at: 1, count: 2 });
+        let rows = moved.inventory.concealed.unwrap().rows;
+        assert_eq!(rows, [first + 3].into());
 
         let out = sheet.restructured(Op::InsertRows { at: 1, count: 2 });
         assert_eq!((out.rows, out.cols, out.used_cells), (5, 2, 6));
@@ -4696,6 +5200,43 @@ mod tests {
         assert!(formulas.contains("formulas"), "{formulas}");
     }
 
+    /// #421: the refusal priority order is pinned with all reasons present
+    /// at once. Every entry point evaluates one path, so the order is the
+    /// message: multi-sheet drop, then the .xls/.xlsm format rewrite, then
+    /// the legacy/binary/OpenDocument container replacement, then formula
+    /// loss, then the delimited destination check, then the styles/merges/
+    /// objects fallback.
+    #[::core::prelude::v1::test]
+    fn save_refusal_priority_order_holds_with_every_reason_present() {
+        // Multi-sheet drop outranks format rewrite, container replacement
+        // and formula loss together.
+        let all = save_refusal(2, Path::new("a.xlsm"), WorkbookContainer::Ods, true).unwrap();
+        assert!(all.contains("other 1 sheet"), "{all}");
+        // Format rewrite outranks container replacement and formula loss.
+        let ext = save_refusal(1, Path::new("a.xls"), WorkbookContainer::Xlsb, true).unwrap();
+        assert!(ext.contains(".xls") && !ext.contains("legacy"), "{ext}");
+        // Container replacement outranks formula loss (no extension to
+        // trigger the rewrite guard).
+        let container = save_refusal(1, Path::new("book"), WorkbookContainer::Ods, true).unwrap();
+        assert!(container.contains("OpenDocument"), "{container}");
+        let container = save_refusal(1, Path::new("book"), WorkbookContainer::Xls, true).unwrap();
+        assert!(container.contains("legacy .xls"), "{container}");
+        // Formula loss outranks the delimited destination check: a
+        // non-CSV/TSV destination carrying formulas reports the formulas.
+        let formulas_first =
+            save_refusal(1, Path::new("a.txt"), WorkbookContainer::Delimited, true).unwrap();
+        assert!(formulas_first.contains("formulas"), "{formulas_first}");
+        // The destination check is what a delimited save hits without a
+        // formula conflict.
+        let delimited =
+            save_refusal(1, Path::new("a.txt"), WorkbookContainer::Delimited, false).unwrap();
+        assert!(delimited.contains("CSV or TSV"), "{delimited}");
+        // And the styles/merges/objects fallback is what remains for an
+        // editable xlsx container.
+        let styles = save_refusal(1, Path::new("a.xlsx"), WorkbookContainer::Xlsx, false).unwrap();
+        assert!(styles.contains("styles, merges or objects"), "{styles}");
+    }
+
     #[::core::prelude::v1::test]
     fn save_refuses_multi_sheet_and_leaves_the_file_byte_identical() {
         let dir =
@@ -4914,6 +5455,43 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"external");
         assert!(edits.is_dirty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[::core::prelude::v1::test]
+    fn an_ods_workbook_opens_read_only_and_its_ods_export_reopens() {
+        use omni_core::ods_write::{Cell, Sheet, write};
+        let dir = std::env::temp_dir().join(format!("omni-ods-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.ods");
+        let bytes = write(&[Sheet {
+            name: "Data".into(),
+            rows: vec![vec![Cell::Text("007".into()), Cell::Number(2.0)]],
+        }])
+        .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let (_, sheet) = load_workbook_sheet(&path, 0).result.ok().unwrap();
+        let edits = SheetEdits::new();
+        let data = ExportData {
+            sheet: &sheet,
+            edits: &edits,
+            index: 0,
+            rows: &[0],
+            cols: 0..2,
+            header: false,
+        };
+        assert_eq!(data.value(0, 0), "007");
+        let refusal = sheet.refusal(&path).unwrap();
+        assert!(refusal.contains("OpenDocument"), "{refusal}");
+        let options = Export {
+            format: Format::Ods,
+            ..Export::default()
+        };
+        let bytes = data.encode(options, false).unwrap();
+        let out = publish_export(&path, 0, Format::Ods, &bytes).unwrap();
+        let (_, again) = load_workbook_sheet(&out, 0).result.ok().unwrap();
+        assert_eq!(again.sheet_names, ["Data"]);
+        assert_eq!(again.grid[0][1].text, "2");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[::core::prelude::v1::test]

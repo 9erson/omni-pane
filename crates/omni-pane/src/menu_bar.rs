@@ -53,6 +53,21 @@ pub(crate) enum MenuEntry {
     /// Dynamic `Open Recent` submenu (#508), expanded from the cached
     /// recents rows. No rows leave the OS to gray it out.
     OpenRecentMenu,
+    /// Dynamic `Export` submenu (#657): the active tab's marked export rows.
+    /// Omitted entirely when there are none; see [`present`].
+    ExportMenu,
+}
+
+/// The entries to install: without exports the Export slot is dropped and the
+/// separators that surrounded it collapse to one.
+pub(crate) fn present(entries: &[MenuEntry], has_exports: bool) -> Vec<MenuEntry> {
+    let mut kept: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| has_exports || *entry != MenuEntry::ExportMenu)
+        .collect();
+    kept.dedup_by(|a, b| *a == MenuEntry::Separator && *b == MenuEntry::Separator);
+    kept
 }
 
 /// One top-level menu of the bar.
@@ -99,6 +114,26 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
         items: &[
             cmd("New Tab", Command::NewTab),
             cmd("New Window", Command::NewWindow),
+            // #460: create an untitled, unsaved tab from clipboard image or
+            // PDF data; hidden live when the clipboard holds no media.
+            cmd("New from Clipboard", Command::NewFromClipboard),
+            // #461: captures and scanner / device imports land in the same
+            // staged, saveable-tab lifecycle as New from Clipboard.
+            cmd(
+                "Take Screenshot from Selection",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Selection),
+            ),
+            cmd(
+                "Take Screenshot from Window",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::Window),
+            ),
+            cmd(
+                "Take Screenshot from Entire Screen",
+                Command::TakeScreenshot(omni_core::device_import::CaptureTarget::EntireScreen),
+            ),
+            cmd("Import from Scanner…", Command::ImportFromScanner),
+            cmd("Import from iPhone or iPad…", Command::ImportFromDevice),
+            cmd("Import from Camera…", Command::ImportFromCamera),
             SEP,
             cmd("Open File…", Command::OpenFile),
             cmd("Open Folder…", Command::OpenFolder),
@@ -107,9 +142,18 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Save", Command::Save),
             cmd("Save As…", Command::SaveAs),
             SEP,
+            // #657: every marked export the active tab offers.
+            MenuEntry::ExportMenu,
+            SEP,
+            // #459: the unified Print — native macOS printing for Image,
+            // PDF and Browser tabs.
+            cmd("Print…", Command::Print),
+            SEP,
             MenuEntry::OpenWithMenu,
             cmd("Show in Finder", Command::ShowInFinder),
             cmd("Open in Default Browser", Command::OpenInDefaultBrowser),
+            // #464: the native Share Sheet over the resolved file targets.
+            cmd("Share…", Command::Share),
             SEP,
             cmd("Close Tab", Command::Close),
             cmd("Reopen Closed Tab", Command::ReopenClosedTab),
@@ -127,6 +171,10 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             edit("Select All", Command::SelectAll, OsEdit::SelectAll),
             SEP,
             cmd("Find & Replace Across Roots…", Command::FindAcrossRoots),
+            // #464: local speech, in the standard macOS Edit > Speech spot.
+            SEP,
+            cmd("Start Speaking", Command::Speak),
+            cmd("Stop Speaking", Command::StopSpeaking),
         ],
     },
     MenuBarMenu {
@@ -139,6 +187,27 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Toggle Inspector", Command::Inspector),
             SEP,
             cmd("Zen Mode", Command::Zen),
+            SEP,
+            cmd(
+                "Start Slideshow",
+                Command::Slideshow(crate::slideshow::SlideshowCommand::Start),
+            ),
+            cmd(
+                "Zoom All In",
+                Command::ZoomAll(crate::slideshow::ZoomAll::In),
+            ),
+            cmd(
+                "Zoom All Out",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Out),
+            ),
+            cmd(
+                "Zoom All to Fit",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Fit),
+            ),
+            cmd(
+                "Actual Size on All",
+                Command::ZoomAll(crate::slideshow::ZoomAll::Actual),
+            ),
             SEP,
             cmd("Split Right", Command::SplitRight),
             cmd("Split Down", Command::SplitDown),
@@ -170,15 +239,18 @@ pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
 }
 
 /// Iterate actionable items (including through submenus) in display order.
-/// The dynamic [`MenuEntry::OpenWithMenu`] slot is skipped: its contents are
-/// discovered applications, not declared `Command` leaves.
+/// The dynamic [`MenuEntry::OpenWithMenu`] and [`MenuEntry::ExportMenu`]
+/// slots are skipped: their contents are resolved at install time, not
+/// declared `Command` leaves.
 #[allow(dead_code)]
 pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
     entries.iter().flat_map(|entry| match entry {
         MenuEntry::Submenu { items: sub, .. } => {
             Box::new(items(sub)) as Box<dyn Iterator<Item = _>>
         }
-        MenuEntry::OpenWithMenu => Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>,
+        MenuEntry::OpenWithMenu | MenuEntry::ExportMenu => {
+            Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
+        }
         _ => Box::new(std::iter::once(entry)),
     })
 }
@@ -238,25 +310,56 @@ mod tests {
             vec![
                 "New Tab",
                 "New Window",
+                "New from Clipboard",
+                "Take Screenshot from Selection",
+                "Take Screenshot from Window",
+                "Take Screenshot from Entire Screen",
+                "Import from Scanner…",
+                "Import from iPhone or iPad…",
+                "Import from Camera…",
                 "Open File…",
                 "Open Folder…",
                 "Save",
                 "Save As…",
+                "Print…",
                 "Show in Finder",
                 "Open in Default Browser",
+                "Share…",
                 "Close Tab",
                 "Reopen Closed Tab",
             ]
         );
         assert!(file.items.contains(&MenuEntry::OpenWithMenu));
-        // Separators group the flat entries, including the Open With /
-        // Show in Finder section.
+        // Separators group the flat entries, including the Print and
+        // Open With / Show in Finder sections (#459); New from Clipboard
+        // joins the creation group at the top (#460) without a new one.
         assert_eq!(
             file.items
                 .iter()
                 .filter(|e| matches!(e, MenuEntry::Separator))
                 .count(),
-            4
+            6
+        );
+    }
+
+    #[test]
+    fn export_slot_is_omitted_with_its_extra_separator_when_empty() {
+        let file = menus().iter().find(|m| m.label == "File").expect("File");
+        let shown = present(file.items, true);
+        assert_eq!(shown, file.items);
+        let slot = shown
+            .iter()
+            .position(|e| *e == MenuEntry::ExportMenu)
+            .expect("Export slot");
+        assert_eq!(shown[slot - 1], MenuEntry::Separator);
+        assert_eq!(shown[slot + 1], MenuEntry::Separator);
+        let hidden = present(file.items, false);
+        assert!(!hidden.contains(&MenuEntry::ExportMenu));
+        assert_eq!(hidden.len(), file.items.len() - 2);
+        assert!(
+            !hidden
+                .windows(2)
+                .any(|pair| pair == [MenuEntry::Separator, MenuEntry::Separator])
         );
     }
 
@@ -317,7 +420,15 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(file.items[show + 2], MenuEntry::Separator));
+        // #464: Share… joins the Show in Finder group before the closer.
+        assert!(matches!(
+            file.items[show + 2],
+            MenuEntry::Item {
+                command: Command::Share,
+                ..
+            }
+        ));
+        assert!(matches!(file.items[show + 3], MenuEntry::Separator));
     }
 
     #[test]
@@ -355,12 +466,20 @@ mod tests {
         for (label, command, os) in expected {
             assert_eq!(seen.next(), Some((label, command, Some(os))));
         }
-        // Everything else in the Edit menu: a separator then the cross-root
-        // search entry, last.
+        // Everything else in the Edit menu: a separator, the cross-root
+        // search entry, then the #464 speech rows in the standard
+        // Edit > Speech spot.
         assert!(matches!(
             edit_menu.items.last(),
             Some(MenuEntry::Item {
-                command: Command::FindAcrossRoots,
+                command: Command::StopSpeaking,
+                ..
+            })
+        ));
+        assert!(matches!(
+            edit_menu.items.get(edit_menu.items.len() - 2),
+            Some(MenuEntry::Item {
+                command: Command::Speak,
                 ..
             })
         ));

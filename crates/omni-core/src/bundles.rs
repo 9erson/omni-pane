@@ -64,7 +64,52 @@ fn normalize_locale_tag(raw: &str) -> String {
 /// `tag` covers `locale` when they are equal after normalization or when one
 /// is the bare language of the other (`en_us` matches `en` and vice versa).
 fn locale_matches(tag: &str, locale: &str) -> bool {
-    tag == locale || tag.split('_').next() == Some(locale) || locale.split('_').next() == Some(tag)
+    locale_rank(tag, locale).is_some()
+}
+
+/// Match quality of a folder tag against the requested locale, so an exact
+/// tag always wins over a broader match regardless of lexical sort order:
+/// `0` exact normalized tag (`en_gb` ↔ `en_GB`), `1` same language with one
+/// tag's subtags a prefix of the other's (`en` ↔ `en_US`, `zh_hans` ↔
+/// `zh_hans_cn`), `2` same bare language only (`zh_hans` ↔ `zh_cn`).
+/// `None` when the primary language subtag differs.
+fn locale_rank(tag: &str, locale: &str) -> Option<u8> {
+    if tag == locale {
+        return Some(0);
+    }
+    let lang = tag.split('_').next().unwrap_or_default();
+    if lang.is_empty() || lang != locale.split('_').next().unwrap_or_default() {
+        return None;
+    }
+    let (shorter, longer) = if tag.len() <= locale.len() {
+        (tag, locale)
+    } else {
+        (locale, tag)
+    };
+    let boundary = longer.as_bytes().get(shorter.len()) == Some(&b'_');
+    if longer.starts_with(shorter) && boundary {
+        Some(1)
+    } else {
+        Some(2)
+    }
+}
+
+/// The best PDF for `locale` among `with_pdf` (kept in sorted order):
+/// lowest [`locale_rank`], earliest position breaking ties — exact tags win
+/// over bare-language folders even when the latter sort first.
+fn best_localized<'a>(
+    with_pdf: &[(&'a PathBuf, PathBuf)],
+    locale: &str,
+    tag_of: impl Fn(&Path) -> String,
+) -> Option<PathBuf> {
+    with_pdf
+        .iter()
+        .enumerate()
+        .filter_map(|(position, (lproj, pdf))| {
+            locale_rank(&tag_of(lproj), locale).map(|rank| (rank, position, pdf))
+        })
+        .min_by_key(|(rank, position, _)| (*rank, *position))
+        .map(|(_, _, pdf)| pdf.clone())
 }
 
 /// Resolve the localized PDF to open for the LPDF bundle at `bundle`,
@@ -117,24 +162,12 @@ pub fn resolve_lpdf_pdf(bundle: &Path, locale: &str) -> Option<PathBuf> {
                 .unwrap_or_default(),
         )
     };
-    // Locale match, same language in another region or script, English,
-    // then first available — in that order.
-    let language = |tag: &str| tag.split('_').next().unwrap_or_default().to_owned();
-    let found = with_pdf
-        .iter()
-        .find(|(lproj, _)| locale_matches(&tag_of(lproj), locale))
-        .or_else(|| {
-            with_pdf
-                .iter()
-                .find(|(lproj, _)| language(&tag_of(lproj)) == language(locale))
-        })
-        .or_else(|| {
-            with_pdf
-                .iter()
-                .find(|(lproj, _)| locale_matches(&tag_of(lproj), "en"))
-        });
-    if let Some((_, pdf)) = found {
-        return Some(pdf.clone());
+    // Locale match (exact tag over region/script over bare language,
+    // regardless of lexical order), then English, then first available.
+    let found = best_localized(&with_pdf, locale, &tag_of)
+        .or_else(|| best_localized(&with_pdf, "en", &tag_of));
+    if let Some(pdf) = found {
+        return Some(pdf);
     }
     if let Some((_, pdf)) = with_pdf.first() {
         return Some(pdf.clone());
@@ -312,6 +345,54 @@ mod tests {
         ] {
             assert_eq!(resolve_lpdf_pdf(&bundle, locale), Some(res.join(expected)));
         }
+    }
+
+    #[test]
+    fn lpdf_exact_locale_tag_beats_lexically_earlier_broader_folders() {
+        let dir = tempdir().unwrap();
+        // en_GB.lproj sorts after en.lproj, yet the exact tag must win.
+        let en = make_bundle(
+            dir.path(),
+            "En.lpdf",
+            &[("en", &["Generic.pdf"]), ("en_GB", &["British.pdf"])],
+        );
+        let res = en.join("Contents/Resources");
+        assert_eq!(
+            resolve_lpdf_pdf(&en, "en_GB"),
+            Some(res.join("en_GB.lproj/British.pdf"))
+        );
+        // Same shape with a script subtag: zh_Hans beats the bare zh folder.
+        let zh = make_bundle(
+            dir.path(),
+            "Zh.lpdf",
+            &[("zh", &["Generic.pdf"]), ("zh_Hans", &["Simplified.pdf"])],
+        );
+        let res = zh.join("Contents/Resources");
+        assert_eq!(
+            resolve_lpdf_pdf(&zh, "zh_Hans"),
+            Some(res.join("zh_Hans.lproj/Simplified.pdf"))
+        );
+        // A locale matching only one folder exactly wins even when the other
+        // folders sort earlier and share the language.
+        let exact_only = make_bundle(
+            dir.path(),
+            "Exact.lpdf",
+            &[("zh", &["Bare.pdf"]), ("zh_Hant_TW", &["Taiwan.pdf"])],
+        );
+        let res = exact_only.join("Contents/Resources");
+        assert_eq!(
+            resolve_lpdf_pdf(&exact_only, "zh_Hant_TW"),
+            Some(res.join("zh_Hant_TW.lproj/Taiwan.pdf"))
+        );
+        // The reverse request still degrades gracefully: a bare-language
+        // locale matches an exact-tag-only folder by language, while a
+        // same-language different-region folder loses to the English
+        // fallback only when no better tier exists.
+        assert_eq!(
+            resolve_lpdf_pdf(&exact_only, "zh_CN"),
+            Some(res.join("zh.lproj/Bare.pdf")),
+            "bare-language tier covers zh_CN"
+        );
     }
 
     #[test]

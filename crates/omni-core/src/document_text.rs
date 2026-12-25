@@ -106,7 +106,7 @@ impl Run {
 }
 
 /// List flavor of a list paragraph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub enum ListKind {
     Ordered,
     Bullet,
@@ -519,9 +519,11 @@ fn for_each_touched_block(
 /// Sets the heading level of every paragraph touched by the byte range,
 /// promoting body paragraphs into headings, re-leveling headings, and
 /// reverting headings back to body text with `None` (list marks drop with
-/// the promotion). Levels outside `1..=6` and tables are ignored.
+/// the promotion). `Some(0)` is the title level; formats that cannot store
+/// one refuse the save honestly. Levels outside `0..=6` and tables are
+/// ignored.
 pub fn set_heading(doc: &mut Document, range: std::ops::Range<usize>, level: Option<u8>) {
-    if level.is_some_and(|level| !(1..=6).contains(&level)) {
+    if level.is_some_and(|level| level > 6) {
         return;
     }
     apply_heading(doc, range, level);
@@ -612,6 +614,33 @@ pub fn toggle_list(doc: &mut Document, range: std::ops::Range<usize>) -> Option<
     };
     set_list(doc, range, next);
     Some(next)
+}
+
+/// The heading level (`Some(0)` is the title) of the first paragraph-like
+/// block at `offset`, or `None` when the offset is inside a table. The
+/// explicit heading controls report the state they landed on through this.
+pub fn heading_at(doc: &Document, offset: usize) -> Option<Option<u8>> {
+    let mut found = None;
+    for_each_touched_block(&mut doc.clone(), offset..offset, |block| {
+        found.get_or_insert_with(|| match block {
+            Block::Heading { level, .. } => Some(*level),
+            _ => None,
+        });
+    });
+    found
+}
+
+/// The list kind of the first paragraph at `offset` (`None` when it is not
+/// in a list), or `None` when the offset is inside a table or a heading.
+pub fn list_at(doc: &Document, offset: usize) -> Option<Option<ListKind>> {
+    let mut found = None;
+    for_each_touched_block(&mut doc.clone(), offset..offset, |block| {
+        found.get_or_insert_with(|| match block {
+            Block::Paragraph(paragraph) => paragraph.list.map(|mark| mark.kind),
+            _ => None,
+        });
+    });
+    found
 }
 
 /// Whether text holds only characters XML documents can store.
@@ -1500,12 +1529,23 @@ mod tests {
         };
         set_heading(&mut doc, 0..20, Some(7));
         assert!(matches!(&doc.blocks[0], Block::Paragraph(_)));
-        set_heading(&mut doc, 0..20, Some(0));
-        assert!(matches!(&doc.blocks[0], Block::Paragraph(_)));
         // Tables are never touched by paragraph-level ops.
         let before = doc.clone();
         set_heading(&mut doc, 0..20, Some(1));
         assert_eq!(doc.blocks[1], before.blocks[1].clone());
+    }
+
+    /// #405: the explicit setter reaches the title level exactly like the
+    /// heading cycle does on formats that store one.
+    #[test]
+    fn set_heading_sets_the_title_level() {
+        let mut doc = Document {
+            blocks: vec![para(vec![Run::plain("text")])],
+        };
+        set_heading(&mut doc, 0..4, Some(0));
+        assert!(matches!(&doc.blocks[0], Block::Heading { level: 0, .. }));
+        set_heading(&mut doc, 0..4, Some(2));
+        assert!(matches!(&doc.blocks[0], Block::Heading { level: 2, .. }));
     }
 
     #[test]

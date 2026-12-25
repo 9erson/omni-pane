@@ -175,7 +175,11 @@ impl SourceImageFormat {
 }
 
 /// Lossy-compressible source formats.
-const COMPRESSIBLE: [SourceImageFormat; 2] = [SourceImageFormat::Jpeg, SourceImageFormat::WebP];
+const COMPRESSIBLE: [SourceImageFormat; 3] = [
+    SourceImageFormat::Jpeg,
+    SourceImageFormat::WebP,
+    SourceImageFormat::Png,
+];
 
 /// Presets that apply to `source`, in display order. A convert preset is
 /// omitted when the source already has the target format; decode-only formats
@@ -239,15 +243,21 @@ pub fn exceeds_pixel_cap(width: u64, height: u64) -> bool {
 /// take deterministic suffixes; occupied paths get numeric `-1`, `-2`, ...
 /// suffixes. The source path itself is never returned.
 pub fn output_path(source_path: &Path, preset: MediaPreset) -> Option<PathBuf> {
+    let candidate = output_name(source_path, preset)?;
+    let parent = source_path.parent().unwrap_or(Path::new(""));
+    Some(avoid_collision(parent, candidate, source_path))
+}
+
+/// The file name `preset` gives its output before any collision numbering.
+pub fn output_name(source_path: &Path, preset: MediaPreset) -> Option<String> {
     let file_name = source_path.file_name()?.to_str()?;
     let stem = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
-    let parent = source_path.parent().unwrap_or(Path::new(""));
 
     let same_ext = same_format_ext(source_path, file_name);
-    let candidate = match preset {
+    Some(match preset {
         MediaPreset::ConvertToPng | MediaPreset::ConvertToJpeg | MediaPreset::ConvertToWebP => {
             let ext = preset.target_format().expect("convert preset").extension();
             format!("{stem}.{ext}")
@@ -262,9 +272,7 @@ pub fn output_path(source_path: &Path, preset: MediaPreset) -> Option<PathBuf> {
         MediaPreset::StripMetadata => format!("{stem}-clean.{same_ext}"),
         MediaPreset::ExportPageAsPng { page } => format!("{stem}-page-{page}.png"),
         MediaPreset::ExportAllPagesAsPng => format!("{stem}-pages.png"),
-    };
-
-    Some(avoid_collision(parent, candidate, source_path))
+    })
 }
 
 /// Extension matching the actual encoder for same-format operations: when the
@@ -295,6 +303,45 @@ pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf>
     (1..=page_count)
         .map(|page| avoid_collision(parent, format!("{stem}-page-{page}.png"), pdf_path))
         .collect()
+}
+
+/// Extract one zero-based TIFF page or the whole document, one full-size
+/// raster at a time, as shown through the view's `edits` (matching the
+/// animation frame export). Re-probe before writing in case the file changed.
+pub fn export_tiff_pages(
+    path: &Path,
+    current: Option<usize>,
+    edits: &crate::image_edit::ImageEdits,
+) -> Result<Vec<PathBuf>, String> {
+    if crate::viewer::detect_image_format(path) != Some("TIFF") {
+        return Err("Expected a TIFF document".into());
+    }
+    let pages = frame_representations(path, "TIFF");
+    if pages.len() < 2 || current.is_some_and(|index| index >= pages.len()) {
+        return Err("TIFF pages unavailable. Reload the image and try again.".into());
+    }
+    let range = current.map_or(0..pages.len(), |index| index..index + 1);
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut outputs = Vec::new();
+    for i in range {
+        let page = &pages[i];
+        let crate::image_reps::ImageRepSlot::TiffPage { index, .. } = page.slot else {
+            return Err("Expected a TIFF page".into());
+        };
+        if exceeds_pixel_cap(page.width.into(), page.height.into()) {
+            return Err(format!(
+                "Page {} exceeds the 50-megapixel export limit",
+                index + 1
+            ));
+        }
+        let pixels = decode_native_image_frame(path, index, None)?;
+        let pixels = edits.apply_to_pixels(pixels.into_rgba8(), 1.0);
+        let output = avoid_collision(parent, format!("{stem}-page-{}.png", index + 1), path);
+        write_png_exclusive(pixels, &output)?;
+        outputs.push(output);
+    }
+    Ok(outputs)
 }
 
 /// Maximum number of pages one all-pages PDF export writes.
@@ -349,19 +396,31 @@ pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> St
 /// WebP, PDF, unknown).
 pub fn source_format_for(path: &Path) -> Option<SourceImageFormat> {
     let label = crate::viewer::detect_image_format(path)?;
+    source_format_for_label(path, label)
+}
+
+/// Map an already-sniffed image-format label to a static raster source format,
+/// avoiding a second magic-byte read when the caller already ran
+/// [`crate::viewer::detect_image_format`].
+pub fn source_format_for_label(path: &Path, label: &str) -> Option<SourceImageFormat> {
+    let animated = || {
+        path.is_file()
+            && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
+    };
     match label {
+        "PNG" if animated() => None,
         "PNG" => Some(SourceImageFormat::Png),
         "JPEG" => Some(SourceImageFormat::Jpeg),
         "WebP" => {
-            if path.is_file()
-                && crate::viewer::inspect_image_animation(path).is_some_and(|a| a.is_animated())
-            {
+            if animated() {
                 return None;
             }
             Some(SourceImageFormat::WebP)
         }
         "BMP" => Some(SourceImageFormat::Bmp),
         "TIFF" => Some(SourceImageFormat::Tiff),
+        // Image sequences would flatten to their first frame.
+        "HEIC" | "HEIF" | "AVIF" if animated() => None,
         "HEIC" => Some(SourceImageFormat::Heic),
         "HEIF" => Some(SourceImageFormat::Heif),
         "AVIF" => Some(SourceImageFormat::Avif),
@@ -623,7 +682,7 @@ fn encode_rgba(
 /// Exclusively create `output` for writing: a raced second run fails here
 /// instead of overwriting the first run's output (the plan-time exists()
 /// check is TOCTOU-racy).
-fn open_output_exclusive(output: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_output_exclusive(output: &Path) -> Result<std::fs::File, String> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -692,7 +751,11 @@ fn halve_rgba(src: &image::RgbaImage) -> image::RgbaImage {
 /// 4x integer downscales (the Resize50/Resize25 presets on evenly divisible
 /// sources) take the integer area-average fast path; every other scale keeps
 /// Lanczos3.
-fn resize_rgba(rgba: image::RgbaImage, new_width: u32, new_height: u32) -> image::RgbaImage {
+pub(crate) fn resize_rgba(
+    rgba: image::RgbaImage,
+    new_width: u32,
+    new_height: u32,
+) -> image::RgbaImage {
     let (width, height) = (rgba.width(), rgba.height());
     if new_width.checked_mul(2) == Some(width) && new_height.checked_mul(2) == Some(height) {
         return halve_rgba(&rgba);
@@ -720,67 +783,99 @@ pub fn resize_image(source: &Path, output: &Path, scale: f64) -> Result<(), Stri
     encode_raster(resized, output, format)
 }
 
-/// Re-encode the JPEG or WebP image at `source` at fixed [`COMPRESS_QUALITY`]
-/// into `output` at unchanged dimensions, with EXIF orientation baked into
-/// the pixels. Lossless sources are refused. The
-/// `image` crate's WebP encoder is lossless-only, so WebP re-encodes without
-/// a quality parameter; JPEG uses [`COMPRESS_QUALITY`]. Never touches the
-/// source file.
+/// Shrink the JPEG, WebP or PNG image at `source` into `output` at unchanged
+/// dimensions: JPEG and lossy WebP at quality 75, PNG losslessly through
+/// oxipng. EXIF orientation is baked into the pixels. Never touches the source
+/// file.
 pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
+    use crate::raster_optimize::{
+        DEFAULT_PNG_LEVEL, DEFAULT_WEBP_QUALITY, encode_webp, optimize_png,
+    };
+
     let format = source_format_for(source).ok_or("unsupported raster source")?;
     if !COMPRESSIBLE.contains(&format) {
         return Err(format!(
-            "Compress applies only to JPEG and WebP sources, not {format:?}"
+            "Compress applies only to JPEG, WebP and PNG sources, not {format:?}"
         ));
     }
-    let decoded = decode_raster(source)?;
-    let oriented = oriented_rgba(decoded, exif_orientation(source));
-    encode_raster(oriented, output, format)
+    let (width, height) = image::image_dimensions(source).unwrap_or_default();
+    if exceeds_pixel_cap(width.into(), height.into()) {
+        return Err(crate::image_encode::TOO_LARGE.into());
+    }
+    let orientation = exif_orientation(source);
+    let upright = || decode_raster(source).map(|d| oriented_rgba(d, orientation));
+    let bytes = match format {
+        // Straight from the source bytes: keeps bit depth and animation.
+        SourceImageFormat::Png if orientation == 1 => {
+            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+            optimize_png(&bytes, DEFAULT_PNG_LEVEL)?
+        }
+        SourceImageFormat::Png => optimize_png(&encode_png(upright()?)?, DEFAULT_PNG_LEVEL)?,
+        SourceImageFormat::WebP => encode_webp(&upright()?, false, DEFAULT_WEBP_QUALITY)?,
+        _ => return encode_raster(upright()?, output, format),
+    };
+    let mut file = open_output_exclusive(output)?;
+    file.write_all(&bytes).map_err(|e| {
+        let _ = std::fs::remove_file(output);
+        e.to_string()
+    })
 }
 
-/// Execute an image-transform preset into a sibling copy at `output`,
-/// dispatching to the per-operation functions. Returns the completion
-/// toast message. PDF export presets are executed by the PDF viewer and
-/// are not valid input here.
-pub fn apply_preset(source: &Path, output: &Path, preset: MediaPreset) -> Result<String, String> {
-    let wrote = || format!("Wrote {}", output.display());
+/// A byte count in the largest unit that reads well.
+pub fn short_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+/// "before → after, N% smaller", for the completion message.
+pub fn size_delta_summary(before: u64, after: u64) -> String {
+    let change = if after == before {
+        "same size".to_owned()
+    } else {
+        let percent = (after.abs_diff(before) as f64 * 100.0 / before.max(1) as f64).round();
+        let word = if after < before { "smaller" } else { "larger" };
+        format!("{percent}% {word}")
+    };
+    format!("{} → {}, {change}", short_size(before), short_size(after))
+}
+
+/// Execute an image-transform preset into `output`, which must not exist,
+/// dispatching to the per-operation functions. Returns a note about how the
+/// output was made, empty when there is nothing to add. PDF export presets
+/// are executed by the PDF viewer and are not valid input here.
+pub fn apply_preset(
+    source: &Path,
+    output: &Path,
+    preset: MediaPreset,
+) -> Result<&'static str, String> {
     match preset {
-        MediaPreset::ConvertToPng => {
-            convert_image(source, output, ImageFormat::Png).map(|()| wrote())
+        MediaPreset::ConvertToPng => convert_image(source, output, ImageFormat::Png)?,
+        MediaPreset::ConvertToJpeg => convert_image(source, output, ImageFormat::Jpeg)?,
+        MediaPreset::ConvertToWebP => convert_image(source, output, ImageFormat::WebP)?,
+        MediaPreset::Resize50 => resize_image(source, output, 0.5)?,
+        MediaPreset::Resize25 => resize_image(source, output, 0.25)?,
+        MediaPreset::Rotate90Cw => rotate_image(source, output, RotateAngle::Cw90)?,
+        MediaPreset::Rotate90Ccw => rotate_image(source, output, RotateAngle::Ccw90)?,
+        MediaPreset::Rotate180 => rotate_image(source, output, RotateAngle::Deg180)?,
+        MediaPreset::CropSquare => crop_center_square(source, output)?,
+        MediaPreset::StripMetadata => {
+            return strip_metadata_image(source, output).map(|outcome| {
+                if outcome.lossless {
+                    "lossless, metadata stripped"
+                } else {
+                    "upright copy, metadata stripped"
+                }
+            });
         }
-        MediaPreset::ConvertToJpeg => {
-            convert_image(source, output, ImageFormat::Jpeg).map(|()| wrote())
-        }
-        MediaPreset::ConvertToWebP => {
-            convert_image(source, output, ImageFormat::WebP).map(|()| wrote())
-        }
-        MediaPreset::Resize50 => resize_image(source, output, 0.5).map(|()| wrote()),
-        MediaPreset::Resize25 => resize_image(source, output, 0.25).map(|()| wrote()),
-        MediaPreset::Rotate90Cw => {
-            rotate_image(source, output, RotateAngle::Cw90).map(|()| wrote())
-        }
-        MediaPreset::Rotate90Ccw => {
-            rotate_image(source, output, RotateAngle::Ccw90).map(|()| wrote())
-        }
-        MediaPreset::Rotate180 => {
-            rotate_image(source, output, RotateAngle::Deg180).map(|()| wrote())
-        }
-        MediaPreset::CropSquare => crop_center_square(source, output).map(|()| wrote()),
-        MediaPreset::StripMetadata => strip_metadata_image(source, output).map(|outcome| {
-            if outcome.lossless {
-                format!("Wrote {} (lossless, metadata stripped)", output.display())
-            } else {
-                format!(
-                    "Wrote {} (upright copy, metadata stripped)",
-                    output.display()
-                )
-            }
-        }),
-        MediaPreset::Compress => compress_image(source, output).map(|()| wrote()),
+        MediaPreset::Compress => compress_image(source, output)?,
         MediaPreset::ExportPageAsPng { .. } | MediaPreset::ExportAllPagesAsPng => {
-            Err("PDF export presets are executed by the PDF viewer".to_owned())
+            return Err("PDF export presets are executed by the PDF viewer".to_owned());
         }
     }
+    Ok("")
 }
 
 /// Orthogonal clockwise rotation angles for safe rotate presets.
@@ -975,9 +1070,15 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), St
                     return Err("Invalid JPEG SOS length".into());
                 }
                 saw_sos = true;
+                // The data runs to the next marker other than a stuffed byte
+                // or restart. What follows EOI (appended pictures and their
+                // metadata) is never copied.
+                let end = (pos + seg_len..bytes.len().saturating_sub(1))
+                    .find(|&i| bytes[i] == 0xFF && !matches!(bytes[i + 1], 0x00 | 0xD0..=0xD7))
+                    .unwrap_or(bytes.len());
                 out.extend_from_slice(&[0xFF, 0xDA]);
-                out.extend_from_slice(&bytes[pos..]);
-                break;
+                out.extend_from_slice(&bytes[pos..end]);
+                pos = end;
             }
             _ => {
                 if pos + 2 > bytes.len() {
@@ -1070,11 +1171,16 @@ pub fn decode_upright(source: &Path) -> Result<image::RgbaImage, String> {
     if crate::viewer::detect_image_format(source)
         .is_some_and(crate::viewer::is_imageio_decode_format)
     {
+        // The ImageIO seam draws into the sRGB working space, which
+        // color-matches the container's embedded profile (#451).
         return decode_native_image(source, None).map(image::DynamicImage::into_rgba8);
     }
-    Ok(oriented_rgba(
-        decode_raster(source)?,
-        exif_orientation(source),
+    // #451: `image`-crate decode ignores embedded ICC profiles, so pixels
+    // from a profile-carrying PNG/JPEG are color-matched to sRGB here —
+    // the same normalization the viewer's live display path applies.
+    Ok(crate::image_color::decode_color_managed(
+        source,
+        oriented_rgba(decode_raster(source)?, exif_orientation(source)),
     ))
 }
 
@@ -1241,6 +1347,35 @@ pub fn convert_image(source: &Path, output: &Path, target: ImageFormat) -> Resul
     convert_image_ex(source, output, target, exif_orientation(source))
 }
 
+/// The never-overwriting `-edited` sibling the image edit session's Save
+/// Copy writes (#447): the source's own format extension, with the shared
+/// collision numbering when the name is taken.
+pub fn edited_copy_path(source: &Path) -> Option<PathBuf> {
+    let format = source_format_for(source)?;
+    let file_name = source.file_name()?.to_str()?;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let name = format!("{stem}-edited.{}", format.extension());
+    Some(avoid_collision(
+        source.parent().unwrap_or(Path::new("")),
+        name,
+        source,
+    ))
+}
+
+/// The never-overwriting `-edited.png` sibling Save Copy writes when the
+/// source's own format cannot hold the session's transparency (#452).
+pub fn edited_png_copy_path(source: &Path) -> Option<PathBuf> {
+    let stem = source.file_stem()?.to_str()?;
+    Some(avoid_collision(
+        source.parent().unwrap_or(Path::new("")),
+        format!("{stem}-edited.png"),
+        source,
+    ))
+}
+
 fn existing_ext(file_name: &str) -> &str {
     Path::new(file_name)
         .extension()
@@ -1248,9 +1383,29 @@ fn existing_ext(file_name: &str) -> &str {
         .unwrap_or("")
 }
 
+/// Write a text copy beside `source` (`{stem}-edited.{ext}`, with numeric
+/// collision avoidance and exclusive create) so the original file is never
+/// overwritten. Shared by the SVG (#379) and 3D (#457) source splits.
+pub fn write_text_copy_exclusive(source: &Path, text: &str) -> Result<PathBuf, String> {
+    let file_name = source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid file name")?;
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = existing_ext(file_name);
+    let parent = source.parent().unwrap_or(Path::new(""));
+    let output = avoid_collision(parent, format!("{stem}-edited.{ext}"), source);
+    let mut file = open_output_exclusive(&output)?;
+    file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(output)
+}
+
 /// Return `parent/first` if free, else `first-1`, `first-2`, ... skipping
 /// occupied paths and the source path itself.
-fn avoid_collision(parent: &Path, first: String, source: &Path) -> PathBuf {
+pub(crate) fn avoid_collision(parent: &Path, first: String, source: &Path) -> PathBuf {
     let mut candidate = parent.join(&first);
     if candidate != source && !candidate.exists() {
         return candidate;
@@ -1293,6 +1448,7 @@ mod tests {
                 MediaPreset::Rotate180,
                 MediaPreset::CropSquare,
                 MediaPreset::StripMetadata,
+                MediaPreset::Compress,
             ]
         );
     }
@@ -1334,11 +1490,7 @@ mod tests {
 
     #[test]
     fn lossless_sources_get_no_compress() {
-        for format in [
-            SourceImageFormat::Png,
-            SourceImageFormat::Bmp,
-            SourceImageFormat::Tiff,
-        ] {
+        for format in [SourceImageFormat::Bmp, SourceImageFormat::Tiff] {
             let presets = presets_for(&raster(format));
             assert!(!presets.contains(&MediaPreset::Compress), "{format:?}");
         }
@@ -2005,11 +2157,11 @@ mod tests {
     #[test]
     fn compress_refuses_lossless_sources() {
         let dir = temp_dir("c-refuse");
-        let source = dir.join("x.png");
+        let source = dir.join("x.bmp");
         image::RgbaImage::new(1, 1)
-            .save_with_format(&source, image::ImageFormat::Png)
+            .save_with_format(&source, image::ImageFormat::Bmp)
             .unwrap();
-        assert!(compress_image(&source, &dir.join("x-compressed.png")).is_err());
+        assert!(compress_image(&source, &dir.join("x-compressed.bmp")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2328,6 +2480,23 @@ mod resize_tests {
         assert_eq!(aspect_locked((4000, 3000), 600, false), 800);
         assert_eq!(aspect_locked((1000, 1), 2, true), 1);
     }
+
+    #[test]
+    fn text_copy_writes_a_never_overwriting_sibling_with_the_same_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("scene.obj");
+        std::fs::write(&source, b"v 0 0 0\n").unwrap();
+        let first = write_text_copy_exclusive(&source, "draft one\n").unwrap();
+        assert_eq!(first, dir.path().join("scene-edited.obj"));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "draft one\n");
+        let second = write_text_copy_exclusive(&source, "draft two\n").unwrap();
+        assert_eq!(second, dir.path().join("scene-edited-1.obj"));
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "v 0 0 0\n",
+            "the original file must stay byte-identical"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2358,4 +2527,38 @@ mod export_tests {
         export_rgba(rgba, &at("new.png")).unwrap();
         assert_eq!(source_dimensions(&at("new.png")), Some((2, 2)));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn tiff_extraction_keeps_source_and_existing_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.tif");
+    let source = include_bytes!("../tests/fixtures/pages.tiff");
+    std::fs::write(&path, source).unwrap();
+    let existing = dir.path().join("scan-page-2.png");
+    std::fs::write(&existing, b"keep").unwrap();
+    let current = export_tiff_pages(&path, Some(1), &Default::default()).unwrap();
+    assert_eq!(current, [dir.path().join("scan-page-2-1.png")]);
+    assert_eq!(
+        image::open(&current[0])
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [0, 0, 255]
+    );
+    let all = export_tiff_pages(&path, None, &Default::default()).unwrap();
+    assert_eq!(
+        all,
+        [
+            dir.path().join("scan-page-1.png"),
+            dir.path().join("scan-page-2-2.png")
+        ]
+    );
+    assert_eq!(image::image_dimensions(&all[0]).unwrap(), (36, 24));
+    assert_eq!(image::image_dimensions(&all[1]).unwrap(), (12, 30));
+    assert!(export_tiff_pages(&path, Some(2), &Default::default()).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&path).unwrap(), source);
 }

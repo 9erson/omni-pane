@@ -129,6 +129,37 @@ pub enum TabSummary {
         file_size: u64,
         file_type: String,
     },
+    Model3d {
+        metadata: crate::model3d::Metadata,
+        file_size: Option<u64>,
+    },
+    /// Presentation tab (#634).
+    Slides {
+        format: String,
+        slides: Option<usize>,
+        current: usize,
+        file_size: u64,
+    },
+    /// MusicXML score tab (#667).
+    Score {
+        format: String,
+        title: Option<String>,
+        parts: usize,
+        measures: usize,
+        /// The page in view, from one, and how many there are; `None` until
+        /// the score is engraved.
+        page: Option<(usize, usize)>,
+        /// The measure in view with its mark, key, time and tempo.
+        position: Option<String>,
+        file_size: u64,
+    },
+    /// Font specimen tab (#636).
+    Font {
+        family: String,
+        format: String,
+        glyphs: Option<u16>,
+        file_size: u64,
+    },
     /// Video container tab (#407): the footer identifies the container
     /// while playback is still unwired.
     Video {
@@ -390,6 +421,68 @@ impl TabFooterInfo {
                 left_parts.push(file_type.clone());
                 right_parts.push("Large File".to_owned());
             }
+            TabSummary::Model3d {
+                metadata,
+                file_size,
+            } => {
+                left_parts.push(metadata.summary());
+                right_parts.push(metadata.format.into());
+                if let Some(size) = file_size {
+                    right_parts.push(format_bytes(*size));
+                }
+            }
+            TabSummary::Slides {
+                format,
+                slides,
+                current,
+                file_size,
+            } => {
+                if let Some(count) = slides.filter(|count| *count > 0) {
+                    left_parts.push(format!("Slide {} of {count}", current + 1));
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
+            }
+            TabSummary::Score {
+                format,
+                title: _,
+                parts,
+                measures,
+                page,
+                position,
+                file_size,
+            } => {
+                let count = |n: usize, one: &str| match n {
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {one}s"),
+                };
+                if let Some((page, pages)) = page {
+                    left_parts.push(format!("Page {page}/{pages}"));
+                    left_parts.extend(position.clone());
+                } else if *measures > 0 {
+                    left_parts.push(count(*parts, "part"));
+                    left_parts.push(count(*measures, "measure"));
+                } else {
+                    left_parts.push("No music".into());
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
+            }
+            TabSummary::Font {
+                family,
+                format,
+                glyphs,
+                file_size,
+            } => {
+                if !family.is_empty() {
+                    left_parts.push(family.clone());
+                }
+                if let Some(glyphs) = glyphs {
+                    left_parts.push(format!("{glyphs} glyphs"));
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
+            }
             TabSummary::Video {
                 container,
                 file_size,
@@ -509,6 +602,32 @@ pub fn format_bytes_verbose(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scores_show_their_position_or_their_size() {
+        let footer = |parts, measures, page, position: Option<&str>| {
+            TabFooterInfo::from_summary(&TabSummary::Score {
+                format: "MXL".into(),
+                title: Some("Hymn".into()),
+                parts,
+                measures,
+                page,
+                position: position.map(str::to_owned),
+                file_size: 2048,
+            })
+        };
+        assert_eq!(
+            footer(4, 1, None, None),
+            TabFooterInfo::new("4 parts · 1 measure", "MXL · 2.0 KB")
+        );
+        let position = Some("m. 12 · Rehearsal B · F major · 4/4");
+        assert_eq!(
+            footer(1, 40, Some((2, 9)), position).left,
+            "Page 2/9 · m. 12 · Rehearsal B · F major · 4/4"
+        );
+        assert_eq!(footer(1, 40, Some((1, 9)), None).left, "Page 1/9");
+        assert_eq!(footer(0, 0, None, None).left, "No music");
+    }
 
     #[test]
     fn text_metrics_handles_empty_unicode_and_crlf() {

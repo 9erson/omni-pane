@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 
 /// The palette's mode. Prefix characters (`@`, `:`, `/`) switch modes at
-/// the parse seam; MoveToPane is seeded by the Move Tab command and Files
-/// by Find Workspace File.
+/// the parse seam; MoveToPane is seeded by the Move Tab command, Files by
+/// Find Workspace File, and Intervals and Parts by Transpose Score and
+/// Extract Part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[allow(dead_code)]
 pub enum PaletteMode {
@@ -15,7 +16,16 @@ pub enum PaletteMode {
     Tabs,
     Lines,
     Files,
+    /// How far to transpose the active score.
+    Intervals,
+    /// Which part to take out of the active score.
+    Parts,
 }
+
+/// What the input starts with in [`PaletteMode::Intervals`].
+pub(crate) const TRANSPOSE_PROMPT: &str = "transpose score ";
+/// What the input starts with in [`PaletteMode::Parts`].
+pub(crate) const PART_PROMPT: &str = "extract part ";
 
 /// The keyboard outcome of one keystroke in the palette, decided by the
 /// model and applied by the UI.
@@ -29,7 +39,7 @@ pub enum KeyOutcome {
     Move(i32),
     /// Execute the selected entry (Enter).
     Execute,
-    /// In MoveToPane: clear the query and return to Commands mode.
+    /// In a mode a command opened: clear the query and return to Commands.
     ClearQuery,
     /// Otherwise close the palette.
     Close,
@@ -77,6 +87,12 @@ impl Palette {
         if let Some(rest) = value.strip_prefix(MOVE_PROMPT) {
             self.mode = PaletteMode::MoveToPane;
             self.query = rest.to_owned();
+        } else if let Some(rest) = value.strip_prefix(TRANSPOSE_PROMPT) {
+            self.mode = PaletteMode::Intervals;
+            self.query = rest.to_owned();
+        } else if let Some(rest) = value.strip_prefix(PART_PROMPT) {
+            self.mode = PaletteMode::Parts;
+            self.query = rest.to_owned();
         } else if let Some(rest) = value.strip_prefix('@') {
             self.mode = PaletteMode::Tabs;
             self.query = rest.to_owned();
@@ -98,12 +114,15 @@ impl Palette {
         &self.query
     }
 
-    /// Unified keyboard handler for the palette overlay. In `MoveToPane`,
-    /// Escape always backs out to `Commands` (even with an empty query).
+    /// Unified keyboard handler for the palette overlay. In the
+    /// modes a command opened, Escape always backs out to `Commands` (even with an empty query).
     pub fn handle_key(&mut self, key: &str, match_count: usize) -> KeyOutcome {
         match key {
             "escape" => {
-                if self.mode == PaletteMode::MoveToPane {
+                if matches!(
+                    self.mode,
+                    PaletteMode::MoveToPane | PaletteMode::Intervals | PaletteMode::Parts
+                ) {
                     self.query.clear();
                     self.mode = PaletteMode::Commands;
                     self.selected = 0;
@@ -489,6 +508,12 @@ mod tests {
         p.set_query("move to pane 2");
         assert_eq!(p.mode, PaletteMode::MoveToPane);
         assert_eq!(p.match_query(), "2");
+        p.set_query("transpose score g");
+        assert_eq!((p.mode, p.match_query()), (PaletteMode::Intervals, "g"));
+        p.set_query("extract part alto");
+        assert_eq!((p.mode, p.match_query()), (PaletteMode::Parts, "alto"));
+        assert_eq!(p.handle_key("escape", 1), KeyOutcome::ClearQuery);
+        assert_eq!(p.mode, PaletteMode::Commands);
         p.set_query("zoom");
         assert_eq!(p.mode, PaletteMode::Commands);
         assert_eq!(p.match_query(), "zoom");

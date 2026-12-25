@@ -1,9 +1,16 @@
+mod archive;
+
 use crate::file_watch::{FileWatch, Stamp};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::{
+    command_registry::{CommandScope, PALETTE_COMMANDS},
+    viewer_shell::{ViewerMenuBuilder, fill_popup_menu},
+};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
 };
+use gpui_component::menu::ContextMenuExt;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
@@ -32,6 +39,19 @@ pub struct LargeFile {
     error: Option<String>,
     notice: Option<String>,
     cancel: Arc<AtomicBool>,
+    extraction: Option<archive::Progress>,
+    /// Multi-selection over the archive listing's member names (#414),
+    /// Explorer semantics: plain click single-selects, ⌘ toggles, ⇧
+    /// extends, ⌘A selects all. Keys are member names, so the set spans
+    /// listing pages.
+    selection: omni_core::selection_model::SelectionModel,
+    /// The verified archive password for this tab's session (#416). Memory
+    /// only: dropped with the tab, never persisted, logged or written into
+    /// a [`omni_core::pager::Request`].
+    pub(crate) password: Option<String>,
+    /// The listing auto-offered the password card once (#416); the command
+    /// stays available from the toolbar, palette and context menu.
+    pub(crate) unlock_offered: bool,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
 }
 
@@ -66,6 +86,10 @@ impl LargeFile {
             error: None,
             notice: None,
             cancel: Arc::default(),
+            extraction: None,
+            selection: omni_core::selection_model::SelectionModel::default(),
+            password: None,
+            unlock_offered: false,
             workspace_run: Some(on_command),
         };
         result.load(Request::default(), window, cx);
@@ -114,6 +138,7 @@ impl LargeFile {
     pub(super) fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.watch.set_path(path);
         self.initial_size = None;
+        self.selection.clear();
         self.load(self.request.clone(), window, cx);
     }
 
@@ -144,10 +169,11 @@ impl LargeFile {
         rows
     }
 
-    fn load(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         let cancelled = self.cancel.clone();
+        let session_password = self.password.clone();
         self.watch.bump();
         let generation = self.watch.generation();
         let path = self.watch.path().to_owned();
@@ -164,15 +190,16 @@ impl LargeFile {
         cx.notify();
         let work = cx.background_executor().spawn(async move {
             let stamp = Stamp::read(&path);
-            let result = pager::read(&path, &req, cancelled).map_err(|e| {
-                let location =
-                    if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_) | Mode::Video) {
-                        "offset"
-                    } else {
-                        "byte"
-                    };
-                format!("At {location} {} · {e}", req.offset)
-            });
+            let result =
+                pager::read(&path, &req, session_password.as_deref(), cancelled).map_err(|e| {
+                    let location =
+                        if matches!(req.mode, Mode::Sqlite(_) | Mode::Archive(_) | Mode::Video) {
+                            "offset"
+                        } else {
+                            "byte"
+                        };
+                    format!("At {location} {} · {e}", req.offset)
+                });
             (stamp, result)
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -206,7 +233,39 @@ impl LargeFile {
                             .update(cx, |input, cx| input.set_value(text, w, cx));
                         this.preview = Some(view);
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => {
+                        this.error = Some(error);
+                        // #416: a listing that cannot open because the
+                        // archive is locked gets one password-card offer.
+                        // `archive_locked` re-recognizes the signature (a
+                        // failed read never promoted the mode) and the
+                        // verify call then reports the real reason.
+                        if this.password.is_none() && !this.unlock_offered {
+                            this.unlock_offered = true;
+                            let locked_path = this.watch.path().to_owned();
+                            let locked = cx
+                                .background_executor()
+                                .spawn(async move { pager::archive_locked(&locked_path) });
+                            cx.spawn_in(w, async move |weak, cx| {
+                                if !locked.await {
+                                    return;
+                                }
+                                let _ = weak.update_in(cx, |this, w, cx| {
+                                    if this.error.is_some() && this.password.is_none() {
+                                        if let Some(run) = this.workspace_run.clone() {
+                                            // Deferred: the command opens the
+                                            // card over this very tab, which
+                                            // is still mid-update here.
+                                            w.defer(cx, move |w, cx| {
+                                                run(crate::commands::Command::UnlockArchive, w, cx);
+                                            });
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -232,6 +291,11 @@ impl LargeFile {
         self.preview.as_ref().is_some_and(|view| {
             view.mode == Mode::Archive(None) && view.summary.starts_with("EPUB")
         })
+    }
+
+    /// The file the watch (and any pending extraction) is aimed at.
+    pub(crate) fn watched_path(&self) -> &std::path::Path {
+        self.watch.path()
     }
 
     /// Re-read the current request, as the Refresh button does.
@@ -434,6 +498,43 @@ impl Render for LargeFile {
         }
         let has_text = !self.input.read(cx).value().is_empty();
         let mut nav = bar("page-controls");
+        let listing = self.archive_listing();
+        let archive_rows = || {
+            PALETTE_COMMANDS
+                .iter()
+                .filter(|row| row.scope == CommandScope::ArchiveListing)
+        };
+        if let Some(progress) = &self.extraction {
+            let stopping = progress.cancelled.load(Ordering::Relaxed);
+            let status = if stopping {
+                "Cancelling…"
+            } else {
+                "Extracting…"
+            };
+            nav = nav
+                .child(format!("{status} · {} processed", progress.completed))
+                .child(
+                    button("Cancel Extraction", cx, |this, _, cx| {
+                        if let Some(progress) = &this.extraction {
+                            let job_id = progress.job_id;
+                            progress.cancelled.store(true, Ordering::Relaxed);
+                            crate::jobs::JobManager::global(cx)
+                                .update(cx, |jobs, cx| jobs.cancel(job_id, cx));
+                            cx.notify();
+                        }
+                    })
+                    .disabled(stopping),
+                );
+        } else if listing {
+            for row in archive_rows() {
+                let cmd = row.command;
+                nav = nav.child(button(row.label, cx, move |this, w, cx| {
+                    if let Some(run) = this.workspace_run.clone() {
+                        w.defer(cx, move |w, cx| run(cmd, w, cx));
+                    }
+                }));
+            }
+        }
         if let Some(view) = view {
             if matches!(view.mode, Mode::Sqlite(Some(_)) | Mode::Archive(Some(_))) {
                 nav = nav.child(button("Contents", cx, |this, w, cx| {
@@ -674,33 +775,49 @@ impl Render for LargeFile {
                 for (i, (label, key)) in view.choices.iter().enumerate() {
                     let key = key.clone();
                     let sqlite = matches!(view.mode, Mode::Sqlite(_));
+                    let selected =
+                        !sqlite && !key.is_empty() && self.selection.contains(&PathBuf::from(&key));
                     list = list.child(
                         div()
                             .id(("entry", i))
                             .truncate()
                             .px_2()
                             .py_1()
+                            .when(selected, |row| row.bg(cx.theme().secondary))
                             .child(label.clone())
                             .when(!key.is_empty(), |row| {
                                 row.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().muted))
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        let mode = if sqlite {
-                                            Mode::Sqlite(Some(key.clone()))
-                                        } else {
-                                            Mode::Archive(Some(key.clone()))
-                                        };
-                                        this.query
-                                            .update(cx, |state, cx| state.set_value("", w, cx));
-                                        this.load(
-                                            Request {
-                                                mode,
-                                                ..Request::default()
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                    }))
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, w, cx| {
+                                            if sqlite {
+                                                this.query.update(cx, |state, cx| {
+                                                    state.set_value("", w, cx)
+                                                });
+                                                this.load(
+                                                    Request {
+                                                        mode: Mode::Sqlite(Some(key.clone())),
+                                                        ..Request::default()
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            } else {
+                                                // #414: Explorer semantics on
+                                                // the archive listing — ⌘
+                                                // toggles, ⇧ extends, plain
+                                                // opens.
+                                                let modifiers = event.modifiers();
+                                                this.archive_row_clicked(
+                                                    &key,
+                                                    modifiers.platform,
+                                                    modifiers.shift,
+                                                    w,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
                             })
                             .when(label.is_empty(), |row| row.child("Unnamed")),
                     );
@@ -708,7 +825,18 @@ impl Render for LargeFile {
                 if view.choices.is_empty() {
                     list = list.child(div().p_2().child("No matching entries"));
                 }
-                body = body.child(list);
+                if listing {
+                    let rows = ViewerMenuBuilder::registry(|cmd| {
+                        archive_rows().any(|row| row.command == *cmd)
+                    })
+                    .build();
+                    let run = self.workspace_run.clone();
+                    body = body.child(
+                        list.context_menu(move |menu, w, _| fill_popup_menu(menu, &rows, &run, w)),
+                    );
+                } else {
+                    body = body.child(list);
+                }
             }
             if !matches!(view.mode, Mode::Archive(None)) || has_text {
                 body = body.child(

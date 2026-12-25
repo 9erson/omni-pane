@@ -2,6 +2,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use super::commands::Command;
+use super::tab_capabilities::TabCapabilities;
 use super::{Workspace, commands, drag};
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -41,6 +42,7 @@ impl Workspace {
     fn render_playing_bars(cx: &App) -> AnyElement {
         let accent = cx.theme().accent;
         div()
+            .debug_selector(|| "audio-playing-bars".into())
             .flex()
             .items_end()
             .h(px(12.))
@@ -155,7 +157,7 @@ impl Workspace {
                 }
             });
             let is_source = dragging_tab == Some(id);
-            let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
+            let audio_playing = self.is_tab_playing(id, cx);
             let tab_path = active.then(|| self.path(id).cloned()).flatten();
             let editing_tab = self
                 .inline_rename
@@ -388,7 +390,7 @@ impl Workspace {
                                 return;
                             };
                             let tab = this.state.tabs()[&target].clone();
-                            let file_backed = this.path(target).is_some();
+                            let file_backed = this.copyable_active_path(target).is_some();
                             let descriptor = crate::tab_menu::build_tab_menu(
                                 &tab,
                                 target,
@@ -522,7 +524,16 @@ impl Workspace {
             .when_some(drop_overlay, |d, overlay| d.child(overlay))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, w, cx| this.activate(active_tab, w, cx)),
+                cx.listener(move |this, _, w, cx| {
+                    // A deeper view can consume the click (sheet double-click
+                    // preserve-edit, #418): its prevent_default means the
+                    // activation — and the tab refocus that rides with it —
+                    // must not steal focus back from the view's own editor.
+                    if w.default_prevented() {
+                        return;
+                    }
+                    this.activate(active_tab, w, cx)
+                }),
             );
         let body = self.pane_drop(pane_id, body, cx);
         // Contextual 28px tab toolbar (issue #254): descriptor built from the
@@ -710,8 +721,36 @@ impl Workspace {
             let info = self
                 .previews
                 .get(&pane.active)
-                .and_then(|p| p.footer(self.dirty(pane.active, cx)))
-                .unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx));
+                .and_then(|p| p.footer(self.dirty(pane.active, cx)));
+            // A score document's pages carry their own footer, and in Split
+            // their problem button beside the editor's.
+            let pages = self.score_view(pane.active).cloned();
+            let pages = pages.as_ref().map(|p| p as &dyn TabCapabilities);
+            let info = match pages.filter(|_| self.preview_only(pane.active)) {
+                Some(pages) => {
+                    let mut info = crate::tab_view::viewer_footer(pages, active_path, cx);
+                    if self.dirty(pane.active, cx) {
+                        info.prepend("Draft");
+                    }
+                    info
+                }
+                None => info.unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx)),
+            };
+            let action = pages
+                .unwrap_or_else(|| view.capabilities())
+                .footer_action(cx)
+                .map(|(label, command)| {
+                    let run = crate::tab_view::command_callback(cx.weak_entity(), pane.active);
+                    div()
+                        .id(("footer-action", pane.id))
+                        .debug_selector(|| "footer-action".into())
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(cx.theme().warning)
+                        .hover(|s| s.underline())
+                        .on_click(move |_, w, cx| run(command, w, cx))
+                        .child(label)
+                });
             pane_el = pane_el.child(
                 div()
                     .h(px(22.))
@@ -730,7 +769,14 @@ impl Workspace {
                     // instead of pushing the directory path to zero width,
                     // while the path side keeps shrinking first so the
                     // selection details win the space they need.
-                    .child(div().min_w_0().truncate().child(info.left))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .gap_2()
+                            .child(div().min_w_0().truncate().child(info.left))
+                            .children(action),
+                    )
                     .child(div().min_w_0().truncate().child(info.right)),
             );
         }
@@ -958,11 +1004,36 @@ impl Workspace {
     }
 }
 
+fn inspector_value_column(
+    i: usize,
+    role: crate::inspector::MetadataRowRole,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("inspector-meta-value", i))
+        .flex_1()
+        .min_w_0()
+        .when(
+            role == crate::inspector::MetadataRowRole::Standard,
+            |column| {
+                // GPUI's truncate() sets nowrap, which can reuse the unconstrained
+                // measurement after flex sizing. Keep width-sensitive layout so the
+                // final column width determines the ellipsis.
+                column.whitespace_normal().line_clamp(1).text_ellipsis()
+            },
+        )
+}
+
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
+        self.sync_score_views(w, cx);
+        // #658: Mounted Volumes follows the system only while the sidebar shows.
+        let explorer_visible = self.state.explorer();
+        self.explorer.update(cx, |files, cx| {
+            files.set_sidebar_visible(explorer_visible, cx)
+        });
         // #325: refresh the native File menu's Open With section only when
         // the resolved target file changed — the planner dedups on the
         // resolved file key, so typing or unrelated updates never rebuild
@@ -972,7 +1043,15 @@ impl Render for Workspace {
         // take turns rebuilding the bar.
         let recents_changed =
             w.is_window_active() && crate::menu_refresh::refresh_recents(self.state.recents());
-        if targets_changed || recents_changed {
+        // #459: File > Print follows the active window's active tab.
+        let print_changed = w.is_window_active()
+            && crate::menu_refresh::refresh_printable(
+                crate::print::print_target(self.state.tab(self.state.current())).is_some(),
+            );
+        // #657: File > Export follows the active window's active tab.
+        let exports_changed =
+            w.is_window_active() && crate::menu_refresh::refresh_exports(&self.export_rows(w, cx));
+        if targets_changed || recents_changed || print_changed || exports_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {
@@ -991,23 +1070,7 @@ impl Render for Workspace {
         // card directly.
         let mut selection_rows = Vec::new();
         let summary = if self.state.inspector() && inspected.is_none() {
-            let paths: Option<Vec<PathBuf>> = if let Some(paths) = self.inspected_multi.clone() {
-                (paths.len() >= 2).then_some(paths)
-            } else {
-                let mut live = self
-                    .views
-                    .get(&current)
-                    .and_then(|v| v.as_directory())
-                    .map(|files| files.read(cx).selected_paths())
-                    .unwrap_or_default();
-                if live.len() < 2 && self.state.explorer() {
-                    let explorer_paths = self.explorer.read(cx).selected_paths();
-                    if explorer_paths.len() >= 2 {
-                        live = explorer_paths;
-                    }
-                }
-                (live.len() >= 2).then_some(live)
-            };
+            let paths = Some(self.multi_selection(cx)).filter(|p| p.len() >= 2);
             paths
                 .map(|p| {
                     let (entries, rows) = crate::inspector::summary_entries(&p);
@@ -1023,15 +1086,17 @@ impl Render for Workspace {
         let mut outline_editor_target: Option<(Id, Id, u64)> = None;
         let mut outline_doc_target: Option<Id> = None;
         let mut folder_stats_card: Option<(crate::files::FolderStats, Option<String>)> = None;
+        let mut media = None;
         let mut folder_stats_loading = false;
         if self.state.inspector() && inspected.is_none() && summary.is_none() {
             if let Some(tab) = self.state.tab(current) {
                 match &tab.resource {
                     Resource::Editor(id)
-                        if self
-                            .views
-                            .get(&current)
-                            .is_some_and(|v| v.as_editor().is_some()) =>
+                        if self.score_view(current).is_none()
+                            && self
+                                .views
+                                .get(&current)
+                                .is_some_and(|v| v.as_editor().is_some()) =>
                     {
                         if let Some(buffer) = self.buffers.get(*id) {
                             let language = self.editor_language(*id);
@@ -1051,6 +1116,9 @@ impl Render for Workspace {
                                 outline_data = data;
                                 outline_doc_target = Some(current);
                             }
+                        }
+                        if let Some(score) = self.score_view(current) {
+                            outline_data = score.read(cx).inspector_outline();
                         }
                     }
                 }
@@ -1091,8 +1159,15 @@ impl Render for Workspace {
                         .collect();
                     metadata.retain(|(key, _)| !extra.iter().any(|(k, _)| k == key));
                     metadata.extend(extra);
+                    media = view.inspector_media(w, cx);
                     if let Some(preview) = self.previews.get(&current) {
                         metadata.extend(preview.metadata());
+                    }
+                    if view.as_editor().is_some()
+                        && let Some(pages) = self.score_view(current).cloned()
+                    {
+                        metadata.extend(pages.inspector_metadata(cx));
+                        media = pages.inspector_media(w, cx);
                     }
                     if let Some(files) = view.as_directory() {
                         let files = files.read(cx);
@@ -1191,6 +1266,8 @@ impl Render for Workspace {
                 }
                 if this.toasts.dismiss_newest() {
                     cx.notify();
+                } else {
+                    this.jobs.update(cx, |jobs, cx| jobs.dismiss_newest(cx));
                 }
             }))
             .on_mouse_up(
@@ -1470,12 +1547,48 @@ impl Render for Workspace {
                                 Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
                                 _ => (String::new(), String::new()),
                             };
-                        let transforms = crate::inspector::inspector_transforms(
+                        let image = match self.views.get(&current_id) {
+                            Some(crate::tab_view::TabView::Image(view))
+                                if transforms_tab.is_some() =>
+                            {
+                                Some(view.read(cx))
+                            }
+                            _ => None,
+                        };
+                        let transforms = crate::inspector::inspector_rows(
                             transforms_tab,
                             Some(sniffed_json_language.as_str()),
                             Some(pathed_json_language.as_str()),
                             active_path,
+                            image,
                         );
+                        // #624: a multi-selection replaces single-target
+                        // transforms with the batch verbs that apply to it.
+                        let transforms = match &summary {
+                            Some(_) => self.batch_transforms(cx),
+                            None => {
+                                // #641: a row picked in a directory tab.
+                                let picked = inspected.is_none()
+                                    && self
+                                        .views
+                                        .get(&current)
+                                        .and_then(|v| v.as_directory())
+                                        .is_some_and(|f| !f.read(cx).selected_paths().is_empty());
+                                let mut rows = transforms;
+                                rows.extend(picked.then_some((
+                                    "Create Archive…",
+                                    crate::commands::Command::CreateArchive,
+                                )));
+                                rows
+                            }
+                        };
+                        // #626: presets follow their own subject, hidden
+                        // while Get Info binds the card to another file.
+                        let preset_rows = if inspected.is_some() {
+                            Vec::new()
+                        } else {
+                            self.preset_rows(cx)
+                        };
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
                             // #331: the dedicated summary card replaces the
@@ -1853,6 +1966,15 @@ impl Render for Workspace {
                                                                     w,
                                                                     cx,
                                                                 );
+                                                            } else {
+                                                                // A score's entries hold measures.
+                                                                this.run(
+                                                                    crate::score::show_measure(
+                                                                        byte_offset,
+                                                                    ),
+                                                                    w,
+                                                                    cx,
+                                                                );
                                                             }
                                                         },
                                                     ))
@@ -1875,7 +1997,7 @@ impl Render for Workspace {
                                 // Transforms section: rendered only when the
                                 // descriptor offers at least one verb; buttons
                                 // dispatch through the unified command runner.
-                                .when(!transforms.is_empty(), |d| {
+                                .when(!transforms.is_empty() || !preset_rows.is_empty(), |d| {
                                     d.child(self.inspector_section_header(
                                         "transforms",
                                         "Transforms",
@@ -1886,13 +2008,23 @@ impl Render for Workspace {
                                     .when(
                                         sections.transforms,
                                         |d| {
-                                            d.children(transforms.into_iter().map(
-                                                |(label, command)| {
-                                                    div()
+                                            d.children(
+                                                transforms
+                                                    .into_iter()
+                                                    .map(|(label, command)| {
+                                                        (label.to_owned(), command)
+                                                    })
+                                                    .chain(preset_rows)
+                                                    .map(|(label, command)| {
+                                                        div()
                                                         .id(SharedString::from(format!(
                                                             "inspector-transform-{label}"
                                                         )))
-                                                        .mt_1()
+                                                        .debug_selector({
+                                                                let label = label.clone();
+                                                                move || format!("inspector-transform-{label}")
+                                                            })
+                                                            .mt_1()
                                                         .px_2()
                                                         .py_1()
                                                         .rounded_sm()
@@ -1908,19 +2040,82 @@ impl Render for Workspace {
                                                                 this.run(command, w, cx);
                                                             },
                                                         ))
-                                                },
-                                            ))
+                                                }),
+                                            )
                                         },
                                     )
                                 })
                                 // Metadata section: existing key-value rows.
-                                .child(self.inspector_section_header(
-                                    "metadata",
-                                    "Metadata",
-                                    sections.metadata,
-                                    crate::inspector::InspectorSection::Metadata,
-                                    cx,
-                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_between()
+                                        .items_end()
+                                        .child(self.inspector_section_header(
+                                            "metadata",
+                                            "Metadata",
+                                            sections.metadata,
+                                            crate::inspector::InspectorSection::Metadata,
+                                            cx,
+                                        ))
+                                        // #650: edit the metadata of the file shown.
+                                        .children(
+                                            inspected
+                                                .as_ref()
+                                                .or_else(|| self.path(current))
+                                                .filter(|p| {
+                                                    summary.is_none()
+                                                        && p.is_file()
+                                                        && omni_core::metadata_io::EditTarget::of(p)
+                                                            .is_some()
+                                                })
+                                                .cloned()
+                                                .map(|path| {
+                                                    div()
+                                                        .id("inspector-edit-metadata")
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Edit…")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run_with_targets(
+                                                                    crate::commands::Command::EditMetadata,
+                                                                    Some(vec![path.clone()]),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                }),
+                                        )
+                                        // #644: the report of the file shown.
+                                        .children(
+                                            inspected
+                                                .as_ref()
+                                                .or_else(|| self.path(current))
+                                                .filter(|p| summary.is_none() && p.is_file())
+                                                .cloned()
+                                                .map(|path| {
+                                                    div()
+                                                        .id("inspector-export-metadata")
+                                                        .text_size(px(11.))
+                                                        .cursor_pointer()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Export JSON…")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, w, cx| {
+                                                                this.run_with_targets(
+                                                                    crate::commands::Command::ExportMetadata,
+                                                                    Some(vec![path.clone()]),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                }),
+                                        ),
+                                )
                                 .when(sections.metadata, |d| {
                                     let folder_card = if let Some((stats, count)) =
                                         folder_stats_card
@@ -2024,7 +2219,19 @@ impl Render for Workspace {
                                     // single builder site, so no Inspector
                                     // surface can drift. Heading rows keep
                                     // their pre-#399 stacked style.
-                                    d.children(folder_card).children(metadata.into_iter().enumerate().map(
+                                    let workspace = cx.weak_entity();
+                                    let media = media.map(|media| {
+                                        crate::media_inspector::render(
+                                            media,
+                                            move |command, window, cx| {
+                                                let _ = workspace.update(cx, |this, cx| {
+                                                    this.run(command, window, cx)
+                                                });
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                    d.children(folder_card).children(media).children(metadata.into_iter().enumerate().map(
                                         |(i, (label, value))| {
                                             let style = crate::inspector::metadata_row_style(
                                                 &label, &value,
@@ -2056,29 +2263,7 @@ impl Render for Workspace {
                                                     .text_size(px(11.))
                                                     .text_color(cx.theme().muted_foreground);
                                             }
-                                            let mut value_el = div()
-                                                .id(("inspector-meta-value", i))
-                                                .flex_1()
-                                                .min_w_0()
-                                                // #399 review: values ellipsize on
-                                                // one line unconditionally — the
-                                                // char budget only gates the
-                                                // tooltip, not the truncation, so
-                                                // wide glyphs and narrow sidebars
-                                                // still keep the row's shape.
-                                                .truncate();
-                                            // The same tooltip machinery the
-                                            // file lists use for truncated
-                                            // names: only truncated values
-                                            // carry the full untruncated text.
-                                            if let Some(tip) = &style.tooltip_text {
-                                                let tip = tip.clone();
-                                                value_el = value_el.tooltip(
-                                                    move |w: &mut Window, cx: &mut App| {
-                                                        Tooltip::new(tip.clone()).build(w, cx)
-                                                    },
-                                                );
-                                            }
+                                            let mut value_el = inspector_value_column(i, style.role);
                                             if style.copyable {
                                                 let click_label = label.clone();
                                                 let click_value = value.clone();
@@ -2095,13 +2280,29 @@ impl Render for Workspace {
                                                         },
                                                     ));
                                             }
+                                            if style.role == crate::inspector::MetadataRowRole::Standard {
+                                                // GPUI stores the post-ellipsis text in the layout.
+                                                // Read it on hover, after flex sizing and font shaping.
+                                                let full = SharedString::from(value);
+                                                let text = gpui::StyledText::new(full.clone());
+                                                let layout = text.layout().clone();
+                                                value_el = value_el.child(
+                                                    gpui::InteractiveText::new(("inspector-meta-text", i), text)
+                                                        .tooltip(move |_, w, cx| {
+                                                            style.value_tooltip(&full, &layout.text())
+                                                                .map(|tip| Tooltip::new(tip.to_owned()).build(w, cx))
+                                                        }),
+                                                );
+                                            } else {
+                                                value_el = value_el.child(value);
+                                            }
                                             div()
                                                 .mt_2()
                                                 .flex()
                                                 .min_w_0()
                                                 .gap_2()
                                                 .child(label_el.child(label))
-                                                .child(value_el.child(value))
+                                                .child(value_el)
                                                 .into_any_element()
                                         },
                                     ))
@@ -2110,6 +2311,9 @@ impl Render for Workspace {
                     }),
             )
             .child(self.toast_pills(cx))
+            // #462: the slideshow sits above the panes and beneath the
+            // palette, so ⌘K still works mid-show.
+            .children(self.slideshow_overlay(w, cx))
             .child(self.render_overlay(w, cx))
             // The controlled pane-menu popover (non-macOS) renders last, above
             // every overlay sibling; its guard keeps browsers hidden beneath it.
@@ -2160,6 +2364,13 @@ impl Workspace {
                     // editors stay chrome-free (issue #340).
                     let html_source =
                         is_editor && path.is_some_and(|p| omni_core::viewer::is_html_path(p));
+                    if let Some((preview, split)) = self.score_mode(tab) {
+                        let dirty = self.dirty(tab, cx);
+                        return Some(
+                            build_tab_toolbar(ToolbarViewKind::Score, dirty || !preview, dirty)
+                                .view_mode(preview, split),
+                        );
+                    }
                     if is_editor && !markdown_source && !html_source {
                         if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
                             path.map(|p| p.as_path()),
@@ -2206,10 +2417,15 @@ impl Workspace {
                 .view_mode(self.preview_only(tab) || !edit_mode, md_state.split)
                 .markdown_controls(md_state);
         }
-        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab)
-            && view.read(cx).saves_in_place()
-        {
-            toolbar = toolbar.document_structure(view.read(cx).has_tables());
+        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab) {
+            let view = view.read(cx);
+            if view.saves_in_place() {
+                toolbar = toolbar.document_structure(view.has_tables());
+            } else {
+                // #405: a copy-only save would drop formatting, so its
+                // toolbar group hides with the structural verbs.
+                toolbar = toolbar.document_formatting(false);
+            }
         }
         if kind == ToolbarViewKind::Html {
             let (has_outline, open) = self.html_outline_state(tab);
@@ -2483,6 +2699,7 @@ impl Workspace {
             .items_center()
             .gap_1()
             .children(pills)
+            .children(self.activity_pills(cx))
             .into_any_element()
     }
 
@@ -2632,4 +2849,33 @@ mod pin_button_tests {
             Some("Unpin Tab")
         );
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn inspector_tooltip_follows_the_rendered_value_column(cx: &mut gpui::TestAppContext) {
+    const VALUE: &str = "Folder";
+    struct Columns(Vec<gpui::TextLayout>);
+    impl Render for Columns {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clear();
+            div().children([120., 24.].into_iter().enumerate().map(|(i, width)| {
+                let text = gpui::StyledText::new(VALUE);
+                self.0.push(text.layout().clone());
+                div().flex().w(px(width)).child(
+                    inspector_value_column(i, crate::inspector::MetadataRowRole::Standard).child(
+                        gpui::InteractiveText::new(("inspector-test-value", i), text),
+                    ),
+                )
+            }))
+        }
+    }
+    let (columns, window) = cx.add_window_view(|_, _| Columns(Vec::new()));
+    window.update(|window, cx| {
+        window.draw(cx).clear();
+        let layouts = &columns.read(cx).0;
+        let style = crate::inspector::metadata_row_style("Kind", VALUE);
+        assert_eq!(style.value_tooltip(VALUE, &layouts[0].text()), None);
+        assert_eq!(style.value_tooltip(VALUE, &layouts[1].text()), Some(VALUE));
+    });
 }

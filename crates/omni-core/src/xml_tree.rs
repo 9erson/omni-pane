@@ -262,6 +262,31 @@ impl XmlTree {
             .position(|child| *child == node)
     }
 
+    /// The authored (prefixed) names of an element's attributes.
+    pub fn attr_names(&self, node: NodeId) -> Vec<String> {
+        if self.nodes[node].name.is_none() {
+            return Vec::new();
+        }
+        let open = &self.nodes[node].open;
+        let mut names = Vec::new();
+        let mut rest = match open.find(|c: char| c.is_ascii_whitespace()) {
+            Some(at) => &open[at..],
+            None => return names,
+        };
+        while let Some(equals) = rest.find('=') {
+            names.push(rest[..equals].trim().to_owned());
+            let value = rest[equals + 1..].trim_start();
+            let Some(quote) = value.chars().next() else {
+                break;
+            };
+            let Some(end) = value[1..].find(quote) else {
+                break;
+            };
+            rest = &value[end + 2..];
+        }
+        names
+    }
+
     /// Unescaped value of an attribute by its authored (prefixed) name.
     pub fn attr(&self, node: NodeId, name: &str) -> Option<String> {
         let open = &self.nodes[node].open;

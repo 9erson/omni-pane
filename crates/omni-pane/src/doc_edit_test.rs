@@ -27,22 +27,43 @@ impl Drop for Fixture {
     }
 }
 
-const FORMATS: [&str; 2] = ["docx", "odt"];
+const FORMATS: [&str; 3] = ["docx", "odt", "rtf"];
 
 /// A document with one body paragraph per text.
 fn write_document(path: &Path, paragraphs: &[&str]) {
-    if path.extension().unwrap() == "odt" {
-        let body: String = paragraphs
-            .iter()
-            .map(|text| format!("<text:p>{text}</text:p>"))
-            .collect();
-        crate::odt_edit::tests::build_odt(path, &body);
-    } else {
-        let body: String = paragraphs
-            .iter()
-            .map(|text| format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#))
-            .collect();
-        crate::docx_edit::tests::write_body(path, &body, &[]);
+    match path.extension().unwrap().to_str().unwrap() {
+        "odt" => {
+            let body: String = paragraphs
+                .iter()
+                .map(|text| format!("<text:p>{text}</text:p>"))
+                .collect();
+            crate::odt_edit::tests::build_odt(path, &body);
+        }
+        "rtf" => {
+            use omni_core::document_text::{Paragraph as SharedParagraph, Run};
+            let model = Document {
+                blocks: paragraphs
+                    .iter()
+                    .map(|text| {
+                        Block::Paragraph(SharedParagraph {
+                            runs: vec![Run::plain(*text)],
+                            list: None,
+                            source: Default::default(),
+                        })
+                    })
+                    .collect(),
+            };
+            std::fs::write(path, omni_core::rtf::write_rtf(&model).unwrap()).unwrap();
+        }
+        _ => {
+            let body: String = paragraphs
+                .iter()
+                .map(|text| {
+                    format!(r#"<w:p><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#)
+                })
+                .collect();
+            crate::docx_edit::tests::write_body(path, &body, &[]);
+        }
     }
 }
 
@@ -230,6 +251,134 @@ fn formatting_applies_from_every_surface_and_survives_reopening(cx: &mut TestApp
     }
 }
 
+/// #405: the explicit heading and list setters dispatch identically on
+/// every editable format — same rows, same draft effect, same round trip.
+#[gpui::test]
+fn the_control_matrix_dispatches_identically_across_formats(cx: &mut TestAppContext) {
+    use crate::docx::{DocFormat, doc_menu_row_applies};
+    for format in FORMATS {
+        let f = Fixture::editing(cx, format, &["alpha beta", "gamma delta"]);
+        // Every new row is registered on every editable format (Title is
+        // gated off ODT, which cannot store one).
+        let mut expected = [
+            DocCommand::SetHeading(2),
+            DocCommand::SetHeading(6),
+            DocCommand::ClearHeading,
+            DocCommand::SetListKind(ListKind::Bullet),
+            DocCommand::SetListKind(ListKind::Ordered),
+            DocCommand::ClearList,
+        ];
+        expected.sort_by_key(|verb| format!("{verb:?}"));
+        let palette: Vec<Command> = f
+            .palette(cx)
+            .into_iter()
+            .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+            .collect();
+        for verb in &expected {
+            assert!(palette.contains(&doc(*verb)), "{format} {verb:?}");
+            assert!(
+                doc_menu_row_applies(DocFormat::from_path(&f.path), &doc(*verb)),
+                "{format} {verb:?}"
+            );
+        }
+        let title_stored = format != "odt";
+        assert_eq!(
+            palette.contains(&doc(DocCommand::SetHeading(0))),
+            title_stored,
+            "{format}"
+        );
+        assert_eq!(
+            doc_menu_row_applies(
+                DocFormat::from_path(&f.path),
+                &doc(DocCommand::SetHeading(0))
+            ),
+            title_stored,
+            "{format}"
+        );
+        if title_stored {
+            for verb in [DocCommand::SetHeading(0)] {
+                assert!(palette.contains(&doc(verb)), "{format} {verb:?}");
+            }
+        }
+
+        let level = |doc: &Document, block: usize| match &doc.blocks[block] {
+            Block::Heading { level, .. } => Some(*level),
+            _ => None,
+        };
+        let kind = |doc: &Document, block: usize| match &doc.blocks[block] {
+            Block::Paragraph(paragraph) => paragraph.list.map(|mark| mark.kind),
+            _ => None,
+        };
+
+        // Run styles through the shared commands.
+        f.select(cx, 0..5);
+        f.run(cx, DocCommand::Bold);
+        f.run(cx, DocCommand::Italic);
+        let style = style_at(&f.draft(cx), 0);
+        assert!(style.bold && style.italic, "{format}");
+
+        // Heading levels, title (where storable), and the explicit none.
+        f.select(cx, 13..13);
+        f.run(cx, DocCommand::SetHeading(2));
+        assert_eq!(level(&f.draft(cx), 1), Some(2), "{format}");
+        assert!(f.status(cx).contains("heading 2"), "{format}");
+        if title_stored {
+            f.run(cx, DocCommand::SetHeading(0));
+            assert_eq!(level(&f.draft(cx), 1), Some(0), "{format}");
+            assert!(f.status(cx).contains("title"), "{format}");
+        }
+        f.run(cx, DocCommand::SetHeading(6));
+        assert_eq!(level(&f.draft(cx), 1), Some(6), "{format}");
+        f.run(cx, DocCommand::ClearHeading);
+        assert_eq!(level(&f.draft(cx), 1), None, "{format}");
+        assert!(f.status(cx).contains("body text"), "{format}");
+
+        // List kinds and the explicit none.
+        f.run(cx, DocCommand::SetListKind(ListKind::Bullet));
+        assert_eq!(kind(&f.draft(cx), 1), Some(ListKind::Bullet), "{format}");
+        assert!(f.status(cx).contains("bulleted"), "{format}");
+        f.run(cx, DocCommand::SetListKind(ListKind::Ordered));
+        assert_eq!(kind(&f.draft(cx), 1), Some(ListKind::Ordered), "{format}");
+        assert!(f.status(cx).contains("numbered"), "{format}");
+        f.run(cx, DocCommand::ClearList);
+        assert_eq!(kind(&f.draft(cx), 1), None, "{format}");
+        assert!(f.status(cx).contains("outside any list"), "{format}");
+
+        // The whole matrix survives the round trip.
+        let draft = f.draft(cx);
+        f.command(cx, Command::Save);
+        assert_eq!(f.status(cx), "Saved", "{format}");
+        assert!(!f.dirty(cx));
+        let saved = f.on_disk();
+        assert!(
+            omni_core::document_text::preserves(&draft, &saved),
+            "{format}"
+        );
+        assert!(style_at(&saved, 0).bold && style_at(&saved, 0).italic);
+        assert_eq!(level(&saved, 1), None);
+        assert_eq!(kind(&saved, 1), None);
+    }
+}
+
+/// The title command does not reach an ODT tab at all — the applicability
+/// gate drops it (ODT cannot store a title), so the draft stays savable
+/// and the file untouched. The save-time refusal for titles that arrive by
+/// other means is the classifier's own job (omni-core ODT tests).
+#[gpui::test]
+fn odt_tabs_never_receive_the_title_command(cx: &mut TestAppContext) {
+    let f = Fixture::editing(cx, "odt", &["alpha beta", "gamma delta"]);
+    f.select(cx, 13..13);
+    f.run(cx, DocCommand::SetHeading(0));
+    assert!(matches!(&f.draft(cx).blocks[1], Block::Paragraph(_)));
+    assert!(!f.dirty(cx));
+    f.command(cx, Command::Save);
+    assert_eq!(f.status(cx), "No unsaved changes.");
+    assert_eq!(
+        omni_core::document_text::plain_text(&f.on_disk()),
+        "alpha beta\n\ngamma delta"
+    );
+}
+
 #[gpui::test]
 fn typing_and_formatting_share_one_undo_history(cx: &mut TestAppContext) {
     let f = Fixture::editing(cx, "odt", &["one two"]);
@@ -340,6 +489,13 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(live(cx), expected, "the menu offers every row");
     let rows = f.palette(cx);
+    // This fixture is an ODT tab: the Title row rides the #405
+    // `TitledDocument` scope and stays off it (the matrix test covers the
+    // formats that do store a title).
+    let expected: Vec<Command> = expected
+        .into_iter()
+        .filter(|verb| *verb != doc(DocCommand::SetHeading(0)))
+        .collect();
     assert!(expected.iter().all(|verb| rows.contains(verb)));
     let buttons = toolbar(cx);
     assert_eq!(buttons[0].0, Command::Save);
@@ -364,10 +520,10 @@ fn list_and_heading_steps_report_where_the_paragraph_landed(cx: &mut TestAppCont
         assert_eq!(kind(&f.draft(cx)), Some(ListKind::Ordered));
         assert!(f.status(cx).contains("numbered"));
         f.run(cx, DocCommand::CycleHeading);
-        let first = if format == "docx" {
-            "title"
-        } else {
+        let first = if format == "odt" {
             "heading 1"
+        } else {
+            "title"
         };
         assert!(f.status(cx).contains(first), "{format}: {}", f.status(cx));
         f.command(cx, Command::Save);
@@ -431,8 +587,110 @@ fn reading_position_survives_reopening_and_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rtf_opens_read_only_without_any_edit_or_save_verb(cx: &mut TestAppContext) {
+fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) {
     use crate::docx::{DocFormat, doc_menu_row_applies};
+    let f = Fixture::open(cx, "letter.rtf", |path| {
+        std::fs::write(
+            path,
+            br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;\red192\green0\blue0;}{\stylesheet{\s0 Normal;}{\s1 heading 1;}}\pard\s1 Title\par\pard plain Caf\'e9\par two}",
+        )
+        .unwrap();
+    });
+    let view = f.view(cx);
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(
+        rows.contains(&(
+            "Editing".into(),
+            "Styled text · formatting is kept when you save · blank lines start new paragraphs"
+                .into()
+        )),
+        "{rows:?}"
+    );
+    assert_eq!(
+        omni_core::document_text::plain_text(&f.on_disk()),
+        "Title\n\nplain Café\n\ntwo"
+    );
+
+    // Shared rows apply on RTF tabs; DOCX-only rows never appear.
+    let palette: Vec<Command> = f
+        .palette(cx)
+        .into_iter()
+        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+        .collect();
+    assert!(palette.contains(&doc(DocCommand::ZoomIn)));
+    for row in &palette {
+        assert!(doc_menu_row_applies(DocFormat::Rtf, row), "{row:?}");
+    }
+    for verb in [DocCommand::ToggleEdit, DocCommand::SaveEdits] {
+        assert!(palette.contains(&doc(verb)), "{verb:?}");
+        assert!(doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
+    }
+    for verb in [
+        DocCommand::Bold,
+        DocCommand::Italic,
+        DocCommand::CycleHeading,
+    ] {
+        assert!(!palette.contains(&doc(verb)), "{verb:?} waits for Edit");
+    }
+    // #645: the shared-model text export applies; DOCX-package verbs do not.
+    assert!(palette.contains(&doc(DocCommand::Export(crate::docx::DocExport::Text))));
+    for verb in [
+        DocCommand::Export(crate::docx::DocExport::Media),
+        DocCommand::Review(crate::docx::DocPanel::Comments),
+        DocCommand::Review(crate::docx::DocPanel::Revisions),
+        DocCommand::Review(crate::docx::DocPanel::Assets),
+        DocCommand::Review(crate::docx::DocPanel::Compare),
+    ] {
+        assert!(!palette.contains(&doc(verb)), "{verb:?}");
+        assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
+    }
+    let _ = DocFormat::from_path(&f.path);
+
+    // The Preview | Edit toolbar shows like the other formats.
+    let toolbar = cx.update(|cx| {
+        let workspace = f.workspace.read(cx);
+        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
+    });
+    assert!(toolbar.is_some());
+
+    // Edit: type and commit formatting through the shared commands.
+    f.run(cx, DocCommand::ToggleEdit);
+    assert_eq!(f.text(cx), "Title\n\nplain Café\n\ntwo");
+    let palette: Vec<Command> = f
+        .palette(cx)
+        .into_iter()
+        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
+        .collect();
+    assert!(palette.contains(&doc(DocCommand::Bold)));
+    f.select(cx, 7..12);
+    f.key(cx, "cmd-b");
+    f.select(cx, 23..23);
+    f.key(cx, "x");
+    assert_eq!(f.text(cx), "Title\n\nplain Café\n\ntwox");
+    assert!(f.dirty(cx), "formatting alone is an unsaved change");
+    f.command(cx, Command::Save);
+    assert_eq!(f.status(cx), "Saved");
+    assert!(!f.dirty(cx));
+    let saved = f.on_disk();
+    assert_eq!(
+        omni_core::document_text::plain_text(&saved),
+        "Title\n\nplain Café\n\ntwox"
+    );
+    assert!(saved.blocks[1].runs().unwrap()[0].style().bold);
+
+    // Reopen shows the saved state.
+    f.command(cx, Command::Close);
+    f.command(cx, Command::ReopenClosedTab);
+    let reopened = f.on_disk();
+    assert_eq!(
+        omni_core::document_text::plain_text(&reopened),
+        "Title\n\nplain Café\n\ntwox"
+    );
+    assert!(reopened.blocks[1].runs().unwrap()[0].style().bold);
+}
+
+#[gpui::test]
+fn rtf_reports_dropped_features_and_refuses_their_saves(cx: &mut TestAppContext) {
     let f = Fixture::open(cx, "letter.rtf", |path| {
         std::fs::write(
             path,
@@ -442,53 +700,32 @@ fn rtf_opens_read_only_without_any_edit_or_save_verb(cx: &mut TestAppContext) {
     });
     let bytes = std::fs::read(&f.path).unwrap();
     let view = f.view(cx);
-    let notice = cx.update(|cx| view.read(cx).metadata());
-    assert!(notice.contains(&("Preview limits".into(), "Not shown: footnotes.".into())));
-    assert!(notice.contains(&("Editing".into(), "Read-only".into())));
+    let rows = cx.update(|cx| view.read(cx).metadata());
+    assert!(rows.contains(&(
+        "Preview limits".into(),
+        "Saving would drop footnotes. Not shown: footnotes.".into()
+    )));
+    assert!(rows.contains(&("Editing".into(), "Save refused".into())));
     assert_eq!(
         omni_core::document_text::plain_text(&f.on_disk()),
         "Café 日\n\ntwo"
     );
 
-    // No Edit toolbar, and only zoom rows in the palette and menu.
-    let toolbar = cx.update(|cx| {
-        let workspace = f.workspace.read(cx);
-        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
-    });
-    assert!(toolbar.is_none());
-    let rows: Vec<Command> = f
-        .palette(cx)
-        .into_iter()
-        .filter(|row| matches!(row, Command::Viewer(ViewerCommand::Doc(_))))
-        .collect();
-    assert!(rows.contains(&doc(DocCommand::ZoomIn)));
-    for row in &rows {
-        assert!(doc_menu_row_applies(DocFormat::Rtf, row), "{row:?}");
-    }
-    for verb in [
-        DocCommand::ToggleEdit,
-        DocCommand::SaveEdits,
-        DocCommand::Bold,
-        DocCommand::Export(crate::docx::DocExport::Text),
-    ] {
-        assert!(!rows.contains(&doc(verb)), "{verb:?}");
-        assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
-        f.run(cx, verb);
-    }
-    // Even called directly, neither path does anything.
-    f.window
-        .update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.apply_doc_command(DocCommand::ToggleEdit, window, cx);
-                assert!(!view.is_editing());
-                view.apply_doc_command(DocCommand::SaveEdits, window, cx);
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
-    assert_eq!(f.status(cx), "RTF files are read-only.");
+    // Editing still opens (simplified), but saving refuses and the file
+    // stays untouched, so the close prompt keeps protecting the draft.
+    f.run(cx, DocCommand::ToggleEdit);
+    f.select(cx, 0..5);
+    f.key(cx, "cmd-b");
+    assert!(f.dirty(cx));
     f.command(cx, Command::Save);
+    assert!(f.status(cx).contains("drop"), "{}", f.status(cx));
+    assert!(f.dirty(cx));
     assert_eq!(std::fs::read(&f.path).unwrap(), bytes);
+    // The DOCX-only export rows stay off the RTF tab even in Edit mode.
+    assert!(
+        !f.palette(cx)
+            .contains(&doc(DocCommand::Export(crate::docx::DocExport::Media)))
+    );
 }
 
 #[test]
@@ -529,6 +766,21 @@ fn the_outline_navigates_every_format_and_word_panels_stay_on_word(cx: &mut Test
                         text(2)
                     ),
                 );
+            } else if format == "rtf" {
+                // \s is a paragraph style: every filler \par needs its own
+                // \pard reset, or it inherits the previous heading style.
+                let body = format!(
+                    r"\pard\s1 One\par{}\pard\s3 Two\par{}",
+                    "\\pard\\par".repeat(60),
+                    "\\pard\\par".repeat(60)
+                );
+                std::fs::write(
+                    path,
+                    format!(
+                        r"{{\rtf1\ansi{{\stylesheet{{\s0 Normal;}}{{\s1 heading 1;}}{{\s3 heading 3;}}}}{body}}}"
+                    ),
+                )
+                .unwrap();
             } else {
                 let text = |n: usize| -> String {
                     filler(n)
@@ -733,13 +985,36 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
     let bytes = std::fs::read(&f.path).unwrap();
     f.run(cx, DocCommand::ToggleEdit);
     let rows = f.palette(cx);
-    assert!(rows.contains(&doc(DocCommand::Bold)));
     let toolbar = cx.update(|cx| {
         let workspace = f.workspace.read(cx);
         workspace
             .tab_toolbar_descriptor(workspace.state.current(), cx)
             .unwrap()
     });
+    // #405: formatting rows are gated like the structural ones — a
+    // copy-only save would drop them, so the palette and toolbar hide them.
+    for verb in [
+        DocCommand::Bold,
+        DocCommand::Italic,
+        DocCommand::Underline,
+        DocCommand::Strikethrough,
+        DocCommand::CycleHeading,
+        DocCommand::ToggleList,
+        DocCommand::SetHeading(1),
+        DocCommand::ClearHeading,
+        DocCommand::SetListKind(ListKind::Bullet),
+        DocCommand::ClearList,
+        DocCommand::AddParagraph,
+        DocCommand::RemoveParagraph,
+    ] {
+        assert!(!rows.contains(&doc(verb)));
+        assert!(
+            toolbar
+                .left_buttons()
+                .iter()
+                .all(|button| TabView::toolbar_command(button.action) != doc(verb))
+        );
+    }
     for verb in [DocCommand::AddParagraph, DocCommand::RemoveParagraph] {
         assert!(!rows.contains(&doc(verb)));
         assert!(
@@ -763,6 +1038,63 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
 }
 
 #[gpui::test]
+fn copy_only_documents_disable_the_formatting_controls_with_the_explanation(
+    cx: &mut TestAppContext,
+) {
+    // Contrast first: a plain document keeps the controls live.
+    let plain = Fixture::editing(cx, "docx", &["text"]);
+    let view = plain.view(cx);
+    assert!(!cx.update(|cx| view.read(cx).formatting_controls_disabled()));
+    for format in FORMATS {
+        let f = Fixture::open(cx, &format!("complex.{format}"), |path| {
+            match path.extension().unwrap().to_str().unwrap() {
+                "odt" => crate::odt_edit::tests::build_odt(
+                    path,
+                    r#"<text:p>keep</text:p><draw:frame xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" svg:width="1cm" svg:height="1cm" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"><draw:text-box><text:p>framed</text:p></draw:text-box></draw:frame>"#,
+                ),
+                "rtf" => std::fs::write(path, br"{\rtf1 keep{\pict\wmetafile8 0102}}").unwrap(),
+                _ => {
+                    crate::docx_edit::tests::write_body(
+                        path,
+                        "<w:p><w:r><w:t>text</w:t></w:r><w:hyperlink/></w:p>",
+                        &[],
+                    );
+                }
+            }
+        });
+        f.run(cx, DocCommand::ToggleEdit);
+        let view = f.view(cx);
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(view.formatting_controls_disabled(), "{format}");
+            // #405: every formatting verb is gated like the structural ones.
+            for verb in [
+                DocCommand::Bold,
+                DocCommand::Italic,
+                DocCommand::Underline,
+                DocCommand::Strikethrough,
+                DocCommand::CycleHeading,
+                DocCommand::ToggleList,
+                DocCommand::SetHeading(1),
+                DocCommand::ClearHeading,
+                DocCommand::SetListKind(ListKind::Bullet),
+                DocCommand::ClearList,
+            ] {
+                assert!(!view.row_is_live(&doc(verb)), "{verb:?} on {format}");
+            }
+            // The existing copy-only explanation still renders beside the
+            // disabled controls.
+            let messages = view.status_messages(cx).join(" ");
+            assert!(
+                messages.contains("export a copy to keep your changes")
+                    || messages.contains("features that would drop"),
+                "{format}: {messages}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
     for format in FORMATS {
         let f = Fixture::open(cx, &format!("table.{format}"), |path| {
@@ -771,6 +1103,8 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
                     path,
                     r#"<text:p>x</text:p><table:table xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>"#,
                 );
+            } else if format == "rtf" {
+                std::fs::write(path, br"{\rtf1\ansi x\par\trowd\intbl a\cell b\cell\row}").unwrap();
             } else {
                 crate::docx_edit::tests::write_body(
                     path,
@@ -843,5 +1177,51 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
         assert_eq!(f.text(cx), "x\n\na\tb");
         f.command(cx, Command::Save);
         assert_eq!(f.status(cx), "Saved");
+    }
+}
+
+/// #405: the Edit-mode control row's pickers carry exactly the registry
+/// rows, under the same labels and the same per-format applicability, and
+/// none of the setters takes a default keybinding away from anything.
+#[test]
+fn the_control_row_pickers_match_the_registry_rows() {
+    use crate::command_registry::{CONTEXT_BINDINGS, palette_label};
+    use crate::docx::{DocFormat, heading_picker_rows, list_picker_rows};
+    let rows = |format| {
+        heading_picker_rows(format)
+            .into_iter()
+            .chain(list_picker_rows())
+    };
+    for format in [DocFormat::Docx, DocFormat::Odt, DocFormat::Rtf] {
+        for (label, command) in rows(format) {
+            // One dispatch truth: every picker row is a registered palette
+            // row with the same label.
+            assert_eq!(palette_label(&doc(command)), Some(label), "{format:?}");
+            // And the same applicability as the context menu.
+            assert!(
+                crate::docx::doc_menu_row_applies(format, &doc(command)),
+                "{format:?} {label}"
+            );
+        }
+    }
+    // ODT cannot store a title: the heading picker hides it there only.
+    assert!(
+        heading_picker_rows(DocFormat::Docx)
+            .iter()
+            .any(|(label, _)| *label == "Title")
+    );
+    assert!(
+        !heading_picker_rows(DocFormat::Odt)
+            .iter()
+            .any(|(label, _)| *label == "Title")
+    );
+    // No default keybinding: formatting toggles stay palette-only.
+    for (_, command) in rows(DocFormat::Docx) {
+        assert!(
+            !CONTEXT_BINDINGS
+                .iter()
+                .any(|(_, bound, _)| bound == &doc(command)),
+            "{command:?} took a default keybinding"
+        );
     }
 }

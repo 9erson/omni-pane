@@ -134,8 +134,7 @@ impl FolderCounts {
         }
     }
 
-    /// Drop every entry under `prefix` (a moved or trashed ancestor).
-    #[cfg(test)]
+    /// Drop every entry under `prefix` (a moved, trashed, or ejected ancestor).
     pub(super) fn invalidate_under(&mut self, prefix: &Path) {
         self.entries
             .retain(|(path, _), _| !path.starts_with(prefix));
@@ -152,6 +151,11 @@ impl FolderCounts {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, path: &Path) -> bool {
+        self.entries.keys().any(|(p, _)| p == path)
+    }
 }
 
 /// Merge a completed folder count onto matching selectable folder rows in
@@ -164,6 +168,7 @@ pub(super) fn apply_folder_count(rows: &mut [Row], folder: &Path, count: ItemCou
         if row.folder
             && !row.missing
             && !row.section.is_header()
+            && !row.section.is_fixed()
             && !row.placeholder
             && row.path == folder
         {
@@ -183,6 +188,8 @@ pub(super) fn folders_needing_counts(rows: &[Row]) -> Vec<PathBuf> {
             r.folder
                 && !r.missing
                 && !r.section.is_header()
+                // Counting reads the folder; fixed rows wait to be expanded.
+                && !r.section.is_fixed()
                 && !r.placeholder
                 && r.item_count.is_none()
         })
@@ -378,6 +385,8 @@ mod tests {
             depth: 0,
             folder,
             favorite: false,
+            band: omni_core::sidebar::SidebarSection::Workspace,
+            label: None,
             section,
             missing,
             kind: String::new(),
@@ -430,7 +439,7 @@ mod tests {
             row("/a", true, RowSection::Entry, false),  // needs count
             row("/b", false, RowSection::Entry, false), // file
             row("/c", true, RowSection::Entry, true),   // missing
-            row("/d", true, RowSection::WorkspaceDivider, false), // header
+            row("/d", true, RowSection::WorkspaceHeader, false), // header
         ];
         let placeholder = {
             let mut r = row("/e", true, RowSection::Entry, false);

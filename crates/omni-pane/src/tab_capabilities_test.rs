@@ -15,7 +15,8 @@ use crate::tab_capabilities::ZoomGesture;
 use crate::tab_view::{ErrorTab, TabView};
 use crate::terminal::Terminal;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, ScoreCommand, SheetCommand,
+    ViewerCommand,
 };
 use crate::{Database, Preferences, Workspace};
 
@@ -74,6 +75,8 @@ fn every_kind(
         ("json", "a.json", ViewerKind::Json),
         ("video", "a.mp4", ViewerKind::Video),
         ("epub", "a.epub", ViewerKind::Epub),
+        ("slides", "a.pptx", ViewerKind::Slides),
+        ("score", "a.musicxml", ViewerKind::Score),
     ]
     .into_iter()
     .enumerate()
@@ -134,7 +137,7 @@ fn every_kind_answers_the_capability_queries(cx: &mut TestAppContext) {
                 let views = every_kind(&dir, w, cx);
                 assert_eq!(
                     kinds_where(&views, |v| v.capabilities().edits().is_some()),
-                    ["pdf", "sheet", "audio", "doc"],
+                    ["image", "pdf", "sheet", "audio", "doc"],
                     "kinds that own savable edits"
                 );
                 assert!(
@@ -322,7 +325,8 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
                     "Read-only · 3 B",
                 ),
                 ("editor", "1 line · 0 words", "text · 0 B"),
-                ("directory", "10 items", shown.as_str()),
+                ("directory", "12 items", shown.as_str()),
+                ("score", "No music", "MusicXML · 2 B"),
                 ("terminal", shown.as_str(), "Terminal"),
                 ("error", "Cannot open", "Unavailable"),
             ] {
@@ -366,6 +370,7 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
             ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomBy(1.25))),
             ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomBy(1.25))),
             ("doc", ViewerCommand::Doc(DocCommand::ZoomBy(1.25))),
+            ("score", ViewerCommand::Score(ScoreCommand::ZoomBy(1.25))),
         ]
     );
     assert_eq!(
@@ -375,6 +380,7 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
             ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomFit)),
             ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomActual)),
             ("doc", ViewerCommand::Doc(DocCommand::ZoomActual)),
+            ("score", ViewerCommand::Score(ScoreCommand::ZoomFit)),
         ]
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -431,4 +437,28 @@ fn registry_applicability_agrees_with_the_live_view(cx: &mut TestAppContext) {
         })
         .unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn model3d_viewer_shares_metadata_with_footer_and_inspector(cx: &mut TestAppContext) {
+    let dir = scratch_dir("model3d");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 3 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
+    let (window, workspace) = workspace_window(cx, vec![path.clone()]);
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let view = &workspace.views[&workspace.state.current()];
+                assert!(
+                    view.inspector_metadata(cx)
+                        .contains(&("Triangles".into(), "1".into()))
+                );
+                let info = view.footer_info(None, None, w, cx);
+                assert!(info.left.contains("3 × 4 × 0"), "{info:?}");
+                assert!(info.right.contains("OBJ"), "{info:?}");
+                assert!(!view.is_dirty(cx));
+            });
+        })
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

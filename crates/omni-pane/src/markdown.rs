@@ -256,6 +256,14 @@ impl MarkdownView {
         }
     }
 
+    /// The text Start Speaking reads (#464): the rendered block model's
+    /// prose in reading order — the same parse the viewer already shows.
+    /// An empty document honestly offers nothing.
+    pub fn speech_text(&self) -> Option<String> {
+        let text = omni_core::speech::markdown_speech_text(&self.doc);
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.watch.set_path(path.clone());

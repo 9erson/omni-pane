@@ -1,44 +1,23 @@
-//! Safe off-main-thread SVG rasterization (#377).
+//! Safe off-main-thread SVG rasterization for the viewer (#377).
 //!
-//! `omni-core` stays free of `resvg`/`usvg`; this module is the only place the
-//! image viewer touches them. The system font database is loaded once, lazily,
-//! on whatever background thread first renders an SVG, so app launch never
-//! stalls while embedded `<text>` still renders accurately. External image
-//! hrefs (remote URLs and arbitrary local filesystem paths) are blocked;
-//! embedded `data:` URIs keep working.
+//! Parsing options, fonts and the file converters live in
+//! [`omni_core::svg_render`]; this module turns trees into GPUI images. The
+//! system font database is loaded once, lazily, on whatever background thread
+//! first renders an SVG, so app launch never stalls.
 
 use gpui::RenderImage;
-use omni_core::viewer::{
-    SvgXmlError, clamp_svg_logical_size, plan_svg_raster_target, prepare_svg_for_render,
-};
-use std::sync::{Arc, LazyLock};
+#[cfg(test)]
+use omni_core::convert::exec::SvgSize;
+use omni_core::svg_render::prepare_source;
+#[cfg(test)]
+use omni_core::svg_render::{rasterize_rgba, svg_to_pdf};
+pub(crate) use omni_core::svg_render::{register_converters, svg_usvg_options};
+use omni_core::viewer::{clamp_svg_logical_size, plan_svg_raster_target};
+use std::sync::Arc;
 
 /// Initial raster scale: 2x Retina, bounded by the core planner.
 pub(crate) const SVG_RASTER_SCALE: f64 = 2.0;
 
-/// Process-wide system font database, initialized on the background thread of
-/// the first SVG render so app launch never pays the system font scan.
-static SVG_FONTDB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut db = usvg::fontdb::Database::new();
-    db.load_system_fonts();
-    Arc::new(db)
-});
-
-/// `usvg` options for the viewer: no `resources_dir` resolution and an image
-/// href resolver that blocks external URLs and arbitrary local filesystem
-/// reads while preserving embedded `data:` URIs.
-pub(crate) fn svg_usvg_options() -> usvg::Options<'static> {
-    let mut options = usvg::Options::default();
-    options.resources_dir = None;
-    options.fontdb = SVG_FONTDB.clone();
-    options.image_href_resolver = usvg::ImageHrefResolver {
-        resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-        resolve_string: Box::new(|_href: &str, _options: &usvg::Options| None),
-    };
-    options
-}
-
-/// A fully rasterized SVG, ready to hand to GPUI off the main thread.
 pub(crate) struct SvgRaster {
     /// Logical size (clamped to at least 1×1 px).
     pub logical: (u32, u32),
@@ -82,15 +61,14 @@ pub(crate) fn rasterize_svg_for_target(
     render_tree(tree, size, logical, target, capped)
 }
 
-fn prepare_source(text: &str) -> Result<String, String> {
-    let prepared: omni_core::viewer::PreparedSvg =
-        prepare_svg_for_render(text).map_err(|err: SvgXmlError| {
-            format!(
-                "XML error at line {}, col {}: {}",
-                err.line, err.col, err.message
-            )
-        })?;
-    Ok(prepared.text)
+/// Rasterize one page SVG from the score engraver to exactly `target`
+/// pixels. Its size is the engraver's doing, so the file size cap for SVG
+/// documents does not apply.
+pub(crate) fn rasterize_page(svg: &str, target: (u32, u32)) -> Result<Arc<RenderImage>, String> {
+    let tree = usvg::Tree::from_str(svg, &svg_usvg_options())
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size();
+    Ok(render_tree(tree, size, target, target, false)?.image)
 }
 
 fn render_tree(
@@ -120,30 +98,11 @@ fn render_tree(
     })
 }
 
-/// Shared RGBA-to-BGRA conversion helper: converts a `tiny_skia` premultiplied
-/// RGBA pixmap into a GPUI [`RenderImage`] frame off the main thread. Pixels
-/// are un-premultiplied, then the R and B channels are swapped to the BGRA
-/// layout GPUI expects (same swap as `viewer::rgba_to_bgra_frame`).
+/// Hands the converters in `omni-core` their SVG renderers.
+/// A `tiny_skia` premultiplied pixmap as a GPUI frame, off the main thread:
+/// un-premultiplied, then swapped to the BGRA layout GPUI expects.
 pub(crate) fn pixmap_to_render_image(pixmap: tiny_skia::Pixmap) -> Arc<RenderImage> {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let mut rgba = image::RgbaImage::from_raw(width, height, pixmap.take())
-        .expect("pixmap dimensions match the buffer");
-    for pixel in rgba.chunks_exact_mut(4) {
-        let alpha = pixel[3] as u32;
-        if alpha < 255 {
-            let round = alpha / 2;
-            let un = |c: u8| {
-                if alpha == 0 {
-                    0
-                } else {
-                    (((c as u32 * 255 + round) / alpha).min(255)) as u8
-                }
-            };
-            pixel[0] = un(pixel[0]);
-            pixel[1] = un(pixel[1]);
-            pixel[2] = un(pixel[2]);
-        }
-    }
+    let rgba = omni_core::svg_render::unpremultiplied(pixmap);
     // The shared helper swaps premultiplied-free RGBA into the BGRA frame
     // GPUI expects (viewer::rgba_to_bgra_frame).
     crate::viewer::rgba_to_render_image(rgba)
@@ -273,6 +232,71 @@ mod tests {
         );
         let err = err_of(rasterize_svg(&source));
         assert!(err.contains("4 MiB"), "got: {err}");
+    }
+
+    fn svg_file(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"20\">{body}</svg>"
+        );
+        std::fs::write(&path, svg).unwrap();
+        (dir, path)
+    }
+
+    #[::core::prelude::v1::test]
+    fn converter_rasters_at_each_requested_size() {
+        let (_dir, path) = svg_file("<rect width=\"10\" height=\"20\" fill=\"red\"/>");
+        for (size, expected) in [
+            (SvgSize::AtLeast(0), (10, 20)),
+            (SvgSize::AtLeast(40), (20, 40)),
+            (SvgSize::Scale(3.0), (30, 60)),
+            (SvgSize::Canvas(40, 40), (40, 40)),
+        ] {
+            let image = rasterize_rgba(&path, size).unwrap();
+            assert_eq!(image.dimensions(), expected, "{size:?}");
+        }
+        // Fitted and centred: the sides of a square canvas stay clear.
+        let boxed = rasterize_rgba(&path, SvgSize::Canvas(40, 40)).unwrap();
+        assert_eq!(boxed.get_pixel(0, 20)[3], 0);
+        assert_eq!(boxed.get_pixel(20, 20).0, [255, 0, 0, 255]);
+        assert!(rasterize_rgba(&path, SvgSize::Canvas(10_000, 10_000)).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn pdf_export_keeps_vector_paths_and_blocks_external_images() {
+        let (_dir, path) = svg_file(
+            "<rect width=\"5\" height=\"5\" fill=\"red\"/>\
+             <image width=\"5\" height=\"5\" href=\"/etc/hosts\"/>\
+             <image width=\"5\" height=\"5\" href=\"http://example.com/a.png\"/>",
+        );
+        let pdf = svg_to_pdf(&path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let has_image = doc.objects.values().any(|object| {
+            object.as_stream().is_ok_and(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .is_ok_and(|v| v.as_name().is_ok_and(|name| name == b"Image"))
+            })
+        });
+        assert!(!has_image, "no raster or external image is embedded");
+        let content: Vec<u8> = doc
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .flat_map(|stream| {
+                stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone())
+            })
+            .collect();
+        let content = String::from_utf8_lossy(&content);
+        assert!(
+            content.split_whitespace().any(|op| op == "f"),
+            "a fill operator: {content}"
+        );
     }
 
     #[::core::prelude::v1::test]

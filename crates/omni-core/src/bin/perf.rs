@@ -390,7 +390,6 @@ fn main() {
     let state_path = dir.join("explorer-state.json");
     let persisted = ExplorerState {
         last_folder: Some(dir.clone()),
-        favorites_expanded: true,
     };
     explorer_state::save_explorer_state(&state_path, &persisted).expect("write explorer state");
     let state_bytes = fs::metadata(&state_path).expect("state metadata").len();

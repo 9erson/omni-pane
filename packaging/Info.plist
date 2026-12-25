@@ -25,5 +25,22 @@
             <key>LSItemContentTypes</key><array><string>public.folder</string></array>
         </dict>
     </array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Omni Pane looks for network scanners when you import from a scanner.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_scanner._tcp</string>
+		<string>_uscan._tcp</string>
+		<string>_uscans._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Omni Pane uses the camera only when you take a photo to import or to capture a signature.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Omni Pane suggests your own name, email, phone and address while you fill PDF forms. Nothing leaves this Mac.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+  </dict>
 </dict>
 </plist>

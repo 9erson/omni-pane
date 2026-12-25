@@ -12,6 +12,8 @@
 pub enum ToolbarViewKind {
     Markdown,
     Html,
+    /// Plain-text MusicXML.
+    Score,
     Word,
     Spreadsheet,
     Audio,
@@ -39,6 +41,11 @@ pub enum ToolbarAction {
     HtmlSplit,
     /// Toggle the HTML heading outline drawer.
     HtmlToggleOutline,
+    /// Show the engraved pages alone.
+    ScorePreview,
+    /// Edit the MusicXML text.
+    ScoreEdit,
+    ScoreSplit,
     /// Toggle Word document preview/edit.
     WordToggleEdit,
     /// Document formatting verbs, Edit mode only.
@@ -144,7 +151,9 @@ impl TabToolbar {
             v.len() == 3
                 && matches!(
                     v[2].action,
-                    ToolbarAction::MarkdownSplit | ToolbarAction::HtmlSplit
+                    ToolbarAction::MarkdownSplit
+                        | ToolbarAction::HtmlSplit
+                        | ToolbarAction::ScoreSplit
                 )
         }) {
             views[0].active = preview;
@@ -203,6 +212,26 @@ impl TabToolbar {
             if tables {
                 self.left.extend(CELL_BUTTONS);
             }
+        }
+        self
+    }
+
+    /// Drops the formatting group from a copy-only document's Edit toolbar
+    /// (#405): only an exported copy keeps formatting. Find stays — typed
+    /// edits survive in a copy, and replacing is typed editing too.
+    pub fn document_formatting(mut self, keeps: bool) -> Self {
+        if !keeps {
+            self.left.retain(|b| {
+                !matches!(
+                    b.action,
+                    ToolbarAction::WordBold
+                        | ToolbarAction::WordItalic
+                        | ToolbarAction::WordUnderline
+                        | ToolbarAction::WordStrikethrough
+                        | ToolbarAction::WordCycleHeading
+                        | ToolbarAction::WordToggleList
+                )
+            });
         }
         self
     }
@@ -283,6 +312,13 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             ToolbarIcon::Pencil,
             ToolbarAction::HtmlEdit,
         ),
+        ToolbarViewKind::Score => (
+            "Preview",
+            ToolbarIcon::Eye,
+            "Edit",
+            ToolbarIcon::Pencil,
+            ToolbarAction::ScoreEdit,
+        ),
         ToolbarViewKind::Word => (
             "Preview",
             ToolbarIcon::Eye,
@@ -305,14 +341,15 @@ pub fn build_tab_toolbar(kind: ToolbarViewKind, edit_mode: bool, dirty: bool) ->
             ToolbarAction::AudioToggleEdit,
         ),
     };
-    // Markdown's and HTML's preview side is its own workspace command, not a
-    // toggle; both also offer a Split segment.
+    // The preview side of Markdown, HTML and scores is its own workspace
+    // command, not a toggle; they also offer a Split segment.
     let (view_action, split) = match kind {
         ToolbarViewKind::Markdown => (
             ToolbarAction::MarkdownPreview,
             Some(ToolbarAction::MarkdownSplit),
         ),
         ToolbarViewKind::Html => (ToolbarAction::HtmlPreview, Some(ToolbarAction::HtmlSplit)),
+        ToolbarViewKind::Score => (ToolbarAction::ScorePreview, Some(ToolbarAction::ScoreSplit)),
         _ => (toggle, None),
     };
     let mut views = vec![
@@ -573,6 +610,25 @@ mod tests {
             });
         assert_eq!(unlinked.left_buttons().len(), 2);
         assert_eq!(unlinked.left_buttons()[1].label, "Follow");
+    }
+
+    #[test]
+    fn a_score_switches_between_pages_source_and_split() {
+        let toolbar = build_tab_toolbar(ToolbarViewKind::Score, true, true).view_mode(false, true);
+        assert_eq!(toolbar.left_buttons()[0].action, ToolbarAction::Save);
+        let views: Vec<_> = toolbar.views().unwrap().iter().collect();
+        let shown: Vec<_> = views
+            .iter()
+            .map(|v| (v.label, v.action, v.active))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Preview", ToolbarAction::ScorePreview, false),
+                ("Edit", ToolbarAction::ScoreEdit, false),
+                ("Split", ToolbarAction::ScoreSplit, true),
+            ]
+        );
     }
 
     #[test]

@@ -120,7 +120,7 @@ impl EpubView {
         let work = cx.background_executor().spawn(async move {
             let stamp = crate::file_watch::Stamp::read(&path);
             let cancel = Arc::new(AtomicBool::new(false));
-            let preview = pager::read(&path, &Request::default(), cancel.clone()).ok();
+            let preview = pager::read(&path, &Request::default(), None, cancel.clone()).ok();
             // A book the pager refuses (its archive caps) stays refused: the
             // paged view states why instead of the reader bypassing the cap.
             let book = preview
@@ -221,6 +221,11 @@ impl EpubView {
         }
     }
 
+    /// Whether the chapter list is in, which the exports read.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.reader.is_some()
+    }
+
     /// Owning-tab dispatch of the EPUB viewer's registry verbs.
     pub(crate) fn apply_epub_command(
         &mut self,
@@ -239,6 +244,8 @@ impl EpubView {
             | EpubCommand::CycleFontFamily
             | EpubCommand::CycleAppearance => self.preference_command(cmd, cx),
             EpubCommand::ExportPdf => self.export_pdf(window, cx),
+            // The workspace opens the print sheet for this one.
+            EpubCommand::ExportRichPdf => {}
             EpubCommand::ExportText(scope) => {
                 self.export_text(scope, EpubTextFormat::Text, window, cx)
             }
@@ -386,6 +393,7 @@ impl EpubView {
             EpubCommand::PreviousChapter => reader.go_previous(),
             EpubCommand::CopySelection
             | EpubCommand::ExportPdf
+            | EpubCommand::ExportRichPdf
             | EpubCommand::ExportText(_)
             | EpubCommand::ExportMarkdown(_)
             | EpubCommand::ToggleFocusedReading
@@ -528,17 +536,19 @@ impl EpubView {
     /// carries the page, skipped-chapter, replacement and truncation counts;
     /// a book with zero readable chapters refuses and writes no file.
     fn export_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plan) = self.epub_export_plan() else {
-            return;
-        };
         let path = self.shell.watch.path().to_owned();
         let suggested = format!("{}.pdf", file_stem(&path));
         self.export_file(
+            omni_core::jobs::JobKind::PdfExport,
+            "Export book as PDF",
             suggested,
-            move |dest| {
-                let export = pager::export_book_pdf(&path, &plan, &AtomicBool::new(false))?;
-                omni_core::export::write_copy(&dest, &export.bytes)?;
-                Ok(omni_core::epub_pdf::export_summary(&export))
+            None,
+            move |plan, cancelled| {
+                let export = pager::export_book_pdf(&path, plan, &cancelled)?;
+                Ok((
+                    export.bytes.clone(),
+                    omni_core::epub_pdf::export_summary(&export),
+                ))
             },
             window,
             cx,
@@ -554,73 +564,148 @@ impl EpubView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(plan) = self.epub_export_plan() else {
-            return;
-        };
         let Some(reader) = &self.reader else {
             return;
         };
         let path = self.shell.watch.path().to_owned();
         let stem = file_stem(&path);
         let ext = format.extension();
-        let (suggested, chapter) = match scope {
-            EpubExportScope::Book => (format!("{stem}.{ext}"), None),
+        let (suggested, chapter, title) = match scope {
+            EpubExportScope::Book => (
+                format!("{stem}.{ext}"),
+                None,
+                format!("Export book as {}", ext.to_uppercase()),
+            ),
             EpubExportScope::Chapter => {
-                let title = reader
+                let chapter_title = reader
                     .chapters
                     .get(reader.current)
                     .map_or("chapter", |ch| ch.title.as_str())
                     .replace(['/', ':'], " ");
-                (format!("{stem} - {title}.{ext}"), Some(reader.current))
+                (
+                    format!("{stem} - {chapter_title}.{ext}"),
+                    Some(reader.current),
+                    format!("Export chapter as {}", ext.to_uppercase()),
+                )
             }
         };
         self.export_file(
+            omni_core::jobs::JobKind::Convert,
+            title,
             suggested,
-            move |dest| {
-                let cancelled = AtomicBool::new(false);
+            chapter,
+            move |plan, cancelled| {
                 let export = match chapter {
                     Some(index) => {
-                        pager::export_chapter_text(&path, index, &plan, format, &cancelled)?
+                        pager::export_chapter_text(&path, index, plan, format, &cancelled)?
                     }
-                    None => pager::export_book_text(&path, &plan, format, &cancelled)?,
+                    None => pager::export_book_text(&path, plan, format, &cancelled)?,
                 };
-                omni_core::export::write_copy(&dest, &export.bytes)?;
-                Ok(pager::text_export_summary(&export))
+                let summary = pager::text_export_summary(&export);
+                Ok((export.bytes, summary))
             },
             window,
             cx,
         );
     }
 
-    /// The save-dialog + no-clobber + background-write flow shared by every
-    /// EPUB export: the native save panel opens first, then `convert` runs on
-    /// the background executor with the chosen path and produces the
-    /// completion summary; only a successful conversion writes anything,
-    /// through the never-overwrite [`omni_core::export::write_copy`]. The
-    /// summary toasts on the workspace, so it survives a closed tab.
+    /// Validate off the UI thread before opening the save panel. Conversion
+    /// runs through [`crate::jobs::JobManager`] after confirmation and uses
+    /// the same reading order.
     fn export_file(
         &mut self,
+        kind: omni_core::jobs::JobKind,
+        title: impl Into<String>,
         suggested: String,
-        convert: impl FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
+        chapter: Option<usize>,
+        convert: impl Fn(&[(String, String)], Arc<AtomicBool>) -> anyhow::Result<(Vec<u8>, String)>
+        + Send
+        + Sync
+        + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let directory = self
-            .shell
-            .watch
-            .path()
-            .parent()
-            .map_or_else(crate::home, |parent| parent.to_owned());
-        let answer = cx.prompt_for_new_path(&directory, Some(suggested.as_str()));
+        let Some(plan) = self.epub_export_plan() else {
+            return;
+        };
+        let source = self.shell.watch.path().to_owned();
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let Ok(Ok(Some(dest))) = answer.await else {
-                return;
-            };
-            let result = cx
+        let title = title.into();
+        cx.spawn_in(window, async move |weak, cx| {
+            let source_for_val = source.clone();
+            let validation = cx
                 .background_executor()
-                .spawn(async move { convert(dest) })
+                .spawn(async move {
+                    pager::validate_epub_export_plan(&source_for_val, &plan, chapter).map(|_| plan)
+                })
                 .await;
+            let result = match validation {
+                Err(error) => Err(error),
+                Ok(plan) => {
+                    let Ok(answer) = weak.update(cx, |this, cx| {
+                        let directory = this
+                            .shell
+                            .watch
+                            .path()
+                            .parent()
+                            .map_or_else(crate::home, Path::to_owned);
+                        cx.prompt_for_new_path(&directory, Some(&suggested))
+                    }) else {
+                        return;
+                    };
+                    let Ok(Ok(Some(dest))) = answer.await else {
+                        return;
+                    };
+                    let convert = Arc::new(convert);
+                    let Ok(rx) = cx.update(|_, cx| {
+                        let managed = omni_core::jobs::Job::new(
+                            kind,
+                            omni_core::jobs::ConcurrencyClass::CpuBounded,
+                            title,
+                            vec![source],
+                            move |ctx, _| {
+                                ctx.check()?;
+                                let (bytes, summary) = convert(&plan, ctx.cancel_token().flag())
+                                    .map_err(|e| format!("{e:#}"))?;
+                                ctx.check()?;
+                                let stage = omni_core::jobs::JobStage::beside(&dest)
+                                    .map_err(|e| e.to_string())?;
+                                let staged = stage.file("export");
+                                std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+                                ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                                    .map_err(|e| {
+                                        if e.contains("already exists") {
+                                            "Choose a new file name. Existing files are protected"
+                                                .to_owned()
+                                        } else {
+                                            e
+                                        }
+                                    })?;
+                                ctx.completion_message(summary);
+                                Ok(())
+                            },
+                        );
+                        crate::jobs::JobManager::global(cx)
+                            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1)
+                    }) else {
+                        return;
+                    };
+                    let Ok(outcome) = rx.await else {
+                        return;
+                    };
+                    match outcome.state {
+                        omni_core::jobs::JobState::Succeeded => {
+                            Ok(outcome.message.unwrap_or_else(|| "Exported".into()))
+                        }
+                        omni_core::jobs::JobState::Cancelled => Err(anyhow::anyhow!("Cancelled")),
+                        _ => Err(anyhow::anyhow!(
+                            outcome
+                                .first_error
+                                .unwrap_or_else(|| "Export failed".into())
+                        )),
+                    }
+                }
+            };
             let _ = workspace.update(cx, |workspace, cx| {
                 let message = match result {
                     Ok(summary) => summary,
@@ -753,6 +838,26 @@ impl EpubView {
     /// Release ends the drag but keeps the selection.
     pub(crate) fn epub_selection_release(&mut self) {
         self.epub_sel_drag = false;
+    }
+
+    /// The text Start Speaking reads (#464): the live chapter selection
+    /// when one exists, else the current chapter's text. A loading or
+    /// unavailable reader honestly offers nothing. Read-only.
+    pub(crate) fn speech_text(&self) -> Option<String> {
+        if let (Some(sel), Some(map)) = (self.epub_sel.selection(), self.epub_sel_map.as_ref()) {
+            let text = omni_core::epub_selection::selection_text(map, sel);
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+        let Some(reader) = &self.reader else {
+            return None;
+        };
+        let ReaderContent::Available(text) = &reader.content else {
+            return None;
+        };
+        let text = text.trim().to_owned();
+        (!text.is_empty()).then_some(text)
     }
 
     /// Copy the chapter selection to the clipboard in reading order (#394).
@@ -1141,7 +1246,7 @@ impl EpubView {
 pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
     ViewerMenuBuilder::registry(|command| match command {
         Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
-        Command::Viewer(ViewerCommand::Epub(_)) => true,
+        Command::Viewer(ViewerCommand::Epub(_)) | Command::EditMetadata | Command::Convert => true,
         _ => false,
     })
     .build()

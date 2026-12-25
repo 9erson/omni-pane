@@ -37,7 +37,14 @@ pub enum ViewerKind {
     Html,
     Json,
     Video,
+    Model3d,
     Epub,
+    Font,
+    Slides,
+    /// Engraved MusicXML (#667).
+    Score,
+    /// Two PDFs side by side (#599); the tab's path is document A.
+    Compare,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -275,6 +282,31 @@ impl ZoomState {
         self.clamp_pan(image_w, image_h, view_w, view_h);
     }
 
+    /// Zoom so the `rect` (image pixels, `(x, y, width, height)`) fills the
+    /// viewport, its own center landing on the viewport's center, panned
+    /// and clamped like any zoom (#449 Zoom to Selection). Degenerate
+    /// rects leave the state untouched.
+    pub fn zoom_to_rect(
+        &mut self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        image_w: f64,
+        image_h: f64,
+        view_w: f64,
+        view_h: f64,
+    ) {
+        if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let scale = Self::clamp_scale((view_w / width).min(view_h / height));
+        self.scale = Some(scale);
+        self.pan_x = (image_w * 0.5 - (x + width * 0.5)) * scale;
+        self.pan_y = (image_h * 0.5 - (y + height * 0.5)) * scale;
+        self.clamp_pan(image_w, image_h, view_w, view_h);
+    }
+
     pub fn pan_by(
         &mut self,
         dx: f64,
@@ -326,12 +358,29 @@ pub enum MediaState {
         zoom: ZoomState,
         #[serde(default)]
         view: crate::image_view::ViewOrientation,
+        /// The TIFF page or embedded representation on screen.
+        #[serde(default)]
+        page: usize,
+        /// The paused animation frame; `None` while playing or still.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame: Option<usize>,
     },
     Pdf {
         #[serde(default)]
         zoom: ZoomState,
         #[serde(default)]
         page: u32,
+        #[serde(default)]
+        layout: crate::pdf_reading::PdfLayoutMode,
+        /// Use Dark Appearance for PDF; display only.
+        #[serde(default)]
+        dark_appearance: bool,
+        /// Show the document's logical page labels where it defines them.
+        #[serde(default = "default_logical_pages")]
+        logical_pages: bool,
+        /// The user's personal bookmarks and their names.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bookmarks: Vec<crate::pdf_reading::PdfBookmark>,
     },
     Sheet {
         /// Active sheet index; clamped to the workbook's sheet count when used.
@@ -374,6 +423,29 @@ pub enum MediaState {
     /// book's own sidecar (`omni_core::epub_prefs`), keyed by canonical
     /// path, so a restored tab re-derives exactly where reading stopped.
     Epub {},
+    /// Read-only font specimen (#636).
+    Font {},
+    /// Read-only presentation (#634).
+    Slides {},
+    /// MusicXML score (#667), with the PDF viewer's reading state (#668).
+    Score {
+        #[serde(default)]
+        zoom: ZoomState,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        layout: crate::pdf_reading::PdfLayoutMode,
+    },
+    Model3d {
+        #[serde(default)]
+        camera: crate::model3d::CameraPreset,
+        #[serde(default)]
+        renderer: crate::model3d::Renderer,
+        #[serde(default)]
+        double_sided: bool,
+    },
+    /// A read-only comparison (#599) of the tab's PDF against `other`.
+    Compare { other: std::path::PathBuf },
 }
 
 impl Default for MediaState {
@@ -381,8 +453,14 @@ impl Default for MediaState {
         Self::Image {
             zoom: ZoomState::default(),
             view: Default::default(),
+            page: 0,
+            frame: None,
         }
     }
+}
+
+fn default_logical_pages() -> bool {
+    true
 }
 
 /// Serde default for `MediaState::Audio::speed` (a plain `#[serde(default)]`
@@ -440,10 +518,16 @@ impl MediaState {
             ViewerKind::Image => Self::Image {
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                page: 0,
+                frame: None,
             },
             ViewerKind::Pdf => Self::Pdf {
                 zoom: ZoomState::default(),
                 page: 0,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             },
             ViewerKind::Sheet => Self::Sheet {
                 sheet: 0,
@@ -461,7 +545,22 @@ impl MediaState {
             ViewerKind::Html => Self::Html {},
             ViewerKind::Json => Self::Json {},
             ViewerKind::Video => Self::Video {},
+            ViewerKind::Model3d => Self::Model3d {
+                camera: Default::default(),
+                renderer: Default::default(),
+                double_sided: false,
+            },
             ViewerKind::Epub => Self::Epub {},
+            ViewerKind::Font => Self::Font {},
+            ViewerKind::Slides => Self::Slides {},
+            ViewerKind::Score => Self::Score {
+                zoom: ZoomState::default(),
+                page: 0,
+                layout: Default::default(),
+            },
+            ViewerKind::Compare => Self::Compare {
+                other: Default::default(),
+            },
         }
     }
 
@@ -476,7 +575,12 @@ impl MediaState {
             Self::Html { .. } => ViewerKind::Html,
             Self::Json { .. } => ViewerKind::Json,
             Self::Video { .. } => ViewerKind::Video,
+            Self::Model3d { .. } => ViewerKind::Model3d,
             Self::Epub { .. } => ViewerKind::Epub,
+            Self::Font { .. } => ViewerKind::Font,
+            Self::Slides { .. } => ViewerKind::Slides,
+            Self::Score { .. } => ViewerKind::Score,
+            Self::Compare { .. } => ViewerKind::Compare,
         }
     }
 
@@ -487,6 +591,7 @@ impl MediaState {
             // is valid too; stale positions are clamped to the duration on load.
             Self::Image { zoom, .. }
             | Self::Pdf { zoom, .. }
+            | Self::Score { zoom, .. }
             | Self::Sheet { zoom, .. }
             | Self::Doc { zoom, .. } => zoom.is_valid(),
             Self::Audio { speed, .. } => {
@@ -496,22 +601,36 @@ impl MediaState {
             | Self::Html { .. }
             | Self::Json { .. }
             | Self::Video { .. }
-            | Self::Epub { .. } => true,
+            | Self::Model3d { .. }
+            | Self::Epub { .. }
+            | Self::Font { .. }
+            | Self::Slides { .. }
+            | Self::Compare { .. } => true,
         }
     }
 }
 
 /// Camera RAW subtype labels keyed by lowercase extension (#430): the
-/// ImageIO-decodable RAW subtypes the preview-parity slice enumerates.
+/// ImageIO-decodable RAW subtypes of the #422 spec list. Canon TIF RAW has
+/// no extension of its own — its `.tif` files keep the TIFF label and route
+/// through the same ImageIO seam.
 const RAW_EXTENSIONS: &[(&str, &str)] = &[
     ("dng", "DNG"),
     ("cr2", "CR2"),
     ("cr3", "CR3"),
+    ("crw", "CRW"),
     ("nef", "NEF"),
+    ("nrw", "NRW"),
+    ("nefx", "NEFX"),
     ("arw", "ARW"),
+    ("srf", "SRF"),
+    ("sr2", "SR2"),
+    ("axr", "AXR"),
     ("raf", "RAF"),
     ("orf", "ORF"),
     ("rw2", "RW2"),
+    ("raw", "RAW"),
+    ("rwl", "RWL"),
     ("pef", "PEF"),
     ("srw", "SRW"),
     ("fff", "FFF"),
@@ -616,6 +735,9 @@ fn format_from_extension(path: &Path) -> Option<&'static str> {
         Some("TIFF")
     } else if ext.eq_ignore_ascii_case("svg") {
         Some("SVG")
+    } else if ext.eq_ignore_ascii_case("dxf") {
+        // Drawings share the vector surface (#646).
+        Some("DXF")
     } else if ext.eq_ignore_ascii_case("heic") {
         Some("HEIC")
     } else if ext.eq_ignore_ascii_case("heif") || ext.eq_ignore_ascii_case("hif") {
@@ -681,6 +803,13 @@ fn image_format_from_mime(mime: &str, ext_format: Option<&'static str>) -> Optio
         "image/vnd.adobe.photoshop" => Some("PSD"),
         "image/vnd.microsoft.icon" => Some("ICO"),
         "image/x-icns" => Some("ICNS"),
+        // Canon CR2 (#422 review): `infer` sniffs the magic but had no
+        // mapping, so CR2 content routed to the editor. A recognized RAW
+        // extension refines the subtype; bare CR2 magic keeps CR2.
+        "image/x-canon-cr2" => Some(match ext_format {
+            Some(raw) if is_raw_image_format(raw) => raw,
+            _ => "CR2",
+        }),
         // XML-prefixed SVGs match infer's `text/xml` rule; keep SVG only for `.svg`.
         "text/xml" if ext_format == Some("SVG") => Some("SVG"),
         // Known non-image types (PDF, archives, executables, etc.) keep existing behavior.
@@ -805,11 +934,14 @@ fn detect_design_gpu_legacy_magic_format(buf: &[u8]) -> Option<&'static str> {
         return Some("SGI");
     }
     // Netpbm family: P1..P6 (PBM/PGM/PPM, ASCII and binary) and PFM float
-    // maps, each with a whitespace separator after the magic number.
+    // maps. The magic needs a whitespace separator and then actual digit
+    // content (dimensions) before any other prose, so text like
+    // `P1 incident: db down` stays out (#422 review).
     if buf.len() >= 3
         && buf[0] == b'P'
         && buf[2].is_ascii_whitespace()
         && matches!(buf[1], b'1'..=b'6' | b'F' | b'f')
+        && netpbm_header_has_dimensions(buf)
     {
         return match buf[1] {
             b'1' | b'4' => Some("PBM"),
@@ -827,12 +959,80 @@ fn detect_design_gpu_legacy_magic_format(buf: &[u8]) -> Option<&'static str> {
     if buf.len() >= 526 && &buf[512..514] == &[0x00, 0x11] && &buf[514..516] == &[0x02, 0xFF] {
         return Some("PICT");
     }
-    // X Bitmap: an ASCII `#define` naming the bitmap width. Checked after the
-    // binary magics so real image containers win.
-    if buf.starts_with(b"#define") && buf[..buf.len().min(256)].windows(6).any(|w| w == b"_width") {
+    // X Bitmap: an actual `#define <name>_width <digits>` line plus a
+    // matching `_height` define, the name a valid C identifier — so a C
+    // header like `#define MAX_width 80` stays out (#422 review). Checked
+    // after the binary magics so real image containers win.
+    if buf.starts_with(b"#define")
+        && xbm_has_define(buf, b"_width")
+        && xbm_has_define(buf, b"_height")
+    {
         return Some("XBM");
     }
     None
+}
+
+/// True when `buf`'s first 512 bytes hold a `#define <name><suffix> <digits>`
+/// line with `name` a non-empty C identifier ([A-Za-z_][A-Za-z0-9_]*).
+fn xbm_has_define(buf: &[u8], suffix: &[u8]) -> bool {
+    let head = &buf[..buf.len().min(512)];
+    head.split(|&b| b == b'\n').any(|line| {
+        if !line.starts_with(b"#define") {
+            return false;
+        }
+        let rest = &line[b"#define".len()..];
+        let mut words = rest
+            .split(u8::is_ascii_whitespace)
+            .filter(|word| !word.is_empty());
+        let Some(name) = words.next() else {
+            return false;
+        };
+        let Some(value) = words.next() else {
+            return false;
+        };
+        if words.next().is_some()
+            || !name.ends_with(suffix)
+            || name.len() == suffix.len()
+            || !value.iter().all(u8::is_ascii_digit)
+            || value.is_empty()
+        {
+            return false;
+        }
+        let ident = &name[..name.len() - suffix.len()];
+        if !(ident[0] == b'_' || ident[0].is_ascii_alphabetic()) {
+            return false;
+        }
+        ident
+            .iter()
+            .all(|&b| b == b'_' || b.is_ascii_alphanumeric())
+    })
+}
+
+/// True when a Netpbm header carries actual dimension digits within 4 KiB of
+/// the magic, skipping whitespace and `#` comment lines; any other text
+/// before the first digit disqualifies.
+fn netpbm_header_has_dimensions(buf: &[u8]) -> bool {
+    let end = buf.len().min(3 + 4096);
+    let mut at = 3;
+    while at < end {
+        let byte = buf[at];
+        if byte.is_ascii_digit() {
+            return true;
+        }
+        if byte == b'#' {
+            while at < end && buf[at] != b'\n' {
+                at += 1;
+            }
+            at += 1;
+            continue;
+        }
+        if byte.is_ascii_whitespace() {
+            at += 1;
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 /// Magic-byte detection for ImageIO-seam formats `infer` does not know (#430):
@@ -876,6 +1076,13 @@ pub fn detect_imageio_magic_format(
         if buf.starts_with(b"FUJIFILMCCD-RAW") {
             return Some("RAF");
         }
+        // Canon CRW: `II*\0` followed by the `HEAPCCDR` heap marker (#422
+        // review). `infer` has no rule for it; ImageIO cannot decode legacy
+        // CRW, but it must still route to the Image viewer's honest error
+        // card instead of the editor.
+        if buf.starts_with(b"II\x2a\x00HEAPCCDR") {
+            return Some("CRW");
+        }
         // Minolta MRW.
         if buf.starts_with(&[0x00, b'M', b'R', b'M']) {
             return Some("MRW");
@@ -899,6 +1106,10 @@ pub fn detect_imageio_magic_format(
 /// magic-byte sniffing (plus ISO-BMFF HEIF/AVIF brand inspection and the
 /// ImageIO-seam magic set) as the deciding/correcting step.
 pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
+    // A comic is a ZIP or RAR the image viewer pages through (#635).
+    if let Some(label) = crate::comics::comic_label(path) {
+        return Some(label);
+    }
     let ext_format = format_from_extension(path);
     let Some(buf) = head else {
         return ext_format;
@@ -1194,6 +1405,14 @@ pub fn audio_format_from_extension(path: &Path) -> Option<&'static str> {
         Some("M4A")
     } else if ext.eq_ignore_ascii_case("aac") {
         Some("AAC")
+    } else if ext.eq_ignore_ascii_case("m4r") {
+        Some("M4R")
+    } else if ext.eq_ignore_ascii_case("wma") {
+        Some("WMA")
+    } else if ext.eq_ignore_ascii_case("ac3") {
+        Some("AC3")
+    } else if ext.eq_ignore_ascii_case("amr") {
+        Some("AMR")
     } else {
         None
     }
@@ -1289,6 +1508,14 @@ fn is_doc_mime(mime: &str) -> bool {
     )
 }
 
+fn is_slides_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.oasis.opendocument.presentation"
+    )
+}
+
 fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     // Image/PDF magic sits at offset 0, but `infer`'s OOXML rule scans zip local
     // file headers several KiB deep to tell xlsx from docx, so read enough head
@@ -1345,6 +1572,10 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     if is_html_path(path) {
         return Some(ViewerKind::Html);
     }
+    // By extension, so a damaged font still opens the viewer's error card.
+    if crate::fonts::is_font_path(path) {
+        return Some(ViewerKind::Font);
+    }
     // Delimited text has no magic bytes: classification is extension-only,
     // and misnamed content keeps the extension's own classification.
     if matches!(
@@ -1353,6 +1584,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     ) {
         return Some(ViewerKind::Sheet);
     }
+    if crate::model3d::detect(path, head).is_some() {
+        return Some(ViewerKind::Model3d);
+    }
     // PDF-compatible Adobe Illustrator files (#435): a leading `%PDF` stream
     // opens the PDF viewer even when `infer`'s scan window misses it later in
     // the file. Illustrator PostScript without a PDF stream stays `None` so
@@ -1360,8 +1594,17 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     if extension_is(path, "ai") && head.is_some_and(|b| b.starts_with(b"%PDF")) {
         return Some(ViewerKind::Pdf);
     }
+    // Presentations (#634). `.ppt` and `.key` need matching content: `.key`
+    // is just as often a private key.
+    let slides = crate::slides::is_package_path(path)
+        || (crate::slides::has_extension(path, &["ppt"])
+            && head.is_some_and(|b| b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])))
+        || (crate::slides::has_extension(path, &["key"])
+            && head.is_some_and(|b| b.starts_with(b"PK\x03\x04")));
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
+    } else if slides {
+        Some(ViewerKind::Slides)
     } else if spreadsheet_format_from_extension(path).is_some() {
         Some(ViewerKind::Sheet)
     } else if audio_format_from_extension(path).is_some() {
@@ -1381,6 +1624,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
+        Some(ty) if is_slides_mime(ty.mime_type()) => Some(ViewerKind::Slides),
+        // Packages `infer` reports generically, and legacy or encrypted OLE2.
+        Some(_) if slides => Some(ViewerKind::Slides),
         Some(ty)
             if is_spreadsheet_mime(ty.mime_type())
                 || ty.mime_type() == "application/vnd.oasis.opendocument.spreadsheet"
@@ -1390,6 +1636,14 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
                     && buf
                         .windows(4)
                         .any(|w| w == b"xl/_" || w == b"mime" || w == b"[Con")) =>
+        {
+            Some(ViewerKind::Sheet)
+        }
+        // ODS and XLSB are ZIP packages whose first member may not give the
+        // type away; calamine reads them and reports anything else.
+        Some(ty)
+            if ty.mime_type() == "application/zip"
+                && (extension_is(path, "ods") || extension_is(path, "xlsb")) =>
         {
             Some(ViewerKind::Sheet)
         }
@@ -1559,8 +1813,27 @@ pub fn file_route(path: &Path) -> FileRoute {
         return FileRoute::Paged;
     }
     let kind = detect_kind_from_bytes(path, head.as_deref());
-    let package = matches!(kind, Some(ViewerKind::Doc | ViewerKind::Sheet))
-        && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
+    // Comic archives open as pages, not as an archive listing (#635).
+    if crate::comics::comic_label(path).is_some() {
+        return FileRoute::Viewer(ViewerKind::Image);
+    }
+    // FictionBook is XML, read by the EPUB surface (#635).
+    if crate::fb2::is_fb2(path) {
+        return FileRoute::Viewer(ViewerKind::Epub);
+    }
+    // MusicXML, plain or packed (#667); any other `.xml` stays text and any
+    // other `.mxl` package stays an archive.
+    if crate::score::detect(path).is_some() {
+        return FileRoute::Viewer(ViewerKind::Score);
+    }
+    // USDZ is ZIP-backed. Never send a model to the generic archive browser.
+    if kind == Some(ViewerKind::Model3d) {
+        return FileRoute::Viewer(ViewerKind::Model3d);
+    }
+    let package = matches!(
+        kind,
+        Some(ViewerKind::Doc | ViewerKind::Sheet | ViewerKind::Slides)
+    ) && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
     if !package
         && head
             .as_deref()
@@ -1732,7 +2005,7 @@ pub enum AnimationLoop {
     Finite(u32),
 }
 
-/// Header-only animation and container metadata for GIF and WebP images.
+/// Header-only animation and container metadata for animated images.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnimationMetadata {
     pub frame_count: usize,
@@ -1751,7 +2024,7 @@ impl AnimationMetadata {
         self.frame_count > 1
     }
 
-    /// Human-readable Inspector metadata rows for this GIF/WebP container.
+    /// Human-readable Inspector metadata rows for this container.
     pub fn inspector_rows(&self) -> Vec<(String, String)> {
         let mut rows = Vec::new();
         let frames_label = if self.frame_count_capped {
@@ -2064,23 +2337,122 @@ pub fn inspect_webp_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
     })
 }
 
-/// Bounded filesystem probe for GIF and WebP animation/container metadata.
+/// The APNG animation control of a PNG (`acTL`): declared frame and play
+/// counts. `None` for a PNG without the chunk. The inspector probe and the
+/// overwrite gate both read this, so they cannot disagree.
+pub(crate) fn apng_control(bytes: &[u8]) -> Option<(u32, u32)> {
+    let word = |data: &[u8], at: usize| {
+        data.get(at..at + 4)
+            .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    png_chunks(bytes)
+        .take_while(|(kind, _)| *kind != b"IDAT")
+        .find(|(kind, _)| *kind == b"acTL")
+        .map(|(_, data)| (word(data, 0), word(data, 4)))
+}
+
+/// `(type, data)` of each PNG chunk; a truncated chunk yields what is there.
+fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").unwrap_or_default();
+    std::iter::from_fn(move || {
+        let (header, body) = rest.split_at_checked(8)?;
+        let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let data = &body[..length.min(body.len())];
+        rest = body.get(length.saturating_add(4)..).unwrap_or_default();
+        Some((&header[4..], data))
+    })
+}
+
+/// Header-only APNG parser: frame and loop counts from `acTL`, total duration
+/// from each `fcTL` delay. `None` for a still PNG.
+pub fn inspect_apng_bytes(bytes: &[u8]) -> Option<AnimationMetadata> {
+    let (declared, plays) = apng_control(bytes)?;
+    let frame_count = (declared as usize).min(MAX_ANIMATION_PROBE_FRAMES);
+    if frame_count == 0 {
+        return None;
+    }
+    let mut duration_ms = 0u64;
+    let mut has_alpha = false;
+    for (kind, data) in png_chunks(bytes) {
+        match kind {
+            // Color types 4 and 6 carry alpha; `tRNS` adds it to the rest.
+            b"IHDR" => has_alpha = data.get(9).is_some_and(|t| matches!(t, 4 | 6)),
+            b"tRNS" => has_alpha = true,
+            b"fcTL" if data.len() >= 24 => {
+                let numerator = u64::from(u16::from_be_bytes([data[20], data[21]]));
+                let denominator = match u16::from_be_bytes([data[22], data[23]]) {
+                    0 => 100,
+                    d => u64::from(d),
+                };
+                duration_ms = duration_ms.saturating_add(numerator * 1000 / denominator);
+            }
+            _ => {}
+        }
+    }
+    let animated = frame_count > 1;
+    Some(AnimationMetadata {
+        frame_count,
+        frame_count_capped: declared as usize > frame_count,
+        duration_ms: animated.then_some(duration_ms),
+        loop_mode: animated.then_some(match plays {
+            0 => AnimationLoop::Infinite,
+            n => AnimationLoop::Finite(n),
+        }),
+        palette_colors: None,
+        lossless: None,
+        has_alpha: Some(has_alpha),
+        has_icc: false,
+    })
+}
+
+const PNG_CONTROL_PROBE_BYTES: u64 = 1024 * 1024;
+
+/// The bytes an animation probe needs: nothing past the magic for a format
+/// that cannot animate, so a folder of large JPEGs stays cheap.
+fn read_animation_candidate(mut file: impl Read) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    (&mut file).take(12).read_to_end(&mut buf).ok()?;
+    let png = buf.starts_with(b"\x89PNG");
+    let animatable = png
+        || buf.starts_with(b"GIF8")
+        || (buf.starts_with(b"RIFF") && buf.get(8..12) == Some(b"WEBP"))
+        || buf.get(4..8) == Some(b"ftyp");
+    if !animatable {
+        return None;
+    }
+    // Still PNGs are the common case and this runs on every applicability
+    // check: `acTL` precedes the pixels, so the head settles it.
+    (&mut file)
+        .take(PNG_CONTROL_PROBE_BYTES - buf.len() as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if png && apng_control(&buf).is_none() {
+        return None;
+    }
+    (&mut file)
+        .take(MAX_ANIMATION_PROBE_BYTES - PNG_CONTROL_PROBE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(buf)
+}
+
+/// Bounded filesystem probe for GIF, WebP, APNG and HEIF/AVIF sequence
+/// animation metadata.
 pub fn inspect_image_animation(path: &Path) -> Option<AnimationMetadata> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let cap = meta.len().min(MAX_ANIMATION_PROBE_BYTES) as usize;
-    let mut buf = Vec::with_capacity(cap.min(65536));
-    (&mut file)
-        .take(MAX_ANIMATION_PROBE_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = read_animation_candidate(&mut file)?;
     if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
         inspect_gif_bytes(&buf)
     } else if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
         inspect_webp_bytes(&buf)
+    } else if buf.starts_with(b"\x89PNG") {
+        inspect_apng_bytes(&buf)
+    } else if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        crate::animation::inspect_sequence(path)
     } else {
         None
     }
@@ -2583,6 +2955,10 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 0,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
 
@@ -2597,6 +2973,10 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 999999,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
 
@@ -2630,6 +3010,28 @@ mod tests {
         let roundtrip: MediaState =
             serde_json::from_str(&serde_json::to_string(&with_stale_sheet).unwrap()).unwrap();
         assert_eq!(roundtrip, with_stale_sheet);
+    }
+
+    #[test]
+    fn zoom_to_rect_fills_the_viewport_and_centers_the_rect() {
+        let mut z = ZoomState::default();
+        // A 400x400 image in a 100x100 viewport: zooming to a 100x50 rect
+        // scales to fill its taller axis (100/50 = 1) and pans so the
+        // rect's center sits at the viewport's center.
+        z.zoom_to_rect(100.0, 100.0, 100.0, 50.0, 400.0, 400.0, 100.0, 100.0);
+        let (x, y, w, _h) = z.displayed_rect(400.0, 400.0, 100.0, 100.0);
+        assert!(
+            (w - 400.0).abs() < 1e-9,
+            "scale is 1: the whole 400px image"
+        );
+        // The selection's center (150, 125) lands on the viewport center.
+        assert!((x + 150.0 - 50.0).abs() < 1e-9);
+        assert!((y + 125.0 - 50.0).abs() < 1e-9);
+
+        // Degenerate rects leave the zoom state alone.
+        let mut untouched = ZoomState::default();
+        untouched.zoom_to_rect(5.0, 5.0, 0.0, 50.0, 400.0, 400.0, 100.0, 100.0);
+        assert_eq!(untouched, ZoomState::default());
     }
 
     #[test]
@@ -2703,14 +3105,35 @@ mod tests {
             MediaState::Pdf {
                 zoom: ZoomState::default(),
                 page: 2,
+                layout: Default::default(),
+                dark_appearance: false,
+                logical_pages: true,
+                bookmarks: Vec::new(),
             }
         );
         assert!(legacy_pdf.is_valid());
+
+        // Score tabs saved before #668 held no reading state.
+        let score: MediaState = serde_json::from_str(r#"{"kind":"score"}"#).unwrap();
+        assert_eq!(score, MediaState::for_kind(ViewerKind::Score));
+        assert!(score.is_valid());
+        let score = MediaState::Score {
+            zoom: fit_page,
+            page: 4,
+            layout: crate::pdf_reading::PdfLayoutMode::TwoPages,
+        };
+        let restored: MediaState =
+            serde_json::from_str(&serde_json::to_string(&score).unwrap()).unwrap();
+        assert_eq!(restored, score);
 
         // A Fit Page MediaState::Pdf survives a save/load round-trip.
         let fit_pdf = MediaState::Pdf {
             zoom: fit_page,
             page: 3,
+            layout: Default::default(),
+            dark_appearance: false,
+            logical_pages: true,
+            bookmarks: Vec::new(),
         };
         let restored: MediaState =
             serde_json::from_str(&serde_json::to_string(&fit_pdf).unwrap()).unwrap();
@@ -2992,6 +3415,41 @@ mod tests {
             Some(ViewerKind::Doc)
         );
         assert_eq!(doc_format_from_extension(Path::new("a.doc")), None);
+    }
+
+    #[test]
+    fn model3d_routes_before_archives_but_zip_members_do_not_change_the_route() {
+        use std::io::{Cursor, Write};
+        let dir = std::env::temp_dir().join(format!("omni-model-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in [
+            "usd", "USDZ", "usda", "usdc", "gltf", "glb", "stl", "obj", "ply", "abc", "mtlx", "vdb",
+        ] {
+            let path = dir.join(format!("asset.{ext}"));
+            std::fs::write(&path, b"damaged").unwrap();
+            assert_eq!(
+                file_route(&path),
+                FileRoute::Viewer(ViewerKind::Model3d),
+                "{ext}"
+            );
+        }
+        for (name, member, route) in [
+            (
+                "model.usdz",
+                "scene.usda",
+                FileRoute::Viewer(ViewerKind::Model3d),
+            ),
+            ("bundle.zip", "mesh.gltf", FileRoute::Paged),
+        ] {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(member, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"{}").unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+            assert_eq!(file_route(&path), route);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3688,6 +4146,93 @@ mod tests {
         }
     }
 
+    /// Plain text must not hijack into the Image viewer (#422 review): a C
+    /// header whose `#define MAX_width 80` merely contains `_width` is not an
+    /// XBM, and prose after a Netpbm magic (`P1 incident: db down`) is not a
+    /// PBM. Real XBM and ASCII/binary Netpbm headers keep their labels.
+    #[test]
+    fn text_preambles_do_not_sniff_as_xbm_or_netpbm() {
+        // A C header is not an XBM: a stray `_width` mention (no define
+        // line, no matching `_height`) keeps it text (#422 review probe).
+        let c_header = b"/* config */ #define MAX_width 80\nint main(void) { return 0; }\n";
+        assert_eq!(sniff_kind_label_from_bytes(c_header), "Text");
+        // A genuine width+height define pair with identifier names does
+        // sniff XBM (the rule the reviewer set); the error card, not the
+        // editor, then reports the missing bitmap.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define MAX_width 80\n#define MAX_height 40\nint main(void) { return 0; }\n"
+            ),
+            "XBM"
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("config.h"), Some(c_header)),
+            None,
+            "a C header must not route to the Image viewer"
+        );
+        // Not an XBM: only a _width define, no matching _height.
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#define tile_width 16\nint x;\n"),
+            "Text"
+        );
+        // Not an XBM: a non-identifier name (`2fast_width`) or a non-numeric
+        // value.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define 2fast_width 8\n#define 2fast_height 8\nchar b[] = {};"
+            ),
+            "Text"
+        );
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"#define wide_width auto\n#define wide_height 8\n"),
+            "Text"
+        );
+        // Real XBM keeps its label, with identifier shapes like `cursor1`
+        // and extra whitespace.
+        assert_eq!(
+            sniff_kind_label_from_bytes(
+                b"#define cursor1_width 8\n#define  cursor1_height 8\nstatic char cursor1_bits[] = {0x00};"
+            ),
+            "XBM"
+        );
+        // Netpbm: the magic must be followed by whitespace and then actual
+        // digit content — prose stays out even 4 KiB before digits.
+        assert_eq!(sniff_kind_label_from_bytes(b"P1 incident: db down"), "Text");
+        assert_eq!(sniff_kind_label_from_bytes(b"P4\ntitle frame\n"), "Text");
+        let padded_prose: Vec<u8> = b"P1\n"
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(b' ').take(4000))
+            .chain(b"too late 4 2\n".iter().copied())
+            .collect();
+        assert_eq!(
+            sniff_kind_label_from_bytes(&padded_prose),
+            "Text",
+            "digits beyond the 4 KiB look-ahead must not satisfy Netpbm"
+        );
+        // Real ASCII and binary Netpbm headers keep their labels, including
+        // a `#` comment between magic and dimensions.
+        assert_eq!(sniff_kind_label_from_bytes(b"P1\n4 2\n"), "PBM");
+        assert_eq!(sniff_kind_label_from_bytes(b"P4\n4 2\n\x00\x00"), "PBM");
+        assert_eq!(
+            sniff_kind_label_from_bytes(b"P5\n# comment\n8 4\n255\n"),
+            "PGM"
+        );
+        // Route-level: prose files with these preambles never reach the
+        // Image viewer.
+        assert_eq!(
+            detect_kind_from_bytes(
+                Path::new("notes.txt"),
+                Some(b"P1 incident: db down".as_slice())
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("blob"), Some(c_header.as_slice())),
+            None
+        );
+    }
+
     /// #431 extension fallback: signature-less or damaged files keep their
     /// new-format label so Inspector/Kind stay accurate without content; the
     /// fallback never applies to formats outside the #431 set.
@@ -3951,6 +4496,53 @@ mod tests {
         // Unprobed or unrecognized containers are not attachable either.
         assert!(!av_playable_video_container(None));
         assert!(!av_playable_video_container(Some("AVI")));
+    }
+
+    #[test]
+    fn apng_animation_metadata_reports_frames_duration_and_loops() {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]); // CRC is not checked by the probe
+            out
+        }
+        fn fctl(numerator: u16, denominator: u16) -> Vec<u8> {
+            let mut data = vec![0; 26];
+            data[20..22].copy_from_slice(&numerator.to_be_bytes());
+            data[22..24].copy_from_slice(&denominator.to_be_bytes());
+            chunk(b"fcTL", &data)
+        }
+        let mut ihdr = vec![0; 13];
+        ihdr[9] = 6; // RGBA
+        let mut actl = 2u32.to_be_bytes().to_vec();
+        actl.extend_from_slice(&3u32.to_be_bytes());
+        let bytes = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &ihdr),
+            chunk(b"acTL", &actl),
+            fctl(1, 4),
+            chunk(b"IDAT", &[0]),
+            // A zero denominator means hundredths of a second.
+            fctl(50, 0),
+            chunk(b"fdAT", &[0]),
+            chunk(b"IEND", &[]),
+        ]
+        .concat();
+        let info = inspect_apng_bytes(&bytes).expect("apng");
+        assert_eq!(info.frame_count, 2);
+        assert_eq!(info.duration_ms, Some(750));
+        assert_eq!(info.loop_mode, Some(AnimationLoop::Finite(3)));
+        assert_eq!(info.has_alpha, Some(true));
+        assert!(info.is_animated());
+        // A plain PNG is not an animation.
+        let plain = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &ihdr),
+            chunk(b"IDAT", &[0]),
+        ]
+        .concat();
+        assert_eq!(inspect_apng_bytes(&plain), None);
     }
 
     #[test]
@@ -4460,6 +5052,57 @@ mod imageio_classification_tests {
         );
     }
 
+    /// Canon RAW routes to the Image viewer, never the editor (#422 review):
+    /// CR2 by magic, CRW by its `HEAPCCDR` header, and the extension-only
+    /// RAW subtypes of the #422 spec list that ImageIO decodes.
+    #[test]
+    fn canon_and_extension_only_raw_routes_to_the_image_viewer() {
+        // CR2: little-endian TIFF magic with the CR2 version bytes at 8..11.
+        let cr2: &[u8] = &[
+            0x49, 0x49, 0x2A, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52, 0x02, 0x00,
+        ];
+        assert_eq!(labeled("photo.cr2", cr2), Some("CR2"));
+        assert_eq!(labeled("blob", cr2), Some("CR2"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("photo.cr2"), Some(cr2)),
+            Some(ViewerKind::Image)
+        );
+        // CRW: `II*\0` followed by the `HEAPCCDR` heap marker — `infer` has
+        // no rule for it, so the ImageIO magic set must own it.
+        let crw: &[u8] = b"II\x2a\x00HEAPCCDRrest-of-heap";
+        assert_eq!(labeled("photo.crw", crw), Some("CRW"));
+        assert_eq!(labeled("blob", crw), Some("CRW"));
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("blob"), Some(crw)),
+            Some(ViewerKind::Image)
+        );
+        // A corrupt CRW still routes to the Image viewer's error card, never
+        // the editor, purely by extension.
+        assert_eq!(
+            detect_kind_from_bytes(Path::new("broken.crw"), Some(b"not-a-raw".as_slice())),
+            Some(ViewerKind::Image)
+        );
+        // Extension-only TIFF-family subtypes from the spec list.
+        let tiff: &[u8] = &[0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00];
+        for ext in ["nrw", "nefx", "srf", "sr2", "raw", "rwl", "axr"] {
+            assert_eq!(
+                labeled(&format!("photo.{ext}"), tiff),
+                Some(
+                    raw_format_from_extension(ext).expect("spec RAW extension must be recognized")
+                ),
+                "{ext} must route as a RAW subtype"
+            );
+            assert_eq!(
+                detect_kind_from_bytes(Path::new(&format!("photo.{ext}")), Some(tiff)),
+                Some(ViewerKind::Image),
+                "{ext} must route to the Image viewer"
+            );
+        }
+        // Plain TIFF keeps its label: adding spec extensions must not hijack
+        // ordinary .tif files into RAW labels.
+        assert_eq!(labeled("photo.tiff", tiff), Some("TIFF"));
+    }
+
     #[test]
     fn jpeg_variants_mpo_jpe_and_apple_raw_keep_their_labels() {
         let jpeg_head = [
@@ -4710,5 +5353,30 @@ mod imageio_classification_tests {
         }
         // A text file with a random extension never becomes an image.
         assert_eq!(labeled("notes.foo", b"plain text"), None);
+    }
+}
+
+#[cfg(test)]
+mod animation_probe_tests {
+    use super::*;
+
+    struct Counted(u64);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            // An endless JPEG.
+            for (at, byte) in buf.iter_mut().enumerate() {
+                *byte = [0xFF, 0xD8, 0xFF, 0xE0].get(at).copied().unwrap_or(0);
+            }
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn a_format_that_cannot_animate_is_settled_by_its_magic() {
+        let mut jpeg = Counted(0);
+        assert!(read_animation_candidate(&mut jpeg).is_none());
+        assert!(jpeg.0 <= 64, "read {} bytes", jpeg.0);
     }
 }

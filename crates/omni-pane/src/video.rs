@@ -14,10 +14,20 @@ use omni_core::{
 };
 
 use crate::command_registry::KEY_CTX_VIDEO;
+use crate::commands::Command;
 use crate::file_watch;
-use crate::viewer_shell::{ViewerShell, render_error_card};
+use crate::viewer_commands::{VideoCommand, ViewerCommand};
+use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, render_error_card};
+use gpui_component::{
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
+    menu::{ContextMenuExt, PopupMenu},
+};
 
 use native::NativeVideoHost;
+
+#[cfg(all(test, target_os = "macos"))]
+mod dispatch_test;
 
 /// Video container tab (#408): local MP4/MOV/M4V play through macOS's
 /// native AVKit `AVPlayerView` — play/pause, timeline seeking, elapsed/total
@@ -38,6 +48,8 @@ pub struct VideoView {
     container: Option<String>,
     /// Bounded quick container metadata rows (Inspector parity).
     rows: Vec<(String, String)>,
+    /// FFprobe stream details (#638); empty until they arrive, or without it.
+    streams: Vec<(String, String)>,
     file_size: u64,
     probed: bool,
     /// The native AVKit host: `AVPlayerView` + `AVPlayer`, attached only
@@ -58,6 +70,9 @@ pub struct VideoView {
     /// Window activation/deactivation edges re-run the policy even though
     /// the workspace sync never fires for them.
     _activation: Option<Subscription>,
+    /// #627 In/Out markers in milliseconds. Runtime-only: never part of
+    /// `Resource`, so session restore cannot bring them back.
+    trim: (Option<u64>, Option<u64>),
 }
 
 impl VideoView {
@@ -76,6 +91,7 @@ impl VideoView {
             shell,
             container: None,
             rows: Vec::new(),
+            streams: Vec::new(),
             file_size: 0,
             probed: false,
             host: NativeVideoHost::new(),
@@ -85,6 +101,7 @@ impl VideoView {
             playback_failed: None,
             last_bounds: None,
             _activation: Some(activation),
+            trim: (None, None),
         };
         this.reload(window, cx);
         file_watch::poll_loop(
@@ -132,6 +149,18 @@ impl VideoView {
             rows.push(("Size".into(), format!("{} bytes", self.file_size)));
         }
         rows.extend(self.rows.clone());
+        rows.extend(self.streams.clone());
+        let time = |at: Option<u64>| at.map(omni_core::viewer::format_audio_time);
+        if self.trim != (None, None) {
+            rows.push((
+                "Trim range".into(),
+                format!(
+                    "{} – {}",
+                    time(self.trim.0).unwrap_or_else(|| "start".into()),
+                    time(self.trim.1).unwrap_or_else(|| "end".into())
+                ),
+            ));
+        }
         rows
     }
 
@@ -141,6 +170,32 @@ impl VideoView {
     /// a GPUI-drawn transport we do not draw.
     pub fn is_playing(&self) -> bool {
         self.host.is_playing()
+    }
+
+    /// The playhead, or 0 before the player exists.
+    pub fn position_ms(&self) -> u64 {
+        self.host.position_ms()
+    }
+
+    pub fn trim_markers(&self) -> (Option<u64>, Option<u64>) {
+        self.trim
+    }
+
+    /// Pin the start or end marker at the playhead and return it.
+    pub fn mark_trim(&mut self, start: bool, cx: &mut Context<Self>) -> u64 {
+        let at = self.position_ms();
+        if start {
+            self.trim.0 = Some(at);
+        } else {
+            self.trim.1 = Some(at);
+        }
+        cx.notify();
+        at
+    }
+
+    pub fn clear_trim(&mut self, cx: &mut Context<Self>) {
+        self.trim = (None, None);
+        cx.notify();
     }
 
     /// Receive the workspace-synced host-policy inputs and re-run the
@@ -193,7 +248,16 @@ impl VideoView {
         let attachable = self.probed
             && self.playback_failed.is_none()
             && viewer::av_playable_video_container(self.container.as_deref());
-        if !attachable || self.host.is_attached() {
+        if !attachable {
+            return;
+        }
+        // GPUI test windows panic on raw window access. Keep the real
+        // AVPlayer transport, without a view, decoder or playback clock.
+        #[cfg(all(test, target_os = "macos"))]
+        if !self.host.is_attached() {
+            self.host = NativeVideoHost::empty_player();
+        }
+        if self.host.is_attached() {
             return;
         }
         let Some(content) = crate::ui::native_window_view(window) else {
@@ -203,6 +267,10 @@ impl VideoView {
         match self.host.attach(&self.path, content) {
             Ok(()) => {
                 self.host.set_hidden(self.obscured);
+                #[cfg(target_os = "macos")]
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    self.host.monitor_menu(window, cx, run);
+                }
                 self.schedule_failure_poll(cx)
             }
             Err(reason) => self.playback_failed = Some(reason),
@@ -220,6 +288,10 @@ impl VideoView {
         self.playback_failed = None;
         self.last_bounds = None;
         self.probed = false;
+        // Markers belong to the content they were set on.
+        self.trim = (None, None);
+        self.streams.clear();
+        self.probe_streams(generation, cx);
         let path = self.path.clone();
         // The probe is GPUI-free and bounded (`quick_metadata_rows` caps its
         // read at 512 KiB), so it runs on the background executor and the
@@ -251,6 +323,27 @@ impl VideoView {
                 this.rows = rows;
                 this.probed = true;
                 this.apply_policy(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Ask FFprobe for the stream details on a background thread, separate
+    /// from the header probe so opening never waits for a process.
+    fn probe_streams(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let registry = crate::engines::current_registry(cx);
+        let path = self.path.clone();
+        let work = cx.background_executor().spawn(async move {
+            registry.tool(omni_core::tools::ToolId::Ffprobe)?;
+            omni_core::video_convert::probe::probe(registry, &path, &|| false).ok()
+        });
+        cx.spawn(async move |weak, cx| {
+            let Some(info) = work.await else { return };
+            let _ = weak.update(cx, |this, cx| {
+                if this.shell.watch.fresh(generation) {
+                    this.streams = info.rows();
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -295,12 +388,22 @@ impl VideoView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::viewer_commands::VideoCommand;
         match cmd {
             VideoCommand::PlayPause => self.host.toggle_play(),
             VideoCommand::SeekBackward => self.host.seek_by_seconds(-10.0),
             VideoCommand::SeekForward => self.host.seek_by_seconds(10.0),
             VideoCommand::SeekTo(ms) => self.host.seek_to_millis(ms),
+            // Handled by `Workspace::run_video_edit`.
+            VideoCommand::SetTrimStart
+            | VideoCommand::SetTrimEnd
+            | VideoCommand::ClearTrim
+            | VideoCommand::Trim
+            | VideoCommand::ExtractAudio
+            | VideoCommand::CaptureFrame
+            | VideoCommand::ConvertToMp4
+            | VideoCommand::ExportGif
+            | VideoCommand::AddSubtitles
+            | VideoCommand::Watermark => {}
         }
         cx.notify();
     }
@@ -400,6 +503,23 @@ impl Focusable for VideoView {
     }
 }
 
+fn menu_rows() -> Vec<ViewerMenuEntry> {
+    let mut rows = ViewerMenuBuilder::registry(|cmd| {
+        matches!(
+            cmd,
+            Command::Viewer(ViewerCommand::Video(_))
+                | Command::Convert
+                | Command::Optimize
+                | Command::GenerateThumbnail
+                | Command::CreateContactSheet
+        )
+    })
+    .build();
+    // Local video files only offer Finder and Open With.
+    rows.retain(|entry| !matches!(entry, ViewerMenuEntry::Row(row) if row.command == Command::OpenInDefaultBrowser));
+    rows
+}
+
 impl Render for VideoView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut meta_lines = Vec::new();
@@ -451,7 +571,7 @@ impl Render for VideoView {
                 .shell
                 .surface("video-viewer-surface", KEY_CTX_VIDEO)
                 .child(div().size_full().bg(gpui::black()).relative().child(probe));
-            return div().size_full().child(surface).into_element();
+            return div().size_full().child(surface).into_any_element();
         }
 
         let reason = if let Some(failure) = &self.playback_failed {
@@ -465,20 +585,54 @@ impl Render for VideoView {
                  Use Open With… to hand the file to a player that can."
             )
         };
+        // Containers AVKit cannot play offer the way to one it can.
+        let convert = (self.probed
+            && self.container.is_some()
+            && !viewer::av_playable_video_container(self.container.as_deref()))
+        .then(|| {
+            let run = self.shell.workspace_run.clone();
+            div()
+                .debug_selector(|| "video-convert-to-mp4".into())
+                .flex()
+                .justify_center()
+                .child(
+                    Button::new("video-convert-to-mp4")
+                        .small()
+                        .primary()
+                        .label("Convert to MP4…")
+                        // Not a view listener: the command reads this view.
+                        .on_click(move |_, window, cx| {
+                            if let Some(run) = &run {
+                                let command = Command::Viewer(ViewerCommand::Video(
+                                    VideoCommand::ConvertToMp4,
+                                ));
+                                run(command, window, cx);
+                            }
+                        }),
+                )
+                .into_any_element()
+        });
         let surface = self
             .shell
             .surface("video-viewer-surface", KEY_CTX_VIDEO)
             .child(render_error_card(
                 &crate::name(&self.path),
                 &meta_lines,
-                None,
+                convert,
                 None,
                 &reason,
                 |this, window, cx| this.reload(window, cx),
                 &self.shell,
                 cx,
             ));
-        div().size_full().child(surface).into_element()
+        let run = self.shell.workspace_run.clone();
+        div()
+            .id("video-viewer-menu")
+            .size_full()
+            .child(surface.context_menu(move |menu: PopupMenu, w, _| {
+                crate::viewer_shell::fill_popup_menu(menu, &menu_rows(), &run, w)
+            }))
+            .into_any_element()
     }
 }
 
@@ -530,14 +684,6 @@ mod native {
         fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
     }
 
-    /// Adopt an `+1` (init/alloc-family) return.
-    ///
-    /// SAFETY: the selector must return a retained object (+1) or nil.
-    unsafe fn retained_from_init(ptr: *mut AnyObject) -> Option<Retained<AnyObject>> {
-        // SAFETY: caller guarantees a `+1` return.
-        unsafe { Retained::from_raw(ptr) }
-    }
-
     /// Adopt a `+0` autoreleased return (plain factory/getter selectors).
     ///
     /// SAFETY: the selector must return an autoreleased object (+0) or nil.
@@ -572,6 +718,7 @@ mod native {
         view: Option<Retained<NSView>>,
         /// The `AVPlayer` handed to the view.
         player: Option<Retained<AnyObject>>,
+        monitor: Option<Retained<AnyObject>>,
     }
 
     impl NativeVideoHost {
@@ -579,11 +726,23 @@ mod native {
             Self {
                 view: None,
                 player: None,
+                monitor: None,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn empty_player() -> Self {
+            // SAFETY: +new returns an owned AVPlayer.
+            let player = unsafe { msg_send![class!(AVPlayer), new] };
+            Self {
+                view: None,
+                player: Some(player),
+                monitor: None,
             }
         }
 
         pub(super) fn is_attached(&self) -> bool {
-            self.view.is_some()
+            self.player.is_some()
         }
 
         /// Build the player + view for the local file and add the view as a
@@ -601,15 +760,13 @@ mod native {
                             use an unsupported codec."
                     .into());
             };
-            // SAFETY: `alloc` returns a retained object (+1).
-            let alloc_ptr: *mut AnyObject = unsafe { msg_send![class!(AVPlayerView), alloc] };
-            let Some(allocated) = (unsafe { retained_from_init(alloc_ptr) }) else {
-                return Err("The native video surface is unavailable.".into());
-            };
-            // SAFETY: initializer returns a retained object (+1) or nil.
-            let init_ptr: *mut AnyObject =
-                unsafe { msg_send![&*allocated, initWithFrame: NSRect::ZERO] };
-            let Some(initialized) = (unsafe { retained_from_init(init_ptr) }) else {
+            // init consumes the allocation. Keep a single owner when the
+            // player view is retained by both the host and the menu monitor.
+            let allocated: objc2::rc::Allocated<AnyObject> =
+                unsafe { msg_send![class!(AVPlayerView), alloc] };
+            let initialized: Option<Retained<AnyObject>> =
+                unsafe { msg_send![allocated, initWithFrame: NSRect::ZERO] };
+            let Some(initialized) = initialized else {
                 return Err("The native video surface is unavailable.".into());
             };
             unsafe {
@@ -629,9 +786,91 @@ mod native {
             Ok(())
         }
 
+        /// AVPlayerView sits above GPUI. Intercept only secondary clicks
+        /// inside this attached player, leaving transport gestures to AVKit.
+        pub(super) fn monitor_menu(
+            &mut self,
+            w: &mut gpui::Window,
+            cx: &mut gpui::Context<super::VideoView>,
+            run: std::sync::Arc<dyn Fn(crate::Command, &mut gpui::Window, &mut gpui::App)>,
+        ) {
+            use crate::native_menu::{MenuSelection, show_native_menu_at};
+            use crate::viewer_shell::ViewerMenuEntry;
+            use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
+            use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem, PointerPoint};
+
+            let Some(view) = self.view.clone() else {
+                return;
+            };
+            let Some(window) = view.window() else { return };
+            let number = window.windowNumber();
+            let (tx, rx) = smol::channel::unbounded();
+            let block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                // SAFETY: AppKit keeps the event alive throughout the callback.
+                let e = unsafe { event.as_ref() };
+                if e.windowNumber() != number
+                    || view.isHiddenOrHasHiddenAncestor()
+                    || (e.r#type() == NSEventType::LeftMouseDown
+                        && !e.modifierFlags().contains(NSEventModifierFlags::Control))
+                {
+                    return event.as_ptr();
+                }
+                let point = e.locationInWindow();
+                let local = view.convertPoint_fromView(point, None);
+                if view.mouse_inRect(local, view.bounds()) && tx.try_send(point).is_ok() {
+                    return std::ptr::null_mut();
+                }
+                event.as_ptr()
+            });
+            // SAFETY: the monitor is installed and removed on the AppKit thread.
+            self.monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::RightMouseDown | NSEventMask::LeftMouseDown,
+                    &block,
+                )
+            };
+            // Never hold a GPUI borrow across AppKit's nested tracking loop.
+            cx.spawn_in(w, async move |_, cx| {
+                while let Ok(point) = rx.recv().await {
+                    let Ok(menu) = cx.update(|w, _| {
+                        MenuDescriptor::new(
+                            super::menu_rows()
+                                .into_iter()
+                                .map(|entry| match entry {
+                                    ViewerMenuEntry::Separator => MenuEntry::Separator,
+                                    ViewerMenuEntry::Row(row) => MenuEntry::Item(MenuItem::pane(
+                                        row.label,
+                                        crate::commands::resolved_shortcut(row.command, w),
+                                        row.command,
+                                    )),
+                                })
+                                .collect(),
+                        )
+                    }) else {
+                        break;
+                    };
+                    let origin = PointerPoint {
+                        x: point.x,
+                        y: window.frame().size.height - point.y,
+                    };
+                    if let Some(MenuSelection::Item(index)) =
+                        show_native_menu_at(&menu, origin.into(), &window)
+                        && let Some(item) = menu.items().nth(index)
+                    {
+                        let _ = cx.update(|w, cx| run(item.command, w, cx));
+                    }
+                }
+            })
+            .detach();
+        }
+
         /// Tear the native surface down: pause the player (removing the
         /// view alone would let audio keep playing) and remove the view.
         pub(super) fn detach(&mut self) {
+            if let Some(token) = self.monitor.take() {
+                // SAFETY: this is the matching local monitor token, removed once.
+                unsafe { objc2_app_kit::NSEvent::removeMonitor(&token) };
+            }
             if let Some(player) = self.player.take() {
                 unsafe {
                     let _: () = msg_send![&*player, pause];
@@ -662,6 +901,17 @@ mod native {
             };
             let rate: f32 = unsafe { msg_send![&**player, rate] };
             rate > 0.0
+        }
+
+        pub(super) fn position_ms(&self) -> u64 {
+            let Some(player) = &self.player else {
+                return 0;
+            };
+            let now: CMTime = unsafe { msg_send![&**player, currentTime] };
+            if now.timescale <= 0 {
+                return 0;
+            }
+            (now.value as f64 * 1000.0 / f64::from(now.timescale)).max(0.0) as u64
         }
 
         pub(super) fn toggle_play(&self) {
@@ -780,7 +1030,11 @@ mod native {
                 retained_autoreleased(ptr)
             };
             assert!(player.is_some());
-            let host = NativeVideoHost { view: None, player };
+            let host = NativeVideoHost {
+                player,
+                view: None,
+                monitor: None,
+            };
             host.toggle_play();
             host.seek_by_seconds(10.0);
             host.seek_by_seconds(-10.0);
@@ -837,6 +1091,9 @@ mod native {
         pub(super) fn set_hidden(&self, _: bool) {}
         pub(super) fn is_playing(&self) -> bool {
             false
+        }
+        pub(super) fn position_ms(&self) -> u64 {
+            0
         }
         pub(super) fn toggle_play(&self) {}
         pub(super) fn seek_by_seconds(&self, _: f64) {}

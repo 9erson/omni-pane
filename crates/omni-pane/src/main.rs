@@ -1,11 +1,44 @@
+#[cfg(test)]
+mod archive_convert_test;
+#[cfg(test)]
+mod archive_dispatch_test;
+#[cfg(test)]
+mod archive_selection_test;
+mod archive_sheet;
+#[cfg(test)]
+mod archive_sheet_test;
 mod audio;
 #[cfg(test)]
 mod audio_dispatch_test;
+mod audio_join;
+mod audio_tag_sheet;
+#[cfg(test)]
+mod batch_convert_test;
 mod browser;
+#[cfg(not(test))]
+mod camera_native;
+#[cfg(test)]
+mod clipboard_dispatch_test;
+mod clipboard_import;
 mod command_registry;
 mod commands;
 mod completions;
+mod conflict_sheet;
+mod convert_sheet;
+#[cfg(test)]
+mod convert_sheet_test;
+mod convert_viewer;
 mod copy_target;
+#[cfg(test)]
+mod device_dispatch_test;
+mod device_import;
+#[cfg(not(test))]
+mod device_native;
+// Test builds leave the native module, and so its frameworks, out.
+#[cfg(test)]
+use objc2_image_capture_core as _;
+#[cfg(test)]
+use objc2_quartz as _;
 #[cfg(test)]
 mod doc_edit_test;
 mod docx;
@@ -14,6 +47,8 @@ mod docx_patch;
 mod drag;
 #[cfg(test)]
 mod duplicate_tab_test;
+#[cfg(test)]
+mod ebook_test;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;
@@ -26,6 +61,7 @@ mod editor_token_test;
 mod editor_view_test;
 #[cfg(test)]
 mod editor_watch_test;
+mod engines;
 mod epub;
 #[cfg(test)]
 mod epub_dispatch_test;
@@ -44,6 +80,10 @@ mod epub_reader_test;
 mod epub_selection_test;
 #[cfg(test)]
 mod epub_text_export_test;
+#[cfg(test)]
+mod export_menu_test;
+#[cfg(test)]
+mod export_pdf_test;
 #[cfg(test)]
 mod odt_dispatch_test;
 mod odt_edit;
@@ -75,30 +115,63 @@ mod files_path_bar_test;
 mod files_sidebar_path_bar_test;
 #[cfg(test)]
 mod files_undo_test;
+#[cfg(test)]
+mod files_volumes_test;
 mod find_roots;
 #[cfg(test)]
 mod find_roots_panel_test;
 mod finder_reveal;
+mod font;
+#[cfg(test)]
+mod font_test;
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;
 mod html_preview;
 mod icons;
 #[cfg(test)]
+mod image_export_test;
+#[cfg(test)]
+mod image_markup_test;
+#[cfg(test)]
 mod image_representations_test;
 #[cfg(test)]
 mod image_view_test;
+#[cfg(test)]
+mod image_vision_test;
+mod images_pdf;
+#[cfg(test)]
+mod images_pdf_test;
+mod import_copy;
+#[cfg(test)]
+mod import_lifecycle_test;
 mod inspector;
 #[cfg(test)]
 mod inspector_dispatch_test;
+mod jobs;
+mod jobs_popover;
+#[cfg(test)]
+mod jobs_test;
 mod json_tree;
 mod large_file;
 mod live_preview;
+#[cfg(test)]
+mod main_thread_test;
 mod markdown;
+mod media_inspector;
+#[cfg(test)]
+mod media_inspector_test;
 mod menu_bar;
 #[cfg(test)]
 mod menu_dispatch_test;
 mod menu_refresh;
+mod metadata_export;
+#[cfg(test)]
+mod metadata_export_test;
+mod metadata_sheet;
+#[cfg(test)]
+mod metadata_sheet_test;
+mod model3d;
 mod native_menu;
 mod open_with;
 mod palette;
@@ -106,12 +179,41 @@ mod palette;
 mod palette_gate_test;
 mod pane_menu;
 mod pane_popover;
+mod password_sheet;
+#[cfg(test)]
+mod password_sheet_test;
 mod pdf;
+#[cfg(test)]
+mod pdf_pipeline_test;
+#[cfg(test)]
+mod pipeline_test;
+#[cfg(test)]
+mod presentation_test;
+#[cfg(test)]
+mod presets_test;
+mod presets_ui;
+mod print;
+#[cfg(test)]
+mod print_dispatch_test;
 mod reading;
 #[cfg(test)]
 mod reveal_activation_test;
+mod rtf_edit;
 mod save_flow;
+mod score;
+#[cfg_attr(not(test), allow(dead_code))]
+mod score_engine;
+#[cfg(test)]
+mod score_export_test;
+mod score_source;
+#[cfg(test)]
+mod score_source_test;
+#[cfg(test)]
+mod score_test;
+#[cfg(test)]
+mod score_transform_test;
 mod settings_panel;
+mod share;
 #[cfg(test)]
 mod sheet_batch_paste_test;
 #[cfg(test)]
@@ -123,7 +225,12 @@ mod sheet_filter_chips_test;
 #[cfg(test)]
 mod sheet_find_test;
 #[cfg(test)]
+mod sheet_formula_bar_test;
+#[cfg(test)]
 mod sheet_go_to_test;
+mod sheet_merge;
+#[cfg(test)]
+mod sheet_save_close_test;
 #[cfg(test)]
 mod sheet_sort_click_test;
 #[cfg(test)]
@@ -133,6 +240,15 @@ mod shortcuts_sheet;
 mod sidebar_keyboard_test;
 #[cfg(test)]
 mod sidebar_open_test;
+mod slides;
+#[cfg(test)]
+mod slides_test;
+mod slideshow;
+mod speech;
+#[cfg(test)]
+mod speech_share_dispatch_test;
+#[cfg(test)]
+mod still_dispatch_test;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;
@@ -155,6 +271,7 @@ mod title_strip_test;
 mod tooltip;
 mod ui;
 mod video;
+mod video_edit;
 mod viewer;
 mod viewer_commands;
 #[cfg(test)]
@@ -166,6 +283,8 @@ mod viewer_menu_dispatch_test;
 mod viewer_shell;
 #[cfg(test)]
 mod viewer_tooltip_test;
+mod web_capture;
+mod web_pdf;
 mod workspace;
 mod xlsx;
 
@@ -226,6 +345,9 @@ fn name(path: &Path) -> String {
 use tab_view::TabView;
 
 struct Workspace {
+    /// Files being inspected for a conversion sheet; replaced or dropped to
+    /// cancel.
+    probe_task: Option<gpui::Task<()>>,
     // GPUI rebuilds the handle between mouse-down and the drag threshold.
     resize_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     id: i64,
@@ -248,6 +370,8 @@ struct Workspace {
     settings: Settings,
     pending: Option<Task<()>>,
     previews: HashMap<Id, live_preview::Preview>,
+    /// The pages of tabs whose score is an editor document (#671).
+    scores: HashMap<Id, Entity<score::ScoreView>>,
     /// Open editor find bars by tab. Runtime-only.
     find_bars: HashMap<Id, editor_find::FindBar>,
     /// Skippable auto-inserted closers by editor tab (#507).
@@ -258,8 +382,15 @@ struct Workspace {
     /// Per-window, in-memory most-recent-first record of executed palette
     /// rows feeding the palette's ranking. Never persisted.
     command_mru: palette::CommandMru,
+    preset_manager: presets_ui::PresetManager,
+    /// Per-window memoization cache for [`Workspace::command_gate`] (#655):
+    /// path-sniffed viewer facts keyed on metadata stamp and untitled-buffer
+    /// JSON sniff keyed on `(doc, revision)`. Never persisted.
+    command_gate_cache: std::cell::RefCell<command_registry::CommandGateCache>,
     /// Per-window floating toast pill stack (runtime-only).
     toasts: omni_core::ToastStack,
+    /// The app-scoped background job manager, shared by every window.
+    jobs: Entity<jobs::JobManager>,
     /// Active inline rename editor for either the active tab title or the inspector.
     inline_rename: Option<InlineRename>,
     /// Per-window Inspector section collapse state (Preview, Transforms,
@@ -289,6 +420,8 @@ struct Workspace {
     /// fallback for the native AppKit popup). Runtime-only, never persisted;
     /// its lifecycle drives [`Self::open_popovers`].
     pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
+    /// Full-screen Slideshow session (#462). Ephemeral, never persisted.
+    slideshow: crate::slideshow::SlideShow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +528,11 @@ impl gpui::AssetSource for AppAssets {
 }
 
 fn main() {
+    // Engraving workers (#666) are this executable; they never open a window.
+    if score_engine::run_worker() {
+        return;
+    }
+    omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application = Application::new().with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
@@ -446,6 +584,8 @@ fn main() {
                 Default::default()
             }
         };
+        // #460: an unsaved import's only copy must outlive a quit.
+        omni_core::clipboard_import::set_staging_dir(support().join("Unsaved Imports"));
         omni_core::observability::init(omni_core::observability::LogConfig {
             level: settings.log_level,
             log_to_file: settings.log_to_file,
@@ -527,6 +667,7 @@ fn main() {
         .detach();
         commands::install(cx);
         commands::watch_settings(cx);
+        presets_ui::watch(cx);
         let paths = std::env::args_os()
             .skip(1)
             .filter(|s| !s.to_string_lossy().starts_with("-psn_"))

@@ -1,5 +1,5 @@
 //! GPUI-free explorer startup state (#312): persistence of the last visited
-//! folder and Favorites expansion flag, plus the pure startup resolver.
+//! folder, plus the pure startup resolver.
 //!
 //! State lives in a dedicated JSON file beside the favorites store
 //! (`Library/Application Support/Omni Pane/explorer-state.json`). Loading
@@ -10,22 +10,11 @@ use std::path::{Path, PathBuf};
 
 /// Lightweight persisted explorer state. Missing fields in the JSON file
 /// deserialize to these defaults via `#[serde(default)]`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ExplorerState {
     /// Last folder the explorer visited, if any.
     pub last_folder: Option<PathBuf>,
-    /// Whether the Favorites group is expanded. Defaults to expanded.
-    pub favorites_expanded: bool,
-}
-
-impl Default for ExplorerState {
-    fn default() -> Self {
-        Self {
-            last_folder: None,
-            favorites_expanded: true,
-        }
-    }
 }
 
 /// Production accessibility predicate: a path exists, canonicalizes to a
@@ -153,13 +142,11 @@ pub struct InitialExplorerState {
     pub roots: Vec<PathBuf>,
     /// Always empty: no root is auto-expanded at startup.
     pub expanded: std::collections::HashSet<PathBuf>,
-    pub favorites_expanded: bool,
 }
 
 /// Pure startup resolver: pick the initial explorer roots from session roots
 /// and persisted state, all subject to the injectable accessibility
-/// predicate. Returns the initial roots, an always-empty expansion set, and
-/// the persisted Favorites expansion flag.
+/// predicate. Returns the initial roots and an always-empty expansion set.
 pub fn resolve_initial_explorer_state(
     session_roots: &[PathBuf],
     persisted: &ExplorerState,
@@ -187,7 +174,6 @@ pub fn resolve_initial_explorer_state(
     InitialExplorerState {
         roots,
         expanded: Default::default(),
-        favorites_expanded: persisted.favorites_expanded,
     }
 }
 
@@ -264,7 +250,6 @@ mod tests {
         let state = load_explorer_state(&tmp.path());
         assert_eq!(state, ExplorerState::default());
         assert_eq!(state.last_folder, None);
-        assert!(state.favorites_expanded);
     }
 
     #[test]
@@ -279,10 +264,20 @@ mod tests {
     #[test]
     fn missing_fields_take_defaults() {
         let tmp = TempDir::new();
-        fs::write(tmp.path(), "{\"favorites_expanded\": false}").unwrap();
+        fs::write(tmp.path(), "{}").unwrap();
+        assert_eq!(load_explorer_state(&tmp.path()), ExplorerState::default());
+    }
+
+    #[test]
+    fn old_state_with_the_removed_favorites_flag_still_loads() {
+        let tmp = TempDir::new();
+        fs::write(
+            tmp.path(),
+            "{\"last_folder\": \"/work\", \"favorites_expanded\": false}",
+        )
+        .unwrap();
         let state = load_explorer_state(&tmp.path());
-        assert_eq!(state.last_folder, None);
-        assert!(!state.favorites_expanded);
+        assert_eq!(state.last_folder, Some(PathBuf::from("/work")));
     }
 
     #[test]
@@ -290,7 +285,6 @@ mod tests {
         let tmp = TempDir::new();
         let state = ExplorerState {
             last_folder: Some(tmp.0.join("somewhere")),
-            favorites_expanded: false,
         };
         save_explorer_state(&tmp.path(), &state).unwrap();
         assert_eq!(load_explorer_state(&tmp.path()), state);
@@ -299,10 +293,7 @@ mod tests {
     #[test]
     fn atomic_save_never_leaves_partial_file() {
         let tmp = TempDir::new();
-        let state = ExplorerState {
-            last_folder: None,
-            favorites_expanded: true,
-        };
+        let state = ExplorerState { last_folder: None };
         save_explorer_state(&tmp.path(), &state).unwrap();
         // No temp residue beside the state file.
         let entries: Vec<_> = fs::read_dir(&tmp.0).unwrap().collect();
@@ -363,7 +354,6 @@ mod tests {
         let r = resolve_initial_explorer_state(&[], &ExplorerState::default(), &h, &ok_accessible);
         assert_eq!(r.roots, roots(&[downloads]));
         assert!(r.expanded.is_empty());
-        assert!(r.favorites_expanded);
     }
 
     #[test]
@@ -382,7 +372,6 @@ mod tests {
         fs::create_dir_all(h.join("Downloads")).unwrap();
         let persisted = ExplorerState {
             last_folder: Some(last.clone()),
-            favorites_expanded: true,
         };
         let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
         assert_eq!(r.roots, roots(&[last]));
@@ -394,7 +383,6 @@ mod tests {
         fs::create_dir_all(h.join("Downloads")).unwrap();
         let persisted = ExplorerState {
             last_folder: Some(h.join("deleted-folder")),
-            favorites_expanded: true,
         };
         let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
         assert_eq!(r.roots, roots(&[h.join("Downloads")]));
@@ -402,7 +390,6 @@ mod tests {
         let h2 = home();
         let persisted2 = ExplorerState {
             last_folder: Some(h2.join("deleted-folder")),
-            favorites_expanded: true,
         };
         let r2 = resolve_initial_explorer_state(&[], &persisted2, &h2, &ok_accessible);
         assert_eq!(r2.roots, roots(&[h2]));
@@ -420,7 +407,6 @@ mod tests {
         for name in ["afile", "alink"] {
             let persisted = ExplorerState {
                 last_folder: Some(h.join(name)),
-                favorites_expanded: true,
             };
             let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
             assert_eq!(r.roots, roots(&[h.join("Downloads")]), "for {name}");
@@ -515,7 +501,6 @@ mod tests {
         // Exact match moves wholesale.
         let mut state = ExplorerState {
             last_folder: Some(PathBuf::from("/a/b")),
-            favorites_expanded: true,
         };
         assert!(rewrite_moved_folder(
             &mut state,
@@ -527,7 +512,6 @@ mod tests {
         // A descendant under a moved ancestor is re-anchored.
         let mut state = ExplorerState {
             last_folder: Some(PathBuf::from("/a/b/sub/leaf")),
-            favorites_expanded: true,
         };
         assert!(rewrite_moved_folder(
             &mut state,
@@ -539,7 +523,6 @@ mod tests {
         // Unrelated remembered folder is untouched.
         let mut state = ExplorerState {
             last_folder: Some(PathBuf::from("/elsewhere")),
-            favorites_expanded: true,
         };
         assert!(!rewrite_moved_folder(
             &mut state,

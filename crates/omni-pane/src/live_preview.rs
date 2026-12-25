@@ -21,8 +21,8 @@ use omni_core::{
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
     Source,
     Preview,
     Split,
@@ -33,6 +33,8 @@ pub(super) enum Kind {
     Markdown,
     Json,
     Html,
+    /// MusicXML, whose pages are a view of their own: see `score_source`.
+    Score,
 }
 
 pub(super) enum Model {
@@ -41,10 +43,10 @@ pub(super) enum Model {
 }
 
 pub(super) struct Preview {
-    doc: Id,
-    mode: Mode,
-    kind: Kind,
-    requested: Option<u64>,
+    pub(super) doc: Id,
+    pub(super) mode: Mode,
+    pub(super) kind: Kind,
+    pub(super) requested: Option<u64>,
     pub revision: Option<u64>,
     pub model: Option<Model>,
     pub error: Option<String>,
@@ -118,7 +120,7 @@ impl Preview {
 
     /// `None` leaves the editor's own footer in place.
     pub fn footer(&self, dirty: bool) -> Option<TabFooterInfo> {
-        if self.kind == Kind::Html {
+        if matches!(self.kind, Kind::Html | Kind::Score) {
             return None;
         }
         Some(self.status_footer(dirty))
@@ -167,7 +169,7 @@ impl Preview {
     }
 
     pub fn metadata(&self) -> Vec<(String, String)> {
-        if self.kind == Kind::Html {
+        if matches!(self.kind, Kind::Html | Kind::Score) {
             return Vec::new();
         }
         let mut rows = vec![(
@@ -265,6 +267,25 @@ impl Workspace {
         self.previews
             .get(&tab)
             .is_some_and(|p| p.kind == Kind::Html && p.mode != Mode::Source)
+    }
+    /// The preview's native view, when it shows the text the editor holds now.
+    pub(crate) fn current_html_page(
+        &self,
+        tab: Id,
+        cx: &gpui::App,
+    ) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebView>> {
+        use wry::WebViewExtMacOS as _;
+        let preview = self
+            .previews
+            .get(&tab)
+            .filter(|_| self.html_rendered(tab))?;
+        let surface = preview.html.as_ref()?;
+        let revision = self.buffers.get(preview.doc)?.revision();
+        if surface.applied != preview.html_seq || preview.html_revision != revision {
+            return None;
+        }
+        let page = surface.web.read(cx).raw().webview();
+        Some(objc2::rc::Retained::into_super(page))
     }
     pub(super) fn html_split(&self, tab: Id) -> bool {
         self.previews
@@ -417,6 +438,8 @@ impl Workspace {
                 Kind::Markdown
             } else if path.is_some_and(|p| omni_core::viewer::is_html_path(p)) {
                 Kind::Html
+            } else if path.is_some_and(|path| self.is_score_document(tab, doc, path)) {
+                Kind::Score
             } else {
                 self.previews.remove(&tab);
                 continue;
@@ -501,12 +524,18 @@ impl Workspace {
                 continue;
             }
             let revision = buffer.revision();
-            if preview.requested == Some(revision) {
+            if preview.requested == Some(revision)
+                || kind == Kind::Score && preview.mode == Mode::Source
+            {
                 continue;
             }
             preview.requested = Some(revision);
             preview.error = None;
             preview.cursor = input.read(cx).cursor();
+            if kind == Kind::Score {
+                preview.pending = Some(Self::engrave_draft(tab, doc, revision, cx));
+                continue;
+            }
             if buffer.text().len() > omni_core::buffers::MAX_EDITABLE_BYTES {
                 preview.pending = None;
                 preview.error = Some("Preview exceeds 16 MiB".into());
@@ -714,6 +743,10 @@ impl Workspace {
             return source;
         };
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();
+        if p.kind == Kind::Score {
+            panel = panel.children(self.score_view(tab).cloned());
+            return beside(p.mode, source, panel, cx);
+        }
         if p.kind == Kind::Html {
             if p.outline && !p.html_headings.headings.is_empty() {
                 panel = panel.child(self.html_outline(tab, p, cx));
@@ -746,30 +779,35 @@ impl Workspace {
         if p.kind != Kind::Html {
             panel = panel.child(content);
         }
-        if p.mode == Mode::Preview {
-            return panel.into_any_element();
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(source),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_color(cx.theme().border)
-                    .child(panel),
-            )
-            .into_any_element()
+        beside(p.mode, source, panel, cx)
     }
+}
+
+/// The rendered side alone, or in Split to the right of the source.
+fn beside(mode: Mode, source: AnyElement, panel: gpui::Div, cx: &gpui::App) -> AnyElement {
+    if mode == Mode::Preview {
+        return panel.into_any_element();
+    }
+    div()
+        .size_full()
+        .flex()
+        .flex_row()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(source),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .border_l_1()
+                .border_color(cx.theme().border)
+                .child(panel),
+        )
+        .into_any_element()
 }

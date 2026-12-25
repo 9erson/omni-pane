@@ -1,4 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
+use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use super::{Preferences, Workspace, open_window, settings_file};
@@ -16,13 +17,13 @@ use gpui_component::{
     input::{InputEvent, InputState},
     kbd::Kbd,
 };
-use omni_core::{Direction, Id, Resource, Settings};
+use omni_core::{Direction, Id, Resource, Settings, image_export::ExportSettings};
 use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, editor_keys, label_context,
-    palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, command_applies_with_facts,
+    editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
 
@@ -39,6 +40,55 @@ pub(super) enum Command {
     /// Unified browser navigation verbs (#218): bound in the Browser key
     /// context only, dispatched through the active tab's Browser view.
     BrowserNav(crate::browser::BrowserCommand),
+    /// Unified native printing (#459): one command for Image, PDF and
+    /// Browser tabs — ⌘P, the File menu, the palette and the generated
+    /// context menus all dispatch this. Gated by `CommandScope::Printable`.
+    Print,
+    /// Open the conversion sheet on a `Convert From PDF` target (#581).
+    PdfConvert(crate::pdf::PdfConvert),
+    /// New from Clipboard (#460): read image (PNG, TIFF, JPEG) or PDF data
+    /// off the macOS pasteboard and open it in a new untitled, unsaved,
+    /// saveable tab. Palette, File menu and any Settings-bound shortcut
+    /// dispatch this. Gated by `CommandScope::ClipboardMedia`.
+    NewFromClipboard,
+    /// Take Screenshot (#461): capture Selection, Window or Entire Screen
+    /// via the system `screencapture` tool and open the PNG in a new
+    /// untitled, saveable tab. Screen Recording permission is requested
+    /// only on invocation; a denial raises a transient pill. No default
+    /// keybinding — Settings may bind one.
+    TakeScreenshot(omni_core::device_import::CaptureTarget),
+    /// Import from Scanner (#461): pick scanned images or PDFs and land
+    /// them in new untitled, saveable tabs like clipboard imports.
+    ImportFromScanner,
+    /// Import from iPhone or iPad (#461): pick camera-import photos or
+    /// PDFs and land them in new untitled, saveable tabs like clipboard
+    /// imports.
+    ImportFromDevice,
+    /// Take a photo with the Mac's camera into a new tab (#461).
+    ImportFromCamera,
+    /// Start Speaking (#464): read the active tab's text aloud through the
+    /// local macOS `AVSpeechSynthesizer` — the editor selection or buffer,
+    /// the active PDF page, the current document or EPUB chapter. Gated by
+    /// `CommandScope::Speakable`; nothing is persisted and no text is
+    /// ever logged.
+    Speak,
+    /// Stop Speaking (#464): halt the local synthesizer immediately. A
+    /// no-op at dispatch when nothing is speaking; tab and window close
+    /// stop playback through the same seam.
+    StopSpeaking,
+    /// Speak Faster (#464): step the session-only speaking rate up. Rate
+    /// changes take effect on the next utterance (the current one is
+    /// restarted from its stored text so the step is heard immediately).
+    SpeakFaster,
+    /// Speak Slower (#464): step the session-only speaking rate down.
+    SpeakSlower,
+    /// Share… (#464): open the native macOS `NSSharingServicePicker` over
+    /// the resolved file targets (File menu, Explorer context menu,
+    /// palette, media viewer context menus). The system picker owns the
+    /// actual sharing — no network call of our own. Gated by the existing
+    /// `CommandScope::FileTarget`, so pathless unsaved tabs honestly
+    /// lack the row.
+    Share,
     SplitRight,
     SplitDown,
     SplitLeft,
@@ -86,6 +136,87 @@ pub(super) enum Command {
     CloseTabsToRight(Id),
     /// Window-scoped Zen focus toggle (render-time collapse).
     Zen,
+    /// Full-screen Slideshow verbs (#462): one per-window presentation over
+    /// the open media tabs (images, multipage TIFF pages, PDF pages), with
+    /// folder stepping for a lone image tab. Palette, View menu and the
+    /// overlay's own keys all dispatch these. Ephemeral; leaving restores
+    /// the prior layout, full-screen state and focus.
+    Slideshow(crate::slideshow::SlideshowCommand),
+    /// Zoom All (#462): apply one zoom verb to every open media tab
+    /// (Image, PDF, Sheet, Doc) in this window at once, tabs behind splits
+    /// and unmaterialized tabs included.
+    ZoomAll(crate::slideshow::ZoomAll),
+    /// Cancel the background job the Activity Pill shows (#618).
+    CancelCurrentJob,
+    /// Cancel every queued and running background job (#618).
+    CancelAllJobs,
+    /// Open the runtime-only Job Activity Popover (#620).
+    ShowJobs,
+    /// Re-queue strictly the failed items of the most recent retryable job (#620).
+    RetryLastFailedJob,
+    /// Clear finished jobs from the in-memory session history (#620).
+    ClearCompletedJobs,
+    /// Export as PDF through WebKit (#595): a browser page or editor text.
+    ExportWebPdf(crate::web_pdf::Surface),
+    /// Screenshot a browser page or an HTML or Markdown preview (#633).
+    CapturePage,
+    CaptureWebsite,
+    /// Open the schema-driven Convert sheet for the active tab (#622).
+    Convert,
+    /// Open the schema-driven Optimize / Compress sheet for the active tab (#622).
+    Optimize,
+    /// #630: `ConvertSheet` preselected for one vector operation.
+    ExportSvgPdf,
+    /// `ConvertSheet` preselected for EPUB (#635).
+    ExportEpub,
+    OptimizeSvg,
+    TraceImage,
+    /// DXF to SVG, PDF or PNG (#646).
+    ExportDrawingSvg,
+    ExportDrawingPdf,
+    ExportDrawingPng,
+    /// 3D mesh transcoding (#646).
+    ExportMesh,
+    /// Web-font export and subsetting (#636).
+    ExportFont,
+    SubsetFont,
+    /// Presentation exports (#634).
+    ExportSlidesMarkdown,
+    ExportSlidesText,
+    ExportSlidesMedia,
+    ExportSlidesPdf,
+    ExportSlidesImages,
+    /// Convert or optimize a multi-file selection (#624).
+    BatchConvert,
+    MergeAudio,
+    /// #632: tags and cover art of the selection or the active audio file.
+    EditAudioMetadata,
+    /// #641: pack the selection into a new archive.
+    CreateArchive,
+    BatchOptimize,
+    /// #607: the batch sheet over a PDF-only selection.
+    CompressSelectedPdfs,
+    /// #588: repair the Explorer target or the active PDF tab's file.
+    RepairPdf,
+    /// #645: merge a CSV / spreadsheet selection into one workbook.
+    MergeSheets,
+    BatesNumberPdfs,
+    CombineImagesToPdf,
+    MergeSelectedPdfs,
+    /// The step builder over the selected PDFs (#605).
+    RunPdfPipeline,
+    /// Compare the two selected PDFs (#599).
+    ComparePdfs,
+    /// Text or logo watermark on the Image tab or the file selection (#639).
+    WatermarkImage,
+    /// A thumbnail per file of the tab or selection (#643).
+    GenerateThumbnail,
+    /// One grid image of the tab's pages or frames, or the selection (#643).
+    CreateContactSheet,
+    /// Run a saved or built-in conversion preset (#626), keyed by its id.
+    RunPreset(u64),
+    /// Run a saved or built-in pipeline recipe (#637), keyed by its id.
+    RunPipeline(u64),
     /// Unified global Toggle Hidden Files (#354): flips the single saved
     /// `show_hidden_files` preference and live-syncs the Explorer sidebar
     /// and every directory tab across all open windows via the shared
@@ -187,9 +318,24 @@ pub(super) enum Command {
     MoveTo(Id),
     FolderManifest(bool),
     TerminalExport(bool),
+    /// #644: the full report of one file.
+    ExportMetadata,
+    /// #650: edit or strip one image's, document's or e-book's metadata.
+    EditMetadata,
+    /// #644: a manifest of the selection; `true` for JSON, else CSV.
+    ExportSelectionMetadata(bool),
     ReadingView,
     CompareSaved,
     CloseReading,
+    ExtractArchive,
+    ExtractHere,
+    ExtractSelected,
+    ExtractSelectedHere,
+    /// #649: `Convert…` on the active archive listing.
+    ConvertArchive,
+    /// #416: open the masked password recovery card on the active archive
+    /// listing. A verified password lives only in that tab's session.
+    UnlockArchive,
     Export(omni_core::export::Export),
     FormatJson,
     MinifyJson,
@@ -206,6 +352,27 @@ pub(super) enum Command {
     HtmlEntityDecode,
     EditHtmlSource,
     SplitHtml,
+    PreviewScore,
+    EditScoreSource,
+    SplitScore,
+    /// Go to a one-based line of the active score's MusicXML. No palette
+    /// row; the problem list dispatches it.
+    ShowScoreSource(usize),
+    /// Unpack the active `.mxl` beside itself.
+    ExtractScore,
+    ExportScorePdf,
+    ExportScoreMidi,
+    ExportScoreMxl,
+    /// Ask for an interval in the palette, then `TransposeScoreBy` it.
+    TransposeScore,
+    /// Semitones, up when positive. No palette row of its own.
+    TransposeScoreBy(i8),
+    /// Ask for a part in the palette, then `ExtractPart` it.
+    ExtractScorePart,
+    /// By its place in the part list. No palette row of its own.
+    ExtractPart(usize),
+    ExplodeScore,
+    ImplodeScore,
     ToggleMarkdownOutline,
     ToggleMarkdownFollow,
     EditJsonSource,
@@ -378,6 +545,8 @@ pub(super) enum Overlay {
     Settings {
         search: Entity<InputState>,
         bindings: Vec<Entity<InputState>>,
+        /// The PDF default annotation author (#442), saved live on change.
+        pdf_author: Entity<InputState>,
     },
     /// Keyboard Shortcuts cheatsheet with its focused filter field. The sheet
     /// itself is rebuilt each render from the registry + Settings overrides.
@@ -385,6 +554,22 @@ pub(super) enum Overlay {
         filter: Entity<InputState>,
     },
     FindRoots(crate::find_roots::FindRootsPanel),
+    /// #415: the extraction collision-resolution sheet, opened before any
+    /// write when the destination scan finds colliding names.
+    Conflict(crate::conflict_sheet::ConflictSheet),
+    /// #416: the archive password recovery card over the active archive
+    /// listing.
+    Password(crate::password_sheet::PasswordSheet),
+    /// #622: the runtime-only schema-driven Convert & Optimize sheet.
+    Convert(crate::convert_sheet::ConvertSheet),
+    /// #640: split by markers or merge audio files.
+    AudioJoin(crate::audio_join::AudioJoinSheet),
+    ImagesPdf(crate::images_pdf::ImagesPdfSheet),
+    AudioTags(crate::audio_tag_sheet::AudioTagSheet),
+    Metadata(crate::metadata_sheet::MetadataSheet),
+    Archive(crate::archive_sheet::ArchiveSheet),
+    /// #620: the runtime-only Job Activity Popover.
+    Jobs(crate::jobs_popover::JobsPopover),
 }
 pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
     Settings::parse(s)
@@ -583,6 +768,7 @@ pub(super) fn watch_settings(cx: &mut App) {
 
 pub(super) fn install(cx: &mut App) {
     bind_shortcuts(cx);
+    crate::viewer::export::bind_keys(cx);
     cx.observe_global::<Preferences>(|cx| {
         if cx.global::<InstalledShortcuts>().overrides != cx.global::<Preferences>().0.shortcuts {
             bind_shortcuts(cx);
@@ -632,6 +818,21 @@ pub(super) fn install(cx: &mut App) {
     });
 }
 
+/// The action of a menu item that does not apply right now. Nothing ever
+/// handles it, which is what makes AppKit gray the item out: GPUI enables a
+/// menu item when its action type has a handler, and every live item shares
+/// [`Run`]'s.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = omni_pane, no_json)]
+struct Unavailable;
+
+/// A live and a disabled Print item's actions, for the validation test.
+#[cfg(test)]
+pub(crate) fn menu_probe_actions() -> (Box<dyn gpui::Action>, Box<dyn gpui::Action>) {
+    let command = Command::Print;
+    (Box::new(Run { command }), Box::new(Unavailable))
+}
+
 /// Translate the GPUI-free [`crate::menu_bar`] descriptor into GPUI menus.
 /// Every item carries the shared `Run` action — the single dispatch path used
 /// by shortcuts, the palette and context menus — and GPUI fills each item's
@@ -649,7 +850,8 @@ fn build_menus() -> Vec<Menu> {
 
 fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<MenuItem> {
     use crate::menu_bar::{MenuEntry, OsEdit};
-    entries
+    let exports = crate::menu_refresh::export_rows();
+    crate::menu_bar::present(entries, !exports.is_empty())
         .iter()
         .map(|entry| match entry {
             MenuEntry::Item {
@@ -669,6 +871,9 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                         OsEdit::SelectAll => OsAction::SelectAll,
                     },
                 ),
+                None if !crate::menu_refresh::enabled(command) => {
+                    MenuItem::action(gpui::SharedString::from(*label), Unavailable)
+                }
                 None => {
                     MenuItem::action(gpui::SharedString::from(*label), Run { command: *command })
                 }
@@ -683,6 +888,13 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 items: render_menu_entries(items),
             }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
+            MenuEntry::ExportMenu => MenuItem::submenu(Menu {
+                name: "Export".into(),
+                items: exports
+                    .iter()
+                    .map(|&(label, command)| MenuItem::action(label, Run { command }))
+                    .collect(),
+            }),
             MenuEntry::OpenRecentMenu => MenuItem::submenu(Menu {
                 name: "Open Recent".into(),
                 items: crate::menu_refresh::recent_rows()
@@ -832,6 +1044,28 @@ impl Workspace {
     ) {
         self.run_with_targets(action.command, Some(action.targets.clone()), w, cx);
     }
+    /// #414: ⌘A onto the active archive listing's multi-selection, mirroring
+    /// [`Self::audio_edit_verb`]. True when the listing consumed the verb;
+    /// a focused element elsewhere keeps its ordinary select-all dispatch,
+    /// and non-listing tabs fall through to the editor verbs.
+    fn archive_select_all_verb(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.archive_listing_active(cx) else {
+            return false;
+        };
+        // The listing surface itself owns ⌘A — it renders no inputs, so
+        // only a stale focus on one of the view's own text inputs falls
+        // back to the ordinary select-all dispatch.
+        let inputs = view.read(cx).archive_input_focuses(cx);
+        if w.focused(cx)
+            .is_some_and(|focused| inputs.contains(&focused))
+        {
+            return false;
+        }
+        view.update(cx, |listing, _| listing.archive_select_all());
+        cx.notify();
+        true
+    }
+
     /// #371: map a standard Edit verb onto the focused audio viewer's edit
     /// buffer. Some audio command when the active tab is an `AudioView` in
     /// Edit mode and focus does not live elsewhere — an inline tag input or
@@ -942,6 +1176,39 @@ impl Workspace {
             .then_some(mapped)
     }
 
+    /// #447: map the global ⌘Z/⌘⇧Z onto the active image tab's edit
+    /// session, mirroring [`Self::pdf_edit_verb`]. Only while edit history
+    /// exists in the mapped direction and the image surface owns focus — a
+    /// focused resize or SVG input keeps its ordinary text-editing
+    /// dispatch, and an image without history falls through unchanged.
+    fn image_edit_verb(
+        &self,
+        cmd: Command,
+        w: &Window,
+        cx: &App,
+    ) -> Option<crate::viewer_commands::ImageViewCommand> {
+        use crate::viewer_commands::ImageViewCommand;
+        let view = match self.views.get(&self.state.current()) {
+            Some(crate::tab_view::TabView::Image(view)) => view,
+            _ => return None,
+        };
+        let image = view.read(cx);
+        let mapped = match cmd {
+            Command::Undo if image.can_undo() => ImageViewCommand::Undo,
+            Command::Redo if image.can_redo() => ImageViewCommand::Redo,
+            // Live Text owns ⌘C and ⌘A while its overlay shows (#452).
+            Command::Copy if image.live_text_selection().is_some() => ImageViewCommand::CopyText,
+            Command::SelectAll if image.live_text_active() => ImageViewCommand::SelectAllText,
+            _ => return None,
+        };
+        if let Some(focused) = w.focused(cx)
+            && focused != gpui::Focusable::focus_handle(image, cx)
+        {
+            return None;
+        }
+        Some(mapped)
+    }
+
     pub(super) fn run(&mut self, cmd: Command, w: &mut Window, cx: &mut Context<Self>) {
         self.run_with_targets(cmd, None, w, cx)
     }
@@ -968,6 +1235,18 @@ impl Workspace {
         // Zero-allocation MRU lookup against the static command registry.
         if let Some(name) = palette_label(&cmd) {
             self.command_mru.record(name);
+        }
+        // #462: while the slideshow is up, any command that is not one of
+        // its own verbs leaves it first — layout, full-screen state and
+        // focus restore before the command runs against the real window.
+        // The palette overlays the show instead of ending it.
+        if self.slideshow.active()
+            && !matches!(
+                cmd,
+                Command::Slideshow(_) | Command::Palette | Command::Quit
+            )
+        {
+            self.stop_slideshow(w, cx);
         }
         match cmd {
             Command::Activate(id) => self.activate(id, w, cx),
@@ -1003,17 +1282,7 @@ impl Workspace {
                     }
                 }
             }
-            Command::MoveTab => {
-                self.run(Command::Palette, w, cx);
-                if let Some(Overlay::Palette { input, palette, .. }) = &self.overlay {
-                    input.update(cx, |input, cx| input.set_value("move to pane ", w, cx));
-                    let mut p = palette.clone();
-                    p.seed(crate::palette::PaletteMode::MoveToPane, "");
-                    if let Some(Overlay::Palette { palette, .. }) = &mut self.overlay {
-                        *palette = p;
-                    }
-                }
-            }
+            Command::MoveTab => self.open_palette_with("move to pane ", w, cx),
             Command::MoveTo(pane) => {
                 if self.state.layout().panes().iter().any(|p| p.id == pane)
                     && pane != self.state.active()
@@ -1026,7 +1295,8 @@ impl Workspace {
             Command::NewWindow => open_window(None, vec![], cx),
             // Closing the window deletes clean sessions. Quit instead lets each
             // workspace persist its layout through its on_app_quit callback.
-            Command::Quit => cx.quit(),
+            // #620: guard against quitting silently while background jobs run.
+            Command::Quit => self.request_quit(w, cx),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
             Command::FolderManifest(json) => {
                 let Some(files) = self
@@ -1075,6 +1345,16 @@ impl Workspace {
             }
             Command::ReadingView | Command::CompareSaved => {
                 self.show_reading(cmd == Command::CompareSaved, w, cx)
+            }
+            Command::ExtractArchive | Command::ExtractHere => {
+                self.extract_archive(cmd == Command::ExtractHere, w, cx);
+            }
+            Command::ExtractSelected | Command::ExtractSelectedHere => {
+                self.extract_selected_archive(cmd == Command::ExtractSelectedHere, w, cx);
+            }
+            Command::UnlockArchive => self.offer_password_sheet(w, cx),
+            Command::ConvertArchive => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
             }
             Command::CloseReading => {
                 self.readings.remove(&self.state.current());
@@ -1347,7 +1627,9 @@ impl Workspace {
             | Command::Copy
             | Command::Paste
             | Command::SelectAll => {
-                if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
+                if cmd == Command::SelectAll && self.archive_select_all_verb(w, cx) {
+                    // #414: an archive listing's multi-selection owns ⌘A.
+                } else if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
                 } else if let Some(pdf_cmd) = self.pdf_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Pdf(pdf_cmd)), w, cx);
@@ -1355,6 +1637,8 @@ impl Workspace {
                     self.run(Command::Viewer(ViewerCommand::Sheet(sheet_cmd)), w, cx);
                 } else if let Some(doc_cmd) = self.doc_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Doc(doc_cmd)), w, cx);
+                } else if let Some(image_cmd) = self.image_edit_verb(cmd, w, cx) {
+                    self.run(Command::Viewer(ViewerCommand::Image(image_cmd)), w, cx);
                 } else {
                     match cmd {
                         Command::Undo => {
@@ -1379,6 +1663,106 @@ impl Workspace {
                 self.sort_pins();
                 self.changed(cx);
             }
+            Command::Slideshow(command) => {
+                self.run_slideshow(command, w, cx);
+            }
+            Command::ZoomAll(kind) => self.zoom_all(kind, w, cx),
+            Command::CancelCurrentJob => self.jobs.update(cx, |jobs, cx| jobs.cancel_current(cx)),
+            Command::CancelAllJobs => self.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx)),
+            Command::ShowJobs => self.open_jobs_popover(w, cx),
+            Command::RetryLastFailedJob => {
+                self.jobs.update(cx, |jobs, cx| {
+                    jobs.retry_last_failed(cx);
+                });
+            }
+            Command::ClearCompletedJobs => {
+                self.jobs.update(cx, |jobs, cx| jobs.clear_completed(cx));
+            }
+            Command::ExportWebPdf(_) => self.open_web_pdf_sheet(w, cx),
+            Command::CapturePage => self.open_capture_sheet(w, cx),
+            Command::CaptureWebsite => self.open_website_capture_sheet(w, cx),
+            Command::Convert => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
+            }
+            Command::Optimize => {
+                self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
+            }
+            Command::ExportEpub
+            | Command::ExportSvgPdf
+            | Command::OptimizeSvg
+            | Command::TraceImage
+            | Command::ExportDrawingSvg
+            | Command::ExportDrawingPdf
+            | Command::ExportDrawingPng
+            | Command::ExportMesh
+            | Command::ExportFont
+            | Command::SubsetFont
+            | Command::ExportSlidesMarkdown
+            | Command::ExportSlidesText
+            | Command::ExportSlidesMedia
+            | Command::ExportSlidesPdf
+            | Command::ExportSlidesImages => {
+                self.open_vector_sheet(cmd, w, cx);
+            }
+            Command::BatchConvert | Command::BatchOptimize | Command::CompressSelectedPdfs => {
+                let operation = if cmd == Command::BatchConvert {
+                    omni_core::convert::OperationKind::Convert
+                } else {
+                    omni_core::convert::OperationKind::Optimize
+                };
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.open_batch_sheet(operation, paths, w, cx);
+            }
+            Command::WatermarkImage => {
+                let operation = omni_core::convert::OperationKind::Watermark;
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                if paths.is_empty() {
+                    self.open_convert_sheet(operation, w, cx);
+                } else {
+                    self.open_batch_sheet(operation, paths, w, cx);
+                }
+            }
+            Command::GenerateThumbnail | Command::CreateContactSheet => {
+                let operation = if cmd == Command::GenerateThumbnail {
+                    omni_core::convert::OperationKind::Thumbnail
+                } else {
+                    omni_core::convert::OperationKind::ContactSheet
+                };
+                self.open_still_sheet(operation, explicit, w, cx);
+            }
+            Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
+            Command::CombineImagesToPdf => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.open_images_pdf_sheet(paths, w, cx);
+            }
+            Command::BatesNumberPdfs => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.number_pdfs(paths, w, cx);
+            }
+            Command::RunPdfPipeline => self.open_pdf_pipeline(explicit, w, cx),
+            Command::ComparePdfs => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.compare_pdfs(paths, w, cx);
+            }
+            Command::MergeSelectedPdfs => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.merge_pdfs(paths, w, cx);
+            }
+            Command::MergeSheets => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.merge_sheets(paths, w, cx);
+            }
+            Command::EditAudioMetadata => self.open_audio_tag_sheet(explicit, w, cx),
+            Command::CreateArchive => self.open_archive_sheet(explicit, w, cx),
+            Command::ExportMetadata => self.export_metadata(explicit, w, cx),
+            Command::EditMetadata => self.open_metadata_sheet(explicit, w, cx),
+            Command::RepairPdf => self.repair_pdf(explicit, w, cx),
+            Command::PdfConvert(kind) => self.open_pdf_convert(kind, w, cx),
+            Command::ExportSelectionMetadata(json) => {
+                self.export_selection_metadata(json, explicit, w, cx)
+            }
+            Command::RunPreset(key) => self.run_preset(key, w, cx),
+            Command::RunPipeline(key) => self.run_pipeline(key, w, cx),
             Command::Zen => {
                 self.state.toggle_zen(&mut self.zen);
                 self.ensure_visible(w, cx);
@@ -1445,6 +1829,7 @@ impl Workspace {
                         .into_iter()
                         .next()
                         .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                        .filter(|p| !self.explorer.read(cx).is_fixed(p))
                     else {
                         return;
                     };
@@ -1478,6 +1863,10 @@ impl Workspace {
                 let Some(primary) = paths.first().cloned() else {
                     return;
                 };
+                // Fixed rows refuse before any confirmation is offered.
+                if paths.iter().any(|p| files.read(cx).is_fixed(p)) {
+                    return;
+                }
                 // Single-item policy: move to Trash immediately, no modal;
                 // the Files surface emits `Trashed` and the shell pushes the
                 // clickable Undo pill.
@@ -1756,6 +2145,22 @@ impl Workspace {
             | Command::SplitHtml
             | Command::EditJsonSource
             | Command::ShowJsonTree => self.switch_preview(cmd, w, cx),
+            Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => {
+                self.switch_score(cmd, w, cx)
+            }
+            Command::ShowScoreSource(line) => self.show_score_source(line, w, cx),
+            Command::ExtractScore => self.extract_score(cx),
+            Command::ExportScorePdf | Command::ExportScoreMidi | Command::ExportScoreMxl => {
+                self.export_score(cmd, cx)
+            }
+            Command::TransposeScore => {
+                self.open_palette_with(crate::palette::TRANSPOSE_PROMPT, w, cx)
+            }
+            Command::ExtractScorePart => self.open_palette_with(crate::palette::PART_PROMPT, w, cx),
+            Command::TransposeScoreBy(_)
+            | Command::ExtractPart(_)
+            | Command::ExplodeScore
+            | Command::ImplodeScore => self.transform_score(cmd, cx),
             Command::ToggleMarkdownOutline => self.toggle_markdown_outline(cx),
             Command::ToggleMarkdownFollow => self.toggle_markdown_follow(cx),
             Command::FindAcrossRoots => crate::find_roots::FindRootsPanel::open_on(self, w, cx),
@@ -1870,6 +2275,7 @@ impl Workspace {
                         files: crate::palette::files_candidates(self.state.recents(), &[]),
                     }
                 } else if matches!(cmd, Command::Settings) {
+                    crate::engines::scan_if_needed(cx);
                     let search = cx.new(|cx| InputState::new(w, cx).placeholder("Search settings"));
                     cx.subscribe_in(&search, w, |_, _, _: &InputEvent, _, cx| cx.notify())
                         .detach();
@@ -1893,7 +2299,27 @@ impl Workspace {
                         })
                         .collect();
                     search.update(cx, |field, cx| field.focus(w, cx));
-                    Overlay::Settings { search, bindings }
+                    // The PDF default annotation author (#442): edits land
+                    // in Preferences live, so a markup created right after
+                    // carries the new name.
+                    let pdf_author = cx.new(|cx| {
+                        let mut input = InputState::new(w, cx);
+                        input.set_value(cx.global::<Preferences>().0.pdf_author.clone(), w, cx);
+                        input
+                    });
+                    cx.subscribe_in(&pdf_author, w, |this, field, event, _w, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let mut settings = cx.global::<Preferences>().0.clone();
+                            settings.pdf_author = field.read(cx).value().to_string();
+                            this.update_preferences(settings, cx);
+                        }
+                    })
+                    .detach();
+                    Overlay::Settings {
+                        search,
+                        bindings,
+                        pdf_author,
+                    }
                 } else {
                     let filter =
                         cx.new(|cx| InputState::new(w, cx).placeholder("Filter shortcuts"));
@@ -2091,6 +2517,109 @@ impl Workspace {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
                 }
             }
+            Command::NewFromClipboard => self.new_from_clipboard(w, cx),
+            Command::TakeScreenshot(target) => self.take_screenshot(target, w, cx),
+            Command::ImportFromScanner => {
+                self.import_from_device(omni_core::device_import::DeviceSource::Scanner, w, cx)
+            }
+            Command::ImportFromDevice => {
+                self.import_from_device(omni_core::device_import::DeviceSource::Device, w, cx)
+            }
+            Command::ImportFromCamera => {
+                self.import_from_device(omni_core::device_import::DeviceSource::Camera, w, cx)
+            }
+            // #464: local speech and the native Share Sheet. Every arm
+            // gates the same way its registry scope does — the speakable
+            // surfaces refuse quietly, Share resolves targets exactly like
+            // Show in Finder and presents deferred.
+            Command::Speak => {
+                if !command_applies(
+                    self.state.tab(self.state.current()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &[],
+                    &Command::Speak,
+                ) {
+                    return;
+                }
+                self.start_speaking(w, cx);
+            }
+            Command::StopSpeaking => crate::speech::stop_speaking(),
+            Command::SpeakFaster => {
+                crate::speech::step_rate(crate::speech::FASTER);
+            }
+            Command::SpeakSlower => {
+                crate::speech::step_rate(crate::speech::SLOWER);
+            }
+            Command::Share => {
+                if !command_applies(
+                    self.state.tab(self.state.current()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    &self.resolve_file_targets(w, cx),
+                    &Command::Share,
+                ) {
+                    return;
+                }
+                self.share(w, cx);
+            }
+            Command::Print => {
+                // #459: one unified Print for Image, PDF and Browser tabs;
+                // every other surface refuses here (the palette row, File
+                // menu and ⌘P hide through `CommandScope::Printable`).
+                let current = self.state.current();
+                let active = self.state.tab(current);
+                if !command_applies(active, None, None, None, false, &[], &Command::Print) {
+                    return;
+                }
+                match crate::print::print_target(active) {
+                    Some(crate::print::PrintTarget::Browser) => {
+                        if let Some(crate::tab_view::TabView::Browser(browser)) =
+                            self.views.get(&current)
+                        {
+                            browser.update(cx, |browser, cx| {
+                                browser.run_command(crate::browser::BrowserCommand::Print, w, cx)
+                            });
+                        }
+                    }
+                    Some(crate::print::PrintTarget::Image) => {
+                        if let Some(crate::tab_view::TabView::Image(view)) =
+                            self.views.get(&current)
+                        {
+                            let view = view.read(cx);
+                            let Some(job) = view.pixel_job() else {
+                                self.report_toast("Cannot print: the image is not loaded", cx);
+                                return;
+                            };
+                            let edits = view.session_edits();
+                            let pixels = cx.background_executor().spawn(async move {
+                                let pixels = (job.decode)()?;
+                                Ok(crate::print::PrintContent::Image(
+                                    edits.apply_to_pixels(pixels, 1.0),
+                                ))
+                            });
+                            crate::print::print(w, cx, pixels);
+                        }
+                    }
+                    Some(crate::print::PrintTarget::Pdf) => {
+                        if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current)
+                        {
+                            let source = view.update(cx, |view, cx| view.print_source(cx));
+                            crate::print::print(w, cx, async move {
+                                source.await.map(crate::print::PrintContent::Pdf)
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Epub(
+                crate::viewer_commands::EpubCommand::ExportRichPdf,
+            )) => self.open_web_pdf_sheet(w, cx),
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the
                 // tab's source path; every other viewer verb dispatches to
@@ -2099,6 +2628,28 @@ impl Workspace {
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command {
                     use crate::viewer_commands::ImageViewCommand;
                     use omni_core::image_view::FolderStep;
+                    if let Some(crate::tab_view::TabView::Image(view)) =
+                        self.views.get(&self.state.current())
+                    {
+                        let view = view.read(cx);
+                        if view.comic_refuses(image_cmd)
+                            || view.is_multipage_tiff() && image_cmd.requires_single_raster()
+                        {
+                            return;
+                        }
+                        // A comic's PDF is the registry's comic route (#635).
+                        if view.is_comic() && image_cmd == ImageViewCommand::ExportAsPdf {
+                            self.open_convert_sheet(
+                                omni_core::convert::OperationKind::Convert,
+                                w,
+                                cx,
+                            );
+                            if let Some(sheet) = self.convert_sheet_mut() {
+                                sheet.select_target(omni_core::convert::FormatId::Pdf, w, cx);
+                            }
+                            return;
+                        }
+                    }
                     match image_cmd {
                         ImageViewCommand::NextImage => {
                             return self.step_image(FolderStep::Next, w, cx);
@@ -2107,33 +2658,187 @@ impl Workspace {
                             return self.step_image(FolderStep::Previous, w, cx);
                         }
                         ImageViewCommand::CopyImage => return self.copy_image(w, cx),
-                        ImageViewCommand::Export => return self.export_image(w, cx),
-                        ImageViewCommand::ApplyCrop {
-                            x,
-                            y,
-                            width,
-                            height,
-                        } => {
-                            let rect = omni_core::media_transforms::CropRect {
-                                x,
-                                y,
-                                width,
-                                height,
-                            };
-                            return self.crop_image(rect, w, cx);
+                        ImageViewCommand::ExportWith(settings) => {
+                            return self.export_image(settings, w, cx);
                         }
-                        ImageViewCommand::ResizeTo {
-                            width,
-                            height,
-                            quality,
-                        } => return self.resize_image(width, height, quality, w, cx),
+                        ImageViewCommand::RemoveBackground => {
+                            return self.run_image_vision(
+                                crate::viewer::vision::VisionJob::RemoveBackground,
+                                w,
+                                cx,
+                            );
+                        }
+                        ImageViewCommand::ToggleLiveText => {
+                            return self.run_image_vision(
+                                crate::viewer::vision::VisionJob::LiveText,
+                                w,
+                                cx,
+                            );
+                        }
+                        ImageViewCommand::ExportCurrentPage | ImageViewCommand::ExportAllPages => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, page)) = view.read(cx).tiff_selection() else {
+                                return;
+                            };
+                            // The page export shows the view's edits, matching
+                            // the animation frame export.
+                            let edits = view.read(cx).session_edits();
+                            let current =
+                                (image_cmd == ImageViewCommand::ExportCurrentPage).then_some(page);
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export pages".into(),
+                                path,
+                                directory,
+                                w,
+                                cx,
+                                move |ctx, source| {
+                                    ctx.check()?;
+                                    let comic = omni_core::comics::comic_label(source).is_some();
+                                    let paths = if comic {
+                                        let folder = source.parent().unwrap_or(source);
+                                        let stem = source.file_stem().unwrap_or_default();
+                                        omni_core::comics::export_pngs(
+                                            source,
+                                            folder,
+                                            &stem.to_string_lossy(),
+                                            current,
+                                            &mut |_, _| ctx.check().map_err(anyhow::Error::msg),
+                                        )
+                                        .map_err(|e| format!("{e:#}"))?
+                                    } else {
+                                        omni_core::media_transforms::export_tiff_pages(
+                                            source, current, &edits,
+                                        )?
+                                    };
+                                    for out in &paths {
+                                        let bytes =
+                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                            source: source.to_path_buf(),
+                                            output: out.clone(),
+                                            bytes,
+                                        });
+                                    }
+                                    Ok(if paths.len() == 1 {
+                                        format!("Wrote {}", paths[0].display())
+                                    } else {
+                                        format!("Exported {} pages as PNG", paths.len())
+                                    })
+                                },
+                            );
+                        }
+                        ImageViewCommand::ConvertAnimation => {
+                            return self.open_animation_sheet(w, cx);
+                        }
+                        ImageViewCommand::ExportAllFrames => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, _)) = view.read(cx).frame_selection() else {
+                                return;
+                            };
+                            let edits = view.read(cx).session_edits();
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export all frames".into(),
+                                path,
+                                directory,
+                                w,
+                                cx,
+                                move |ctx, source| {
+                                    let cap = omni_core::animation::MAX_ANIMATION_FRAMES;
+                                    let export = omni_core::animation::export_animation_frames(
+                                        source,
+                                        &edits,
+                                        cap,
+                                        &|| ctx.check(),
+                                    )?;
+                                    for out in &export.outputs {
+                                        let bytes =
+                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                            source: source.to_path_buf(),
+                                            output: out.clone(),
+                                            bytes,
+                                        });
+                                    }
+                                    let count = export.outputs.len();
+                                    Ok(if export.truncated {
+                                        format!(
+                                            "Exported the first {count} frames as PNG; \
+                                             the {cap}-frame limit left the rest out"
+                                        )
+                                    } else {
+                                        format!("Exported {count} frames as PNG")
+                                    })
+                                },
+                            );
+                        }
+                        ImageViewCommand::ExportCurrentFrame => {
+                            let Some(crate::tab_view::TabView::Image(view)) =
+                                self.views.get(&self.state.current())
+                            else {
+                                return;
+                            };
+                            let Some((path, frame)) = view.read(cx).frame_selection() else {
+                                return;
+                            };
+                            let edits = view.read(cx).session_edits();
+                            let directory = path
+                                .parent()
+                                .unwrap_or(std::path::Path::new(""))
+                                .to_path_buf();
+                            return self.spawn_transform(
+                                "Export frame".into(),
+                                path,
+                                directory,
+                                w,
+                                cx,
+                                move |ctx, source| {
+                                    ctx.check()?;
+                                    let out = omni_core::animation::export_animation_frame(
+                                        source, frame, &edits,
+                                    )?;
+                                    let bytes =
+                                        std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                                    ctx.record(omni_core::jobs::JobItemOutcome::Written {
+                                        source: source.to_path_buf(),
+                                        output: out.clone(),
+                                        bytes,
+                                    });
+                                    Ok(format!("Wrote {}", out.display()))
+                                },
+                            );
+                        }
+                        // Crop and Adjust Size commits (#448) are edit-session
+                        // ops now: they fall through to the view's dispatch,
+                        // where they record undoable steps like the turns.
+                        // The edit session's explicit save (#447) rides the
+                        // shared save funnel: TabView::save_edits → the
+                        // image session's conflict-checked in-place save.
+                        ImageViewCommand::SaveEdits => {
+                            return self.save(self.state.current(), false, false, w, cx);
+                        }
                         _ => {}
                     }
                 }
                 if let crate::viewer_commands::ViewerCommand::Image(image_cmd) = viewer_command
                     && let Some(preset) = image_cmd.preset()
                 {
-                    self.run_image_transform(preset, w, cx);
+                    self.run_image_transform(preset, cx);
                     return;
                 }
                 let current = self.state.current();
@@ -2143,23 +2848,160 @@ impl Workspace {
                     None,
                     None,
                     None,
-                    false,
+                    crate::command_registry::FilesGate {
+                        score: self.score_gate(current, cx),
+                        ..Default::default()
+                    },
                     &[],
                     &Command::Viewer(viewer_command),
                 ) {
                     return;
                 }
-                if let Some(view) = self.views.get(&current) {
-                    view.dispatch_viewer_command(viewer_command, w, cx);
+                if viewer_command
+                    == crate::viewer_commands::ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::ConvertWithOptions,
+                    )
+                {
+                    self.open_convert_sheet(omni_core::convert::OperationKind::Convert, w, cx);
+                    return;
                 }
                 if viewer_command
-                    == ViewerCommand::Image(
-                        crate::viewer_commands::ImageViewCommand::CycleSlideshowInterval,
+                    == crate::viewer_commands::ViewerCommand::Audio(
+                        crate::viewer_commands::AudioCommand::SplitByMarkers,
                     )
-                    && let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&current)
                 {
-                    let seconds = view.read(cx).slideshow_seconds();
-                    self.report_toast(format!("Slideshow interval: {seconds} s"), cx);
+                    self.open_split_sheet(w, cx);
+                    return;
+                }
+                if let crate::viewer_commands::ViewerCommand::Video(verb) = viewer_command
+                    && self.run_video_edit(verb, w, cx)
+                {
+                    return;
+                }
+                // #457 Model3d shell-level verbs: snapshot export runs
+                // against the view's on-screen frame through the shared
+                // never-overwrite PNG writer; the Vision Pro handoff opens
+                // the asset with the system's spatial-capable handler.
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let Some(rgba) = view.read(cx).snapshot_frame() else {
+                        self.report_toast("Snapshot unavailable · no rendered frame yet", cx);
+                        return;
+                    };
+                    let path = view.read(cx).watch_path().to_owned();
+                    let out = omni_core::model3d::snapshot_export_path(&path);
+                    let directory = path
+                        .parent()
+                        .unwrap_or(std::path::Path::new(""))
+                        .to_path_buf();
+                    return self.spawn_transform(
+                        "Export 3D snapshot".into(),
+                        path,
+                        directory,
+                        w,
+                        cx,
+                        move |ctx, source| {
+                            ctx.check()?;
+                            let stage = omni_core::jobs::JobStage::beside(&out)
+                                .map_err(|e| e.to_string())?;
+                            let staged = stage.file(
+                                out.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("snapshot.png"),
+                            );
+                            omni_core::media_transforms::write_png_exclusive(
+                                (*rgba).clone(),
+                                &staged,
+                            )?;
+                            let written = ctx.publish(
+                                &staged,
+                                &out,
+                                omni_core::jobs::Collision::NumberFrom(1),
+                            )?;
+                            let _ = source;
+                            Ok(format!("Wrote {}", written.display()))
+                        },
+                    );
+                }
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::PreviewOnVisionPro,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let path = view.read(cx).watch_path().to_owned();
+                    let opened = crate::model3d::vision_handoff_open(&path);
+                    self.report_toast(crate::model3d::vision_handoff_message(opened), cx);
+                    return;
+                }
+                // #458 comparison: the picked local file is parsed with the
+                // same bounded loader as the tab itself, then attached
+                // read-only in the shared camera with bounds deltas.
+                if let crate::viewer_commands::ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::CompareWithFile,
+                ) = viewer_command
+                {
+                    let Some(crate::tab_view::TabView::Model3d(view)) = self.views.get(&current)
+                    else {
+                        return;
+                    };
+                    let view = view.clone();
+                    let response = cx.prompt_for_paths(PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let Ok(Ok(Some(paths))) = response.await else {
+                            return;
+                        };
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        let name = crate::name(&path);
+                        let loaded = cx
+                            .background_executor()
+                            .spawn(async move { crate::model3d::load_mesh(&path) })
+                            .await;
+                        let _ = weak.update_in(cx, |this, w, cx| match loaded {
+                            Ok((mesh, format)) => {
+                                view.update(cx, |view, cx| {
+                                    view.set_compare(mesh, format!("{name} ({format})"), w, cx);
+                                });
+                            }
+                            Err(message) => {
+                                this.report_toast(format!("Compare failed: {message}"), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                if matches!(
+                    viewer_command,
+                    crate::viewer_commands::ViewerCommand::Score(_)
+                ) {
+                    if let Some(view) = self.score_view(current).cloned() {
+                        crate::tab_capabilities::ViewerVerbs::dispatch(
+                            &view,
+                            viewer_command,
+                            w,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                if let Some(view) = self.views.get(&current) {
+                    view.dispatch_viewer_command(viewer_command, w, cx);
                 }
             }
         }
@@ -2172,15 +3014,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = self.state.current();
+        // #460: an unsaved clipboard import has no folder to step through —
+        // its staged file's directory is internal staging, not a source
+        // folder, and the ordinary file-backed semantics do not apply.
+        if self.is_import(id) {
+            return;
+        }
         let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
             return;
         };
         let view = view.clone();
-        let stepped = view.update(cx, |view, cx| {
-            // Taking over by hand ends a slideshow.
-            view.stop_slideshow(cx);
-            view.step_folder(step, w, cx)
-        });
+        let stepped = view.update(cx, |view, cx| view.step_folder(step, w, cx));
         if let Err(reason) = stepped {
             self.report_toast(reason, cx);
         }
@@ -2216,44 +3060,310 @@ impl Workspace {
         .detach();
     }
 
-    /// Save the shown image where the save panel says. The panel only picks
-    /// a name: an occupied destination is refused, and the source is read
-    /// only.
-    fn export_image(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let id = self.state.current();
-        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&id) else {
-            return;
+    /// The export encode for the active image tab, as `format` asks: the
+    /// destination must name the format, and the pixels stay under the
+    /// transform cap.
+    fn active_image_job(
+        &self,
+        cx: &App,
+        settings: ExportSettings,
+        destination: &std::path::Path,
+    ) -> Result<crate::viewer::export::ExportJob, String> {
+        let format = settings.format;
+        if omni_core::image_export::format_for_extension(destination).is_none() {
+            omni_core::image_export::require_extension(destination, format)?;
+        }
+        let Some(crate::tab_view::TabView::Image(view)) = self.views.get(&self.state.current())
+        else {
+            return Err("The image tab is gone".into());
         };
-        let Some(job) = view.read(cx).pixel_job() else {
-            return;
+        let view = view.read(cx);
+        let Some(job) = view.pixel_job() else {
+            return Err("The image is still loading".into());
         };
         let (width, height) = job.dimensions;
         if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
-            self.report_toast("Image exceeds the 50-megapixel limit; not exported", cx);
-            return;
+            return Err("Image exceeds the 50-megapixel limit; not exported".into());
         }
+        view.export_job(settings)
+            .ok_or_else(|| "The image is still loading".into())
+    }
+
+    /// Zoom All (#462): apply one zoom verb to every open media tab in
+    /// this window — Image and PDF views dispatch their own verbs, Sheet
+    /// and Doc views theirs, and tabs whose views are not materialized yet
+    /// get their persisted zoom state rewritten so the change survives
+    /// activation. Fit lands on 100% for viewers without a fit mode.
+    fn zoom_all(
+        &mut self,
+        kind: crate::slideshow::ZoomAll,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::slideshow::ZoomAll;
+        use crate::viewer_commands::{DocCommand, ImageViewCommand, PdfCommand, SheetCommand};
+        let mut touched = false;
+        let ids: Vec<_> = self.state.tabs().keys().copied().collect();
+        for id in ids {
+            if let Some(view) = self.score_view(id).cloned() {
+                use crate::viewer_commands::ScoreCommand;
+                let command = match kind {
+                    ZoomAll::In => ScoreCommand::ZoomIn,
+                    ZoomAll::Out => ScoreCommand::ZoomOut,
+                    ZoomAll::Fit => ScoreCommand::ZoomFit,
+                    ZoomAll::Actual => ScoreCommand::ZoomActual,
+                };
+                view.update(cx, |view, cx| view.apply(command, w, cx));
+                touched = true;
+                continue;
+            }
+            let Some(tab) = self.state.tab(id) else {
+                continue;
+            };
+            let Resource::Media { state, .. } = &tab.resource else {
+                continue;
+            };
+            let zoomed = match (&state, kind) {
+                (omni_core::MediaState::Image { .. }, _) => {
+                    let command = match kind {
+                        ZoomAll::In => ImageViewCommand::ZoomIn,
+                        ZoomAll::Out => ImageViewCommand::ZoomOut,
+                        ZoomAll::Fit => ImageViewCommand::ZoomFit,
+                        ZoomAll::Actual => ImageViewCommand::ZoomActual,
+                    };
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Image(view)) => {
+                            view.update(cx, |view, cx| view.apply_image_command(command, w, cx));
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    }
+                }
+                (omni_core::MediaState::Pdf { .. }, _) => {
+                    let command = match kind {
+                        ZoomAll::In => PdfCommand::ZoomIn,
+                        ZoomAll::Out => PdfCommand::ZoomOut,
+                        ZoomAll::Fit => PdfCommand::ZoomFit,
+                        ZoomAll::Actual => PdfCommand::ZoomActual,
+                    };
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Pdf(view)) => {
+                            view.update(cx, |view, cx| view.apply_pdf_command(command, w, cx));
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    }
+                }
+                (omni_core::MediaState::Score { .. }, _) => self.stored_media_zoom(id, kind, cx),
+                (omni_core::MediaState::Sheet { .. } | omni_core::MediaState::Doc { .. }, kind) => {
+                    // These viewers have no fit mode: Fit lands on the
+                    // resting 100%, same as Actual.
+                    let applied = match (self.views.get(&id), kind) {
+                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::In) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomIn, w, cx)
+                            });
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::Out) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomOut, w, cx)
+                            });
+                            true
+                        }
+                        (
+                            Some(crate::tab_view::TabView::Sheet(sheet)),
+                            ZoomAll::Fit | ZoomAll::Actual,
+                        ) => {
+                            sheet.update(cx, |v, cx| {
+                                v.apply_sheet_command(SheetCommand::ZoomActual, w, cx)
+                            });
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::In) => {
+                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomIn, w, cx));
+                            true
+                        }
+                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::Out) => {
+                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomOut, w, cx));
+                            true
+                        }
+                        (
+                            Some(crate::tab_view::TabView::Doc(doc)),
+                            ZoomAll::Fit | ZoomAll::Actual,
+                        ) => {
+                            doc.update(cx, |v, cx| {
+                                v.apply_doc_command(DocCommand::ZoomActual, w, cx)
+                            });
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    };
+                    applied
+                }
+                _ => false,
+            };
+            touched |= zoomed;
+        }
+        if touched {
+            self.changed(cx);
+        }
+    }
+
+    fn stored_media_zoom(
+        &mut self,
+        id: Id,
+        kind: crate::slideshow::ZoomAll,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::slideshow::ZoomAll;
+        let Some(tab) = self.state.tab(id) else {
+            return false;
+        };
+        let Resource::Media { .. } = &tab.resource else {
+            return false;
+        };
+        let mut resource = tab.resource.clone();
+        if let Resource::Media { state, .. } = &mut resource {
+            let (zoom, has_actual_size) = match state {
+                omni_core::MediaState::Image { zoom, .. }
+                | omni_core::MediaState::Pdf { zoom, .. }
+                | omni_core::MediaState::Score { zoom, .. } => (zoom, true),
+                omni_core::MediaState::Sheet { zoom, .. }
+                | omni_core::MediaState::Doc { zoom, .. } => (zoom, false),
+                _ => return false,
+            };
+            match kind {
+                ZoomAll::Fit => zoom.reset_fit(),
+                ZoomAll::Actual if has_actual_size => zoom.set_actual_size(),
+                ZoomAll::Actual => zoom.reset_fit(),
+                ZoomAll::In => crate::viewer::step_doc_zoom(zoom, true),
+                ZoomAll::Out => crate::viewer::step_doc_zoom(zoom, false),
+            }
+        }
+        self.state.set_tab_resource(id, resource);
+        true
+    }
+
+    /// Write the shown image, as the Export sheet chose, where the save
+    /// panel says. The panel only picks a name: an occupied destination is
+    /// refused, the write is staged and published in one step, and the
+    /// source is read only.
+    fn export_image(
+        &mut self,
+        settings: omni_core::image_export::ExportSettings,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::image_export;
+        let id = self.state.current();
         let Some(source) = self.path(id).cloned() else {
             return;
         };
-        let directory = source
-            .parent()
-            .unwrap_or(std::path::Path::new("/"))
-            .to_path_buf();
-        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let suggested = format!("{stem}-export.png");
-        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let suggested = image_export::default_destination(&source, settings.format);
+        // An unsaved import's own folder is internal staging (#460).
+        let directory = if self.is_import(id) {
+            crate::home()
+        } else {
+            source
+                .parent()
+                .unwrap_or(std::path::Path::new("/"))
+                .to_path_buf()
+        };
+        let name = suggested.file_name().unwrap_or_default().to_string_lossy();
+        let answer = cx.prompt_for_new_path(&directory, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let Ok(Ok(Some(destination))) = answer.await else {
                 return;
             };
-            let work = cx.background_executor().spawn(async move {
-                (job.decode)()
-                    .and_then(|rgba| omni_core::media_transforms::export_rgba(rgba, &destination))
-            });
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(message) => this.report_toast(message, cx),
-                Err(error) => this.report_toast(format!("Export failed: {error}"), cx),
+            // A name ending in another offered format overrides the sheet's
+            // choice, the way the plain save flow always did.
+            let chosen =
+                image_export::format_for_extension(&destination).unwrap_or(settings.format);
+            let settings = ExportSettings {
+                format: chosen,
+                ..settings
+            };
+            let Ok(rx) = this.update(cx, |this, cx| {
+                let job = match this.active_image_job(cx, settings, &destination) {
+                    Ok(job) => job,
+                    Err(reason) => {
+                        this.report_toast(format!("Export failed: {reason}"), cx);
+                        return None;
+                    }
+                };
+                let encode = std::sync::Arc::new(std::sync::Mutex::new(Some(job)));
+                let dest = destination.clone();
+                let title = format!("Export as {}", settings.format.label());
+                let managed = omni_core::jobs::Job::new(
+                    omni_core::jobs::JobKind::Convert,
+                    omni_core::jobs::ConcurrencyClass::CpuBounded,
+                    title,
+                    vec![source.clone()],
+                    move |ctx, _| {
+                        ctx.check()?;
+                        let encoded = {
+                            let mut slot = encode.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(encode) = slot.take() else {
+                                return Err("Export job already ran".into());
+                            };
+                            encode()?
+                        };
+                        ctx.check()?;
+                        let occupied = || {
+                            format!(
+                                "Refusing to overwrite an existing output: {}",
+                                dest.display()
+                            )
+                        };
+                        if dest.symlink_metadata().is_ok() {
+                            return Err(occupied());
+                        }
+                        let stage =
+                            omni_core::jobs::JobStage::beside(&dest).map_err(|e| e.to_string())?;
+                        let staged = stage.file("export");
+                        std::fs::write(&staged, &encoded).map_err(|e| e.to_string())?;
+                        ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                            .map_err(|e| {
+                                if e.contains("already exists") {
+                                    occupied()
+                                } else {
+                                    e
+                                }
+                            })?;
+                        ctx.completion_message(format!("Wrote {}", dest.display()));
+                        Ok(())
+                    },
+                );
+                Some(
+                    this.jobs
+                        .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1),
+                )
+            }) else {
+                return;
+            };
+            let Some(rx) = rx else {
+                return;
+            };
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    let message = outcome
+                        .message
+                        .unwrap_or_else(|| format!("Wrote {}", destination.display()));
+                    this.report_toast(message, cx);
+                }
+                omni_core::jobs::JobState::Cancelled => {
+                    this.report_toast("Export cancelled", cx);
+                }
+                _ => {
+                    let error = outcome
+                        .first_error
+                        .unwrap_or_else(|| "Export failed".into());
+                    this.report_toast(format!("Export failed: {error}"), cx);
+                }
             });
         })
         .detach();
@@ -2270,16 +3380,56 @@ impl Workspace {
         }
     }
 
+    /// Exports that depend on the active view's content: loaded pages, the
+    /// probed audio source, a terminal selection or a rendered model.
+    fn export_offered(&self, command: &Command, cx: &App) -> bool {
+        use crate::tab_view::TabView;
+        match (self.views.get(&self.state.current()), command) {
+            (Some(TabView::Pdf(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            (Some(TabView::Epub(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            (Some(TabView::Doc(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            (Some(TabView::Sheet(view)), _) if crate::command_registry::is_export(command) => {
+                view.read(cx).is_loaded()
+            }
+            // A paged file has no buffer; an empty browser tab has no page.
+            (
+                Some(TabView::Large(_)),
+                Command::ExportWebPdf(_) | Command::CapturePage | Command::ExportEpub,
+            ) => false,
+            (Some(TabView::Browser(view)), Command::ExportWebPdf(_) | Command::CapturePage) => {
+                view.read(cx).native_page(cx).is_some()
+            }
+            (Some(TabView::Audio(view)), Command::Viewer(ViewerCommand::Audio(command))) => {
+                view.read(cx).offers(*command)
+            }
+            (Some(TabView::Terminal(view)), Command::TerminalExport(_)) => {
+                view.read(cx).has_selection()
+            }
+            (
+                Some(TabView::Model3d(view)),
+                Command::Viewer(ViewerCommand::Model3d(
+                    crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
+                )),
+            ) => view.read(cx).snapshot_frame().is_some(),
+            (Some(TabView::Model3d(view)), Command::ExportMesh) => view.read(cx).exportable_mesh(),
+            _ => true,
+        }
+    }
+
     /// Run an image transform preset end to end: gate on the source format,
-    /// refuse over-cap sources with a clear pill, then decode/encode on the
-    /// background executor and report the sibling output path. The source
-    /// file is never modified; an occupied name picks the next numbered
-    /// sibling via `output_path`. Execution dispatches through
-    /// `media_transforms::apply_preset`.
+    /// refuse over-cap sources with a clear pill, then submit a managed job
+    /// (#618) that outlives the tab and reports in the Activity Pill. The
+    /// source file is never modified and an occupied name picks the next
+    /// numbered sibling.
     fn run_image_transform(
         &mut self,
         preset: omni_core::media_transforms::MediaPreset,
-        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = self.state.current();
@@ -2298,82 +3448,65 @@ impl Workspace {
             );
             return;
         }
-        let Some(output) = omni_core::media_transforms::output_path(&path, preset) else {
-            return;
-        };
-        let source = path.clone();
-        let written = output.clone();
-        self.spawn_transform(preset.slug(), written, w, cx, move || {
-            omni_core::media_transforms::apply_preset(&source, &output, preset)
-        });
+        let job = crate::jobs::image_transform(path.clone(), preset);
+        self.jobs.update(cx, |jobs, cx| jobs.submit(job, cx));
     }
 
-    /// Write the active image at a custom size beside it.
-    fn resize_image(
-        &mut self,
-        width: u32,
-        height: u32,
-        quality: u8,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self.path(self.state.current()).cloned() else {
-            return;
-        };
-        match omni_core::media_transforms::plan_resize(&path, width, height, quality) {
-            Ok(plan) => {
-                let op = format!("resize:{width}x{height}");
-                self.spawn_transform(op, plan.output.clone(), w, cx, move || {
-                    omni_core::media_transforms::apply_resize(&path, &plan)
-                });
-            }
-            Err(reason) => self.report_toast(reason, cx),
-        }
-    }
-
-    /// Write `rect` of the active image to a `-cropped` sibling.
-    fn crop_image(
-        &mut self,
-        rect: omni_core::media_transforms::CropRect,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self.path(self.state.current()).cloned() else {
-            return;
-        };
-        match omni_core::media_transforms::plan_crop(&path) {
-            Ok(output) => {
-                let op = format!("crop:{}x{}", rect.width, rect.height);
-                self.spawn_transform(op, output.clone(), w, cx, move || {
-                    omni_core::media_transforms::crop_image(&path, &output, rect)
-                        .map(|()| format!("Wrote {}", output.display()))
-                });
-            }
-            Err(reason) => self.report_toast(reason, cx),
-        }
-    }
-
-    /// Run a sibling-writing job off the main thread and report it in a pill.
+    /// Run a sibling-writing job through [`crate::jobs::JobManager`] and report it in a pill.
     fn spawn_transform(
         &mut self,
         op_label: String,
+        source: PathBuf,
         output_path: PathBuf,
         w: &mut Window,
         cx: &mut Context<Self>,
-        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+        job: impl Fn(&omni_core::jobs::JobContext, &std::path::Path) -> Result<String, String>
+        + Send
+        + Sync
+        + 'static,
     ) {
-        let work = cx.background_executor().spawn(async move { job() });
+        // These jobs write beside the source, which for an unsaved import is
+        // a hidden folder the user would never find.
+        if self.is_import(self.state.current()) {
+            self.report_toast("Save this tab first, then export beside it", cx);
+            return;
+        }
+        let log_op = op_label.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            op_label,
+            vec![source],
+            move |ctx, src| {
+                let message = job(ctx, src)?;
+                ctx.completion_message(message);
+                Ok(())
+            },
+        );
+        let (_, rx) = self
+            .jobs
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
         cx.spawn_in(w, async move |this, cx| {
-            let result = work.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(message) => this.report_toast(message, cx),
-                Err(error) => {
+            let Ok(outcome) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    if let Some(message) = outcome.message {
+                        this.report_toast(message, cx);
+                    }
+                }
+                omni_core::jobs::JobState::Cancelled => {}
+                _ => {
+                    let error = outcome
+                        .first_error
+                        .unwrap_or_else(|| "Transform failed".into());
                     omni_core::observability::error(
                         "omni_pane::commands",
                         "media_transform_failed",
                         format!("Media transform failed: {error}"),
                         Some(serde_json::json!({
-                            "op": op_label,
+                            "op": log_op,
                             "output": output_path.display().to_string(),
                             "error": &error,
                         })),
@@ -2442,6 +3575,14 @@ impl Workspace {
             }
         }
     }
+    /// Open the palette on the list that `prompt`, as its first text, selects.
+    fn open_palette_with(&mut self, prompt: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        self.run(Command::Palette, w, cx);
+        if let Some(Overlay::Palette { input, palette, .. }) = &mut self.overlay {
+            palette.set_query(prompt);
+            input.update(cx, |input, cx| input.set_value(prompt, w, cx));
+        }
+    }
     fn execute_palette(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(Overlay::Palette { palette, .. }) = &self.overlay else {
             return;
@@ -2461,6 +3602,18 @@ impl Workspace {
             Overlay::Settings { .. } => "Settings",
             Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
+            Overlay::Conflict { .. } => "Extraction Collisions",
+            Overlay::Password { .. } => "Archive Password",
+            Overlay::Convert(sheet) => sheet.operation.label(),
+            Overlay::AudioJoin(sheet) => sheet.label(),
+            Overlay::ImagesPdf(_) => "Combine Images to PDF",
+            Overlay::Jobs(_) => "Background Jobs",
+            Overlay::AudioTags(_) => "Edit Audio Metadata",
+            Overlay::Metadata(sheet) => match sheet.target {
+                omni_core::metadata_io::EditTarget::Pdf => "Edit PDF Metadata",
+                _ => "Edit Metadata",
+            },
+            Overlay::Archive(_) => "Create Archive",
         };
         div()
             .absolute()
@@ -2500,6 +3653,43 @@ impl Workspace {
                             self, overlay, w, cx,
                         ))
                     })
+                    .when(matches!(overlay, Overlay::Conflict { .. }), |el| {
+                        el.child(crate::conflict_sheet::render_overlay_conflict(
+                            self, overlay, w, cx,
+                        ))
+                    })
+                    .when(matches!(overlay, Overlay::Password { .. }), |el| {
+                        el.child(crate::password_sheet::render_overlay_password(
+                            self, overlay, w, cx,
+                        ))
+                    })
+                    .when(matches!(overlay, Overlay::Convert { .. }), |el| {
+                        el.child(crate::convert_sheet::render_overlay_convert(
+                            self, overlay, w, cx,
+                        ))
+                    })
+                    .when(matches!(overlay, Overlay::ImagesPdf(_)), |el| {
+                        el.child(crate::images_pdf::render_overlay_images_pdf(overlay, cx))
+                    })
+                    .when(matches!(overlay, Overlay::AudioJoin(_)), |el| {
+                        el.child(crate::audio_join::render_overlay_audio_join(overlay, cx))
+                    })
+                    .when(matches!(overlay, Overlay::AudioTags(_)), |el| {
+                        el.child(crate::audio_tag_sheet::render_overlay_audio_tags(
+                            overlay, cx,
+                        ))
+                    })
+                    .when(matches!(overlay, Overlay::Metadata(_)), |el| {
+                        el.child(crate::metadata_sheet::render_overlay_metadata(overlay, cx))
+                    })
+                    .when(matches!(overlay, Overlay::Archive(_)), |el| {
+                        el.child(crate::archive_sheet::render_overlay_archive(overlay, cx))
+                    })
+                    .when(matches!(overlay, Overlay::Jobs(_)), |el| {
+                        el.child(crate::jobs_popover::render_overlay_jobs(
+                            self, overlay, w, cx,
+                        ))
+                    })
                     .when_some(
                         match overlay {
                             Overlay::Palette { .. } => Some(()),
@@ -2514,8 +3704,22 @@ impl Workspace {
                             .id("dismiss-overlay")
                             .child("Close")
                             .on_click(cx.listener(|this, _, w, cx| {
-                                this.dismiss_overlay();
-                                this.focus_current(w, cx);
+                                // #415: closing the conflict sheet is a
+                                // cancellation, so it reports like one.
+                                if matches!(this.overlay, Some(Overlay::Conflict { .. })) {
+                                    this.conflict_cancelled(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Password { .. })) {
+                                    this.password_cancelled(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Convert { .. })) {
+                                    this.convert_sheet_cancel(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Archive(_))) {
+                                    this.archive_sheet_cancel(w, cx);
+                                } else if matches!(this.overlay, Some(Overlay::Jobs(_))) {
+                                    this.close_jobs_popover(w, cx);
+                                } else {
+                                    this.dismiss_overlay();
+                                    this.focus_current(w, cx);
+                                }
                             })),
                     ),
             )
@@ -2531,12 +3735,12 @@ impl Workspace {
             .is_some_and(|epub| epub.read(cx).epub_selection_live())
     }
 
-    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
-        use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
-        // The active tab's ownership gate, shared by every Commands-mode
-        // path: viewer verbs defer to the owner-applicability function and
-        // editor verbs to the tab-kind checks below.
-        let active = self.state.tab(self.state.current());
+    /// Build the shared applicability gate for the active tab (#655).
+    /// Does not inspect `self.overlay`, so the menu bar can evaluate it
+    /// while the palette is closed.
+    pub(crate) fn command_gate<'a>(&'a self, w: &'a Window, cx: &'a App) -> CommandGate<'a> {
+        let current = self.state.current();
+        let active = self.state.tab(current);
         let (sniffed_json_language, pathed_json_language) = active
             .and_then(|tab| match &tab.resource {
                 Resource::Editor(doc) => Some(self.json_gate_languages(*doc)),
@@ -2552,53 +3756,66 @@ impl Workspace {
             .as_ref()
             .is_some_and(|files| !files.read(cx).selected_paths().is_empty());
         let files_gate = crate::command_registry::FilesGate {
+            archive_listing: self.archive_listing_active(cx).is_some(),
             selection: explorer_selection,
             surface: self.files_surface(w, cx).is_some(),
+            score: self.score_gate(current, cx),
         };
-        let file_targets = self.resolve_file_targets(w, cx);
-        let paged = self
-            .views
-            .get(&self.state.current())
-            .is_some_and(|v| v.is_large());
-        let md_toolbar = self.markdown_toolbar_state(self.state.current());
-        let gate = |command: &Command| {
-            (*command != Command::CloseReading || self.readings.contains_key(&self.state.current()))
-                // #394: Copy Selection only exists while a chapter selection
-                // is live on the active reading surface.
-                && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
-                    || self.epub_selection_live(cx))
-                // Document draft verbs only exist in Edit mode (#534).
-                && !matches!(
-                    self.views.get(&self.state.current()),
-                    Some(crate::tab_view::TabView::Doc(view)) if !view.read(cx).row_is_live(command)
-                )
-                && self.image_offers(command, cx)
-                && (*command != Command::ToggleMarkdownOutline || md_toolbar.has_outline)
-                && (*command != Command::ToggleMarkdownFollow || md_toolbar.split)
-                && (!matches!(
-                    command,
-                    Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
-                ) || self
-                    .views
-                    .get(&self.state.current())
-                    .and_then(|v| v.as_directory())
-                    .is_some_and(|dir| dir.read(cx).history_step(command).is_some()))
-                && selection_files
-                    .as_ref()
-                    .is_none_or(|files| files.read(cx).selection_allows(command))
-                && !(paged
-                    && (crate::command_registry::requires_loaded_view(command)
-                        || matches!(command, Command::Undo | Command::Redo)))
-                && command_applies(
-                    active,
-                    Some(sniffed_json_language.as_str()),
-                    Some(pathed_json_language.as_str()),
-                    self.copyable_active_path(self.state.current())
-                        .map(|p| p.as_path()),
-                    files_gate,
-                    &file_targets,
-                    command)
-        };
+        let paged = self.views.get(&current).is_some_and(|v| v.is_large());
+        let md_toolbar = self.markdown_toolbar_state(current);
+        // #622: zero-I/O extension/language hint check, reusing the memoized
+        // JSON gate languages resolved above.
+        let convert_source = active.and_then(|tab| match &tab.resource {
+            Resource::Editor(doc) => {
+                let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
+                let is_json = sniffed_json_language == "json" || pathed_json_language == "json";
+                Some(omni_core::convert::SourceInfo::for_editor_hint(
+                    path, is_json,
+                ))
+            }
+            Resource::Media { path, .. } => omni_core::convert::SourceInfo::from_path_hint(path),
+            Resource::File(_) => self.convert_source_info(cx),
+            _ => None,
+        });
+        let path_facts = self.command_gate_cache.borrow_mut().path_facts(active);
+        let jobs = self.jobs.read(cx);
+        CommandGate {
+            workspace: self,
+            cx,
+            current,
+            active,
+            sniffed_json_language,
+            pathed_json_language,
+            active_path: self.copyable_active_path(current).map(|p| p.as_path()),
+            files_gate,
+            window: w,
+            file_targets: Default::default(),
+            selection_files: selection_files.filter(|_| explorer_selection),
+            selection_gate: Default::default(),
+            paged,
+            md_toolbar,
+            convert_source,
+            slideshow_available: self.slideshow_available(cx),
+            slideshow_active: self.slideshow.active(),
+            has_media_tabs: self.has_media_tabs(),
+            has_active_jobs: jobs.has_active(),
+            has_retryable_failure: jobs.has_retryable_failure(),
+            has_completed_jobs: jobs.has_completed(),
+            has_reading: self.readings.contains_key(&current),
+            epub_selection_live: self.epub_selection_live(cx),
+            path_facts,
+        }
+    }
+
+    /// The active tab's File > Export rows (#657).
+    pub(crate) fn export_rows(&self, w: &Window, cx: &App) -> Vec<(&'static str, Command)> {
+        let gate = self.command_gate(w, cx);
+        crate::command_registry::export_rows(|command| gate.allows(command))
+    }
+
+    pub(super) fn palette_matches(&self, w: &Window, cx: &App) -> Vec<(String, Command)> {
+        use crate::palette::{PaletteMode, fuzzy_matches as fuzzy};
+        let gate = self.command_gate(w, cx);
         if let Some(Overlay::Palette { palette, files, .. }) = &self.overlay {
             let query = palette.match_query();
             return match palette.mode {
@@ -2651,19 +3868,197 @@ impl Workspace {
                     .map(|(name, i)| (name, Command::File(i)))
                     .collect()
                 }
-                PaletteMode::Commands => palette_matches(query, &self.command_mru)
-                    .into_iter()
-                    .filter(|(_, c)| gate(c))
-                    .collect(),
+                PaletteMode::Intervals => self.score_intervals(query, cx),
+                PaletteMode::Parts => self.score_parts(query, cx),
+                PaletteMode::Commands => {
+                    with_presets(query, &self.command_mru, &gate, self.preset_rows(cx))
+                }
             };
         }
-        palette_matches("", &self.command_mru)
-            .into_iter()
-            .filter(|(_, c)| gate(c))
-            .collect()
+        with_presets("", &self.command_mru, &gate, self.preset_rows(cx))
     }
 }
 
-fn palette_matches(query: &str, mru: &crate::palette::CommandMru) -> Vec<(String, Command)> {
-    crate::palette::rank_matched(query, palette_iter(), &|name: &str| mru.rank(name))
+/// Precomputed command applicability gate for the active tab, shared by the
+/// command palette and the native menu bar (#655) so both surfaces cannot
+/// drift. Evaluable while the palette overlay is closed; expensive path facts
+/// and untitled-buffer JSON sniffing are memoized on `Workspace`.
+pub(crate) struct CommandGate<'a> {
+    workspace: &'a Workspace,
+    cx: &'a App,
+    current: Id,
+    active: Option<&'a omni_core::Tab>,
+    sniffed_json_language: String,
+    pathed_json_language: String,
+    active_path: Option<&'a std::path::Path>,
+    files_gate: crate::command_registry::FilesGate,
+    window: &'a Window,
+    /// Both stat every selected path, and the menu bar builds a gate on
+    /// every render, so they are resolved only for rows that read them.
+    file_targets: OnceCell<Vec<crate::file_target::FileTarget>>,
+    selection_files: Option<gpui::Entity<crate::files::Files>>,
+    selection_gate: OnceCell<crate::files::SelectionGate>,
+    paged: bool,
+    md_toolbar: omni_core::tab_toolbar::MarkdownToolbarState,
+    convert_source: Option<omni_core::convert::SourceInfo>,
+    slideshow_available: bool,
+    slideshow_active: bool,
+    has_media_tabs: bool,
+    has_active_jobs: bool,
+    has_retryable_failure: bool,
+    has_completed_jobs: bool,
+    has_reading: bool,
+    epub_selection_live: bool,
+    path_facts: crate::command_registry::GatePathFacts,
+}
+
+impl CommandGate<'_> {
+    /// Whether `command` applies to the active tab right now.
+    pub(crate) fn allows(&self, command: &Command) -> bool {
+        (*command != Command::CloseReading || self.has_reading)
+            // #394: Copy Selection only exists while a chapter selection
+            // is live on the active reading surface.
+            && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
+                || self.epub_selection_live)
+            // Document draft verbs only exist in Edit mode (#534).
+            && !matches!(
+                self.workspace.views.get(&self.current),
+                Some(crate::tab_view::TabView::Doc(view)) if !view.read(self.cx).row_is_live(command)
+            )
+            && self.workspace.image_offers(command, self.cx)
+            && self.workspace.export_offered(command, self.cx)
+            // #462: slideshow and Zoom All rows only exist when they
+            // can act — the show for its own verbs, media tabs for
+            // Zoom All.
+            && match command {
+                Command::Slideshow(crate::slideshow::SlideshowCommand::Start) => {
+                    self.slideshow_available
+                }
+                Command::Slideshow(_) => self.slideshow_active,
+                Command::ZoomAll(_) => self.has_media_tabs,
+                Command::MergeAudio => self.workspace.merge_audio_offered(self.cx),
+                Command::EditAudioMetadata => self.workspace.audio_tags_offered(self.cx),
+                Command::ExportSelectionMetadata(_) => {
+                    self.workspace.selection_metadata_offered(self.cx)
+                }
+                Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
+                Command::ShowJobs => true,
+                Command::RetryLastFailedJob => self.has_retryable_failure,
+                Command::ClearCompletedJobs => self.has_completed_jobs,
+                Command::Convert => self
+                    .convert_source
+                    .as_ref()
+                    .is_some_and(omni_core::convert::supports_convert),
+                Command::Optimize => self
+                    .convert_source
+                    .as_ref()
+                    .is_some_and(omni_core::convert::supports_optimize),
+                Command::ExportEpub
+            | Command::ExportSvgPdf
+            | Command::OptimizeSvg
+            | Command::TraceImage
+            | Command::ExportDrawingSvg
+            | Command::ExportDrawingPdf
+            | Command::ExportDrawingPng
+            | Command::ExportMesh
+            | Command::ExportFont
+            | Command::SubsetFont
+            | Command::ExportSlidesMarkdown
+            | Command::ExportSlidesText
+            | Command::ExportSlidesMedia
+            | Command::ExportSlidesPdf
+            | Command::ExportSlidesImages => {
+                    self.convert_source.as_ref().is_some_and(|info| {
+                        crate::convert_sheet::vector_command_offers(info.format, *command)
+                    })
+                }
+                Command::GenerateThumbnail | Command::CreateContactSheet => {
+                    !self.workspace.still_sources(self.cx).is_empty()
+                }
+                Command::WatermarkImage => {
+                    self.convert_source
+                        .as_ref()
+                        .is_some_and(omni_core::convert::supports_watermark)
+                        || self
+                            .workspace
+                            .batch_transforms(self.cx)
+                            .iter()
+                            .any(|(_, offered)| offered == command)
+                }
+                Command::BatchConvert
+                | Command::BatchOptimize
+                | Command::CompressSelectedPdfs
+                | Command::MergeSheets
+                | Command::BatesNumberPdfs
+                | Command::CombineImagesToPdf
+                | Command::MergeSelectedPdfs
+                | Command::ComparePdfs
+                | Command::RunPdfPipeline => self
+                    .workspace
+                    .batch_transforms(self.cx)
+                    .iter()
+                    .any(|(_, offered)| offered == command),
+                _ => true,
+            }
+            && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
+            && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
+            && (!matches!(
+                command,
+                Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
+            ) || self
+                .workspace
+                .views
+                .get(&self.current)
+                .and_then(|v| v.as_directory())
+                .is_some_and(|dir| dir.read(self.cx).history_step(command).is_some()))
+            && (!crate::files::SelectionGate::covers(command)
+                || self.selection_files.as_ref().is_none_or(|files| {
+                    self.selection_gate
+                        .get_or_init(|| files.read(self.cx).selection_gate())
+                        .allows(command)
+                }))
+            && !(self.paged
+                && (crate::command_registry::requires_loaded_view(command)
+                    || matches!(command, Command::Undo | Command::Redo)))
+            // #643: these also follow a multi-selection, checked above.
+            && (matches!(
+                command,
+                Command::GenerateThumbnail
+                    | Command::CreateContactSheet
+                    | Command::ExportSelectionMetadata(_)
+            ) || (*command == Command::EditMetadata
+                && self.workspace.batch_metadata_offered(self.cx))
+                || command_applies_with_facts(
+                self.active,
+                Some(self.sniffed_json_language.as_str()),
+                Some(self.pathed_json_language.as_str()),
+                self.active_path,
+                self.files_gate,
+                // No export row is scoped to file targets.
+                if crate::command_registry::is_export(command) {
+                    &[]
+                } else {
+                    self.file_targets.get_or_init(|| {
+                        self.workspace.resolve_file_targets(self.window, self.cx)
+                    })
+                },
+                Some(&self.path_facts),
+                command,
+            ))
+    }
+}
+
+/// The gated registry rows plus the applicable preset rows, ranked together.
+fn with_presets(
+    query: &str,
+    mru: &crate::palette::CommandMru,
+    gate: &CommandGate<'_>,
+    presets: Vec<(String, Command)>,
+) -> Vec<(String, Command)> {
+    let rows = palette_iter()
+        .filter(|(_, command)| gate.allows(command))
+        .map(|(label, command)| (label.to_owned(), command))
+        .chain(presets)
+        .filter(|(label, _)| crate::palette::fuzzy_matches(label, query));
+    crate::palette::rank_matched(query, rows, &|name: &str| mru.rank(name))
 }

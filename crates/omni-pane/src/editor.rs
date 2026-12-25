@@ -292,6 +292,12 @@ impl Workspace {
             return false;
         };
         let Resource::Editor(doc) = entry.resource else {
+            // #460: an unsaved clipboard import is dirty from birth — the
+            // strip dot, the close prompt and Save As all key off this
+            // judgment before any viewer edit session exists.
+            if self.is_import(tab) {
+                return true;
+            }
             return self.views.get(&tab).is_some_and(|v| v.is_dirty(cx));
         };
         self.buffers
@@ -316,6 +322,15 @@ impl Workspace {
         let Some(entry) = self.state.tab(tab) else {
             return;
         };
+        // #460: an unsaved clipboard import has no user-owned path yet, so
+        // every save — ⌘S, ⌘⇧S, or a close-prompt Save — is Save As: the
+        // panel picks the destination, the tab is promoted to a normal
+        // file-backed tab, and its ordinary save (if any edits are
+        // recorded) runs against the promoted path.
+        if self.is_import(tab) {
+            self.save_import_as(tab, close, w, cx);
+            return;
+        }
         let doc = match entry.resource {
             Resource::Editor(doc) => doc,
             _ => {

@@ -239,12 +239,15 @@ pub fn export_new(
             .is_some_and(|ext| ext.eq_ignore_ascii_case(extension)),
         "Choose a .{extension} filename"
     );
-    staged(path, |mut file, temp| {
-        write(&mut file)?;
-        file.sync_all()?;
-        fs::hard_link(temp, path).context("Choose a new filename in a writable folder")?;
-        Ok(())
-    })
+    let stage = omni_core::jobs::JobStage::beside(path)
+        .context("Choose a new filename in a writable folder")?;
+    let staged = stage.file("export");
+    let mut file = File::create(&staged)?;
+    write(&mut file)?;
+    drop(file);
+    omni_core::jobs::publish_no_clobber(&staged, path, omni_core::jobs::Collision::Refuse)
+        .context("Choose a new filename in a writable folder")?;
+    Ok(())
 }
 
 pub fn simplified_copy(file: &mut File, text: &str) -> Result<()> {

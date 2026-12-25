@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn headers_and_empty_placeholders_are_always_unselected() {
         let sel = single("/a", RowSection::Favorite);
-        for section in [RowSection::FavoritesHeader, RowSection::WorkspaceDivider] {
+        for section in [RowSection::FavoritesHeader, RowSection::WorkspaceHeader] {
             assert_eq!(
                 classify_row_selection(&row("/a", section, false, &sel)),
                 RowSelectionState::Unselected
@@ -259,7 +259,7 @@ mod tests {
         for section in [
             RowSection::FavoritesHeader,
             RowSection::Favorite,
-            RowSection::WorkspaceDivider,
+            RowSection::WorkspaceHeader,
             RowSection::Entry,
         ] {
             assert_eq!(

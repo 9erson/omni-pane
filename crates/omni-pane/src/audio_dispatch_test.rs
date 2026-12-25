@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use crate::commands::Command;
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
+use omni_core::audio_tags::Field;
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
@@ -72,21 +73,6 @@ fn audio_playing(
             .update(cx, |_, _, cx| {
                 let audio = workspace.read(cx).active_audio_view().expect("audio tab");
                 audio.read(cx).is_playing()
-            })
-            .unwrap()
-    })
-}
-
-fn tag_title_text(
-    workspace: &Entity<Workspace>,
-    window: &gpui::WindowHandle<gpui_component::Root>,
-    cx: &mut TestAppContext,
-) -> Option<String> {
-    cx.update(|cx| {
-        window
-            .update(cx, |_, _, cx| {
-                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-                audio.read(cx).tag_input_text(cx)
             })
             .unwrap()
     })
@@ -188,9 +174,9 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
         AudioCommand::ExtractAac,
         AudioCommand::RemuxM4a,
         AudioCommand::ExportTags,
-        AudioCommand::EditTags,
-        AudioCommand::ExportTaggedFlac,
         AudioCommand::ExportArtwork,
+        AudioCommand::ConvertWithOptions,
+        AudioCommand::SplitByMarkers,
         AudioCommand::CopyDetails,
         AudioCommand::NextTrack,
         AudioCommand::NextChannel,
@@ -222,10 +208,20 @@ fn every_audio_command_is_registered_in_palette_and_menu_order() {
         );
         assert_eq!(
             ViewerMenuBuilder::registry(|c| *c == command).build().len(),
-            5, // one row, one separator, three tail rows
+            7, // one row, one separator, five tail rows (#644 adds the report)
             "missing context-menu row for {cmd:?}"
         );
     }
+}
+
+/// #640: merging is one palette command that the audio context menu repeats.
+#[test]
+fn merge_audio_is_registered_once_for_palette_and_menu() {
+    let rows = crate::command_registry::PALETTE_COMMANDS
+        .iter()
+        .filter(|spec| spec.command == Command::MergeAudio)
+        .count();
+    assert_eq!(rows, 1);
 }
 
 /// The Shortcuts cheatsheet stays in registry parity: the #371 edit verbs and
@@ -345,66 +341,6 @@ fn standard_edit_and_save_verbs_route_to_the_audio_view(cx: &mut TestAppContext)
     );
 }
 
-/// A focused inline tag input keeps its standard text-editing keys: the
-/// audio-viewer && !Input isolation (#371) leaves the buffer untouched.
-#[gpui::test]
-fn inline_tag_input_keeps_standard_edit_keys(cx: &mut TestAppContext) {
-    let (window, _path, workspace) = wav_workspace(cx, "audio-input");
-    let _ = window.update(cx, |_, window, cx| {
-        workspace.update(cx, |ws, cx| {
-            ws.run(audio_cmd(AudioCommand::ToggleEdit), window, cx);
-        });
-    });
-    cx.run_until_parked();
-
-    // Open the tag editor, then focus the Title input.
-    let _ = window.update(cx, |_, window, cx| {
-        workspace.update(cx, |ws, cx| {
-            let audio = ws.active_audio_view().expect("audio tab");
-            audio.update(cx, |v, cx| {
-                v.apply_audio_command(AudioCommand::EditTags, window, cx);
-            });
-        });
-    });
-    cx.run_until_parked();
-    let input_focus = cx.update(|cx| {
-        window
-            .update(cx, |_, _, cx| {
-                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-                audio
-                    .read(cx)
-                    .tag_input_focus(cx)
-                    .expect("tag input exists")
-            })
-            .unwrap()
-    });
-    let _ = window.update(cx, |_, window, _| window.focus(&input_focus));
-    cx.run_until_parked();
-
-    let _ = window.update(cx, |_, window, cx| {
-        workspace.update(cx, |ws, cx| {
-            ws.run(Command::Copy, window, cx);
-        });
-    });
-    cx.run_until_parked();
-    let (status, dirty) = cx.update(|cx| {
-        window
-            .update(cx, |_, _, cx| {
-                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-                (
-                    audio.read(cx).edit_status_text(),
-                    audio.read(cx).edit_buffer_dirty(),
-                )
-            })
-            .unwrap()
-    });
-    assert!(
-        status.is_none(),
-        "⌘C inside the tag input must not dispatch the audio Copy verb"
-    );
-    assert!(!dirty);
-}
-
 /// Space is guaranteed play/pause (#428): with the audio surface focused,
 /// dispatching the Space keystroke toggles playback both ways, in Play and
 /// in Edit mode — the play button's tooltip hint and the keymap cannot drift
@@ -457,42 +393,6 @@ fn space_toggles_playback_when_the_audio_surface_is_focused(cx: &mut TestAppCont
         audio_playing(&workspace, &window, cx),
         before_edit,
         "a second Space must toggle playback back in Edit mode"
-    );
-}
-
-/// A focused inline tag input keeps Space for typing (#428, mirroring the
-/// #371 tag-input isolation): playback is untouched and the keystroke lands
-/// in the field as text.
-#[gpui::test]
-fn space_inside_the_tag_input_types_and_never_toggles_playback(cx: &mut TestAppContext) {
-    let (window, _path, workspace) = wav_workspace(cx, "audio-space-input");
-    run_audio_cmd(audio_cmd(AudioCommand::ToggleEdit), &workspace, &window, cx);
-    run_audio_cmd(audio_cmd(AudioCommand::EditTags), &workspace, &window, cx);
-    let input_focus = cx.update(|cx| {
-        window
-            .update(cx, |_, _, cx| {
-                let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-                audio
-                    .read(cx)
-                    .tag_input_focus(cx)
-                    .expect("tag input exists")
-            })
-            .unwrap()
-    });
-    let _ = window.update(cx, |_, window, _| window.focus(&input_focus));
-    cx.run_until_parked();
-
-    let before = audio_playing(&workspace, &window, cx);
-    dispatch_key(&window, cx, "space");
-    assert_eq!(
-        audio_playing(&workspace, &window, cx),
-        before,
-        "Space inside the tag input must not toggle playback"
-    );
-    let title = tag_title_text(&workspace, &window, cx).expect("tag title field");
-    assert!(
-        title.ends_with(' '),
-        "Space must reach the Title field as text entry"
     );
 }
 
@@ -575,4 +475,336 @@ async fn switching_channel_mid_save_still_completes_the_save(cx: &mut TestAppCon
     run_audio_cmd(fade, &workspace, &window, cx);
     let save = cx.update(|cx| audio.update(cx, |audio, cx| audio.save_edits(cx)));
     assert_eq!(save.await, Ok(()), "the next save sees no false conflict");
+}
+
+/// #631: `Convert Audio…` opens the options sheet with the trim range taken
+/// from the active selection, and with the whole file without one.
+#[gpui::test]
+fn convert_audio_prefills_the_trim_range_from_the_selection(cx: &mut TestAppContext) {
+    use omni_core::convert::OptionValue;
+    let (window, _path, workspace) = wav_workspace(cx, "convert-options");
+    let trim = |cx: &mut TestAppContext| {
+        let value = workspace.read_with(cx, |ws, _| match &ws.overlay {
+            Some(crate::commands::Overlay::Convert(sheet)) => sheet.values.get("trim").cloned(),
+            _ => panic!("Convert sheet is not open"),
+        });
+        window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |ws, cx| ws.convert_sheet_cancel(window, cx))
+            })
+            .unwrap();
+        value
+    };
+
+    run_audio_cmd(
+        audio_cmd(AudioCommand::ConvertWithOptions),
+        &workspace,
+        &window,
+        cx,
+    );
+    assert_eq!(
+        trim(cx),
+        Some(OptionValue::TimeRange {
+            start_ms: 0,
+            end_ms: 0
+        })
+    );
+
+    run_audio_cmd(audio_cmd(AudioCommand::SelectAll), &workspace, &window, cx);
+    run_audio_cmd(
+        audio_cmd(AudioCommand::ConvertWithOptions),
+        &workspace,
+        &window,
+        cx,
+    );
+    assert_eq!(
+        trim(cx),
+        Some(OptionValue::TimeRange {
+            start_ms: 0,
+            end_ms: 500
+        })
+    );
+}
+
+/// #640: `Split Audio by Markers / Chapters…` previews the tracks, writes each
+/// as a new sibling and leaves the source byte-identical.
+#[gpui::test]
+fn split_by_markers_writes_numbered_siblings(cx: &mut TestAppContext) {
+    let (window, path, workspace) = wav_workspace_with(cx, "split-markers", 16000, 1);
+    let source = std::fs::read(&path).unwrap();
+    let split = audio_cmd(AudioCommand::SplitByMarkers);
+
+    run_audio_cmd(split, &workspace, &window, cx);
+    workspace.read_with(cx, |ws, _| assert!(ws.overlay.is_none(), "no markers yet"));
+
+    cx.update(|cx| {
+        let audio = workspace.read(cx).active_audio_view().expect("audio tab");
+        audio.update(cx, |audio, _| audio.place_marker(500));
+    });
+    run_audio_cmd(split, &workspace, &window, cx);
+    let names = workspace.read_with(cx, |ws, _| match &ws.overlay {
+        Some(crate::commands::Overlay::AudioJoin(sheet)) => match &sheet.mode {
+            crate::audio_join::JoinMode::Split { plan, .. } => plan
+                .segments
+                .iter()
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+            _ => panic!("not a split"),
+        },
+        _ => panic!("split sheet is not open"),
+    });
+    assert_eq!(names, ["01 - Intro", "02 - Track 2"]);
+    run_sheet(&workspace, &window, cx);
+    if omni_core::audio_edit::convert::available() {
+        for name in names {
+            assert!(path.with_file_name(format!("{name}.flac")).is_file());
+        }
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// #640: Retry Failed finishes a partial split without repeating its tracks.
+#[gpui::test]
+fn retrying_a_partial_split_does_not_duplicate_finished_tracks(cx: &mut TestAppContext) {
+    if !omni_core::audio_edit::convert::available() {
+        return;
+    }
+    use omni_core::audio_edit::convert::Target;
+    use omni_core::audio_edit::options::AudioExportOptions;
+    use omni_core::audio_edit::structure::{AudioSplitPlan, SplitSegment};
+    let (_window, path, _workspace) = wav_workspace_with(cx, "split-retry", 16000, 1);
+    let segment = |name: &str, start_ms, end_ms| SplitSegment {
+        name: name.into(),
+        start_ms,
+        end_ms,
+    };
+    // The second track cannot be published until its folder exists.
+    let plan = AudioSplitPlan {
+        segments: vec![segment("one", 0, 500), segment("later/two", 500, 1000)],
+    };
+    let job =
+        crate::audio_join::split_job(path.clone(), plan, AudioExportOptions::new(Target::Flac));
+    let manager = cx.update(crate::jobs::JobManager::global);
+    let id = manager.update(cx, |jobs, cx| jobs.submit(job, cx));
+    cx.run_until_parked();
+    assert!(path.with_file_name("one.flac").is_file());
+    std::fs::create_dir(path.with_file_name("later")).unwrap();
+    manager.update(cx, |jobs, cx| jobs.retry_failed(id, cx).expect("retryable"));
+    cx.run_until_parked();
+    assert!(path.with_file_name("later").join("two.flac").is_file());
+    assert!(!path.with_file_name("one-2.flac").exists());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// #640: `Merge Audio Files…` keeps the chosen order and writes one new file.
+#[gpui::test]
+fn merge_audio_files_follows_the_reordered_list(cx: &mut TestAppContext) {
+    let (window, first, workspace) = wav_workspace(cx, "merge-audio");
+    let second = first.with_file_name("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let source = std::fs::read(&first).unwrap();
+
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_merge_sheet(Some(vec![first.clone(), second.clone()]), window, cx);
+                let sheet = ws.audio_join_sheet().expect("merge sheet");
+                sheet.move_track(1, -1);
+                sheet.join = omni_core::audio_edit::structure::Join::Gap(500);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    run_sheet(&workspace, &window, cx);
+    if omni_core::audio_edit::convert::available() {
+        // Named for the track now first; 0.5 s + 0.5 s gap + 0.5 s.
+        let merged = first.with_file_name("second-merged.flac");
+        let read = omni_core::audio_edit::structure::AudioInput::probe(&merged, &|| false).unwrap();
+        assert!(read.duration_ms.abs_diff(1_500) <= 5, "{read:?}");
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), source);
+    assert_eq!(std::fs::read(&second).unwrap(), source);
+    let _ = std::fs::remove_dir_all(first.parent().unwrap());
+}
+
+fn run_sheet(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.run_audio_sheet(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Open `Edit Audio Metadata…` on `paths` (the active tab when `None`) and
+/// wait for the tags to be read.
+fn open_tags(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+    paths: Option<Vec<std::path::PathBuf>>,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| match paths {
+                Some(paths) => ws.open_audio_tag_sheet(Some(paths), window, cx),
+                None => ws.run(Command::EditAudioMetadata, window, cx),
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        workspace.update(cx, |ws, _| {
+            assert!(ws.audio_tag_sheet().expect("tag sheet").loaded());
+        });
+    });
+}
+
+fn type_tag(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+    field: Field,
+    text: &str,
+) {
+    let index = Field::ALL.iter().position(|f| *f == field).unwrap();
+    window
+        .update(cx, |_, window, cx| {
+            let input = workspace.update(cx, |ws, _| {
+                ws.audio_tag_sheet().expect("tag sheet").inputs[index].clone()
+            });
+            input.update(cx, |input, cx| input.set_value(text.to_owned(), window, cx));
+        })
+        .unwrap();
+}
+
+fn save_tags(
+    workspace: &Entity<Workspace>,
+    window: &gpui::WindowHandle<gpui_component::Root>,
+    cx: &mut TestAppContext,
+    copy: bool,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.save_audio_tags(copy, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The open sheet's message, or `None` once it has closed.
+fn tag_status(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| {
+        workspace.update(cx, |ws, _| {
+            ws.audio_tag_sheet()
+                .map(|s| s.status.clone().unwrap_or_default())
+        })
+    })
+}
+
+fn tag(path: &std::path::Path, field: Field) -> Option<String> {
+    omni_core::audio_tags::read(path)
+        .unwrap()
+        .fields
+        .remove(&field)
+}
+
+/// #632: `Edit Audio Metadata…` saves a copy without touching the original,
+/// then saves in place.
+#[gpui::test]
+fn edit_metadata_saves_a_copy_and_in_place(cx: &mut TestAppContext) {
+    let (window, path, workspace) = wav_workspace(cx, "tags-save");
+    let source = std::fs::read(&path).unwrap();
+
+    open_tags(&workspace, &window, cx, None);
+    type_tag(&workspace, &window, cx, Field::Title, "Copied");
+    save_tags(&workspace, &window, cx, true);
+    assert_eq!(tag_status(&workspace, cx), None, "the sheet closes");
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let copy = path.with_file_name(format!("{stem}-copy.wav"));
+    assert_eq!(tag(&copy, Field::Title).as_deref(), Some("Copied"));
+
+    open_tags(&workspace, &window, cx, None);
+    type_tag(&workspace, &window, cx, Field::Title, "In place");
+    save_tags(&workspace, &window, cx, false);
+    assert_eq!(tag_status(&workspace, cx), None);
+    assert_eq!(tag(&path, Field::Title).as_deref(), Some("In place"));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A file changed after it was read is left alone, and the typed values stay.
+#[gpui::test]
+fn edit_metadata_refuses_a_file_changed_on_disk(cx: &mut TestAppContext) {
+    let (window, path, workspace) = wav_workspace(cx, "tags-conflict");
+    open_tags(&workspace, &window, cx, None);
+    type_tag(&workspace, &window, cx, Field::Title, "Mine");
+    let mut changed = std::fs::read(&path).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &changed).unwrap();
+
+    save_tags(&workspace, &window, cx, false);
+    let status = tag_status(&workspace, cx).expect("the sheet stays open");
+    assert!(status.contains("changed on disk"), "{status}");
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    let patch = cx.update(|cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.audio_tag_sheet().expect("tag sheet").patch(cx)
+        })
+    });
+    assert_eq!(patch.fields.len(), 1);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A shared field set across a selection leaves each file's own values.
+#[gpui::test]
+fn batch_metadata_keeps_per_file_titles(cx: &mut TestAppContext) {
+    let (window, first, workspace) = wav_workspace(cx, "tags-batch");
+    let second = first.with_file_name("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    for (path, title) in [(&first, "One"), (&second, "Two")] {
+        let mut patch = omni_core::audio_tags::TagPatch::default();
+        patch.set(Field::Title, title);
+        let stage = omni_core::jobs::JobStage::beside(path).unwrap();
+        let staged = omni_core::audio_tags::stage_tagged(path, &patch, &stage).unwrap();
+        std::fs::rename(staged, path).unwrap();
+    }
+
+    open_tags(
+        &workspace,
+        &window,
+        cx,
+        Some(vec![first.clone(), second.clone()]),
+    );
+    type_tag(&workspace, &window, cx, Field::Album, "Shared");
+    save_tags(&workspace, &window, cx, false);
+    assert_eq!(tag_status(&workspace, cx), None);
+    for (path, title) in [(&first, "One"), (&second, "Two")] {
+        assert_eq!(tag(path, Field::Title).as_deref(), Some(title));
+        assert_eq!(tag(path, Field::Album).as_deref(), Some("Shared"));
+    }
+    let _ = std::fs::remove_dir_all(first.parent().unwrap());
+}
+
+/// Saving tags in place would strand unsaved waveform edits, so it is refused.
+#[gpui::test]
+fn edit_metadata_will_not_overwrite_under_unsaved_audio_edits(cx: &mut TestAppContext) {
+    let (window, path, workspace) = wav_workspace(cx, "tags-dirty");
+    let source = std::fs::read(&path).unwrap();
+    run_audio_cmd(audio_cmd(AudioCommand::ToggleEdit), &workspace, &window, cx);
+    run_audio_cmd(audio_cmd(AudioCommand::SelectAll), &workspace, &window, cx);
+    run_audio_cmd(audio_cmd(AudioCommand::FadeIn), &workspace, &window, cx);
+
+    open_tags(&workspace, &window, cx, None);
+    type_tag(&workspace, &window, cx, Field::Title, "New");
+    save_tags(&workspace, &window, cx, false);
+    let status = tag_status(&workspace, cx).expect("the sheet stays open");
+    assert!(status.contains("unsaved audio edits"), "{status}");
+    assert_eq!(std::fs::read(&path).unwrap(), source);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

@@ -1,7 +1,7 @@
 //! Local, read-only previews. Every export belongs to the displayed snapshot.
 //! File offsets are zero-based, with an exclusive end.
 pub(crate) mod archive;
-mod epub;
+pub(crate) mod epub;
 pub use epub::{
     ChapterContent, EpubBook, EpubChapter, ResolvedChapter, TocEntry, chapter_content,
     next_chapter, previous_chapter,
@@ -23,6 +23,33 @@ pub fn epub_chapter_content(
     cancelled: &AtomicBool,
 ) -> Result<ChapterContent> {
     archive::epub_chapter_content(path, member, cancelled)
+}
+
+/// Check the requested scope before asking for a destination. Extraction
+/// rejects blank bodies. Stop at the first readable member, preserving the
+/// original order so conversion can report skipped chapters.
+pub fn validate_epub_export_plan(
+    path: &Path,
+    order: &[(String, String)],
+    chapter: Option<usize>,
+) -> Result<()> {
+    let scope = match chapter {
+        Some(index) => order.get(index..=index).unwrap_or_default(),
+        None => order,
+    };
+    let cancelled = AtomicBool::new(false);
+    ensure!(
+        scope.iter().any(|(_, member)| matches!(
+            epub_chapter_content(path, member, &cancelled),
+            Ok(ChapterContent::Available { .. })
+        )),
+        if chapter.is_some() {
+            "No readable text in this chapter — nothing to export"
+        } else {
+            "No readable chapters in this book — nothing to export"
+        }
+    );
+    Ok(())
 }
 
 /// Export the whole EPUB book at `path` as a bounded PDF (#384). `order` is
@@ -393,7 +420,15 @@ impl Preview {
 pub const AI_WITHOUT_PDF: &str =
     "No PDF data in this Illustrator file · read-only; use Open With… to view it";
 
-pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Result<Preview> {
+/// Read one bounded preview. `password` is a session secret (#416): the
+/// shell passes the password it verified for this tab and nothing else —
+/// it is never persisted, logged or written into any [`Request`].
+pub fn read(
+    path: &Path,
+    request: &Request,
+    password: Option<&str>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Preview> {
     ensure!(request.filter.len() <= 4096, "Filter exceeds 4096 bytes");
     ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
     let mut file = File::open(path)?;
@@ -476,6 +511,7 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
             file,
             &head,
             member,
+            password,
             request,
             &cancelled,
         ),
@@ -546,6 +582,26 @@ pub fn read(path: &Path, request: &Request, cancelled: Arc<AtomicBool>) -> Resul
         }
         Mode::Detect => unreachable!(),
     }
+}
+
+/// Verify a candidate password against the archive at `path` (#416) by
+/// decoding its encrypted content end-to-end — ZIP's CRC check, 7z's
+/// stream CRC and RAR's decoder all refuse a wrong password. `Ok(true)`
+/// accepts the password (an archive with no encrypted members accepts any),
+/// `Ok(false)` refuses it honestly; `Err` reports archive-level failures.
+pub fn verify_archive_password(
+    path: &Path,
+    password: &str,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    archive::verify_password(path, password, cancelled)
+}
+
+/// Whether the archive at `path` carries encrypted content a listing cannot
+/// open without a password (#416). Header-and-header-crypt scan only; a
+/// non-archive or unreadable file is simply not locked.
+pub fn archive_locked(path: &Path) -> bool {
+    archive::is_locked(path)
 }
 
 /// Streaming literal UTF-8 byte search and LF line lookup with a bounded overlap.

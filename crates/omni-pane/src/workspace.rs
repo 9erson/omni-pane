@@ -79,7 +79,11 @@ impl Workspace {
                 .get(&self.state.current())
                 .and_then(|v| v.as_editor())
             && (input.focus_handle(cx).is_focused(w)
-                || (self.preview_only(self.state.current()) && self.focus.is_focused(w)))
+                || (self.preview_only(self.state.current())
+                    && (self.focus.is_focused(w)
+                        || self
+                            .score_pages_focus(self.state.current(), cx)
+                            .is_some_and(|pages| pages.is_focused(w)))))
         {
             cx.stop_propagation();
             self.editor_history(redo, w, cx);
@@ -383,6 +387,7 @@ impl Workspace {
         let explorer = Self::files(state.roots().to_vec(), None, w, cx);
         let mut this = Self {
             resize_origin: Default::default(),
+            probe_task: None,
             id,
             state,
             views: HashMap::new(),
@@ -397,13 +402,17 @@ impl Workspace {
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
             previews: HashMap::new(),
+            scores: HashMap::new(),
             find_bars: HashMap::new(),
             auto_pairs: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
             command_mru: Default::default(),
+            preset_manager: Default::default(),
+            command_gate_cache: Default::default(),
             toasts: Default::default(),
+            jobs: crate::jobs::JobManager::global(cx),
             inline_rename: None,
             inspector_kind: Default::default(),
             inspector_checksum: Default::default(),
@@ -416,7 +425,9 @@ impl Workspace {
             inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
+            slideshow: crate::slideshow::SlideShow::new(cx),
         };
+        cx.observe(&this.jobs, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(w, |_, w, cx| {
             crate::settings_panel::sync_window(cx.global::<Preferences>().0.appearance, w, cx);
         })
@@ -435,8 +446,23 @@ impl Workspace {
         })
         .detach();
         cx.on_app_quit(|this, cx| {
+            // #464: quitting stops speech alongside the persist.
+            crate::speech::stop_speaking();
             this.persist(cx);
-            async {}
+            // #620: cancel any active background jobs and give their workers
+            // a moment to drop JobStage directories. The app stays borrowed
+            // while GPUI polls this future, so it must not read app state.
+            let had_active = this.jobs.read(cx).has_active();
+            if had_active {
+                this.jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+            }
+            let executor = cx.background_executor().clone();
+            async move {
+                if had_active {
+                    // Inside GPUI's 100 ms shutdown timeout.
+                    executor.timer(Duration::from_millis(80)).await;
+                }
+            }
         })
         .detach();
         let weak = cx.weak_entity();
@@ -448,6 +474,7 @@ impl Workspace {
         crate::gestures::register(w, cx);
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
+        this.watch_preset_errors(cx);
         this.open_paths(paths, w, cx);
         this
     }
@@ -522,8 +549,9 @@ impl Workspace {
     }
 
     /// Every Files surface in this window (#272): the sidebar tree plus each
-    /// open directory tab.
-    fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
+    /// open directory tab. Also the refresh fan-out after external writes,
+    /// such as whole-archive extraction (#413).
+    pub(crate) fn favorites_surfaces(&self) -> Vec<Entity<Files>> {
         let mut surfaces = vec![self.explorer.clone()];
         surfaces.extend(
             self.views
@@ -661,16 +689,18 @@ impl Workspace {
             }
             // Sessions saved before EPUB became a viewer kind (#475) hold
             // books as paged file tabs; reopen those in the EPUB viewer.
+            // Scores packed as `.mxl` were archive listings before #667.
             if let Resource::File(path) = &self.state.tabs()[&id].resource
-                && omni_core::viewer::file_route(path)
-                    == omni_core::viewer::FileRoute::Viewer(omni_core::viewer::ViewerKind::Epub)
+                && let omni_core::viewer::FileRoute::Viewer(
+                    kind @ (omni_core::ViewerKind::Epub | omni_core::ViewerKind::Score),
+                ) = omni_core::viewer::file_route(path)
             {
                 let path = path.clone();
                 self.state.set_tab_resource(
                     id,
                     Resource::Media {
                         path,
-                        state: MediaState::Epub {},
+                        state: MediaState::for_kind(kind),
                     },
                 );
             }
@@ -708,6 +738,16 @@ impl Workspace {
                     TabView::Browser(b)
                 }
             };
+            // A score document that was restored or reopened shows its pages.
+            if let Resource::Editor(doc) = self.state.tabs()[&id].resource
+                && view.as_editor().is_some()
+                && !self.previews.contains_key(&id)
+                && self
+                    .path(id)
+                    .is_some_and(|path| self.is_score_document(id, doc, path))
+            {
+                linked.push(id);
+            }
             self.views.insert(id, view);
         }
         if !linked.is_empty() {
@@ -724,6 +764,7 @@ impl Workspace {
             self.open_popovers.open_count(),
         );
         self.sync_html_surfaces(w, cx);
+        self.sync_score_views(w, cx);
         let visible = if unobscured { active } else { vec![] };
         for (&id, view) in &self.views {
             if let Some(b) = view.as_browser() {
@@ -920,6 +961,7 @@ impl Workspace {
                 .get(&self.state.current())
                 .filter(|_| !self.preview_only(self.state.current()))
                 .and_then(|v| v.focus_handle(cx))
+                .or_else(|| self.score_pages_focus(self.state.current(), cx))
                 .unwrap_or_else(|| self.focus.clone());
             w.focus(&handle);
         }
@@ -1051,6 +1093,7 @@ impl Workspace {
             self.readings.remove(&tab);
             self.views.remove(&tab);
             self.previews.remove(&tab);
+            self.scores.remove(&tab);
             self.auto_pairs.remove(&tab);
         }
         for doc in verdict.orphaned_docs {
@@ -1125,6 +1168,10 @@ impl Workspace {
 
     pub(super) fn set_overlay(&mut self, overlay: crate::Overlay) {
         self.teardown_pane_menu_popover_plain();
+        // The palette assigns `overlay` itself, so anything arriving here
+        // replaces it and its remembered focus is stale.
+        self.palette_files_focus = None;
+        self.palette_prior_focus = None;
         self.overlay = Some(overlay);
     }
 
@@ -1568,6 +1615,10 @@ impl Workspace {
             use omni_core::viewer::{FileRoute, file_route};
             match file_route(&path) {
                 FileRoute::Paged => Resource::File(path),
+                FileRoute::Viewer(omni_core::ViewerKind::Model3d) => Resource::Media {
+                    path,
+                    state: self.settings.model3d.initial_state(),
+                },
                 FileRoute::Viewer(kind) => Resource::Media {
                     path,
                     state: MediaState::for_kind(kind),
@@ -1623,12 +1674,23 @@ impl Workspace {
     }
 
     /// The active tab's filesystem path for Copy Path purposes: a terminal
-    /// tab is pathless even though its shell has a working directory.
+    /// tab is pathless even though its shell has a working directory, and so
+    /// is an unsaved import, whose staged file is internal storage.
     pub(super) fn copyable_active_path(&self, id: Id) -> Option<&PathBuf> {
         match &self.state.tabs()[&id].resource {
             Resource::Terminal(_) => None,
+            _ if self.is_import(id) => None,
             _ => self.path(id),
         }
+    }
+
+    /// Whether `id` is an unsaved import (#460): a tab over a staged file,
+    /// dirty until Save As gives it a path of the user's own.
+    pub(super) fn is_import(&self, id: Id) -> bool {
+        matches!(
+            self.state.tab(id).map(|tab| &tab.resource),
+            Some(Resource::Media { path, .. }) if omni_core::clipboard_import::is_staged(path)
+        )
     }
 
     /// The Explorer surface currently holding keyboard focus: the active
@@ -1786,7 +1848,7 @@ impl Workspace {
         if let Some(t) = self.views.get(&id).and_then(|v| v.as_terminal()) {
             return t.read(cx).cwd();
         }
-        self.path(id)
+        self.copyable_active_path(id)
             .map(|p| {
                 if p.is_dir() {
                     p.clone()
@@ -1936,10 +1998,15 @@ impl Workspace {
     pub(super) fn json_gate_languages(&self, doc: Id) -> (String, String) {
         let pathed = self.editor_language(doc);
         let sniffs = self.state.docs()[&doc].path.is_none()
-            && self
-                .buffers
-                .text(doc)
-                .is_some_and(omni_core::buffers::json_content_sniffs);
+            && self.buffers.revision(doc).is_some_and(|revision| {
+                self.command_gate_cache
+                    .borrow_mut()
+                    .json_sniffs(doc, revision, || {
+                        self.buffers
+                            .text(doc)
+                            .is_some_and(omni_core::buffers::json_content_sniffs)
+                    })
+            });
         if sniffs
             || (self.state.docs()[&doc].path.is_none() && self.json_split(self.state.current()))
         {
@@ -2070,11 +2137,17 @@ impl Workspace {
     /// True when closing `id` would discard unsaved content: it is the
     /// last view of a dirty resource.
     fn close_dirty(&self, id: Id, cx: &App) -> bool {
+        // A duplicated import (#460) may show another page or zoom; the
+        // staged file is what closing would discard.
+        let import = self.is_import(id).then(|| self.path(id)).flatten();
         let last = self
             .state
             .tabs()
-            .values()
-            .filter(|t| t.resource == self.state.tabs()[&id].resource)
+            .iter()
+            .filter(|(other, t)| match import {
+                Some(staged) => self.path(**other) == Some(staged),
+                None => t.resource == self.state.tabs()[&id].resource,
+            })
             .count()
             == 1;
         last && self.dirty(id, cx)
@@ -2190,11 +2263,429 @@ impl Workspace {
         .detach();
     }
 
+    /// #460: the staged paths backing unsaved clipboard imports, for tests.
+    #[cfg(test)]
+    pub(super) fn clipboard_import_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .state
+            .tabs()
+            .keys()
+            .filter(|id| self.is_import(**id))
+            .filter_map(|id| self.path(*id).cloned())
+            .collect();
+        paths.sort();
+        paths
+    }
+
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.capture_closed(id, cx);
+        // #462: closing any tab in the deck leaves the slideshow, so the
+        // restored layout never shows a stale presentation.
+        if self.slideshow.active() && self.slideshow.note_tab_closed(id) {
+            self.stop_slideshow(w, cx);
+        }
+        // #464: speech halts immediately when its tab closes.
+        crate::speech::note_tab_closed(id);
+        // #460: an unsaved import's staged file never outlives its last tab,
+        // so there is nothing for Reopen Closed Tab to reopen. A saved
+        // import is an ordinary file tab by now.
+        let staged = self.is_import(id).then(|| self.path(id).cloned()).flatten();
+        if staged.is_none() {
+            self.capture_closed(id, cx);
+        }
         self.remove(id);
         self.focus_current(w, cx);
         self.persist(cx);
+        if let Some(staged) = staged {
+            self.release_staged(&staged);
+        }
+    }
+
+    /// Delete a staged file once no tab shows it. Runs after the session is
+    /// persisted, so a crash in between can strand a file but never leave a
+    /// restored tab without one.
+    fn release_staged(&self, staged: &Path) {
+        let shown = self
+            .state
+            .tabs()
+            .keys()
+            .any(|id| self.path(*id).is_some_and(|path| path == staged));
+        if !shown {
+            omni_core::clipboard_import::remove_staged(staged);
+        }
+    }
+
+    /// New from Clipboard (#460): read the clipboard's image or PDF data,
+    /// stage it, and open a new untitled tab over the staged file. The tab
+    /// is registered as an unsaved import — dirty from birth, close-protected,
+    /// promoted by Save As — until the user saves or discards it. An empty
+    /// or incompatible clipboard leaves the workspace untouched with a
+    /// transient pill.
+    pub(super) fn new_from_clipboard(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((flavor, bytes)) = crate::clipboard_import::clipboard_media() else {
+            self.report_toast("Clipboard holds no image or PDF", cx);
+            return;
+        };
+        let staged = match omni_core::clipboard_import::stage(flavor, &bytes) {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.report_toast(format!("Cannot stage clipboard content: {error}"), cx);
+                return;
+            }
+        };
+        self.open_staged_import(staged, w, cx);
+    }
+
+    /// Open a staged import (#460/#461) as a new untitled tab. Shared by
+    /// the clipboard, screenshot, scanner and device paths. The staged path
+    /// itself marks the tab unsaved ([`Self::is_import`]).
+    fn open_staged_import(
+        &mut self,
+        staged: omni_core::clipboard_import::StagedImport,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resource = Resource::Media {
+            path: staged.path,
+            state: MediaState::for_kind(staged.flavor.viewer_kind()),
+        };
+        self.add(resource, false, w, cx);
+        self.changed(cx);
+    }
+
+    /// Take Screenshot (#461): gate honestly on Screen Recording
+    /// permission (the system request fires only on invocation), then run
+    /// `screencapture` off the main thread — the interactive Selection and
+    /// Window modes block until the user finishes or cancels — and land a
+    /// captured PNG in a staged, dirty, saveable tab like a clipboard
+    /// import. A cancellation (Esc) opens nothing and raises nothing.
+    pub(super) fn take_screenshot(
+        &mut self,
+        target: omni_core::device_import::CaptureTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::device_import::{CaptureGate, capture_gate, capture_permission_pill};
+        let gate = capture_gate(crate::device_import::preflight_screen_capture_permission());
+        if gate == CaptureGate::PermissionRequired
+            && crate::device_import::request_screen_capture_permission()
+                == omni_core::device_import::ScreenCapturePermission::Denied
+        {
+            self.report_toast(capture_permission_pill(), cx);
+            return;
+        }
+        // A unique capture output inside the staging directory; on
+        // success the bytes restage under the Untitled convention and
+        // this file never lingers.
+        let output = omni_core::clipboard_import::staging_dir().join(format!(
+            "omni-capture-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or_default(),
+        ));
+        let capture_output = output.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { crate::device_import::capture_to_file(target, &capture_output) });
+        cx.spawn_in(w, async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                this.finish_screenshot(output, result, w, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The capture outcome, back on the main thread: stage and open the
+    /// tab on success, stay silent on a cancellation, raise the honest
+    /// pill otherwise. The raw capture output never outlives this.
+    fn finish_screenshot(
+        &mut self,
+        output: PathBuf,
+        result: omni_core::device_import::CaptureResult,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            omni_core::device_import::CaptureResult::Captured => {
+                match omni_core::device_import::import_file(&output) {
+                    Ok(staged) => self.open_staged_import(staged, w, cx),
+                    Err(error) => {
+                        self.report_toast(format!("Cannot stage screenshot: {error}"), cx)
+                    }
+                }
+            }
+            // The user backed out of an interactive capture: no stray tab,
+            // no error pill.
+            omni_core::device_import::CaptureResult::Cancelled => {}
+            omni_core::device_import::CaptureResult::Failed => {
+                self.report_toast("Screenshot capture failed", cx);
+            }
+        }
+        omni_core::clipboard_import::remove_staged(&output);
+    }
+
+    /// Start Speaking (#464): resolve the active tab's text — the editor
+    /// selection when one exists, else the buffer; the active PDF page via
+    /// PDFKit (deferred, main thread); the document, rendered-Markdown or
+    /// EPUB-chapter text the tab already exposes — and start the local
+    /// session. Surfaces the `Speakable` scope excludes never reach here;
+    /// text-bearing surfaces with no readable text are quiet no-ops.
+    pub(super) fn start_speaking(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        let current = self.state.current();
+        let Some(tab) = self.state.tab(current).cloned() else {
+            return;
+        };
+        match &tab.resource {
+            Resource::Editor(doc) => {
+                let selection = self
+                    .views
+                    .get(&current)
+                    .and_then(|v| v.as_editor())
+                    .and_then(|input| {
+                        input.update(cx, |input, cx| {
+                            input.selected_text_range(true, w, cx).map(|sel| {
+                                let value = input.value().to_string();
+                                let start = omni_core::buffers::utf16_offset_to_byte(
+                                    &value,
+                                    sel.range.start,
+                                );
+                                let end =
+                                    omni_core::buffers::utf16_offset_to_byte(&value, sel.range.end);
+                                (start < end).then(|| value[start..end].to_owned())
+                            })
+                        })
+                    })
+                    .flatten();
+                let full = self.editor_text(*doc).unwrap_or_default();
+                let Some(text) = omni_core::speech::speech_text(selection.as_deref(), &full) else {
+                    return;
+                };
+                crate::speech::start_speaking(current, &text);
+            }
+            Resource::Media { path, state } => {
+                if let MediaState::Pdf { page, .. } = state {
+                    if let Some(crate::tab_view::TabView::Pdf(view)) = self.views.get(&current)
+                        && let Some(selected) = view.update(cx, |view, _| view.selection_text())
+                        && let Some(text) = omni_core::speech::speech_text(Some(&selected), "")
+                    {
+                        crate::speech::start_speaking(current, &text);
+                        return;
+                    }
+                    // No active selection: fall back to the active page via
+                    // PDFKit extraction deferred on the main thread.
+                    let path = path.clone();
+                    let page = *page;
+                    cx.spawn_in(w, async move |weak, cx| {
+                        let text = crate::speech::pdf_page_text(&path, page).unwrap_or_default();
+                        let _ = weak.update(cx, |this, _cx| {
+                            if this.state.tab(current).is_some() {
+                                crate::speech::start_speaking(current, &text);
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                let kind = state.kind();
+                if !omni_core::speech::speech_applies(false, Some(kind)) {
+                    return;
+                }
+                let text = match self.views.get(&current) {
+                    Some(crate::tab_view::TabView::Doc(view)) => {
+                        view.update(cx, |view, cx| view.speech_text(w, cx))
+                    }
+                    Some(crate::tab_view::TabView::Markdown(view)) => view.read(cx).speech_text(),
+                    Some(crate::tab_view::TabView::Epub(view)) => view.read(cx).speech_text(),
+                    _ => None,
+                };
+                let Some(text) = text else { return };
+                let Some(text) = omni_core::speech::speech_text(None, &text) else {
+                    return;
+                };
+                crate::speech::start_speaking(current, &text);
+            }
+            _ => {}
+        }
+    }
+
+    /// Share… (#464): hand the resolved file targets to the system
+    /// `NSSharingServicePicker`. The `FileTarget` scope (every resolved
+    /// target an existing regular file) already keeps the row off pathless
+    /// unsaved tabs and folder selections; dispatch re-resolves exactly
+    /// like Show in Finder, and the picker presents deferred with no GPUI
+    /// App borrow held. No network call of our own — the system picker
+    /// owns the sharing.
+    pub(super) fn share(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.resolve_file_targets(w, cx);
+        if !crate::file_target::file_target_applies(&targets) {
+            return;
+        }
+        let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
+        crate::share::share_files(files, w, cx);
+    }
+
+    /// Import from Scanner / iPhone or iPad (#461): each delivered page or
+    /// photo opens in its own saveable tab; missing hardware raises a pill.
+    pub(super) fn import_from_device(
+        &mut self,
+        source: omni_core::device_import::DeviceSource,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::device_import::{DeviceOutcome, DeviceSource};
+        if source == DeviceSource::Scanner {
+            self.report_toast("Looking for scanners…", cx);
+        }
+        let outcome = crate::device_import::request(source, true, w, cx);
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(outcome) = outcome.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, w, cx| match outcome.into_files() {
+                DeviceOutcome::Files(files) => {
+                    this.import_device_files(files.clone(), w, cx);
+                    // The tabs hold their own staged copies.
+                    for file in files {
+                        let _ = std::fs::remove_file(file);
+                    }
+                }
+                DeviceOutcome::Unavailable(notice) => this.report_toast(notice, cx),
+                DeviceOutcome::Failed(reason) => {
+                    this.report_toast(format!("Import failed: {reason}"), cx)
+                }
+                DeviceOutcome::Cancelled | DeviceOutcome::Data { .. } => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Ingest delivered scanner / camera files: each importable file stages
+    /// and opens as its own saveable tab; a file that refuses (unknown
+    /// suffix, junk bytes) raises a pill and the rest still import.
+    pub(super) fn import_device_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            match omni_core::device_import::import_file(&path) {
+                Ok(staged) => self.open_staged_import(staged, w, cx),
+                Err(error) => {
+                    self.report_toast(format!("Cannot import {}: {error}", path.display()), cx)
+                }
+            }
+        }
+    }
+
+    /// Save As for an unsaved clipboard import (#460): the panel picks the
+    /// destination (no path exists to save over), the edited document is
+    /// written there, and only then is the tab promoted in place to a normal
+    /// file-backed viewer tab and the staged file removed. Any failure on
+    /// the way leaves the import as it was. A close-prompt Save passes
+    /// `close`, so the tab closes after a successful promotion.
+    pub(super) fn save_import_as(
+        &mut self,
+        tab: Id,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.state.tab(tab) else {
+            return;
+        };
+        let Resource::Media { path, state } = entry.resource.clone() else {
+            return;
+        };
+        let directory = home();
+        let suggested = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let answer = cx.prompt_for_new_path(&directory, suggested.as_deref());
+        cx.spawn_in(w, async move |weak, cx| {
+            let Ok(Ok(Some(destination))) = answer.await else {
+                return;
+            };
+            // Fold recorded edits into the staged file first, through the
+            // viewer's own atomic, conflict-checked save. A refusal (pending
+            // redactions, a format that can't hold the edit) leaves the
+            // import open and unsaved.
+            let Ok(edits) = weak.update(cx, |this, cx| {
+                this.views.get(&tab).and_then(|view| view.save_edits(cx))
+            }) else {
+                return;
+            };
+            if let Some(edits) = edits
+                && let Err(reason) = edits.await
+            {
+                let _ = weak.update(cx, |this, cx| this.report_toast(reason, cx));
+                return;
+            }
+            let (from, to) = (path.clone(), destination.clone());
+            let published = cx
+                .background_executor()
+                .spawn(async move { omni_core::clipboard_import::publish_staged(&from, &to) })
+                .await;
+            let _ = weak.update_in(cx, |this, w, cx| match published {
+                Ok(()) => this.promote_import(tab, &path, destination, state, close, w, cx),
+                Err(error) => this.report_toast(
+                    format!("Cannot save {}: {error}", destination.display()),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// The Save As promotion itself, once the edited document is safely at
+    /// `destination`: re-point the tab and its live view (watch and decode)
+    /// at it, then delete the staged file.
+    fn promote_import(
+        &mut self,
+        tab: Id,
+        staged: &Path,
+        destination: PathBuf,
+        state: MediaState,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.tab(tab).is_none() || self.path(tab).is_none_or(|path| path != staged) {
+            return;
+        }
+        // Re-pointing reloads the view, which would drop an edit made while
+        // the file was being written.
+        if self.views.get(&tab).is_some_and(|view| view.is_dirty(cx)) {
+            self.report_toast("Edited while saving · save again to include the change", cx);
+            return;
+        }
+        // A user-initiated save to a new path records, like an editor's
+        // Save As (canonicalized so the entry matches walked paths).
+        self.state.record_recent(
+            &destination
+                .canonicalize()
+                .unwrap_or_else(|_| destination.clone()),
+        );
+        let mut resource = Resource::Media {
+            path: destination.clone(),
+            state,
+        };
+        if let Some(view) = self.views.get(&tab) {
+            view.set_path(destination, w, cx);
+            resource = view.live_resource(cx).unwrap_or(resource);
+        }
+        self.state.set_tab_resource(tab, resource);
+        self.persist(cx);
+        self.release_staged(staged);
+        if close {
+            self.finish_close(tab, w, cx);
+        } else {
+            self.changed(cx);
+        }
     }
 
     /// Build the closed-stack entry for a tab about to be removed by a
@@ -2346,18 +2837,104 @@ impl Workspace {
         }
     }
 
+    /// Request application quit (#620). When any background job is queued or
+    /// running, prompt before cancelling active tokens and waiting briefly for
+    /// staging cleanup. Coordinates cleanly with unsaved editor/viewer state.
+    pub(crate) fn request_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let active_count = self.jobs.read(cx).active_count();
+        if active_count == 0 {
+            cx.quit();
+            return;
+        }
+        if self.jobs.read(cx).quit_pending {
+            return;
+        }
+        self.jobs.update(cx, |jobs, _| jobs.quit_pending = true);
+        // Every window's tabs are at stake, not just the requesting one's.
+        // `self` is leased, so its own handle is skipped by the loop.
+        let (mut recovered, mut discarded) = self.unsaved_at_quit(cx);
+        let current = w.window_handle().window_id();
+        for handle in cx.windows() {
+            if handle.window_id() == current {
+                continue;
+            }
+            let _ = handle.update(cx, |_, w, cx| {
+                if let Ok(view) = gpui_component::Root::read(w, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                {
+                    let other = view.read(cx).unsaved_at_quit(cx);
+                    recovered |= other.0;
+                    discarded |= other.1;
+                }
+            });
+        }
+        let (title, detail) = omni_core::jobs::quit_prompt_copy(active_count, recovered, discarded);
+        let response = w.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &["Wait", "Cancel Jobs & Quit"],
+            cx,
+        );
+        // App-scoped: closing the requesting window must not abandon the quit
+        // after jobs were cancelled. Each window persists in `on_app_quit`.
+        let jobs = self.jobs.clone();
+        let app: &mut App = cx;
+        app.spawn(async move |cx| {
+            if !matches!(response.await, Ok(1)) {
+                let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
+                return;
+            }
+            let _ = jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
+            const POLL_MS: u64 = 25;
+            const MAX_WAIT_MS: u64 = 1_500;
+            let mut waited = 0u64;
+            while waited < MAX_WAIT_MS && jobs.read_with(cx, |j, _| j.has_active()).unwrap_or(false)
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(POLL_MS))
+                    .await;
+                waited += POLL_MS;
+            }
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// What quitting does to this window's unsaved tabs: `.0` some come back
+    /// at next launch (text, imports), `.1` some edits are lost.
+    fn unsaved_at_quit(&self, cx: &App) -> (bool, bool) {
+        let mut recovered = false;
+        let mut discarded = false;
+        for (&id, tab) in self.state.tabs() {
+            if matches!(tab.resource, Resource::Editor(_)) {
+                recovered |= self.dirty(id, cx);
+            } else {
+                recovered |= self.is_import(id);
+                discarded |= self.views.get(&id).is_some_and(|v| v.is_dirty(cx));
+            }
+        }
+        (recovered, discarded)
+    }
+
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // #464: speech halts when its window closes, whatever the close
+        // path takes from here (prompt, immediate removal, quit).
+        crate::speech::stop_speaking();
         self.persist(cx);
         let busy = self.views.values().any(|v| v.is_busy(cx));
         let dirty_viewer = self.state.tabs().keys().any(|&i| {
-            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_)) && self.dirty(i, cx)
+            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_))
+                && self.views.get(&i).is_some_and(|v| v.is_dirty(cx))
         });
         let dirty = self.state.tabs().keys().any(|&i| self.dirty(i, cx));
         if dirty || busy {
             let detail = if dirty_viewer {
-                "Unsaved text will be recovered at next launch. Unsaved DOCX, spreadsheet, audio, or PDF edits will be discarded. Running terminals will stop."
+                "Unsaved text and imports will be recovered at next launch. Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded. Running terminals will stop."
             } else {
-                "Unsaved text will be recovered at next launch. Running terminals will stop."
+                "Unsaved text and imports will be recovered at next launch. Running terminals will stop."
             };
             let response = w.prompt(
                 PromptLevel::Warning,
@@ -2434,8 +3011,10 @@ mod closed_entry_tests {
         let media = Resource::Media {
             path: PathBuf::from("/tmp/pic.png"),
             state: MediaState::Image {
+                page: 0,
                 zoom: ZoomState::default(),
                 view: Default::default(),
+                frame: None,
             },
         };
         let entry = Workspace::build_closed_entry(&media, None, None, true);
@@ -2444,8 +3023,10 @@ mod closed_entry_tests {
             ClosedTabDescriptor::Media {
                 path: PathBuf::from("/tmp/pic.png"),
                 state: MediaState::Image {
+                    page: 0,
                     zoom: ZoomState::default(),
                     view: Default::default(),
+                    frame: None,
                 }
             }
         );

@@ -409,7 +409,7 @@ impl Operation {
                 let b = CString::new(to.as_os_str().as_bytes())?;
                 // Both paths remain NUL-terminated for the call. Never replace an existing item.
                 if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
+                    return Err(move_error(std::io::Error::last_os_error()));
                 }
                 Move(to.clone(), from.clone())
             }
@@ -443,9 +443,48 @@ impl Operation {
     }
 }
 
+/// A move is one no-clobber rename, which can't cross volumes; say so
+/// instead of the raw errno. The source is left untouched.
+fn move_error(error: std::io::Error) -> anyhow::Error {
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        anyhow::anyhow!("Can't move to another volume. Hold ⌥ while dragging to copy instead.")
+    } else {
+        error.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_volume_moves_explain_themselves() {
+        let message = move_error(std::io::Error::from_raw_os_error(libc::EXDEV)).to_string();
+        assert!(message.contains("another volume") && message.contains("copy"));
+    }
+
+    /// Needs two volumes: set `OMNI_TEST_VOLUME` to a mounted scratch volume.
+    #[test]
+    #[ignore = "needs a mounted scratch volume"]
+    fn moving_onto_another_volume_loses_nothing() -> Result<()> {
+        let volume = PathBuf::from(std::env::var("OMNI_TEST_VOLUME")?);
+        let dir = std::env::temp_dir().join(format!("omni-exdev-{}", std::process::id()));
+        fs::create_dir_all(dir.join("folder"))?;
+        fs::write(dir.join("folder/inside.txt"), "keep")?;
+        fs::write(dir.join("file.txt"), "keep")?;
+        for name in ["file.txt", "folder"] {
+            let (from, to) = (dir.join(name), volume.join(name));
+            let Err(error) = Operation::Move(from.clone(), to.clone()).run() else {
+                anyhow::bail!("{name} moved across volumes");
+            };
+            println!("{error}");
+            assert!(from.exists() && !to.exists(), "source intact, nothing left");
+            Operation::Copy(from.clone(), to.clone()).run()?;
+            assert!(from.exists() && to.exists(), "⌥ copy works");
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn copy_name_numbering_is_pure_and_copy_style() {
         use std::ffi::OsStr;

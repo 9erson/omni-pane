@@ -19,7 +19,7 @@ Press <kbd>⌘K</kbd> to find any command, or <kbd>⌘/</kbd> for the live Keybo
   - **Python** — heuristic auto-indent, local identifier completions and a **Run Python Script** command that launches a fresh terminal tab using the nearest `.venv`/`venv` (or `python3`).
   - **Text transforms and search** — line sorting/deduplication/trimming, Base64, URL encoding/decoding, timestamp conversion, and background Find & Replace Across Roots (<kbd>⇧⌘F</kbd>).
 - **Media, document and data viewers** — local, read-only by default, with trackpad pinch-to-zoom and smart magnify on macOS:
-  - **Images & SVG** — zoom/pan viewer with animated GIF/WebP, EXIF orientation, in-process ImageIO decoding for HEIC/HEIF/AVIF, Camera RAW, JPEG XL, JPEG 2000, EXR/HDR and legacy/design formats (unsupported formats render an honest error card), safe static SVG rasterization with a live **Toggle SVG Source** split, and offline convert/resize/compress transforms.
+  - **Images & SVG** — zoom/pan viewer with animated GIF/WebP/APNG/HEIF with a frame strip and frame export, EXIF orientation, in-process ImageIO decoding for HEIC/HEIF/AVIF, Camera RAW, JPEG XL, JPEG 2000, EXR/HDR and legacy/design formats (unsupported formats render an honest error card), safe static SVG rasterization with a live **Toggle SVG Source** split, and offline convert/resize/compress transforms.
   - **PDF** — Continuous, Single Page, Two Pages and Contact Sheet layouts, dark appearance inversion, logical page labels, personal bookmarks, clickable hyperlinks with jump history, text search/selection, metrics inspector, and no-clobber exports (PDF copy with macOS Quartz Filters, PNG/JPEG, TXT, Markdown and local Vision OCR).
   - **Word, ODT & EPUB** — reflowed DOCX and ODT Preview/Edit with save-honesty guards (plus DOCX review/export tools); dedicated EPUB reader with chapter picker, selectable text, focused reading mode, per-book font/appearance/position persistence, and PDF/Text/Markdown exports.
   - **Spreadsheets & delimited data** — virtualized grid for XLSX/XLSM/XLS, CSV and TSV with sheet tabs, range selection and TSV copy.
@@ -71,7 +71,9 @@ Quit with <kbd>⌘Q</kbd> to restore the workspace on relaunch; closing a clean 
 
 ### macOS app bundle
 
-For a Finder bundle, install librsvg for `rsvg-convert`; the script also uses the macOS tools `iconutil`, `plutil` and `codesign`.
+For a Finder bundle, install librsvg for `rsvg-convert` and CMake to build the Verovio score engraver; the script also uses the macOS tools `iconutil`, `plutil` and `codesign`.
+
+The first debug or release build fetches PDFium and compiles the pinned Verovio source, which takes several minutes; later builds reuse `target/pdfium` and `target/verovio`. Run `scripts/fetch-verovio.sh` alone to let the score engine tests run instead of skipping.
 
 ```sh
 scripts/package-macos.sh check   # validates the plist and round-trips the icon, no compile

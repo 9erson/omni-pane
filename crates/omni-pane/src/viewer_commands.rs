@@ -21,39 +21,137 @@ pub(crate) enum ImageViewCommand {
     /// Put the shown image's pixels on the clipboard as PNG.
     CopyImage,
     /// Animated GIF/WebP transport. Stepping pauses first.
-    PauseAnimation,
-    PlayAnimation,
+    TogglePlayback,
     NextFrame,
     PreviousFrame,
+    NextPage,
+    PreviousPage,
+    ToggleTiffThumbnails,
+    ToggleFrameStrip,
+    ExportCurrentFrame,
+    ExportAllFrames,
+    /// Re-encode an animated GIF as WebP or the reverse (#639).
+    ConvertAnimation,
+    /// Pause on this zero-based animation frame. No palette row; the frame
+    /// strip dispatches it.
+    SelectFrame(usize),
+    ExportCurrentPage,
+    ExportAllPages,
     /// Turn or mirror the displayed image; the file is never touched.
+    /// Each records an undoable edit in the tab's image edit session (#447)
+    /// on top of the plain view turn it has always been.
     RotateViewCw,
     RotateViewCcw,
+    RotateView180,
     FlipViewHorizontal,
     FlipViewVertical,
     /// Save a copy to a destination and format chosen in the save panel.
     Export,
-    /// Advance through the folder on a timer until navigation or Esc.
-    StartSlideshow,
-    StopSlideshow,
-    CycleSlideshowInterval,
+    /// Toggle the floating loupe magnifier (#462): a cursor-following lens
+    /// that samples real pixels without changing the tab's zoom.
+    ToggleLoupe,
     /// Enter in-canvas crop mode on a croppable source.
     Crop,
-    /// Write the drawn rectangle (upright image pixels) to a sibling.
-    /// Dispatched by the crop overlay; no palette row.
+    /// Cycle the crop rectangle's aspect constraint between freeform and the
+    /// original ratio (#448). Only offered while crop mode is open.
+    CycleCropAspect,
+    /// Arm a canvas selection tool (#449). While armed, canvas drags draw a
+    /// selection instead of panning; the committed selection is transient
+    /// viewer state — only the destructive verbs that consume it (Cut,
+    /// Delete) record edit-session steps.
+    SelectRectangle,
+    SelectEllipse,
+    SelectLasso,
+    /// A lasso whose outline snaps to the image's edges on release (#449).
+    SelectSmartLasso,
+    /// Click-based contiguous color-similarity selection (#449): the click
+    /// seeds a bounded-tolerance flood over the shown pixels.
+    SelectInstantAlpha,
+    /// Invert the active selection. Transient selection state; never an
+    /// edit op.
+    InvertSelection,
+    /// Put the selected pixels on the clipboard as PNG and in the tab's
+    /// session clipboard. No pixels change.
+    CopySelection,
+    /// Copy the selected pixels, then clear them to transparency as one
+    /// undoable edit.
+    CutSelection,
+    /// Clear the selected pixels to transparency as one undoable edit.
+    DeleteSelection,
+    /// Commit the selection's bounding box as one undoable crop through
+    /// the #448 `commit_crop` seam.
+    CropToSelection,
+    /// Zoom so the selection fills the viewport.
+    ZoomToSelection,
+    /// Clear the active selection, or disarm the armed tool when none.
+    /// Bound to Escape while the canvas owns focus.
+    DeselectSelection,
+    /// Cut out the subject with local Vision foreground segmentation as one
+    /// undoable transparency edit (#452). Runs in the shell.
+    RemoveBackground,
+    /// Recognize the shown image's text locally and overlay it for drag
+    /// selection; again closes the overlay (#452). Runs in the shell.
+    ToggleLiveText,
+    /// Select every recognized line.
+    SelectAllText,
+    /// Copy the selected recognized text.
+    CopyText,
+    /// Commit the drawn rectangle (displayed image pixels) as one undoable
+    /// crop edit (#448). Dispatched by the crop overlay; no palette row.
     ApplyCrop {
         x: u32,
         y: u32,
         width: u32,
         height: u32,
     },
-    /// Open the Resize… dialog on a resizable source.
+    /// Open the Adjust Size sheet on a resizable source (#448).
     OpenResize,
-    /// Write a sibling at exactly these dimensions. Dispatched by the resize
-    /// dialog; no palette row.
+    /// Open the Adjust Color panel (#450): live sliders over a non-destructive
+    /// preview with a live histogram, committing as one undoable edit op.
+    OpenAdjustColor,
+    /// Balance the open panel's Levels endpoints from the live histogram's
+    /// tails (#450). Offered only while the panel is open.
+    AutoLevels,
+    /// Restore the open panel's sliders to their neutral defaults (#450).
+    /// Offered only while the panel is open.
+    ResetAdjustColor,
+    /// Commit the panel's draft as one undoable Adjust Color edit (#450).
+    /// Dispatched by the panel's Apply button; no palette row.
+    CommitAdjustColor(omni_core::image_adjust::ColorAdjustments),
+    /// Commit one undoable size edit: resampled pixel dimensions, or (with
+    /// `resample` off) a resolution-only change to `dpi`. Dispatched by the
+    /// sheet; no palette row.
     ResizeTo {
         width: u32,
         height: u32,
-        quality: u8,
+        resample: bool,
+        dpi: u32,
+    },
+    /// Image to PDF: the save panel for one image, the Export sheet when
+    /// there are frames or pages to choose between (#453).
+    ExportAsPdf,
+    /// The Export sheet's commit: ask where, then encode as chosen.
+    ExportWith(omni_core::image_export::ExportSettings),
+    /// Open the ColorSync profile picker (#451) in Assign mode: choosing a
+    /// local profile records one undoable tag the next save embeds.
+    AssignProfile,
+    /// Open the profile picker (#451) in Convert mode: choosing a local
+    /// profile color-matches the pixels into it as one undoable op.
+    ConvertProfile,
+    /// Open the profile picker (#451) in Soft Proof mode: choosing a local
+    /// output profile turns on the proof preview over the canvas.
+    SoftProofProfile,
+    /// Flip the Soft Proof preview on or off (#451). Offered only while a
+    /// proof profile is chosen; the file is never touched.
+    ToggleSoftProof,
+    /// Commit the picker's chosen local profile (#451) in its mode: an
+    /// undoable Assign tag, an undoable Convert color-match, or the Soft
+    /// Proof preview source. The index names the picker's profile list, so
+    /// the verb stays `Copy` — the bytes resolve at dispatch. No palette
+    /// row.
+    CommitProfile {
+        mode: ProfileMode,
+        index: usize,
     },
     /// One-click convert presets. Each is refused (clear pill, nothing
     /// written) when the source exceeds the 50-megapixel input cap, and a
@@ -79,21 +177,208 @@ pub(crate) enum ImageViewCommand {
     Compress,
     /// Toggle XML source + live safe preview split for SVG tabs.
     ToggleSvgSource,
+    /// Toggle the compact contextual Edit toolbar (#447); an edit recorded
+    /// while it is hidden reveals it too.
+    ToggleEdit,
+    /// Undo one recorded image edit (⌘Z while the canvas owns focus).
+    Undo,
+    /// Redo one undone image edit (⌘⇧Z).
+    Redo,
+    /// Cycle the transparency backdrop: checkerboard → light → dark (#447
+    /// story 13). Offered on images with an alpha channel.
+    CycleImageBackground,
+    /// Explicit ⌘S-style save (#447): write the oriented pixels back to the
+    /// file atomically, conflict-checked against the on-disk stamp.
+    /// Decode-only and animated sources are refused with a pointer to Save
+    /// Copy. Routed to `Workspace::save`'s TabEdits path.
+    SaveEdits,
+    /// Write the oriented pixels to a never-overwriting `-edited` sibling
+    /// in the source's own format; the original and the dirty state stay.
+    SaveCopy,
+    /// Discard every unsaved image edit (confirmed) and reload from disk.
+    RevertToSaved,
+    /// Open Maps at the photo's GPS position (#463); explicit only.
+    ShowLocationInMaps,
+    /// Remove GPS and place names, to a copy or (confirmed) the original.
+    RemoveLocationInfo,
     /// Switch the image tab to the embedded representation at this position
     /// in the viewer's representation list (#434): an ICNS/ICO pixel size or
     /// a HEIC/AVIF auxiliary member (depth, mattes, gain maps). Out-of-range
     /// positions clamp onto the list; the primary photo frame is position 0.
     /// No palette row — the representation rail's buttons dispatch it.
     SelectRepresentation(usize),
+    /// Show or hide one DXF layer (#646).
+    ToggleDrawingLayer(usize),
+    // Image markup (#454). Tools arm canvas drawing (drag to place), the
+    // item verbs act on the selected item, and all placement edits ride
+    // the shared image edit session as undoable ops — the same markup
+    // primitive model and signature library the PDF viewer uses.
+    /// Arm the markup selection tool: press selects the item under the
+    /// cursor; drags move it, handle drags resize it.
+    MarkupSelect,
+    /// Toggle the rectangle markup tool (drag draws one).
+    MarkupRectangle,
+    /// Toggle the oval markup tool.
+    MarkupOval,
+    /// Toggle the straight-line markup tool.
+    MarkupLine,
+    /// Toggle the arrow markup tool.
+    MarkupArrow,
+    /// Toggle the freehand sketch tool (the shared ink primitive).
+    MarkupInk,
+    /// Toggle the polygon tool (a drag lays its vertices; release closes).
+    MarkupPolygon,
+    /// Toggle the star tool (a five-pointed star in the dragged box).
+    MarkupStar,
+    /// Toggle the speech-bubble tool.
+    MarkupBubble,
+    /// Toggle the free-text callout tool: drag a box, then type.
+    MarkupText,
+    /// Toggle the loupe magnifier tool.
+    MarkupLoupe,
+    /// Deactivate the markup tool and clear any draft or selection.
+    /// Bound to Escape while the canvas owns focus.
+    CancelMarkupTool,
+    /// Delete the selected markup item as one undoable edit.
+    DeleteMarkupSelection,
+    /// Cycle the selected markup item (or the next placement's color) to
+    /// the next local palette color.
+    CycleMarkupColor,
+    /// Give the selected item the next fill, line width or text size, as
+    /// the PDF shape verbs do (#454).
+    CycleMarkupFill,
+    CycleMarkupWidth,
+    CycleMarkupTextSize,
+    /// Reopen the selected callout's text editor.
+    EditMarkupText,
+    /// Open the shared signature library picker (#454): the encrypted
+    /// store the PDF viewer writes, listed for placement on this image.
+    AddSignature,
+    /// Place saved signature `index` from the shared library at the
+    /// center of the image, as one undoable markup op. No palette row —
+    /// the picker's rows dispatch it.
+    PlaceSignature(usize),
 }
 
 impl ImageViewCommand {
+    // These operations reopen the source as a single raster (page zero).
+    pub(crate) fn requires_single_raster(&self) -> bool {
+        self.preset().is_some()
+            || matches!(
+                self,
+                Self::Crop
+                    | Self::CycleCropAspect
+                    | Self::SelectRectangle
+                    | Self::SelectEllipse
+                    | Self::SelectLasso
+                    | Self::SelectSmartLasso
+            | Self::SelectSmartLasso
+                    | Self::SelectSmartLasso
+                    | Self::SelectInstantAlpha
+                    | Self::InvertSelection
+                    | Self::CopySelection
+                    | Self::CutSelection
+                    | Self::DeleteSelection
+                    | Self::CropToSelection
+                    | Self::ZoomToSelection
+                    | Self::DeselectSelection
+                    | Self::RemoveBackground
+                    | Self::ToggleLiveText
+                    | Self::SelectAllText
+                    | Self::CopyText
+                    | Self::OpenResize
+                    | Self::OpenAdjustColor
+                    | Self::AutoLevels
+                    | Self::ResetAdjustColor
+                    | Self::CommitAdjustColor(_)
+                    | Self::ApplyCrop { .. }
+                    | Self::ResizeTo { .. }
+                    | Self::AssignProfile
+                    | Self::ConvertProfile
+                    | Self::SoftProofProfile
+                    | Self::ToggleSoftProof
+                    | Self::CommitProfile { .. }
+                    // Markup (#454): placement edits land on the shown
+                    // raster, same as the selection tools.
+                    | Self::MarkupSelect
+                    | Self::MarkupRectangle
+                    | Self::MarkupOval
+                    | Self::MarkupLine
+                    | Self::MarkupArrow
+                    | Self::MarkupInk
+                    | Self::MarkupPolygon
+                    | Self::MarkupStar
+                    | Self::MarkupBubble
+                    | Self::MarkupText
+                    | Self::MarkupLoupe
+                    | Self::CancelMarkupTool
+                    | Self::DeleteMarkupSelection
+                    | Self::CycleMarkupColor
+                    | Self::CycleMarkupFill
+                    | Self::CycleMarkupWidth
+                    | Self::CycleMarkupTextSize
+                    | Self::EditMarkupText
+                    | Self::AddSignature
+                    | Self::PlaceSignature(_) // Save Copy decodes upright pixels and writes one frame;
+                                              // a multi-page container would silently flatten.
+            )
+    }
+
+    pub(crate) fn is_animation_command(&self) -> bool {
+        matches!(
+            self,
+            Self::TogglePlayback
+                | Self::NextFrame
+                | Self::PreviousFrame
+                | Self::ToggleFrameStrip
+                | Self::ExportCurrentFrame
+                | Self::ExportAllFrames
+                | Self::ConvertAnimation
+                | Self::SelectFrame(_)
+        )
+    }
+
+    /// The verbs a read-only comic keeps (#635).
+    pub(crate) fn reads_comic(&self) -> bool {
+        self.is_tiff_command()
+            || matches!(
+                self,
+                Self::ZoomIn
+                    | Self::ZoomOut
+                    | Self::ZoomBy(_)
+                    | Self::ZoomFit
+                    | Self::ZoomActual
+                    | Self::PanUp
+                    | Self::PanDown
+                    | Self::PanLeft
+                    | Self::PanRight
+                    | Self::NextImage
+                    | Self::PreviousImage
+                    | Self::CopyImage
+                    | Self::SelectRepresentation(_)
+                    | Self::ExportAsPdf
+                    | Self::ToggleLoupe
+                    | Self::CycleImageBackground
+            )
+    }
+
+    pub(crate) fn is_tiff_command(&self) -> bool {
+        matches!(
+            self,
+            Self::NextPage
+                | Self::PreviousPage
+                | Self::ToggleTiffThumbnails
+                | Self::ExportCurrentPage
+                | Self::ExportAllPages
+        )
+    }
+
     /// The media transform preset this verb executes, or `None` for the
     /// plain view verbs (zoom, pan, SVG toggle). The one home of the
     /// command↔preset bijection: applicability, dispatch routing, the
     /// Inspector transforms list and execution all read it instead of
     /// re-listing the transform variants.
-    pub(crate) const fn preset(self) -> Option<omni_core::media_transforms::MediaPreset> {
+    pub(crate) const fn preset(&self) -> Option<omni_core::media_transforms::MediaPreset> {
         use omni_core::media_transforms::MediaPreset;
         match self {
             Self::ConvertToPng => Some(MediaPreset::ConvertToPng),
@@ -119,31 +404,110 @@ impl ImageViewCommand {
             | Self::NextImage
             | Self::PreviousImage
             | Self::CopyImage
-            | Self::PauseAnimation
-            | Self::PlayAnimation
+            | Self::TogglePlayback
+            | Self::ToggleFrameStrip
+            | Self::ExportCurrentFrame
+            | Self::ExportAllFrames
+            | Self::ConvertAnimation
+            | Self::SelectFrame(_)
             | Self::NextFrame
             | Self::PreviousFrame
+            | Self::NextPage
+            | Self::PreviousPage
+            | Self::ToggleTiffThumbnails
+            | Self::ExportCurrentPage
+            | Self::ExportAllPages
             | Self::RotateViewCw
             | Self::RotateViewCcw
+            | Self::RotateView180
             | Self::FlipViewHorizontal
             | Self::FlipViewVertical
             | Self::Export
-            | Self::StartSlideshow
-            | Self::StopSlideshow
-            | Self::CycleSlideshowInterval
+            | Self::ExportAsPdf
+            | Self::ExportWith(_)
+            | Self::ToggleLoupe
             | Self::Crop
+            | Self::CycleCropAspect
             | Self::ApplyCrop { .. }
+            | Self::SelectRectangle
+            | Self::SelectEllipse
+            | Self::SelectLasso
+            | Self::SelectSmartLasso
+            | Self::SelectInstantAlpha
+            | Self::InvertSelection
+            | Self::CopySelection
+            | Self::CutSelection
+            | Self::DeleteSelection
+            | Self::CropToSelection
+            | Self::ZoomToSelection
+            | Self::DeselectSelection
+            | Self::RemoveBackground
+            | Self::ToggleLiveText
+            | Self::SelectAllText
+            | Self::CopyText
             | Self::OpenResize
+            | Self::OpenAdjustColor
+            | Self::AutoLevels
+            | Self::ResetAdjustColor
+            | Self::CommitAdjustColor(_)
             | Self::ResizeTo { .. }
+            | Self::AssignProfile
+            | Self::ConvertProfile
+            | Self::SoftProofProfile
+            | Self::ToggleSoftProof
+            | Self::CommitProfile { .. }
             | Self::ToggleSvgSource
-            | Self::SelectRepresentation(_) => None,
+            | Self::ToggleEdit
+            | Self::Undo
+            | Self::Redo
+            | Self::CycleImageBackground
+            | Self::SaveEdits
+            | Self::SaveCopy
+            | Self::RevertToSaved
+            | Self::ShowLocationInMaps
+            | Self::RemoveLocationInfo
+            | Self::SelectRepresentation(_)
+            | Self::ToggleDrawingLayer(_)
+            | Self::MarkupSelect
+            | Self::MarkupRectangle
+            | Self::MarkupOval
+            | Self::MarkupLine
+            | Self::MarkupArrow
+            | Self::MarkupInk
+            | Self::MarkupPolygon
+            | Self::MarkupStar
+            | Self::MarkupBubble
+            | Self::MarkupText
+            | Self::MarkupLoupe
+            | Self::CancelMarkupTool
+            | Self::DeleteMarkupSelection
+            | Self::CycleMarkupColor
+            | Self::CycleMarkupFill
+            | Self::CycleMarkupWidth
+            | Self::CycleMarkupTextSize
+            | Self::EditMarkupText
+            | Self::AddSignature
+            | Self::PlaceSignature(_) => None,
         }
     }
+}
+
+/// What the ColorSync profile picker (#451) commits: the verb names the
+/// mode; the profile itself rides the picker's list by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum ProfileMode {
+    Assign,
+    Convert,
+    SoftProof,
 }
 
 /// PDF viewer verbs.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum PdfCommand {
+    /// Pick a second PDF and open the Compare tab (#599).
+    CompareWithPdf,
+    /// Open the step builder over this PDF (#605).
+    RunPipeline,
     ZoomIn,
     ZoomOut,
     ZoomBy(f64),
@@ -152,6 +516,10 @@ pub(crate) enum PdfCommand {
     /// viewport (width and height), re-fitting live on pane resize.
     ZoomFitPage,
     ZoomActual,
+    /// Toggle the floating loupe magnifier (#462) over the current page.
+    /// Dismissed by the same verb or by Escape (via CloseFind, which the
+    /// `!Input` context already binds).
+    ToggleLoupe,
     NextPage,
     PreviousPage,
     /// Go Back over the PDF's internal jump history (#436): the prior page
@@ -183,14 +551,53 @@ pub(crate) enum PdfCommand {
     ToggleDarkAppearance,
     /// Add or remove the personal bookmark (#437) on the current page.
     ToggleBookmark,
+    /// Name the personal bookmark on the current page.
+    RenameBookmark,
+    /// Switch page numbers between the document's logical labels and
+    /// physical positions.
+    ToggleLogicalPages,
     /// Cycle the PDF Metrics Inspector unit (#437):
     /// points → inches → centimeters → points.
     CycleMetricsUnit,
+    EditPermissions,
+    /// #590: direct password protection and removal.
+    ProtectPdf,
+    UnlockPdf,
+    AddWatermark,
+    EditPageLabels,
+    AddPageNumbers,
     ExportPdf,
     ExportRotated,
+    /// Split into several PDFs (#586).
+    SplitPdf,
+    /// Merge several PDFs (#592).
+    MergePdfs,
+    /// Resize pages to one paper size (#597).
+    NormalizePageSizes,
+    /// Tighten crop boxes to the ink (#597).
+    AutoCropMargins,
+    DuplicatePages,
+    ReversePages,
+    RotatePages180,
+    /// Collate with a second PDF's pages (#600).
+    InterleavePages,
+    /// The thumbnail selection into new PDFs (#600).
+    ExtractPages,
     MergePdf,
     ExportPng,
     ExportJpeg,
+    /// `Convert From PDF` (#581), each opening the conversion sheet.
+    ExportWebp,
+    ExportTiff,
+    ExtractEmbeddedImages,
+    /// The document body as Markdown (#593), not its annotation notes.
+    ExportMarkdown,
+    /// An archival PDF/A-2b copy (#596).
+    ExportPdfA,
+    /// The body as Word, and its tables as a workbook or CSV (#608).
+    ExportDocx,
+    ExportTablesXlsx,
+    ExportTablesCsv,
     ExportText,
     ExportNotes,
     RecognizeText,
@@ -224,12 +631,18 @@ pub(crate) enum PdfCommand {
     RotatePagesLeft,
     /// Rotate the selection (or the current page) 90° clockwise.
     RotatePagesRight,
+    Crop,
+    CropPage,
+    CropPages,
+    CancelCrop,
     /// Insert a blank page after the selection's primary page (or after the
     /// current page).
     InsertBlankPage,
     /// Pick another PDF file and insert its pages after the selection's
     /// primary page (or after the current page).
     InsertPagesFromFile,
+    /// Scan pages and insert them at the same place (#423).
+    InsertPagesFromScanner,
     /// Select every page in the Thumbnail rail. No-op while the rail is
     /// closed.
     SelectAllPages,
@@ -244,6 +657,139 @@ pub(crate) enum PdfCommand {
     /// sibling copy; the original file and the session's dirty state stay
     /// untouched.
     SaveCopy,
+    /// Highlight the drag text selection (#442) in the chosen color,
+    /// recording an undoable edit in the shared PDF edit session.
+    HighlightSelection,
+    /// Underline the drag text selection (#442).
+    UnderlineSelection,
+    /// Strikethrough the drag text selection (#442).
+    StrikeoutSelection,
+    /// Place a sticky note (#442) at the last canvas press point (or near
+    /// the top left of the current page), then open its inline editor.
+    AddStickyNote,
+    /// Begin inline editing of the note at `(page, annotation index)`
+    /// (#442) in the Highlights & Notes sidebar.
+    BeginNoteEdit(u32, u32),
+    /// Delete the annotation at `(page, annotation index)` (#442).
+    DeleteMarkup(u32, u32),
+    /// Move the annotation at `(page, annotation index)` (#442) to the
+    /// next color in the local palette.
+    RecolorMarkup(u32, u32),
+    /// Cycle the color newly created markup uses (#442).
+    CycleMarkupColor,
+    /// Cycle the Highlights & Notes sidebar filter (#442):
+    /// All → Notes → Highlights → All.
+    CycleMarkupFilter,
+    /// Serialize a flattened delivery copy (#442) — markup baked into page
+    /// content — into a never-overwrite sibling PDF.
+    SaveFlattenedCopy,
+    /// #585: document properties, a stripped sibling, and personal
+    /// bookmarks written into `/Outlines`.
+    EditMetadata,
+    StripMetadata,
+    ExportBookmarksToOutlines,
+    /// #582: the Compress PDF form of the conversion sheet.
+    CompressPdf,
+    /// #588: a repaired sibling copy of a damaged PDF.
+    RepairPdf,
+    // Canvas drawing tools (#443). Each verb toggles its tool; drawing
+    // happens by dragging directly on the page. The shape joins the shared
+    // PDF edit session as an undoable `AddShape` op.
+    /// Toggle the rectangle tool.
+    DrawRectangle,
+    /// Toggle the square tool (drag stays equal-sized).
+    DrawSquare,
+    /// Toggle the oval tool.
+    DrawOval,
+    /// Toggle the circle tool (drag stays equal-sized).
+    DrawCircle,
+    /// Toggle the straight-line tool.
+    DrawLine,
+    /// Toggle the arrow tool (shaft plus a two-stroke head).
+    DrawArrow,
+    /// Toggle the freehand ink tool (a bounded point list).
+    DrawInk,
+    /// Place polygon vertices; Enter or a double-click closes it.
+    DrawPolygon,
+    DrawStar,
+    DrawBubble,
+    DrawText,
+    DrawLoupe,
+    /// Read freehand sketches as lines, rectangles, ovals and polygons.
+    ToggleSmartShapes,
+    /// Restyle the selected shape.
+    CycleShapeFill,
+    CycleShapeWidth,
+    CycleShapeTextSize,
+    EditShapeText,
+    /// Delete the selected shape or signature.
+    DeleteMarkupSelection,
+    /// Deactivate the drawing tool and clear any draft or shape selection.
+    CancelDrawTool,
+    /// Toggle the redact tool (#445): dragging a rectangle on the page
+    /// marks a pending region for permanent redaction.
+    RedactRegion,
+    /// Mark the selected text for permanent redaction (#445), one region
+    /// per selected line.
+    RedactSelection,
+    /// #594: find patterns on every page and mark the reviewed hits.
+    SearchAndRedact,
+    /// #598: a cryptographic signature from a certificate.
+    SignWithCertificate,
+    /// Open the explicit redaction confirmation (#445), naming the
+    /// pending regions and pages and what a confirmed save destroys.
+    /// Nothing is scrubbed until one of its save buttons runs.
+    ApplyRedactions,
+    /// Save a never-overwrite sibling whose marked regions hold no
+    /// recoverable text (#445), via the same explicit confirmation. The
+    /// original file stays untouched.
+    SaveRedactedCopy,
+    /// Remove the pending redaction mark at `(page, index)` (#445).
+    DeleteRedaction(u32, usize),
+    /// Delete the canvas shape at `(page, index)` (#443).
+    DeleteShape(u32, usize),
+    /// Cycle the canvas shape at `(page, index)` to the next palette
+    /// color (#443).
+    RecolorShape(u32, usize),
+    /// Open the signature capture panel (#444): draw in the box or type a
+    /// name, save into the encrypted local library, and list, place or
+    /// delete saved signatures.
+    CaptureSignature,
+    /// Capture a signature from an iPhone or iPad photo (#444).
+    CaptureSignatureFromDevice,
+    /// Capture a signature with the Mac's camera (#444).
+    CaptureSignatureFromCamera,
+    /// Place saved signature `index` from the library at the center of the
+    /// page being viewed (#444), as an undoable markup object.
+    PlaceSavedSignature(usize),
+    /// Permanently delete saved signature `index` from the encrypted
+    /// library (#444). Already-placed copies on pages are unaffected.
+    DeleteSavedSignature(usize),
+    /// Delete the placed signature at `(page, index)` (#444).
+    DeleteSignature(u32, usize),
+    // --- Interactive form filling (#446) ---
+    /// Move the form-layer focus to the next field in document tab order
+    /// (Tab). Wraps; the first Tab focuses the first field.
+    NextFormField,
+    /// Move the form-layer focus to the previous field (Shift-Tab).
+    PreviousFormField,
+    /// Space / Enter on the focused form field: toggle a checkbox or
+    /// radio, or open a choice menu. A no-op without a focused field.
+    ToggleFocusedFormField,
+    /// Commit the open form-field editor (Enter inside the input).
+    CommitFormField,
+    /// Cancel the open form-field or overlay editor without writing
+    /// (Escape inside the input).
+    CancelFormField,
+    /// Arrow keys on a focused dropdown or list step its selection.
+    StepFormChoice(i32),
+    /// An editing key a focused form field keeps from the document.
+    IgnoreFormKey,
+    /// Detect Form Fields: scan the flat PDF for ruled blanks and place
+    /// editable text overlays over them (#446).
+    DetectFormFields,
+    /// Delete the flat-form overlay currently being edited (#446).
+    DeleteFormOverlay,
 }
 
 /// Spreadsheet viewer verbs. Move and extend carry their row/column deltas.
@@ -251,6 +797,8 @@ pub(crate) enum PdfCommand {
 /// not `Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum SheetCommand {
+    /// Open the in-viewer Export copy panel (#664); never closes it.
+    ExportCopy,
     CopySelection,
     MoveSelection(i32, i32),
     ExtendSelection(i32, i32),
@@ -274,6 +822,16 @@ pub(crate) enum SheetCommand {
     /// refocus the grid (#417). Bound to Escape while the cell-edit input
     /// is focused.
     CancelCellEdit,
+    /// Move the shared edit session into the formula-bar slot (#419). An
+    /// open session re-hosts with its draft and text undo intact; without
+    /// one, the bar opens a preserved session on the active cell seeded
+    /// with the raw value (formula text when present). Bound to ⌘E on the
+    /// sheet, with the same registry row driving palette and context menu.
+    FocusFormulaBar,
+    /// Move the shared edit session back into the cell overlay and refocus
+    /// the grid without committing or losing the draft (#419). No default
+    /// keybinding.
+    FocusGrid,
     /// Undo one cell edit, paste or structural change (⌘Z on the grid).
     Undo,
     /// Redo it (⌘⇧Z on the grid).
@@ -328,6 +886,15 @@ pub(crate) enum DocCommand {
     CycleHeading,
     /// Step the touched paragraphs through bulleted, numbered and no list.
     ToggleList,
+    /// Set the touched paragraphs to an explicit heading level: `0` is the
+    /// title, `1..=6` the heading levels (#405).
+    SetHeading(u8),
+    /// Revert the touched paragraphs to body text (#405).
+    ClearHeading,
+    /// Put the touched body paragraphs into an explicit list kind (#405).
+    SetListKind(omni_core::document_text::ListKind),
+    /// Take the touched paragraphs out of any list (#405).
+    ClearList,
     /// Open the find bar, seeded with the selection (#549).
     OpenFind,
     CloseFind,
@@ -361,6 +928,25 @@ impl DocCommand {
         matches!(self, Self::NextCell | Self::PreviousCell | Self::ClearCell)
     }
 
+    /// Inline formatting and paragraph-style verbs (#405): they only change
+    /// the draft, so a copy-only document renders them disabled like the
+    /// structural ones — only an exported copy can keep their effect.
+    pub(crate) const fn is_formatting(self) -> bool {
+        matches!(
+            self,
+            Self::Bold
+                | Self::Italic
+                | Self::Underline
+                | Self::Strikethrough
+                | Self::CycleHeading
+                | Self::ToggleList
+                | Self::SetHeading(_)
+                | Self::ClearHeading
+                | Self::SetListKind(_)
+                | Self::ClearList
+        )
+    }
+
     /// Verbs that act on the draft and only exist in Edit mode.
     pub(crate) const fn needs_edit_mode(self) -> bool {
         match self {
@@ -372,6 +958,10 @@ impl DocCommand {
             | Self::Strikethrough
             | Self::CycleHeading
             | Self::ToggleList
+            | Self::SetHeading(_)
+            | Self::ClearHeading
+            | Self::SetListKind(_)
+            | Self::ClearList
             | Self::OpenFind
             | Self::CloseFind
             | Self::FindNext
@@ -414,9 +1004,11 @@ pub(crate) enum AudioCommand {
     ExtractAac,
     RemuxM4a,
     ExportTags,
-    EditTags,
-    ExportTaggedFlac,
     ExportArtwork,
+    /// `ConvertSheet` with every encoding option, trimmed to the selection.
+    ConvertWithOptions,
+    /// Export each marker, cue or chapter span as a numbered track (#640).
+    SplitByMarkers,
     CopyDetails,
     NextTrack,
     NextChannel,
@@ -447,10 +1039,7 @@ pub(crate) enum AudioCommand {
     SelectAll,
 }
 
-/// Video viewer verbs (#407). The minimal interim set for the routing
-/// slice: the dispatch arm is an explicit no-op stub until native AVKit
-/// playback lands in the host ticket, and there are no palette rows yet
-/// (registry parity is the third ticket).
+/// AVKit transport commands. The palette uses `SeekTo(0)` for Seek to Start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum VideoCommand {
     PlayPause,
@@ -460,6 +1049,47 @@ pub(crate) enum VideoCommand {
     SeekForward,
     /// Absolute seek to a millisecond position from the start.
     SeekTo(u64),
+    /// Runtime-only In/Out markers at the playhead (#627).
+    SetTrimStart,
+    SetTrimEnd,
+    ClearTrim,
+    /// Open `ConvertSheet` for a trimmed copy, the audio track or one frame.
+    Trim,
+    ExtractAudio,
+    CaptureFrame,
+    /// `ConvertSheet` pre-selected to MP4, remuxing when possible (#638).
+    ConvertToMp4,
+    /// Animated GIF or WebP, subtitles and watermark sheets (#648).
+    ExportGif,
+    AddSubtitles,
+    Watermark,
+}
+
+impl VideoCommand {
+    /// Verbs only AVFoundation can serve (MP4, MOV and M4V).
+    pub(crate) const fn needs_native(self) -> bool {
+        matches!(
+            self,
+            Self::SetTrimStart | Self::SetTrimEnd | Self::ClearTrim | Self::CaptureFrame
+        )
+    }
+
+    /// Verbs that need a file AVFoundation can edit, unlike transport.
+    pub(crate) const fn edits_file(self) -> bool {
+        matches!(
+            self,
+            Self::SetTrimStart
+                | Self::SetTrimEnd
+                | Self::ClearTrim
+                | Self::Trim
+                | Self::ExtractAudio
+                | Self::CaptureFrame
+                | Self::ExportGif
+                | Self::AddSubtitles
+                | Self::Watermark
+                | Self::ConvertToMp4
+        )
+    }
 }
 
 /// EPUB viewer verbs (#475).
@@ -474,6 +1104,9 @@ pub(crate) enum EpubCommand {
     CopySelection,
     /// Export the whole book as a bounded PDF (#384) to a new path.
     ExportPdf,
+    /// Export the whole book through WebKit, keeping headings, styles,
+    /// Unicode and pictures (#635).
+    ExportRichPdf,
     /// Export as plain text (#398) to a new path.
     ExportText(EpubExportScope),
     /// Export as Markdown (#398) to a new path.
@@ -496,9 +1129,158 @@ pub(crate) enum EpubExportScope {
     Chapter,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum Model3dCommand {
+    View(omni_core::model3d::CameraPreset),
+    ToggleDoubleSided,
+    Shaded,
+    Wireframe,
+    /// The CPU rasterizer instead of SceneKit.
+    Software,
+    RealityKit,
+    /// OpenUSD's Storm, as shipped in macOS.
+    Storm,
+    /// This app's Metal path tracer.
+    RayTraced,
+    ZoomBy(f64),
+    /// #457: open or close the bounded text source view beside the live
+    /// render (UTF-8 text 3D formats only; gated per tab in
+    /// `command_applies` and per file at toggle time).
+    ToggleSourceSplit,
+    /// #457: export the current viewport render as a never-overwrite
+    /// sibling PNG. Runs in the shell against the view's latest frame.
+    ExportSnapshotPng,
+    /// #457: hand the asset to the system's spatial preview when the host
+    /// macOS environment reports Vision Pro availability (gated in
+    /// `command_applies`).
+    PreviewOnVisionPro,
+    /// #458: arm or disarm click-to-annotate. While armed, a click that
+    /// probes the surface pins an annotation at the hit.
+    ToggleAnnotationTool,
+    /// #458: toggle orbiting around the picked surface point instead of the
+    /// pivot. While armed, a surface click re-aims the orbit target.
+    ToggleOrbitTarget,
+    /// #458: delete the annotation currently selected in the side list.
+    DeleteSelectedAnnotation,
+    /// #458: write the session annotations to a never-overwrite JSON
+    /// sidecar beside the asset; reloads read it back.
+    SaveAnnotationsCopy,
+    /// #458: add a second local 3D file read-only into the viewport for
+    /// scale/alignment comparison. Shell-level (file prompt + background
+    /// load) in `Workspace::run`, like ExportSnapshotPng.
+    CompareWithFile,
+    /// #458: remove the comparison model from the viewport.
+    ClearComparison,
+}
+
+impl Model3dCommand {
+    /// The renderer this command switches to.
+    pub(crate) fn renderer(&self) -> Option<omni_core::model3d::Renderer> {
+        use omni_core::model3d::Renderer;
+        Some(match self {
+            Self::Shaded => Renderer::Automatic,
+            Self::Wireframe => Renderer::Wireframe,
+            Self::Software => Renderer::Software,
+            Self::RealityKit => Renderer::RealityKit,
+            Self::Storm => Renderer::Storm,
+            Self::RayTraced => Renderer::RayTraced,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum SlidesCommand {
+    NextSlide,
+    PreviousSlide,
+    /// Show or hide the speaker notes.
+    ToggleNotes,
+}
+
+/// Score viewer verbs (#668), named as the PDF viewer's where they match.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum ScoreCommand {
+    NextPage,
+    PreviousPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomBy(f64),
+    /// Fit Width.
+    ZoomFit,
+    ZoomFitPage,
+    ZoomActual,
+    /// Continuous, Single Page or Two Pages.
+    SetLayout(omni_core::pdf_reading::PdfLayoutMode),
+    /// Open the entry field for a page number, or for a measure number or
+    /// rehearsal mark.
+    GoToPage,
+    GoToMeasure,
+    CommitGoTo,
+    /// Close the entry field, else the problem list.
+    Dismiss,
+    /// Jump to a measure by its index in the score. No palette row; the
+    /// outline and the problem list dispatch it.
+    ShowMeasure(usize),
+    ToggleProblems,
+    Playback(PlaybackCommand),
+}
+
+/// Practice playback of a score (#669). What is "this measure" is where the
+/// playhead stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum PlaybackCommand {
+    PlayPause,
+    ReturnToStart,
+    Slower,
+    Faster,
+    OriginalTempo,
+    LoopStart,
+    LoopEnd,
+    ClearLoop,
+    /// Click one bar before playing.
+    ToggleCountIn,
+    /// By the part's index. No palette rows; the Inspector dispatches them.
+    ToggleMute(usize),
+    ToggleSolo(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum CompareCommand {
+    NextChange,
+    PreviousChange,
+    ToggleChanges,
+    ExportReport,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    Reload,
+    ShowTextDiff,
+    ShowOverlay,
+    ShowSideBySide,
+    ToggleDiffsOnly,
+    ToggleScrollLock,
+    OffsetEarlier,
+    OffsetLater,
+    NextPage,
+    PreviousPage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum FontCommand {
+    /// Page through the character set.
+    NextCharacters,
+    PreviousCharacters,
+    /// Step through the faces of a collection.
+    NextFace,
+    PreviousFace,
+    /// Back to the default preview sentence.
+    ResetPreview,
+}
+
 /// The wrapped viewer command: the payload names its owning viewer by type.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum ViewerCommand {
+    Model3d(Model3dCommand),
     Image(ImageViewCommand),
     Pdf(PdfCommand),
     Sheet(SheetCommand),
@@ -506,12 +1288,17 @@ pub(crate) enum ViewerCommand {
     Doc(DocCommand),
     Video(VideoCommand),
     Epub(EpubCommand),
+    Font(FontCommand),
+    Slides(SlidesCommand),
+    Score(ScoreCommand),
+    Compare(CompareCommand),
 }
 
 impl ViewerCommand {
     /// Typed owning viewer kind from `omni-core`.
     pub(crate) const fn kind(&self) -> omni_core::ViewerKind {
         match self {
+            Self::Model3d(_) => omni_core::ViewerKind::Model3d,
             Self::Image(_) => omni_core::ViewerKind::Image,
             Self::Pdf(_) => omni_core::ViewerKind::Pdf,
             Self::Sheet(_) => omni_core::ViewerKind::Sheet,
@@ -519,6 +1306,10 @@ impl ViewerCommand {
             Self::Doc(_) => omni_core::ViewerKind::Doc,
             Self::Video(_) => omni_core::ViewerKind::Video,
             Self::Epub(_) => omni_core::ViewerKind::Epub,
+            Self::Font(_) => omni_core::ViewerKind::Font,
+            Self::Slides(_) => omni_core::ViewerKind::Slides,
+            Self::Score(_) => omni_core::ViewerKind::Score,
+            Self::Compare(_) => omni_core::ViewerKind::Compare,
         }
     }
 
@@ -527,6 +1318,7 @@ impl ViewerCommand {
     pub(crate) const fn key_context(&self) -> &'static str {
         use crate::command_registry as keys;
         match self {
+            Self::Model3d(_) => keys::KEY_CTX_MODEL3D,
             Self::Image(_) => keys::KEY_CTX_IMAGE,
             Self::Pdf(_) => keys::KEY_CTX_PDF,
             Self::Sheet(_) => keys::KEY_CTX_SHEET,
@@ -535,13 +1327,17 @@ impl ViewerCommand {
             Self::Doc(_) => keys::KEY_CTX_DOC,
             Self::Video(_) => keys::KEY_CTX_VIDEO,
             Self::Epub(_) => keys::KEY_CTX_EPUB,
+            Self::Font(_) => keys::KEY_CTX_FONT,
+            Self::Slides(_) => keys::KEY_CTX_SLIDES,
+            Self::Score(_) => keys::KEY_CTX_SCORE,
+            Self::Compare(_) => keys::KEY_CTX_COMPARE,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ImageViewCommand;
+    use super::{ImageViewCommand, ProfileMode};
     use omni_core::media_transforms::MediaPreset;
 
     #[test]
@@ -579,22 +1375,47 @@ mod tests {
             ImageViewCommand::NextImage,
             ImageViewCommand::PreviousImage,
             ImageViewCommand::CopyImage,
-            ImageViewCommand::PauseAnimation,
-            ImageViewCommand::PlayAnimation,
+            ImageViewCommand::TogglePlayback,
+            ImageViewCommand::ToggleFrameStrip,
+            ImageViewCommand::ExportCurrentFrame,
+            ImageViewCommand::ExportAllFrames,
+            ImageViewCommand::ConvertAnimation,
+            ImageViewCommand::SelectFrame(1),
             ImageViewCommand::NextFrame,
             ImageViewCommand::PreviousFrame,
             ImageViewCommand::RotateViewCw,
             ImageViewCommand::RotateViewCcw,
+            ImageViewCommand::RotateView180,
             ImageViewCommand::FlipViewHorizontal,
             ImageViewCommand::FlipViewVertical,
+            ImageViewCommand::ToggleEdit,
+            ImageViewCommand::Undo,
+            ImageViewCommand::Redo,
+            ImageViewCommand::CycleImageBackground,
+            ImageViewCommand::SaveEdits,
+            ImageViewCommand::SaveCopy,
+            ImageViewCommand::RevertToSaved,
             ImageViewCommand::Export,
-            ImageViewCommand::StartSlideshow,
-            ImageViewCommand::StopSlideshow,
-            ImageViewCommand::CycleSlideshowInterval,
+            ImageViewCommand::ToggleLoupe,
             ImageViewCommand::Crop,
             ImageViewCommand::OpenResize,
+            ImageViewCommand::OpenAdjustColor,
+            ImageViewCommand::AutoLevels,
+            ImageViewCommand::ResetAdjustColor,
             ImageViewCommand::ToggleSvgSource,
             ImageViewCommand::SelectRepresentation(1),
+            ImageViewCommand::AssignProfile,
+            ImageViewCommand::ConvertProfile,
+            ImageViewCommand::SoftProofProfile,
+            ImageViewCommand::ToggleSoftProof,
+            ImageViewCommand::RemoveBackground,
+            ImageViewCommand::ToggleLiveText,
+            ImageViewCommand::SelectAllText,
+            ImageViewCommand::CopyText,
+            ImageViewCommand::CommitProfile {
+                mode: ProfileMode::Assign,
+                index: 0,
+            },
         ];
         for verb in verbs {
             assert_eq!(verb.preset(), None, "{verb:?}");

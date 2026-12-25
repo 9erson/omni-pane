@@ -1,6 +1,6 @@
 use gpui::{App, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, relative, rgb};
 use gpui_component::input::Input;
-use gpui_component::{ActiveTheme, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
+use gpui_component::{ActiveTheme, Sizable, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
 use omni_core::observability::LogLevel;
 use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 use std::rc::Rc;
@@ -643,6 +643,21 @@ use crate::Workspace;
 /// with the tests so the rendered wiring stays pinned without a UI pass.
 pub(crate) const SETTINGS_HIDDEN_FILES_ROW_ID: &str = "settings-hidden-files";
 
+/// The Settings PDF-annotation-author row's element id (#442), shared with
+/// the tests the same way.
+pub(crate) const SETTINGS_PDF_AUTHOR_ROW_ID: &str = "settings-pdf-author";
+
+/// The Settings Contacts-AutoFill row's element id (#446), shared with the
+/// tests the same way.
+pub(crate) const SETTINGS_PDF_AUTOFILL_ROW_ID: &str = "settings-pdf-autofill";
+
+pub(crate) fn pdf_autofill_row_label(enabled: bool) -> String {
+    format!(
+        "PDF form AutoFill from local Contacts: {}",
+        if enabled { "On" } else { "Off" }
+    )
+}
+
 pub(crate) fn hidden_files_row_label(show_hidden_files: bool) -> String {
     format!(
         "Show hidden files: {}",
@@ -656,7 +671,12 @@ pub(crate) fn render_overlay_settings(
     _w: &gpui::Window,
     cx: &mut gpui::Context<Workspace>,
 ) -> gpui::AnyElement {
-    let crate::commands::Overlay::Settings { search, bindings } = overlay else {
+    let crate::commands::Overlay::Settings {
+        search,
+        bindings,
+        pdf_author,
+    } = overlay
+    else {
         return div().into_any_element();
     };
     let settings = this.settings();
@@ -718,6 +738,137 @@ pub(crate) fn render_overlay_settings(
                     })),
             )
         })
+        .when("3d camera view".contains(&query), |el| {
+            use omni_core::model3d::CameraPreset::*;
+            let (label, next) = match settings.model3d.camera {
+                Default => ("Isometric", Front),
+                Front => ("Front", Back),
+                Back => ("Back", Left),
+                Left => ("Left", Right),
+                Right => ("Right", Top),
+                Top => ("Top", Bottom),
+                Bottom => ("Bottom", Default),
+            };
+            el.child(
+                div()
+                    .id("settings-3d-camera")
+                    .child(format!("3D starting view · {label}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.model3d.camera = next;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        .when(
+            "3d renderer scenekit realitykit openusd storm ray traced software shaded wireframe"
+                .contains(&query),
+            |el| {
+                use omni_core::model3d::Renderer;
+                let current = settings.model3d.renderer();
+                // The next renderer this Mac can run, in menu order.
+                let at = Renderer::ALL.iter().position(|r| *r == current);
+                let next = Renderer::ALL
+                    .into_iter()
+                    .cycle()
+                    .skip(at.unwrap_or(0) + 1)
+                    .find(|r| r.available())
+                    .unwrap_or_default();
+                el.child(
+                    div()
+                        .id("settings-3d-renderer")
+                        .child(format!("3D default renderer · {}", current.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.set_renderer(next);
+                            this.update_preferences(settings, cx);
+                        })),
+                )
+            },
+        )
+        .when("3d render double-sided".contains(&query), |el| {
+            let label = if settings.model3d.double_sided {
+                "On"
+            } else {
+                "Off"
+            };
+            el.child(
+                div()
+                    .id("settings-3d-sides")
+                    .child(format!("3D render double-sided by default · {label}"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.model3d.double_sided = !settings.model3d.double_sided;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        // Viewer Canvas Background (#462): the neutral tone behind images
+        // and PDF pages; System follows the theme.
+        .when("viewer canvas background".contains(&query), |el| {
+            let current = settings.canvas_background;
+            let next = current.cycle();
+            el.child(
+                div()
+                    .id("settings-canvas-background")
+                    .child(format!("Viewer canvas background · {}", current.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.canvas_background = next;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
+        // 100% Scale Definition (#462): what Actual Size means.
+        .when(
+            "100 scale definition actual size dpi printout".contains(&query),
+            |el| {
+                let current = settings.actual_size;
+                let next = current.cycle();
+                el.child(
+                    div()
+                        .id("settings-actual-size")
+                        .child(format!("100% scale definition · {}", current.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.actual_size = next;
+                            this.update_preferences(settings, cx);
+                        })),
+                )
+            },
+        )
+        // The default annotation author (#442): applied to newly created
+        // PDF highlights and sticky notes; empty means unattributed.
+        .when("author".contains(&query), |el| {
+            el.child(
+                div()
+                    .id(SETTINGS_PDF_AUTHOR_ROW_ID)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child("PDF annotation author")
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(pdf_author).small()),
+                    ),
+            )
+        })
+        // Opt-in local Contacts AutoFill (#446): off by default; turning it
+        // on still asks for per-session consent before Contacts is read.
+        .when("autofill contacts".contains(&query), |el| {
+            el.child(
+                div()
+                    .id(SETTINGS_PDF_AUTOFILL_ROW_ID)
+                    .child(pdf_autofill_row_label(settings.pdf_contacts_autofill))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.pdf_contacts_autofill = !settings.pdf_contacts_autofill;
+                        this.update_preferences(settings, cx);
+                    })),
+            )
+        })
         .when("font size".contains(&query), |el| {
             el.child(
                 div()
@@ -763,6 +914,8 @@ pub(crate) fn render_overlay_settings(
                     ),
             )
         })
+        .children(crate::engines::render_section(&query, cx))
+        .children(crate::presets_ui::render_section(this, &query, cx))
         .child("Shortcuts")
         .children(
             crate::command_registry::rebindable_shortcuts()

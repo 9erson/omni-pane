@@ -1,7 +1,9 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::ImageViewCommand;
+use omni_core::cad::Drawing;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use std::collections::BTreeSet;
 
 use crate::tab_view::InspectorPreview;
 
@@ -9,8 +11,8 @@ use crate::file_watch::Stamp;
 use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
-    AnyImageCache, App, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle, Focusable,
-    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
+    AnyImageCache, App, AppContext as _, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle,
+    Focusable, ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
     Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window,
     canvas, div, hash, image_cache, img, prelude::*, px,
@@ -21,12 +23,17 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
 };
-use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageFormat, ImageReader, Rgba, RgbaImage,
-    codecs::webp::WebPDecoder, imageops,
-};
+#[cfg(test)]
+use image::ImageFormat;
+use image::{DynamicImage, Frame, ImageReader, Rgba, RgbaImage, imageops};
 use omni_core::{
-    MediaState, Resource, ZoomState, image_metadata,
+    Id, MediaState, Resource, ZoomState,
+    image_edit::{
+        DEFAULT_IMAGE_DPI, ImageBackdrop, ImageEditOp, ImageEdits, SavePlan, png_file_is_animated,
+        save_plan,
+    },
+    image_export::{ExportFormat, ExportSettings},
+    image_metadata,
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
@@ -52,10 +59,18 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub(crate) mod adjust;
 mod crop;
+pub(crate) mod export;
+mod loupe;
+pub(crate) mod markup;
+mod metadata;
 mod orientation;
+pub(crate) mod profile;
+mod rail;
 mod resize;
-mod slideshow;
+mod selection;
+pub(crate) mod vision;
 
 const CHECKER_PX: f32 = 10.0;
 
@@ -221,8 +236,10 @@ impl ImageCacheProvider for TabImageCacheProvider {
 struct ExifMetadata {
     orientation: u8,
     rows: Vec<(String, String)>,
-    /// The full EXIF dump and the strippable-metadata readout.
+    /// The strippable-metadata readout.
     report: Vec<(String, String)>,
+    /// Structured groups, coordinates and keywords (#463).
+    insight: omni_core::metadata_groups::ImageInsight,
 }
 
 struct ProbeOutcome {
@@ -241,6 +258,10 @@ struct ProbeOutcome {
     /// Whether a static raster source carries alpha; animated containers
     /// answer through their own metadata.
     raster_alpha: bool,
+    /// The file's embedded ICC profile (#451): the parsed description name
+    /// and raw bytes, read on the probe thread for the PNG/JPEG containers
+    /// whose `image`-crate decode path needs the bytes extracted by hand.
+    embedded_profile: Option<(String, Vec<u8>)>,
     result: Result<ProbedImage, String>,
 }
 
@@ -261,11 +282,19 @@ enum ProbedImage {
     },
     /// Fully rasterized SVG: logical dimensions, planned raster target, and
     /// the rendered image produced off the main thread (#377).
+    /// Every playable frame of an animated source, within the byte budget.
+    Animation {
+        dimensions: (u32, u32),
+        frames: Arc<RenderImage>,
+        truncated: bool,
+    },
     Svg {
         dimensions: (u32, u32),
         target: (u32, u32),
         capped: bool,
         image: Arc<RenderImage>,
+        /// The parsed DXF behind a drawing tab (#646).
+        drawing: Option<(Arc<Drawing>, String)>,
     },
 }
 
@@ -316,31 +345,159 @@ pub(crate) fn rgba_to_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([rgba_to_bgra_frame(rgba, None)]))
 }
 
+/// Encode oriented pixels back into the source's own format, for the image
+/// edit session's in-place save (#447). JPEG flattens alpha onto white and
+/// re-encodes at the shared [`omni_core::media_transforms::COMPRESS_QUALITY`]
+/// quality; the other writable formats carry alpha through as-is. The
+/// decode-only formats never reach here — [`omni_core::image_edit::save_plan`]
+/// refuses them first.
+fn encode_image_bytes(
+    rgba: RgbaImage,
+    format: &str,
+) -> Result<Vec<u8>, crate::save_flow::SaveFailure> {
+    let failed =
+        |error: image::ImageError| crate::save_flow::SaveFailure::failed(error.to_string());
+    let quality = omni_core::media_transforms::COMPRESS_QUALITY;
+    let mut out = Cursor::new(Vec::new());
+    match format {
+        "JPEG" => {
+            let (width, height) = rgba.dimensions();
+            let mut flat = image::RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
+            imageops::overlay(&mut flat, &rgba, 0, 0);
+            let rgb = image::DynamicImage::ImageRgba8(flat).to_rgb8();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+            encoder
+                .encode_image(&image::DynamicImage::ImageRgb8(rgb))
+                .map_err(failed)?;
+        }
+        "PNG" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(failed)?,
+        "WebP" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::WebP)
+            .map_err(failed)?,
+        "BMP" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Bmp)
+            .map_err(failed)?,
+        "TIFF" => image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut out, image::ImageFormat::Tiff)
+            .map_err(failed)?,
+        other => {
+            return Err(crate::save_flow::SaveFailure::failed(format!(
+                "No in-place encoder for {other}"
+            )));
+        }
+    }
+    Ok(out.into_inner())
+}
+
+/// Rewrite encoded `bytes` so they carry `dpi` as their resolution, for the
+/// formats that can hold one (#448). Other formats pass through unchanged —
+/// the sheet refuses a resolution-only commit for them up front.
+fn inject_resolution(bytes: Vec<u8>, format: &str, dpi: u32) -> Result<Vec<u8>, String> {
+    let inject = |bytes: &[u8]| -> Option<Vec<u8>> {
+        match format {
+            "PNG" => omni_core::image_edit::png_set_dpi(bytes, dpi),
+            "JPEG" => omni_core::image_edit::jpeg_set_dpi(bytes, dpi),
+            _ => Some(bytes.to_vec()),
+        }
+    };
+    inject(&bytes)
+        .ok_or_else(|| format!("Could not write a {dpi} dpi resolution into the {format} bytes"))
+}
+
+/// Embed the session's ColorSync profile into encoded image bytes (#451),
+/// for the formats that can carry one. The save's pixels were decoded
+/// through the sRGB working space, so the tagging rules are:
+/// - a session Assign/Convert tag wins — it is what the user chose and
+///   what the canvas previewed;
+/// - otherwise, when the file carried an embedded profile, the normalized
+///   pixels are tagged sRGB honestly (the original tag described values
+///   that no longer exist; re-embedding it would lie).
+#[cfg(test)]
+pub(crate) fn inject_color_profile_for_test(
+    bytes: Vec<u8>,
+    format: &str,
+    edits: &omni_core::image_edit::ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+) -> Vec<u8> {
+    inject_color_profile(bytes, format, edits, embedded)
+}
+
+fn inject_color_profile(
+    bytes: Vec<u8>,
+    format: &str,
+    edits: &omni_core::image_edit::ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+) -> Vec<u8> {
+    if omni_core::image_edit::profile_embeddable(format) {
+        if let Some((name, data)) = edits.session_profile() {
+            let tagged = match format {
+                "PNG" => omni_core::image_color::png_set_icc_profile(&bytes, name, data),
+                "JPEG" => omni_core::image_color::jpeg_set_icc_profile(&bytes, data),
+                _ => None,
+            };
+            if let Some(tagged) = tagged {
+                return tagged;
+            }
+            // The encoder's bytes should always accept a chunk injection;
+            // falling through keeps the save alive with an untagged file.
+        } else if embedded.is_some()
+            && let Some(srgb) = omni_core::image_colorsync::srgb_icc_data()
+        {
+            let tagged = match format {
+                "PNG" => omni_core::image_color::png_set_icc_profile(&bytes, "sRGB", &srgb),
+                "JPEG" => omni_core::image_color::jpeg_set_icc_profile(&bytes, &srgb),
+                _ => None,
+            };
+            if let Some(tagged) = tagged {
+                return tagged;
+            }
+        }
+    }
+    bytes
+}
+
+/// Encode edited pixels in `format` with session DPI override, ICC color
+/// profile tag, and pending keyword edits. Shared by `save_edits` and
+/// `save_copy` so both paths preserve identical metadata.
+fn encode_edited_bytes(
+    edited: RgbaImage,
+    format: &str,
+    edits: &ImageEdits,
+    embedded: Option<&(String, Vec<u8>)>,
+    words: &[String],
+    words_changed: bool,
+) -> Result<Vec<u8>, crate::save_flow::SaveFailure> {
+    let bytes = encode_image_bytes(edited, format)?;
+    let bytes = match edits.dpi_override() {
+        // A resolution-only edit rides along in the bytes when
+        // the format can carry it; otherwise the pixels already
+        // tell the whole story.
+        Some(dpi) if omni_core::image_edit::resolution_writable(format) => {
+            inject_resolution(bytes, format, dpi).map_err(crate::save_flow::SaveFailure::failed)?
+        }
+        _ => bytes,
+    };
+    let bytes = inject_color_profile(bytes, format, edits, embedded);
+    metadata::with_keywords(bytes, words, words_changed)
+}
+
 fn load_oriented_render_image(
     path: &Path,
     orientation: u8,
 ) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bytes = fs::read(path)?;
-    if matches!(image::guess_format(&bytes), Ok(ImageFormat::WebP)) {
-        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
-        if decoder.has_animation() {
-            let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-            let mut frames = Vec::new();
-            for frame in decoder.into_frames() {
-                let frame = frame?;
-                let delay = frame.delay();
-                let oriented = apply_exif_orientation_rgba(frame.into_buffer(), orientation);
-                frames.push(rgba_to_bgra_frame(oriented, Some(delay)));
-            }
-            return Ok(Arc::new(RenderImage::new(frames)));
-        }
-    }
     let decoded = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|err| ImageCacheError::Io(Arc::new(err)))?
         .decode()?;
     let oriented = apply_exif_orientation(decoded, orientation);
-    Ok(rgba_to_render_image(oriented))
+    // #451: an embedded ICC profile color-matches the pixels into the sRGB
+    // working space before display, so wide-gamut sources render like
+    // macOS Preview instead of assuming sRGB.
+    let normalized = omni_core::image_color::normalize_bytes_to_srgb(&bytes, oriented);
+    Ok(rgba_to_render_image(normalized))
 }
 
 fn load_downscaled_render_image(
@@ -362,7 +519,13 @@ fn load_downscaled_render_image(
     };
     let scaled = decoded.thumbnail(tw, th);
     let oriented = apply_exif_orientation(scaled, orientation);
-    Ok(rgba_to_render_image(oriented))
+    // #451: color-managed display normalization, same as the standard
+    // path (oversized sources decode here).
+    let normalized = match fs::read(path) {
+        Ok(bytes) => omni_core::image_color::normalize_bytes_to_srgb(&bytes, oriented),
+        Err(_) => oriented,
+    };
+    Ok(rgba_to_render_image(normalized))
 }
 
 fn read_exif(path: &Path) -> ExifMetadata {
@@ -371,6 +534,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
             report: Vec::new(),
+            insight: Default::default(),
         };
     };
     let mut reader = BufReader::new(file);
@@ -379,6 +543,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
             orientation: 1,
             rows: Vec::new(),
             report: Vec::new(),
+            insight: Default::default(),
         };
     };
     let orientation = exif
@@ -441,6 +606,7 @@ fn read_exif(path: &Path) -> ExifMetadata {
         orientation,
         rows,
         report: Vec::new(),
+        insight: Default::default(),
     }
 }
 
@@ -534,6 +700,15 @@ const MAX_REP_PARSE_BYTES: u64 = 16 * 1024 * 1024;
 /// list only the auxiliary members actually present beside the implied
 /// primary. Single-representation containers stay empty (quiet).
 fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentation> {
+    if is_comic_format(format) {
+        let pages = omni_core::comics::open(path).map_or(0, |comic| comic.pages.len());
+        return (0..pages)
+            .map(|index| ImageRepresentation {
+                slot: ImageRepSlot::ComicPage(index),
+                ..ImageRepresentation::primary(0, 0)
+            })
+            .collect();
+    }
     let mut reps = frame_representations(path, format);
     if reps.is_empty() && matches!(format, "ICNS" | "ICO") {
         let parsed = fs::metadata(path)
@@ -548,6 +723,7 @@ fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentati
         reps.extend(parsed);
     }
     match format {
+        "TIFF" => reps,
         "ICNS" | "ICO" => image_reps_model::icon_representations(reps),
         "HEIC" | "HEIF" | "AVIF" => {
             // Multi-frame HEIC/AVIF (animation/burst): the frames themselves
@@ -577,12 +753,27 @@ fn decode_representation(
 ) -> Result<DynamicImage, String> {
     match slot {
         ImageRepSlot::Primary => decode_native_image_frame(path, 0, max_dim),
-        ImageRepSlot::Frame(index) => decode_native_image_frame(path, index, max_dim),
+        ImageRepSlot::Frame(index) | ImageRepSlot::TiffPage { index, .. } => {
+            decode_native_image_frame(path, index, max_dim)
+        }
         ImageRepSlot::Auxiliary(kind) => decode_native_image_auxiliary(path, kind, max_dim),
+        ImageRepSlot::ComicPage(index) => {
+            let max_dim = max_dim.or(Some(LARGE_IMAGE_LIMIT));
+            omni_core::comics::decode_page(path, index, max_dim).map_err(|e| format!("{e:#}"))
+        }
     }
 }
 
+fn is_comic_format(format: &str) -> bool {
+    matches!(format, "CBZ" | "CBR")
+}
+
+#[cfg(test)]
 fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
+    probe_image_page(path, target, 0)
+}
+
+fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcome {
     let format = detect_image_format(path).unwrap_or("Image").to_owned();
     let empty_outcome = |stamp: Stamp, file_size, format, exif, result| ProbeOutcome {
         stamp,
@@ -595,6 +786,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         svg_info: None,
         svg_text: None,
         raster_alpha: false,
+        embedded_profile: None,
         result,
     };
     let meta = match fs::metadata(path) {
@@ -608,6 +800,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                     orientation: 1,
                     rows: Vec::new(),
                     report: Vec::new(),
+                    insight: Default::default(),
                 },
                 Err(crate::file_watch::short_error(
                     &err.to_string(),
@@ -625,6 +818,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             Err("Not a regular file".into()),
         );
@@ -640,14 +834,56 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             Err("File is empty".into()),
         );
     }
 
-    let mut exif = read_exif(path);
-    exif.report = image_metadata::exif_dump_rows(path);
-    exif.report.extend(image_metadata::strippable_rows(path));
+    if is_comic_format(&format)
+        && let Err(error) = omni_core::comics::open(path)
+    {
+        let none = ExifMetadata {
+            orientation: 1,
+            ..Default::default()
+        };
+        return empty_outcome(stamp, file_size, format, none, Err(format!("{error:#}")));
+    }
+    let representations =
+        if format == "TIFF" || is_comic_format(&format) || is_imageio_decode_format(&format) {
+            enumerate_representations(path, &format)
+        } else {
+            Vec::new()
+        };
+    let exif = if format == "TIFF" && representations.len() > 1 {
+        // The generic EXIF reader treats IFD 1 as a thumbnail and reports
+        // page zero's orientation for the whole document. Use page tags instead.
+        ExifMetadata {
+            orientation: 1,
+            insight: omni_core::metadata_groups::inspect_file(path),
+            ..Default::default()
+        }
+    } else {
+        let mut exif = read_exif(path);
+        exif.report = image_metadata::strippable_rows(path);
+        exif.insight = omni_core::metadata_groups::inspect_file(path);
+        exif
+    };
+    if format == "DXF" {
+        // Parsed, projected and rasterized on this background thread (#646).
+        let projected = omni_core::cad::read(path).and_then(|drawing| {
+            let svg = drawing.svg(&drawing.off_layers());
+            let raster = crate::svg_raster::rasterize_svg(&svg)?;
+            Ok(ProbedImage::Svg {
+                dimensions: raster.logical,
+                target: raster.target,
+                capped: raster.capped,
+                image: raster.image,
+                drawing: Some((Arc::new(drawing), svg)),
+            })
+        });
+        return empty_outcome(stamp, file_size, format, exif, projected);
+    }
     if format == "SVG" {
         // Inspect, normalize, and rasterize on this background thread (#377).
         // Oversized SVGs never read past the cap; errors land in the standard
@@ -686,6 +922,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 target: raster.target,
                 capped: raster.capped,
                 image: raster.image,
+                drawing: None,
             }),
             None => Err("SVG file is not valid UTF-8".into()),
         };
@@ -700,11 +937,39 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             svg_info,
             svg_text,
             raster_alpha: false,
+            embedded_profile: None,
             result,
         };
     }
 
-    if is_imageio_decode_format(&format) {
+    let animation = matches!(
+        format.as_str(),
+        "GIF" | "WebP" | "PNG" | "HEIC" | "HEIF" | "AVIF"
+    )
+    .then(|| inspect_image_animation(path))
+    .flatten();
+    if animation
+        .as_ref()
+        .is_some_and(AnimationMetadata::is_animated)
+    {
+        let result = probe_animation(path, target);
+        return ProbeOutcome {
+            stamp,
+            file_size,
+            format,
+            exif,
+            animation,
+            native_info: None,
+            representations: Vec::new(),
+            svg_info: None,
+            svg_text: None,
+            raster_alpha: false,
+            embedded_profile: None,
+            result,
+        };
+    }
+
+    if is_imageio_decode_format(&format) || is_comic_format(&format) || representations.len() > 1 {
         // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
         // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
         // the injectable ImageIO seam (#430) — no sips subprocess and no
@@ -712,9 +977,23 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         // (#434: ICNS/ICO icon sizes, HEIC/AVIF auxiliary members) decode
         // the selected representation — initially the primary — while the
         // rest of the list feeds the representation rail.
-        let representations = enumerate_representations(path, &format);
-        let native_info = probe_native_image_info(path);
+        let native_info = if format == "TIFF" {
+            None
+        } else {
+            probe_native_image_info(path)
+        };
         let native_alpha = native_info.as_ref().and_then(|i| i.has_alpha) == Some(true);
+        // The seam's probe reports the stored container dimensions, while
+        // its decode bakes EXIF orientation into upright pixels — so the
+        // reported canvas must swap for sideways orientations at every size,
+        // or the raster paints stretched into a wrongly-shaped rect.
+        let upright = |dimensions: (u32, u32)| {
+            if exif.orientation >= 5 {
+                (dimensions.1, dimensions.0)
+            } else {
+                dimensions
+            }
+        };
         let result = if representations.is_empty() {
             let is_large = native_info
                 .as_ref()
@@ -724,7 +1003,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 let rgba = decoded.into_rgba8();
                 let dimensions = native_info
                     .as_ref()
-                    .map(|i| (i.width, i.height))
+                    .map(|i| upright((i.width, i.height)))
                     .unwrap_or_else(|| rgba.dimensions());
                 ProbedImage::NativeDecoded {
                     dimensions,
@@ -734,7 +1013,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 }
             })
         } else {
-            let selected = image_reps_model::resolve_representation(&representations, 0);
+            let selected = image_reps_model::resolve_representation(&representations, page);
             let rep = &representations[selected];
             let is_large = rep.width > LARGE_IMAGE_LIMIT || rep.height > LARGE_IMAGE_LIMIT;
             let max_dim = is_large.then(|| target.0.max(target.1).max(2048));
@@ -744,7 +1023,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 // keep the bounded raster; everything else reports the
                 // decoded pixels, which are the truth for that slot.
                 let dimensions = if is_large {
-                    (rep.width, rep.height)
+                    upright((rep.width, rep.height))
                 } else {
                     rgba.dimensions()
                 };
@@ -767,15 +1046,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             svg_info: None,
             svg_text: None,
             raster_alpha: native_alpha,
+            embedded_profile: None,
             result,
         };
     }
-
-    let animation = if matches!(format.as_str(), "GIF" | "WebP") {
-        inspect_image_animation(path)
-    } else {
-        None
-    };
 
     let raster_alpha = probe_native_image_info(path).and_then(|i| i.has_alpha) == Some(true);
     let reader = match ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
@@ -792,6 +1066,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 svg_info: None,
                 svg_text: None,
                 raster_alpha,
+                embedded_profile: None,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -814,6 +1089,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
                 svg_info: None,
                 svg_text: None,
                 raster_alpha,
+                embedded_profile: None,
                 result: Err(crate::file_watch::short_error(
                     &err.to_string(),
                     "Unable to decode image",
@@ -833,6 +1109,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile: None,
             result: Err("Image has zero width or height".into()),
         };
     }
@@ -843,6 +1120,10 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
         (raw_w, raw_h)
     };
 
+    // #451: the `image`-crate decode ignores embedded ICC profiles, so the
+    // probe extracts the tag (name + bytes) itself for the Inspector and
+    // the save path's honest re-tagging.
+    let embedded_profile = embedded_icc_profile(path);
     if raw_w > LARGE_IMAGE_LIMIT || raw_h > LARGE_IMAGE_LIMIT {
         let result =
             load_downscaled_render_image(path, exif.orientation, target.0, target.1).map(|image| {
@@ -863,6 +1144,7 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile,
             result,
         }
     } else {
@@ -877,11 +1159,76 @@ fn probe_image_on_disk(path: &Path, target: (u32, u32)) -> ProbeOutcome {
             svg_info: None,
             svg_text: None,
             raster_alpha,
+            embedded_profile,
             result: Ok(ProbedImage::Standard {
                 dimensions: Some(dimensions),
             }),
         }
     }
+}
+
+/// Decode an animation's frames. When they cannot be decoded (a variant the
+/// decoder refuses), the first frame still shows, with no transport.
+fn probe_animation(path: &Path, target: (u32, u32)) -> Result<ProbedImage, String> {
+    match omni_core::animation::decode_animation(path) {
+        Ok(animation) => {
+            let frames: Vec<Frame> = animation
+                .frames
+                .into_iter()
+                .map(|frame| {
+                    let delay = image::Delay::from_numer_denom_ms(frame.delay_ms, 1);
+                    rgba_to_bgra_frame(frame.pixels, Some(delay))
+                })
+                .collect();
+            Ok(ProbedImage::Animation {
+                dimensions: animation.canvas,
+                frames: Arc::new(RenderImage::new(frames)),
+                truncated: animation.truncated,
+            })
+        }
+        Err(reason) => {
+            omni_core::observability::error(
+                "omni_pane::viewer",
+                "animation_decode_failed",
+                format!("Could not decode an animation: {reason}"),
+                None,
+            );
+            let still = omni_core::media_transforms::decode_upright(path)?;
+            let dimensions = still.dimensions();
+            let is_large = dimensions.0 > LARGE_IMAGE_LIMIT || dimensions.1 > LARGE_IMAGE_LIMIT;
+            let still = if is_large {
+                let bound = target.0.max(target.1).max(2048);
+                DynamicImage::ImageRgba8(still)
+                    .thumbnail(bound, bound)
+                    .into_rgba8()
+            } else {
+                still
+            };
+            Ok(ProbedImage::NativeDecoded {
+                dimensions,
+                is_large,
+                target,
+                image: rgba_to_render_image(still),
+            })
+        }
+    }
+}
+
+/// The embedded ICC profile of a PNG or JPEG file (#451): the parsed
+/// description name plus the raw bytes, or `None` when the container
+/// carries no complete readable profile. PNG's `iCCP` chunk names the
+/// profile itself; a JPEG's APP2 segments have no name, so the profile's
+/// own `desc` tag provides it.
+fn embedded_icc_profile(path: &Path) -> Option<(String, Vec<u8>)> {
+    let bytes = fs::read(path).ok()?;
+    if let Some((name, profile)) = omni_core::image_color::png_extract_icc(&bytes) {
+        return Some((name, profile));
+    }
+    let profile = omni_core::image_color::jpeg_extract_icc(&bytes)?;
+    let name = omni_core::image_color::IccProfile::parse(&profile)
+        .and_then(|parsed| parsed.description)
+        .unwrap_or_else(|| "ICC Profile".to_owned());
+    Some((name, profile))
 }
 
 /// The shown image's pixels, ready to decode off the main thread.
@@ -907,8 +1254,19 @@ struct NeighborAnswer {
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
-    /// How the image is turned for display; persisted with the tab.
-    orientation: ViewOrientation,
+    /// The owning tab's id, for the preview-tab promotion the first edit
+    /// triggers (#447); `None` only in tests that build a view bare.
+    tab_id: Option<Id>,
+    /// The edit session (#447, #448): recorded rotate/flip/crop/resize ops
+    /// with undo/redo, composing the whole displayed image; empty means the
+    /// view matches the file's pixels.
+    edits: ImageEdits,
+    /// Whether the compact contextual Edit toolbar is revealed.
+    editing: bool,
+    /// The transparency backdrop choice behind images with alpha.
+    backdrop: ImageBackdrop,
+    /// The last session notice (saved, refusal reason); shown in the footer.
+    edit_notice: Option<String>,
     turned: Option<orientation::Turned>,
     pub(crate) shell: crate::viewer_shell::ViewerShell,
     cache: Entity<BoundedTabImageCache>,
@@ -921,15 +1279,56 @@ pub struct ImageView {
     animation: Option<AnimationMetadata>,
     /// Play/pause and frame position of an animated source.
     transport: Transport,
-    /// The animation's decoded frames, taken from the tab's image cache.
+    /// The animation's decoded frames, filled by the probe.
     frames: Option<Arc<RenderImage>>,
+    /// Footer notice when the budget or frame cap cut the animation short.
+    frames_truncated: Option<String>,
     /// When the current animation frame was first painted.
     frame_shown_at: Option<Instant>,
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
+    export_dialog: Option<export::ExportDialog>,
+    /// The Adjust Color panel (#450): draft sliders, live histogram and the
+    /// non-destructive preview. `None` while closed.
+    adjust: Option<adjust::AdjustPanel>,
+    /// The ColorSync profile picker (#451): open card + mode. `None` while
+    /// closed.
+    profile_picker: Option<profile::ProfilePicker>,
+    /// The Soft Proof output profile (#451) and its on/off state.
+    /// Display-only; never touches the file.
+    soft_proof: Option<profile::SoftProof>,
+    /// The file's embedded ICC profile (#451) from the probe: name + bytes,
+    /// consumed by the Inspector and the save path.
+    embedded_profile: Option<(String, Vec<u8>)>,
     crop: Option<crop::Crop>,
-    slideshow: slideshow::Slideshow,
+    /// The canvas selection session (#449): armed tool, committed
+    /// selection, drag. Transient state, never part of the edit history.
+    selection: selection::SelectionSession,
+    /// The markup session (#454): armed tool, draft, item selection and
+    /// the shared signature picker. Placement edits record into the edit
+    /// session as undoable ops; this state is transient.
+    markup: markup::MarkupSession,
+    /// The live subscription of the open callout editor's input, so its
+    /// Enter/Blur events commit.
+    callout_sub: Option<Subscription>,
+    /// The pixels the last Copy/Cut Selection extracted (#449), held in
+    /// session memory only — never written to any file.
+    selection_clipboard: Option<RgbaImage>,
+    keywords: crate::media_inspector::KeywordState,
+    /// The floating loupe lens (#462); state machine in `viewer::loupe`.
+    loupe: loupe::Loupe,
+    /// The file's recorded resolution (#462), feeding the printout scale
+    /// definition. Filled by the probe.
+    dpi: Option<f64>,
+    /// Logical points one image pixel covers at 100% (#462). Refreshed at
+    /// render so zoom, overlays and the label share one truth.
+    display_unit: f64,
+    /// The Live Text overlay (#452), valid only for the pixels it was read
+    /// from.
+    live_text: Option<vision::LiveTextSession>,
+    /// A Vision request is running; no second one starts meanwhile.
+    vision_busy: bool,
     /// The running load. Replacing it cancels a superseded one, so holding an
     /// arrow key never queues a decode for every file passed.
     load_task: Option<Task<()>>,
@@ -942,8 +1341,13 @@ pub struct ImageView {
     /// Position in [`Self::representations`] currently rendered; 0 is the
     /// primary frame.
     selected_rep: usize,
+    rail: rail::Rail,
     svg_info: Option<SvgInfo>,
     svg_text: Option<String>,
+    /// DXF tabs (#646): `svg_text` holds the projection of this drawing.
+    drawing: Option<Arc<Drawing>>,
+    /// Layers shown differently from how the file has them.
+    layer_flips: BTreeSet<String>,
     probed: bool,
     is_large: bool,
     is_native_decoded: bool,
@@ -968,6 +1372,7 @@ impl ImageView {
     pub fn new(
         path: PathBuf,
         zoom: ZoomState,
+        page: usize,
         on_command: Arc<dyn Fn(Command, &mut Window, &mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -978,7 +1383,11 @@ impl ImageView {
         let mut this = Self {
             path,
             zoom,
-            orientation: ViewOrientation::default(),
+            tab_id: None,
+            edits: ImageEdits::default(),
+            editing: false,
+            backdrop: ImageBackdrop::default(),
+            edit_notice: None,
             turned: None,
             shell,
             cache,
@@ -991,22 +1400,41 @@ impl ImageView {
                 orientation: 1,
                 rows: Vec::new(),
                 report: Vec::new(),
+                insight: Default::default(),
             },
             animation: None,
             transport: Transport::default(),
             frames: None,
+            frames_truncated: None,
             frame_shown_at: None,
             native_info: None,
             raster_alpha: false,
             resize_dialog: None,
+            export_dialog: None,
+            adjust: None,
+            profile_picker: None,
+            soft_proof: None,
+            embedded_profile: None,
             crop: None,
-            slideshow: Default::default(),
+            selection: selection::SelectionSession::default(),
+            markup: markup::MarkupSession::default(),
+            callout_sub: None,
+            selection_clipboard: None,
+            keywords: Default::default(),
+            loupe: Default::default(),
+            dpi: None,
+            display_unit: 1.0,
+            live_text: None,
+            vision_busy: false,
             load_task: None,
             neighbor: RefCell::default(),
             representations: Vec::new(),
-            selected_rep: 0,
+            selected_rep: page,
+            rail: Default::default(),
             svg_info: None,
             svg_text: None,
+            drawing: None,
+            layer_flips: BTreeSet::new(),
             probed: false,
             is_large: false,
             is_native_decoded: false,
@@ -1026,6 +1454,11 @@ impl ImageView {
             error: None,
         };
         cx.on_release(|this, cx| {
+            this.rail.clear(cx);
+            this.drop_frames(None, cx);
+            this.selection.cancel_gesture();
+            this.selection.tint = None;
+            this.sweep_tints(cx);
             if let Some(image) = this.large_image.take() {
                 cx.drop_image(image, None);
             }
@@ -1048,6 +1481,19 @@ impl ImageView {
         this
     }
 
+    /// Restore a persisted paused frame; `None` plays from the start.
+    pub(crate) fn with_frame(mut self, frame: Option<usize>) -> Self {
+        self.transport = Transport::restored(frame);
+        self
+    }
+
+    fn drop_frames(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.frames_truncated = None;
+        if let Some(frames) = self.frames.take() {
+            cx.drop_image(frames, window);
+        }
+    }
+
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.shell.watch.set_path(path.clone());
@@ -1060,33 +1506,126 @@ impl ImageView {
     /// format decides. The palette and context menu both ask here.
     pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
         match command {
+            cmd if self.comic_refuses(cmd) => false,
+            cmd if self.is_multipage_tiff() && cmd.requires_single_raster() => false,
+            cmd if cmd.is_tiff_command() => self.is_multipage_tiff(),
             ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
                 self.has_folder_neighbor(cx)
             }
-            ImageViewCommand::PauseAnimation => self.is_animated() && self.transport.playing,
-            ImageViewCommand::PlayAnimation => self.is_animated() && !self.transport.playing,
-            ImageViewCommand::NextFrame | ImageViewCommand::PreviousFrame => self.is_animated(),
-            ImageViewCommand::OpenResize => self.can_resize(),
-            ImageViewCommand::Crop => self.can_crop(),
-            ImageViewCommand::StartSlideshow => {
-                !self.slideshow_running() && self.has_folder_neighbor(cx)
+            ImageViewCommand::ConvertAnimation => {
+                self.is_animated() && matches!(self.format.as_str(), "GIF" | "WebP")
             }
-            ImageViewCommand::StopSlideshow => self.slideshow_running(),
-            ImageViewCommand::CycleSlideshowInterval => self.has_folder_neighbor(cx),
+            cmd if cmd.is_animation_command() => self.is_animated(),
+            ImageViewCommand::OpenResize => self.can_resize(),
+            // Vision (#452). A cutout may target a format without alpha:
+            // the save path refuses it and Save Copy writes a PNG.
+            ImageViewCommand::RemoveBackground => self.can_edit_pixels() && !self.vision_busy,
+            ImageViewCommand::ToggleLiveText => self.can_recognize() && !self.vision_busy,
+            ImageViewCommand::SelectAllText => self.live_text_active(),
+            ImageViewCommand::CopyText => self.live_text_selection().is_some(),
+            ImageViewCommand::OpenAdjustColor => self.can_adjust(),
+            // ColorSync profile verbs (#451): assign/convert need an
+            // honestly-saveable raster in a format that can carry the tag;
+            // proving is a preview, so any single-raster canvas is eligible.
+            ImageViewCommand::AssignProfile | ImageViewCommand::ConvertProfile => {
+                self.can_edit_pixels() && omni_core::image_edit::profile_embeddable(&self.format)
+            }
+            ImageViewCommand::SoftProofProfile => self.can_proof(),
+            ImageViewCommand::ToggleSoftProof => self.can_proof() && self.soft_proof.is_some(),
+            // The panel verbs exist only while the panel is open (#450).
+            // The commit itself is ungated: it dispatches after Apply closed
+            // the panel, and its neutral draft is a session no-op anyway.
+            ImageViewCommand::AutoLevels | ImageViewCommand::ResetAdjustColor => {
+                self.adjust.is_some()
+            }
+            ImageViewCommand::Crop => self.can_crop(),
+            ImageViewCommand::CycleCropAspect => self.crop.is_some(),
+            // Markup tools (#454): the same full-resolution gate as the
+            // selection tools, with the item verbs gated on a selection.
+            ImageViewCommand::MarkupSelect
+            | ImageViewCommand::MarkupRectangle
+            | ImageViewCommand::MarkupOval
+            | ImageViewCommand::MarkupLine
+            | ImageViewCommand::MarkupArrow
+            | ImageViewCommand::MarkupInk
+            | ImageViewCommand::MarkupPolygon
+            | ImageViewCommand::MarkupStar
+            | ImageViewCommand::MarkupBubble
+            | ImageViewCommand::MarkupText
+            | ImageViewCommand::MarkupLoupe
+            | ImageViewCommand::AddSignature => self.can_mark_up(),
+            ImageViewCommand::CancelMarkupTool => self.markup.any_active(),
+            ImageViewCommand::DeleteMarkupSelection => {
+                self.can_mark_up() && self.markup.selected.is_some()
+            }
+            ImageViewCommand::CycleMarkupColor => self.can_mark_up(),
+            ImageViewCommand::CycleMarkupFill
+            | ImageViewCommand::CycleMarkupWidth
+            | ImageViewCommand::CycleMarkupTextSize
+            | ImageViewCommand::EditMarkupText => self.can_restyle_markup(command),
+            // Selection tools (#449): arming needs a full-resolution,
+            // honestly-saveable raster; the verbs need a live selection.
+            ImageViewCommand::SelectRectangle
+            | ImageViewCommand::SelectEllipse
+            | ImageViewCommand::SelectLasso
+            | ImageViewCommand::SelectSmartLasso
+            | ImageViewCommand::SelectInstantAlpha => self.can_select(),
+            ImageViewCommand::InvertSelection
+            | ImageViewCommand::CopySelection
+            | ImageViewCommand::CutSelection
+            | ImageViewCommand::DeleteSelection
+            | ImageViewCommand::CropToSelection
+            | ImageViewCommand::ZoomToSelection => self.selection_active(),
+            ImageViewCommand::DeselectSelection => {
+                self.selection_active()
+                    || self.selection.tool.is_some()
+                    || self.live_text_active()
+                    || self.markup.tool.is_some()
+            }
+            ImageViewCommand::ToggleLoupe => self.probed && self.error.is_none(),
+            // Edit session (#447): rows follow the session's own state, so
+            // palette, context menu and toolbar show one truth.
+            ImageViewCommand::ToggleEdit => self.probed && self.error.is_none(),
+            ImageViewCommand::Undo => self.edits.can_undo(),
+            ImageViewCommand::Redo => self.edits.can_redo(),
+            ImageViewCommand::CycleImageBackground => self.shows_checkerboard(),
+            ImageViewCommand::SaveEdits => self.is_dirty() && self.error.is_none(),
+            ImageViewCommand::ShowLocationInMaps => self.exif.insight.position.is_some(),
+            ImageViewCommand::RemoveLocationInfo => self.exif.insight.has_location,
+            ImageViewCommand::SaveCopy => {
+                self.probed
+                    && self.error.is_none()
+                    && !self.is_vector()
+                    && matches!(
+                        save_plan(&self.format, self.animated_source()),
+                        SavePlan::InPlace
+                    )
+            }
+            ImageViewCommand::RevertToSaved => self.is_dirty(),
+            // What `open_export_dialog` itself requires.
+            ImageViewCommand::Export | ImageViewCommand::ExportAsPdf => {
+                self.probed && self.error.is_none() && self.dimensions.is_some()
+            }
             _ => true,
         }
     }
 
-    fn is_animated(&self) -> bool {
+    /// Whether the source holds several frames, playable here or not; such a
+    /// file is never rewritten as one raster.
+    fn animated_source(&self) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(AnimationMetadata::is_animated)
+    }
+
+    /// Whether frames are decoded, so the transport applies.
+    pub(crate) fn is_animated(&self) -> bool {
         self.probed
             && self.error.is_none()
-            // Oversized sources show one downscaled frame.
-            && !self.is_large
-            && !self.is_native_decoded
             && self
-                .animation
+                .frames
                 .as_ref()
-                .is_some_and(AnimationMetadata::is_animated)
+                .is_some_and(|frames| frames.frame_count() > 1)
     }
 
     fn step_frame(&mut self, delta: isize) {
@@ -1094,6 +1633,14 @@ impl ImageView {
             return;
         };
         self.transport.step(delta, count);
+        self.rail.reveal(self.transport.frame);
+    }
+
+    /// `(frame, count)` while paused on an animation.
+    #[cfg(test)]
+    pub(crate) fn paused_frame(&self) -> Option<(usize, usize)> {
+        let count = self.frames.as_ref()?.frame_count();
+        Some((self.transport.paused_frame()?, count))
     }
 
     #[cfg(test)]
@@ -1146,12 +1693,8 @@ impl ImageView {
         let now = Instant::now();
         let shown_at = *self.frame_shown_at.get_or_insert(now);
         let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
-        let mut delay = u64::from(numerator) / u64::from(denominator.max(1));
-        // Browsers treat near-zero GIF delays as 100 ms; so do we.
-        if delay < 20 {
-            delay = 100;
-        }
-        if now.duration_since(shown_at) >= Duration::from_millis(delay) {
+        let delay = omni_core::animation::effective_delay_ms(numerator / denominator.max(1));
+        if now.duration_since(shown_at) >= Duration::from_millis(delay.into()) {
             self.transport.frame = (frame + 1) % count;
             self.frame_shown_at = Some(now);
         }
@@ -1166,8 +1709,7 @@ impl ImageView {
         }
         let dimensions = self.dimensions?;
         let path = self.path.clone();
-        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.format == "SVG"
-        {
+        let decode: Box<dyn FnOnce() -> Result<RgbaImage, String> + Send> = if self.is_vector() {
             let text = self.svg_text.clone()?;
             Box::new(move || {
                 let raster = crate::svg_raster::rasterize_svg_for_target(&text, dimensions, false)?;
@@ -1179,21 +1721,10 @@ impl ImageView {
                 RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
                     .ok_or_else(|| "Invalid SVG raster".to_owned())
             })
-        } else if let Some(frames) = self
-            .frames
-            .clone()
-            .filter(|_| self.is_animated() && !self.transport.playing)
-        {
+        } else if self.is_animated() {
+            // The playback frames may be downscaled; copy the full-size one.
             let frame = self.transport.frame;
-            Box::new(move || {
-                let size = frames.size(frame);
-                let mut bytes = frames.as_bytes(frame).ok_or("Missing frame")?.to_vec();
-                for pixel in bytes.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
-                    .ok_or_else(|| "Invalid animation frame".to_owned())
-            })
+            Box::new(move || omni_core::animation::decode_animation_frame(&path, frame))
         } else if let Some(rep) = self.representations.get(self.selected_rep) {
             let slot = rep.slot;
             Box::new(move || decode_representation(&path, slot, None).map(DynamicImage::into_rgba8))
@@ -1208,6 +1739,51 @@ impl ImageView {
         self.dimensions = Some(dimensions);
     }
 
+    /// The tab's zoom state, for tests and the shell (#462).
+    pub(crate) fn zoom_state(&self) -> &ZoomState {
+        &self.zoom
+    }
+
+    /// Whether the loupe lens is up (#462).
+    pub(crate) fn loupe_active(&self) -> bool {
+        self.loupe.active()
+    }
+
+    /// Slideshow support (#462): the page count once probed — multipage
+    /// TIFF pages, else a single page.
+    pub(crate) fn page_count(&self) -> Option<usize> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        Some(if self.is_multipage_tiff() {
+            self.representations.len()
+        } else {
+            1
+        })
+    }
+
+    /// Slideshow support (#462): a decode of `page`'s own pixels, leaving
+    /// the tab's selection, transport and zoom untouched.
+    pub(crate) fn slide_job(&self, page: usize) -> Option<PixelJob> {
+        if !self.probed || self.error.is_some() {
+            return None;
+        }
+        if let Some(rep) = self.representations.get(page) {
+            let path = self.path.clone();
+            let slot = rep.slot;
+            let dimensions = self.dimensions?;
+            return Some(PixelJob {
+                dimensions,
+                decode: Box::new(move || {
+                    decode_representation(&path, slot, None).map(DynamicImage::into_rgba8)
+                }),
+            });
+        }
+        (page == self.selected_rep)
+            .then(|| self.pixel_job())
+            .flatten()
+    }
+
     /// Whether the canvas draws a checkerboard behind the image: the shown
     /// source loaded and reports alpha.
     pub(crate) fn shows_checkerboard(&self) -> bool {
@@ -1215,16 +1791,20 @@ impl ImageView {
             && self.error.is_none()
             && self.dimensions.is_some()
             && !self.svg_split
-            && self
-                .animation
-                .as_ref()
-                .and_then(|animation| animation.has_alpha)
-                .unwrap_or(self.raster_alpha)
+            && (self.edits.removes_background()
+                || self
+                    .animation
+                    .as_ref()
+                    .and_then(|animation| animation.has_alpha)
+                    .unwrap_or(self.raster_alpha))
     }
 
     /// The display-only checkerboard under the image's on-screen rectangle.
     fn checkerboard(&self, cx: &App) -> Option<gpui::AnyElement> {
-        if !self.shows_checkerboard() {
+        if !self.shows_checkerboard()
+            || self.backdrop != ImageBackdrop::Checkerboard
+            || self.export_matte().is_some()
+        {
             return None;
         }
         let (iw, ih, vw, vh) = self.image_and_view_size();
@@ -1245,6 +1825,35 @@ impl ImageView {
             .w(px(dw as f32))
             .h(px(dh as f32))
             .into_any_element(),
+        )
+    }
+
+    /// The solid transparency matte (Show Image Background, #447 story 13):
+    /// light or dark, painted under the image's on-screen rectangle instead
+    /// of the checkerboard. Display-only; the file is never touched.
+    /// An open Export sheet whose target flattens previews its matte here
+    /// instead (#453).
+    fn matte(&self, _: &App) -> Option<gpui::AnyElement> {
+        let fill = match (self.export_matte(), self.backdrop) {
+            (Some([r, g, b]), _) => {
+                gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
+            }
+            (None, _) if !self.shows_checkerboard() => return None,
+            (None, ImageBackdrop::Checkerboard) => return None,
+            (None, ImageBackdrop::Light) => gpui::rgb(0xf5f5f4),
+            (None, ImageBackdrop::Dark) => gpui::rgb(0x1c1917),
+        };
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        Some(
+            div()
+                .absolute()
+                .left(px(x as f32))
+                .top(px(y as f32))
+                .w(px(dw as f32))
+                .h(px(dh as f32))
+                .bg(fill)
+                .into_any_element(),
         )
     }
 
@@ -1274,8 +1883,8 @@ impl ImageView {
     }
 
     /// Show the neighboring image in place: same tab, zoom back to fit.
-    /// Refused while the SVG split holds source edits that exist nowhere on
-    /// disk, since loading another file would discard them.
+    /// Refused while the tab holds image edits, keywords or SVG source that
+    /// exist nowhere on disk, since loading another file would discard them.
     pub(crate) fn step_folder(
         &mut self,
         step: FolderStep,
@@ -1289,13 +1898,22 @@ impl ImageView {
         if self.has_unsaved_svg_draft(cx) {
             return Err("Unsaved SVG source edits: Save Copy or Reset first");
         }
+        if self.edits.is_dirty() {
+            return Err("Unsaved image edits: Save or revert them first");
+        }
+        if self.keywords.draft.is_dirty() {
+            return Err("Unsaved keywords: Save or revert them first");
+        }
         if self.svg_split {
             self.svg_split = false;
             window.focus(&self.shell.focus);
         }
         self.zoom = ZoomState::default();
-        self.orientation = ViewOrientation::default();
+        self.edits = ImageEdits::default();
         self.drag_last = None;
+        self.selected_rep = 0;
+        self.transport = Transport::default();
+        self.rail.collapsed = false;
         self.set_path(next, window, cx);
         cx.emit(Stepped);
         Ok(true)
@@ -1313,6 +1931,144 @@ impl ImageView {
         editor.update(cx, |state, cx| state.set_value(draft, window, cx));
     }
 
+    /// SVG and DXF tabs draw from `svg_text` at any zoom.
+    fn is_vector(&self) -> bool {
+        matches!(self.format.as_str(), "SVG" | "DXF")
+    }
+
+    pub(crate) fn hidden_layers(&self) -> BTreeSet<String> {
+        let off = self.drawing.as_ref().map(|d| d.off_layers());
+        off.unwrap_or_default()
+            .symmetric_difference(&self.layer_flips)
+            .cloned()
+            .collect()
+    }
+
+    fn toggle_layer(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layer) = self.drawing.as_ref().and_then(|d| d.layers.get(index)) else {
+            return;
+        };
+        if !self.layer_flips.remove(&layer.name) {
+            self.layer_flips.insert(layer.name.clone());
+        }
+        self.redraw_layers(window, cx);
+    }
+
+    /// Re-project the drawing with the current layers and rasterize it off the
+    /// main thread. A newer toggle or zoom replaces the pending task.
+    fn redraw_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drawing) = &self.drawing else {
+            return;
+        };
+        let svg = drawing.svg(&self.hidden_layers());
+        self.svg_text = Some(svg.clone());
+        let generation = self.shell.watch.generation();
+        self.svg_zoom_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::svg_raster::rasterize_svg(&svg) })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                match result {
+                    Ok(raster) => {
+                        this.downscale_target = raster.target;
+                        this.is_large = raster.capped;
+                        if let Some(old) = this.large_image.replace(raster.image) {
+                            cx.drop_image(old, Some(window));
+                        }
+                    }
+                    Err(reason) => this.error = Some(reason),
+                }
+                this.svg_zoom_debounce = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Unsaved text a conversion should read instead of the file: the SVG
+    /// split's draft, or a drawing with its layer choices applied.
+    pub(super) fn convert_draft(&self, cx: &App) -> Option<String> {
+        if self.drawing.is_some() {
+            return (!self.layer_flips.is_empty())
+                .then(|| self.svg_text.clone())
+                .flatten();
+        }
+        self.svg_draft(cx)
+    }
+
+    /// Layer visibility chips for a drawing.
+    fn layer_rail(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let drawing = self.drawing.as_ref()?;
+        let hidden = self.hidden_layers();
+        let run = self.shell.workspace_run.clone();
+        let entries = drawing.layers.iter().enumerate().map(|(index, layer)| {
+            let shown = !hidden.contains(&layer.name);
+            let command = Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                crate::viewer_commands::ImageViewCommand::ToggleDrawingLayer(index),
+            ));
+            let run = run.clone();
+            let name = if layer.name.is_empty() {
+                "(unnamed)"
+            } else {
+                &layer.name
+            };
+            div()
+                .id(("drawing-layer", index))
+                .debug_selector(move || format!("drawing-layer-{index}"))
+                .px_2()
+                .py_0p5()
+                .text_size(px(12.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .cursor_pointer()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(format!("{} {name}", if shown { "✓" } else { "○" }))
+                .when(shown, |d| d.bg(cx.theme().background))
+                .when(!shown, |d| d.text_color(cx.theme().muted_foreground))
+                .on_click(move |_, window, cx| {
+                    if let Some(run) = &run {
+                        run(command, window, cx);
+                    }
+                })
+        });
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("drawing-layer-rail")
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(entries),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The SVG source as edited in the split, when it differs from disk.
+    pub(super) fn svg_draft(&self, cx: &App) -> Option<String> {
+        let editor = self.svg_editor.as_ref().filter(|_| self.svg_split)?;
+        let draft = editor.read(cx).value().to_string();
+        (Some(&draft) != self.svg_text.as_ref()).then_some(draft)
+    }
+
     fn has_unsaved_svg_draft(&self, cx: &App) -> bool {
         self.svg_editor.as_ref().is_some_and(|editor| {
             let draft = editor.read(cx).value().to_string();
@@ -1325,7 +2081,9 @@ impl ImageView {
             path: self.path.clone(),
             state: MediaState::Image {
                 zoom: self.zoom,
-                view: self.orientation,
+                view: self.edits.view(),
+                page: self.selected_rep,
+                frame: self.transport.paused_frame(),
             },
         }
     }
@@ -1361,6 +2119,12 @@ impl ImageView {
         if self.is_large {
             return Some("Downsampled");
         }
+        if let Some(notice) = self.frames_truncated.as_deref() {
+            return Some(notice);
+        }
+        if self.probed && self.animated_source() && self.frames.is_none() {
+            return Some("Animation unavailable · first frame");
+        }
         None
     }
 
@@ -1384,6 +2148,14 @@ impl ImageView {
         }
         let selected =
             image_reps_model::resolve_representation(&self.representations, self.selected_rep);
+        if let ImageRepSlot::TiffPage { compression, .. } = self.representations[selected].slot {
+            return Some(format!(
+                "Page {}/{} · {}",
+                selected + 1,
+                self.representations.len(),
+                image_reps_model::tiff_compression(compression)
+            ));
+        }
         Some(self.representations[selected].label())
     }
 
@@ -1433,11 +2205,11 @@ impl ImageView {
     /// error state (including after a reload into an invalid file) it falls
     /// back to the standard `Card` preview.
     pub fn inspector_preview(&self, path: Option<&Path>) -> InspectorPreview {
-        if self.format == "SVG" {
+        if self.is_vector() || self.is_multipage_tiff() {
             let subtitle = self
                 .dimensions
                 .map(|(w, h)| format!("{w} × {h} px"))
-                .unwrap_or_else(|| "SVG".into());
+                .unwrap_or_else(|| self.format.clone());
             if self.probed
                 && self.error.is_none()
                 && let Some(image) = self.large_image.clone()
@@ -1446,7 +2218,7 @@ impl ImageView {
             }
             return InspectorPreview::Card {
                 icon: gpui_component::IconName::Frame,
-                badge: "SVG".into(),
+                badge: self.format.clone(),
                 subtitle,
             };
         }
@@ -1459,9 +2231,38 @@ impl ImageView {
             ("Format".into(), self.format.clone()),
         ];
         if let Some((w, h)) = self.dimensions {
+            // The canvas's dimensions: the session's crop/size ops count.
+            let (w, h) = self.edits.display_size((w, h));
             rows.push(("Dimensions".into(), format!("{w} × {h} px")));
         }
-        if let Some(label) = self.representation_label() {
+        if let Some(page) = self.representations.get(self.selected_rep)
+            && let ImageRepSlot::TiffPage {
+                compression,
+                total_pages,
+                ..
+            } = page.slot
+        {
+            // The enumeration cap may truncate the rail; the true document
+            // total keeps the readout honest (#422 review).
+            let total = total_pages
+                .map(usize::try_from)
+                .transpose()
+                .ok()
+                .flatten()
+                .filter(|&total| total >= self.representations.len())
+                .unwrap_or(self.representations.len());
+            rows.push((
+                "Page".into(),
+                format!("{}/{}", self.selected_rep + 1, total),
+            ));
+            rows.push((
+                "Compression".into(),
+                image_reps_model::tiff_compression(compression),
+            ));
+            if let Some(depth) = page.bit_depth {
+                rows.push(("Bits per sample".into(), depth.to_string()));
+            }
+        } else if let Some(label) = self.representation_label() {
             rows.push(("Representation".into(), label));
         }
         if self.file_size > 0 || self.error.is_none() {
@@ -1480,21 +2281,42 @@ impl ImageView {
         if let Some(anim) = &self.animation {
             rows.extend(anim.inspector_rows());
         }
+        if let Some(profile_name) = self.effective_profile_name() {
+            // The session's tag wins over the embedded one (#451), which in
+            // turn wins over the native probe's report.
+            rows.push(("Color Profile".into(), profile_name));
+        }
         if let Some(native) = &self.native_info {
-            rows.extend(native.inspector_rows());
+            rows.extend(
+                native
+                    .inspector_rows()
+                    .into_iter()
+                    .filter(|(key, _)| key != "Color Profile"),
+            );
         }
         if let Some(svg) = &self.svg_info {
             rows.extend(svg.inspector_rows());
         }
+        if let Some(drawing) = &self.drawing {
+            rows.extend(drawing.rows(&self.hidden_layers()));
+        }
         rows.extend(self.exif.rows.iter().cloned());
         rows.extend(self.exif.report.iter().cloned());
+        rows.extend(self.exif.insight.rows.iter().cloned());
+        rows.extend(self.read_only_keywords());
+        if let Some(selection) = self.selection_readout() {
+            rows.push(("Selection".into(), selection));
+        }
         rows
     }
 
     fn image_and_view_size(&self) -> (f64, f64, f64, f64) {
+        // #462: the natural size in the chosen 100% unit, so Actual Size
+        // and the fit cap land where the scale definition says.
+        let unit = self.display_unit;
         let (iw, ih) = self
             .display_dimensions()
-            .map(|(w, h)| (w as f64, h as f64))
+            .map(|(w, h)| (f64::from(w) * unit, f64::from(h) * unit))
             .unwrap_or((1.0, 1.0));
         let vw = px_f64(self.viewport_bounds.size.width).max(1.0);
         let vh = px_f64(self.viewport_bounds.size.height).max(1.0);
@@ -1529,6 +2351,9 @@ impl ImageView {
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::ImageViewCommand;
+        if self.comic_refuses(cmd) {
+            return;
+        }
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let current = self.current_effective_scale();
         let mut zoomed = false;
@@ -1564,33 +2389,267 @@ impl ImageView {
                 self.toggle_svg_split(window, cx);
                 return;
             }
+            ImageViewCommand::NextPage | ImageViewCommand::PreviousPage => {
+                if self.is_multipage_tiff() {
+                    let delta = if cmd == ImageViewCommand::NextPage {
+                        1
+                    } else {
+                        -1
+                    };
+                    self.select_representation(
+                        image_reps_model::step_page(
+                            self.selected_rep,
+                            delta,
+                            self.representations.len(),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            ImageViewCommand::ToggleTiffThumbnails => {
+                if self.is_multipage_tiff() {
+                    self.rail.collapsed = !self.rail.collapsed;
+                    self.rail.reveal(self.selected_rep);
+                }
+            }
             ImageViewCommand::SelectRepresentation(index) => {
                 self.select_representation(index, window, cx);
                 return;
             }
-            ImageViewCommand::RotateViewCw => self.set_orientation(self.orientation.rotated_cw()),
-            ImageViewCommand::RotateViewCcw => self.set_orientation(self.orientation.rotated_ccw()),
+            // View turns are edit-session ops (#447): each records an
+            // undoable step, reveals the Edit toolbar and dirties the tab.
+            // The file itself is only touched by an explicit save.
+            ImageViewCommand::RotateViewCw => self.apply_edit(ImageEditOp::RotateCw, window, cx),
+            ImageViewCommand::RotateViewCcw => self.apply_edit(ImageEditOp::RotateCcw, window, cx),
+            ImageViewCommand::RotateView180 => self.apply_edit(ImageEditOp::Rotate180, window, cx),
+            ImageViewCommand::ToggleDrawingLayer(index) => {
+                self.toggle_layer(index, window, cx)
+            }
             ImageViewCommand::FlipViewHorizontal => {
-                self.set_orientation(self.orientation.flipped_horizontal())
+                self.apply_edit(ImageEditOp::FlipHorizontal, window, cx)
             }
             ImageViewCommand::FlipViewVertical => {
-                self.set_orientation(self.orientation.flipped_vertical())
+                self.apply_edit(ImageEditOp::FlipVertical, window, cx)
+            }
+            ImageViewCommand::ToggleEdit => {
+                self.editing = !self.editing;
+            }
+            ImageViewCommand::Undo => {
+                if self.edits.undo().is_some() {
+                    self.after_history_change();
+                }
+            }
+            ImageViewCommand::Redo => {
+                if self.edits.redo().is_some() {
+                    self.after_history_change();
+                }
+            }
+            ImageViewCommand::CycleImageBackground => self.backdrop = self.backdrop.cycle(),
+            ImageViewCommand::ShowLocationInMaps => {
+                self.show_location(cx);
+                return;
+            }
+            ImageViewCommand::RemoveLocationInfo => {
+                self.remove_location_info(window, cx);
+                return;
+            }
+            ImageViewCommand::SaveCopy => {
+                self.save_copy(cx).detach();
+                return;
+            }
+            ImageViewCommand::RevertToSaved => {
+                self.revert_to_saved(window, cx);
+                return;
+            }
+            ImageViewCommand::Export => {
+                let png = ExportSettings::for_format(ExportFormat::Png);
+                self.open_export_dialog(png, window, cx)
+            }
+            ImageViewCommand::ExportAsPdf => {
+                self.export_as_pdf(window, cx)
             }
             ImageViewCommand::OpenResize => {
-                self.stop_slideshow(cx);
                 self.open_resize_dialog(window, cx)
             }
+            // Adjust Color (#450): the panel previews live over the current
+            // pixels; Apply records one undoable step through the same seam
+            // as the crop and size commits above.
+            ImageViewCommand::OpenAdjustColor => {
+                self.open_adjust_panel(window, cx)
+            }
+            ImageViewCommand::AutoLevels => self.adjust_auto_levels(window, cx),
+            ImageViewCommand::ResetAdjustColor => self.adjust_reset(window, cx),
+            ImageViewCommand::CommitAdjustColor(adjustments) => {
+                // Any commit closes the panel: the preview becomes the
+                // recorded edit, so keeping it open would double-apply.
+                self.close_adjust_panel(window, cx);
+                self.apply_edit(ImageEditOp::AdjustColor(adjustments), window, cx)
+            }
+            ImageViewCommand::AssignProfile => {
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::Assign,
+                    cx,
+                );
+            }
+            ImageViewCommand::ConvertProfile => {
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::Convert,
+                    cx,
+                );
+            }
+            ImageViewCommand::SoftProofProfile => {
+                self.open_profile_picker(
+                    crate::viewer_commands::ProfileMode::SoftProof,
+                    cx,
+                );
+            }
+            ImageViewCommand::ToggleSoftProof => self.toggle_soft_proof(cx),
+            ImageViewCommand::CommitProfile { mode, index } => {
+                self.commit_profile(mode, index, window, cx)
+            }
             ImageViewCommand::Crop => {
-                self.stop_slideshow(cx);
+                self.close_live_text(cx);
                 self.start_crop(window, cx)
             }
-            ImageViewCommand::StartSlideshow => self.start_slideshow(window, cx),
-            ImageViewCommand::StopSlideshow => {
-                self.stop_slideshow(cx);
+            // Markup tools (#454): arming routes canvas drags into markup
+            // placement; each placed item is one undoable session step.
+            ImageViewCommand::MarkupSelect => self.arm_markup_tool(markup::MarkupTool::Select, window, cx),
+            ImageViewCommand::MarkupRectangle => {
+                self.arm_markup_tool(markup::MarkupTool::Rectangle, window, cx)
             }
-            ImageViewCommand::CycleSlideshowInterval => self.cycle_slideshow_interval(window, cx),
-            ImageViewCommand::PauseAnimation => self.transport.playing = false,
-            ImageViewCommand::PlayAnimation => self.transport.playing = true,
+            ImageViewCommand::MarkupOval => {
+                self.arm_markup_tool(markup::MarkupTool::Oval, window, cx)
+            }
+            ImageViewCommand::MarkupLine => {
+                self.arm_markup_tool(markup::MarkupTool::Line, window, cx)
+            }
+            ImageViewCommand::MarkupArrow => {
+                self.arm_markup_tool(markup::MarkupTool::Arrow, window, cx)
+            }
+            ImageViewCommand::MarkupInk => {
+                self.arm_markup_tool(markup::MarkupTool::Ink, window, cx)
+            }
+            ImageViewCommand::MarkupPolygon => {
+                self.arm_markup_tool(markup::MarkupTool::Polygon, window, cx)
+            }
+            ImageViewCommand::MarkupStar => {
+                self.arm_markup_tool(markup::MarkupTool::Star, window, cx)
+            }
+            ImageViewCommand::MarkupBubble => {
+                self.arm_markup_tool(markup::MarkupTool::Bubble, window, cx)
+            }
+            ImageViewCommand::MarkupText => {
+                self.arm_markup_tool(markup::MarkupTool::Text, window, cx)
+            }
+            ImageViewCommand::MarkupLoupe => {
+                self.arm_markup_tool(markup::MarkupTool::Loupe, window, cx)
+            }
+            ImageViewCommand::CancelMarkupTool => {
+                self.cancel_markup_tool(cx);
+            }
+            ImageViewCommand::DeleteMarkupSelection => {
+                self.delete_markup_selection(window, cx)
+            }
+            ImageViewCommand::CycleMarkupColor => self.cycle_markup_color(window, cx),
+            verb @ (ImageViewCommand::CycleMarkupFill
+            | ImageViewCommand::CycleMarkupWidth
+            | ImageViewCommand::CycleMarkupTextSize) => {
+                self.restyle_markup_selection(verb, window, cx)
+            }
+            ImageViewCommand::EditMarkupText => self.edit_markup_text(window, cx),
+            ImageViewCommand::AddSignature => self.open_signature_picker(cx),
+            ImageViewCommand::PlaceSignature(index) => self.place_signature(index, window, cx),
+            // Crop and size commits (#448): each records one undoable step
+            // in the edit session, exactly like the view turns above.
+            ImageViewCommand::ApplyCrop { x, y, width, height } => {
+                self.commit_crop(
+                    omni_core::media_transforms::CropRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            ImageViewCommand::ResizeTo {
+                width,
+                height,
+                resample,
+                dpi,
+            } => self.commit_resize(width, height, resample, dpi, window, cx),
+            ImageViewCommand::CycleCropAspect => self.cycle_crop_aspect(cx),
+            // Selection tools (#449). Arming and the pure verbs touch no
+            // pixels; Cut/Delete record one undoable ClearSelection step
+            // each, and Crop to Selection rides the #448 crop seam.
+            ImageViewCommand::SelectRectangle => {
+                self.start_selection(selection::SelectionTool::Rectangle, window, cx)
+            }
+            ImageViewCommand::SelectEllipse => {
+                self.start_selection(selection::SelectionTool::Ellipse, window, cx)
+            }
+            ImageViewCommand::SelectLasso => {
+                self.start_selection(selection::SelectionTool::Lasso, window, cx)
+            }
+            ImageViewCommand::SelectSmartLasso => {
+                self.start_selection(selection::SelectionTool::SmartLasso, window, cx)
+            }
+            ImageViewCommand::SelectInstantAlpha => {
+                self.start_selection(selection::SelectionTool::InstantAlpha, window, cx)
+            }
+            ImageViewCommand::InvertSelection => self.invert_selection(cx),
+            ImageViewCommand::DeselectSelection => {
+                if !self.dismiss_live_text(cx) {
+                    self.cancel_markup_tool(cx);
+                    self.deselect(cx);
+                }
+            }
+            ImageViewCommand::DeleteSelection => self.delete_selection(window, cx),
+            ImageViewCommand::CopySelection => self.copy_selection(false, window, cx),
+            ImageViewCommand::CutSelection => self.copy_selection(true, window, cx),
+            ImageViewCommand::CropToSelection => self.crop_to_selection(window, cx),
+            ImageViewCommand::ZoomToSelection => {
+                let Some(selection) = &self.selection.committed else {
+                    return;
+                };
+                let Some(dims) = self.display_dimensions() else {
+                    return;
+                };
+                let bounds = selection.bounds(dims);
+                let unit = self.display_unit;
+                self.zoom.zoom_to_rect(
+                    f64::from(bounds.x) * unit,
+                    f64::from(bounds.y) * unit,
+                    f64::from(bounds.width) * unit,
+                    f64::from(bounds.height) * unit,
+                    iw,
+                    ih,
+                    vw,
+                    vh,
+                );
+                zoomed = true;
+            }
+            ImageViewCommand::ToggleLoupe => self.toggle_loupe(window, cx),
+            ImageViewCommand::TogglePlayback => {
+                if self.is_animated() {
+                    self.transport.playing = !self.transport.playing;
+                }
+            }
+            ImageViewCommand::SelectFrame(index) => {
+                if let Some(frames) = &self.frames {
+                    self.transport.jump(index, frames.frame_count());
+                    self.rail.reveal(self.transport.frame);
+                }
+            }
+            ImageViewCommand::ToggleFrameStrip => {
+                if self.is_animated() {
+                    self.rail.collapsed = !self.rail.collapsed;
+                    self.rail.reveal(self.transport.frame);
+                }
+            }
             ImageViewCommand::NextFrame => self.step_frame(1),
             ImageViewCommand::PreviousFrame => self.step_frame(-1),
             // These run in the shell: stepping updates the session record,
@@ -1598,9 +2657,20 @@ impl ImageView {
             ImageViewCommand::NextImage
             | ImageViewCommand::PreviousImage
             | ImageViewCommand::CopyImage
-            | ImageViewCommand::Export
-            | ImageViewCommand::ResizeTo { .. }
-            | ImageViewCommand::ApplyCrop { .. } => return,
+            | ImageViewCommand::ExportCurrentPage
+            | ImageViewCommand::ExportAllPages
+            | ImageViewCommand::ExportCurrentFrame
+            | ImageViewCommand::ExportAllFrames
+            | ImageViewCommand::ConvertAnimation
+            | ImageViewCommand::ExportWith(_)
+            // Save Image rides `Workspace::save`'s TabEdits path; the shell
+            // intercepts it before this view surface ever sees it.
+            | ImageViewCommand::SaveEdits
+            // Vision runs ride the shell too, which owns the pill (#452).
+            | ImageViewCommand::RemoveBackground
+            | ImageViewCommand::ToggleLiveText => return,
+            ImageViewCommand::SelectAllText => self.select_all_live_text(cx),
+            ImageViewCommand::CopyText => self.copy_live_text(cx),
             // Transform presets run at the workspace level (background executor
             // + toast pill); they never reach the viewer's zoom/pan surface.
             ImageViewCommand::ConvertToPng
@@ -1624,6 +2694,671 @@ impl ImageView {
         cx.notify();
     }
 
+    // --- Image edit session (#447) ---
+
+    /// The edit session, for jobs that write the shown pixels elsewhere.
+    pub(crate) fn session_edits(&self) -> ImageEdits {
+        self.edits.clone()
+    }
+
+    /// Whether unsaved image edits exist; drives the tab-strip dot, close
+    /// prompts and preview replacement through [`TabEdits`].
+    pub fn is_dirty(&self) -> bool {
+        self.edits.is_dirty() || self.keywords.draft.is_dirty()
+    }
+
+    /// The last session notice, for tests and the footer.
+    #[cfg(test)]
+    pub(crate) fn edit_notice_text(&self) -> Option<String> {
+        self.edit_notice.clone()
+    }
+
+    /// Whether interactive pixel edits (crop, Adjust Size) apply: a loaded
+    /// static raster in a format the session can save in place, so a
+    /// recorded op always has an honest save path. The cheap probe covers
+    /// the animated GIF/WebP case; the save path re-checks APNG bytes.
+    fn can_edit_pixels(&self) -> bool {
+        self.probed
+            && self.error.is_none()
+            && self.dimensions.is_some()
+            && !self.svg_split
+            && !self.is_multipage_tiff()
+            && !self.animated_source()
+            && matches!(save_plan(&self.format, false), SavePlan::InPlace)
+    }
+
+    /// Whether edit history exists to undo (the global ⌘Z mapping gates on
+    /// this, so a viewer without edits keeps the ordinary editor dispatch).
+    pub fn can_undo(&self) -> bool {
+        self.edits.can_undo()
+    }
+
+    /// Whether undone edits exist to redo.
+    pub fn can_redo(&self) -> bool {
+        self.edits.can_redo()
+    }
+
+    /// Record one edit (turn, crop or size change): reveal the Edit toolbar,
+    /// update the canvas in place, and promote a preview tab on the first
+    /// edit so opening another file never silently discards it. No-op edits
+    /// (a full-image crop, a resample to the current pixels) are never
+    /// recorded, so the session only dirties for real work.
+    fn apply_edit(&mut self, op: ImageEditOp, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = self.dimensions else {
+            return;
+        };
+        // The op lands on the image as currently shown, so the no-op check
+        // runs against the displayed size and carried resolution.
+        let size = self.edits.display_size(base);
+        if op
+            .clone()
+            .is_noop(size, self.edits.dpi_override().unwrap_or(DEFAULT_IMAGE_DPI))
+        {
+            return;
+        }
+        let was_dirty = self.edits.is_dirty();
+        self.editing = true;
+        self.edit_notice = None;
+        self.edits.apply(op);
+        self.after_history_change();
+        if !was_dirty
+            && let Some(id) = self.tab_id
+            && let Some(run) = self.shell.workspace_run.clone()
+        {
+            // The dispatch reaches back into the workspace, so it runs after
+            // this update returns.
+            window.defer(cx, move |window, cx| {
+                run(Command::PromoteTab(id), window, cx)
+            });
+        }
+    }
+
+    /// Commit a crop drawn on the canvas (#448): the rectangle is in the
+    /// displayed image's own pixels, which is exactly the space the op
+    /// lands in, so it records as-is.
+    fn commit_crop(
+        &mut self,
+        rect: omni_core::media_transforms::CropRect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_crop(cx);
+        self.apply_edit(ImageEditOp::Crop { rect }, window, cx);
+    }
+
+    /// Commit an Adjust Size sheet (#448): a resample to the given pixel
+    /// dimensions, or — when the sheet said pixels stay — a resolution-only
+    /// change the file's format must be able to carry.
+    fn commit_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        resample: bool,
+        dpi: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_resize_dialog(window, cx);
+        if !resample && !omni_core::image_edit::resolution_writable(&self.format) {
+            self.edit_notice = Some(
+                "This format can't carry a resolution — turn Resample on to change the pixels"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if omni_core::media_transforms::exceeds_pixel_cap(u64::from(width), u64::from(height)) {
+            self.edit_notice =
+                Some("Image exceeds the 50-megapixel transform limit; not resized".into());
+            cx.notify();
+            return;
+        }
+        self.apply_edit(
+            ImageEditOp::Resize {
+                width,
+                height,
+                resample,
+                dpi,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The honest refusal for an in-place save, or `None` when the source
+    /// may be rewritten: animated sources (including APNG, which the GIF/
+    /// WebP probe never sees) and decode-only formats must not be silently
+    /// flattened or re-encoded, and a multi-page TIFF would lose its pages.
+    fn save_blocker(&self) -> Option<String> {
+        if self.is_multipage_tiff() {
+            return Some(
+                "A multi-page TIFF can't be saved in place without flattening its pages — use Save Image Copy".into(),
+            );
+        }
+        if self.edits.removes_background() && !omni_core::image_edit::alpha_writable(&self.format) {
+            return Some(format!(
+                "{} can't hold transparency — use Save Image Copy or Export",
+                self.format
+            ));
+        }
+        let animated = self.animated_source() || self.animated_png();
+        match save_plan(&self.format, animated) {
+            SavePlan::InPlace => None,
+            SavePlan::CopyOnly { reason } => {
+                Some(format!("{reason} — use Save Image Copy or Export"))
+            }
+        }
+    }
+
+    /// Whether the file is an animated PNG: the animation probe covers GIF
+    /// and WebP only, so PNG chunk headers are scanned up to `IDAT` for
+    /// `acTL` without reading pixel payloads.
+    fn animated_png(&self) -> bool {
+        self.format == "PNG" && png_file_is_animated(&self.path)
+    }
+
+    /// Explicit save (⌘S / Save Image, #447): decode the file's current
+    /// pixels off the main thread, fold the session's edits in (turns, crop,
+    /// size, plus a resolution override when the format can carry one), and
+    /// publish the bytes through the shared save flow — conflict-checked
+    /// against the opened stamp, staged to a no-clobber temp, re-checked,
+    /// then renamed atomically, so an external change is never overwritten.
+    /// On success the saved view becomes the new on-disk baseline and the
+    /// session starts over clean.
+    pub fn save_edits(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if !self.edits.is_dirty() {
+            return if self.keywords.draft.is_dirty() {
+                self.save_keywords(cx)
+            } else {
+                Task::ready(Ok(()))
+            };
+        }
+        if let Some(reason) = self.save_blocker() {
+            self.edit_notice = Some(reason.clone());
+            cx.notify();
+            return Task::ready(Err(reason));
+        }
+        let expected = self.shell.watch.observed();
+        let path = self.path.clone();
+        let edits = self.edits.clone();
+        let format = self.format.clone();
+        let embedded = self.embedded_profile.clone();
+        let words = self.keywords.draft.list().to_vec();
+        let words_changed = self.keywords.draft.is_dirty();
+        let plan = crate::save_flow::SavePlan::new(
+            "Saving image…".into(),
+            "The image tab moved while saving".into(),
+            "The image tab closed while saving".into(),
+        );
+        self.shell.run_save(
+            cx,
+            |this| &mut this.shell,
+            expected,
+            plan,
+            move || {
+                let source = omni_core::media_transforms::decode_upright(&path)
+                    .map_err(crate::save_flow::SaveFailure::failed)?;
+                let edited = edits.apply_to_pixels(source, 1.0);
+                encode_edited_bytes(
+                    edited,
+                    &format,
+                    &edits,
+                    embedded.as_ref(),
+                    &words,
+                    words_changed,
+                )
+            },
+            |this, cx, result| match result {
+                Ok(outcome) => {
+                    this.finish_in_place_save(outcome, cx);
+                    Ok(())
+                }
+                Err(failure) => {
+                    let message = failure.message();
+                    this.edit_notice = Some(message.clone());
+                    Err(message)
+                }
+            },
+        )
+    }
+
+    /// Adopt a completed in-place save: the written pixels are the new
+    /// baseline, so the session composes away and the dimensions become
+    /// exactly what the canvas showed at save time, and every stale decoded
+    /// cache is dropped (the save runs outside a window, so the drops carry
+    /// no window either).
+    fn finish_in_place_save(
+        &mut self,
+        outcome: crate::save_flow::SaveOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_size = outcome.stamp.len;
+        let saved = self.dimensions.map(|dims| self.edits.display_size(dims));
+        // The written file carries the session's tag now (#451): it is the
+        // embedded profile a fresh probe would read out.
+        if let Some((name, data)) = self.edits.session_profile() {
+            self.embedded_profile = Some((name.to_owned(), data.to_vec()));
+        } else if self.embedded_profile.is_some() {
+            // A formerly tagged file was honestly re-tagged sRGB.
+            if let Some(srgb) = omni_core::image_colorsync::srgb_icc_data() {
+                self.embedded_profile = Some(("sRGB".into(), srgb));
+            }
+        }
+        self.edits.mark_saved();
+        self.adopt_saved_metadata(&outcome.bytes);
+        self.crop = None;
+        if let Some(saved) = saved {
+            self.dimensions = Some(saved);
+        }
+        self.edit_notice = Some("Saved".into());
+        self.cache.update(cx, |cache, cx| cache.clear(None, cx));
+        if let Some(old) = self.large_image.take() {
+            cx.drop_image(old, None);
+        }
+        if let Some(image) = self.turned.take().and_then(|turned| turned.image) {
+            cx.drop_image(image, None);
+        }
+        self.drop_frames(None, cx);
+        self.clamp_current_pan();
+    }
+
+    /// Save Copy (#447): the session's pixels into a never-overwriting
+    /// `-edited` sibling in the source's own format. The original file and
+    /// the session's dirty state stay untouched. A multi-page TIFF copies
+    /// the edited current page as a single-image sibling — the honest
+    /// escape hatch its in-place save points at.
+    pub fn save_copy(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if !self.edits.is_dirty() && self.keywords.draft.is_dirty() {
+            return self.save_keywords_copy(cx);
+        }
+        let words = self.keywords.draft.list().to_vec();
+        let words_changed = self.keywords.draft.is_dirty();
+        let animated = self.animated_source();
+        let flattens =
+            self.edits.removes_background() && !omni_core::image_edit::alpha_writable(&self.format);
+        let result = || -> Result<PathBuf, String> {
+            match save_plan(&self.format, animated) {
+                SavePlan::InPlace => {}
+                SavePlan::CopyOnly { reason } => return Err(reason.to_owned()),
+            }
+            if flattens {
+                omni_core::media_transforms::edited_png_copy_path(&self.path)
+            } else {
+                omni_core::media_transforms::edited_copy_path(&self.path)
+            }
+            .ok_or_else(|| "This source has no writable sibling format".to_owned())
+        }();
+        let destination = match result {
+            Ok(destination) => destination,
+            Err(reason) => {
+                self.edit_notice = Some(format!("{reason} — use Export"));
+                cx.notify();
+                return Task::ready(Err(reason));
+            }
+        };
+        self.edit_notice = Some("Saving copy…".into());
+        cx.notify();
+        let path = self.path.clone();
+        let edits = self.edits.clone();
+        let out_format = if flattens {
+            "PNG".to_owned()
+        } else {
+            self.format.clone()
+        };
+        let embedded = self.embedded_profile.clone();
+        // A multi-page TIFF's session edits belong to the page on screen, so
+        // the copy carries that one page's edited pixels — the same "shown
+        // view, source untouched" semantics as an animation frame copy.
+        let page_slot = self
+            .is_multipage_tiff()
+            .then(|| self.representations[self.selected_rep].slot);
+        let dest = destination.clone();
+        let managed = omni_core::jobs::Job::new(
+            omni_core::jobs::JobKind::Convert,
+            omni_core::jobs::ConcurrencyClass::CpuBounded,
+            "Save Copy",
+            vec![path],
+            move |ctx, source_path| {
+                ctx.check()?;
+                let source = match page_slot {
+                    Some(slot) => decode_representation(source_path, slot, None)
+                        .map(DynamicImage::into_rgba8)?,
+                    None => omni_core::media_transforms::decode_upright(source_path)?,
+                };
+                ctx.check()?;
+                let edited = edits.apply_to_pixels(source, 1.0);
+                omni_core::media_transforms::plan_export(&dest, edited.dimensions())?;
+                let bytes = encode_edited_bytes(
+                    edited,
+                    &out_format,
+                    &edits,
+                    embedded.as_ref(),
+                    &words,
+                    words_changed,
+                )
+                .map_err(|failure| failure.message())?;
+                ctx.check()?;
+                let stage = omni_core::jobs::JobStage::beside(&dest).map_err(|e| e.to_string())?;
+                let staged = stage.file("copy");
+                fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+                ctx.publish(&staged, &dest, omni_core::jobs::Collision::Refuse)
+                    .map_err(|e| {
+                        if e.contains("already exists") {
+                            format!(
+                                "Refusing to overwrite an existing output: {}",
+                                dest.display()
+                            )
+                        } else {
+                            e
+                        }
+                    })?;
+                ctx.completion_message(format!("Saved copy · {}", name(&dest)));
+                Ok(())
+            },
+        );
+        let (_, rx) = crate::jobs::JobManager::global(cx)
+            .update(cx, |jobs, cx| jobs.submit_observed(managed, cx));
+        cx.spawn(async move |weak, cx| {
+            let outcome = match rx.await {
+                Ok(outcome) => outcome,
+                Err(_) => return Err("Export cancelled".to_owned()),
+            };
+            let copy_result = match outcome.state {
+                omni_core::jobs::JobState::Succeeded => {
+                    Ok(outcome.outputs.into_iter().next().unwrap_or(destination))
+                }
+                omni_core::jobs::JobState::Cancelled => Err("Export cancelled".to_owned()),
+                _ => Err(outcome
+                    .first_error
+                    .unwrap_or_else(|| "Copy failed".to_owned())),
+            };
+            let result = crate::import_copy::place_copy(copy_result, cx).await;
+            let ret = result.as_ref().map(|_| ()).map_err(|e: &String| e.clone());
+            let _ = weak.update(cx, |this, cx| {
+                this.edit_notice = Some(match &result {
+                    Ok(destination) => format!("Saved copy · {}", name(destination)),
+                    Err(reason) => format!("Copy failed · {reason}"),
+                });
+                cx.notify();
+            });
+            ret
+        })
+    }
+
+    /// Revert to Saved (#447): confirmed when dirty, then the session's
+    /// unsaved edits are discarded and the tab re-decodes the file from
+    /// disk — the file itself never changed during the session.
+    fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_dirty() {
+            return;
+        }
+        let response = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Revert to Saved?",
+            Some("Discard all unsaved image edits and reload the image from disk."),
+            &["Revert", "Cancel"],
+            cx,
+        );
+        let generation = self.shell.watch.generation();
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(0) = response.await {
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if this.shell.watch.fresh(generation) {
+                        this.edits.revert();
+                        this.keywords.draft.revert();
+                        this.after_history_change();
+                        this.edit_notice = None;
+                        this.reload(w, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The compact contextual Edit toolbar (#447): revealed by Edit Image
+    /// or any recorded edit, hidden by Done. Every button dispatches the
+    /// same registry command the palette and shortcuts use.
+    fn edit_toolbar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.editing || !self.probed || self.error.is_some() || self.svg_split {
+            return None;
+        }
+        let button = |id: &'static str,
+                      label: &'static str,
+                      command: crate::viewer_commands::ImageViewCommand,
+                      cx: &mut Context<Self>| {
+            Button::new(id).xsmall().label(label).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    // The dispatch reaches back into this view, so it runs
+                    // after this update returns — the palette's exact path.
+                    if let Some(run) = this.shell.workspace_run.clone() {
+                        let command =
+                            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command));
+                        window.defer(cx, move |window, cx| run(command, window, cx));
+                    }
+                },
+            ))
+        };
+        let toolbar = div()
+            .id("image-edit-toolbar")
+            .occlude()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_size(px(12.))
+            .child(button(
+                "image-edit-undo",
+                "Undo",
+                ImageViewCommand::Undo,
+                cx,
+            ))
+            .child(button(
+                "image-edit-redo",
+                "Redo",
+                ImageViewCommand::Redo,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-ccw",
+                "⟲ 90°",
+                ImageViewCommand::RotateViewCcw,
+                cx,
+            ))
+            .child(button(
+                "image-edit-cw",
+                "⟳ 90°",
+                ImageViewCommand::RotateViewCw,
+                cx,
+            ))
+            .child(button(
+                "image-edit-180",
+                "180°",
+                ImageViewCommand::RotateView180,
+                cx,
+            ))
+            .child(button(
+                "image-edit-flip-h",
+                "Flip H",
+                ImageViewCommand::FlipViewHorizontal,
+                cx,
+            ))
+            .child(button(
+                "image-edit-flip-v",
+                "Flip V",
+                ImageViewCommand::FlipViewVertical,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            // Selection tools (#449): the verbs over a committed selection
+            // (invert, copy/cut/delete, crop/zoom to it) live in the
+            // palette and context menu; the toolbar arms the tools.
+            .child(button(
+                "image-sel-rect",
+                "Rect Select",
+                ImageViewCommand::SelectRectangle,
+                cx,
+            ))
+            .child(button(
+                "image-sel-ellipse",
+                "Oval Select",
+                ImageViewCommand::SelectEllipse,
+                cx,
+            ))
+            .child(button(
+                "image-sel-lasso",
+                "Lasso",
+                ImageViewCommand::SelectLasso,
+                cx,
+            ))
+            .child(button(
+                "image-sel-smart-lasso",
+                "Smart Lasso",
+                ImageViewCommand::SelectSmartLasso,
+                cx,
+            ))
+            .child(button(
+                "image-sel-alpha",
+                "Instant Alpha",
+                ImageViewCommand::SelectInstantAlpha,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            // Markup tools (#454): the same registry commands the palette
+            // and context menu show; drags place items as undoable ops.
+            // The image-only kinds (polygon, star, bubble) and the
+            // signature picker ride the palette and context menu.
+            .child(button(
+                "image-markup-select",
+                "Markup",
+                ImageViewCommand::MarkupSelect,
+                cx,
+            ))
+            .child(button(
+                "image-markup-rect",
+                "□",
+                ImageViewCommand::MarkupRectangle,
+                cx,
+            ))
+            .child(button(
+                "image-markup-oval",
+                "◯",
+                ImageViewCommand::MarkupOval,
+                cx,
+            ))
+            .child(button(
+                "image-markup-arrow",
+                "➔",
+                ImageViewCommand::MarkupArrow,
+                cx,
+            ))
+            .child(button(
+                "image-markup-sketch",
+                "✎",
+                ImageViewCommand::MarkupInk,
+                cx,
+            ))
+            .child(button(
+                "image-markup-text",
+                "T",
+                ImageViewCommand::MarkupText,
+                cx,
+            ))
+            .child(button(
+                "image-markup-loupe",
+                "🔍",
+                ImageViewCommand::MarkupLoupe,
+                cx,
+            ))
+            .child(button(
+                "image-markup-color",
+                "Color",
+                ImageViewCommand::CycleMarkupColor,
+                cx,
+            ))
+            .child(button(
+                "image-markup-fill",
+                "Fill",
+                ImageViewCommand::CycleMarkupFill,
+                cx,
+            ))
+            .child(button(
+                "image-markup-width",
+                "≡",
+                ImageViewCommand::CycleMarkupWidth,
+                cx,
+            ))
+            .child(button(
+                "image-markup-text-size",
+                "Aa",
+                ImageViewCommand::CycleMarkupTextSize,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-backdrop",
+                "Background",
+                ImageViewCommand::CycleImageBackground,
+                cx,
+            ))
+            .child(div().w(px(6.)))
+            .child(button(
+                "image-edit-save",
+                "Save",
+                ImageViewCommand::SaveEdits,
+                cx,
+            ))
+            .child(button(
+                "image-edit-copy",
+                "Save Copy",
+                ImageViewCommand::SaveCopy,
+                cx,
+            ))
+            .child(button(
+                "image-edit-revert",
+                "Revert",
+                ImageViewCommand::RevertToSaved,
+                cx,
+            ))
+            .child(button(
+                "image-edit-done",
+                "Done",
+                ImageViewCommand::ToggleEdit,
+                cx,
+            ));
+        let dirty_dot = self.edits.is_dirty().then(|| {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(cx.theme().warning)
+                .mr_1()
+        });
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .children(dirty_dot)
+                        .child(toolbar),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Switch to the embedded representation at `index` (#434): re-decode
     /// off the main thread through the seam (a container frame by index, or
     /// an auxiliary member as grayscale), then adopt its dimensions live —
@@ -1643,7 +3378,31 @@ impl ImageView {
             self.representations[selected].width,
             self.representations[selected].height,
         );
+        // The seam decodes upright pixels, so oversized representations
+        // report their dimensions swapped for sideways orientations, like
+        // the probe (TIFF documents carry no orientation and swap nothing).
+        let sideways = !self.is_multipage_tiff() && self.exif.orientation >= 5;
+        let rep_dims = if sideways {
+            (rep_dims.1, rep_dims.0)
+        } else {
+            rep_dims
+        };
         self.selected_rep = selected;
+        if self.is_multipage_tiff() {
+            self.resize_debounce = None;
+            self.drop_turned(window, cx);
+            if let Some(old) = self.large_image.take() {
+                cx.drop_image(old, Some(window));
+            }
+            // A comic page's size is only known once it is decoded.
+            if rep_dims.0 > 0 {
+                self.dimensions = Some(rep_dims);
+            }
+            self.error = None;
+            self.rail.reveal(selected);
+            cx.emit(Stepped);
+            cx.notify();
+        }
         let generation = self.shell.watch.generation();
         let path = self.path.clone();
         let rep_is_large = rep_dims.0 > LARGE_IMAGE_LIMIT || rep_dims.1 > LARGE_IMAGE_LIMIT;
@@ -1653,9 +3412,17 @@ impl ImageView {
                 .max(self.downscale_target.1)
                 .max(2048)
         });
-        let work = cx
-            .background_executor()
-            .spawn(async move { decode_representation(&path, rep_slot, max_dim) });
+        let work = cx.background_executor().spawn(async move {
+            decode_representation(&path, rep_slot, max_dim).map(|decoded| {
+                let rgba = decoded.into_rgba8();
+                let dims = if rep_is_large {
+                    rep_dims
+                } else {
+                    rgba.dimensions()
+                };
+                (dims, rgba_to_render_image(rgba))
+            })
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let decoded = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -1665,17 +3432,12 @@ impl ImageView {
                     return;
                 }
                 match decoded {
-                    Ok(image) => {
-                        let rgba = image.into_rgba8();
-                        this.dimensions = if rep_is_large {
-                            Some(rep_dims)
-                        } else {
-                            Some(rgba.dimensions())
-                        };
+                    Ok((dimensions, image)) => {
+                        this.dimensions = Some(dimensions);
                         this.is_large = rep_is_large;
                         this.is_native_decoded = true;
                         this.clamp_current_pan();
-                        if let Some(old) = this.large_image.replace(rgba_to_render_image(rgba)) {
+                        if let Some(old) = this.large_image.replace(image) {
                             cx.drop_image(old, Some(window));
                         }
                         this.error = None;
@@ -1897,20 +3659,31 @@ impl ImageView {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loupe.invalidate(Some(window), cx);
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         if self.resize_focused(window, cx) {
             window.focus(&self.shell.focus);
         }
         self.resize_dialog = None;
+        self.close_export_dialog(window, cx);
+        // A reload replaces the pixels the panel previews over, so the
+        // draft no longer means what it showed (#450); closing is the safe
+        // outcome (the draft was never committed).
+        self.adjust = None;
+        self.profile_picker = None;
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
+        self.rail.clear(cx);
+        self.representations.clear();
         self.error = None;
         self.dimensions = None;
         self.animation = None;
-        self.transport = Transport::default();
-        self.frames = None;
+        // A paused frame survives the reload (and restores a session); the
+        // probe clamps it to the new frame count.
+        self.transport = Transport::restored(self.transport.paused_frame());
+        self.drop_frames(Some(window), cx);
         self.frame_shown_at = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
@@ -1932,18 +3705,26 @@ impl ImageView {
 
         let path = self.path.clone();
         let target = downscale_target_for_bounds(self.viewport_bounds);
+        let page = self.selected_rep;
         let work = cx
             .background_executor()
-            .spawn(async move { probe_image_on_disk(&path, target) });
+            .spawn(async move { probe_image_page(&path, target, page) });
+        // #462: the file's recorded resolution travels with the probe, so
+        // the printout scale definition has an honest dpi on every reload.
+        let dpi_path = self.path.clone();
+        let dpi_work = cx
+            .background_executor()
+            .spawn(async move { omni_core::presentation::image_dpi(&dpi_path) });
 
         self.load_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let outcome = work.await;
+            let (outcome, dpi) = futures::future::join(work, dpi_work).await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     if let Ok(
                         ProbedImage::Large { image, .. }
                         | ProbedImage::NativeDecoded { image, .. }
-                        | ProbedImage::Svg { image, .. },
+                        | ProbedImage::Svg { image, .. }
+                        | ProbedImage::Animation { frames: image, .. },
                     ) = outcome.result
                     {
                         cx.drop_image(image, Some(window));
@@ -1951,17 +3732,25 @@ impl ImageView {
                     return;
                 }
                 this.shell.watch.observe(outcome.stamp);
+                this.dpi = dpi;
                 this.file_size = outcome.file_size;
                 this.format = outcome.format;
                 let orientation = outcome.exif.orientation;
                 this.exif = outcome.exif;
+                this.keywords.draft.load(this.exif.insight.keywords.clone());
                 this.animation = outcome.animation;
                 this.native_info = outcome.native_info;
                 this.raster_alpha = outcome.raster_alpha;
+                this.embedded_profile = outcome.embedded_profile;
                 this.representations = outcome.representations;
-                this.selected_rep = 0;
+                this.selected_rep =
+                    image_reps_model::resolve_representation(&this.representations, page);
+                if this.format == "TIFF" {
+                    this.rail.reveal(this.selected_rep);
+                }
                 this.svg_info = outcome.svg_info;
                 this.svg_text = outcome.svg_text;
+                this.drawing = None;
                 this.cache
                     .update(cx, |cache, _| cache.set_orientation(orientation));
                 this.probed = true;
@@ -2006,12 +3795,34 @@ impl ImageView {
                         }
                         this.error = None;
                     }
+                    Ok(ProbedImage::Animation {
+                        dimensions,
+                        frames,
+                        truncated,
+                    }) => {
+                        this.is_large = false;
+                        this.is_native_decoded = false;
+                        this.dimensions = Some(dimensions);
+                        this.clamp_current_pan();
+                        let count = frames.frame_count();
+                        this.transport.frame = this.transport.frame.min(count - 1);
+                        this.rail.reveal(this.transport.frame);
+                        this.frames_truncated = truncated.then(|| format!("First {count} frames"));
+                        this.frames = Some(frames);
+                        this.error = None;
+                    }
                     Ok(ProbedImage::Svg {
                         dimensions,
                         target,
                         capped,
                         image,
+                        drawing,
                     }) => {
+                        let redraw = drawing.is_some() && !this.layer_flips.is_empty();
+                        if let Some((drawing, svg)) = drawing {
+                            this.drawing = Some(drawing);
+                            this.svg_text = Some(svg);
+                        }
                         // Rendered off the main thread; the SVG draws through
                         // its own Arc<RenderImage> (no GPUI asset load).
                         this.is_large = capped;
@@ -2023,6 +3834,10 @@ impl ImageView {
                             cx.drop_image(old, Some(window));
                         }
                         this.error = None;
+                        if redraw {
+                            // Layer choices outlive a reload.
+                            this.redraw_layers(window, cx);
+                        }
                     }
                     Err(reason) => {
                         this.is_large = false;
@@ -2030,6 +3845,10 @@ impl ImageView {
                         this.dimensions = None;
                         this.error = Some(reason);
                     }
+                }
+                // Nothing to hold a frame of: forget the paused position.
+                if this.frames.is_none() {
+                    this.transport = Transport::default();
                 }
                 cx.notify();
             });
@@ -2050,10 +3869,17 @@ impl ImageView {
         let path = self.path.clone();
         let orientation = self.exif.orientation;
         let native_decoded = self.is_native_decoded;
+        let slot = self
+            .representations
+            .get(self.selected_rep)
+            .map(|rep| rep.slot);
         self.resize_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
             Timer::after(Duration::from_millis(400)).await;
             let work = cx.background_executor().spawn(async move {
-                if native_decoded {
+                if let Some(slot) = slot {
+                    decode_representation(&path, slot, Some(target.0.max(target.1).max(2048)))
+                        .map(|d| rgba_to_render_image(d.into_rgba8()))
+                } else if native_decoded {
                     decode_native_image(&path, Some(target.0.max(target.1).max(2048)))
                         .map(|d| rgba_to_render_image(d.into_rgba8()))
                 } else {
@@ -2092,7 +3918,7 @@ impl ImageView {
     /// watch generation guard discards results across reloads or tab closes,
     /// and the `Downsampled` notice reflects the new plan's capping verdict.
     fn schedule_svg_rescale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.format != "SVG"
+        if !self.is_vector()
             || !self.probed
             || self.error.is_some()
             || self.svg_split
@@ -2126,7 +3952,7 @@ impl ImageView {
                     })
                     .await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.shell.watch.fresh(generation) || this.format != "SVG" {
+                if !this.shell.watch.fresh(generation) || !this.is_vector() {
                     if let Ok(raster) = result {
                         cx.drop_image(raster.image, Some(window));
                     }
@@ -2212,13 +4038,13 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Esc leaves a slideshow or the resize dialog; Esc and Return drive crop
-    /// mode; otherwise keys pass through.
+    /// Esc drops the loupe lens, then the resize dialog; Esc and Return
+    /// drive crop mode; otherwise keys pass through.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        if event.keystroke.key == "escape" && self.stop_slideshow(cx) {
+        if event.keystroke.key == "escape" && self.loupe.dismiss(Some(window), cx) {
             cx.stop_propagation();
             return;
         }
@@ -2227,7 +4053,30 @@ impl ImageView {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key == "escape" && self.export_dialog.is_some() {
+            self.close_export_dialog(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if event.keystroke.key == "escape" && self.adjust.is_some() {
+            self.close_adjust_panel(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.crop.is_none() {
+            // Live Text (#452), a markup session (#454) or a selection
+            // session (#449) owns Esc while anything is active; Enter
+            // closes a polygon drag.
+            if event.keystroke.key == "enter" && !self.markup.poly_points.is_empty() {
+                self.commit_polygon(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if event.keystroke.key == "escape"
+                && (self.dismiss_live_text(cx) || self.cancel_markup_tool(cx) || self.deselect(cx))
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         match event.keystroke.key.as_str() {
@@ -2240,22 +4089,68 @@ impl ImageView {
         cx.stop_propagation();
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.crop.is_some() {
             self.crop_drag_start(event.position, cx);
+        } else if self.live_text_active() {
+            self.live_text_drag_start(event.position, cx);
+        } else if self.error.is_none() && self.markup.tool.is_some() {
+            // An armed markup tool routes presses into draft anchoring or
+            // item selection instead of panning (#454).
+            self.markup_drag_start(event.position, window, cx);
+            // A double-click on a callout reopens its words.
+            if event.click_count == 2 && self.selected_callout() {
+                self.markup.drag = None;
+                self.edit_markup_text(window, cx);
+                // Or this press would pull focus back to the viewer.
+                window.prevent_default();
+            }
+        } else if self.error.is_none() && self.selection.tool.is_some() {
+            // An armed selection tool routes drags into selection drawing
+            // instead of panning (#449).
+            self.selection_drag_start(event.position, cx);
         } else if self.error.is_none() {
             self.drag_last = Some(event.position);
         }
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loupe.active() {
+            self.loupe_pointer(event.position);
+            cx.notify();
+        }
         if !event.dragging() {
             self.drag_last = None;
             self.crop_drag_end();
+            self.selection_drag_end(cx);
+            self.live_text_drag_end();
+            self.markup_drag_end(window, cx);
+            return;
+        }
+        if self.live_text_active() {
+            self.live_text_drag_move(event.position, cx);
             return;
         }
         if self.crop.is_some() {
             self.crop_drag_move(event.position, cx);
+            return;
+        }
+        if self.markup.draft.is_some() || self.markup.drag.is_some() {
+            self.markup_drag_move(event.position, cx);
+            return;
+        }
+        if self.selection.drag.is_some() {
+            self.selection_drag_move(event.position, cx);
             return;
         }
         let Some(last) = self.drag_last else {
@@ -2272,9 +4167,12 @@ impl ImageView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.drag_last = None;
         self.crop_drag_end();
+        self.selection_drag_end(cx);
+        self.live_text_drag_end();
+        self.markup_drag_end(window, cx);
     }
 }
 
@@ -2358,7 +4256,10 @@ impl ImageView {
 
 impl TabCapabilities for gpui::Entity<ImageView> {
     fn edits(&self) -> Option<&dyn TabEdits> {
-        None
+        // The image edit session (#447): a dirty session drives the
+        // tab-strip dot, the close prompts and preview replacement, and ⌘S
+        // lands in the session's conflict-checked in-place save.
+        Some(self)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -2385,6 +4286,14 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         self.read(cx).inspector_preview(path)
     }
 
+    fn inspector_media(
+        &self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<crate::media_inspector::InspectorMedia> {
+        metadata::inspector_media(self, window, cx)
+    }
+
     fn footer_detail(
         &self,
         _: &TabSummary,
@@ -2395,8 +4304,8 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         if let Some(notice) = image.footer_notice() {
             info.prepend(notice);
         }
-        if image.slideshow_running() {
-            info.prepend(&format!("Slideshow {} s", image.slideshow_seconds()));
+        if let Some(notice) = image.edit_notice.as_deref() {
+            info.prepend(notice);
         }
         if let Some(frames) = image.frames.as_ref()
             && image.is_animated()
@@ -2407,6 +4316,9 @@ impl TabCapabilities for gpui::Entity<ImageView> {
                 image.transport.frame + 1,
                 frames.frame_count()
             ));
+        }
+        if let Some(selection) = image.selection_readout() {
+            info.prepend(&selection);
         }
         image.footer_error().map(str::to_owned)
     }
@@ -2440,6 +4352,7 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         let view = self.read(cx);
         Some(
             view.resize_focus(cx)
+                .or_else(|| view.export_focus())
                 .unwrap_or_else(|| view.shell.focus.clone()),
         )
     }
@@ -2447,6 +4360,16 @@ impl TabCapabilities for gpui::Entity<ImageView> {
     fn element(&self) -> gpui::AnyElement {
         use gpui::IntoElement as _;
         self.clone().into_any_element()
+    }
+}
+
+impl TabEdits for gpui::Entity<ImageView> {
+    fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.read(cx).is_dirty()
+    }
+
+    fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {
+        self.update(cx, |view, cx| view.save_edits(cx))
     }
 }
 
@@ -2481,19 +4404,29 @@ impl Focusable for ImageView {
 
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.is_animated() {
-            let source = gpui::Resource::Path(self.path.clone().into());
-            self.frames = self
-                .cache
-                .update(cx, |cache, cx| cache.load(&source, window, cx))
-                .and_then(Result::ok);
-        }
         self.sync_cache_result(cx);
-        let turned = if self.orientation.is_identity() {
+        // #462: the 100% unit follows the live scale definition and the
+        // screen's own metrics; SVG has no image pixels to scale.
+        self.display_unit = if self.is_vector() {
+            1.0
+        } else {
+            omni_core::presentation::image_points_per_pixel(
+                crate::slideshow::viewer_settings(cx).actual_size,
+                crate::slideshow::display_metrics(window, cx),
+                self.dpi,
+            )
+        };
+        // The Adjust Color panel (#450) always derives through the `turned`
+        // path: even a neutral draft flows through it so the histogram has a
+        // display raster to bin, and a non-neutral draft folds in as the
+        // non-destructive preview.
+        let turned = if self.edits.is_untouched() && self.adjust.is_none() {
             None
         } else {
             let base = if self.svg_split {
                 self.svg_preview_image.clone()
+            } else if self.frames.is_some() {
+                self.frames.clone()
             } else if self.is_large || self.is_native_decoded {
                 self.large_image.clone()
             } else if self.probed && self.error.is_none() {
@@ -2534,38 +4467,73 @@ impl Render for ImageView {
         let menu_path = self.path.clone();
         let weak_menu = cx.weak_entity();
         let is_svg_menu = self.format == "SVG";
+        let is_drawing_menu = self.format == "DXF";
         // The context menu is generated once per open from the registry
         // rows the palette and shortcuts already show (ViewerShell), with
         // the same applicability truth as the palette: transform presets
         // only for sources they apply to, the SVG split only on SVG tabs,
         // plus the shared #326 tail.
-        let context_menu =
-            move |menu: PopupMenu, w: &mut Window, menu_cx: &mut Context<PopupMenu>| {
-                use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-                let view = weak_menu.upgrade();
-                let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                    let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
-                        return false;
-                    };
-                    if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
-                        return is_svg_menu;
+        let context_menu = move |menu: PopupMenu,
+                                 w: &mut Window,
+                                 menu_cx: &mut Context<PopupMenu>| {
+            use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+            let view = weak_menu.upgrade();
+            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
+                // #459: the unified Print row rides the image tab's
+                // context menu alongside the image verbs.
+                if matches!(c, Command::Print) {
+                    return true;
+                }
+                // #650: formats whose metadata can be written.
+                if matches!(c, Command::EditMetadata) {
+                    return omni_core::metadata_io::EditTarget::of(&menu_path).is_some();
+                }
+                // #630: custom-size export and the named vector verbs.
+                if matches!(c, Command::Convert) {
+                    return is_svg_menu || is_drawing_menu;
+                }
+                if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
+                    return omni_core::thumbnail::MediaKind::of(&menu_path).is_some();
+                }
+                if matches!(c, Command::WatermarkImage) {
+                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path)
+                        .is_some_and(|info| omni_core::convert::supports_watermark(&info));
+                }
+                if matches!(
+                    c,
+                    Command::ExportSvgPdf
+                        | Command::OptimizeSvg
+                        | Command::TraceImage
+                        | Command::ExportDrawingSvg
+                        | Command::ExportDrawingPdf
+                        | Command::ExportDrawingPng
+                ) {
+                    return omni_core::convert::SourceInfo::from_path_hint(&menu_path).is_some_and(
+                        |info| crate::convert_sheet::vector_command_offers(info.format, *c),
+                    );
+                }
+                let Command::Viewer(ViewerCommand::Image(image_cmd)) = c else {
+                    return false;
+                };
+                if matches!(image_cmd, ImageViewCommand::ToggleSvgSource) {
+                    return is_svg_menu;
+                }
+                if !view
+                    .as_ref()
+                    .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
+                {
+                    return false;
+                }
+                match image_cmd.preset() {
+                    Some(preset) => {
+                        omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
                     }
-                    if !view
-                        .as_ref()
-                        .is_some_and(|view| view.read(menu_cx).offers(*image_cmd, menu_cx))
-                    {
-                        return false;
-                    }
-                    match image_cmd.preset() {
-                        Some(preset) => {
-                            omni_core::media_transforms::convert_preset_applies(&menu_path, preset)
-                        }
-                        None => true,
-                    }
-                })
-                .build();
-                crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
-            };
+                    None => true,
+                }
+            })
+            .build();
+            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+        };
 
         let content: gpui::AnyElement = if let Some(reason) = self.error.clone() {
             crate::viewer_shell::render_error_card(
@@ -2663,7 +4631,11 @@ impl Render for ImageView {
             )
             .relative()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            // #462: the Viewer Canvas Background preference, live.
+            .bg(crate::slideshow::canvas_color(
+                crate::slideshow::viewer_settings(cx),
+                cx,
+            ))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -2671,6 +4643,7 @@ impl Render for ImageView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
             .children(self.checkerboard(cx))
+            .children(self.matte(cx))
             .child(
                 image_cache(TabImageCacheProvider(self.cache.clone()))
                     .size_full()
@@ -2679,7 +4652,16 @@ impl Render for ImageView {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .children(self.crop_overlay(cx))
+            .children(self.selection_overlay(cx))
+            .children(self.live_text_overlay(cx))
+            .children(self.markup_overlay(cx))
+            .children(self.signature_picker_overlay(cx))
             .children(self.resize_card(cx))
+            .children(self.export_card(cx))
+            .children(self.loupe_lens(window, cx))
+            .children(self.adjust_card(cx))
+            .children(self.profile_card(cx))
+            .children(self.edit_toolbar(cx))
             .context_menu(context_menu);
 
         let body = if self.svg_split
@@ -2779,7 +4761,21 @@ impl Render for ImageView {
                 )
                 .child(right_col)
                 .into_any_element()
-        } else if let Some(rail) = self.representation_rail(cx) {
+        } else if self.is_multipage_tiff() {
+            div()
+                .size_full()
+                .flex()
+                .when(self.shows_tiff_rail(), |d| d.child(self.tiff_rail(cx)))
+                .child(div().flex_1().h_full().min_w_0().child(preview_surface))
+                .into_any_element()
+        } else if self.is_animated() {
+            div()
+                .size_full()
+                .flex()
+                .when(self.shows_frame_strip(), |d| d.child(self.frame_strip(cx)))
+                .child(div().flex_1().h_full().min_w_0().child(preview_surface))
+                .into_any_element()
+        } else if let Some(rail) = self.layer_rail(cx).or_else(|| self.representation_rail(cx)) {
             // Multi-representation containers (#434): a slim rail above the
             // canvas switches the rendered size/auxiliary member. Everything
             // dispatches through the shared viewer command path.
