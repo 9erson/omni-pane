@@ -203,21 +203,56 @@ impl JobContext {
         requested: &Path,
         collision: Collision,
     ) -> Result<PathBuf, String> {
+        let mut published = self.publish_all([(staged, requested.to_path_buf())], collision)?;
+        published.pop().ok_or_else(|| "Nothing was written".into())
+    }
+
+    /// [`JobContext::publish`] for the `(staged, requested)` files of one
+    /// result: all of them or none. Cancellation is only checked before the
+    /// first; a later failure removes the files this call created.
+    pub fn publish_all<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a Path, PathBuf)>,
+        collision: Collision,
+    ) -> Result<Vec<PathBuf>, String> {
         self.check()?;
         if let Some(stamp) = self.stamp
             && (stamp.is_none() || SourceStamp::read(&self.source) != stamp)
         {
             return Err("The source changed on disk; nothing was written".into());
         }
-        let bytes = fs::metadata(staged).map_err(|e| e.to_string())?.len();
-        self.guard.add_bytes(bytes).map_err(|e| e.to_string())?;
-        let output = publish_no_clobber(staged, requested, collision).map_err(|e| e.to_string())?;
-        self.record(JobItemOutcome::Written {
-            source: self.source.clone(),
-            output: output.clone(),
-            bytes,
-        });
-        Ok(output)
+        let mut written: Vec<(PathBuf, u64)> = Vec::new();
+        for (staged, requested) in files {
+            let placed = fs::metadata(staged)
+                .map_err(|e| e.to_string())
+                .and_then(|meta| {
+                    let bytes = meta.len();
+                    self.guard.add_bytes(bytes).map_err(|e| e.to_string())?;
+                    let output = publish_no_clobber(staged, &requested, collision)
+                        .map_err(|e| e.to_string())?;
+                    Ok((output, bytes))
+                });
+            match placed {
+                Ok(file) => written.push(file),
+                Err(message) => {
+                    for (output, _) in &written {
+                        let _ = fs::remove_file(output);
+                    }
+                    return Err(message);
+                }
+            }
+        }
+        Ok(written
+            .into_iter()
+            .map(|(output, bytes)| {
+                self.record(JobItemOutcome::Written {
+                    source: self.source.clone(),
+                    output: output.clone(),
+                    bytes,
+                });
+                output
+            })
+            .collect())
     }
 
     /// Record the current item as skipped.

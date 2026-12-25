@@ -271,24 +271,143 @@ fn optimizing_reports_the_size_change() {
     assert!(message.starts_with("Wrote small.png ("), "{message}");
 }
 
+#[cfg(unix)]
 #[test]
-fn a_cancelled_conversion_leaves_nothing_behind() {
+fn a_conversion_cancelled_while_its_tool_runs_stops_the_tool() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let source = fixture(dir.path(), "a.png");
-    let (route, values) = route(&source, OperationKind::Convert, FormatId::Jpeg);
-    let wanted = dir.path().join("a.jpg");
-    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
-    let id = queue.enqueue(job(tools(), file_job(&source, route, values, &wanted)), 0);
-    let run = queue.start_ready(0).remove(0);
-    queue.cancel(id, 0);
-    let report = run.run();
-    queue.finish(id, report, 1);
-
-    let left: Vec<_> = std::fs::read_dir(dir.path())
+    let engines = tempfile::tempdir().unwrap();
+    let (tools, caps) = fake_tools(engines.path());
+    let started = engines.path().join("started");
+    let ffmpeg = engines.path().join("ffmpeg");
+    // Writes good output, then lingers: only cancellation can make this fail.
+    std::fs::write(
+        &ffmpeg,
+        format!(
+            "#!/bin/sh\nfor last; do :; done; printf media > \"$last\"; : > '{}'; exec sleep 5\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let source = dir.path().join("a.wav");
+    std::fs::write(&source, "input").unwrap();
+    let info = SourceInfo::from_path(&source).unwrap();
+    let found = resolve_route(&info, OperationKind::Convert, FormatId::Mp3, None, &caps)
         .unwrap()
-        .map(|entry| entry.unwrap().file_name())
+        .route;
+    let wanted = dir.path().join("a.mp3");
+    let ran = Arc::new(Mutex::new(None));
+    let seen = ran.clone();
+    let probe = source.clone();
+
+    finish(Job::new(
+        JobKind::Convert,
+        ConcurrencyClass::HeavyExclusive,
+        "Cancelled",
+        vec![source.clone()],
+        move |ctx, _| {
+            let token = ctx.cancel_token().clone();
+            let started = started.clone();
+            let canceller = std::thread::spawn(move || {
+                while !started.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                token.cancel();
+            });
+            let outcome = convert_beside(
+                ctx,
+                tools,
+                Route::from(&found),
+                Source::file(&probe),
+                &found.schema.defaults(&info),
+                &wanted,
+                Collision::NumberFrom(1),
+            );
+            *seen.lock().unwrap() = Some(outcome.map(|_| ()));
+            canceller.join().unwrap();
+            Ok(())
+        },
+    ));
+
+    let outcome = ran.lock().unwrap().take().expect("the route ran");
+    // The tool runner's own refusal, not the later one from publishing.
+    let message = outcome.unwrap_err();
+    assert!(message.starts_with("Audio job cancelled"), "{message}");
+    assert_eq!(listing(dir.path()), ["a.wav"]);
+}
+
+/// Two staged outputs and the job context to publish them with.
+fn publishing<T: Send + 'static>(
+    dir: &Path,
+    publish: impl Fn(&JobContext, &[Output]) -> T + Send + Sync + 'static,
+) -> (Done, T) {
+    let staged = tempfile::tempdir().unwrap();
+    let outputs: Vec<Output> = ["one.txt", "two.txt"]
+        .into_iter()
+        .map(|name| {
+            let path = staged.path().join(name);
+            std::fs::write(&path, "new").unwrap();
+            Output {
+                path,
+                name: name.to_owned(),
+            }
+        })
         .collect();
-    assert_eq!(left, ["a.png"]);
+    let source = dir.join("source");
+    std::fs::write(&source, "input").unwrap();
+    let result = Arc::new(Mutex::new(None));
+    let seen = result.clone();
+    let record = finish(Job::new(
+        JobKind::Convert,
+        ConcurrencyClass::CpuBounded,
+        "Publish",
+        vec![source],
+        move |ctx, _| {
+            *seen.lock().unwrap() = Some(publish(ctx, &outputs));
+            Ok(())
+        },
+    ));
+    let result = result.lock().unwrap().take().unwrap();
+    (record, result)
+}
+
+#[test]
+fn cancelling_between_two_outputs_does_not_leave_only_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_path_buf();
+
+    let (_, published) = publishing(dir.path(), move |ctx, outputs| {
+        let files = outputs.iter().enumerate().map(|(index, output)| {
+            if index == 1 {
+                ctx.cancel_token().cancel();
+            }
+            (output.path.as_path(), folder.join(&output.name))
+        });
+        ctx.publish_all(files, Collision::Refuse).map(|_| ())
+    });
+
+    assert_eq!(published, Ok(()));
+    assert_eq!(listing(dir.path()), ["one.txt", "source", "two.txt"]);
+}
+
+#[test]
+fn a_taken_second_name_leaves_none_of_the_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("two.txt"), "mine").unwrap();
+    let wanted = dir.path().join("one.txt");
+
+    let (record, published) = publishing(dir.path(), move |ctx, outputs| {
+        publish(ctx, outputs, &wanted, Collision::Refuse)
+    });
+
+    assert!(published.unwrap_err().ends_with("two.txt already exists"));
+    assert_eq!(listing(dir.path()), ["source", "two.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("two.txt")).unwrap(),
+        "mine"
+    );
+    assert!(record.names.is_empty(), "{:?}", record.names);
 }
 
 #[test]

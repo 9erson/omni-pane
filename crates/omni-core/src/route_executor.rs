@@ -474,20 +474,20 @@ fn slide_output(path: PathBuf, stem: &str) -> Output {
 }
 
 /// Publish every output beside `wanted`, never over an existing file,
-/// returning the name the first one got.
+/// returning the name the first one got. A failure publishes none.
 pub fn publish(
     ctx: &JobContext,
     outputs: &[Output],
     wanted: &Path,
     collision: Collision,
 ) -> Result<PathBuf, String> {
-    let mut first = None;
-    for output in outputs {
-        let requested = wanted.with_file_name(&output.name);
-        let published = ctx.publish(&output.path, &requested, collision)?;
-        first.get_or_insert(published);
-    }
-    first.ok_or_else(|| "Nothing was written".into())
+    let files = outputs
+        .iter()
+        .map(|output| (output.path.as_path(), wanted.with_file_name(&output.name)));
+    ctx.publish_all(files, collision)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Nothing was written".into())
 }
 
 /// [`execute`] in a stage beside `wanted`, then [`publish`].
