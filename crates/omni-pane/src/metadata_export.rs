@@ -10,8 +10,8 @@ use crate::Workspace;
 
 impl Workspace {
     /// A selection manifest needs two or more files.
-    pub(crate) fn selection_metadata_offered(&self, cx: &App) -> bool {
-        self.multi_selection(cx).len() >= 2
+    pub(crate) fn selection_metadata_offered(&self, tab: omni_core::Id, cx: &App) -> bool {
+        self.multi_selection_for(tab, cx).len() >= 2
     }
 
     /// The report for one file: the menu's target, else the active tab's.

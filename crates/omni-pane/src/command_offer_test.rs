@@ -895,3 +895,62 @@ fn regression_a_background_pane_menu_reflects_its_own_tab(cx: &mut TestAppContex
     let front = h.assert_menu_matches(cx, foreground, is_pdf);
     assert!(!front.contains(&pdf(PdfCommand::DeletePages)));
 }
+
+/// The other pane's selection is left behind once a background tab's row
+/// runs, so its menu is not judged by it.
+#[gpui::test]
+fn regression_a_background_menu_ignores_the_active_listings_selection(cx: &mut TestAppContext) {
+    let dir = folder("selection", &[("x.txt", b"x"), ("y.txt", b"y")]);
+    animated_gif(&dir.join("a.gif"));
+    let h = open(cx, vec![dir.join("a.gif")]);
+    let background = h.current(cx);
+    let before = h.menu(cx, background);
+    assert!(before.contains(&Command::GenerateThumbnail));
+
+    h.run(cx, Command::SplitRight);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |workspace, cx| {
+                let listing = omni_core::Resource::Directory(dir.clone());
+                workspace.add(listing, false, window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let listing = h.current(cx);
+    let files = cx.update(|cx| {
+        let view = &h.workspace.read(cx).views[&listing];
+        view.as_directory().expect("a listing").clone()
+    });
+    cx.update(|cx| {
+        files.update(cx, |files, cx| {
+            files.select_paths_for_test(&[dir.join("x.txt"), dir.join("y.txt")]);
+            cx.notify();
+        });
+        h.workspace.update(cx, |_, cx| cx.notify());
+    });
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(h.workspace.read(cx).multi_selection(cx).len(), 2));
+
+    assert_eq!(h.menu(cx, background), before);
+    assert!(
+        h.offered(cx, background)
+            .contains(&Command::GenerateThumbnail)
+    );
+}
+
+#[gpui::test]
+fn regression_an_unsaved_imports_menu_has_no_path_rows(cx: &mut TestAppContext) {
+    let dir = folder("import", &[("seed.txt", b"seed")]);
+    let h = open(cx, vec![dir.join("seed.txt")]);
+    crate::clipboard_import::pasteboard_fixture(vec![(
+        "public.png".to_owned(),
+        b"\x89PNG\r\n\x1a\npixels".to_vec(),
+    )]);
+    h.run(cx, Command::NewFromClipboard);
+    let tab = h.current(cx);
+    cx.update(|cx| assert!(h.workspace.read(cx).is_import(tab)));
+
+    let menu = h.assert_menu_matches(cx, tab, is_image);
+    assert!(!menu.contains(&Command::EditMetadata));
+}

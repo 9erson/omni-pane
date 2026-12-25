@@ -1670,7 +1670,18 @@ impl Workspace {
     /// The selection of two or more files that batch commands act on, in the
     /// order the Inspector summarises it. Empty otherwise.
     pub(crate) fn multi_selection(&self, cx: &App) -> Vec<PathBuf> {
-        if let Some(paths) = &self.inspected_multi {
+        self.multi_selection_for(self.state.current(), cx)
+    }
+
+    /// [`Self::multi_selection`] as `tab` will read it: running a row from a
+    /// background tab's menu activates the tab first, which drops an unpinned
+    /// Get Info selection and leaves the other pane's listing behind (#692).
+    pub(crate) fn multi_selection_for(&self, tab: omni_core::Id, cx: &App) -> Vec<PathBuf> {
+        let inspected = self
+            .inspected_multi
+            .as_ref()
+            .filter(|_| tab == self.state.current() || self.inspected.is_pinned());
+        if let Some(paths) = inspected {
             return if paths.len() >= 2 {
                 paths.clone()
             } else {
@@ -1679,7 +1690,7 @@ impl Workspace {
         }
         let live = self
             .views
-            .get(&self.state.current())
+            .get(&tab)
             .and_then(|v| v.as_directory())
             .map(|files| files.read(cx).selected_paths())
             .unwrap_or_default();

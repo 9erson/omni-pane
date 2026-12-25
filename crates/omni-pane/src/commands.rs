@@ -3968,7 +3968,8 @@ impl CommandGate<'_> {
                 Command::Slideshow(_) => self.slideshow_active,
                 Command::ZoomAll(_) => self.has_media_tabs,
                 Command::ExportSelectionMetadata(_) => {
-                    self.workspace.selection_metadata_offered(self.cx)
+                    self.workspace
+                        .selection_metadata_offered(self.current, self.cx)
                 }
                 Command::CancelCurrentJob | Command::CancelAllJobs => self.has_active_jobs,
                 Command::ShowJobs => true,
@@ -4004,7 +4005,7 @@ impl CommandGate<'_> {
                 },
                 &FileRows {
                     convert_source: self.convert_source.as_ref(),
-                    selection: &|| self.workspace.multi_selection(self.cx),
+                    selection: &|| self.workspace.multi_selection_for(self.current, self.cx),
                 },
                 view_offers,
                 command,

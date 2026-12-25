@@ -786,6 +786,7 @@ impl TabView {
             .is_some_and(|viewer| viewer.dispatch(cmd, w, cx))
     }
 
+    /// The EPUB view, for the live-selection palette gate and tests.
     #[cfg(test)]
     pub(super) fn as_epub(&self) -> Option<&Entity<EpubView>> {
         match self {
@@ -793,8 +794,6 @@ impl TabView {
             _ => None,
         }
     }
-
-    /// The EPUB view, for the live-selection palette gate and tests.
 
     /// The large-file view, for the #416 password card's archive gate.
     pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {

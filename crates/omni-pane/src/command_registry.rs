@@ -4650,13 +4650,18 @@ struct PathFactKey {
     stamp: PathStamp,
 }
 
+/// Comfortably more files than panes can show at once, so that visible tabs
+/// never evict each other.
+const PATH_FACTS_CAPACITY: usize = 32;
+
 /// Per-window memoization cache for expensive inputs to
 /// `Workspace::command_gate` (#655). Keyed strictly on cheap metadata
 /// `(kind, path, modified, len)` and `(doc, buffer_revision)` so repeated
 /// evaluations do zero file reads and zero content sniffing.
 #[derive(Default)]
 pub(crate) struct CommandGateCache {
-    path_facts: Option<(PathFactKey, GatePathFacts)>,
+    /// Most recently used last, at most [`PATH_FACTS_CAPACITY`].
+    path_facts: Vec<(PathFactKey, GatePathFacts)>,
     json_sniff: Option<(omni_core::Id, u64, bool)>,
 }
 
@@ -4697,22 +4702,26 @@ impl CommandGateCache {
         stamp: PathStamp,
         compute: impl FnOnce() -> GatePathFacts,
     ) -> GatePathFacts {
-        if let Some((cached_key, cached_facts)) = &self.path_facts
-            && cached_key.kind == kind
-            && cached_key.path == path
-            && cached_key.stamp == stamp
-        {
-            return cached_facts.clone();
+        let cached = self
+            .path_facts
+            .iter()
+            .position(|(key, _)| key.kind == kind && key.path == path)
+            .map(|index| self.path_facts.remove(index));
+        let (key, facts) = match cached {
+            Some((key, facts)) if key.stamp == stamp => (key, facts),
+            _ => (
+                PathFactKey {
+                    kind,
+                    path: path.to_path_buf(),
+                    stamp,
+                },
+                compute(),
+            ),
+        };
+        if self.path_facts.len() >= PATH_FACTS_CAPACITY {
+            self.path_facts.remove(0);
         }
-        let facts = compute();
-        self.path_facts = Some((
-            PathFactKey {
-                kind,
-                path: path.to_path_buf(),
-                stamp,
-            },
-            facts.clone(),
-        ));
+        self.path_facts.push((key, facts.clone()));
         facts
     }
 }
@@ -6514,6 +6523,17 @@ mod browser_nav_tests {
         });
         assert_eq!(calls, 2, "changed metadata key must recompute");
         assert!(third.is_svg);
+
+        // A second file, as in another pane, does not evict the first.
+        for _ in 0..2 {
+            for other in [Path::new("/tmp/other.png"), path] {
+                cache.path_facts_with(ViewerKind::Image, other, Some((Some(t2), 42)), || {
+                    calls += 1;
+                    GatePathFacts::default()
+                });
+            }
+        }
+        assert_eq!(calls, 3, "each path is computed once");
 
         // JSON content sniff memoizes on `(doc, revision)`.
         let mut sniff_calls = 0;
