@@ -6,7 +6,7 @@ use crate::{
     file_watch,
     tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture},
     viewer_commands::{Model3dCommand, ViewerCommand},
-    viewer_shell::{ViewerMenuBuilder, ViewerShell, fill_popup_menu, render_error_card},
+    viewer_shell::{ViewerShell, fill_popup_menu, render_error_card},
 };
 use gpui::Role;
 use gpui::{
@@ -1781,11 +1781,7 @@ impl Render for ModelView {
                 )
                 .into_any_element()
         };
-        let rows = menu_rows(
-            self.shell.load.probed && model3d::source_split_format(format),
-            model3d::vision_handoff_available(macos_major_version()),
-            omni_core::convert::SourceInfo::from_path_hint(self.watch_path()).is_some(),
-        );
+        let rows = self.menu_entries();
         let run = self.shell.workspace_run.clone();
         surface
             .child(content)
@@ -1793,23 +1789,39 @@ impl Render for ModelView {
     }
 }
 
-fn menu_rows(
-    source_split: bool,
-    vision_handoff: bool,
-    mesh_export: bool,
-) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
-    ViewerMenuBuilder::registry(|cmd| match cmd {
-        Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit)) => source_split,
-        Command::Viewer(ViewerCommand::Model3d(Model3dCommand::PreviewOnVisionPro)) => {
-            vision_handoff
+impl ModelView {
+    /// What the view can run right now: the snapshot needs a rendered frame,
+    /// the mesh export a loaded mesh and the source split a read file.
+    fn offers_command(&self, command: &Command) -> bool {
+        match command {
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ExportSnapshotPng)) => {
+                self.snapshot_frame().is_some()
+            }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit)) => {
+                self.shell.load.probed
+            }
+            Command::ExportMesh => self.exportable_mesh(),
+            _ => true,
         }
-        Command::Viewer(ViewerCommand::Model3d(command)) => {
-            command.renderer().is_none_or(|r| r.available())
-        }
-        Command::ExportMesh => mesh_export,
-        _ => false,
-    })
-    .build()
+    }
+
+    /// The viewport's context menu.
+    pub(crate) fn menu_entries(&self) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        crate::offer::menu(
+            self.watch_path(),
+            omni_core::ViewerKind::Model3d,
+            Default::default(),
+            &self.shell.facts,
+            |command| {
+                matches!(
+                    command,
+                    Command::Viewer(ViewerCommand::Model3d(_)) | Command::ExportMesh
+                )
+            },
+            |command| self.offers_command(command),
+        )
+        .build()
+    }
 }
 
 impl TabEdits for Entity<ModelView> {
@@ -1850,15 +1862,7 @@ impl TabCapabilities for Entity<ModelView> {
         Some(self)
     }
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        use crate::commands::Command;
-        use crate::viewer_commands::{Model3dCommand, ViewerCommand};
-        match command {
-            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ExportSnapshotPng)) => {
-                self.read(cx).snapshot_frame().is_some()
-            }
-            Command::ExportMesh => self.read(cx).exportable_mesh(),
-            _ => true,
-        }
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &App) -> Activity {
@@ -1958,15 +1962,7 @@ mod tests {
             .iter()
             .filter(|s| model(&s.command))
             .collect::<Vec<_>>();
-        let rows = ViewerMenuBuilder::registry(model).build();
-        // The tab's own menu leaves out renderers this Mac cannot run.
-        for row in menu_rows(true, true, false) {
-            if let ViewerMenuEntry::Row(row) = row
-                && let Command::Viewer(ViewerCommand::Model3d(command)) = &row.command
-            {
-                assert!(command.renderer().is_none_or(|r| r.available()));
-            }
-        }
+        let rows = crate::viewer_shell::ViewerMenuBuilder::registry(model).build();
         assert_eq!(palette.len(), 23);
         for (i, spec) in palette.iter().enumerate() {
             assert!(
@@ -2066,23 +2062,6 @@ mod tests {
             &Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit))
         ));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn menu_rows_gate_source_split_and_vision_handoff() {
-        let has = |rows: &[ViewerMenuEntry], cmd: Model3dCommand| {
-            let target = Command::Viewer(ViewerCommand::Model3d(cmd));
-            rows.iter()
-                .any(|e| matches!(e, ViewerMenuEntry::Row(row) if row.command == target))
-        };
-        let hidden = menu_rows(false, false, false);
-        assert!(!has(&hidden, Model3dCommand::ToggleSourceSplit));
-        assert!(!has(&hidden, Model3dCommand::PreviewOnVisionPro));
-        assert!(has(&hidden, Model3dCommand::ExportSnapshotPng));
-
-        let shown = menu_rows(true, true, true);
-        assert!(has(&shown, Model3dCommand::ToggleSourceSplit));
-        assert!(has(&shown, Model3dCommand::PreviewOnVisionPro));
     }
 }
 

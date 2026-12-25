@@ -11,7 +11,7 @@ use crate::surface_a11y::OnPress as _;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{CompareCommand, ViewerCommand};
-use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu};
+use crate::viewer_shell::{ViewerMenuEntry, ViewerShell, fill_popup_menu};
 use gpui::Role;
 use gpui::StatefulInteractiveElement as _;
 use gpui::{ScrollHandle, Subscription};
@@ -563,10 +563,21 @@ impl CompareView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn menu_for_test(&self) -> Vec<ViewerMenuEntry> {
+        self.menu_rows()
+    }
+
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
-        ViewerMenuBuilder::registry(|command| {
-            matches!(command, Command::Viewer(ViewerCommand::Compare(_)))
-        })
+        crate::offer::menu(
+            self.shell.watch.path(),
+            omni_core::ViewerKind::Compare,
+            Default::default(),
+            &self.shell.facts,
+            |command| matches!(command, Command::Viewer(ViewerCommand::Compare(_))),
+            // Every Compare verb is safe in every state of the view.
+            |_| true,
+        )
         .build()
     }
 

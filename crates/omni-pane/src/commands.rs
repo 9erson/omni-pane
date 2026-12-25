@@ -3967,7 +3967,12 @@ impl CommandGate<'_> {
             .workspace
             .views
             .get(&self.current)
-            .is_none_or(|view| view.capabilities().offers(command, self.cx));
+            .is_none_or(|view| view.capabilities().offers(command, self.cx))
+            // A score preview hosted in an editor tab answers for itself.
+            && self
+                .workspace
+                .score_view(self.current)
+                .is_none_or(|score| score.read(self.cx).offers_command(command));
         self.judge(command, view_offers)
     }
 

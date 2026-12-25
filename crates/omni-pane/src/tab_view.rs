@@ -839,7 +839,14 @@ impl TabView {
             Self::Sheet(view) => view.read(cx).menu_entries(),
             Self::Image(view) => view.read(cx).menu_entries(cx),
             Self::Doc(view) => view.read(cx).menu_entries(),
-            _ => panic!("no menu rows for this viewer yet"),
+            Self::Epub(view) => view.read(cx).menu_entries(),
+            Self::Model3d(view) => view.read(cx).menu_entries(),
+            Self::Large(view) => view.read(cx).menu_entries(),
+            Self::Font(view) => view.read(cx).menu_for_test(),
+            Self::Slides(view) => view.read(cx).menu_for_test(),
+            Self::Score(view) => view.read(cx).menu_for_test(),
+            Self::Compare(view) => view.read(cx).menu_for_test(),
+            _ => panic!("this tab has no viewer menu"),
         };
         entries
             .into_iter()
