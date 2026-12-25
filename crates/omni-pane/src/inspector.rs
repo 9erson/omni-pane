@@ -786,9 +786,15 @@ impl crate::Workspace {
         {
             rows.push(("Create Archive…", Command::CreateArchive));
         }
+        // The toolbar's Convert menu holds the presets of its own tab.
+        let converts = !batch
+            && self
+                .toolbar_live(current, cx)
+                .is_some_and(|live| live.decl.convert.is_some());
+        let presets = (!converts).then(|| self.preset_rows(cx));
         rows.into_iter()
             .map(|(label, command)| (label.to_owned(), command))
-            .chain(self.preset_rows(cx))
+            .chain(presets.into_iter().flatten())
             .collect()
     }
 }

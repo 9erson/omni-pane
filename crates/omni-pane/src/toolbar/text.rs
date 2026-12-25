@@ -52,6 +52,7 @@ pub(crate) static TEXT: ToolbarDecl = ToolbarDecl {
     history: HISTORY,
     tools: TOOLS,
     groups: &[TRANSFORM],
+    convert: Some(&[]),
     save: SAVE,
     views: &[],
 };
@@ -82,6 +83,7 @@ pub(crate) static HTML: ToolbarDecl = ToolbarDecl {
 const TEXT_BASE: ToolbarDecl = ToolbarDecl {
     history: HISTORY,
     groups: &[TRANSFORM],
+    convert: Some(&[]),
     save: SAVE,
     ..ToolbarDecl::NONE
 };

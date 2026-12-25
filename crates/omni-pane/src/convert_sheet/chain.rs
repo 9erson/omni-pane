@@ -25,6 +25,7 @@ use super::{ConvertSheet, ConvertSource, pdf_steps};
 use crate::Workspace;
 use crate::jobs::JobManager;
 use crate::presets_ui::{library, preset_key, presets_file, reload};
+use omni_core::Id;
 
 /// How many skipped files and output names are listed.
 const LINES: usize = 4;
@@ -393,12 +394,11 @@ impl Workspace {
 
     /// What a recipe would act on: the multi-selection, else the file behind
     /// the active tab, else one selected file.
-    fn pipeline_paths(&self, cx: &App) -> Result<Vec<PathBuf>, &'static str> {
-        let multi = self.multi_selection(cx);
+    fn pipeline_paths(&self, current: Id, cx: &App) -> Result<Vec<PathBuf>, &'static str> {
+        let multi = self.multi_selection_for(current, cx);
         if !multi.is_empty() {
             return Ok(multi);
         }
-        let current = self.state.current();
         if self.dirty(current, cx) {
             return Err("Save the file before running a pipeline");
         }
@@ -413,18 +413,17 @@ impl Workspace {
             }
             _ => {}
         }
-        match self.preset_subject(cx) {
+        match self.preset_subject_of(current, cx) {
             Some(crate::presets_ui::PresetSubject::Files(paths)) => Ok(paths),
             _ => Err("Select a file first"),
         }
     }
 
-    /// `Run Pipeline: <name>` subjects for ⌘K and the Inspector's Transforms.
-    pub(crate) fn pipeline_rows(&self, cx: &App) -> Vec<(u64, String)> {
+    /// `Run Pipeline: <name>` subjects with `current` as the active tab.
+    pub(crate) fn pipeline_rows(&self, current: Id, cx: &App) -> Vec<(u64, String)> {
         let Some(library) = library(cx) else {
             return Vec::new();
         };
-        let current = self.state.current();
         let editor_path = match self.state.tab(current).map(|tab| &tab.resource) {
             Some(omni_core::Resource::Editor(doc)) => {
                 self.state.docs().get(doc).and_then(|d| d.path.clone())
@@ -432,7 +431,7 @@ impl Workspace {
             _ => None,
         };
         // An unsaved editor still lists its recipes; running asks to save.
-        let paths = match self.pipeline_paths(cx) {
+        let paths = match self.pipeline_paths(current, cx) {
             Ok(paths) => paths,
             Err(_) => editor_path.into_iter().collect(),
         };
@@ -456,7 +455,7 @@ impl Workspace {
             self.report_toast("That pipeline no longer exists", cx);
             return;
         };
-        let paths = match self.pipeline_paths(cx) {
+        let paths = match self.pipeline_paths(self.state.current(), cx) {
             Ok(paths) => paths,
             Err(problem) => {
                 self.report_toast(problem, cx);
@@ -482,7 +481,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let paths = match explicit.map_or_else(|| self.pipeline_paths(cx), Ok) {
+        let paths = match explicit.map_or_else(|| self.pipeline_paths(self.state.current(), cx), Ok)
+        {
             Ok(paths) => paths,
             Err(problem) => {
                 self.report_toast(problem, cx);

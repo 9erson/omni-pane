@@ -1036,13 +1036,53 @@ impl Workspace {
 /// AppKit popup on macOS, controlled popover elsewhere, then dispatch the
 /// selected command through the unified runner with
 /// activation-before-dispatch on the triggering pane.
-pub(crate) fn present_pane_header_menu(
-    _this: &mut Workspace,
+fn present_pane_header_menu(
+    this: &mut Workspace,
     descriptor: MenuDescriptor<crate::commands::Command>,
     trigger: TriggerRect,
     active_tab: Id,
     w: &mut Window,
     cx: &mut Context<Workspace>,
+) {
+    let run = move |this: &mut Workspace,
+                    command: crate::commands::Command,
+                    w: &mut Window,
+                    cx: &mut Context<Workspace>| {
+        if crate::pane_menu::pane_menu_activates(&command) {
+            this.activate(active_tab, w, cx);
+        }
+        this.run(command, w, cx);
+    };
+    present_menu(this, descriptor, trigger, None, w, cx, run)
+}
+
+/// Present a dropdown of `tab`'s toolbar beneath its button. A selection runs
+/// as a press on the bar does.
+pub(crate) fn present_tool_menu(
+    this: &mut Workspace,
+    descriptor: MenuDescriptor<crate::commands::Command>,
+    trigger: TriggerRect,
+    tab: Id,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let run = move |this: &mut Workspace,
+                    command: crate::commands::Command,
+                    w: &mut Window,
+                    cx: &mut Context<Workspace>| this.press_tool(tab, command, w, cx);
+    present_menu(this, descriptor, trigger, Some(tab), w, cx, run)
+}
+
+#[cfg_attr(target_os = "macos", allow(unused_variables))]
+fn present_menu(
+    this: &mut Workspace,
+    descriptor: MenuDescriptor<crate::commands::Command>,
+    trigger: TriggerRect,
+    toolbar: Option<Id>,
+    w: &mut Window,
+    cx: &mut Context<Workspace>,
+    run: impl FnOnce(&mut Workspace, crate::commands::Command, &mut Window, &mut Context<Workspace>)
+    + 'static,
 ) {
     #[cfg(target_os = "macos")]
     {
@@ -1053,10 +1093,8 @@ pub(crate) fn present_pane_header_menu(
             return;
         };
         // The popup tracks with no App borrow held (see
-        // `native_menu::present_deferred`); the selection forwards through
-        // the unified runner with the activation-before-dispatch rule, and
-        // dismissals stay clean no-ops with the web page interactive
-        // underneath.
+        // `native_menu::present_deferred`), and dismissals stay clean no-ops
+        // with the web page interactive underneath.
         crate::native_menu::present_deferred(
             descriptor,
             omni_core::pane_menu::PopupOrigin::Trigger(trigger),
@@ -1065,10 +1103,7 @@ pub(crate) fn present_pane_header_menu(
             cx,
             move |this, command, w, cx| {
                 if let Some(command) = command {
-                    if crate::pane_menu::pane_menu_activates(&command) {
-                        this.activate(active_tab, w, cx);
-                    }
-                    this.run(command, w, cx);
+                    run(this, command, w, cx);
                 }
             },
         );
@@ -1078,13 +1113,17 @@ pub(crate) fn present_pane_header_menu(
         // Open the controlled popover: the shell's open-popover guard hides
         // browser views for the popover's whole lifecycle (open, close,
         // dismissal, teardown).
+        let _ = run;
         let size = w.viewport_size();
-        this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover::open(
-            &descriptor,
-            trigger,
-            (size.width.to_f64(), size.height.to_f64()),
-            |command| command,
-        ));
+        this.pane_menu_popover = Some(crate::pane_popover::PaneMenuPopover {
+            toolbar,
+            ..crate::pane_popover::PaneMenuPopover::open(
+                &descriptor,
+                trigger,
+                (size.width.to_f64(), size.height.to_f64()),
+                |command| command,
+            )
+        });
         this.popover_opened(w, cx);
     }
 }

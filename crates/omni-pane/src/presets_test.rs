@@ -96,6 +96,19 @@ impl Harness {
         result
     }
 
+    /// The preset rows of the active tab's Convert menu.
+    fn toolbar_presets(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.with(cx, |ws, w, cx| {
+            let toolbar = ws.tab_toolbar(ws.state.current(), w, cx);
+            let convert = toolbar.as_ref().and_then(|t| t.group("convert"));
+            convert
+                .into_iter()
+                .flat_map(|group| group.tools())
+                .filter_map(|tool| tool.label.strip_prefix("Run Preset: ").map(str::to_owned))
+                .collect()
+        })
+    }
+
     fn preset_rows(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.with(cx, |ws, w, cx| {
             ws.palette_matches(w, cx)
@@ -289,6 +302,26 @@ fn hand_edits_hot_reload_after_two_polls(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!h.preset_rows(cx).contains(&"Hand".to_owned()));
     assert!(h.toasts(cx).contains("presets.toml was ignored"));
+}
+
+#[gpui::test]
+fn the_convert_menu_follows_preset_changes(cx: &mut TestAppContext) {
+    let toml = "[[preset]]\nid='hand'\nname='Hand'\ntarget='html'\nsources=['md']\n";
+    let h = harness(cx, &["notes.md"], Some(toml));
+    assert_eq!(h.toolbar_presets(cx), h.preset_rows(cx));
+    let hand = |h: &Harness, cx: &mut TestAppContext| {
+        let rows = h.toolbar_presets(cx);
+        rows.iter().filter(|name| name.starts_with("Hand")).count()
+    };
+    assert_eq!(hand(&h, cx), 1);
+    h.with(cx, |ws, _, cx| ws.preset_duplicate("hand", cx));
+    assert_eq!(hand(&h, cx), 2);
+    h.with(cx, |ws, _, cx| {
+        ws.preset_delete("hand", false, cx);
+        ws.preset_delete("hand", false, cx);
+    });
+    assert_eq!(hand(&h, cx), 1);
+    assert_eq!(h.toolbar_presets(cx), h.preset_rows(cx));
 }
 
 #[gpui::test]
