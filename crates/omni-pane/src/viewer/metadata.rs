@@ -50,7 +50,11 @@ pub(super) fn inspector_media(
         actions.push(("Save Copy", command(ImageViewCommand::SaveCopy)));
     }
     let keywords = editable.then(|| crate::media_inspector::keyword_list(view, window, cx));
-    Some(InspectorMedia { keywords, actions })
+    Some(InspectorMedia {
+        keywords,
+        parts: Vec::new(),
+        actions,
+    })
 }
 
 /// The bytes of a pixel save with the listed keywords put back, since the

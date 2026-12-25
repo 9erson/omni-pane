@@ -146,8 +146,11 @@ pub enum TabSummary {
         title: Option<String>,
         parts: usize,
         measures: usize,
-        /// Entries in the score's problem list.
-        problems: usize,
+        /// The page in view, from one, and how many there are; `None` until
+        /// the score is engraved.
+        page: Option<(usize, usize)>,
+        /// The measure in view with its mark, key, time and tempo.
+        position: Option<String>,
         file_size: u64,
     },
     /// Font specimen tab (#636).
@@ -445,19 +448,22 @@ impl TabFooterInfo {
                 title: _,
                 parts,
                 measures,
-                problems,
+                page,
+                position,
                 file_size,
             } => {
                 let count = |n: usize, one: &str| match n {
                     1 => format!("1 {one}"),
                     n => format!("{n} {one}s"),
                 };
-                if *measures > 0 {
+                if let Some((page, pages)) = page {
+                    left_parts.push(format!("Page {page}/{pages}"));
+                    left_parts.extend(position.clone());
+                } else if *measures > 0 {
                     left_parts.push(count(*parts, "part"));
                     left_parts.push(count(*measures, "measure"));
-                }
-                if *problems > 0 {
-                    left_parts.push(format!("⚠ {}", count(*problems, "problem")));
+                } else {
+                    left_parts.push("No music".into());
                 }
                 right_parts.push(format.clone());
                 right_parts.push(format_bytes(*file_size));
@@ -598,23 +604,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scores_show_their_size_and_problems() {
-        let footer = |parts, measures, problems| {
+    fn scores_show_their_position_or_their_size() {
+        let footer = |parts, measures, page, position: Option<&str>| {
             TabFooterInfo::from_summary(&TabSummary::Score {
                 format: "MXL".into(),
                 title: Some("Hymn".into()),
                 parts,
                 measures,
-                problems,
+                page,
+                position: position.map(str::to_owned),
                 file_size: 2048,
             })
         };
         assert_eq!(
-            footer(4, 1, 0),
+            footer(4, 1, None, None),
             TabFooterInfo::new("4 parts · 1 measure", "MXL · 2.0 KB")
         );
-        assert_eq!(footer(1, 12, 3).left, "1 part · 12 measures · ⚠ 3 problems");
-        assert_eq!(footer(0, 0, 1).left, "⚠ 1 problem");
+        let position = Some("m. 12 · Rehearsal B · F major · 4/4");
+        assert_eq!(
+            footer(1, 40, Some((2, 9)), position).left,
+            "Page 2/9 · m. 12 · Rehearsal B · F major · 4/4"
+        );
+        assert_eq!(footer(1, 40, Some((1, 9)), None).left, "Page 1/9");
+        assert_eq!(footer(0, 0, None, None).left, "No music");
     }
 
     #[test]

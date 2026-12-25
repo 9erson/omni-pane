@@ -407,8 +407,8 @@ fn a_broken_measure_is_reported_and_the_rest_still_reads() {
         panic!("{:?}", score.diagnostics);
     };
     assert_eq!(
-        (problem.line, problem.measure.as_deref()),
-        (line, Some("2"))
+        (problem.line, problem.measure.as_deref(), problem.index),
+        (line, Some("2"), Some(1))
     );
     assert!(
         problem.message.starts_with("Broken XML: "),
@@ -565,4 +565,168 @@ fn a_flood_of_problems_is_capped() {
         diagnostics.last().unwrap().message,
         "600 more problems are not listed"
     );
+}
+
+// --- Finding measures ---
+
+/// Two movements numbered 1 to 3 each, with marks in both.
+fn two_movements() -> Score {
+    let mark = |label: &str| {
+        format!(
+            "<direction><direction-type><rehearsal>{label}</rehearsal></direction-type></direction>"
+        )
+    };
+    let measures: String = [
+        ("1", String::new()),
+        ("2", mark("A")),
+        ("3", String::new()),
+        ("1", String::new()),
+        ("2", mark("Coda")),
+        ("3", mark("7")),
+    ]
+    .iter()
+    .map(|(n, mark)| format!("<measure number=\"{n}\">{mark}{}</measure>", note("C", 4)))
+    .collect();
+    let source = format!(
+        "<score-partwise><part-list><score-part id=\"P1\"><part-name>S</part-name></score-part>\
+         </part-list><part id=\"P1\">{measures}</part></score-partwise>"
+    );
+    read(&source).score
+}
+
+#[test]
+fn go_to_measure_takes_numbers_and_rehearsal_marks() {
+    let score = two_movements();
+    for (entry, near, found) in [
+        ("2", 0, Some(1)),
+        (" 2 ", 2, Some(1)),
+        // Repeated numbers stay in the movement on screen.
+        ("2", 3, Some(4)),
+        ("a", 5, Some(1)),
+        ("CODA", 0, Some(4)),
+        ("7", 0, Some(5)),
+        ("99", 0, Some(5)),
+        ("0", 0, None),
+        ("B", 0, None),
+        ("", 0, None),
+    ] {
+        assert_eq!(score.find_measure(entry, near), found, "{entry:?}");
+    }
+    assert_eq!(Score::default().find_measure("1", 0), None);
+}
+
+#[test]
+fn a_position_names_the_measure_its_mark_and_what_is_in_force() {
+    let score = read(&partwise()).score;
+    let label = |at| score.position_label(at).unwrap();
+    assert_eq!(label(0), "m. 1 · C minor · 3/4 · Andante ♩ = 72");
+    assert_eq!(
+        label(2),
+        "m. 3 · Rehearsal A · G major · 4/4 · Andante ♩ = 72"
+    );
+    assert_eq!(score.position_label(3), None);
+}
+
+#[test]
+fn problems_know_their_measure_in_every_part() {
+    let bad = "<step>H</step>";
+    let source = partwise();
+    // The last note of the second part, in its third measure.
+    let at = source.rfind("<step>G</step>").unwrap();
+    let source = format!("{}{bad}{}", &source[..at], &source[at + bad.len()..]);
+    let score = read(&source).score;
+    assert_eq!(score.diagnostics.len(), 1, "{:?}", score.diagnostics);
+    assert_eq!(score.diagnostics[0].index, Some(2));
+}
+
+// --- Engraved positions ---
+
+#[test]
+fn tagging_replaces_ids_and_changes_nothing_else() {
+    let source = partwise().replacen("<measure number=\"1\">", "<measure id='x' number=\"1\">", 1);
+    let tagged = tag_measures(&source);
+    for index in 0..3 {
+        let id = format!("<measure id=\"omni-measure-{index}\"");
+        assert_eq!(tagged.matches(&id).count(), 2, "one per part");
+    }
+    assert!(!tagged.contains("id='x'"));
+    assert_eq!(read(&tagged).score.measures, read(&source).score.measures);
+    assert_eq!(tag_measures("<broken"), "<broken");
+}
+
+/// An engraved page holding `measures` as `(index, left, top)`.
+fn page_svg(measures: &[(usize, u32, u32)]) -> String {
+    let groups: String = measures
+        .iter()
+        .map(|(index, x, y)| {
+            let staff = |y: u32| {
+                format!(
+                    "<g class=\"staff\"><path d=\"M{x} {y} L{r} {y}\"/><path d=\"M{x} {b} L{r} {b}\"/>\
+                     <g class=\"note\"><path d=\"M0 0 L9999 9999\"/></g></g>",
+                    r = x + 200,
+                    b = y + 40
+                )
+            };
+            let (upper, lower) = (staff(*y), staff(y + 60));
+            format!("<g id=\"omni-measure-{index}\" class=\"measure\">{upper}{lower}</g>")
+        })
+        .collect();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><svg viewBox=\"0 0 1000 2000\">\
+         <g class=\"page-margin\" transform=\"translate(50, 100)\">\
+         <g class=\"system\">{groups}<g id=\"other\" class=\"measure\"/></g></g></svg></svg>"
+    )
+}
+
+#[test]
+fn boxes_span_the_staves_in_fractions_of_the_page() {
+    let boxes = measure_boxes(&page_svg(&[(4, 50, 100), (5, 250, 100)]));
+    let first = MeasureBox {
+        measure: 4,
+        x: 0.1,
+        y: 0.1,
+        width: 0.2,
+        height: 0.05,
+    };
+    assert_eq!(boxes[0], first);
+    assert_eq!((boxes[1].measure, boxes[1].x), (5, 0.3));
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(measure_boxes("not svg"), []);
+}
+
+/// An overfull page is a taller canvas, fitted to the paper's height.
+#[test]
+fn boxes_follow_a_page_that_was_shrunk() {
+    let page = page_svg(&[(0, 0, 100), (1, 700, 100)]);
+    let page = page.replacen("<svg ", "<svg width=\"500px\" height=\"500px\" ", 1);
+    let boxes = measure_boxes(&page);
+    // Half as wide as the paper, so a quarter is left on either side.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(boxes[0].x, 0.25 + 0.05 / 2.), "{boxes:?}");
+    assert!(near(boxes[1].x, 0.25 + 0.75 / 2.), "{boxes:?}");
+    assert!(near(boxes[0].width, 0.1) && near(boxes[0].y, 0.1));
+}
+
+#[test]
+fn a_page_map_finds_measures_as_pages_arrive() {
+    let boxes = |list: &[(usize, u32, u32)]| measure_boxes(&page_svg(list));
+    let mut map = PageMap::new(3);
+    assert_eq!(map.locate(0), None);
+    // Measures 2 to 4 rest together, engraved as measure 2.
+    map.insert(0, boxes(&[(0, 0, 100), (1, 200, 100), (2, 0, 900)]));
+    let place = |map: &PageMap, at| map.locate(at).map(|(page, found)| (page, found.measure));
+    assert_eq!(place(&map, 1), Some((0, 1)));
+    assert_eq!(place(&map, 3), None, "a later page may hold it");
+    map.insert(2, boxes(&[(7, 0, 100)]));
+    assert_eq!(place(&map, 7), None, "page 2 is still unread");
+    map.insert(1, boxes(&[(5, 0, 100), (6, 0, 900)]));
+    assert!(map.is_complete());
+    assert_eq!(place(&map, 3), Some((0, 2)));
+    assert_eq!(place(&map, 7), Some((2, 7)));
+    assert_eq!(place(&map, 9), Some((2, 7)));
+
+    assert_eq!(map.first_visible(0, 0.), Some(0));
+    assert_eq!(map.first_visible(0, 0.3), Some(2));
+    assert_eq!(map.first_visible(0, 0.9), Some(5), "next page");
+    assert_eq!(map.first_visible(2, 0.9), Some(7), "nothing follows");
 }

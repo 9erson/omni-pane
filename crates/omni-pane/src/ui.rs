@@ -721,6 +721,21 @@ impl Workspace {
                 .get(&pane.active)
                 .and_then(|p| p.footer(self.dirty(pane.active, cx)))
                 .unwrap_or_else(|| view.footer_info(active_path, buffer, w, cx));
+            let action = view
+                .capabilities()
+                .footer_action(cx)
+                .map(|(label, command)| {
+                    let run = crate::tab_view::command_callback(cx.weak_entity(), pane.active);
+                    div()
+                        .id(("footer-action", pane.id))
+                        .debug_selector(|| "footer-action".into())
+                        .flex_none()
+                        .cursor_pointer()
+                        .text_color(cx.theme().warning)
+                        .hover(|s| s.underline())
+                        .on_click(move |_, w, cx| run(command, w, cx))
+                        .child(label)
+                });
             pane_el = pane_el.child(
                 div()
                     .h(px(22.))
@@ -739,7 +754,14 @@ impl Workspace {
                     // instead of pushing the directory path to zero width,
                     // while the path side keeps shrinking first so the
                     // selection details win the space they need.
-                    .child(div().min_w_0().truncate().child(info.left))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .gap_2()
+                            .child(div().min_w_0().truncate().child(info.left))
+                            .children(action),
+                    )
                     .child(div().min_w_0().truncate().child(info.right)),
             );
         }
@@ -1077,6 +1099,11 @@ impl Render for Workspace {
                                 outline_data = data;
                                 outline_doc_target = Some(current);
                             }
+                        }
+                        if let Some(crate::tab_view::TabView::Score(score)) =
+                            self.views.get(&current)
+                        {
+                            outline_data = score.read(cx).inspector_outline();
                         }
                     }
                 }
@@ -1915,6 +1942,15 @@ impl Render for Workspace {
                                                                 this.jump_to_doc_outline(
                                                                     tab,
                                                                     byte_offset,
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                // A score's entries hold measures.
+                                                                this.run(
+                                                                    crate::score::show_measure(
+                                                                        byte_offset,
+                                                                    ),
                                                                     w,
                                                                     cx,
                                                                 );

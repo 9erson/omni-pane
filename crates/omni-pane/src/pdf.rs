@@ -95,12 +95,12 @@ pub const PAGE_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 const TEXT_LAYOUT_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGE_BITMAP_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAGE_BITMAP_DIM: u32 = 4096;
-const PAGE_GAP_PX: f64 = 16.0;
-const PAGE_SIDE_PAD_PX: f64 = 24.0;
+pub(crate) const PAGE_GAP_PX: f64 = 16.0;
+pub(crate) const PAGE_SIDE_PAD_PX: f64 = 24.0;
 /// Wheel travel (approx px) that turns one page in Single Page mode (#437).
-const SINGLE_PAGE_WHEEL_STEP: f64 = 80.0;
-const ZOOM_DEBOUNCE_MS: u64 = 400;
-const HUD_FADE_DELAY_MS: u64 = 2000;
+pub(crate) const SINGLE_PAGE_WHEEL_STEP: f64 = 80.0;
+pub(crate) const ZOOM_DEBOUNCE_MS: u64 = 400;
+pub(crate) const HUD_FADE_DELAY_MS: u64 = 2000;
 const ENGINE_NOT_FOUND_REASON: &str = "PDF engine not found";
 const ENCRYPTED_REASON: &str = "Locked PDF. Enter the document password to view it.";
 
@@ -2312,7 +2312,7 @@ fn extract_page_links_in_worker(
     links
 }
 
-fn target_raster_dimensions(
+pub(crate) fn target_raster_dimensions(
     page_w: f64,
     page_h: f64,
     display_scale: f64,
@@ -2339,7 +2339,7 @@ fn target_raster_dimensions(
     (desired_w as u32, desired_h as u32)
 }
 
-fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
+pub(crate) fn quantize_scale_key(display_scale: f64, backing_scale: f64) -> u32 {
     ((display_scale * backing_scale * 1000.0).round().max(1.0)) as u32
 }
 

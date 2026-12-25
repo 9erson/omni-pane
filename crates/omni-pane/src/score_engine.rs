@@ -96,6 +96,8 @@ impl EngraveOptions {
             "pageHeight": side(self.page_mm.1) as u32,
             "scale": scale as u32,
             "breaks": self.breaks(musicxml),
+            // The file's page breaks may ask for more than a page holds.
+            "shrinkToFit": true,
             // Only the file's own page footer, not Verovio's credit line, and
             // no font copy in each SVG: Bravura is in the font database.
             "footer": "encoded",
@@ -177,11 +179,90 @@ impl Engraving {
         }
         let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
         match worker.ask(&Request::Page(page))? {
-            Reply::Svg(svg) => Ok(svg),
+            Reply::Svg(svg) => Ok(without_tooltips(svg)),
             Reply::Failed(error) => Err(error),
             Reply::Loaded { .. } => Err(ENGINE_FAILED.into()),
         }
     }
+}
+
+/// Times one [`Engraver`] starts over after its worker died.
+const MAX_RESTARTS: usize = 4;
+
+/// An engraved score that outlives its worker: when a page kills the worker,
+/// the score is engraved again so the other pages keep coming. Everything
+/// here blocks; share it across background tasks in an `Arc`.
+pub(crate) struct Engraver {
+    source: String,
+    options: EngraveOptions,
+    engraving: Mutex<(Engraving, usize)>,
+    pages: usize,
+    warnings: Vec<String>,
+}
+
+impl Engraver {
+    /// As [`engrave`].
+    pub(crate) fn new(source: String, options: EngraveOptions) -> Result<Self, String> {
+        let engraving = engrave(&source, &options)?;
+        Ok(Self {
+            pages: engraving.page_count(),
+            warnings: engraving.warnings().to_vec(),
+            engraving: Mutex::new((engraving, 0)),
+            source,
+            options,
+        })
+    }
+
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages
+    }
+
+    pub(crate) fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// As [`Engraving::page_svg`]. An error is about this page: ask for it
+    /// again only when the user does.
+    pub(crate) fn page_svg(&self, page: usize) -> Result<String, String> {
+        let mut state = self
+            .engraving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (engraving, restarts) = &mut *state;
+        let error = match engraving.page_svg(page) {
+            Err(error) if error == ENGINE_FAILED || error == ENGINE_TIMEOUT => error,
+            done => return done,
+        };
+        if *restarts == MAX_RESTARTS {
+            return Err(error);
+        }
+        *restarts += 1;
+        *engraving = engrave(&self.source, &self.options)?;
+        // The page may have failed only because an earlier one did, but
+        // nobody waits through a second timeout.
+        if error == ENGINE_TIMEOUT {
+            return Err(error);
+        }
+        engraving.page_svg(page)
+    }
+}
+
+/// `svg` without the `<title>` tooltips Verovio puts on labelled elements.
+/// Inside text, usvg gives the text's position to the tooltip's characters
+/// and draws the visible ones at the page corner.
+fn without_tooltips(svg: String) -> String {
+    const END: &str = "</title>";
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg.as_str();
+    while let Some(start) = rest.find("<title") {
+        let Some(end) = rest[start..].find(END) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + end + END.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 struct Worker {

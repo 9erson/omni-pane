@@ -3098,6 +3098,22 @@ impl Workspace {
                         _ => self.stored_media_zoom(id, kind, cx),
                     }
                 }
+                (omni_core::MediaState::Score { .. }, _) => {
+                    use crate::viewer_commands::ScoreCommand;
+                    let command = match kind {
+                        ZoomAll::In => ScoreCommand::ZoomIn,
+                        ZoomAll::Out => ScoreCommand::ZoomOut,
+                        ZoomAll::Fit => ScoreCommand::ZoomFit,
+                        ZoomAll::Actual => ScoreCommand::ZoomActual,
+                    };
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Score(view)) => {
+                            view.update(cx, |view, cx| view.apply(command, w, cx));
+                            true
+                        }
+                        _ => self.stored_media_zoom(id, kind, cx),
+                    }
+                }
                 (omni_core::MediaState::Sheet { .. } | omni_core::MediaState::Doc { .. }, kind) => {
                     // These viewers have no fit mode: Fit lands on the
                     // resting 100%, same as Actual.
@@ -3170,7 +3186,8 @@ impl Workspace {
         if let Resource::Media { state, .. } = &mut resource {
             let (zoom, has_actual_size) = match state {
                 omni_core::MediaState::Image { zoom, .. }
-                | omni_core::MediaState::Pdf { zoom, .. } => (zoom, true),
+                | omni_core::MediaState::Pdf { zoom, .. }
+                | omni_core::MediaState::Score { zoom, .. } => (zoom, true),
                 omni_core::MediaState::Sheet { zoom, .. }
                 | omni_core::MediaState::Doc { zoom, .. } => (zoom, false),
                 _ => return false,

@@ -624,9 +624,9 @@ impl TabView {
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
                 Self::Slides(view)
             }
-            MediaState::Score {} => {
+            MediaState::Score { zoom, page, layout } => {
                 let run = command_callback(cx.weak_entity(), tab);
-                let view = cx.new(|cx| ScoreView::new(path, run, w, cx));
+                let view = cx.new(|cx| ScoreView::new(path, zoom, page, layout, run, w, cx));
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
                 Self::Score(view)
             }

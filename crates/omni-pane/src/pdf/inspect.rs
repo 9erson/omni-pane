@@ -46,6 +46,7 @@ pub(super) fn inspector_media(
     }
     Some(InspectorMedia {
         keywords: Some(crate::media_inspector::keyword_list(view, window, cx)),
+        parts: Vec::new(),
         actions,
     })
 }

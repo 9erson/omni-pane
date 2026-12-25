@@ -61,6 +61,16 @@ pub(crate) fn rasterize_svg_for_target(
     render_tree(tree, size, logical, target, capped)
 }
 
+/// Rasterize one page SVG from the score engraver to exactly `target`
+/// pixels. Its size is the engraver's doing, so the file size cap for SVG
+/// documents does not apply.
+pub(crate) fn rasterize_page(svg: &str, target: (u32, u32)) -> Result<Arc<RenderImage>, String> {
+    let tree = usvg::Tree::from_str(svg, &svg_usvg_options())
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size();
+    Ok(render_tree(tree, size, target, target, false)?.image)
+}
+
 fn render_tree(
     tree: usvg::Tree,
     size: usvg::Size,

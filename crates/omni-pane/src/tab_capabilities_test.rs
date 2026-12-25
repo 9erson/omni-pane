@@ -15,7 +15,8 @@ use crate::tab_capabilities::ZoomGesture;
 use crate::tab_view::{ErrorTab, TabView};
 use crate::terminal::Terminal;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, ScoreCommand, SheetCommand,
+    ViewerCommand,
 };
 use crate::{Database, Preferences, Workspace};
 
@@ -325,7 +326,7 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
                 ),
                 ("editor", "1 line · 0 words", "text · 0 B"),
                 ("directory", "12 items", shown.as_str()),
-                ("score", "⚠ 1 problem", "MusicXML · 2 B"),
+                ("score", "No music", "MusicXML · 2 B"),
                 ("terminal", shown.as_str(), "Terminal"),
                 ("error", "Cannot open", "Unavailable"),
             ] {
@@ -369,6 +370,7 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
             ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomBy(1.25))),
             ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomBy(1.25))),
             ("doc", ViewerCommand::Doc(DocCommand::ZoomBy(1.25))),
+            ("score", ViewerCommand::Score(ScoreCommand::ZoomBy(1.25))),
         ]
     );
     assert_eq!(
@@ -378,6 +380,7 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
             ("pdf", ViewerCommand::Pdf(PdfCommand::ZoomFit)),
             ("sheet", ViewerCommand::Sheet(SheetCommand::ZoomActual)),
             ("doc", ViewerCommand::Doc(DocCommand::ZoomActual)),
+            ("score", ViewerCommand::Score(ScoreCommand::ZoomFit)),
         ]
     );
     let _ = std::fs::remove_dir_all(dir);

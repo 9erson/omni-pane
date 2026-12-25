@@ -31,7 +31,7 @@ pub fn read(source: &str) -> Reading<'_> {
     let Some((text, doc)) = text.as_ref().zip(doc) else {
         return Reading {
             score: Score {
-                diagnostics: problems.finish(),
+                diagnostics: problems.finish(0),
                 ..Default::default()
             },
             engravable: None,
@@ -45,7 +45,7 @@ pub fn read(source: &str) -> Reading<'_> {
             problems.add(1, None, format!("<{other}> is not a MusicXML score"));
             return Reading {
                 score: Score {
-                    diagnostics: problems.finish(),
+                    diagnostics: problems.finish(0),
                     ..Default::default()
                 },
                 engravable: None,
@@ -68,7 +68,7 @@ pub fn read(source: &str) -> Reading<'_> {
     }
 }
 
-fn parse(text: &str) -> Result<Document<'_>, roxmltree::Error> {
+pub(super) fn parse(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         nodes_limit: MAX_NODES,
@@ -77,6 +77,9 @@ fn parse(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(text, options)
 }
 
+/// The measure a problem is in: its index and printed number.
+type Place<'a> = Option<(usize, &'a str)>;
+
 #[derive(Default)]
 struct Problems {
     list: Vec<Diagnostic>,
@@ -84,24 +87,30 @@ struct Problems {
 }
 
 impl Problems {
-    fn add(&mut self, line: usize, measure: Option<&str>, message: impl Into<String>) {
+    fn add(&mut self, line: usize, place: Place, message: impl Into<String>) {
         if self.list.len() >= MAX_DIAGNOSTICS {
             self.dropped += 1;
             return;
         }
         self.list.push(Diagnostic {
             line,
-            measure: measure.map(str::to_owned),
+            measure: place.map(|(_, number)| number.to_owned()),
+            index: place.map(|(index, _)| index),
             message: message.into(),
         });
     }
 
-    fn finish(mut self) -> Vec<Diagnostic> {
+    fn finish(mut self, measures: usize) -> Vec<Diagnostic> {
+        // A break can be in a measure that was cut off with it.
+        for problem in &mut self.list {
+            problem.index = problem.index.filter(|index| *index < measures);
+        }
         self.list.sort_by_key(|d| d.line);
         if self.dropped > 0 {
             self.list.push(Diagnostic {
                 line: self.list.last().map_or(1, |d| d.line),
                 measure: None,
+                index: None,
                 message: format!("{} more problems are not listed", self.dropped),
             });
         }
@@ -138,9 +147,14 @@ fn well_formed<'a>(source: &'a str, problems: &mut Problems) -> Option<Cow<'a, s
             Err(error) => error,
         };
         let at = offset_of(&text, &error);
-        let broken = text[..at].rfind("<measure");
-        let number = broken.and_then(|start| measure_number(&text[start..]));
-        report(&text, at, &error, number, problems);
+        let broken = measure_tags(&text[..at]).last();
+        let place = broken.and_then(|start| {
+            // Partwise files count measures from the start of each part.
+            let part = text[..start].rfind("<part ").unwrap_or(0);
+            let index = measure_tags(&text[part..start]).count();
+            Some((index, measure_number(&text[start..])?))
+        });
+        report(&text, at, &error, place, problems);
         if is_limit(&error) {
             return None;
         }
@@ -167,18 +181,12 @@ fn is_limit(error: &roxmltree::Error) -> bool {
     )
 }
 
-fn report(
-    text: &str,
-    at: usize,
-    error: &roxmltree::Error,
-    measure: Option<&str>,
-    problems: &mut Problems,
-) {
+fn report(text: &str, at: usize, error: &roxmltree::Error, place: Place, problems: &mut Problems) {
     let message = error.to_string();
     let position = format!(" at {}", error.pos());
     let message = message.strip_suffix(&position).unwrap_or(&message);
     let line = text[..at].matches('\n').count() + 1;
-    problems.add(line, measure, format!("Broken XML: {message}"));
+    problems.add(line, place, format!("Broken XML: {message}"));
 }
 
 /// The byte where `error` was found.
@@ -216,6 +224,14 @@ fn tag_len(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Offsets of the `<measure>` start tags in `text`, not `<measure-style>`.
+fn measure_tags(text: &str) -> impl Iterator<Item = usize> {
+    const TAG: &str = "<measure";
+    text.match_indices(TAG)
+        .map(|(at, _)| at)
+        .filter(|at| !text[at + TAG.len()..].starts_with(|c: char| c == '-' || c.is_alphanumeric()))
 }
 
 fn measure_number(tag: &str) -> Option<&str> {
@@ -472,7 +488,7 @@ impl Reader<'_> {
             measures,
             outline,
             page: page_layout(root),
-            diagnostics: self.problems.finish(),
+            diagnostics: self.problems.finish(count),
         }
     }
 
@@ -539,7 +555,7 @@ impl Reader<'_> {
         running: &mut Running,
         marks: &mut Marks,
     ) -> u32 {
-        let number = Some(measure.number.as_str());
+        let number = Some((at, measure.number.as_str()));
         // In quarter notes from the start of the measure.
         let (mut position, mut furthest) = (0f64, 0f64);
         let mut staves = 1;
@@ -599,7 +615,7 @@ impl Reader<'_> {
         staves
     }
 
-    fn attributes(&mut self, node: Node, number: Option<&str>, running: &mut Running) {
+    fn attributes(&mut self, node: Node, number: Place, running: &mut Running) {
         if let Some(divisions) = child(node, "divisions") {
             match positive(divisions) {
                 Some(value) => running.divisions = Some(value),
@@ -624,7 +640,7 @@ impl Reader<'_> {
         }
     }
 
-    fn invalid(&mut self, node: Node, number: Option<&str>) {
+    fn invalid(&mut self, node: Node, number: Place) {
         let name = node.tag_name().name();
         let message = match text_of(node) {
             Some(value) => format!("<{name}> has an unusable value: {value}"),
@@ -633,7 +649,7 @@ impl Reader<'_> {
         self.problems.add(self.lines.of(node), number, message);
     }
 
-    fn pitch(&mut self, note: Node, number: Option<&str>) {
+    fn pitch(&mut self, note: Node, number: Place) {
         let Some(pitch) = child(note, "pitch") else {
             return;
         };
@@ -648,7 +664,7 @@ impl Reader<'_> {
     }
 
     /// The element's `<duration>` in quarter notes.
-    fn duration(&mut self, node: Node, number: Option<&str>, running: &mut Running) -> f64 {
+    fn duration(&mut self, node: Node, number: Place, running: &mut Running) -> f64 {
         let Some(duration) = child(node, "duration") else {
             let message = format!("<{}> has no duration", node.tag_name().name());
             self.problems.add(self.lines.of(node), number, message);

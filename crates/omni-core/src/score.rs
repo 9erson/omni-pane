@@ -6,11 +6,13 @@
 //! never fails: whatever is wrong with the text becomes a [`Diagnostic`].
 
 mod file;
+mod pages;
 mod read;
 #[cfg(test)]
 mod tests;
 
 pub use file::{MAX_SOURCE_BYTES, ScoreFormat, detect, source_of};
+pub use pages::{MeasureBox, PageMap, measure_boxes, tag_measures};
 pub use read::{MAX_DIAGNOSTICS, Reading, read};
 
 /// Everything the app shows about a score besides the engraved pages.
@@ -24,6 +26,60 @@ pub struct Score {
     pub outline: Vec<OutlineEntry>,
     pub page: PageLayout,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Score {
+    /// The measure a Go to Measure entry names: a printed number, else a
+    /// rehearsal mark. Where movements repeat a number, the movement holding
+    /// `near` wins. A number past the end goes to the last measure.
+    pub fn find_measure(&self, entry: &str, near: usize) -> Option<usize> {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        let starts = || {
+            let movements = self.outline.iter();
+            movements
+                .filter(|e| e.kind == OutlineKind::Movement)
+                .map(|e| e.measure)
+        };
+        let start = starts().filter(|at| *at <= near).max().unwrap_or(0);
+        let end = starts().filter(|at| *at > near).min();
+        let movement = start..end.unwrap_or(self.measures.len());
+        let find = |matches: &dyn Fn(&Measure) -> bool| {
+            let mut all = (0..self.measures.len()).filter(|i| matches(&self.measures[*i]));
+            let first = all.clone().next();
+            all.find(|i| movement.contains(i)).or(first)
+        };
+        find(&|m| m.number.eq_ignore_ascii_case(entry))
+            .or_else(|| {
+                let same = |mark: &String| mark.to_lowercase() == entry.to_lowercase();
+                find(&|m| m.rehearsal.as_ref().is_some_and(same))
+            })
+            .or_else(|| {
+                let number: u32 = entry.parse().ok()?;
+                let numbers = self.measures.iter().filter_map(|m| m.number.parse().ok());
+                (number > numbers.max()?).then(|| self.measures.len() - 1)
+            })
+    }
+
+    /// The rehearsal mark in force at `measure`.
+    pub fn rehearsal_at(&self, measure: usize) -> Option<&str> {
+        let end = self.measures.len().min(measure + 1);
+        let marks = self.measures[..end].iter().rev();
+        marks.filter_map(|m| m.rehearsal.as_deref()).next()
+    }
+
+    /// "m. 12 · Rehearsal B · E♭ major · 4/4 · Andante ♩ = 72"
+    pub fn position_label(&self, measure: usize) -> Option<String> {
+        let at = self.measures.get(measure)?;
+        let mut label = vec![format!("m. {}", at.number)];
+        label.extend(self.rehearsal_at(measure).map(|m| format!("Rehearsal {m}")));
+        label.extend(at.key.map(Key::name));
+        label.extend(at.time.clone());
+        label.extend(at.tempo.as_ref().map(Tempo::label));
+        Some(label.join(" · "))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -154,5 +210,7 @@ pub struct Diagnostic {
     pub line: usize,
     /// The printed number of the measure, when the problem is inside one.
     pub measure: Option<String>,
+    /// That measure's index into [`Score::measures`].
+    pub index: Option<usize>,
     pub message: String,
 }

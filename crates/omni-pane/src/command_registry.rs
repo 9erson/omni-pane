@@ -8,11 +8,12 @@ use crate::editor_find::FindVerb;
 use crate::viewer_commands::Model3dCommand;
 use crate::viewer_commands::{
     AudioCommand, CompareCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand,
-    PdfCommand, SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
+    PdfCommand, ScoreCommand, SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
 use omni_core::model3d::CameraPreset;
+use omni_core::pdf_reading::PdfLayoutMode;
 use omni_core::{Resource, Tab, ViewerKind};
 use std::path::Path;
 
@@ -43,6 +44,10 @@ pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
 pub(crate) const KEY_CTX_FONT: &str = "FontViewer";
 pub(crate) const KEY_CTX_SLIDES: &str = "SlidesViewer";
 pub(crate) const KEY_CTX_SCORE: &str = "ScoreViewer";
+pub(crate) const KEY_CTX_SCORE_NON_INPUT: &str = "ScoreViewer && !Input";
+/// The Go to Page / Go to Measure field (#668).
+pub(crate) const KEY_CTX_SCORE_GOTO: &str = "ScoreGoTo";
+pub(crate) const KEY_CTX_SCORE_GOTO_INPUT: &str = "ScoreGoTo > Input";
 /// The Compare PDF tab (#599).
 pub(crate) const KEY_CTX_COMPARE: &str = "CompareViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.
@@ -226,6 +231,9 @@ const fn compare(c: CompareCommand) -> Command {
 }
 const fn slides(c: SlidesCommand) -> Command {
     Command::Viewer(ViewerCommand::Slides(c))
+}
+const fn score(c: ScoreCommand) -> Command {
+    Command::Viewer(ViewerCommand::Score(c))
 }
 const fn find(v: FindVerb) -> Command {
     Command::EditorFind(v)
@@ -3042,6 +3050,71 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Slides),
     ),
     spec(
+        "Next Page",
+        score(ScoreCommand::NextPage),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Previous Page",
+        score(ScoreCommand::PreviousPage),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Go to Page…",
+        score(ScoreCommand::GoToPage),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Go to Measure…",
+        score(ScoreCommand::GoToMeasure),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Zoom In",
+        score(ScoreCommand::ZoomIn),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Zoom Out",
+        score(ScoreCommand::ZoomOut),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Fit Width",
+        score(ScoreCommand::ZoomFit),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Fit Page",
+        score(ScoreCommand::ZoomFitPage),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Actual Size (100%)",
+        score(ScoreCommand::ZoomActual),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Continuous Scroll Layout",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::Continuous)),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Single Page Layout",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::SinglePage)),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Two Pages Layout",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::TwoPages)),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Toggle Score Problems",
+        score(ScoreCommand::ToggleProblems),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
         "Next Character Page",
         Command::Viewer(ViewerCommand::Font(
             crate::viewer_commands::FontCommand::NextCharacters,
@@ -4123,6 +4196,71 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("right", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
     ("down", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
     ("pagedown", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
+    // Score viewer (#668): the PDF viewer's page, zoom and layout keys, with
+    // ⌘G for measures and Preview's ⌥⌘G for pages.
+    (
+        "pageup",
+        score(ScoreCommand::PreviousPage),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "left",
+        score(ScoreCommand::PreviousPage),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "pagedown",
+        score(ScoreCommand::NextPage),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "right",
+        score(ScoreCommand::NextPage),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    ("cmd-shift-=", score(ScoreCommand::ZoomIn), KEY_CTX_SCORE),
+    ("cmd-=", score(ScoreCommand::ZoomIn), KEY_CTX_SCORE),
+    ("cmd-+", score(ScoreCommand::ZoomIn), KEY_CTX_SCORE),
+    (
+        "shift-=",
+        score(ScoreCommand::ZoomIn),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    ("=", score(ScoreCommand::ZoomIn), KEY_CTX_SCORE_NON_INPUT),
+    ("+", score(ScoreCommand::ZoomIn), KEY_CTX_SCORE_NON_INPUT),
+    ("cmd--", score(ScoreCommand::ZoomOut), KEY_CTX_SCORE),
+    ("-", score(ScoreCommand::ZoomOut), KEY_CTX_SCORE_NON_INPUT),
+    ("cmd-0", score(ScoreCommand::ZoomFit), KEY_CTX_SCORE),
+    ("cmd-1", score(ScoreCommand::ZoomActual), KEY_CTX_SCORE),
+    ("cmd-2", score(ScoreCommand::ZoomFitPage), KEY_CTX_SCORE),
+    (
+        "cmd-alt-1",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::Continuous)),
+        KEY_CTX_SCORE,
+    ),
+    (
+        "cmd-alt-2",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::SinglePage)),
+        KEY_CTX_SCORE,
+    ),
+    (
+        "cmd-alt-3",
+        score(ScoreCommand::SetLayout(PdfLayoutMode::TwoPages)),
+        KEY_CTX_SCORE,
+    ),
+    ("cmd-g", score(ScoreCommand::GoToMeasure), KEY_CTX_SCORE),
+    ("cmd-alt-g", score(ScoreCommand::GoToPage), KEY_CTX_SCORE),
+    ("escape", score(ScoreCommand::Dismiss), KEY_CTX_SCORE),
+    (
+        "enter",
+        score(ScoreCommand::CommitGoTo),
+        KEY_CTX_SCORE_GOTO_INPUT,
+    ),
+    (
+        "escape",
+        score(ScoreCommand::Dismiss),
+        KEY_CTX_SCORE_GOTO_INPUT,
+    ),
     // EPUB reading surface (#383): prev/next chapter under the reader's own
     // key context, so ←/→ and PageUp/PageDown never shadow the pager or
     // editor — they only bind while an EPUB reading surface is focused.

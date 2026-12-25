@@ -427,8 +427,15 @@ pub enum MediaState {
     Font {},
     /// Read-only presentation (#634).
     Slides {},
-    /// MusicXML score (#667).
-    Score {},
+    /// MusicXML score (#667), with the PDF viewer's reading state (#668).
+    Score {
+        #[serde(default)]
+        zoom: ZoomState,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        layout: crate::pdf_reading::PdfLayoutMode,
+    },
     Model3d {
         #[serde(default)]
         camera: crate::model3d::CameraPreset,
@@ -546,7 +553,11 @@ impl MediaState {
             ViewerKind::Epub => Self::Epub {},
             ViewerKind::Font => Self::Font {},
             ViewerKind::Slides => Self::Slides {},
-            ViewerKind::Score => Self::Score {},
+            ViewerKind::Score => Self::Score {
+                zoom: ZoomState::default(),
+                page: 0,
+                layout: Default::default(),
+            },
             ViewerKind::Compare => Self::Compare {
                 other: Default::default(),
             },
@@ -580,6 +591,7 @@ impl MediaState {
             // is valid too; stale positions are clamped to the duration on load.
             Self::Image { zoom, .. }
             | Self::Pdf { zoom, .. }
+            | Self::Score { zoom, .. }
             | Self::Sheet { zoom, .. }
             | Self::Doc { zoom, .. } => zoom.is_valid(),
             Self::Audio { speed, .. } => {
@@ -593,7 +605,6 @@ impl MediaState {
             | Self::Epub { .. }
             | Self::Font { .. }
             | Self::Slides { .. }
-            | Self::Score { .. }
             | Self::Compare { .. } => true,
         }
     }
@@ -3101,6 +3112,19 @@ mod tests {
             }
         );
         assert!(legacy_pdf.is_valid());
+
+        // Score tabs saved before #668 held no reading state.
+        let score: MediaState = serde_json::from_str(r#"{"kind":"score"}"#).unwrap();
+        assert_eq!(score, MediaState::for_kind(ViewerKind::Score));
+        assert!(score.is_valid());
+        let score = MediaState::Score {
+            zoom: fit_page,
+            page: 4,
+            layout: crate::pdf_reading::PdfLayoutMode::TwoPages,
+        };
+        let restored: MediaState =
+            serde_json::from_str(&serde_json::to_string(&score).unwrap()).unwrap();
+        assert_eq!(restored, score);
 
         // A Fit Page MediaState::Pdf survives a save/load round-trip.
         let fit_pdf = MediaState::Pdf {

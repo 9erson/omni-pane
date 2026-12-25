@@ -105,6 +105,8 @@ pub(crate) fn keyword_list<V: KeywordHost>(
 /// What a media view adds to the Inspector beyond its text rows.
 pub(crate) struct InspectorMedia {
     pub(crate) keywords: Option<KeywordList>,
+    /// A score's parts, as `(name, details)`.
+    pub(crate) parts: Vec<(String, String)>,
     /// Buttons that dispatch registry commands.
     pub(crate) actions: Vec<(&'static str, Command)>,
 }
@@ -153,6 +155,25 @@ pub(crate) fn render(
                     .text_size(px(11.))
                     .text_color(muted)
                     .child("Unsaved keywords")
+            }));
+    }
+    if !media.parts.is_empty() {
+        section = section
+            .child(div().text_size(px(11.)).text_color(muted).child("Parts"))
+            .children(media.parts.into_iter().map(|(name, details)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(muted)
+                            .child(details),
+                    )
             }));
     }
     section

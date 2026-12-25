@@ -1197,6 +1197,33 @@ pub(crate) enum SlidesCommand {
     ToggleNotes,
 }
 
+/// Score viewer verbs (#668), named as the PDF viewer's where they match.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum ScoreCommand {
+    NextPage,
+    PreviousPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomBy(f64),
+    /// Fit Width.
+    ZoomFit,
+    ZoomFitPage,
+    ZoomActual,
+    /// Continuous, Single Page or Two Pages.
+    SetLayout(omni_core::pdf_reading::PdfLayoutMode),
+    /// Open the entry field for a page number, or for a measure number or
+    /// rehearsal mark.
+    GoToPage,
+    GoToMeasure,
+    CommitGoTo,
+    /// Close the entry field, else the problem list.
+    Dismiss,
+    /// Jump to a measure by its index in the score. No palette row; the
+    /// outline and the problem list dispatch it.
+    ShowMeasure(usize),
+    ToggleProblems,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum CompareCommand {
     NextChange,
@@ -1243,6 +1270,7 @@ pub(crate) enum ViewerCommand {
     Epub(EpubCommand),
     Font(FontCommand),
     Slides(SlidesCommand),
+    Score(ScoreCommand),
     Compare(CompareCommand),
 }
 
@@ -1260,6 +1288,7 @@ impl ViewerCommand {
             Self::Epub(_) => omni_core::ViewerKind::Epub,
             Self::Font(_) => omni_core::ViewerKind::Font,
             Self::Slides(_) => omni_core::ViewerKind::Slides,
+            Self::Score(_) => omni_core::ViewerKind::Score,
             Self::Compare(_) => omni_core::ViewerKind::Compare,
         }
     }
@@ -1280,6 +1309,7 @@ impl ViewerCommand {
             Self::Epub(_) => keys::KEY_CTX_EPUB,
             Self::Font(_) => keys::KEY_CTX_FONT,
             Self::Slides(_) => keys::KEY_CTX_SLIDES,
+            Self::Score(_) => keys::KEY_CTX_SCORE,
             Self::Compare(_) => keys::KEY_CTX_COMPARE,
         }
     }

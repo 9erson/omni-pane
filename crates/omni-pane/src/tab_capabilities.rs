@@ -62,6 +62,11 @@ pub(crate) trait TabCapabilities {
         cx: &App,
     ) -> Option<String>;
 
+    /// A button in the footer: its label and the command it runs on this tab.
+    fn footer_action(&self, _: &App) -> Option<(String, crate::commands::Command)> {
+        None
+    }
+
     /// The view's current resource with its unflushed state (terminal cwd,
     /// browser URL, viewer zoom, page or position); `None` when the tab's
     /// stored resource is already the truth.

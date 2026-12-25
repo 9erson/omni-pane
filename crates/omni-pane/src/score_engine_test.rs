@@ -68,6 +68,33 @@ fn a_score_engraves_as_music_and_rasterizes() {
     assert!(raster.logical.1.abs_diff(1123) <= 4, "{:?}", raster.logical);
 }
 
+/// The work title is centered at the top of the page, not at its corner.
+#[test]
+fn the_title_is_drawn_where_the_engraver_put_it() {
+    if !available() {
+        return;
+    }
+    let titled = score("").replacen(
+        "<part-list>",
+        "<work><work-title>Hymn</work-title></work><part-list>",
+        1,
+    );
+    let engraving = engrave(&titled, &EngraveOptions::default()).unwrap();
+    let raster = crate::svg_raster::rasterize_svg(&engraving.page_svg(0).unwrap()).unwrap();
+    let width = raster.target.0 as usize;
+    let pixels = raster.image.as_bytes(0).unwrap();
+    // The first inked rows are the title's.
+    let inked = |pixel: &[u8]| pixel[3] > 127;
+    let first = pixels.chunks_exact(4).position(inked).unwrap() / width;
+    let rows = &pixels[first * width * 4..(first + 20) * width * 4];
+    let columns = rows.chunks_exact(4).enumerate();
+    let columns = columns.filter(|(_, p)| inked(p)).map(|(i, _)| i % width);
+    let (left, right) = (columns.clone().min().unwrap(), columns.max().unwrap());
+    let center = (left + right) as f64 / 2. / width as f64;
+    assert!(first > 10, "cut off at the top");
+    assert!((center - 0.5).abs() < 0.05, "centered at {center}");
+}
+
 /// Every glyph the page refers to is defined by an outline inside it and
 /// puts ink on the page.
 #[test]
@@ -159,6 +186,38 @@ fn system_breaks_without_page_breaks_fill_pages() {
     assert_eq!(systems, 60);
 }
 
+/// More systems than a page holds, all on one page by the file's breaks, are
+/// shrunk to fit it rather than cut off.
+#[test]
+fn an_overfull_page_is_shrunk_onto_the_paper() {
+    if !available() {
+        return;
+    }
+    let measures: String = (2..=60)
+        .map(|n| {
+            let page = if n == 40 { " new-page=\"yes\"" } else { "" };
+            format!(
+                "<measure number=\"{n}\"><print new-system=\"yes\"{page}/><note><rest/>\
+                 <duration>4</duration><type>half</type></note></measure>"
+            )
+        })
+        .collect();
+    let source = score("").replacen(
+        "</measure></part>",
+        &format!("</measure>{measures}</part>"),
+        1,
+    );
+    let source = omni_core::score::tag_measures(&source);
+    let engraving = engrave(&source, &EngraveOptions::default()).unwrap();
+    assert_eq!(engraving.page_count(), 2);
+    let boxes = omni_core::score::measure_boxes(&engraving.page_svg(0).unwrap());
+    assert_eq!(boxes.last().unwrap().measure, 39);
+    for b in boxes {
+        assert!(b.x > 0. && b.x + b.width < 1., "{b:?}");
+        assert!(b.y > 0. && b.y + b.height < 1., "{b:?}");
+    }
+}
+
 /// The engine reads only partwise files; `omni_core::score` converts.
 #[test]
 fn a_timewise_score_engraves_after_reading() {
@@ -201,6 +260,15 @@ fn unusable_input_is_an_error_not_a_crash() {
     }
 }
 
+/// Ends the engraving's worker with `signal` and waits until it is gone, or
+/// it could still answer.
+fn kill(engraving: &Engraving, signal: c_int) {
+    let mut worker = engraving.worker.lock().unwrap();
+    // SAFETY: signals the child the calling test just started.
+    unsafe { libc::kill(worker.child.id() as i32, signal) };
+    worker.child.wait().unwrap();
+}
+
 /// A dead worker is an error for its own score and nobody else's.
 #[test]
 fn an_engine_crash_is_contained() {
@@ -214,13 +282,68 @@ fn an_engine_crash_is_contained() {
         (libc::SIGALRM, ENGINE_TIMEOUT),
     ] {
         let doomed = engrave(&score(""), &EngraveOptions::default()).unwrap();
-        let pid = doomed.worker.lock().unwrap().child.id();
-        // SAFETY: signals the child this test just started.
-        unsafe { libc::kill(pid as i32, signal) };
+        kill(&doomed, signal);
         assert_eq!(doomed.page_svg(0).unwrap_err(), message);
         assert!(doomed.page_svg(0).is_err(), "it stays failed");
     }
     assert!(healthy.page_svg(0).is_ok());
+}
+
+/// The next page after a crash comes from a fresh worker, a few times over.
+#[test]
+fn an_engraver_starts_over_when_its_worker_dies() {
+    if !available() {
+        return;
+    }
+    let engraver = Engraver::new(score(""), EngraveOptions::default()).unwrap();
+    let kill = |signal| kill(&engraver.engraving.lock().unwrap().0, signal);
+    let first = engraver.page_svg(0).unwrap();
+    for _ in 1..MAX_RESTARTS {
+        kill(libc::SIGSEGV);
+        assert_eq!(engraver.page_svg(0).unwrap(), first, "the same page again");
+    }
+    kill(libc::SIGALRM);
+    assert_eq!(engraver.page_svg(0).unwrap_err(), ENGINE_TIMEOUT);
+    assert!(engraver.page_svg(0).is_ok(), "other requests go on");
+    kill(libc::SIGSEGV);
+    assert_eq!(engraver.page_svg(0).unwrap_err(), ENGINE_FAILED);
+}
+
+/// The ids from `tag_measures` come back at the measures' places, also when
+/// the engraver folds a multi-measure rest into one.
+#[test]
+fn tagged_measures_are_found_on_the_page() {
+    if !available() {
+        return;
+    }
+    let rest = "<note><rest measure=\"yes\"/><duration>4</duration></note>";
+    let many =
+        "<attributes><measure-style><multiple-rest>3</multiple-rest></measure-style></attributes>";
+    let measures: String = (3..=8)
+        .map(|n| {
+            let start = if n == 4 { many } else { "" };
+            format!("<measure number=\"{n}\" id=\"own{n}\">{start}{rest}</measure>")
+        })
+        .collect();
+    let source = score("").replace("</part><", "</part>\n<").replacen(
+        "</measure></part>",
+        &format!("</measure>{measures}</part>"),
+        1,
+    );
+    let reading = omni_core::score::read(&source);
+    let tagged = omni_core::score::tag_measures(&reading.engravable.unwrap());
+    let engraving = engrave(&tagged, &EngraveOptions::default()).unwrap();
+    let boxes = omni_core::score::measure_boxes(&engraving.page_svg(0).unwrap());
+    let found: Vec<_> = boxes.iter().map(|b| b.measure).collect();
+    assert_eq!(found, [0, 1, 2, 3, 6, 7]);
+    for pair in boxes.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        assert!(b.y > a.y || b.x >= a.x + a.width - 0.01, "{a:?} {b:?}");
+    }
+    for b in boxes {
+        assert!(b.x > 0. && b.x + b.width < 1. && b.y > 0. && b.y + b.height < 1.);
+        assert!(b.width > 0.01 && b.height > 0.01, "{b:?}");
+    }
 }
 
 #[test]
