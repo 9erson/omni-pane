@@ -26,8 +26,14 @@ icon="$contents/Resources/OmniPane.icns"
 iconutil -c icns "$icons" -o "$icon"
 iconutil -c iconset "$icon" -o "$stage/verified.iconset"
 test -s "$stage/verified.iconset/icon_512x512@2x.png"
+# Notices kept in the repository; the engraving build adds its components'.
+for notice in packaging/licenses/THIRD-PARTY.txt packaging/licenses/Bravura-OFL.txt
+do
+    test -s "$notice"
+done
 if [[ "$profile" == check ]]
 then
+    bash -n scripts/fetch-verovio.sh
     echo "Icon round trip passed"
     exit 0
 fi
@@ -51,6 +57,9 @@ then
     printf '%s\n' "$pdfium_sha" > "$cache/pdfium.sha256"
 fi
 
+scripts/fetch-verovio.sh
+verovio="target/verovio"
+
 args=(build --locked -p omni-pane --target-dir target)
 if [[ "$profile" == release ]]
 then
@@ -61,6 +70,12 @@ install -m 755 "target/$profile/omni-pane" "$contents/MacOS/omni-pane"
 mkdir -p "$contents/Frameworks"
 install -m 644 "$dylib" "$contents/Frameworks/libpdfium.dylib"
 codesign --force --sign - "$contents/Frameworks/libpdfium.dylib"
+install -m 644 "$verovio/libverovio.dylib" "$contents/Frameworks/libverovio.dylib"
+codesign --force --sign - "$contents/Frameworks/libverovio.dylib"
+cp -R "$verovio/data" "$contents/Resources/verovio"
+mkdir -p "$contents/Resources/fonts" "$contents/Resources/licenses"
+install -m 644 "$verovio/fonts/Bravura.otf" "$contents/Resources/fonts/Bravura.otf"
+install -m 644 packaging/licenses/*.txt "$verovio"/licenses/*.txt "$contents/Resources/licenses/"
 codesign --force --sign - "$stage/Omni Pane.app"
 codesign --verify --strict "$stage/Omni Pane.app"
 rm -rf "target/Omni Pane.app"

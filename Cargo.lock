@@ -6027,6 +6027,7 @@ dependencies = [
  "kamadak-exif",
  "lb-wry",
  "libc",
+ "libloading",
  "lopdf",
  "lsp-types",
  "notify 8.2.2",

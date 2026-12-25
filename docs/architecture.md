@@ -241,6 +241,14 @@ Multi-page TIFFs (#432) use the ImageIO frame probe in document order, outside t
 
 `omni_core::slides` reads PPTX (`sldIdLst` order, slide and notes parts) and ODP (`draw:page`) without GPUI. Caps apply to file size, entry count, each inflated XML part, total XML, XML nodes, text and slide count; DTDs are rejected. `viewer::detect_kind_from_bytes` routes packages by content or extension, and requires OLE2 or ZIP content before claiming `.ppt` or `.key`. `ViewerKind::Slides` (`omni-pane/src/slides.rs`) is read-only. The registry's `RouteProvider::Slides` covers the built-in exports and `slides::office`, which has LibreOffice write one PDF and then drops pages or rasterizes them through the app's registered `PdfPages`; `omni-convert` has no rasterizer, so it cannot write slide pictures.
 
+## Score engraving engine (#666)
+
+Verovio 6.5.0 engraves MusicXML to SVG. It has no prebuilt macOS library with its C interface, so `scripts/fetch-verovio.sh` compiles the released source, pinned by version and SHA-256, into `target/verovio`: the arm64 library, its engraving data, `Bravura.otf` and the license texts. The packaging script copies them to `Contents/Frameworks/libverovio.dylib`, `Contents/Resources/verovio`, `Contents/Resources/fonts` and `Contents/Resources/licenses`. Verovio is LGPL, so it stays a separate, replaceable dynamic library. `omni_core::engraving_assets` finds the files in the bundle or above a development binary, never through the working directory.
+
+`omni-pane::score_engine` is the only code that calls it. `engrave(musicxml, &EngraveOptions)` returns an `Engraving` with `page_count`, `warnings` and `page_svg`; the calls block, so they belong on a background thread. Verovio crashes or hangs on some damaged but well-formed scores, so each engraving runs in a worker process: this executable started with `--score-engine`, which `main` diverts before any UI exists. App and worker exchange one JSON message per line over pipes. A crash, or a request over 120 seconds, is an error for that score only, and dropping the `Engraving` stops the worker. A new engine feature is a new `Request` variant.
+
+`omni_core::svg_render` adds Bravura to the font database every SVG render shares, since engraved pages set dynamics and metronome notes as Bravura text. Other glyphs are outlines inside the SVG.
+
 ## Fonts (#636)
 
 `omni_core::fonts` reads faces with `ttf-parser`, decodes WOFF/WOFF2 with `wuff` and writes them with `flate2`/`brotli` (WOFF2 tables are stored untransformed, so they unwrap byte-identical). Files and unpacked web fonts are capped at 64 MB. Specimens are shaped with `rustybuzz` and filled with `tiny-skia`, so nothing is registered with CoreText. `RouteProvider::Font` runs subsetting (`pyftsubset`), then any outline change (FontForge), then the wrapper; EOT is wrapped in Rust after FontForge supplies TrueType outlines. `ViewerKind::Font` (`omni-pane/src/font.rs`) is read-only and draws off the UI thread.

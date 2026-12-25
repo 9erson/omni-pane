@@ -200,6 +200,9 @@ mod reading;
 mod reveal_activation_test;
 mod rtf_edit;
 mod save_flow;
+// The Score viewer (#668) is the first caller outside tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod score_engine;
 mod settings_panel;
 mod share;
 #[cfg(test)]
@@ -514,6 +517,10 @@ impl gpui::AssetSource for AppAssets {
 }
 
 fn main() {
+    // Engraving workers (#666) are this executable; they never open a window.
+    if score_engine::run_worker() {
+        return;
+    }
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application = Application::new().with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();

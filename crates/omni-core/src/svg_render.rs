@@ -7,11 +7,23 @@ use std::sync::{Arc, LazyLock};
 use crate::convert::exec::SvgSize;
 use crate::viewer::{PreparedSvg, SvgXmlError, prepare_svg_for_render};
 
-/// Process-wide system font database, initialized on the background thread of
-/// the first SVG render so app launch never pays the system font scan.
+/// Process-wide font database: the system fonts plus the bundled Bravura music
+/// font, initialized on the background thread of the first SVG render so app
+/// launch never pays the system font scan.
 static SVG_FONTDB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = usvg::fontdb::Database::new();
     db.load_system_fonts();
+    // Engraved scores (#666) set dynamics and tempo notes in Bravura.
+    if let Some(assets) = crate::engraving_assets::installed()
+        && let Err(error) = db.load_font_file(&assets.bravura)
+    {
+        crate::observability::error(
+            "omni_core::svg_render",
+            "bravura_load_error",
+            format!("Unable to load the Bravura music font: {error}"),
+            None,
+        );
+    }
     Arc::new(db)
 });
 

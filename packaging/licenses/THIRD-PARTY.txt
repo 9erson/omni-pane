@@ -1,0 +1,36 @@
+Omni Pane bundles these third-party components for engraving scores. The full
+license texts are in this folder.
+
+Verovio 6.5.0, https://www.verovio.org
+    Copyright (c) Authors and others.
+    GNU Lesser General Public License, version 3 (Verovio-LGPL-3.0.txt, which
+    supplements the GNU General Public License in Verovio-GPL-3.0.txt).
+    Verovio is a separate dynamic library, Contents/Frameworks/
+    libverovio.dylib, used through its C interface. It is built without
+    changes from the released source,
+    https://pypi.org/project/verovio/6.5.0/ (verovio-6.5.0.tar.gz), by
+    scripts/fetch-verovio.sh in the Omni Pane repository, which records the
+    source checksum and build options. You may replace it with your own build
+    and sign the app again:
+        codesign --force --sign - "Omni Pane.app/Contents/Frameworks/libverovio.dylib"
+        codesign --force --sign - "Omni Pane.app"
+
+    Verovio includes HarfBuzz (harfbuzz-COPYING.txt), Brotli
+    (brotli-LICENSE.txt), WOFF2 (woff2-LICENSE.txt), pugixml
+    (pugixml-LICENSE.txt), JSON for Modern C++ (json-LICENSE.txt), Midifile
+    (midifile-LICENSE.txt), the Surge Synth Team tuning library
+    (tuning-library-LICENSE.txt), and CRC code by Michael Barr, which is in
+    the public domain.
+
+Bravura 1.392, https://github.com/steinbergmedia/bravura
+    Copyright (c) 2015, Steinberg Media Technologies GmbH, with Reserved Font
+    Name "Bravura". SIL Open Font License 1.1 (Bravura-OFL.txt).
+
+Leipzig 5.2.102, part of the Verovio source
+    Created by Etienne Darbellay, Jean-Francois Marti, Laurent Pugin, and
+    Klaus Rettinghaus. SIL Open Font License 1.1, whose terms are printed in
+    Bravura-OFL.txt.
+
+Tinos, https://github.com/googlefonts/tinos
+    Copyright 2026 The Tinos Project Authors. SIL Open Font License 1.1
+    (Tinos-OFL.txt).

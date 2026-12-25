@@ -71,7 +71,9 @@ Quit with <kbd>⌘Q</kbd> to restore the workspace on relaunch; closing a clean 
 
 ### macOS app bundle
 
-For a Finder bundle, install librsvg for `rsvg-convert`; the script also uses the macOS tools `iconutil`, `plutil` and `codesign`.
+For a Finder bundle, install librsvg for `rsvg-convert` and CMake to build the Verovio score engraver; the script also uses the macOS tools `iconutil`, `plutil` and `codesign`.
+
+The first debug or release build fetches PDFium and compiles the pinned Verovio source, which takes several minutes; later builds reuse `target/pdfium` and `target/verovio`. Run `scripts/fetch-verovio.sh` alone to let the score engine tests run instead of skipping.
 
 ```sh
 scripts/package-macos.sh check   # validates the plist and round-trips the icon, no compile

@@ -31,6 +31,7 @@ pub mod directory_columns;
 pub mod document_draft;
 pub mod document_text;
 pub mod ebook_convert;
+pub mod engraving_assets;
 pub mod epub_pdf;
 pub mod epub_prefs;
 pub mod epub_rich;
