@@ -324,7 +324,7 @@ fn zen_mode_hides_toolbar_only_on_single_tab_panes(cx: &mut TestAppContext) {
     run(cx, &window, &workspace, Command::Zen);
     let hidden_single = cx.update(|cx| {
         let ws = workspace.read(cx);
-        ws.toolbar_hidden_for_zen(ws.state.active_pane().tabs.len())
+        ws.toolbar_hidden(ws.state.active_pane().tabs.len())
     });
     assert!(hidden_single, "single-tab Zen hides the toolbar");
 
@@ -332,7 +332,7 @@ fn zen_mode_hides_toolbar_only_on_single_tab_panes(cx: &mut TestAppContext) {
     run(cx, &window, &workspace, Command::NewTab);
     let hidden_multi = cx.update(|cx| {
         let ws = workspace.read(cx);
-        ws.toolbar_hidden_for_zen(ws.state.active_pane().tabs.len())
+        ws.toolbar_hidden(ws.state.active_pane().tabs.len())
     });
     assert!(!hidden_multi, "multi-tab Zen keeps the toolbar");
 }

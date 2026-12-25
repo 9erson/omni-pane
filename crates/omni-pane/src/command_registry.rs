@@ -738,6 +738,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Focus Toolbar", Command::FocusToolbar, CommandScope::Always),
     spec(
+        "Toggle Toolbar",
+        Command::ToggleToolbar,
+        CommandScope::Always,
+    ),
+    spec(
         "Extract Archive…",
         Command::ExtractArchive,
         CommandScope::ArchiveListing,
@@ -3424,6 +3429,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
 /// no default keybinding. They render under Viewers with an empty shortcut
 /// column; Settings overrides do not apply (there is nothing to override).
 pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
+    Command::ToggleToolbar,
+    Command::FocusToolbar,
     video(VideoCommand::SetTrimStart),
     video(VideoCommand::SetTrimEnd),
     video(VideoCommand::ClearTrim),
@@ -3536,6 +3543,7 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
 pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::DuplicateTab,
     Command::FocusToolbar,
+    Command::ToggleToolbar,
     // #642
     Command::CaptureWebsite,
     // #460: the ticket names ⌘N, but New Window owns that global key

@@ -264,10 +264,12 @@ impl Workspace {
 
     /// Put the keyboard on the active tab's toolbar.
     pub(crate) fn focus_toolbar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.state.current();
         let nav = self
             .toolbar_nav
             .borrow()
-            .get(&self.state.current())
+            .get(&tab)
+            .filter(|_| self.has_toolbar(tab, cx))
             .cloned();
         if let Some(nav) = nav {
             nav.go_to_end(false);

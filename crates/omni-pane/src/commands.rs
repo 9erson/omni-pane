@@ -227,6 +227,9 @@ pub(super) enum Command {
     /// Flips the saved editor `wrap` preference (#501), the same one the
     /// Settings row writes. No default binding.
     ToggleWordWrap,
+    /// Shows or hides the toolbar in every window (#717) through the saved
+    /// `show_toolbar` preference. No default binding.
+    ToggleToolbar,
     Explorer,
     /// Reveal (if hidden) and focus the Explorer sidebar without collapsing.
     /// Always applicable; no default keybinding.
@@ -1873,6 +1876,11 @@ impl Workspace {
                 // preferences observers re-wrap editors in every window.
                 let mut settings = cx.global::<Preferences>().0.clone();
                 settings.wrap = !settings.wrap;
+                self.update_preferences(settings, cx);
+            }
+            Command::ToggleToolbar => {
+                let mut settings = cx.global::<Preferences>().0.clone();
+                settings.show_toolbar = !settings.show_toolbar;
                 self.update_preferences(settings, cx);
             }
             Command::Explorer => {
