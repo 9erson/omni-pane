@@ -7,11 +7,12 @@ use std::ops::Range;
 
 use gpui::{AnyElement, AppContext as _, Context, Entity, Subscription, Window, prelude::*};
 use gpui_component::input::{EditorState, Input, InputEvent, InputState};
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{ActiveTheme as _, IconName, Sizable as _};
 use omni_core::{Id, Resource};
 
 use crate::Workspace;
-use crate::command_registry::{KEY_CTX_EDITOR_FIND, KEY_CTX_EDITOR_REPLACE};
+use crate::command_registry::{KEY_CTX_EDITOR_FIND, KEY_CTX_EDITOR_REPLACE, palette_label};
 use crate::commands::Command;
 use crate::find_roots::{FindQuery, apply_replacements, match_offsets};
 
@@ -279,6 +280,9 @@ impl Workspace {
         let button = |id: &'static str, verb: FindVerb, cx: &mut Context<Self>| {
             crate::ui::button(id)
                 .xsmall()
+                .when_some(palette_label(&Command::EditorFind(verb)), |button, name| {
+                    button.accessibility_label(name)
+                })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.activate(tab, w, cx);
                     this.run(Command::EditorFind(verb), w, cx);
@@ -291,7 +295,11 @@ impl Workspace {
                 gpui::div()
                     .w(gpui::px(240.))
                     .debug_selector(|| "editor-replace".into())
-                    .child(Input::new(&bar.replacement).small()),
+                    .child(
+                        Input::new(&bar.replacement)
+                            .aria_label("Replace with")
+                            .small(),
+                    ),
             )
             .child(button("find-replace", FindVerb::Replace, cx).label("Replace"))
             .child(button("find-replace-all", FindVerb::ReplaceAll, cx).label("Replace All"));
@@ -300,13 +308,12 @@ impl Workspace {
             .child(
                 gpui::div()
                     .w(gpui::px(240.))
-                    .child(Input::new(&bar.query).small()),
+                    .child(Input::new(&bar.query).aria_label("Find").small()),
             )
             .child(
-                gpui::div()
+                LiveRegion::new("find-status", bar.status())
                     .min_w(gpui::px(64.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(bar.status()),
+                    .text_color(cx.theme().muted_foreground),
             )
             .child(button("find-prev", FindVerb::Previous, cx).icon(IconName::ChevronUp))
             .child(button("find-next", FindVerb::Next, cx).icon(IconName::ChevronDown))
@@ -315,6 +322,7 @@ impl Workspace {
                 button("find-case", FindVerb::ToggleCase, cx)
                     .label("Aa")
                     .selected(bar.exact_case)
+                    .toggled(bar.exact_case)
             })
             .child(button("find-close", FindVerb::Close, cx).icon(IconName::Close));
         Some(

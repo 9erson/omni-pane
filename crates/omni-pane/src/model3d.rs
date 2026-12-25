@@ -227,18 +227,20 @@ impl SourceEditor {
         }
     }
 
-    fn element(&self, cx: &App) -> gpui::Div {
+    fn element(&self, name: String, cx: &App) -> gpui::Div {
         match self {
             Self::Code(state) => {
                 let editor =
-                    crate::text_input::editor(state, true, crate::text_input::SOURCE_TEXT_SIZE, cx);
+                    crate::text_input::editor(state, true, crate::text_input::SOURCE_TEXT_SIZE, cx)
+                        .aria_label(name);
                 frame(state, DEFAULT_INDENT, editor)
             }
             Self::Plain(state) => {
                 let text = Textarea::new(state)
                     .h(gpui::relative(1.))
                     .appearance(false)
-                    .bordered(false);
+                    .bordered(false)
+                    .aria_label(name);
                 frame(state, DEFAULT_INDENT, text)
             }
         }
@@ -1616,7 +1618,20 @@ impl ModelView {
                     .flex_col()
                     .overflow_hidden()
                     .child(header)
-                    .child(div().flex_1().min_h_0().child(editor.element(cx))),
+                    .child(
+                        div().flex_1().min_h_0().child(
+                            editor.element(
+                                self.shell
+                                    .watch
+                                    .path()
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                cx,
+                            ),
+                        ),
+                    ),
             )
             .child(
                 div()

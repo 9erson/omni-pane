@@ -1,7 +1,8 @@
 use super::name;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Window, div, prelude::*, px,
+    AccessibleAction, App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Role,
+    Window, div, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme,
@@ -495,6 +496,8 @@ impl crate::Workspace {
             tools = tools.child(
                 div()
                     .id(("copy-pointer", tab))
+                    .role(Role::Button)
+                    .aria_label("Copy pointer")
                     .cursor_pointer()
                     .text_color(cx.theme().link)
                     .child("Copy pointer")
@@ -507,6 +510,8 @@ impl crate::Workspace {
                 tools = tools.child(
                     div()
                         .id(("copy-json", tab))
+                        .role(Role::Button)
+                        .aria_label("Copy value")
                         .cursor_pointer()
                         .text_color(cx.theme().link)
                         .child("Copy value")
@@ -527,6 +532,8 @@ impl crate::Workspace {
             tools = tools.child(
                 div()
                     .id(("json-records", tab))
+                    .role(Role::Button)
+                    .aria_label(if preview.records { "Tree" } else { "Records" })
                     .text_color(cx.theme().link)
                     .cursor_pointer()
                     .child(if preview.records { "Tree" } else { "Records" })
@@ -574,6 +581,8 @@ impl crate::Workspace {
                         let r = &index.rows[i];
                         let byte = r.start;
                         cell.id(("record-cell", i))
+                            .role(Role::Button)
+                            .aria_label(r.value.clone())
                             .cursor_pointer()
                             .when(i == selected, |d| d.bg(cx.theme().secondary))
                             .child(r.value.clone())
@@ -596,6 +605,7 @@ impl crate::Workspace {
                 .child(table);
         } else {
             let visible = index.visible_rows(&preview.collapsed);
+            let rows = visible.len();
             let collapsed = preview.collapsed.clone();
             let list = uniform_list(("json-nodes", tab), visible.len(), move |range, _, cx| {
                 range
@@ -604,13 +614,50 @@ impl crate::Workspace {
                         let row = &model.rows[i];
                         let byte = row.start;
                         let weak = weak.clone();
-                        let toggle = weak.clone();
                         let container = model
                             .rows
                             .get(i + 1)
                             .is_some_and(|child| child.parent == Some(i));
+                        let open = !collapsed.contains(&i);
+                        // Folds or unfolds this row, unless the source has
+                        // moved on since it was drawn.
+                        let toggle = {
+                            let weak = weak.clone();
+                            move |cx: &mut gpui::App| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(p) = this
+                                        .previews
+                                        .get_mut(&tab)
+                                        .filter(|p| p.revision == Some(revision))
+                                    {
+                                        if !p.collapsed.remove(&i) {
+                                            p.collapsed.insert(i);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        };
+                        let fold = toggle.clone();
                         div()
                             .id(("json-node", i))
+                            .role(Role::TreeItem)
+                            .aria_label(row.label.clone())
+                            .aria_level(row.depth + 1)
+                            .aria_position_in_set(ix + 1)
+                            .aria_size_of_set(rows)
+                            .aria_selected(i == selected)
+                            .when(container, |d| {
+                                // The arrow is too small a target to name;
+                                // the row offers what it does.
+                                let change = if open {
+                                    AccessibleAction::Collapse
+                                } else {
+                                    AccessibleAction::Expand
+                                };
+                                d.aria_expanded(open)
+                                    .on_a11y_action(change, move |_, _, cx| toggle(cx))
+                            })
                             .h(px(22.))
                             .text_size(px(12.))
                             .cursor_pointer()
@@ -628,28 +675,17 @@ impl crate::Workspace {
                                     .flex_shrink_0()
                                     .child(if !container {
                                         ""
-                                    } else if collapsed.contains(&i) {
-                                        "▸"
-                                    } else {
+                                    } else if open {
                                         "▾"
+                                    } else {
+                                        "▸"
                                     })
                                     .on_click(move |_, _, cx| {
                                         if !container {
                                             return;
                                         }
                                         cx.stop_propagation();
-                                        let _ = toggle.update(cx, |this, cx| {
-                                            if let Some(p) = this
-                                                .previews
-                                                .get_mut(&tab)
-                                                .filter(|p| p.revision == Some(revision))
-                                            {
-                                                if !p.collapsed.remove(&i) {
-                                                    p.collapsed.insert(i);
-                                                }
-                                                cx.notify();
-                                            }
-                                        });
+                                        fold(cx);
                                     }),
                             )
                             .child(div().min_w_0().truncate().child(row.label.clone()))
@@ -664,7 +700,17 @@ impl crate::Workspace {
             .track_scroll(&preview.tree_scroll)
             .flex_1()
             .min_h_0();
-            panel = panel.child(list);
+            panel = panel.child(
+                div()
+                    .id(("json-tree", tab))
+                    .role(Role::Tree)
+                    .aria_label(self.title(tab, cx))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(list),
+            );
         }
         if self.path(tab).is_some() {
             let run = crate::tab_view::command_callback(cx.weak_entity(), tab);

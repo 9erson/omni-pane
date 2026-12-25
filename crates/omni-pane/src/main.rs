@@ -55,6 +55,8 @@ mod duplicate_tab_test;
 mod ebook_test;
 mod editor;
 #[cfg(test)]
+mod editor_a11y_test;
+#[cfg(test)]
 mod editor_apply_test;
 mod editor_find;
 #[cfg(test)]
@@ -256,6 +258,7 @@ mod speech;
 mod speech_share_dispatch_test;
 #[cfg(test)]
 mod still_dispatch_test;
+mod surface_a11y;
 mod svg_raster;
 #[cfg(test)]
 mod svg_viewer_test;
