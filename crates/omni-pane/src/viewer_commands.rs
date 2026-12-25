@@ -856,6 +856,10 @@ pub(crate) enum SheetCommand {
     GoToCell,
     /// Jump to the address typed into the go-to field (#531).
     CommitGoTo,
+    /// Toggle the Find & Sort tools panel (#726).
+    FindAndSort,
+    /// Parse TSV from the clipboard for confirmation and paste (#726).
+    PasteTsv,
 }
 
 /// Word document viewer verbs. `ZoomBy` carries a continuous pinch factor

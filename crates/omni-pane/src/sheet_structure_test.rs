@@ -406,7 +406,22 @@ async fn structural_edits_on_a_refused_workbook_leave_it_untouched(cx: &mut Test
     let bytes = book.save_to_buffer().unwrap();
     let (window, path, workspace) = workspace_window(cx, "book.xlsx", &bytes);
     let sheet = sheet_view(cx, &workspace);
-    sheet_cmd(cx, &window, &workspace, SheetCommand::InsertRow);
+    window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            assert!(
+                !ws.palette_matches(window, cx)
+                    .iter()
+                    .any(|(_, c)| *c
+                        == Command::Viewer(ViewerCommand::Sheet(SheetCommand::InsertRow))),
+                "InsertRow is gated out on a refused workbook"
+            );
+            sheet.update(cx, |sheet, cx| {
+                sheet.apply_sheet_command(SheetCommand::InsertRow, window, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
     let task = cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.save_edits(cx)));
     assert!(task.await.is_err());
     cx.run_until_parked();

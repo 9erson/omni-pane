@@ -1743,6 +1743,10 @@ impl SheetView {
             SheetCommand::JumpEdge(dr, dc) => self.jump_edge(dr, dc, cx),
             SheetCommand::GoToCell => self.open_go_to(window, cx),
             SheetCommand::CommitGoTo => self.commit_go_to(window, cx),
+            SheetCommand::FindAndSort => {
+                self.run_action(SheetAction::Panel(Panel::Tools), window, cx)
+            }
+            SheetCommand::PasteTsv => self.run_action(SheetAction::Paste, window, cx),
         }
     }
 
@@ -3356,6 +3360,15 @@ impl TabCapabilities for gpui::Entity<SheetView> {
         self.read(cx).offers_command(command)
     }
 
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        let crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(command)) =
+            command
+        else {
+            return None;
+        };
+        self.read(cx).structural_reason(*command)
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -3412,9 +3425,13 @@ impl TabCapabilities for gpui::Entity<SheetView> {
     }
 
     fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        let editing = self.read(cx).is_editing();
+        let view = self.read(cx);
+        let editing = view.is_editing();
         Some(crate::toolbar::ToolbarLive {
+            shown: view.shell.load.error.is_none(),
             editing,
+            can_undo: view.can_undo(),
+            can_redo: view.can_redo(),
             view: editing.into(),
             ..crate::toolbar::ToolbarLive::new(&crate::toolbar::sheet::DECL)
         })
@@ -3832,22 +3849,11 @@ impl SheetView {
             surface = surface
                 .child(bar("sheet-readonly").child(gpui::text!(format!("{mode} · {reason}"))));
         }
-        let mut main = bar("sheet-tools")
-            .child(button(
-                "sheet-filter",
-                "Find & sort".into(),
-                A::Panel(Panel::Tools),
-            ))
-            .child(button(
-                "sheet-record",
-                "Record".into(),
-                A::Panel(Panel::Record),
-            ))
-            .child(button(
-                "sheet-export",
-                "Export copy".into(),
-                A::Panel(Panel::Export),
-            ));
+        let mut main = bar("sheet-tools").child(button(
+            "sheet-record",
+            "Record".into(),
+            A::Panel(Panel::Record),
+        ));
         if sheet.delimited.is_some() {
             main = main.child(button(
                 "sheet-source",
@@ -3929,10 +3935,9 @@ impl SheetView {
                 .unwrap_or_else(|| "No visible cells".into());
             surface = surface.child(
                 bar("sheet-edit")
-                    .child(at)
-                    .child(button("sheet-undo", "Undo".into(), A::Undo))
-                    .child(button("sheet-redo", "Redo".into(), A::Redo))
-                    .child(button("sheet-paste", "Paste TSV…".into(), A::Paste)),
+                    .debug_selector(|| "sheet-edit".into())
+                    .h(px(28.))
+                    .child(at),
             );
             // The formula bar (#419): cell reference plus the shared
             // session's second host, whenever the sheet has a target cell.
@@ -4656,9 +4661,46 @@ impl SheetView {
         cx.notify();
     }
 
-    /// What the view can run right now: exports need the loaded workbook.
+    /// Why a row or column edit cannot run right now (#726).
+    fn structural_reason(&self, command: crate::viewer_commands::SheetCommand) -> Option<String> {
+        use crate::viewer_commands::SheetCommand;
+        let (vertical, insert) = match command {
+            SheetCommand::InsertRow => (true, true),
+            SheetCommand::DeleteRow => (true, false),
+            SheetCommand::InsertColumn => (false, true),
+            SheetCommand::DeleteColumn => (false, false),
+            _ => return None,
+        };
+        let sheet = self.loaded.as_ref()?;
+        if let Some(reason) = sheet.refusal(&self.path) {
+            return Some(reason);
+        }
+        if !insert && self.selection.is_none() {
+            return Some("Select a cell first".into());
+        }
+        if !insert && (if vertical { sheet.rows } else { sheet.cols }) <= 1 {
+            return Some("A sheet keeps at least one row and column".into());
+        }
+        None
+    }
+
+    /// What the view can run right now: exports need the loaded workbook,
+    /// Paste TSV needs Edit mode, and structural edits follow
+    /// [`Self::structural_reason`].
     fn offers_command(&self, command: &Command) -> bool {
-        !crate::command_registry::is_export(command) || self.is_loaded()
+        use crate::viewer_commands::{SheetCommand, ViewerCommand};
+        if crate::command_registry::is_export(command) && !self.is_loaded() {
+            return false;
+        }
+        match command {
+            Command::Viewer(ViewerCommand::Sheet(SheetCommand::PasteTsv)) => {
+                self.editing && self.is_loaded()
+            }
+            Command::Viewer(ViewerCommand::Sheet(sheet_cmd)) => {
+                self.structural_reason(*sheet_cmd).is_none()
+            }
+            _ => true,
+        }
     }
 
     /// The context menu: the rows the gate offers for this spreadsheet, with

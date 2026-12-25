@@ -2123,6 +2123,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         sheet(SheetCommand::Redo),
         CommandScope::Viewer(ViewerKind::Sheet),
     ),
+    spec(
+        "Find & Sort",
+        sheet(SheetCommand::FindAndSort),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
+    spec(
+        "Paste TSV…",
+        sheet(SheetCommand::PasteTsv),
+        CommandScope::Viewer(ViewerKind::Sheet),
+    ),
     // #419: the shared cell/formula-bar session's focus verbs. Registry
     // rows so palette, shortcut and the generated context menu share one
     // applicability truth; dispatch no-ops gracefully in View mode.
