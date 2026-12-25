@@ -1,4 +1,5 @@
 use super::name;
+use crate::surface_a11y::OnPress as _;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use gpui::{
     AccessibleAction, App, Context, Entity, FocusHandle, Focusable, FontWeight, Render, Role,
@@ -251,7 +252,7 @@ impl JsonTreeView {
                     .child(
                         crate::ui::labeled_button("json-tree-retry", gpui_component::Size::Small)
                             .label("Retry")
-                            .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.reload(w, cx))),
                     ),
             )
             .into_any_element()

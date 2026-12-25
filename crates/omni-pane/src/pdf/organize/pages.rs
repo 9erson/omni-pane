@@ -241,7 +241,9 @@ impl PdfView {
         match panel {
             PagesPanel::Interleave { reverse, error } => body
                 .child(heading("Interleave / Collate Pages"))
-                .child("This PDF holds the odd pages. Choose the PDF with the even pages.")
+                .child(gpui::text!(
+                    "This PDF holds the odd pages. Choose the PDF with the even pages."
+                ))
                 .child(row().child(chip(
                     "pdf-interleave-reverse",
                     "Second stack is in reverse order",
@@ -253,9 +255,7 @@ impl PdfView {
                     }),
                     cx,
                 )))
-                .when_some(error.clone(), |el, reason| {
-                    el.child(div().text_color(cx.theme().danger).child(reason))
-                })
+                .when_some(error.clone(), |el, reason| el.child(failure(reason, cx)))
                 .child(
                     row()
                         .child(
@@ -274,7 +274,10 @@ impl PdfView {
                 .into_any_element(),
             PagesPanel::Extract { per_page, folder } => body
                 .child(heading("Extract Selected Pages"))
-                .child(format!("{} selected", self.selected_or_current().len()))
+                .child(gpui::text!(format!(
+                    "{} selected",
+                    self.selected_or_current().len()
+                )))
                 .child(
                     row()
                         .child(chip(

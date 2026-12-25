@@ -3824,7 +3824,8 @@ impl SheetView {
             } else {
                 "Export only"
             };
-            surface = surface.child(bar("sheet-readonly").child(format!("{mode} · {reason}")));
+            surface = surface
+                .child(bar("sheet-readonly").child(gpui::text!(format!("{mode} · {reason}"))));
         }
         let mut main = bar("sheet-tools")
             .child(button(
@@ -3894,16 +3895,21 @@ impl SheetView {
                         .rounded_sm()
                         .bg(cx.theme().muted)
                         .text_size(px(11.))
-                        .child(button(
-                            "sheet-filter-chip-edit",
-                            f.chip_label(label),
-                            A::EditFilter(i),
-                        ))
-                        .child(button(
-                            "sheet-filter-chip-remove",
-                            "×".into(),
-                            A::RemoveFilter(i),
-                        )),
+                        .child(
+                            button(
+                                "sheet-filter-chip-edit",
+                                f.chip_label(label),
+                                A::EditFilter(i),
+                            )
+                            .accessibility_label(format!("Edit filter {}", f.chip_label(label))),
+                        )
+                        .child(
+                            button("sheet-filter-chip-remove", "×".into(), A::RemoveFilter(i))
+                                .accessibility_label(format!(
+                                    "Remove filter {}",
+                                    f.chip_label(label)
+                                )),
+                        ),
                 );
             }
             surface = surface.child(chips);
@@ -4025,11 +4031,17 @@ impl SheetView {
                                 .small(),
                         ),
                     )
-                    .child(button(
-                        "sheet-filter-op",
-                        self.filter_op.glyph().to_string().into(),
-                        A::FilterOp,
-                    ));
+                    .child(
+                        button(
+                            "sheet-filter-op",
+                            self.filter_op.glyph().to_string().into(),
+                            A::FilterOp,
+                        )
+                        .accessibility_label(format!(
+                            "Filter comparison: {}",
+                            self.filter_op.glyph()
+                        )),
+                    );
                 if let Some(col) = filter_col {
                     let verb = if edited.is_some() { "Update" } else { "Add on" };
                     compose = compose.child(button(
@@ -4059,9 +4071,9 @@ impl SheetView {
                                 div()
                                     .flex_shrink_0()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(at),
+                                    .child(gpui::text!(at)),
                             )
-                            .child(div().flex_1().min_w_0().child(value)),
+                            .child(div().flex_1().min_w_0().child(gpui::text!(value))),
                     );
                 }
             }
@@ -4092,11 +4104,11 @@ impl SheetView {
                             .collect::<Vec<_>>()
                             .join("   ·   ")
                     };
-                    surface = surface.child(bar("sheet-detail").child(format!(
+                    surface = surface.child(bar("sheet-detail").child(gpui::text!(format!(
                         "Row {}   {}",
                         sheet.start.0 + r as u32 + 1,
                         visible_text(&text)
-                    )));
+                    ))));
                 }
             }
             Panel::Export => {
@@ -4400,7 +4412,14 @@ impl SheetView {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn show_tools_for_test(&mut self, cx: &mut Context<Self>) {
+        self.panel = Panel::Tools;
+        cx.notify();
+    }
+
     /// Add a predicate exactly as the Tools panel's Add button does (#526).
+    #[cfg(test)]
     pub(crate) fn add_filter_for_test(
         &mut self,
         col: usize,
@@ -4679,7 +4698,10 @@ impl Render for SheetView {
                 cx,
             )
         } else if !self.shell.load.probed {
-            div().size_full().into_any_element()
+            div()
+                .size_full()
+                .child(crate::surface_a11y::loading())
+                .into_any_element()
         } else {
             let row_count = self.order.len();
             let weak = cx.weak_entity();

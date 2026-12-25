@@ -349,11 +349,16 @@ impl PdfView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(155.)).child(label))
+                .child(
+                    div()
+                        .w(px(155.))
+                        .child(gpui::Text::new(label.into(), label.into())),
+                )
                 .child(div().flex_1().min_w_0().child(content))
         };
-        let input = |field: &Entity<InputState>| {
-            Input::new(field).small().disabled(busy).into_any_element()
+        let input = |label: &'static str, field: &Entity<InputState>| {
+            let input = Input::new(field).aria_label(label).small();
+            row(label, input.disabled(busy).into_any_element())
         };
         let file = panel.file.as_deref().map_or("No file chosen".into(), name);
         let mut identities = div().flex().flex_wrap().gap_2().child(
@@ -367,6 +372,7 @@ impl PdfView {
                 crate::ui::labeled_button(("pdf-sign-identity", i), gpui_component::Size::Small)
                     .disabled(busy)
                     .label(identity.label.clone())
+                    .toggled(panel.chosen == Some(i))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(panel) = &mut this.sign_panel {
                             panel.chosen = Some(i);
@@ -386,6 +392,7 @@ impl PdfView {
                 crate::ui::labeled_button(("pdf-sign-corner", i), gpui_component::Size::Small)
                     .disabled(busy)
                     .label(label)
+                    .toggled(panel.corner == i)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(panel) = &mut this.sign_panel {
                             panel.corner = i;
@@ -412,7 +419,7 @@ impl PdfView {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Sign PDF with Certificate"),
+                    .child(gpui::text!("Sign PDF with Certificate")),
             )
             .child(row(
                 "Certificate file",
@@ -426,22 +433,24 @@ impl PdfView {
                             .label("Choose .p12 / .pfx…")
                             .on_click(cx.listener(|this, _, _, cx| this.choose_certificate(cx))),
                     )
-                    .child(file)
+                    .child(gpui::text!(file))
                     .into_any_element(),
             ))
-            .child(row("Passphrase", input(&panel.passphrase)))
+            .child(input("Passphrase", &panel.passphrase))
             .child(row("Or an identity", identities.into_any_element()))
-            .child(row("Reason", input(&panel.reason)))
-            .child(row("Location", input(&panel.location)))
-            .child(row("Visible on page", input(&panel.page)))
+            .child(input("Reason", &panel.reason))
+            .child(input("Location", &panel.location))
+            .child(input("Visible on page", &panel.page))
             .child(row("Position", corners.into_any_element()))
-            .child(row("Timestamp authority", input(&panel.tsa)))
+            .child(input("Timestamp authority", &panel.tsa))
             .child(
                 div()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Signing works offline. Entering a timestamp address sends a hash of the signature to that server."),
+                    .child(gpui::text!("Signing works offline. Entering a timestamp address sends a hash of the signature to that server.")),
             )
-            .when_some(panel.error.clone(), |el, reason| el.child(reason))
+            .when_some(panel.error.clone(), |el, reason| {
+                el.child(LiveRegion::new("pdf-sign-error", reason).assertive())
+            })
             .child(
                 div()
                     .flex()

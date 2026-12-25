@@ -2,6 +2,7 @@
 //! slide's text and speaker notes, parsed by `omni_core::slides`. `.ppt` and
 //! `.key` show only a preview; LibreOffice converts them.
 
+use crate::surface_a11y::OnPress as _;
 use crate::surface_a11y::announce;
 use crate::surface_a11y::option_row;
 use crate::{
@@ -115,7 +116,7 @@ impl SlidesView {
         this
     }
 
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.watch.bump();
         self.shell.load = Default::default();
         self.deck = None;
@@ -265,7 +266,7 @@ impl SlidesView {
                     .border_color(border)
                     .when(index == current, |row| row.bg(active))
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| {
+                    .on_press(move |_, _, cx| {
                         view.update(cx, |this, cx| this.select(index, cx));
                     })
                     .child(div().text_color(muted).child(if slide.hidden {

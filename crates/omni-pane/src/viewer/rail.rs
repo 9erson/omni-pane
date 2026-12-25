@@ -118,6 +118,7 @@ impl ImageView {
 
     fn frame_row(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let frames = self.frames.clone()?;
+        let frames_total = frames.frame_count();
         let delay = frames.delay(index).numer_denom_ms().0;
         let size = frames.size(index);
         let (width, height) = (size.width.0 as f32, size.height.0 as f32);
@@ -158,6 +159,7 @@ impl ImageView {
                 .aria_label(format!("Frame {}, {delay} ms", index + 1))
                 .aria_selected(index == self.transport.frame)
                 .aria_position_in_set(index + 1)
+                .aria_size_of_set(frames_total)
                 .w_full()
                 .h(px(124.))
                 .flex()

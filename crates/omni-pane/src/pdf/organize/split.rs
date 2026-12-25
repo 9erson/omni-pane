@@ -188,15 +188,20 @@ impl PdfView {
             .gap_2()
             .child(heading("Split PDF"))
             .child(modes)
-            .child(MODES[panel.mode].1)
+            .child(gpui::text!(MODES[panel.mode].1))
             .when(panel.mode == 4 && panel.bookmarks == Some(false), |el| {
-                el.child(omni_core::pdf_split::NO_BOOKMARKS)
+                el.child(gpui::text!(omni_core::pdf_split::NO_BOOKMARKS))
             })
-            .when(takes_value, |el| el.child(Input::new(&panel.value).small()))
+            .when(takes_value, |el| {
+                let name = MODES[panel.mode].0;
+                el.child(Input::new(&panel.value).aria_label(name).small())
+            })
             .child(options)
-            .child("Bookmarks are kept. Forms and tags are not carried over.")
+            .child(gpui::text!(
+                "Bookmarks are kept. Forms and tags are not carried over."
+            ))
             .when_some(panel.error.clone(), |el, reason| {
-                el.child(div().text_color(cx.theme().danger).child(reason))
+                el.child(failure(reason, cx))
             })
             .child(
                 row()

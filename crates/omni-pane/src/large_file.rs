@@ -1,6 +1,7 @@
 mod archive;
 
 use crate::file_watch::{FileWatch, Stamp};
+use crate::surface_a11y::OnPress as _;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::text_input::{DEFAULT_INDENT, SetText as _, fit_tabs};
 use crate::{
@@ -497,6 +498,7 @@ impl Render for LargeFile {
             return self.render_video_card(view, cx).into_any_element();
         }
         let has_text = !self.input.read(cx).value().is_empty();
+        let shows_text = view.is_some_and(|v| !matches!(v.mode, Mode::Archive(None)) || has_text);
         let mut nav = bar("page-controls");
         let listing = self.archive_listing();
         let archive_rows = || {
@@ -583,7 +585,7 @@ impl Render for LargeFile {
                     },
                 ));
             }
-            if !matches!(view.mode, Mode::Archive(None)) || has_text {
+            if shows_text {
                 nav = nav.child(button("Copy view", cx, |this, _, cx| {
                     let text = this.input.read(cx).value().to_string();
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -799,7 +801,7 @@ impl Render for LargeFile {
                             .when(!key.is_empty(), |row| {
                                 row.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().muted))
-                                    .on_click(cx.listener(
+                                    .on_press(cx.listener(
                                         move |this, event: &gpui::ClickEvent, w, cx| {
                                             if sqlite {
                                                 this.query.update(cx, |state, cx| {
@@ -834,7 +836,7 @@ impl Render for LargeFile {
                     );
                 }
                 if view.choices.is_empty() {
-                    list = list.child(div().p_2().child("No matching entries"));
+                    list = list.child(div().p_2().child(gpui::text!("No matching entries")));
                 }
                 if listing {
                     let rows = ViewerMenuBuilder::registry(|cmd| {
@@ -849,7 +851,7 @@ impl Render for LargeFile {
                     body = body.child(list);
                 }
             }
-            if !matches!(view.mode, Mode::Archive(None)) || has_text {
+            if shows_text {
                 body = body.child(
                     div().flex_1().min_h_0().font_family("Menlo").child(
                         Textarea::new(&self.input)
@@ -885,7 +887,15 @@ impl Render for LargeFile {
                     .child(LiveRegion::new("large-file-notice", message.clone())),
             );
         }
-        body.into_any_element()
+        let name = format!("{}, read-only", crate::name(self.watch.path()));
+        body.id("large-file")
+            .role(Role::Group)
+            .aria_label(name)
+            // Without the text to hold it, the keyboard stays on the tab.
+            .when(!shows_text, |body| {
+                body.track_focus(&self.input.read(cx).focus_handle(cx))
+            })
+            .into_any_element()
     }
 }
 

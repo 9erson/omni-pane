@@ -8,6 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
+use crate::surface_a11y::OnPress as _;
 use crate::surface_a11y::announce;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
@@ -1049,7 +1050,7 @@ impl EpubView {
                 .child(
                     crate::ui::labeled_button("reader-font", gpui_component::Size::Small)
                         .label(format!("Font: {}", prefs.font_family))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.run(
                                 Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
                                 w,
@@ -1060,7 +1061,7 @@ impl EpubView {
                 .child(
                     crate::ui::labeled_button("reader-appearance", gpui_component::Size::Small)
                         .label(format!("Appearance: {}", prefs.appearance.label()))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.run(
                                 Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
                                 w,
@@ -1413,9 +1414,8 @@ impl Render for EpubView {
         if self.reader.is_some() {
             return self.render_reader(cx);
         }
-        div()
-            .track_focus(&self.shell.focus)
-            .size_full()
+        self.shell
+            .surface("epub-loading-surface", "EpubReader")
             .p_2()
             .text_size(px(13.))
             .child(gpui::Text::new("epub-loading".into(), "Loading…".into()))

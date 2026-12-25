@@ -2,6 +2,7 @@
 //! picks the layout from the registry's `pdf.images.combine` schema, then a
 //! managed job writes new files beside the sources. Sources are only read.
 
+use crate::surface_a11y::OnPress as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{
@@ -236,7 +237,7 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
                     )
                     .label("Remove")
                     .accessibility_label(format!("Remove {label}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.edit_images_pdf(
                             |s| {
                                 if i < s.paths.len() {
@@ -284,7 +285,7 @@ pub(crate) fn render_overlay_images_pdf(
                             .aria_selected(value == selected)
                             .label(label)
                             .when(value == selected, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.edit_images_pdf(|s| s.set(key, value), cx);
                             }))
                     }))
@@ -326,7 +327,7 @@ pub(crate) fn render_overlay_images_pdf(
                 .child(
                     crate::ui::labeled_button("images-pdf-cancel", gpui_component::Size::Small)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.close_images_pdf_sheet(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.close_images_pdf_sheet(w, cx))),
                 )
                 .child(
                     crate::ui::labeled_button("images-pdf-run", gpui_component::Size::Small)

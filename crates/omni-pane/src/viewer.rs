@@ -3,6 +3,7 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, 
 use crate::text_input::{DEFAULT_INDENT, SetText as _, editor_state, fit_tabs};
 use crate::viewer_commands::ImageViewCommand;
 use gpui::Role;
+use gpui_component::live_region::LiveRegion;
 use omni_core::cad::Drawing;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::collections::BTreeSet;
@@ -3147,12 +3148,36 @@ impl ImageView {
         if !self.editing || !self.probed || self.error.is_some() || self.svg_split {
             return None;
         }
+        let armed = (self.markup.tool.map(|tool| tool.command()))
+            .or_else(|| self.selection.tool.map(|tool| tool.command()));
+        let tools = [
+            ImageViewCommand::SelectRectangle,
+            ImageViewCommand::SelectEllipse,
+            ImageViewCommand::SelectLasso,
+            ImageViewCommand::SelectSmartLasso,
+            ImageViewCommand::SelectInstantAlpha,
+            ImageViewCommand::MarkupSelect,
+            ImageViewCommand::MarkupRectangle,
+            ImageViewCommand::MarkupOval,
+            ImageViewCommand::MarkupArrow,
+            ImageViewCommand::MarkupInk,
+            ImageViewCommand::MarkupText,
+            ImageViewCommand::MarkupLoupe,
+        ];
         let button = |id: &'static str,
                       label: &'static str,
                       command: crate::viewer_commands::ImageViewCommand,
                       cx: &mut Context<Self>| {
+            // Several are drawn as a glyph, so the command names them.
+            let name = crate::command_registry::palette_label(&Command::Viewer(
+                crate::viewer_commands::ViewerCommand::Image(command),
+            ));
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
+                .accessibility_label(name.unwrap_or(label))
+                .when(tools.contains(&command), |b| {
+                    b.toggled(armed == Some(command))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     // The dispatch reaches back into this view, so it runs
                     // after this update returns — the palette's exact path.
@@ -4577,7 +4602,10 @@ impl Render for ImageView {
                 cx,
             )
         } else if !self.probed {
-            div().size_full().into_any_element()
+            div()
+                .size_full()
+                .child(crate::surface_a11y::loading())
+                .into_any_element()
         } else if let Some(turned) = turned {
             match turned {
                 Some(frames) => {
@@ -4672,6 +4700,11 @@ impl Render for ImageView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
+            .children(self.is_multipage_tiff().then(|| {
+                let total = self.representations.len();
+                let page = format!("Page {} of {total}", self.selected_rep + 1);
+                crate::surface_a11y::announce("image-page-announcement", page)
+            }))
             .children(self.checkerboard(cx))
             .children(self.matte(cx))
             .child(
@@ -4717,9 +4750,12 @@ impl Render for ImageView {
                         .truncate()
                         .text_size(px(12.))
                         .text_color(if stale { cx.theme().warning } else { muted_fg })
-                        .child(status_text.unwrap_or_else(|| {
-                            "SVG Source (live preview · source unchanged)".into()
-                        })),
+                        .child(LiveRegion::new(
+                            "svg-status",
+                            status_text.unwrap_or_else(|| {
+                                "SVG Source (live preview · source unchanged)".into()
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -4767,7 +4803,7 @@ impl Render for ImageView {
                         .text_color(cx.theme().warning)
                         .border_b_1()
                         .border_color(border)
-                        .child("Stale preview · fix XML to refresh"),
+                        .child(gpui::text!("Stale preview · fix XML to refresh")),
                 );
             }
             right_col = right_col.child(div().flex_1().min_h_0().child(preview_surface));

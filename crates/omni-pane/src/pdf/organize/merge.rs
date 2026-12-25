@@ -191,9 +191,11 @@ impl PdfView {
             Some(Ok(n)) => format!("{n} pages"),
             Some(Err(reason)) => reason.clone(),
         };
-        let button = |id: &'static str, label: &'static str| {
+        let file = name(&row.input.path);
+        let button = |id: &'static str, label: &'static str, action: &str| {
             crate::ui::labeled_button((id, row.key as usize), gpui_component::Size::Small)
                 .label(label)
+                .accessibility_label(format!("{action} {file}"))
         };
         self::row()
             .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -203,25 +205,39 @@ impl PdfView {
                     cx.stop_propagation();
                 }
             }))
-            .child(format!("{}. {}", i + 1, name(&row.input.path)))
-            .child(status)
-            .child(div().w(px(130.)).child(Input::new(&row.range).small()))
-            .child(button("pdf-merge-up", "↑").on_click(
+            .child(gpui::Text::new(
+                ("pdf-merge-file", row.key as usize).into(),
+                format!("{}. {file}", i + 1).into(),
+            ))
+            .child(LiveRegion::new(
+                ("pdf-merge-status", row.key as usize),
+                status,
+            ))
+            .child(
+                div().w(px(130.)).child(
+                    Input::new(&row.range)
+                        .aria_label(format!("Pages of {file}"))
+                        .small(),
+                ),
+            )
+            .child(button("pdf-merge-up", "↑", "Move up").on_click(
                 cx.listener(move |this, _, _, cx| this.edit_merge(|p| p.shift(i, false), cx)),
             ))
-            .child(button("pdf-merge-down", "↓").on_click(
+            .child(button("pdf-merge-down", "↓", "Move down").on_click(
                 cx.listener(move |this, _, _, cx| this.edit_merge(|p| p.shift(i, true), cx)),
             ))
-            .child(button("pdf-merge-remove", "Remove").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.edit_merge(
-                        |p| {
-                            p.rows.remove(i);
-                        },
-                        cx,
-                    )
-                },
-            )))
+            .child(
+                button("pdf-merge-remove", "Remove", "Remove").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.edit_merge(
+                            |p| {
+                                p.rows.remove(i);
+                            },
+                            cx,
+                        )
+                    },
+                )),
+            )
             .into_any_element()
     }
 
@@ -230,7 +246,7 @@ impl PdfView {
         for (i, entry) in panel.rows.iter().enumerate() {
             body = body.child(self.merge_row(i, entry, cx));
         }
-        let mut sizes = row().child("Page size").child(chip(
+        let mut sizes = row().child(gpui::text!("Page size")).child(chip(
             "pdf-merge-keep",
             "Keep Original",
             panel.size.is_none(),
@@ -254,9 +270,11 @@ impl PdfView {
                 |this, cx| this.edit_merge(|p| p.wrap = !p.wrap, cx),
                 cx,
             )))
-            .child("Option-↑/↓ moves the file whose range is focused. Forms and tags are lost.")
+            .child(gpui::text!(
+                "Option-↑/↓ moves the file whose range is focused. Forms and tags are lost."
+            ))
             .when_some(panel.error.clone(), |el, reason| {
-                el.child(div().text_color(cx.theme().danger).child(reason))
+                el.child(failure(reason, cx))
             })
             .child(
                 row()

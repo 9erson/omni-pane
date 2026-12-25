@@ -4,6 +4,7 @@
 //! badges, honest fidelity disclosures, and a never-overwrite sibling filename
 //! preview. Submitting dispatches a managed job onto [`crate::jobs::JobManager`].
 
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2531,7 +2532,7 @@ pub(crate) fn render_overlay_convert(
                     crate::ui::labeled_button("convert-cancel", gpui_component::Size::Small)
                         .tab_index(900)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.convert_sheet_cancel(w, cx);
                         })),
                 )
@@ -2610,7 +2611,7 @@ fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyE
                                     gpui_component::Size::XSmall,
                                 )
                                 .label("Beside Originals")
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, _, cx| {
                                         this.convert_set_destination(None, cx);
                                     },
@@ -2623,7 +2624,7 @@ fn render_batch_summary(batch: &BatchState, cx: &mut Context<Workspace>) -> AnyE
                                 gpui_component::Size::XSmall,
                             )
                             .label("Choose Folder…")
-                            .on_click(cx.listener(|this, _, w, cx| {
+                            .on_press(cx.listener(|this, _, w, cx| {
                                 this.convert_choose_folder(w, cx);
                             })),
                         ),
@@ -2831,7 +2832,7 @@ fn render_option_field(
                                 )
                                 .label("Choose…")
                                 .tab_index(base_tab_index + 1)
-                                .on_click(cx.listener(
+                                .on_press(cx.listener(
                                     |this, _, w, cx| {
                                         this.convert_choose_image(key, w, cx);
                                     },

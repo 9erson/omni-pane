@@ -10,7 +10,7 @@ use crate::viewer_commands::{AudioCommand, ViewerCommand};
 type Window = gpui::WindowHandle<gpui_component::Root>;
 type Workspace = gpui::Entity<crate::Workspace>;
 
-const STL: &str = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid a\n";
+pub(crate) const STL: &str = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid a\n";
 
 fn open(name: &str, cx: &mut TestAppContext) -> (tempfile::TempDir, Window, Workspace) {
     cx.executor().allow_parking();
@@ -153,7 +153,7 @@ fn score_controls_are_named_with_their_states(cx: &mut TestAppContext) {
 fn a_3d_model_reads_its_renderer_and_status(cx: &mut TestAppContext) {
     let (_dir, window, _) = open("a.stl", cx);
     let tree = AccessibilityTree::connect(window, cx);
-    tree.node(Role::Group, "a.stl, 3D model");
+    tree.node(Role::Group, "a.stl, 3D model, read-only");
     assert!(
         tree.all(Role::Label)
             .iter()
@@ -197,4 +197,39 @@ fn the_terminal_and_browser_are_named(cx: &mut TestAppContext) {
         tree.node(Role::Button, name);
     }
     pane(&tree).assert_actionable_nodes_are_named();
+}
+
+#[gpui::test]
+fn a_terminal_announces_that_its_process_ended(cx: &mut TestAppContext) {
+    let (_dir, window, workspace) = open("a.txt", cx);
+    run(window, &workspace, Command::Terminal, cx);
+    AccessibilityTree::connect(window, cx);
+    let ended = |cx: &mut TestAppContext| {
+        let tree = AccessibilityTree::read(window, cx);
+        let said = tree.all(Role::Status).iter().any(|status| {
+            let name = status.name().unwrap_or_default();
+            name.to_lowercase().contains("exited") || name.contains("ended")
+        });
+        said.then(|| tree.node(Role::Button, "Restart").name())
+    };
+    assert_eq!(ended(cx), None);
+    window
+        .update(cx, |_, _, cx| {
+            match workspace.read(cx).active_view().unwrap() {
+                crate::tab_view::TabView::Terminal(terminal) => {
+                    terminal.read(cx).write_for_test("exit\n")
+                }
+                _ => panic!("no terminal"),
+            }
+        })
+        .unwrap();
+    for _ in 0..40 {
+        settle(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        if ended(cx).is_some() {
+            return;
+        }
+    }
+    panic!("{}", AccessibilityTree::read(window, cx).outline());
 }

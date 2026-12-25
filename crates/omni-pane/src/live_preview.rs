@@ -1,6 +1,7 @@
 //! Linked views are presentation state. The editor remains mounted in the
 //! workspace, so saves, recovery, watcher conflicts, undo and close decisions
 //! always use the same document. Never load a second copy from disk.
+use crate::surface_a11y::OnPress as _;
 use crate::{
     Workspace,
     commands::Command,
@@ -668,6 +669,11 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border);
         for (row, heading) in p.html_headings.headings.iter().enumerate() {
+            let title = if heading.title.is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                heading.title.clone()
+            };
             outline = outline.child(
                 div()
                     .id(("html-heading", row))
@@ -678,12 +684,11 @@ impl Workspace {
                     .truncate()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().background))
-                    .child(if heading.title.is_empty() {
-                        "(untitled)".to_owned()
-                    } else {
-                        heading.title.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .role(gpui::Role::Link)
+                    .aria_label(title.clone())
+                    .aria_level(heading.level as usize)
+                    .child(title)
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         this.jump_to_html_heading(tab, row, w, cx)
                     })),
             );
@@ -692,7 +697,7 @@ impl Workspace {
             outline = outline.child(
                 div()
                     .text_color(cx.theme().warning)
-                    .child("Outline truncated"),
+                    .child(gpui::text!("Outline truncated")),
             );
         }
         outline.into_any_element()
@@ -745,7 +750,7 @@ impl Workspace {
         let mut panel = div().size_full().flex().flex_col().overflow_hidden();
         if p.kind == Kind::Score {
             panel = panel.children(self.score_view(tab).cloned());
-            return beside(p.mode, source, panel, cx);
+            return self.beside(tab, p.mode, source, panel, cx);
         }
         if p.kind == Kind::Html {
             if p.outline && !p.html_headings.headings.is_empty() {
@@ -756,20 +761,23 @@ impl Workspace {
                     div()
                         .px_2()
                         .text_color(cx.theme().warning)
-                        .child(error.clone()),
+                        .child(gpui::text!(error.clone())),
                 );
             } else if let Some(surface) = &p.html {
                 panel = panel.child(div().flex_1().min_h_0().child(surface.web.clone()));
             }
         } else if !p.fresh() {
             let message = p.error.clone().unwrap_or_else(|| "Updating…".into());
-            panel = panel.child(div().px_2().text_color(cx.theme().warning).child(
-                if p.model.is_some() {
-                    format!("Stale preview · {message}")
-                } else {
-                    message
-                },
-            ));
+            panel = panel.child(
+                div()
+                    .px_2()
+                    .text_color(cx.theme().warning)
+                    .child(gpui::text!(if p.model.is_some() {
+                        format!("Stale preview · {message}")
+                    } else {
+                        message
+                    })),
+            );
         }
         let content = match &p.model {
             Some(Model::Markdown(index, doc)) => self.live_markdown(tab, p, index, doc, cx),
@@ -779,35 +787,50 @@ impl Workspace {
         if p.kind != Kind::Html {
             panel = panel.child(content);
         }
-        beside(p.mode, source, panel, cx)
+        self.beside(tab, p.mode, source, panel, cx)
     }
-}
 
-/// The rendered side alone, or in Split to the right of the source.
-fn beside(mode: Mode, source: AnyElement, panel: gpui::Div, cx: &gpui::App) -> AnyElement {
-    if mode == Mode::Preview {
-        return panel.into_any_element();
+    /// The rendered side alone, or in Split to the right of the source.
+    fn beside(
+        &self,
+        tab: Id,
+        mode: Mode,
+        source: AnyElement,
+        panel: gpui::Div,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        if mode == Mode::Preview {
+            return panel
+                .id(("live-preview", tab))
+                .role(gpui::Role::Group)
+                .aria_label(format!("{}, preview", self.title(tab, cx)))
+                // The editor is hidden, so the window's own focus is here.
+                .when(tab == self.state.current(), |panel| {
+                    panel.track_focus(&self.focus)
+                })
+                .into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(source),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .child(panel),
+            )
+            .into_any_element()
     }
-    div()
-        .size_full()
-        .flex()
-        .flex_row()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_hidden()
-                .child(source),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .border_l_1()
-                .border_color(cx.theme().border)
-                .child(panel),
-        )
-        .into_any_element()
 }

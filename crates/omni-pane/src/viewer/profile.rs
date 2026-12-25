@@ -8,6 +8,7 @@
 //! never touched.
 
 use super::ImageView;
+use crate::surface_a11y::OnPress as _;
 use crate::viewer_commands::{ImageViewCommand, ProfileMode};
 use gpui::Role;
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
@@ -238,7 +239,7 @@ impl ImageView {
                 div()
                     .text_color(muted)
                     .text_size(px(11.))
-                    .child("No local ICC profiles found")
+                    .child(gpui::text!("No local ICC profiles found"))
                     .into_any_element(),
             );
         }
@@ -254,13 +255,13 @@ impl ImageView {
                 div()
                     .id(("image-profile-row", index))
                     .role(Role::Button)
-                    .aria_label(format!("Profile {}", index + 1))
+                    .aria_label(profile.name.clone())
                     .cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
                     .hover(|style| style.bg(cx.theme().accent.opacity(0.15)))
-                    .on_click(move |_, window, cx| {
+                    .on_press(move |_, window, cx| {
                         if let Some(run) = &run {
                             run(command, window, cx);
                         }
@@ -299,7 +300,7 @@ impl ImageView {
                         .text_size(px(11.))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(muted)
-                        .child(picker.heading()),
+                        .child(gpui::text!(picker.heading())),
                 )
                 .children(rows)
                 .into_any_element(),

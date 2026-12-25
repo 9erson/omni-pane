@@ -49,7 +49,7 @@ impl SelectionTool {
         }
     }
 
-    fn command(self) -> ImageViewCommand {
+    pub(super) fn command(self) -> ImageViewCommand {
         match self {
             Self::Rectangle => ImageViewCommand::SelectRectangle,
             Self::Ellipse => ImageViewCommand::SelectEllipse,
@@ -742,7 +742,7 @@ impl ImageView {
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
             .text_size(px(13.))
-            .child(readout)
+            .child(gpui::text!(readout))
             .children(self.selection.committed.is_some().then(|| {
                 crate::ui::labeled_button("image-selection-deselect", gpui_component::Size::XSmall)
                     .label("Deselect")

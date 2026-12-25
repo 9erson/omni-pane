@@ -1,8 +1,8 @@
 // Targeted imports (replacing the crate-root glob).
+use crate::surface_a11y::OnPress as _;
 use std::{path::PathBuf, time::Duration};
 
 use super::commands::Command;
-use super::surface_a11y::A11yDisabled as _;
 use super::tab_capabilities::TabCapabilities;
 use super::{Workspace, commands, drag};
 use gpui::prelude::{
@@ -97,7 +97,7 @@ pub(crate) fn pressable(
 }
 
 /// A press from assistive technology, run on the workspace as a click is.
-fn on_press(
+pub(crate) fn on_press(
     cx: &Context<Workspace>,
     press: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> impl FnMut(Option<&gpui::accesskit::ActionData>, &mut Window, &mut App) + 'static {
@@ -773,6 +773,12 @@ impl Workspace {
             .id(("pane", pane_id))
             .role(Role::Region)
             .aria_label(self.pane_name(pane_id))
+            // A tab with nothing to focus, such as a failed one, leaves the
+            // keyboard on the window, which has no node of its own.
+            .when(
+                pane.active == self.state.current() && !self.preview_only(pane.active),
+                |el| el.track_focus(&self.focus),
+            )
             .flex()
             .flex_col()
             .size_full()
@@ -2188,7 +2194,7 @@ impl Render for Workspace {
                                                                 .child(line.to_string()),
                                                         )
                                                     })
-                                                    .on_click(cx.listener(
+                                                    .on_press(cx.listener(
                                                         move |this, _, w, cx| {
                                                             if let Some((tab, doc, rev)) =
                                                                 editor_target
@@ -2323,7 +2329,7 @@ impl Render for Workspace {
                                                         .cursor_pointer()
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child("Edit…")
-                                                        .on_click(cx.listener(
+                                                        .on_press(cx.listener(
                                                             move |this, _, w, cx| {
                                                                 this.run_with_targets(
                                                                     crate::commands::Command::EditMetadata,
@@ -2351,7 +2357,7 @@ impl Render for Workspace {
                                                         .cursor_pointer()
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child("Export JSON…")
-                                                        .on_click(cx.listener(
+                                                        .on_press(cx.listener(
                                                             move |this, _, w, cx| {
                                                                 this.run_with_targets(
                                                                     crate::commands::Command::ExportMetadata,
@@ -2760,7 +2766,6 @@ impl Workspace {
                     .role(Role::Button)
                     .aria_label(button.label)
                     .aria_description(commands::tooltip_text(button.tooltip, command, w))
-                    .when(!button.enabled, |d| d.a11y_disabled())
                     .when(button.enabled, |d| {
                         let text = commands::tooltip_text(button.tooltip, command, w);
                         d.cursor_pointer()
@@ -2778,6 +2783,7 @@ impl Workspace {
                         this.activate(tab, w, cx);
                         this.run(command, w, cx);
                     }))
+                    .a11y_disabled(!button.enabled)
                     .into_any_element()
             })
             .collect();

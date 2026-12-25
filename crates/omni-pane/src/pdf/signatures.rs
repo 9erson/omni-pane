@@ -1067,6 +1067,8 @@ impl PdfView {
                     } else {
                         "Draw"
                     })
+                    .accessibility_label("Draw")
+                    .toggled(mode == CaptureMode::Draw)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_capture_mode(CaptureMode::Draw, cx);
                     })),
@@ -1078,6 +1080,8 @@ impl PdfView {
                     } else {
                         "Type"
                     })
+                    .accessibility_label("Type")
+                    .toggled(mode == CaptureMode::Type)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_capture_mode(CaptureMode::Type, cx);
                     })),
@@ -1200,7 +1204,12 @@ impl PdfView {
                     })),
             );
         if let Some(status) = status {
-            card = card.child(div().text_xs().text_color(cx.theme().danger).child(status));
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(LiveRegion::new("sig-status", status).assertive()),
+            );
         }
 
         // The saved library: place or delete each entry.
@@ -1208,7 +1217,7 @@ impl PdfView {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("Saved signatures ({saved_count})")),
+                .child(gpui::text!(format!("Saved signatures ({saved_count})"))),
         );
         for (index, entry) in saved.iter().enumerate() {
             let name = SharedString::from(entry.name.clone());
@@ -1218,19 +1227,17 @@ impl PdfView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .child(format!("{name} — {preview}")),
-                    )
+                    .child(div().flex_1().min_w_0().text_sm().child(gpui::Text::new(
+                        ("sig-saved", index).into(),
+                        format!("{name} — {preview}").into(),
+                    )))
                     .child(
                         crate::ui::labeled_button(
                             ("sig-place", index),
                             gpui_component::Size::Small,
                         )
                         .label("Place")
+                        .accessibility_label(format!("Place {name}"))
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.place_saved_signature(index, window, cx);
@@ -1243,6 +1250,7 @@ impl PdfView {
                             gpui_component::Size::Small,
                         )
                         .label("Delete")
+                        .accessibility_label(format!("Delete {name}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.delete_saved_signature(index, cx);
                         })),

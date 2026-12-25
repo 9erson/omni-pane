@@ -92,7 +92,7 @@ impl PdfView {
             .p_2()
             .bg(cx.theme().popover)
             .text_size(px(12.))
-            .child(size);
+            .child(gpui::text!(size));
         for (id, label, command) in [
             ("pdf-crop-current", "Current Page", PdfCommand::CropPage),
             ("pdf-crop-all", "Entire Document", PdfCommand::CropPages),

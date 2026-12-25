@@ -1,4 +1,5 @@
 use super::name;
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use gpui::Role;
 mod print;
@@ -2349,6 +2350,8 @@ pub struct DocxView {
     saved: SharedDocument,
     loaded: Option<Revision>,
     panel: Option<DocPanel>,
+    /// The outline entry last opened, for the outline to mark.
+    opened_heading: Option<usize>,
     _editor_sub: gpui::Subscription,
     save_status: Option<String>,
     find: FindBar,
@@ -2412,6 +2415,7 @@ impl DocxView {
             saved: SharedDocument::default(),
             loaded: None,
             panel: None,
+            opened_heading: None,
             _editor_sub,
             save_status: None,
             find,
@@ -2514,6 +2518,7 @@ impl DocxView {
             return;
         };
         self.panel = None;
+        self.opened_heading = Some(entry);
         self.restore = Some(DocPosition {
             block: block as u32,
             within: 0,
@@ -3944,9 +3949,13 @@ impl DocxView {
             .size_full()
             .overflow_y_scroll()
             .p_4()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(gpui::text!(title)),
+            );
         if lines.is_empty() {
-            column = column.child("No entries");
+            column = column.child(gpui::text!("No entries"));
         }
         let total = lines.len();
         for (index, line) in lines.into_iter().enumerate() {
@@ -3967,10 +3976,11 @@ impl DocxView {
                         .aria_level(depth / 2 + 1)
                         .aria_position_in_set(index + 1)
                         .aria_size_of_set(total)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_heading(index, cx)))
+                        .aria_selected(self.opened_heading == Some(index))
+                        .on_press(cx.listener(move |this, _, _, cx| this.open_heading(index, cx)))
                         .child(line.trim_start().to_owned())
                 }
-                _ => row.child(line),
+                _ => row.child(gpui::text!(line)),
             });
         }
         div()
@@ -4416,7 +4426,10 @@ impl Render for DocxView {
                     cx,
                 )
             } else if !self.shell.load.probed {
-                div().size_full().into_any_element()
+                div()
+                    .size_full()
+                    .child(crate::surface_a11y::loading())
+                    .into_any_element()
             } else {
                 let doc = self.doc.clone().expect("probed without a parsed document");
                 let empty = doc.blocks.is_empty();

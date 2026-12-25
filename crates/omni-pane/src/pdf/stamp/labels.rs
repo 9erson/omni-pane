@@ -107,17 +107,17 @@ impl PdfView {
 }
 
 pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
-    let field = |label: &'static str, input: &Entity<InputState>, width: f32| {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(label)
-            .child(div().w(px(width)).child(Input::new(input).small()))
+    let field = |index: usize, label: &'static str, input: &Entity<InputState>, width: f32| {
+        let name = format!("{label}, range {}", index + 1);
+        div().flex().items_center().gap_1().child(label).child(
+            div()
+                .w(px(width))
+                .child(Input::new(input).aria_label(name).small()),
+        )
     };
-    let mut list = div().flex().flex_col().gap_1().child(
-        "Each range numbers pages from its start page to the next. No ranges removes the labels.",
-    );
+    let mut list = div().flex().flex_col().gap_1().child(gpui::text!(
+        "Each range numbers pages from its start page to the next. No ranges removes the labels."
+    ));
     for (index, row) in rows.iter().enumerate() {
         list = list.child(
             div()
@@ -125,13 +125,18 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(field("From page", &row.start, 60.))
+                .child(field(index, "From page", &row.start, 60.))
                 .child(
                     crate::ui::labeled_button(
                         ("pdf-label-style", index),
                         gpui_component::Size::Small,
                     )
                     .label(style_label(row.style))
+                    .accessibility_label(format!(
+                        "Style of range {}: {}",
+                        index + 1,
+                        style_label(row.style)
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(row) = this.label_rows().and_then(|rows| rows.get_mut(index)) {
                             let at = LabelStyle::ALL
@@ -143,11 +148,12 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                         }
                     })),
                 )
-                .child(field("Prefix", &row.prefix, 90.))
-                .child(field("Start at", &row.value, 60.))
+                .child(field(index, "Prefix", &row.prefix, 90.))
+                .child(field(index, "Start at", &row.value, 60.))
                 .child(
                     crate::ui::labeled_button(("pdf-label-up", index), gpui_component::Size::Small)
                         .label("↑")
+                        .accessibility_label(format!("Move range {} up", index + 1))
                         .disabled(index == 0)
                         .on_click(
                             cx.listener(move |this, _, _, cx| {
@@ -161,6 +167,7 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                         gpui_component::Size::Small,
                     )
                     .label("↓")
+                    .accessibility_label(format!("Move range {} down", index + 1))
                     .disabled(index + 1 == rows.len())
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.move_label_row(index, true, cx)),
@@ -172,6 +179,7 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                         gpui_component::Size::Small,
                     )
                     .label("Remove")
+                    .accessibility_label(format!("Remove range {}", index + 1))
                     .on_click(cx.listener(move |this, _, _, cx| this.remove_label_row(index, cx))),
                 ),
         );

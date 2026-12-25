@@ -647,7 +647,7 @@ impl ImageView {
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
             .text_size(px(13.))
-            .child(label)
+            .child(gpui::text!(label))
             .child(button(
                 "image-live-text-all",
                 "Select All",
