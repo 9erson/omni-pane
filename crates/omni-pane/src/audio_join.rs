@@ -2,7 +2,9 @@
 //! sheet picks the output format (and, for a merge, the track order and join),
 //! then a managed job writes new sibling files. Sources are only read.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
@@ -103,8 +105,10 @@ pub(crate) fn is_audio(path: &Path) -> bool {
     omni_core::viewer::detect_kind(path) == Some(omni_core::viewer::ViewerKind::Audio)
 }
 
-fn split_job(source: PathBuf, plan: AudioSplitPlan, options: AudioExportOptions) -> Job {
+pub(crate) fn split_job(source: PathBuf, plan: AudioSplitPlan, options: AudioExportOptions) -> Job {
     let title = format!("Split {}", crate::name(&source));
+    // Retry Failed reruns this closure, which must not repeat finished tracks.
+    let published = Mutex::new(HashMap::<usize, PathBuf>::new());
     Job::new(
         JobKind::AudioExport,
         ConcurrencyClass::HeavyExclusive,
@@ -116,14 +120,20 @@ fn split_job(source: PathBuf, plan: AudioSplitPlan, options: AudioExportOptions)
                 ctx.check()?;
                 ctx.step(format!("Track {} of {count}", index + 1));
                 ctx.fraction(index as f32 / count as f32);
-                plan.export_segment(
-                    index,
-                    source,
-                    &options,
-                    &|| ctx.is_cancelled(),
-                    &|staged, wanted| ctx.publish(staged, wanted, Collision::NumberFrom(2)),
-                )
-                .map_err(|e| e.to_string())?;
+                let mut published = published.lock().unwrap_or_else(|e| e.into_inner());
+                if published.get(&index).is_some_and(|path| path.is_file()) {
+                    continue;
+                }
+                let output = plan
+                    .export_segment(
+                        index,
+                        source,
+                        &options,
+                        &|| ctx.is_cancelled(),
+                        &|staged, wanted| ctx.publish(staged, wanted, Collision::NumberFrom(2)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                published.insert(index, output);
             }
             ctx.completion_message(format!("Created {count} tracks"));
             Ok(())

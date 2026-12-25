@@ -15,6 +15,9 @@ pub const MAX_DXF_BYTES: u64 = 32 * 1024 * 1024;
 /// Entities drawn, counting every block insertion.
 pub const MAX_ENTITIES: usize = 100_000;
 const MAX_POINTS: usize = 2_000_000;
+/// Text drawn, counting every block insertion.
+const MAX_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_SHAPES: usize = 100_000;
 const MAX_BLOCK_DEPTH: usize = 8;
 const CIRCLE_SEGMENTS: usize = 96;
 /// Longer side of the SVG canvas, in CSS pixels.
@@ -260,11 +263,24 @@ struct Builder<'a> {
     entities: usize,
     skipped: usize,
     points: usize,
+    text_bytes: usize,
+    text_shapes: usize,
 }
 
 const TOO_BIG: &str = "Drawing has too many entities to show";
+const TOO_MUCH_TEXT: &str = "Drawing has too much text to show";
 
 impl<'a> Builder<'a> {
+    /// Count text against the drawing-wide caps, before it is copied.
+    fn charge_text(&mut self, bytes: usize, shapes: usize) -> Result<(), String> {
+        self.text_bytes = self.text_bytes.saturating_add(bytes);
+        self.text_shapes = self.text_shapes.saturating_add(shapes);
+        if self.text_bytes > MAX_TEXT_BYTES || self.text_shapes > MAX_TEXT_SHAPES {
+            return Err(TOO_MUCH_TEXT.into());
+        }
+        Ok(())
+    }
+
     fn walk(
         &mut self,
         entity: &'a Entity,
@@ -375,16 +391,23 @@ impl<'a> Builder<'a> {
                 ];
                 shapes.push(path(corners.into_iter().map(xy).collect(), true));
             }
-            EntityType::Text(text) => shapes.push(Shape::Text {
-                at: xy(&text.location),
-                height: text.text_height,
-                degrees: text.rotation,
-                value: text.value.clone(),
-            }),
+            EntityType::Text(text) => {
+                self.charge_text(text.value.len(), 1)?;
+                shapes.push(Shape::Text {
+                    at: xy(&text.location),
+                    height: text.text_height,
+                    degrees: text.rotation,
+                    value: text.value.clone(),
+                });
+            }
             EntityType::MText(text) => {
+                let extended: usize = text.extended_text.iter().map(String::len).sum();
+                self.charge_text(extended + text.text.len(), 0)?;
                 let mut value = text.extended_text.concat();
                 value.push_str(&text.text);
-                for (line, value) in plain_mtext(&value).split('\n').enumerate() {
+                let plain = plain_mtext(&value);
+                self.charge_text(0, plain.split('\n').count())?;
+                for (line, value) in plain.split('\n').enumerate() {
                     shapes.push(Shape::Text {
                         at: (
                             text.insertion_point.x,
@@ -646,6 +669,8 @@ pub fn parse_dxf(bytes: &[u8]) -> Result<Drawing, String> {
         entities: 0,
         skipped: 0,
         points: 0,
+        text_bytes: 0,
+        text_shapes: 0,
     };
     for entity in source.entities() {
         builder.walk(entity, Affine::IDENTITY, None, 0)?;
@@ -805,6 +830,45 @@ pub(crate) mod tests {
         let points = polyline(&[((0.0, 0.0), 1.0), ((2.0, 0.0), 0.0)], false);
         let low = points.iter().map(|p| p.1).fold(0.0, f64::min);
         assert!((low + 1.0).abs() < 1e-3, "{low}");
+    }
+
+    /// A block holding `specific`, inserted as a 4×5 array.
+    fn arrayed(specific: EntityType) -> Vec<u8> {
+        let mut drawing = dxf::Drawing::new();
+        drawing.header.version = dxf::enums::AcadVersion::R2000;
+        let mut block = dxf::Block {
+            name: "b".into(),
+            ..Default::default()
+        };
+        block.entities.push(Entity::new(specific));
+        drawing.add_block(block);
+        drawing.add_entity(Entity::new(EntityType::Insert(dxf::entities::Insert {
+            name: "b".into(),
+            row_count: 4,
+            column_count: 5,
+            row_spacing: 1.0,
+            column_spacing: 1.0,
+            ..Default::default()
+        })));
+        let mut out = Vec::new();
+        drawing.save(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn block_instances_cannot_multiply_text_past_the_caps() {
+        let long = arrayed(EntityType::Text(dxf::entities::Text {
+            value: "x".repeat(1 << 20),
+            text_height: 1.0,
+            ..Default::default()
+        }));
+        assert_eq!(parse_dxf(&long).unwrap_err(), TOO_MUCH_TEXT);
+        let lines = arrayed(EntityType::MText(dxf::entities::MText {
+            text: "x\\P".repeat(10_000),
+            initial_text_height: 1.0,
+            ..Default::default()
+        }));
+        assert_eq!(parse_dxf(&lines).unwrap_err(), TOO_MUCH_TEXT);
     }
 
     #[test]

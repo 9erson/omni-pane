@@ -28,6 +28,13 @@ fn round4(n: usize) -> usize {
     n.div_ceil(4) * 4
 }
 
+fn woff1_tables_size(bytes: &[u8]) -> Result<u64, String> {
+    let count = usize::from(be16(bytes, 12)?);
+    (0..count).try_fold(0u64, |total, i| {
+        Ok(total + u64::from(be32(bytes, 44 + i * 20 + 12)?))
+    })
+}
+
 /// The SFNT inside `bytes`: itself for TTF/OTF/TTC, unwrapped for WOFF/WOFF2.
 pub fn to_sfnt(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
     let kind = container(bytes).ok_or("Not a font file")?;
@@ -35,7 +42,12 @@ pub fn to_sfnt(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
         return Ok(Cow::Borrowed(bytes));
     }
     // Both headers declare the unpacked size at the same offset.
-    if u64::from(be32(bytes, 16)?) > MAX_FONT_BYTES {
+    // WOFF1 inflates every table to its own declared size, whatever the total.
+    let tables = match kind {
+        FontContainer::Woff => woff1_tables_size(bytes)?,
+        _ => 0,
+    };
+    if u64::from(be32(bytes, 16)?).max(tables) > MAX_FONT_BYTES {
         return Err("This web font expands to more than 64 MB".into());
     }
     // The decoder reads untrusted offsets; a panic is just a bad file.

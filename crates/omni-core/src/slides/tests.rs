@@ -89,6 +89,38 @@ fn hostile_packages_are_refused() {
     }
 }
 
+fn one_slide(shapes: &str) -> Vec<u8> {
+    const NS: &str = r#"xmlns:p="urn:p" xmlns:a="urn:a" xmlns:r="urn:r""#;
+    let presentation = format!(
+        r#"<p:presentation {NS}><p:sldIdLst><p:sldId id="256" r:id="r1"/></p:sldIdLst></p:presentation>"#
+    );
+    let rels = r#"<Relationships><Relationship Id="r1" Type="t/slide" Target="slides/slide1.xml"/></Relationships>"#;
+    let slide = format!(r#"<p:sld {NS}>{shapes}</p:sld>"#);
+    package(&[
+        ("ppt/presentation.xml", presentation.as_bytes()),
+        ("ppt/_rels/presentation.xml.rels", rels.as_bytes()),
+        ("ppt/slides/slide1.xml", slide.as_bytes()),
+    ])
+}
+
+#[test]
+fn nested_and_oversized_titles_stay_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let ph = r#"<p:ph type="title"/>"#;
+    let nested = format!(
+        "<p:sp>{ph}<p:sp>{ph}<a:p><a:t>Once</a:t><a:p><a:t>!</a:t></a:p></a:p></p:sp></p:sp>"
+    );
+    let deck = read_deck(&file(&dir, "nested.pptx", &one_slide(&nested))).unwrap();
+    assert_eq!(deck.slides[0].title, "Once!");
+
+    let huge = format!(
+        "<p:sp>{ph}<a:p><a:t>{}</a:t></a:p></p:sp>",
+        "x".repeat(9 * 1024 * 1024)
+    );
+    let error = read_deck(&file(&dir, "huge.pptx", &one_slide(&huge))).unwrap_err();
+    assert!(error.contains("more text"), "{error}");
+}
+
 #[test]
 fn detection_is_content_first_and_leaves_private_keys_alone() {
     use crate::viewer::{FileRoute, ViewerKind, file_route};

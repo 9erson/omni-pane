@@ -189,6 +189,22 @@ fn read_pptx(package: &mut Package) -> Result<Deck, String> {
     })
 }
 
+/// Elements matching `wanted`, skipping any nested inside an earlier match, so
+/// crafted nesting is neither read twice nor walked quadratically.
+fn outermost<'a, 'i>(
+    node: Node<'a, 'i>,
+    wanted: impl Fn(Node<'a, 'i>) -> bool,
+) -> impl Iterator<Item = Node<'a, 'i>> {
+    let mut end = 0;
+    node.descendants().filter(move |&n| {
+        let found = n.range().start >= end && wanted(n);
+        if found {
+            end = n.range().end;
+        }
+        found
+    })
+}
+
 /// The placeholder type of the shape holding `node`, if it is a placeholder.
 fn placeholder<'a>(shape: Node<'a, '_>) -> Option<&'a str> {
     shape
@@ -235,29 +251,22 @@ fn read_pptx_slide(package: &mut Package, part: &str) -> Result<Slide, String> {
     media.dedup();
     slide.media = media.len();
     // Shapes and table frames; groups are walked through.
-    for shape in doc
-        .descendants()
-        .filter(|n| is(*n, "sp") || is(*n, "graphicFrame"))
-    {
+    let mut title = Vec::new();
+    for shape in outermost(doc.root(), |n| is(n, "sp") || is(n, "graphicFrame")) {
         let kind = placeholder(shape);
         if matches!(kind, Some("sldNum" | "dt" | "ftr" | "hdr")) {
             continue;
         }
-        for paragraph in shape.descendants().filter(|n| is(*n, "p")) {
-            let line = drawing_paragraph(paragraph);
-            if matches!(kind, Some("title" | "ctrTitle")) {
-                let line = line.trim();
-                if !line.is_empty() {
-                    if !slide.title.is_empty() {
-                        slide.title.push(' ');
-                    }
-                    slide.title.push_str(line);
-                }
-            } else {
-                package.keep(&mut slide.body, line)?;
-            }
+        let into = if matches!(kind, Some("title" | "ctrTitle")) {
+            &mut title
+        } else {
+            &mut slide.body
+        };
+        for paragraph in outermost(shape, |n| is(n, "p")) {
+            package.keep(into, drawing_paragraph(paragraph))?;
         }
     }
+    slide.title = title.join(" ");
     let notes = rels
         .values()
         .find(|(kind, _)| kind.ends_with("/notesSlide"))
@@ -266,11 +275,11 @@ fn read_pptx_slide(package: &mut Package, part: &str) -> Result<Slide, String> {
         && let Some(text) = package.part(&notes)?
     {
         let doc = xml(&text)?;
-        for shape in doc
-            .descendants()
-            .filter(|n| is(*n, "sp") && placeholder(*n) == Some("body"))
-        {
-            for paragraph in shape.descendants().filter(|n| is(*n, "p")) {
+        for shape in outermost(doc.root(), |n| is(n, "sp")) {
+            if placeholder(shape) != Some("body") {
+                continue;
+            }
+            for paragraph in outermost(shape, |n| is(n, "p")) {
                 package.keep(&mut slide.notes, drawing_paragraph(paragraph))?;
             }
         }
@@ -346,10 +355,10 @@ fn read_odp(package: &mut Package) -> Result<Deck, String> {
             match attr(shape, "class") {
                 Some("page-number" | "date-time" | "footer" | "header") => {}
                 Some("title") => {
-                    let lines: Vec<String> = odf_paragraphs(shape)
-                        .map(|p| odf_paragraph(p).trim().to_owned())
-                        .filter(|l| !l.is_empty())
-                        .collect();
+                    let mut lines = Vec::new();
+                    for paragraph in odf_paragraphs(shape) {
+                        package.keep(&mut lines, odf_paragraph(paragraph))?;
+                    }
                     slide.title = lines.join(" ");
                 }
                 _ => {

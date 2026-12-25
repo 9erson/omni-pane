@@ -72,6 +72,16 @@ fn outline_kinds_are_never_mislabelled_and_bad_input_is_refused() {
 }
 
 #[test]
+fn woff1_tables_that_add_up_past_the_cap_are_refused() {
+    let mut woff = convert(&minimal_ttf("Omni Test"), FormatId::Woff).unwrap();
+    // The header total stays small; two table entries claim 40 MB each.
+    for entry in [44, 64] {
+        woff[entry + 12..entry + 16].copy_from_slice(&(40u32 << 20).to_be_bytes());
+    }
+    assert!(to_sfnt(&woff).unwrap_err().contains("64 MB"));
+}
+
+#[test]
 fn eot_wraps_the_truetype_bytes() {
     let ttf = minimal_ttf("Omni");
     let eot = encode_eot(&ttf).unwrap();

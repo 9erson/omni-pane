@@ -882,7 +882,7 @@ fn publish(
 fn class_for(paths: &[PathBuf]) -> ConcurrencyClass {
     if paths
         .iter()
-        .any(|p| MediaKind::of(p) == Some(MediaKind::Video))
+        .any(|p| matches!(MediaKind::of(p), Some(MediaKind::Video | MediaKind::Pdf)))
     {
         ConcurrencyClass::HeavyExclusive
     } else {

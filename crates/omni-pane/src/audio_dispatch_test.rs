@@ -564,6 +564,39 @@ fn split_by_markers_writes_numbered_siblings(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// #640: Retry Failed finishes a partial split without repeating its tracks.
+#[gpui::test]
+fn retrying_a_partial_split_does_not_duplicate_finished_tracks(cx: &mut TestAppContext) {
+    if !omni_core::audio_edit::convert::available() {
+        return;
+    }
+    use omni_core::audio_edit::convert::Target;
+    use omni_core::audio_edit::options::AudioExportOptions;
+    use omni_core::audio_edit::structure::{AudioSplitPlan, SplitSegment};
+    let (_window, path, _workspace) = wav_workspace_with(cx, "split-retry", 16000, 1);
+    let segment = |name: &str, start_ms, end_ms| SplitSegment {
+        name: name.into(),
+        start_ms,
+        end_ms,
+    };
+    // The second track cannot be published until its folder exists.
+    let plan = AudioSplitPlan {
+        segments: vec![segment("one", 0, 500), segment("later/two", 500, 1000)],
+    };
+    let job =
+        crate::audio_join::split_job(path.clone(), plan, AudioExportOptions::new(Target::Flac));
+    let manager = cx.update(crate::jobs::JobManager::global);
+    let id = manager.update(cx, |jobs, cx| jobs.submit(job, cx));
+    cx.run_until_parked();
+    assert!(path.with_file_name("one.flac").is_file());
+    std::fs::create_dir(path.with_file_name("later")).unwrap();
+    manager.update(cx, |jobs, cx| jobs.retry_failed(id, cx).expect("retryable"));
+    cx.run_until_parked();
+    assert!(path.with_file_name("later").join("two.flac").is_file());
+    assert!(!path.with_file_name("one-2.flac").exists());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// #640: `Merge Audio Files…` keeps the chosen order and writes one new file.
 #[gpui::test]
 fn merge_audio_files_follows_the_reordered_list(cx: &mut TestAppContext) {

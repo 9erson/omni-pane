@@ -27,6 +27,21 @@ impl PdfPages for FakePdf {
 }
 
 #[test]
+fn pdf_and_video_jobs_run_one_at_a_time() {
+    for name in ["a.pdf", "a.mp4"] {
+        assert_eq!(
+            class_for(&["a.png".into(), name.into()]),
+            crate::jobs::ConcurrencyClass::HeavyExclusive,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        class_for(&["a.png".into()]),
+        crate::jobs::ConcurrencyClass::CpuBounded
+    );
+}
+
+#[test]
 fn every_fit_mode_writes_its_dimensions_in_every_format() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("wide.png");
