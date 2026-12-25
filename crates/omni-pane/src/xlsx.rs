@@ -943,6 +943,48 @@ impl ExportData<'_> {
     }
 }
 
+/// `Convert…` from the saved file (#625): one worksheet, every row and column.
+pub(crate) fn convert_file(
+    source: &Path,
+    target: omni_core::convert::FormatId,
+    sheet: u32,
+    header: bool,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use omni_core::convert::FormatId;
+    let format = match target {
+        FormatId::Csv => Format::Csv,
+        FormatId::Tsv => Format::Tsv,
+        FormatId::Json => Format::Json,
+        FormatId::JsonLines => Format::Jsonl,
+        FormatId::Markdown => Format::Markdown,
+        FormatId::Html => Format::Html,
+        FormatId::Xlsx => Format::Xlsx,
+        FormatId::Ods => Format::Ods,
+        _ => anyhow::bail!("Spreadsheets cannot export {}", target.label()),
+    };
+    let (index, loaded) = load_workbook_sheet(source, sheet)
+        .result
+        .map_err(|err| anyhow::Error::msg(err.reason()))?;
+    let rows = (0..loaded.rows as usize).collect::<Vec<_>>();
+    anyhow::ensure!(!rows.is_empty() && loaded.cols > 0, "Empty sheet");
+    let edits = SheetEdits::default();
+    let data = ExportData {
+        sheet: &loaded,
+        edits: &edits,
+        index,
+        rows: &rows,
+        cols: 0..loaded.cols as usize,
+        header,
+    };
+    let options = Export {
+        format,
+        ..Export::default()
+    };
+    fs::write(staged, data.encode(options, false)?)?;
+    Ok(())
+}
+
 fn publish_export(
     path: &Path,
     index: u32,
@@ -976,6 +1018,11 @@ impl SheetView {
     #[cfg(test)]
     pub(crate) fn export_copy_for_test(&mut self, cx: &mut Context<Self>) {
         self.export_copy(cx);
+    }
+
+    /// The worksheet and header choice `Convert…` exports.
+    pub(crate) fn export_target(&self) -> (u32, bool) {
+        (self.sheet, self.header)
     }
 
     /// Whether there is a grid to export.
@@ -4488,8 +4535,9 @@ impl Render for SheetView {
             "Edit Spreadsheet".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            (matches!(c, crate::commands::Command::EditMetadata)
-                && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
+            matches!(c, crate::commands::Command::Convert)
+                || (matches!(c, crate::commands::Command::EditMetadata)
+                    && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
                 || matches!(
                     c,
                     crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Sheet(

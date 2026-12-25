@@ -81,7 +81,13 @@ fn list_formats(caps: &ToolCapabilities, report: &mut Report) {
             let targets: Vec<String> =
                 available_targets_for_source(&info, OperationKind::Convert, caps)
                     .into_iter()
-                    .filter(|t| t.is_available() && t.provider != RouteProvider::PlannedOnly)
+                    .filter(|t| {
+                        t.is_available()
+                            && !matches!(
+                                t.provider,
+                                RouteProvider::PlannedOnly | RouteProvider::Viewer { .. }
+                            )
+                    })
                     .map(|t| target_key(t.target))
                     .collect();
             let key = target_key(format);

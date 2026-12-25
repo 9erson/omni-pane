@@ -780,6 +780,7 @@ pub(crate) fn produce(
             return Err("Capture one page at a time".into());
         }
         RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
+        RouteProvider::Viewer { .. } => return Err("Export one file at a time".into()),
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
         }

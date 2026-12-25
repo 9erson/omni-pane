@@ -515,3 +515,39 @@ fn a_csv_batch_rewrites_its_own_format_without_overwriting() {
         dir.path().join("a-converted.csv")
     );
 }
+
+#[test]
+fn viewer_exports_cover_saved_pdf_spreadsheet_and_word_files() {
+    let caps = ToolCapabilities::default();
+    let targets = |info: &SourceInfo| -> Vec<FormatId> {
+        available_targets_for_source_with_platform(info, OperationKind::Convert, &caps, true)
+            .iter()
+            .filter(|t| matches!(t.provider, RouteProvider::Viewer { .. }))
+            .map(|t| {
+                assert!(!t.notes.is_empty(), "{} has no fidelity note", t.route_id);
+                t.target
+            })
+            .collect()
+    };
+    use FormatId::{Csv, Docx, Html, Jpeg, Json, JsonLines, Markdown, Ods, Pdf, Png};
+    use FormatId::{PlainText, Tsv, Xlsx, Zip};
+    let file = |name: &str| SourceInfo::from_path_hint(std::path::Path::new(name)).unwrap();
+    for (name, format, expected) in [
+        ("a.pdf", Pdf, vec![Png, Jpeg, PlainText]),
+        (
+            "a.xlsx",
+            Xlsx,
+            vec![Markdown, Json, JsonLines, Html, Csv, Tsv, Ods],
+        ),
+        ("a.csv", Csv, vec![Markdown, Json, JsonLines, Html, Xlsx]),
+        ("a.docx", Docx, vec![Markdown, Html, PlainText, Csv, Zip]),
+    ] {
+        let info = file(name);
+        assert_eq!(info.format, format);
+        assert_eq!(targets(&info), expected, "{name}");
+        assert!(supports_convert(&info));
+    }
+    // An editor tab holds text, so it keeps its text routes only.
+    let editor = SourceInfo::for_editor(Some(std::path::Path::new("a.csv")), false);
+    assert!(targets(&editor).is_empty());
+}

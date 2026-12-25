@@ -25,6 +25,7 @@ mod conflict_sheet;
 mod convert_sheet;
 #[cfg(test)]
 mod convert_sheet_test;
+mod convert_viewer;
 mod copy_target;
 #[cfg(test)]
 mod device_dispatch_test;

@@ -9,6 +9,7 @@ pub mod exec;
 mod raster_tests;
 pub(crate) mod routes;
 pub mod schema;
+mod viewer_routes;
 
 pub use batch::{
     BatchItem, BatchPlan, BatchRequest, BatchSource, ItemPlan, OutputPolicy, batch_applicable,
@@ -154,6 +155,7 @@ pub enum FormatId {
     Latex,
     Rst,
     Ods,
+    Xlsx,
     // Video
     Mp4,
     Mov,
@@ -263,6 +265,7 @@ impl FormatId {
         Self::Latex,
         Self::Rst,
         Self::Ods,
+        Self::Xlsx,
         Self::Mp4,
         Self::Mov,
         Self::M4v,
@@ -349,7 +352,7 @@ impl FormatId {
             | Self::Notebook => FormatCategory::DataText,
             Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
             Self::Latex | Self::Rst => FormatCategory::DataText,
-            Self::Ods => FormatCategory::Spreadsheet,
+            Self::Ods | Self::Xlsx => FormatCategory::Spreadsheet,
             Self::Epub
             | Self::Fb2
             | Self::Mobi
@@ -466,6 +469,7 @@ impl FormatId {
             Self::Latex => "LaTeX",
             Self::Rst => "reStructuredText",
             Self::Ods => "ODS",
+            Self::Xlsx => "XLSX",
             Self::Mp4 => "MP4",
             Self::Mov => "MOV",
             Self::M4v => "M4V",
@@ -579,6 +583,7 @@ impl FormatId {
             Self::Latex => &["tex"],
             Self::Rst => &["rst"],
             Self::Ods => &["ods"],
+            Self::Xlsx => &["xlsx", "xlsm", "xls"],
             Self::Mp4 => &["mp4"],
             Self::Mov => &["mov"],
             Self::M4v => &["m4v"],
@@ -816,6 +821,8 @@ pub struct SourceInfo {
     pub is_json_text: bool,
     /// Video length from the container header, when known.
     pub duration_ms: Option<u64>,
+    /// Text held by an editor tab, which the file viewers' exports cannot read.
+    pub in_editor: bool,
 }
 
 impl SourceInfo {
@@ -829,6 +836,7 @@ impl SourceInfo {
             dimensions: None,
             is_json_text: format == FormatId::Json,
             duration_ms: None,
+            in_editor: false,
         }
     }
 
@@ -904,6 +912,7 @@ impl SourceInfo {
         };
         let mut info = Self::new(format).with_json_text(is_json_text);
         info.path = path.map(Path::to_path_buf);
+        info.in_editor = true;
         info
     }
 
@@ -919,6 +928,7 @@ impl SourceInfo {
         };
         let mut info = Self::new(format).with_json_text(is_json_text);
         info.path = path.map(Path::to_path_buf);
+        info.in_editor = true;
         info
     }
 }
@@ -1020,6 +1030,10 @@ pub enum RouteProvider {
     Slides {
         target: FormatId,
     },
+    /// PDF, spreadsheet and Word exports run by the desktop viewers (#625).
+    Viewer {
+        target: FormatId,
+    },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -1029,7 +1043,7 @@ impl RouteProvider {
     pub fn is_batchable(self) -> bool {
         !matches!(
             self,
-            Self::PlannedOnly | Self::WebPdf | Self::Capture | Self::Website
+            Self::PlannedOnly | Self::Viewer { .. } | Self::WebPdf | Self::Capture | Self::Website
         )
     }
 }
@@ -1051,6 +1065,9 @@ pub struct ConversionRoute {
 
 impl ConversionRoute {
     pub fn supports_source(&self, source: &SourceInfo) -> bool {
+        if source.in_editor && matches!(self.provider, RouteProvider::Viewer { .. }) {
+            return false;
+        }
         if self.sources.contains(&source.format) {
             return true;
         }
@@ -1660,6 +1677,23 @@ pub fn fidelity_notes(
                 detail: "Subtitle tracks are not carried into the new copy.".into(),
             });
         }
+    }
+
+    if let RouteProvider::Viewer { .. } = route.provider {
+        let (title, detail) = viewer_routes::note(source.format, target);
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Warning,
+            title: title.into(),
+            detail: detail.into(),
+        });
+        return notes;
+    }
+    if values.get("layout").and_then(OptionValue::as_choice) == Some("text") {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Warning,
+            title: "Text-only pagination".into(),
+            detail: "Pictures, styles and page setup are ignored by the built-in paginator.".into(),
+        });
     }
 
     // Text / config disclosures.

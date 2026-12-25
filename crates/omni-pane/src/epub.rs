@@ -1246,7 +1246,7 @@ impl EpubView {
 pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
     ViewerMenuBuilder::registry(|command| match command {
         Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
-        Command::Viewer(ViewerCommand::Epub(_)) | Command::EditMetadata => true,
+        Command::Viewer(ViewerCommand::Epub(_)) | Command::EditMetadata | Command::Convert => true,
         _ => false,
     })
     .build()

@@ -4858,6 +4858,38 @@ impl PdfView {
         true
     }
 
+    /// `Convert…` to page images or text (#625); blank `range` is every page.
+    pub(crate) fn export_pages(
+        &mut self,
+        target: omni_core::convert::FormatId,
+        range: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::convert::FormatId;
+        if !self.can_export(cx) {
+            return;
+        }
+        let format = match target {
+            FormatId::Png => Format::Png,
+            FormatId::Jpeg => Format::Jpeg,
+            _ => Format::Text,
+        };
+        let total = self.page_sizes.len();
+        let pages = if range.trim().is_empty() {
+            Ok(omni_core::media_transforms::pdf_export_plan(total, None).page_indices)
+        } else {
+            page_indices(range, total)
+        };
+        match pages {
+            Ok(pages) => self.start_export(format, pages, None, w, cx),
+            Err(reason) => {
+                self.export_message = Some(reason);
+                cx.notify();
+            }
+        }
+    }
+
     fn edit_export(
         &mut self,
         format: Format,
@@ -8089,7 +8121,10 @@ impl Render for PdfView {
             use crate::viewer_commands::{PdfCommand, ViewerCommand};
             let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
             let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                if matches!(c, Command::GenerateThumbnail | Command::CreateContactSheet) {
+                if matches!(
+                    c,
+                    Command::Convert | Command::GenerateThumbnail | Command::CreateContactSheet
+                ) {
                     return true;
                 }
                 if matches!(

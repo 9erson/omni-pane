@@ -2058,6 +2058,27 @@ impl DocExport {
     }
 }
 
+/// `Convert…` from the saved file (#625), under the export menu's limits.
+pub(crate) fn convert_file(
+    source: &Path,
+    target: omni_core::convert::FormatId,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use omni_core::convert::FormatId;
+    let format = match target {
+        FormatId::PlainText => DocExport::Text,
+        FormatId::Markdown => DocExport::Markdown,
+        FormatId::Html => DocExport::Html,
+        FormatId::Csv => DocExport::Csv,
+        FormatId::Zip => DocExport::Media,
+        _ => anyhow::bail!("Documents cannot export {}", target.label()),
+    };
+    let (doc, revision) = load_docx(source).map_err(anyhow::Error::msg)?;
+    format.warning(&doc, false).map_err(anyhow::Error::msg)?;
+    let mut file = fs::File::create(staged)?;
+    format.write(&mut file, &doc, None, source, revision)
+}
+
 impl DocxDocument {
     fn csv(&self) -> String {
         let mut out = String::new();
@@ -4448,8 +4469,10 @@ impl Render for DocxView {
             "Edit Document".to_owned()
         };
         let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            // #650: document properties, from the file on disk.
-            (matches!(c, crate::commands::Command::EditMetadata)
+            // #625: the unified conversion sheet.
+            (matches!(c, crate::commands::Command::Convert) && self.format == DocFormat::Docx)
+                // #650: document properties, from the file on disk.
+                || (matches!(c, crate::commands::Command::EditMetadata)
                 && omni_core::metadata_io::EditTarget::of(&self.path).is_some())
                 || (doc_menu_row_applies(self.format, c) && self.row_is_live(c))
         })

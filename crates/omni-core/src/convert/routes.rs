@@ -1774,6 +1774,8 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
     vector_routes(&mut routes);
 
     // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---
+    // Ahead of the text routes so a spreadsheet file keeps its cells.
+    super::viewer_routes::add(&mut routes);
     let text_routes: &[(&str, &[FormatId], FormatId, Export, bool, &str)] = &[
         (
             "text.md.html",
@@ -2016,11 +2018,27 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         ),
         (
             "web.epub.pdf",
-            &[FormatId::Epub, FormatId::Fb2],
+            &[FormatId::Epub],
+            false,
+            "Rich Formatted PDF: the book's headings, styles and pictures",
+        ),
+        (
+            "web.fb2.pdf",
+            &[FormatId::Fb2],
             false,
             "Rich Formatted PDF: the book's headings, styles and pictures",
         ),
     ] {
+        let mut schema = crate::web_pdf::option_schema(viewport);
+        // EPUB also has the built-in text-only paginator.
+        if id == "web.epub.pdf" {
+            schema.fields.push(choice(
+                "layout",
+                "Layout",
+                "",
+                &[("rich", "Rich Formatted"), ("text", "Text Only")],
+            ));
+        }
         routes.push(ConversionRoute {
             id,
             sources,
@@ -2028,7 +2046,7 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             target: FormatId::Pdf,
             engine: EngineTier::NativeMacOS,
             required_encoders: &[],
-            schema: crate::web_pdf::option_schema(viewport),
+            schema,
             summary,
             provider: RouteProvider::WebPdf,
         });

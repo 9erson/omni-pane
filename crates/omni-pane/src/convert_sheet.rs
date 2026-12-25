@@ -1486,6 +1486,15 @@ impl Workspace {
         if let Some(suffix) = &sheet.suffix {
             wanted = convert::suffixed_path(&wanted, suffix);
         }
+        if matches!(opt.provider, RouteProvider::Viewer { .. }) {
+            let source = (sheet_format, base_path);
+            self.run_viewer_convert(source, &opt, &values, wanted, window, cx);
+            return;
+        }
+        if values.get("layout").and_then(OptionValue::as_choice) == Some("text") {
+            self.run_text_only_epub_pdf(window, cx);
+            return;
+        }
         // Vector sources convert what is on screen, saved or not.
         if opt.provider == RouteProvider::WebPdf {
             let page = sheet.source.page.clone();
@@ -1822,7 +1831,8 @@ impl Workspace {
                     )
                 },
             ),
-            RouteProvider::WebPdf
+            RouteProvider::Viewer { .. }
+            | RouteProvider::WebPdf
             | RouteProvider::Capture
             | RouteProvider::Website
             | RouteProvider::PlannedOnly => return,

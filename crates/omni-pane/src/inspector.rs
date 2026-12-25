@@ -725,8 +725,29 @@ pub(crate) fn inspector_rows(
     if let Some(view) = image {
         rows.extend(view.rail_commands());
     }
+    // #625: documents reach the conversion catalog from Transforms too.
+    if tab.is_some_and(converts_from_viewer) {
+        rows.extend(
+            PALETTE_COMMANDS
+                .iter()
+                .filter(|spec| spec.command == Command::Convert)
+                .map(|spec| (spec.label, spec.command)),
+        );
+    }
     rows.retain(|(_, command)| !is_export(command));
     rows
+}
+
+/// A PDF, spreadsheet, Word or EPUB tab.
+fn converts_from_viewer(tab: &Tab) -> bool {
+    matches!(
+        &tab.resource,
+        omni_core::Resource::Media { path, .. }
+            if omni_core::convert::SourceInfo::from_path_hint(path).is_some_and(|info| {
+                use omni_core::convert::FormatId::{Csv, Docx, Epub, Ods, Pdf, Tsv, Xlsx};
+                matches!(info.format, Pdf | Docx | Epub | Csv | Tsv | Ods | Xlsx)
+            })
+    )
 }
 
 /// An audio tab whose container `Edit Audio Metadata…` can write.

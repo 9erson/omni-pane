@@ -372,6 +372,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export Word Media as ZIP…",
         ]
     );
+    assert!(inspector_labels(&workspace, cx).contains(&"Convert…"));
     open(&window, &workspace, dir.join("note.rtf"), cx);
     assert_eq!(
         export_labels(&window, &workspace, cx),
@@ -395,7 +396,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export Chapter as Markdown…",
         ]
     );
-    assert!(inspector_labels(&workspace, cx).is_empty());
+    assert_eq!(inspector_labels(&workspace, cx), ["Convert…"]);
 
     let out = dir.join("book-out.pdf");
     let chosen = out.clone();

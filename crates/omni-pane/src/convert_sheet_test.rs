@@ -1046,3 +1046,72 @@ fn convert_sheet_rewrites_a_csv_dialect_and_exports_ods_without_touching_the_sou
         h.dir_entries()
     );
 }
+
+fn docx_bytes() -> Vec<u8> {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    for (name, body) in [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#
+                .to_owned(),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<w:document xmlns:w="{w}"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#
+            ),
+        ),
+    ] {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// Let the viewer load, run `Convert…` to `target`, and read the result.
+fn convert_viewer_tab(
+    cx: &mut TestAppContext,
+    name: &str,
+    bytes: Vec<u8>,
+    target: FormatId,
+    output: &str,
+) -> String {
+    let h = harness(cx, &[(name, bytes)], ToolCapabilities::default());
+    assert!(h.offers(cx, "Convert…"), "{name}");
+    h.run(cx, Command::Convert);
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.convert_select_target(target, window, cx);
+                ws.convert_sheet_run(window, cx);
+                assert!(!ws.has_overlay());
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    std::fs::read_to_string(h.dir.path().join(output))
+        .unwrap_or_else(|e| panic!("{output}: {e}; {:?}", h.dir_entries()))
+}
+
+#[gpui::test]
+fn convert_sheet_exports_a_spreadsheet_tab_from_its_file(cx: &mut TestAppContext) {
+    let json = convert_viewer_tab(
+        cx,
+        "t.csv",
+        b"id,name\n007,a\n".to_vec(),
+        FormatId::Json,
+        "t.json",
+    );
+    // The viewer's header toggle is off by default, so keys are column letters.
+    let rows: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(rows[1], serde_json::json!({"A": "007", "B": "a"}));
+}
+
+#[gpui::test]
+fn convert_sheet_exports_a_word_tab_from_its_file(cx: &mut TestAppContext) {
+    let text = convert_viewer_tab(cx, "d.docx", docx_bytes(), FormatId::PlainText, "d.txt");
+    assert_eq!(text.trim(), "Hello");
+}
