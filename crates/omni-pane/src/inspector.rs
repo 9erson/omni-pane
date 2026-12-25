@@ -860,26 +860,7 @@ pub(crate) fn inspector_transforms(
                     if image_cmd.preset().is_some()
             ) || matches!(
                 spec.command,
-                Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
-                    crate::viewer_commands::PdfCommand::EditPermissions
-                        | crate::viewer_commands::PdfCommand::ProtectPdf
-                        | crate::viewer_commands::PdfCommand::UnlockPdf
-                        | crate::viewer_commands::PdfCommand::SaveFlattenedCopy
-                        | crate::viewer_commands::PdfCommand::SearchAndRedact
-                        | crate::viewer_commands::PdfCommand::SignWithCertificate
-                        | crate::viewer_commands::PdfCommand::AddWatermark
-                        | crate::viewer_commands::PdfCommand::EditPageLabels
-                        | crate::viewer_commands::PdfCommand::AddPageNumbers
-                        | crate::viewer_commands::PdfCommand::EditMetadata
-                        | crate::viewer_commands::PdfCommand::StripMetadata
-                        | crate::viewer_commands::PdfCommand::CompressPdf
-                        | crate::viewer_commands::PdfCommand::RepairPdf
-                        | crate::viewer_commands::PdfCommand::ExportBookmarksToOutlines
-                        | crate::viewer_commands::PdfCommand::MergePdf
-                        | crate::viewer_commands::PdfCommand::SplitPdf
-                        | crate::viewer_commands::PdfCommand::MergePdfs
-                        | crate::viewer_commands::PdfCommand::RecognizeText
-                )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
+                Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                     crate::viewer_commands::AudioCommand::EditWavCopy
                         | crate::viewer_commands::AudioCommand::CopyDetails
                 ))
@@ -1100,31 +1081,7 @@ mod tests {
             None,
         );
         let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(
-            labels,
-            [
-                "Generate Thumbnail…",
-                "Create Contact Sheet…",
-                "Split PDF…",
-                "Merge PDFs…",
-                "Merge PDF Copies…",
-                "Review PDF OCR…",
-                "Add Watermark…",
-                "Add Page Numbers / Headers & Footers…",
-                "Edit Page Labels…",
-                "Protect PDF…",
-                "Sign PDF with Certificate…",
-                "Unlock PDF…",
-                "Edit Permissions…",
-                "Edit PDF Metadata…",
-                "Strip PDF Metadata Copy",
-                "Write Personal Bookmarks to PDF Outlines…",
-                "Repair PDF…",
-                "Compress PDF…",
-                "Flatten PDF Copy…",
-                "Search & Redact…"
-            ]
-        );
+        assert_eq!(labels, ["Generate Thumbnail…", "Create Contact Sheet…"]);
     }
 
     fn preset_command(preset: &MediaPreset) -> Command {

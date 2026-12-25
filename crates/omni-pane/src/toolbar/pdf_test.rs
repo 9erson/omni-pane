@@ -58,12 +58,62 @@ const PAGES: [Command; 14] = [
     pdf(PdfCommand::ExtractPages),
 ];
 
+const FORMS_AND_SIGN: [Command; 6] = [
+    pdf(PdfCommand::DetectFormFields),
+    pdf(PdfCommand::CaptureSignature),
+    pdf(PdfCommand::CaptureSignatureFromDevice),
+    pdf(PdfCommand::CaptureSignatureFromCamera),
+    pdf(PdfCommand::SignWithCertificate),
+    pdf(PdfCommand::SaveFlattenedCopy),
+];
+
+const PROTECT: [Command; 6] = [
+    pdf(PdfCommand::ProtectPdf),
+    pdf(PdfCommand::UnlockPdf),
+    pdf(PdfCommand::EditPermissions),
+    pdf(PdfCommand::SearchAndRedact),
+    pdf(PdfCommand::ApplyRedactions),
+    pdf(PdfCommand::SaveRedactedCopy),
+];
+
+const DOCUMENT: [Command; 12] = [
+    pdf(PdfCommand::AddWatermark),
+    pdf(PdfCommand::AddPageNumbers),
+    pdf(PdfCommand::EditPageLabels),
+    pdf(PdfCommand::EditMetadata),
+    pdf(PdfCommand::ExportBookmarksToOutlines),
+    pdf(PdfCommand::RecognizeText),
+    pdf(PdfCommand::MergePdfs),
+    pdf(PdfCommand::MergePdf),
+    pdf(PdfCommand::SplitPdf),
+    pdf(PdfCommand::CompressPdf),
+    pdf(PdfCommand::RepairPdf),
+    pdf(PdfCommand::StripMetadata),
+];
+
 #[gpui::test]
 fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "tb-pdf") else {
         return;
     };
     let toolbar = h.toolbar(cx).unwrap();
+    assert_eq!(
+        toolbar.controls.last().map(|c| c.section),
+        Some(omni_core::tab_toolbar::Section::Convert)
+    );
+    assert!(
+        matches!(
+            toolbar.controls.last().map(|c| &c.kind),
+            Some(omni_core::tab_toolbar::ControlKind::Group(g)) if g.id == "convert"
+        ),
+        "Convert must be the last group"
+    );
+    let convert_cmds: Vec<Command> = toolbar
+        .group("convert")
+        .unwrap()
+        .tools()
+        .map(|t| t.command)
+        .collect();
     let expected: Vec<Command> = [
         pdf(PdfCommand::Undo),
         pdf(PdfCommand::Redo),
@@ -74,6 +124,10 @@ fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     ]
     .into_iter()
     .chain(PAGES)
+    .chain(FORMS_AND_SIGN)
+    .chain(PROTECT)
+    .chain(DOCUMENT)
+    .chain(convert_cmds)
     .chain([
         pdf(PdfCommand::SaveDocument),
         pdf(PdfCommand::SaveCopy),
@@ -82,6 +136,44 @@ fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     .collect();
     assert_eq!(toolbar.commands(), expected);
     assert!(toolbar.views.is_empty());
+    h.assert_toolbar_agrees(cx);
+}
+
+#[gpui::test]
+fn protect_still_offers_unlock_when_protected_and_inspector_is_empty(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "tb-protect-unlock") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let inspector_rows = h
+        .window
+        .update(cx, |_, window, cx| {
+            h.workspace.read(cx).inspector_transform_rows(window, cx)
+        })
+        .unwrap();
+    assert!(
+        inspector_rows.is_empty(),
+        "PDF transform rows should be gone from the Inspector: {inspector_rows:?}"
+    );
+
+    let view = h.pdf(cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+    let toolbar = h.toolbar(cx).unwrap();
+    let protect = toolbar.group("protect").expect("Protect group");
+    let unlock = protect
+        .tools()
+        .find(|t| t.command == pdf(PdfCommand::UnlockPdf))
+        .expect("Unlock in Protect");
+    assert!(
+        unlock.is_available(),
+        "Unlock must stay offered when protected"
+    );
+    assert!(h.offered(cx, tab).contains(&pdf(PdfCommand::UnlockPdf)));
+    assert_eq!(
+        toolbar.reason(pdf(PdfCommand::SearchAndRedact)).as_deref(),
+        Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
+    );
     h.assert_toolbar_agrees(cx);
 }
 
