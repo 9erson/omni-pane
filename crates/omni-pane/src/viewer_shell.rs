@@ -529,6 +529,49 @@ impl ViewerShell {
             .unwrap_or_else(|_| Err(closed))
         })
     }
+
+    /// Write a copy beside the document. It keeps its own never-overwrite
+    /// publish step and never touches the watch, but holds the saving flag
+    /// so no other save runs meanwhile.
+    pub(crate) fn run_copy<V: 'static, T: 'static, F>(
+        &mut self,
+        cx: &mut Context<V>,
+        shell_mut: impl Fn(&mut V) -> &mut ViewerShell + Copy + 'static,
+        plan: crate::save_flow::SavePlan,
+        start: impl FnOnce(&mut Context<V>) -> F,
+        complete: impl FnOnce(
+            &mut V,
+            &mut Context<V>,
+            Result<T, crate::save_flow::SaveFailure>,
+        ) -> Result<(), String>
+        + 'static,
+    ) -> gpui::Task<Result<(), String>>
+    where
+        F: Future<Output = Result<T, crate::save_flow::SaveFailure>> + 'static,
+    {
+        if let Err(message) = self.flow.try_begin(&plan.busy) {
+            return gpui::Task::ready(Err(message));
+        }
+        cx.notify();
+        let target = self.watch.target();
+        let reply = start(cx);
+        cx.spawn(async move |weak, cx| {
+            let result = reply.await;
+            weak.update(cx, |this, cx| {
+                let shell = shell_mut(this);
+                let judged = crate::save_flow::judge_copy(
+                    &mut shell.flow,
+                    &shell.watch,
+                    target,
+                    &plan.stale,
+                    result,
+                );
+                cx.notify();
+                complete(this, cx, judged)
+            })
+            .unwrap_or_else(|_| Err(plan.closed))
+        })
+    }
 }
 
 #[cfg(test)]

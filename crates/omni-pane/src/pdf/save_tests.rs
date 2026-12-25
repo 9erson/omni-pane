@@ -3,6 +3,7 @@
 
 use super::form_window_tests::{Harness, build_form_test_pdf};
 use super::*;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
 use gpui::TestAppContext;
 
@@ -217,4 +218,147 @@ fn a_refresh_during_a_page_save_does_not_lose_its_result(cx: &mut TestAppContext
         assert!(!view.is_dirty());
         assert_eq!(view.info.stamp, stamp);
     });
+}
+
+/// Protect PDF…, with an owner password typed.
+fn protecting(h: &mut Harness) {
+    h.update(|view, window, cx| {
+        view.apply_pdf_command(PdfCommand::ProtectPdf, window, cx);
+        let owner = view
+            .permission_dialog
+            .as_ref()
+            .expect("dialog")
+            .owner
+            .clone();
+        owner.update(cx, |input, cx| input.set_text("admin", window, cx));
+    });
+}
+
+fn dialog_error(h: &mut Harness) -> Option<String> {
+    h.read(|view| {
+        let dialog = view.permission_dialog.as_ref().expect("the dialog is open");
+        dialog.error.clone()
+    })
+}
+
+#[gpui::test]
+fn a_permission_change_never_overwrites_an_outside_change(cx: &mut TestAppContext) {
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "protect-conflict", &original) else {
+        return;
+    };
+    protecting(&mut h);
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    h.settle(|view| !view.is_saving());
+    assert!(dialog_error(&mut h).unwrap().contains("changed on disk"));
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+
+    // Again, with the change landing while the write is waiting.
+    fs::write(&h.path, &original).unwrap();
+    let stamp = Stamp::read(&h.path);
+    h.update(|view, _, _| view.info.stamp = stamp);
+    let held = Held::new(&mut h);
+    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    assert_eq!(dialog_error(&mut h), None);
+    let request = held.write().expect("the permission change");
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert!(dialog_error(&mut h).unwrap().contains("changed on disk"));
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+    assert_only(&h, &["form.pdf"]);
+    held.end(&mut h);
+}
+
+#[gpui::test]
+fn the_permission_dialog_learns_the_result_through_a_refresh(cx: &mut TestAppContext) {
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "protect-refresh", &original) else {
+        return;
+    };
+    // A failure is still shown in the dialog.
+    protecting(&mut h);
+    let held = Held::new(&mut h);
+    h.update(|view, window, cx| {
+        view.write_permissions(false, window, cx);
+        view.reload(window, cx);
+    });
+    drop(held.write().expect("the permission change"));
+    h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+    assert_eq!(
+        dialog_error(&mut h).as_deref(),
+        Some("PDF worker unavailable")
+    );
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    drop(held);
+
+    // Success closes it.
+    h.update(|view, window, cx| {
+        view.write_permissions(false, window, cx);
+        view.reload(window, cx);
+    });
+    h.settle(|view| view.permission_dialog.is_none() && view.probed && view.info.protected);
+    assert!(h.read(|view| !view.is_saving() && !view.is_dirty()));
+    assert_ne!(fs::read(&h.path).unwrap(), original);
+}
+
+#[gpui::test]
+fn a_protected_copy_blocks_other_saves_and_leaves_the_original_alone(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "protect-copy") else {
+        return;
+    };
+    let original = fs::read(&h.path).unwrap();
+    let before = h.read(|view| (view.info.stamp, view.shell.watch.observed()));
+    protecting(&mut h);
+    let held = Held::new(&mut h);
+    h.update(|view, window, cx| view.write_permissions(true, window, cx));
+    let copy = held.write().expect("the copy");
+    let save = h.update(|view, window, cx| {
+        view.write_permissions(false, window, cx);
+        view.save_edits(cx)
+    });
+    assert!(smol::block_on(save).is_err());
+    assert!(held.write().is_none(), "nothing else is written meanwhile");
+    held.release(copy);
+    h.settle(|view| !view.is_saving());
+    held.end(&mut h);
+
+    assert_only(&h, &["form-copy.pdf", "form.pdf"]);
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    h.read(|view| {
+        assert!(view.permission_dialog.is_none());
+        assert_eq!(
+            view.export_message.as_deref(),
+            Some("Saved copy · form-copy.pdf")
+        );
+        assert!(view.is_dirty(), "the edits are still unsaved");
+        assert_eq!((view.info.stamp, view.shell.watch.observed()), before);
+    });
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    h.settle(|view| !view.is_saving());
+    assert_eq!(smol::block_on(save), Ok(()));
+}
+
+#[gpui::test]
+fn a_file_made_read_only_refuses_a_permission_change(cx: &mut TestAppContext) {
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "protect-read-only", &original) else {
+        return;
+    };
+    protecting(&mut h);
+    let held = Held::new(&mut h);
+    h.update(|view, window, cx| view.write_permissions(false, window, cx));
+    let request = held.write().expect("the permission change");
+    let mut permissions = fs::metadata(&h.path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&h.path, permissions).unwrap();
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert_eq!(
+        dialog_error(&mut h).as_deref(),
+        Some("Read-only PDF · export a copy instead")
+    );
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    held.end(&mut h);
 }
