@@ -753,44 +753,42 @@ impl crate::Workspace {
         }
         let current = self.state.current();
         let view = self.views.get(&current);
-        let batch = self.multi_selection(cx).len() >= 2;
-        let mut rows: Vec<(&'static str, Command)> = if batch {
-            self.batch_transforms(cx)
-        } else {
-            let tab = self
-                .state
-                .tab(current)
-                .filter(|_| !view.is_some_and(|v| v.is_large()));
-            let (sniffed, pathed) = match tab.map(|t| &t.resource) {
-                Some(omni_core::Resource::Editor(doc)) => self.json_gate_languages(*doc),
-                _ => Default::default(),
-            };
-            let image = match view {
-                Some(crate::tab_view::TabView::Image(view)) => Some(view.read(cx)),
-                _ => None,
-            };
-            let rows = inspector_rows(
-                tab,
-                Some(sniffed.as_str()),
-                Some(pathed.as_str()),
-                self.path(current).map(|path| path.as_path()),
-                image,
-            );
-            self.inspector_actions(rows, w, cx)
+        // Batch rows moved to the directory tab's toolbar (#718); Explorer
+        // selections keep them in their right-click menu and ⌘K.
+        if self.multi_selection(cx).len() >= 2 {
+            return Vec::new();
+        }
+        let tab = self
+            .state
+            .tab(current)
+            .filter(|_| !view.is_some_and(|v| v.is_large()));
+        let (sniffed, pathed) = match tab.map(|t| &t.resource) {
+            Some(omni_core::Resource::Editor(doc)) => self.json_gate_languages(*doc),
+            _ => Default::default(),
         };
+        let image = match view {
+            Some(crate::tab_view::TabView::Image(view)) => Some(view.read(cx)),
+            _ => None,
+        };
+        let rows = inspector_rows(
+            tab,
+            Some(sniffed.as_str()),
+            Some(pathed.as_str()),
+            self.path(current).map(|path| path.as_path()),
+            image,
+        );
+        let mut rows = self.inspector_actions(rows, w, cx);
         // #641: a row picked in a directory tab.
-        if !batch
-            && view
-                .and_then(|v| v.as_directory())
-                .is_some_and(|files| !files.read(cx).selected_paths().is_empty())
+        if view
+            .and_then(|v| v.as_directory())
+            .is_some_and(|files| !files.read(cx).selected_paths().is_empty())
         {
             rows.push(("Create Archive…", Command::CreateArchive));
         }
         // The toolbar's Convert menu holds the presets of its own tab.
-        let converts = !batch
-            && self
-                .toolbar_live(current, cx)
-                .is_some_and(|live| live.decl.convert.is_some());
+        let converts = self
+            .toolbar_live(current, cx)
+            .is_some_and(|live| live.decl.convert.is_some());
         let presets = (!converts).then(|| self.preset_rows(cx));
         rows.into_iter()
             .map(|(label, command)| (label.to_owned(), command))
