@@ -17,6 +17,7 @@ use crate::jobs::{
     Collision, ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage,
 };
 use crate::media_transforms::{short_size, size_delta_summary};
+use crate::route_executor::{self, Route, Source};
 use crate::tools::ToolCapabilities;
 
 /// One selected path, inspected once. `problem` is set when it can never be
@@ -759,26 +760,32 @@ pub(crate) fn produce(
     staged: &Path,
 ) -> Result<(), String> {
     match provider {
-        RouteProvider::Image { target } => exec::execute_image(source, staged, target, values),
-        RouteProvider::PdfStamp => exec::execute_pdf_stamp(source, staged, values),
-        RouteProvider::ImagesToPdf => {
-            let layout = crate::images_to_pdf::Layout::from_values(values);
-            let bytes = crate::images_to_pdf::write(&[source], &layout, &|| ctx.is_cancelled())?;
-            std::fs::write(staged, bytes).map_err(|e| e.to_string())
-        }
-        RouteProvider::TextExport { export } => {
-            let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
-            let ext = source.extension().unwrap_or_default().to_string_lossy();
-            let bytes = exec::execute_text(export, &ext, &text, values)?;
-            std::fs::write(staged, bytes).map_err(|e| e.to_string())
-        }
-        RouteProvider::Table { target } => {
-            let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-            let format = FormatId::from_path(source).ok_or("Unsupported source format")?;
-            let name = source.file_stem().unwrap_or_default().to_string_lossy();
-            let out = crate::sheet_convert::convert(&bytes, format, target, &name, values)
-                .map_err(|e| format!("{e:#}"))?;
-            std::fs::write(staged, out).map_err(|e| e.to_string())
+        RouteProvider::Image { .. }
+        | RouteProvider::PdfStamp
+        | RouteProvider::ImagesToPdf
+        | RouteProvider::TextExport { .. }
+        | RouteProvider::Table { .. } => {
+            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
+            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
+            let route = Route {
+                provider,
+                target,
+                // Callers that stage one file report their own totals.
+                operation: OperationKind::Convert,
+            };
+            let done = route_executor::execute(
+                ctx,
+                tools,
+                route,
+                Source::file(source),
+                values,
+                &stage,
+                staged,
+            )?;
+            match done.outputs.as_slice() {
+                [only] => std::fs::rename(&only.path, staged).map_err(|e| e.to_string()),
+                _ => Err("A multi-file result cannot feed a pipeline step".into()),
+            }
         }
         RouteProvider::Office { engine, target } => {
             crate::office_convert::execute(tools, engine, source, target, staged, &|| {

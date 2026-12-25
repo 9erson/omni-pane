@@ -132,6 +132,7 @@ pub mod python_run;
 pub mod quartz_filters;
 pub mod raster_optimize;
 pub mod reading;
+pub mod route_executor;
 pub mod row_click;
 pub mod rtf;
 pub mod scan_generation;
