@@ -12,6 +12,9 @@ mod loupe;
 mod markup;
 #[cfg(test)]
 mod markup_window_tests;
+mod metadata;
+#[cfg(test)]
+mod metadata_window_tests;
 mod ocr;
 mod permissions;
 mod print_source;
@@ -1457,7 +1460,7 @@ fn rotation_from_quarters(quarters: i32) -> PdfPageRenderRotation {
 /// (Illustrator private data, the bundle structure), so only sibling
 /// copies (`Save Copy`, `Save Redacted Copy`, flattened export) are ever
 /// written; the source stays byte-identical.
-pub(super) fn read_only_source(path: &Path) -> bool {
+pub(crate) fn read_only_source(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ai"))
         || path.ancestors().any(|p| {
@@ -1637,6 +1640,7 @@ fn open_document_in_worker<'a>(
         ));
     }
     for (label, tag) in [
+        ("Subject", PdfDocumentMetadataTagType::Subject),
         ("Producer", PdfDocumentMetadataTagType::Producer),
         ("Creator", PdfDocumentMetadataTagType::Creator),
         ("Created", PdfDocumentMetadataTagType::CreationDate),
@@ -4476,6 +4480,14 @@ impl PdfView {
             }
             PdfCommand::CancelCrop => {}
             PdfCommand::EditPermissions => self.edit_permissions(window, cx),
+            PdfCommand::EditMetadata => {
+                // Deferred: the sheet reads this view as it opens.
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| run(Command::EditMetadata, window, cx));
+                }
+            }
+            PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
+            PdfCommand::ExportBookmarksToOutlines => self.write_bookmarks_to_outlines(window, cx),
             // Text markup & sidebar verbs (#442): one command path for the
             // palette, the shortcuts, the context menu and the sidebar.
             PdfCommand::HighlightSelection => {
@@ -8122,6 +8134,9 @@ impl Render for PdfView {
                             | PdfCommand::RevertToSaved
                             | PdfCommand::SaveCopy
                             | PdfCommand::SaveFlattenedCopy
+                            | PdfCommand::EditMetadata
+                            | PdfCommand::StripMetadata
+                            | PdfCommand::ExportBookmarksToOutlines
                             | PdfCommand::AddStickyNote
                             | PdfCommand::DrawRectangle
                             | PdfCommand::DrawSquare

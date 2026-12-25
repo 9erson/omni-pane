@@ -101,7 +101,6 @@ pub(crate) fn keywords(packet: &[u8]) -> Vec<String> {
 
 /// The descriptive properties of a packet, labelled for display.
 pub(crate) fn fields(packet: &[u8]) -> Vec<(&'static str, String)> {
-    const XMP: &str = "http://ns.adobe.com/xap/1.0/";
     let Some(document) = text(packet).and_then(parse) else {
         return Vec::new();
     };
@@ -153,15 +152,120 @@ fn escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+const XMP: &str = "http://ns.adobe.com/xap/1.0/";
+
+/// The first value of a simple, `rdf:Alt` or list property.
+fn property(packet: &[u8], namespace: &str, name: &str) -> Option<String> {
+    let document = text(packet).and_then(parse)?;
+    document.descendants().find_map(|node| {
+        let value = if node.has_tag_name((namespace, name)) {
+            node.descendants()
+                .filter(|n| n.has_tag_name((RDF, "li")))
+                .find_map(|n| n.text())
+                .or_else(|| node.text())
+        } else {
+            node.attribute((namespace, name))
+        };
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// A PDF's document properties as XMP spells them (#585).
+#[derive(Default)]
+pub(crate) struct DocumentProperties {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: Vec<String>,
+    pub creator: String,
+    pub producer: String,
+}
+
+pub(crate) fn document_properties(packet: &[u8]) -> DocumentProperties {
+    let get = |namespace, name| property(packet, namespace, name).unwrap_or_default();
+    DocumentProperties {
+        title: get(DC, "title"),
+        author: get(DC, "creator"),
+        subject: get(DC, "description"),
+        keywords: keywords(packet),
+        creator: get(XMP, "CreatorTool"),
+        producer: get(PDF, "Producer"),
+    }
+}
+
+/// The packet carrying exactly `values`; empty ones are removed.
+pub(crate) fn set_document_properties(
+    packet: &[u8],
+    values: &DocumentProperties,
+) -> Result<Vec<u8>, String> {
+    let mut body = String::new();
+    let mut put = |name: &str, open: &str, close: &str, value: &str| {
+        if !value.is_empty() {
+            body.push_str(&format!("<{name}>{open}{}{close}</{name}>", escape(value)));
+        }
+    };
+    const ALT: (&str, &str) = (
+        "<rdf:Alt><rdf:li xml:lang=\"x-default\">",
+        "</rdf:li></rdf:Alt>",
+    );
+    put("dc:title", ALT.0, ALT.1, &values.title);
+    put(
+        "dc:creator",
+        "<rdf:Seq><rdf:li>",
+        "</rdf:li></rdf:Seq>",
+        &values.author,
+    );
+    put("dc:description", ALT.0, ALT.1, &values.subject);
+    put("pdf:Keywords", "", "", &values.keywords.join(", "));
+    put("pdf:Producer", "", "", &values.producer);
+    put("xmp:CreatorTool", "", "", &values.creator);
+    body.push_str(&keyword_bag(&values.keywords));
+    rewrite(
+        packet,
+        &[
+            (DC, "title"),
+            (DC, "creator"),
+            (DC, "description"),
+            (DC, "subject"),
+            (PDF, "Keywords"),
+            (PDF, "Producer"),
+            (XMP, "CreatorTool"),
+        ],
+        &body,
+    )
+}
+
+fn keyword_bag(keywords: &[String]) -> String {
+    if keywords.is_empty() {
+        return String::new();
+    }
+    let items: String = keywords
+        .iter()
+        .map(|keyword| format!("<rdf:li>{}</rdf:li>", escape(keyword)))
+        .collect();
+    format!("<dc:subject><rdf:Bag>{items}</rdf:Bag></dc:subject>")
+}
+
 /// The packet with `dc:subject` replaced by `keywords`. An existing
 /// `pdf:Keywords` mirror is dropped so it cannot disagree.
 pub(crate) fn set_keywords(packet: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
+    rewrite(
+        packet,
+        &[(DC, "subject"), (PDF, "Keywords")],
+        &keyword_bag(keywords),
+    )
+}
+
+/// Drop every `stale` property and add `body` in one new description.
+fn rewrite(packet: &[u8], stale: &[(&str, &str)], body: &str) -> Result<Vec<u8>, String> {
     let source = text(packet)
         .ok_or(UNREADABLE)?
         .trim_start_matches('\u{feff}');
     let document = Document::parse(source).map_err(|_| UNREADABLE)?;
-    let is_stale =
-        |n: &Node<'_, '_>| n.has_tag_name((DC, "subject")) || n.has_tag_name((PDF, "Keywords"));
+    let is_stale = |n: &Node<'_, '_>| stale.iter().any(|&name| n.has_tag_name(name));
     let mut remove: Vec<Range<usize>> = Vec::new();
     for node in document.descendants() {
         if is_stale(&node) {
@@ -175,7 +279,11 @@ pub(crate) fn set_keywords(packet: &[u8], keywords: &[String]) -> Result<Vec<u8>
         }
         remove.extend(
             node.attributes()
-                .filter(|a| a.namespace() == Some(PDF) && a.name() == "Keywords")
+                .filter(|a| {
+                    stale
+                        .iter()
+                        .any(|&(ns, name)| a.namespace() == Some(ns) && a.name() == name)
+                })
                 .map(|a| a.range()),
         );
     }
@@ -197,14 +305,11 @@ pub(crate) fn set_keywords(packet: &[u8], keywords: &[String]) -> Result<Vec<u8>
         }
     }
     out.push_str(&source[at..close]);
-    if !keywords.is_empty() {
+    if !body.is_empty() {
         out.push_str(&format!(
-            "<rdf:Description xmlns:rdf=\"{RDF}\" rdf:about=\"\" xmlns:dc=\"{DC}\"><dc:subject><rdf:Bag>"
+            "<rdf:Description xmlns:rdf=\"{RDF}\" rdf:about=\"\" xmlns:dc=\"{DC}\" \
+             xmlns:pdf=\"{PDF}\" xmlns:xmp=\"{XMP}\">{body}</rdf:Description>"
         ));
-        for keyword in keywords {
-            out.push_str(&format!("<rdf:li>{}</rdf:li>", escape(keyword)));
-        }
-        out.push_str("</rdf:Bag></dc:subject></rdf:Description>");
     }
     out.push_str(&source[close..]);
     Ok(out.into_bytes())

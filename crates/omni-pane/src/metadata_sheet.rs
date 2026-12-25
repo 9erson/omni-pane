@@ -1,5 +1,5 @@
 //! `Edit Metadata…` (#650): one sheet edits the descriptive fields of an image,
-//! office document or e-book, or strips them. Only what was changed is written,
+//! office document, e-book or PDF (#585), or strips them. Only what was changed is written,
 //! through a managed job that either swaps the file for a checked private copy
 //! (`Save`) or publishes a new sibling (`Save Copy`).
 
@@ -40,6 +40,8 @@ pub(crate) struct MetadataSheet {
     pub(crate) strip: Option<StripScope>,
     pub(crate) status: Option<String>,
     pub(crate) saving: bool,
+    /// A signed PDF: any rewrite invalidates the signature (#585).
+    pub(crate) signed: bool,
     focus: FocusHandle,
 }
 
@@ -155,7 +157,7 @@ impl Workspace {
             return;
         }
         let Some((path, target)) = self.metadata_target(explicit) else {
-            self.report_toast("Select a saved image, document or e-book first", cx);
+            self.report_toast("Select a saved image, document, e-book or PDF first", cx);
             return;
         };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -182,6 +184,7 @@ impl Workspace {
             strip: None,
             status: Some("Reading metadata…".into()),
             saving: false,
+            signed: false,
             focus,
         }));
         self.ensure_visible(window, cx);
@@ -193,7 +196,10 @@ impl Workspace {
                 [] => Ok(Default::default()),
                 _ => metadata_io::read_editable(&path, metadata_io::native_image_writer()),
             };
-            values.map(|values| (revision, values))
+            let signed = target == EditTarget::Pdf
+                && omni_core::pdf_metadata::load_file(&path)
+                    .is_ok_and(|bytes| omni_core::pdf_keywords::is_signed(&bytes));
+            values.map(|values| (revision, values, signed))
         });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = read.await;
@@ -202,7 +208,8 @@ impl Workspace {
                     return;
                 };
                 match outcome {
-                    Ok((revision, mut values)) => {
+                    Ok((revision, mut values, signed)) => {
+                        sheet.signed = signed;
                         for (index, field) in sheet.target.fields().iter().enumerate() {
                             let value = values.remove(field).unwrap_or_default();
                             let input = sheet.inputs[index].clone();
@@ -262,6 +269,8 @@ impl Workspace {
             Some("Nothing has been changed".to_owned())
         } else if let Err(reason) = sheet.target.validate(&patch) {
             Some(reason)
+        } else if !copy && sheet.target == EditTarget::Pdf && crate::pdf::read_only_source(&path) {
+            Some("This PDF is read only · use Save Copy".to_owned())
         } else if unsaved && !copy {
             Some(format!(
                 "{} has unsaved edits. Save or discard them first, or use Save Copy.",
@@ -390,6 +399,13 @@ pub(crate) fn render_overlay_metadata(
             "{}. Save replaces the file; Save Copy keeps it.",
             sheet.target.fidelity()
         )))
+        .when(sheet.signed, |el| {
+            el.child(
+                div()
+                    .text_color(cx.theme().warning)
+                    .child("This PDF is digitally signed. Saving invalidates the signature."),
+            )
+        })
         .when_some(sheet.status.clone(), |el, status| el.child(status))
         .child(
             div()

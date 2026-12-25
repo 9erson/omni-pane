@@ -23,6 +23,10 @@ pub enum EditField {
     LastModifiedBy,
     Language,
     DateTaken,
+    /// The application that made the content (PDF only).
+    Creator,
+    /// The library that wrote the file (PDF only).
+    Producer,
 }
 
 /// Fields not named in a patch keep their value.
@@ -68,11 +72,15 @@ impl MetadataPatch {
 pub enum EditTarget {
     Image(ImageKind),
     Package(PackageKind),
+    Pdf,
 }
 
 impl EditTarget {
     pub fn of(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        if extension == "pdf" {
+            return Some(Self::Pdf);
+        }
         ImageKind::of(&extension)
             .map(Self::Image)
             .or_else(|| PackageKind::of(&extension).map(Self::Package))
@@ -82,13 +90,14 @@ impl EditTarget {
         match self {
             Self::Image(kind) => kind.fields(),
             Self::Package(kind) => kind.fields(),
+            Self::Pdf => &crate::pdf_metadata::FIELDS,
         }
     }
 
     pub fn strips(self) -> &'static [StripScope] {
         match self {
             Self::Image(_) => &[StripScope::GpsOnly, StripScope::AllPersonal],
-            Self::Package(_) => &[StripScope::AllPersonal],
+            Self::Package(_) | Self::Pdf => &[StripScope::AllPersonal],
         }
     }
 
@@ -109,6 +118,8 @@ impl EditTarget {
             (_, EditField::LastModifiedBy) => "Last modified by",
             (_, EditField::Language) => "Language",
             (_, EditField::DateTaken) => "Date taken",
+            (_, EditField::Creator) => "Creator",
+            (_, EditField::Producer) => "Producer",
         }
     }
 
@@ -117,6 +128,7 @@ impl EditTarget {
         match self {
             Self::Image(_) => "Lossless · pixels are not re-encoded",
             Self::Package(_) => "Lossless · document content and media are untouched",
+            Self::Pdf => "Page content is untouched · earlier revisions are dropped",
         }
     }
 
@@ -137,6 +149,7 @@ impl EditTarget {
             match self {
                 Self::Image(kind) => kind.validate(*field, edit)?,
                 Self::Package(kind) => kind.validate(*field, edit)?,
+                Self::Pdf => {}
             }
         }
         Ok(())
@@ -155,11 +168,11 @@ pub fn read_editable(
             Ok(values)
         }
         EditTarget::Package(kind) => package::read(path, kind),
+        EditTarget::Pdf => crate::pdf_metadata::read(&crate::pdf_metadata::load_file(path)?),
     }
 }
 
-const UNSUPPORTED: &str =
-    "Edit Metadata supports JPEG, PNG, TIFF, HEIC, WebP, DOCX, XLSX, PPTX, ODT, ODS, ODP and EPUB";
+const UNSUPPORTED: &str = "Edit Metadata supports JPEG, PNG, TIFF, HEIC, WebP, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB and PDF";
 
 /// Write the patched copy of `source` inside `stage` and check it. The result
 /// keeps the source's permissions and extended attributes. Blocking.
@@ -179,6 +192,12 @@ pub fn stage_edited(
             raster::patch_image(source, &staged, kind, patch, images, stage)?
         }
         EditTarget::Package(kind) => package::patch_package(source, &staged, kind, patch)?,
+        EditTarget::Pdf => {
+            let bytes = crate::pdf_metadata::load_file(source)?;
+            let edited = crate::pdf_metadata::edit(&bytes, patch)?;
+            std::fs::write(&staged, edited)
+                .map_err(|e| format!("Unable to write the file: {e}"))?;
+        }
     }
     std::fs::File::open(&staged)
         .and_then(|file| file.sync_all())

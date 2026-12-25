@@ -599,6 +599,11 @@ pub(crate) enum PdfCommand {
     /// Serialize a flattened delivery copy (#442) — markup baked into page
     /// content — into a never-overwrite sibling PDF.
     SaveFlattenedCopy,
+    /// #585: document properties, a stripped sibling, and personal
+    /// bookmarks written into `/Outlines`.
+    EditMetadata,
+    StripMetadata,
+    ExportBookmarksToOutlines,
     // Canvas drawing tools (#443). Each verb toggles its tool; drawing
     // happens by dragging directly on the page. The shape joins the shared
     // PDF edit session as an undoable `AddShape` op.

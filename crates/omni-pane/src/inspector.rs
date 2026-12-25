@@ -801,6 +801,9 @@ pub(crate) fn inspector_transforms(
                 spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                     crate::viewer_commands::PdfCommand::EditPermissions
+                        | crate::viewer_commands::PdfCommand::EditMetadata
+                        | crate::viewer_commands::PdfCommand::StripMetadata
+                        | crate::viewer_commands::PdfCommand::ExportBookmarksToOutlines
                         | crate::viewer_commands::PdfCommand::MergePdf
                         | crate::viewer_commands::PdfCommand::RecognizeText
                 )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
@@ -1088,7 +1091,10 @@ mod tests {
                 "Create Contact Sheet…",
                 "Merge PDF Copies…",
                 "Review PDF OCR…",
-                "Edit Permissions…"
+                "Edit Permissions…",
+                "Edit PDF Metadata…",
+                "Strip PDF Metadata Copy",
+                "Write Personal Bookmarks to PDF Outlines…"
             ]
         );
     }
@@ -1181,6 +1187,10 @@ mod tests {
                         | Command::WatermarkImage
                         | Command::GenerateThumbnail
                         | Command::CreateContactSheet
+                        // A rewrite of the document, not a media preset (#585).
+                        | Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
+                            crate::viewer_commands::PdfCommand::StripMetadata
+                        ))
                 )
             });
             assert_eq!(rows.len(), presets.len(), "{source:?}");

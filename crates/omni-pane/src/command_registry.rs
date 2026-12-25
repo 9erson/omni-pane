@@ -1486,6 +1486,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Edit PDF Metadata…",
+        pdf(PdfCommand::EditMetadata),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Strip PDF Metadata Copy",
+        pdf(PdfCommand::StripMetadata),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Write Personal Bookmarks to PDF Outlines…",
+        pdf(PdfCommand::ExportBookmarksToOutlines),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Save PDF",
         pdf(PdfCommand::SaveDocument),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -4029,11 +4044,13 @@ pub(crate) fn command_applies_with_facts(
     }
     // #650: editing follows the tab's own file, by format.
     if matches!(command, Command::EditMetadata) {
+        // A PDF tab has its own `Edit PDF Metadata…` row (#585).
         return active_path.is_some_and(|path| {
             matches!(
                 tab.map(|t| &t.resource),
                 Some(Resource::Media { .. } | Resource::Editor(_))
-            ) && omni_core::metadata_io::EditTarget::of(path).is_some()
+            ) && omni_core::metadata_io::EditTarget::of(path)
+                .is_some_and(|target| target != omni_core::metadata_io::EditTarget::Pdf)
         });
     }
     // #644: a metadata report follows the tab's own file.

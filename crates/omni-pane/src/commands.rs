@@ -3455,7 +3455,10 @@ impl Workspace {
             Overlay::AudioJoin(sheet) => sheet.label(),
             Overlay::Jobs(_) => "Background Jobs",
             Overlay::AudioTags(_) => "Edit Audio Metadata",
-            Overlay::Metadata(_) => "Edit Metadata",
+            Overlay::Metadata(sheet) => match sheet.target {
+                omni_core::metadata_io::EditTarget::Pdf => "Edit PDF Metadata",
+                _ => "Edit Metadata",
+            },
             Overlay::Archive(_) => "Create Archive",
         };
         div()
