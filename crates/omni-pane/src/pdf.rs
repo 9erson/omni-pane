@@ -4,6 +4,7 @@ pub(crate) use compare::CompareView;
 #[cfg(test)]
 pub(crate) mod compare_tests;
 mod crop;
+mod device;
 mod draw;
 mod export;
 mod flatten;
@@ -5150,6 +5151,7 @@ impl PdfView {
             PdfCommand::RotatePagesRight => self.rotate_selected_pages(1, window, cx),
             PdfCommand::InsertBlankPage => self.insert_blank_page(window, cx),
             PdfCommand::InsertPagesFromFile => self.pick_and_insert_pages(window, cx),
+            PdfCommand::InsertPagesFromScanner => self.scan_and_insert_pages(window, cx),
             PdfCommand::SelectAllPages => {
                 if self.rail == Some(Rail::Thumbnails) && self.error.is_none() {
                     self.rail_selection.select_all(self.session.page_count());
@@ -7492,6 +7494,14 @@ impl PdfView {
                 !editable,
             ))
             .child(button(
+                "pdf-rail-insert-scan",
+                "",
+                Some(IconName::Frame),
+                "Insert Pages from Scanner…",
+                cmd(PdfCommand::InsertPagesFromScanner),
+                !editable,
+            ))
+            .child(button(
                 "pdf-rail-delete",
                 "",
                 Some(IconName::Delete),
@@ -8545,6 +8555,7 @@ impl Render for PdfView {
                             | PdfCommand::CancelCrop
                             | PdfCommand::InsertBlankPage
                             | PdfCommand::InsertPagesFromFile
+                            | PdfCommand::InsertPagesFromScanner
                             | PdfCommand::AddWatermark
                             | PdfCommand::EditPageLabels
                             | PdfCommand::AddPageNumbers

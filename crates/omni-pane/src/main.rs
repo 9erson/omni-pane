@@ -32,6 +32,11 @@ mod device_dispatch_test;
 mod device_import;
 #[cfg(not(test))]
 mod device_native;
+// Test builds leave the native module, and so its frameworks, out.
+#[cfg(test)]
+use objc2_image_capture_core as _;
+#[cfg(test)]
+use objc2_quartz as _;
 #[cfg(test)]
 mod doc_edit_test;
 mod docx;

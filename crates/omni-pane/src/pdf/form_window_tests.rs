@@ -95,7 +95,7 @@ pub(crate) fn build_form_test_pdf() -> Vec<u8> {
 }
 
 /// The fixture's page and rule without any AcroForm: a flat paper form.
-fn build_flat_test_pdf() -> Vec<u8> {
+pub(super) fn build_flat_test_pdf() -> Vec<u8> {
     let mut doc = lopdf::Document::load_mem(&build_form_test_pdf()).unwrap();
     doc.catalog_mut().unwrap().remove(b"AcroForm");
     let (_, page) = doc.get_pages().into_iter().next().unwrap();

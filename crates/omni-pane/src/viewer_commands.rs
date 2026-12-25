@@ -626,6 +626,8 @@ pub(crate) enum PdfCommand {
     /// Pick another PDF file and insert its pages after the selection's
     /// primary page (or after the current page).
     InsertPagesFromFile,
+    /// Scan pages and insert them at the same place (#423).
+    InsertPagesFromScanner,
     /// Select every page in the Thumbnail rail. No-op while the rail is
     /// closed.
     SelectAllPages,

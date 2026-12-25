@@ -1716,6 +1716,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Insert Pages from Scanner…",
+        pdf(PdfCommand::InsertPagesFromScanner),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Select All Pages",
         pdf(PdfCommand::SelectAllPages),
         CommandScope::Viewer(ViewerKind::Pdf),
