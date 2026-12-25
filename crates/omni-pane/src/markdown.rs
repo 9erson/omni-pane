@@ -885,6 +885,9 @@ impl crate::Workspace {
                 outline = outline.child(
                     div()
                         .id(("md-heading", byte))
+                        .debug_selector(|| "md-heading-row".into())
+                        // A long outline scrolls; its rows keep their height.
+                        .flex_none()
                         .pl(px(indent))
                         .py_0p5()
                         .px_1()
@@ -917,6 +920,8 @@ impl crate::Workspace {
                 outline = outline.child(
                     div()
                         .id(("md-task", byte))
+                        .debug_selector(|| "md-task-row".into())
+                        .flex_none()
                         .py_0p5()
                         .px_1()
                         .rounded_sm()

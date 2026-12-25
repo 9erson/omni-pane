@@ -677,6 +677,7 @@ impl Workspace {
             outline = outline.child(
                 div()
                     .id(("html-heading", row))
+                    .flex_none()
                     .pl(px(f32::from(heading.level - 1) * 12.0))
                     .py_0p5()
                     .px_1()
