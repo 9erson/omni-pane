@@ -134,7 +134,7 @@ impl Bar<'_> {
 
 impl Workspace {
     /// Run a toolbar command on `tab`, which may be in a background pane.
-    pub(super) fn press_tool(
+    pub(crate) fn press_tool(
         &mut self,
         tab: Id,
         command: Command,
@@ -143,7 +143,9 @@ impl Workspace {
     ) {
         cx.stop_propagation();
         self.activate(tab, w, cx);
+        self.toolbar_scope.set(true);
         self.run(command, w, cx);
+        self.toolbar_scope.set(false);
     }
 
     /// The dropdown `id` of `tab`'s toolbar as it is now, as a menu.
@@ -195,7 +197,7 @@ impl Workspace {
             width: bounds.size.width.to_f64(),
             height: bounds.size.height.to_f64(),
         };
-        crate::ui::present_pane_header_menu(self, menu, trigger, tab, w, cx);
+        crate::ui::present_tool_menu(self, menu, trigger, tab, w, cx);
     }
 
     /// Do what a click on the highlighted control does.

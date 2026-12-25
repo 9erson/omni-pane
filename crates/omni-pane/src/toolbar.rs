@@ -24,6 +24,9 @@ use crate::Workspace;
 use crate::commands::{Command, CommandGate};
 
 pub(crate) mod audio;
+mod convert;
+#[cfg(test)]
+mod convert_test;
 pub(crate) mod directory;
 pub(crate) mod doc;
 pub(crate) mod image;
@@ -64,6 +67,7 @@ mod priority {
     pub(super) const HISTORY: u8 = 90;
     pub(super) const TOOL: u8 = 60;
     pub(super) const GROUP: u8 = 40;
+    pub(super) const CONVERT: u8 = 30;
 }
 
 impl Place {
@@ -177,6 +181,9 @@ pub(crate) struct ToolbarDecl {
     pub(crate) history: Option<[Command; 2]>,
     pub(crate) tools: &'static [Place],
     pub(crate) groups: &'static [Group],
+    /// `Some` shows the Convert menu, with rows of the kind's own after the
+    /// shared ones, and takes the presets and pipelines from the Inspector.
+    pub(crate) convert: Option<&'static [Row]>,
     pub(crate) save: &'static [SaveRow],
     pub(crate) views: &'static [ViewPlace],
 }
@@ -187,19 +194,27 @@ impl ToolbarDecl {
         history: None,
         tools: &[],
         groups: &[],
+        convert: None,
         save: &[],
         views: &[],
     };
 
+    /// The rows of the Convert menu, empty without one.
+    fn convert_rows(&self) -> impl Iterator<Item = &'static Row> + use<> {
+        self.convert
+            .into_iter()
+            .flat_map(|own| convert::ROWS.iter().chain(own))
+    }
+
     fn places(&self) -> impl Iterator<Item = Place> {
+        let rows = self.groups.iter().flat_map(|group| group.rows);
+        let rows = rows.chain(self.convert_rows());
         self.tools
             .iter()
             .copied()
-            .chain(self.groups.iter().flat_map(|group| {
-                group.rows.iter().filter_map(|row| match row {
-                    Row::Command(place) => Some(*place),
-                    Row::Separator => None,
-                })
+            .chain(rows.filter_map(|row| match row {
+                Row::Command(place) => Some(*place),
+                Row::Separator => None,
             }))
     }
 
@@ -274,6 +289,7 @@ struct Builder<'a> {
     live: &'a ToolbarLive,
     gate: &'a CommandGate<'a>,
     dirty: bool,
+    presets: Vec<(String, Command)>,
 }
 
 impl Builder<'_> {
@@ -334,17 +350,8 @@ impl Builder<'_> {
         if group.edit_only && !self.live.editing {
             return None;
         }
-        let declared = group.rows.iter().filter_map(|row| match row {
-            Row::Command(place) => self.place(*place).map(GroupRow::Tool),
-            Row::Separator => Some(GroupRow::Separator),
-        });
-        let live = self
-            .live
-            .rows
-            .iter()
-            .filter(|(id, _)| *id == group.id)
-            .flat_map(|(_, rows)| rows);
-        let live = live.map(|row| {
+        let live = self.live.rows.iter().filter(|(id, _)| *id == group.id);
+        let live = live.flat_map(|(_, rows)| rows).map(|row| {
             GroupRow::Tool(Tool {
                 command: row.command,
                 label: row.label.clone(),
@@ -353,11 +360,41 @@ impl Builder<'_> {
                 unavailable: None,
             })
         });
+        let declared = group.rows.iter().filter_map(|row| self.row(row));
         ToolGroup::new(
             group.id,
             group.label,
             group.icon,
             declared.chain([GroupRow::Separator]).chain(live),
+        )
+    }
+
+    fn row(&self, row: &Row) -> Option<GroupRow<Command, IconName>> {
+        match row {
+            Row::Command(place) => self.place(*place).map(GroupRow::Tool),
+            Row::Separator => Some(GroupRow::Separator),
+        }
+    }
+
+    fn convert(&self) -> Option<ToolGroup<Command, IconName>> {
+        let presets = self.presets.iter().map(|(label, command)| {
+            GroupRow::Tool(Tool {
+                command: *command,
+                label: label.clone(),
+                icon: None,
+                active: None,
+                unavailable: None,
+            })
+        });
+        let declared = self.live.decl.convert_rows();
+        ToolGroup::new(
+            convert::ID,
+            convert::LABEL,
+            convert::ICON,
+            declared
+                .filter_map(|row| self.row(row))
+                .chain([GroupRow::Separator])
+                .chain(presets),
         )
     }
 
@@ -417,6 +454,11 @@ impl Builder<'_> {
                         kind: ControlKind::Group(group),
                     }),
             )
+            .chain(self.convert().map(|group| Control {
+                section: Section::Convert,
+                priority: priority::CONVERT,
+                kind: ControlKind::Group(group),
+            }))
             .collect();
         Toolbar {
             controls,
@@ -459,13 +501,19 @@ impl Workspace {
     /// gate's.
     pub(crate) fn tab_toolbar(&self, tab: Id, w: &Window, cx: &App) -> Option<Toolbar> {
         let live = self.toolbar_live(tab, cx).filter(|live| live.shown)?;
+        let outer = self.toolbar_scope.replace(true);
         let gate = self.command_gate_for(tab, w, cx);
         let toolbar = Builder {
             live: &live,
             gate: &gate,
             dirty: self.dirty(tab, cx),
+            presets: match live.decl.convert {
+                Some(_) => self.preset_rows_of(tab, cx),
+                None => Vec::new(),
+            },
         }
         .build();
+        self.toolbar_scope.set(outer);
         (!toolbar.is_empty()).then_some(toolbar)
     }
 }

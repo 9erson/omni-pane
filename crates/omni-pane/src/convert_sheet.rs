@@ -753,7 +753,12 @@ impl Workspace {
     /// Resolve the active conversion source cheaply (extension-only, zero disk
     /// I/O) for command-palette gating of `Convert…` / `Optimize / Compress…`.
     pub(crate) fn convert_source_info(&self, _cx: &App) -> Option<SourceInfo> {
-        let tab = self.state.tab(self.state.current())?;
+        self.convert_source_info_of(self.state.current())
+    }
+
+    /// [`Self::convert_source_info`] of any tab.
+    pub(crate) fn convert_source_info_of(&self, tab: omni_core::Id) -> Option<SourceInfo> {
+        let tab = self.state.tab(tab)?;
         match &tab.resource {
             omni_core::Resource::Editor(doc) => {
                 let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
@@ -1676,10 +1681,15 @@ impl Workspace {
     /// [`Self::multi_selection`] as `tab` will read it: running a row from a
     /// background tab's menu activates the tab first, which drops an unpinned
     /// Get Info selection and leaves the other pane's listing behind (#692).
+    ///
+    /// A toolbar acts on its own tab: in its scope neither Get Info's files
+    /// nor the Explorer sidebar's selection count.
     pub(crate) fn multi_selection_for(&self, tab: omni_core::Id, cx: &App) -> Vec<PathBuf> {
+        let toolbar = self.toolbar_scope.get();
         let inspected = self
             .inspected_multi
             .as_ref()
+            .filter(|_| !toolbar)
             .filter(|_| tab == self.state.current() || self.inspected.is_pinned());
         if let Some(paths) = inspected {
             return if paths.len() >= 2 {
@@ -1697,7 +1707,7 @@ impl Workspace {
         if live.len() >= 2 {
             return live;
         }
-        if self.state.explorer() {
+        if self.state.explorer() && !toolbar {
             let sidebar = self.explorer.read(cx).selected_paths();
             if sidebar.len() >= 2 {
                 return sidebar;

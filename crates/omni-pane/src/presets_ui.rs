@@ -17,6 +17,7 @@ use omni_core::presets::{self, ConvertPreset, PresetLibrary};
 
 use crate::Workspace;
 use crate::commands::Command;
+use omni_core::Id;
 
 /// The presets in effect in every window.
 struct PresetStore(PresetLibrary);
@@ -151,33 +152,43 @@ impl Workspace {
 
     /// The multi-selection, else the active tab, else one selected file.
     pub(crate) fn preset_subject(&self, cx: &App) -> Option<PresetSubject> {
-        let multi = self.multi_selection(cx);
+        self.preset_subject_of(self.state.current(), cx)
+    }
+
+    /// [`Self::preset_subject`] with `tab` as the active one.
+    pub(crate) fn preset_subject_of(&self, tab: Id, cx: &App) -> Option<PresetSubject> {
+        let multi = self.multi_selection_for(tab, cx);
         if !multi.is_empty() {
             return Some(PresetSubject::Files(multi));
         }
-        if let Some(info) = self.convert_source_info(cx) {
+        if let Some(info) = self.convert_source_info_of(tab) {
             return Some(PresetSubject::Tab(info));
         }
         let mut selected = self
             .views
-            .get(&self.state.current())
+            .get(&tab)
             .and_then(|v| v.as_directory())
             .map(|files| files.read(cx).selected_paths())
             .unwrap_or_default();
-        if selected.is_empty() && self.state.explorer() {
+        if selected.is_empty() && self.state.explorer() && !self.toolbar_scope.get() {
             selected = self.explorer.read(cx).selected_paths();
         }
         (selected.len() == 1 && selected[0].is_file()).then_some(PresetSubject::Files(selected))
     }
 
-    /// `Run Preset: <name>` and `Run Pipeline: <name>` rows for ⌘K and the
-    /// Inspector's Transforms.
+    /// `Run Preset: <name>` and `Run Pipeline: <name>` rows for ⌘K, the
+    /// Inspector's Transforms and the toolbar's Convert menu.
     pub(crate) fn preset_rows(&self, cx: &App) -> Vec<(String, Command)> {
+        self.preset_rows_of(self.state.current(), cx)
+    }
+
+    /// [`Self::preset_rows`] with `tab` as the active one.
+    pub(crate) fn preset_rows_of(&self, tab: Id, cx: &App) -> Vec<(String, Command)> {
         let pipelines = self
-            .pipeline_rows(cx)
+            .pipeline_rows(tab, cx)
             .into_iter()
             .map(|(key, name)| (format!("Run Pipeline: {name}"), Command::RunPipeline(key)));
-        let (Some(subject), Some(library)) = (self.preset_subject(cx), library(cx)) else {
+        let (Some(subject), Some(library)) = (self.preset_subject_of(tab, cx), library(cx)) else {
             return pipelines.collect();
         };
         library

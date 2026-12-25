@@ -416,6 +416,7 @@ impl Workspace {
             drag_ui: Default::default(),
             command_mru: Default::default(),
             preset_manager: Default::default(),
+            toolbar_scope: Default::default(),
             toolbar_nav: Default::default(),
             command_gate_cache: Default::default(),
             toasts: Default::default(),

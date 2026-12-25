@@ -50,6 +50,8 @@ impl PaneMenuPopoverEntry {
 pub(crate) struct PaneMenuPopover {
     pub entries: Vec<PaneMenuPopoverEntry>,
     pub anchor: (f64, f64),
+    /// The tab whose toolbar opened it; its rows run as presses on that bar.
+    pub toolbar: Option<omni_core::Id>,
 }
 
 impl PaneMenuPopover {
@@ -130,6 +132,7 @@ impl PaneMenuPopover {
                 })
                 .collect(),
             anchor: (anchor.x, anchor.y),
+            toolbar: None,
         }
     }
 }
@@ -156,6 +159,7 @@ pub(crate) fn render_pane_menu_popover(
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let toolbar = popover.toolbar;
     let card = div()
         .id("pane-menu-popover")
         .role(Role::Menu)
@@ -231,6 +235,9 @@ pub(crate) fn render_pane_menu_popover(
                                           cx: &mut Context<Workspace>| {
                                         this.pane_menu_popover = None;
                                         this.popover_closed(w, cx);
+                                        if let Some(tab) = toolbar {
+                                            return this.press_tool(tab, command, w, cx);
+                                        }
                                         if crate::pane_menu::pane_menu_activates(&command) {
                                             this.activate(this.state.current(), w, cx);
                                         }

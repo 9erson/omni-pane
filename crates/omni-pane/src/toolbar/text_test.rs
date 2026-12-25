@@ -57,7 +57,10 @@ fn a_text_file_has_undo_redo_transform_and_save(cx: &mut TestAppContext) {
     let h = open_one(cx, "tb-text", "a.txt", "b\na\n");
     let tab = h.current(cx);
     let toolbar = h.toolbar(cx).unwrap();
-    assert_eq!(layout(&toolbar), ["Undo", "Redo", "Transform ▾"]);
+    assert_eq!(
+        layout(&toolbar),
+        ["Undo", "Redo", "Transform ▾", "Convert ▾"]
+    );
     assert_eq!(transform(&toolbar), LINES);
     let save = toolbar.save.as_ref().unwrap();
     let ways: Vec<_> = save
@@ -114,7 +117,13 @@ fn python_and_json_keep_their_tools_before_the_groups(cx: &mut TestAppContext) {
     let toolbar = h.toolbar(cx).unwrap();
     assert_eq!(
         layout(&toolbar),
-        ["Undo", "Redo", "Run Python Script", "Transform ▾"]
+        [
+            "Undo",
+            "Redo",
+            "Run Python Script",
+            "Transform ▾",
+            "Convert ▾"
+        ]
     );
     h.assert_toolbar_agrees(cx);
 
@@ -134,7 +143,8 @@ fn python_and_json_keep_their_tools_before_the_groups(cx: &mut TestAppContext) {
             "Minify JSON",
             "Validate JSON",
             "Show JSON Tree",
-            "Transform ▾"
+            "Transform ▾",
+            "Convert ▾"
         ]
     );
     assert_eq!(transform(&toolbar).last(), Some(&Command::CheckSchema));
@@ -214,7 +224,11 @@ fn markdown_and_html_edit_with_the_same_groups(cx: &mut TestAppContext) {
         h.run(cx, edit);
         let toolbar = h.toolbar(cx).unwrap();
         assert_eq!(toolbar.view(), Some("Edit"));
-        assert_eq!(layout(&toolbar), ["Undo", "Redo", "Transform ▾"], "{name}");
+        assert_eq!(
+            layout(&toolbar),
+            ["Undo", "Redo", "Transform ▾", "Convert ▾"],
+            "{name}"
+        );
         let formats = transform(&toolbar).contains(&Command::FormatHtml);
         assert_eq!(formats, name == "a.html");
         assert!(toolbar.save.is_some());
