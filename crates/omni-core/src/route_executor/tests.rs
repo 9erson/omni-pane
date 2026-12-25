@@ -2,9 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::convert::{OptionValue, SourceInfo, resolve_route};
+use crate::convert::{
+    BatchRequest, BatchSource, OptionValue, OutputPolicy, SourceInfo, plan_batch, resolve_route,
+};
 use crate::jobs::{JobItemOutcome, JobQueue, JobState, SchedulerPolicy};
-use crate::tools::{ToolCapabilities, ToolRegistry};
+use crate::tools::{ToolCapabilities, ToolId, ToolRegistry};
 
 fn tools() -> &'static ToolRegistry {
     crate::tools::registry()
@@ -305,6 +307,7 @@ fn a_route_that_needs_the_app_is_refused() {
                     provider,
                     target: FormatId::Pdf,
                     operation: OperationKind::Convert,
+                    engine: EngineTier::BuiltIn,
                 };
                 let outcome = execute(
                     ctx,
@@ -340,7 +343,7 @@ impl crate::tools::ToolProbe for NoTools {
         None
     }
 
-    fn query(&self, _: crate::tools::ToolId, _: &Path, _: &[&str]) -> Option<String> {
+    fn query(&self, _: ToolId, _: &Path, _: &[&str]) -> Option<String> {
         None
     }
 }
@@ -393,4 +396,199 @@ fn a_missing_tool_is_named() {
     let outcomes = format!("{:?}", record.outcomes);
     assert!(outcomes.contains("fontTools"), "{outcomes}");
     assert!(!wanted.exists());
+}
+
+/// Stand-in engines: small scripts that write their output file.
+struct FakeTools {
+    folder: PathBuf,
+}
+
+impl crate::tools::ToolProbe for FakeTools {
+    fn locate(&self, binary: &str) -> Option<PathBuf> {
+        Some(self.folder.join(binary)).filter(|path| path.exists())
+    }
+
+    fn query(&self, tool: ToolId, _: &Path, args: &[&str]) -> Option<String> {
+        Some(match tool {
+            ToolId::Ffmpeg if args.contains(&"-encoders") => concat!(
+                " ------\n",
+                " V....D libx264              H.264\n",
+                " A....D aac                  AAC\n",
+                " A....D libmp3lame           MP3\n",
+            )
+            .to_owned(),
+            _ => format!("{} version 9.1", tool.binary()),
+        })
+    }
+}
+
+const PROBE_JSON: &str = r#"{"format":{"duration":"1.0"},"streams":[
+{"index":0,"codec_type":"video","codec_name":"h264","width":64,"height":64,"pix_fmt":"yuv420p","avg_frame_rate":"30/1"},
+{"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"sample_rate":"44100"}]}"#;
+
+fn fake_tools(folder: &Path) -> (&'static ToolRegistry, ToolCapabilities) {
+    use std::os::unix::fs::PermissionsExt;
+    for (binary, script) in [
+        (
+            "ffmpeg",
+            "for last; do :; done; printf media > \"$last\"".to_owned(),
+        ),
+        ("ffprobe", format!("printf '%s' '{PROBE_JSON}'")),
+        (
+            "pandoc",
+            "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && printf document > \"$2\"; shift; done"
+                .to_owned(),
+        ),
+    ] {
+        let path = folder.join(binary);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let probe = FakeTools {
+        folder: folder.to_path_buf(),
+    };
+    let caps = ToolCapabilities::discover(&probe);
+    (Box::leak(Box::new(ToolRegistry::new(probe))), caps)
+}
+
+/// Audio, video and document routes, each run by the engine named.
+const ENGINE_CASES: &[(&str, FormatId, &str, &[u8], JobKind)] = &[
+    (
+        "a.wav",
+        FormatId::Mp3,
+        "a.mp3",
+        b"media",
+        JobKind::AudioExport,
+    ),
+    ("a.mkv", FormatId::Mp4, "a.mp4", b"media", JobKind::Convert),
+    (
+        "a.md",
+        FormatId::Docx,
+        "a.docx",
+        b"document",
+        JobKind::Convert,
+    ),
+];
+
+#[test]
+fn engine_routes_run_the_given_tools_one_at_a_time() {
+    for &(name, target, out, expected, kind) in ENGINE_CASES {
+        let dir = tempfile::tempdir().unwrap();
+        let engines = tempfile::tempdir().unwrap();
+        let (tools, caps) = fake_tools(engines.path());
+        let source = dir.path().join(name);
+        std::fs::write(&source, "input").unwrap();
+        let info = SourceInfo::from_path(&source).unwrap();
+        let found = resolve_route(&info, OperationKind::Convert, target, None, &caps)
+            .unwrap_or_else(|| panic!("no route for {name}"))
+            .route;
+        let route = Route::from(&found);
+        let wanted = dir.path().join(out);
+
+        assert_eq!(route.class(), ConcurrencyClass::HeavyExclusive, "{name}");
+        assert_eq!(route.kind(), kind, "{name}");
+        let record = finish(job(
+            tools,
+            file_job(&source, route, found.schema.defaults(&info), &wanted),
+        ));
+
+        assert_eq!(
+            record.state,
+            JobState::Succeeded,
+            "{name}: {:?}",
+            record.outcomes
+        );
+        assert_eq!(std::fs::read(&wanted).unwrap(), expected, "{name}");
+    }
+}
+
+#[test]
+fn the_built_in_video_engine_writes_under_the_wanted_name() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.mp4");
+    std::fs::write(
+        &source,
+        include_bytes!("../video_convert/testdata/clip.mp4"),
+    )
+    .unwrap();
+    let (route, values) = route(&source, OperationKind::Convert, FormatId::Mov);
+    let wanted = dir.path().join("picked.mov");
+
+    let record = finish(job(tools(), file_job(&source, route, values, &wanted)));
+
+    assert_eq!(route.class(), ConcurrencyClass::HeavyExclusive);
+    assert_eq!(record.names, ["picked.mov"], "{:?}", record.outcomes);
+}
+
+#[test]
+fn a_batch_runs_the_engines_it_was_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let engines = tempfile::tempdir().unwrap();
+    let (tools, caps) = fake_tools(engines.path());
+    let source = dir.path().join("a.wav");
+    std::fs::write(&source, "input").unwrap();
+    let plan = plan_batch(
+        &[BatchSource::probe(&source)],
+        &BatchRequest {
+            operation: OperationKind::Convert,
+            target: Some(FormatId::Mp3),
+            values: OptionValues::new(),
+            output: OutputPolicy::Sibling,
+        },
+        &caps,
+    );
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
+    let id = queue.enqueue(plan.into_job(tools), 0);
+    assert_eq!(
+        queue.get(id).unwrap().class(),
+        ConcurrencyClass::HeavyExclusive
+    );
+
+    let run = queue.start_ready(0).remove(0);
+    let report = run.run();
+    queue.finish(id, report, 1);
+
+    assert_eq!(std::fs::read(dir.path().join("a.mp3")).unwrap(), b"media");
+}
+
+#[test]
+fn a_missing_engine_is_named_for_audio_video_and_documents() {
+    for (name, target, tool) in [
+        ("a.wav", FormatId::Mp3, "ffmpeg"),
+        ("a.mkv", FormatId::Mp4, "FFmpeg"),
+        ("a.md", FormatId::Docx, "Pandoc"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engines = tempfile::tempdir().unwrap();
+        // Resolved where the engines exist, run where they no longer do.
+        let (_, caps) = fake_tools(engines.path());
+        let source = dir.path().join(name);
+        std::fs::write(&source, "input").unwrap();
+        let info = SourceInfo::from_path(&source).unwrap();
+        let found = resolve_route(&info, OperationKind::Convert, target, None, &caps)
+            .unwrap()
+            .route;
+        let wanted = dir.path().join("out");
+
+        let record = finish(job(
+            no_tools(),
+            file_job(
+                &source,
+                Route::from(&found),
+                found.schema.defaults(&info),
+                &wanted,
+            ),
+        ));
+
+        let outcomes = format!("{:?}", record.outcomes);
+        assert_eq!(record.state, JobState::Failed, "{name}");
+        assert!(
+            outcomes.to_lowercase().contains(&tool.to_lowercase()),
+            "{name}: {outcomes}"
+        );
+        assert!(!wanted.exists(), "{name}");
+    }
 }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::archive_create::{self, ArchiveFormat, CreateOptions, ZipMethod};
 use crate::archive_extract::{self, Outcome, SkipReason};
 use crate::convert::{FormatId, OptionValue, OptionValues, Secret};
-use crate::jobs::{Collision, JobContext, JobItemOutcome, JobStage};
+use crate::jobs::{JobContext, JobItemOutcome, JobStage};
 
 /// Option keys of the registry's archive routes.
 pub const SOURCE_PASSWORD: &str = "source_password";

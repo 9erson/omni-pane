@@ -186,7 +186,7 @@ fn run_batch(
         if !args.number {
             plan.refuse_collisions();
         }
-        run_job(plan.into_job(), report);
+        run_job(plan.into_job(registry()), report);
     }
     if missing.is_some() && report.code != report::INTERRUPTED {
         report.code = report::MISSING_ENGINE;

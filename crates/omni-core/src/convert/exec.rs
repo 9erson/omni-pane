@@ -5,7 +5,7 @@
 use super::FormatId;
 use super::schema::{OptionValue, OptionValues, parse_color_hex};
 use crate::animation_convert::{AnimationOptions, convert_animation, keeps_animation};
-use crate::audio_edit::convert::{Stage as AudioStage, Target as AudioTarget, export_with_options};
+use crate::audio_edit::convert::{Stage as AudioStage, Target as AudioTarget, export_with_tools};
 use crate::audio_edit::options::AudioExportOptions;
 use crate::export::Export;
 use crate::icon_bundle::{ICNS_SIZES, ICO_SIZES, encode_icns, encode_ico};
@@ -19,6 +19,7 @@ use crate::media_transforms::{
     resize_rgba, source_format_for,
 };
 use crate::raster_optimize::{encode_webp, optimize_png, quantize};
+use crate::tools::ToolRegistry;
 use image::{DynamicImage, ImageFormat as ImgFmt, RgbaImage};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -455,6 +456,7 @@ pub fn execute_text(
 /// created beside `parent`, returning the staged output path and keeping the
 /// stage alive until the caller publishes it.
 pub fn execute_audio(
+    tools: &ToolRegistry,
     source: &Path,
     parent: &Path,
     base_target: AudioTarget,
@@ -463,8 +465,8 @@ pub fn execute_audio(
 ) -> Result<(AudioStage, PathBuf), String> {
     let options = AudioExportOptions::from_values(base_target, values)?;
     let stage = AudioStage::new(parent).map_err(|e| format!("{e:#}"))?;
-    let staged =
-        export_with_options(source, &stage, &options, cancelled).map_err(|e| format!("{e:#}"))?;
+    let staged = export_with_tools(tools, source, &stage, &options, cancelled)
+        .map_err(|e| format!("{e:#}"))?;
     Ok((stage, staged))
 }
 

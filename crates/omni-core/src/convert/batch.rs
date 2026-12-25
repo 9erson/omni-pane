@@ -18,7 +18,7 @@ use crate::jobs::{
 };
 use crate::media_transforms::{short_size, size_delta_summary};
 use crate::route_executor::{self, Route, Source};
-use crate::tools::ToolCapabilities;
+use crate::tools::{ToolCapabilities, ToolRegistry};
 
 /// One selected path, inspected once. `problem` is set when it can never be
 /// converted, whatever the operation.
@@ -158,6 +158,8 @@ pub enum ItemPlan {
     Run {
         target: FormatId,
         provider: RouteProvider,
+        /// Which engine runs it, for scheduling.
+        engine: EngineTier,
         /// Wanted path before collision numbering.
         wanted: PathBuf,
         /// The route's defaults overlaid with the requested values.
@@ -247,6 +249,7 @@ pub fn plan_batch_with_engine(
                     ItemPlan::Run {
                         target: route.target,
                         provider: route.provider,
+                        engine: route.engine,
                         wanted,
                         values,
                     }
@@ -416,7 +419,7 @@ impl BatchPlan {
 
     /// Like [`Self::into_job`], but every output lands in one ZIP and nothing
     /// else is written.
-    pub fn into_packed_job(self) -> Result<Job, String> {
+    pub fn into_packed_job(self, tools: &'static ToolRegistry) -> Result<Job, String> {
         let wanted = self.packed_output().ok_or("No file can be converted")?;
         let collision = self.collision;
         let class = self.concurrency_class();
@@ -426,22 +429,18 @@ impl BatchPlan {
             class,
             "Batch into ZIP",
             first.into_iter().collect(),
-            move |ctx, _| run_packed(ctx, &self.items, &wanted, collision),
+            move |ctx, _| run_packed(ctx, tools, &self.items, &wanted, collision),
         ))
     }
 
+    /// Heavy if any item that will run is heavy.
     fn concurrency_class(&self) -> ConcurrencyClass {
         let heavy = self.items.iter().any(|item| {
             matches!(
                 item.plan,
-                ItemPlan::Run {
-                    provider: RouteProvider::Audio { .. }
-                        | RouteProvider::Video { .. }
-                        | RouteProvider::Ffmpeg { .. }
-                        | RouteProvider::Office { .. }
-                        | RouteProvider::Slides { .. },
-                    ..
-                }
+                ItemPlan::Run { provider, engine, .. }
+                    if route_executor::concurrency_class(provider, engine)
+                        == ConcurrencyClass::HeavyExclusive
             )
         });
         if heavy {
@@ -453,7 +452,7 @@ impl BatchPlan {
 
     /// One managed job over every member: runnable items convert, the rest are
     /// recorded as skipped, and failures stay isolated and retryable.
-    pub fn into_job(self) -> Job {
+    pub fn into_job(self, tools: &'static ToolRegistry) -> Job {
         let operation = self.operation;
         let collision = self.collision;
         let class = self.concurrency_class();
@@ -498,8 +497,17 @@ impl BatchPlan {
                     provider,
                     wanted,
                     values,
+                    ..
                 }) => {
-                    let ran = run_item(ctx, source, *target, *provider, wanted, values, collision)?;
+                    let ran = run_item(
+                        ctx,
+                        tools,
+                        source,
+                        (*target, *provider),
+                        wanted,
+                        values,
+                        collision,
+                    )?;
                     if operation == OperationKind::Optimize {
                         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
                         let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
@@ -535,6 +543,7 @@ impl BatchPlan {
 /// A failing file is reported and left out.
 fn run_packed(
     ctx: &JobContext,
+    tools: &ToolRegistry,
     items: &[BatchItem],
     wanted: &Path,
     collision: Collision,
@@ -555,6 +564,7 @@ fn run_packed(
             provider,
             wanted,
             values,
+            ..
         } = &item.plan
         else {
             if let ItemPlan::Skip(reason) = &item.plan {
@@ -568,6 +578,7 @@ fn run_packed(
         ctx.step(format!("Converting {}/{}", index + 1, items.len()));
         match stage_outputs(
             ctx,
+            tools,
             &stage,
             index,
             item,
@@ -610,6 +621,7 @@ fn run_packed(
 /// One item's outputs inside `stage`, each with the name it takes in the ZIP.
 fn stage_outputs(
     ctx: &JobContext,
+    tools: &ToolRegistry,
     stage: &JobStage,
     index: usize,
     item: &BatchItem,
@@ -627,7 +639,6 @@ fn stage_outputs(
     // Equal names from different folders must not collide on disk.
     let folder = stage.path().join(format!("item{index}"));
     std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
-    let tools = crate::tools::registry();
     if let RouteProvider::Vector { op, target } = provider {
         // A vector source may yield several pages.
         let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
@@ -701,6 +712,7 @@ fn stage_outputs(
         provider,
         target,
         operation: OperationKind::Convert,
+        engine: EngineTier::BuiltIn,
     };
     let done = route_executor::execute(
         ctx,
@@ -736,9 +748,9 @@ fn already_optimized_note(count: u64) -> String {
 
 fn run_item(
     ctx: &JobContext,
+    tools: &ToolRegistry,
     source: &Path,
-    target: FormatId,
-    provider: RouteProvider,
+    (target, provider): (FormatId, RouteProvider),
     wanted: &Path,
     values: &OptionValues,
     collision: Collision,
@@ -749,31 +761,18 @@ fn run_item(
     };
     let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
     if let RouteProvider::Vector { op, target } = provider {
-        let staged = crate::vector_convert::execute(
-            op,
-            target,
-            source,
-            &stage,
-            values,
-            crate::tools::registry(),
-            &|| ctx.is_cancelled(),
-        )?;
+        let staged =
+            crate::vector_convert::execute(op, target, source, &stage, values, tools, &|| {
+                ctx.is_cancelled()
+            })?;
         if let Some(note) = &staged.note {
             ctx.completion_message(note.clone());
         }
         return crate::vector_convert::publish(ctx, &staged, wanted, collision).map(wrote);
     }
     if let RouteProvider::Book { target } = provider {
-        let made = crate::book_convert::execute(
-            ctx,
-            crate::tools::registry(),
-            source,
-            None,
-            target,
-            values,
-            &stage,
-            wanted,
-        )?;
+        let made =
+            crate::book_convert::execute(ctx, tools, source, None, target, values, &stage, wanted)?;
         let mut output = None;
         for (staged, name) in made {
             output = Some(ctx.publish(&staged, &wanted.with_file_name(name), collision)?);
@@ -783,7 +782,6 @@ fn run_item(
             .ok_or_else(|| "Nothing was written".into());
     }
     if let RouteProvider::Slides { target } = provider {
-        let tools = crate::tools::registry();
         let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
             ctx.is_cancelled()
         })?;
@@ -794,8 +792,8 @@ fn run_item(
         target,
         // The batch reports its own running total for Optimize.
         operation: OperationKind::Convert,
+        engine: EngineTier::BuiltIn,
     };
-    let tools = crate::tools::registry();
     let done = route_executor::execute(
         ctx,
         tools,
@@ -819,7 +817,7 @@ fn run_item(
 /// file, which must sit in a private [`JobStage`].
 pub(crate) fn produce(
     ctx: &JobContext,
-    tools: &crate::tools::ToolRegistry,
+    tools: &ToolRegistry,
     source: &Path,
     target: FormatId,
     provider: RouteProvider,
@@ -834,7 +832,11 @@ pub(crate) fn produce(
         | RouteProvider::Table { .. }
         | RouteProvider::PdfCompress
         | RouteProvider::Archive { .. }
-        | RouteProvider::Font { .. } => {
+        | RouteProvider::Font { .. }
+        | RouteProvider::Office { .. }
+        | RouteProvider::Audio { .. }
+        | RouteProvider::Video { .. }
+        | RouteProvider::Ffmpeg { .. } => {
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));
             let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
             let route = Route {
@@ -842,6 +844,7 @@ pub(crate) fn produce(
                 target,
                 // Callers that stage one file report their own totals.
                 operation: OperationKind::Convert,
+                engine: EngineTier::BuiltIn,
             };
             let done = route_executor::execute(
                 ctx,
@@ -857,35 +860,6 @@ pub(crate) fn produce(
                 _ => Err("A multi-file result cannot feed a pipeline step".into()),
             }
         }
-        RouteProvider::Office { engine, target } => {
-            crate::office_convert::execute(tools, engine, source, target, staged, &|| {
-                ctx.is_cancelled()
-            })
-        }
-        RouteProvider::Audio { target } => {
-            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
-            let (_stage, made) =
-                exec::execute_audio(source, parent, target, values, &|| ctx.is_cancelled())?;
-            // Move it out before the audio stage removes itself.
-            std::fs::rename(made, staged).map_err(|e| e.to_string())
-        }
-        RouteProvider::Video { target } => crate::video_convert::execute(
-            source,
-            staged,
-            target,
-            values,
-            &|| ctx.is_cancelled(),
-            &|fraction| ctx.fraction(fraction),
-        ),
-        RouteProvider::Ffmpeg { target } => crate::video_convert::ffmpeg::execute(
-            tools,
-            source,
-            staged,
-            target,
-            values,
-            &|| ctx.is_cancelled(),
-            &|fraction| ctx.fraction(fraction),
-        ),
         RouteProvider::Vector { op, target } => {
             // Single-output callers only: [`run_item`] publishes every page.
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));
