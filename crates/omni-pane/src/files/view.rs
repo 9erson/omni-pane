@@ -19,6 +19,7 @@ use gpui::{
     MouseDownEvent, MouseUpEvent, Pixels, Point, Render, ScrollStrategy, Size, Stateful,
     UniformListDecoration, Window, anchored, canvas, deferred, div, img, px, uniform_list,
 };
+use gpui_base::A11yDisabledExt as _;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
     button::ButtonVariants as _,
@@ -2899,6 +2900,8 @@ impl Files {
                 // model flags so stray dispatches stay inert too.
                 let control = div()
                     .id(("file-control", i))
+                    .role(gpui::Role::Button)
+                    .aria_label(tip(label, action))
                     .flex_shrink_0()
                     .px_1()
                     .rounded_sm()
@@ -2918,6 +2921,18 @@ impl Files {
                     let control = control.cursor_pointer().hover(move |s| s.bg(hover));
                     match history_arrow {
                         Some(arrow) => {
+                            let workspace = cx.weak_entity();
+                            let folder = current.clone();
+                            // The arrows step on mouse down and up, which
+                            // offers assistive technology nothing to press.
+                            let control = control.on_a11y_action(
+                                gpui::AccessibleAction::Click,
+                                move |_, w, cx| {
+                                    let _ = workspace.update(cx, |this, cx| {
+                                        this.command(cmd, folder.clone(), w, cx)
+                                    });
+                                },
+                            );
                             let arrow_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>> =
                                 std::rc::Rc::new(std::cell::Cell::new(Bounds::new(
                                     Point::default(),
@@ -3021,8 +3036,13 @@ impl Files {
                                 }))
                         }
                     }
+                    .a11y_disabled(false)
                 } else {
-                    control.cursor_default().opacity(0.35).child(glyph)
+                    control
+                        .cursor_default()
+                        .opacity(0.35)
+                        .child(glyph)
+                        .a11y_disabled(true)
                 });
             }
             let mut crumbs = div()

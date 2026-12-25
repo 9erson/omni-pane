@@ -10,9 +10,9 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _, KeyDownEvent,
-    MouseButton, Pixels, Point, Role, SharedString, Size, Window, WindowControlArea, canvas, div,
-    ease_out_quint, px, relative, svg,
+    AccessibleAction, Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _,
+    KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Window, WindowControlArea,
+    canvas, div, ease_out_quint, px, relative, svg,
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
@@ -55,6 +55,17 @@ pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSVi
                 .as_ref()
         },
         _ => None,
+    }
+}
+
+/// A press from assistive technology, run on the workspace as a click is.
+fn on_press(
+    cx: &Context<Workspace>,
+    press: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> impl FnMut(Option<&gpui::accesskit::ActionData>, &mut Window, &mut App) + 'static {
+    let workspace = cx.weak_entity();
+    move |_, w, cx| {
+        let _ = workspace.update(cx, |this, cx| press(this, w, cx));
     }
 }
 
@@ -197,8 +208,32 @@ impl Workspace {
                 let tab_bounds = tab_bounds.clone();
                 canvas(move |bounds, _, _| tab_bounds.set(bounds), |_, _, _, _| {})
             };
+            let activate =
+                move |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                    this.activate(id, w, cx)
+                };
+            let pin = move |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                this.activate(id, w, cx);
+                this.run(Command::Pin, w, cx);
+            };
+            let close = move |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                this.activate(id, w, cx);
+                this.run(Command::Close, w, cx);
+            };
             let tab = div()
                 .id(("tab", id))
+                .role(Role::Tab)
+                .aria_label(omni_core::tab_title::accessible_tab_name(
+                    &title,
+                    dirty,
+                    pinned,
+                    is_preview,
+                    audio_playing,
+                ))
+                .aria_selected(active)
+                .aria_position_in_set(ix + 1)
+                .aria_size_of_set(pane.tabs.len())
+                .on_a11y_action(AccessibleAction::Click, on_press(cx, activate))
                 .h(px(30.))
                 .group("tab")
                 .px_2()
@@ -251,7 +286,7 @@ impl Workspace {
                             }
                         }))
                         .child(gpui_component::Sizable::xsmall(
-                            gpui_component::input::Input::new(&input),
+                            gpui_component::input::Input::new(&input).aria_label("Rename"),
                         ))
                         .into_any_element()
                 } else {
@@ -276,13 +311,27 @@ impl Workspace {
                 })
                 .when(audio_playing, |d| d.child(Self::render_playing_bars(cx)))
                 .when_some(tab_path, |d, rename_path| {
+                    let rename =
+                        move |this: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace>| {
+                            this.start_inline_rename(
+                                crate::RenameTarget::Tab(id),
+                                rename_path.clone(),
+                                w,
+                                cx,
+                            );
+                        };
                     d.child(
                         div()
                             .id(("rename-tab", id))
+                            .role(Role::Button)
+                            .aria_label("Rename")
+                            .on_a11y_action(AccessibleAction::Click, on_press(cx, rename.clone()))
                             .px_1()
-                            .invisible()
+                            // Transparent, not hidden: a hidden element
+                            // takes no press from assistive technology.
+                            .opacity(0.)
                             .when(dragging_tab.is_none(), |d| {
-                                d.group_hover("tab", |d| d.visible())
+                                d.group_hover("tab", |d| d.opacity(1.))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child("✎")
@@ -292,12 +341,7 @@ impl Workspace {
                             })
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 cx.stop_propagation();
-                                this.start_inline_rename(
-                                    crate::RenameTarget::Tab(id),
-                                    rename_path.clone(),
-                                    w,
-                                    cx,
-                                );
+                                rename(this, w, cx);
                             })),
                     )
                 })
@@ -310,11 +354,14 @@ impl Workspace {
                     // `state.current()` targets that specific tab.
                     div()
                         .id(("pin", id))
+                        .role(Role::Button)
+                        .aria_label(commands::tooltip_text(pin_label, Command::Pin, w))
+                        .on_a11y_action(AccessibleAction::Click, on_press(cx, pin))
                         .px_1()
-                        .when(!pinned, |d| d.invisible())
+                        .when(!pinned, |d| d.opacity(0.))
                         .when(pinned, |d| d.text_color(cx.theme().accent))
                         .when(dragging_tab.is_none(), |d| {
-                            d.group_hover("tab", |d| d.visible())
+                            d.group_hover("tab", |d| d.opacity(1.))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(svg().path("icons/pin.svg").size(px(12.)))
@@ -327,8 +374,7 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.activate(id, w, cx);
-                            this.run(Command::Pin, w, cx);
+                            pin(this, w, cx);
                         })),
                 )
                 .child(
@@ -342,6 +388,9 @@ impl Workspace {
                     // stored hover state. Clicking the slot still closes.
                     div()
                         .id(("close", id))
+                        .role(Role::Button)
+                        .aria_label(commands::tooltip_text("Close Tab", Command::Close, w))
+                        .on_a11y_action(AccessibleAction::Click, on_press(cx, close))
                         .relative()
                         .w(px(16.))
                         .flex()
@@ -381,8 +430,7 @@ impl Workspace {
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.activate(id, w, cx);
-                            this.run(Command::Close, w, cx);
+                            close(this, w, cx);
                         })),
                 )
                 // #288: right-click targets the clicked tab — even an
@@ -455,7 +503,7 @@ impl Workspace {
                         }
                     }),
                 )
-                .on_click(cx.listener(move |this, _, w, cx| this.activate(id, w, cx)));
+                .on_click(cx.listener(move |this, _, w, cx| activate(this, w, cx)));
             tabs.push(self.tab_drag(id, pane.id, display_title, icon, pinned, dirty, tab, cx));
         }
         // Publish this frame's tab bounds for the strip-reveal pass (the same
@@ -646,6 +694,8 @@ impl Workspace {
             scroll,
             div()
                 .id(("tabs", pane.id))
+                .role(Role::TabList)
+                .aria_label("Tabs")
                 .flex()
                 .flex_1()
                 .min_w_0()
@@ -704,6 +754,7 @@ impl Workspace {
                             gpui_component::Size::Medium,
                         )
                         .label("+")
+                        .accessibility_label(commands::tooltip_text("New Tab", Command::NewTab, w))
                         .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.activate(active_tab, w, cx);
@@ -735,6 +786,7 @@ impl Workspace {
                                     gpui_component::Size::Medium,
                                 )
                                 .label("▾")
+                                .accessibility_label("New Tab Menu")
                                 .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
                                 .on_click(show_new_tab_menu),
                             ),
@@ -764,6 +816,7 @@ impl Workspace {
                                     gpui_component::Size::Medium,
                                 )
                                 .label("⋯")
+                                .accessibility_label("Tab Actions")
                                 .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
                                 .on_click(show_overflow),
                             ),

@@ -7,14 +7,15 @@ use std::{
 };
 
 use super::Workspace;
+use gpui::accesskit::Orientation;
 use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
     AnyElement, AppContext as _, Bounds, Context, DispatchPhase, Div, DragMoveEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, Stateful, Subscription,
-    Task, Window, canvas, div, point, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Role, ScrollHandle, Stateful,
+    Subscription, Task, Window, canvas, div, point, px,
 };
 use gpui_component::{ActiveTheme, IconName};
 use omni_core::{Id, Layout};
@@ -388,6 +389,13 @@ impl Workspace {
         let click_weak = weak.clone();
         div()
             .id(("divider", id))
+            .role(Role::Splitter)
+            .aria_label("Resize Panes")
+            .aria_orientation(if vertical {
+                Orientation::Vertical
+            } else {
+                Orientation::Horizontal
+            })
             .bg(cx.theme().border)
             .when(vertical, |d| d.w(px(4.)).h_full().cursor_col_resize())
             .when(!vertical, |d| d.h(px(4.)).w_full().cursor_row_resize())
@@ -440,6 +448,13 @@ impl Workspace {
         let click_weak = weak.clone();
         div()
             .id(if left { "left-grip" } else { "right-grip" })
+            .role(Role::Splitter)
+            .aria_label(if left {
+                "Resize Explorer"
+            } else {
+                "Resize Inspector"
+            })
+            .aria_orientation(Orientation::Vertical)
             .w(px(4.))
             .h_full()
             .bg(cx.theme().border)
