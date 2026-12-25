@@ -38,6 +38,67 @@ const PAGES: Group = Group {
     ],
 };
 
+const FORMS_AND_SIGN: Group = Group {
+    id: "forms_and_sign",
+    label: "Forms & Sign",
+    icon: IconName::Signature,
+    edit_only: false,
+    rows: &[
+        row(pdf(PdfCommand::DetectFormFields)),
+        Row::Separator,
+        row(pdf(PdfCommand::CaptureSignature)),
+        row(pdf(PdfCommand::CaptureSignatureFromDevice)),
+        row(pdf(PdfCommand::CaptureSignatureFromCamera)),
+        row(pdf(PdfCommand::SignWithCertificate)),
+        Row::Separator,
+        // Writes a copy, kept apart from edits to the open PDF.
+        row(pdf(PdfCommand::SaveFlattenedCopy)),
+    ],
+};
+
+const PROTECT: Group = Group {
+    id: "protect",
+    label: "Protect",
+    icon: IconName::Shield,
+    edit_only: false,
+    rows: &[
+        row(pdf(PdfCommand::ProtectPdf)),
+        row(pdf(PdfCommand::UnlockPdf)),
+        row(pdf(PdfCommand::EditPermissions)),
+        Row::Separator,
+        row(pdf(PdfCommand::SearchAndRedact)),
+        row(pdf(PdfCommand::ApplyRedactions)),
+        Row::Separator,
+        // Writes a copy, kept apart from edits to the open PDF.
+        row(pdf(PdfCommand::SaveRedactedCopy)),
+    ],
+};
+
+const DOCUMENT: Group = Group {
+    id: "document",
+    label: "Document",
+    icon: IconName::FileText,
+    edit_only: false,
+    rows: &[
+        row(pdf(PdfCommand::AddWatermark)),
+        row(pdf(PdfCommand::AddPageNumbers)),
+        row(pdf(PdfCommand::EditPageLabels)),
+        Row::Separator,
+        row(pdf(PdfCommand::EditMetadata)),
+        row(pdf(PdfCommand::ExportBookmarksToOutlines)),
+        Row::Separator,
+        row(pdf(PdfCommand::RecognizeText)),
+        Row::Separator,
+        // Commands that write new files, kept apart from edits to the open PDF.
+        row(pdf(PdfCommand::MergePdfs)),
+        row(pdf(PdfCommand::MergePdf)),
+        row(pdf(PdfCommand::SplitPdf)),
+        row(pdf(PdfCommand::CompressPdf)),
+        row(pdf(PdfCommand::RepairPdf)),
+        row(pdf(PdfCommand::StripMetadata)),
+    ],
+};
+
 pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
     history: Some([pdf(PdfCommand::Undo), pdf(PdfCommand::Redo)]),
     tools: &[
@@ -46,7 +107,8 @@ pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
         tool(pdf(PdfCommand::DrawInk), IconName::Pen).toggle(),
         tool(pdf(PdfCommand::RedactRegion), IconName::EyeOff).toggle(),
     ],
-    groups: &[PAGES],
+    groups: &[PAGES, FORMS_AND_SIGN, PROTECT, DOCUMENT],
+    convert: Some(&[row(pdf(PdfCommand::RunPipeline))]),
     save: &[
         save_changes(pdf(PdfCommand::SaveDocument)),
         save_copy(pdf(PdfCommand::SaveCopy)),

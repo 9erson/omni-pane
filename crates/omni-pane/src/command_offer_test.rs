@@ -858,13 +858,13 @@ fn inspector_actions_follow_the_gate(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "inspector") else {
         return;
     };
-    let watermark = ("Add Watermark…", pdf(PdfCommand::AddWatermark));
+    let unplaced = ("Crop Current Page", pdf(PdfCommand::CropPage));
     let offered = |h: &Harness, cx: &mut TestAppContext| {
         h.window
             .update(cx, |_, window, cx| {
                 !h.workspace
                     .read(cx)
-                    .inspector_actions(vec![watermark], window, cx)
+                    .inspector_actions(vec![unplaced], window, cx)
                     .is_empty()
             })
             .unwrap()

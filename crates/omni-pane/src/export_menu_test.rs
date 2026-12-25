@@ -342,9 +342,9 @@ fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut Test
         ]
     );
     let inspector = inspector_labels(&workspace, cx);
-    assert!(inspector.contains(&"Merge PDF Copies…"), "{inspector:?}");
-    assert!(inspector.contains(&"Edit Permissions…"), "{inspector:?}");
-    assert!(inspector.contains(&"Review PDF OCR…"), "{inspector:?}");
+    assert!(!inspector.contains(&"Merge PDF Copies…"), "{inspector:?}");
+    assert!(!inspector.contains(&"Edit Permissions…"), "{inspector:?}");
+    assert!(!inspector.contains(&"Review PDF OCR…"), "{inspector:?}");
     assert!(inspector.iter().all(|label| !label.starts_with("Export")));
 }
 
