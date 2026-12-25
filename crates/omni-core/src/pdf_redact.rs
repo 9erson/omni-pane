@@ -36,7 +36,7 @@ pub const MIN_REDACTION_EXTENT: f64 = 0.005;
 
 /// The most redaction marks one page may carry (#445), mirroring the
 /// per-page caps of the other baked markup.
-pub const MAX_REDACTIONS_PER_PAGE: usize = 128;
+pub const MAX_REDACTIONS_PER_PAGE: usize = 1024;
 
 impl RedactionMark {
     /// Validate a drag rectangle: finite, big enough on both axes, and

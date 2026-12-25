@@ -967,7 +967,7 @@ impl PdfView {
     /// The contents matching one page's signature list, in order. A
     /// missing entry (a library item deleted after placement without a
     /// cached copy) refuses honestly rather than baking empty ink.
-    fn signature_contents_for(
+    pub(super) fn signature_contents_for(
         &self,
         signatures: &[SignaturePlacement],
     ) -> Result<Vec<SignatureContent>, String> {

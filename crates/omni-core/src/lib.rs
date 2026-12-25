@@ -108,6 +108,7 @@ pub mod pdf_ocr;
 pub mod pdf_permissions;
 pub mod pdf_reading;
 pub mod pdf_redact;
+pub mod pdf_redact_patterns;
 pub mod pdf_repair;
 pub mod pdf_selection;
 pub mod pdf_signature;

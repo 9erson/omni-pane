@@ -1816,6 +1816,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Search & Redact…",
+        pdf(PdfCommand::SearchAndRedact),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Apply Redactions…",
         pdf(PdfCommand::ApplyRedactions),
         CommandScope::Viewer(ViewerKind::Pdf),

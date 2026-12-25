@@ -59,6 +59,7 @@ fn redact(
             page: 0,
             marks: marks.to_vec(),
         }],
+        check: None,
         reply: tx,
     };
     let out = send(worker, save, rx).map(|path| fs::read(path).unwrap());

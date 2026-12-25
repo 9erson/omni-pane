@@ -44,6 +44,8 @@ bzip2 = "0.6"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std", "hash"] }
 memchr = "2"
+# Redaction search patterns (#594), linear-time; already linked. MIT/Apache-2.0.
+regex = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "4.2", default-features = false, features = ["aes-crypto", "deflate", "zstd"] }
 # Archive creation (#641): ruzstd only encodes at its fastest level. Builds

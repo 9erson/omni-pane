@@ -29,6 +29,7 @@ mod thumbs;
 pub(crate) use thumbs::register_thumbnail_pages;
 mod redact;
 mod repair;
+mod search_redact;
 mod shapes;
 mod signatures;
 mod slides;
@@ -452,6 +453,12 @@ enum WorkerReq {
         padding: f64,
         reply: oneshot::Sender<Result<Vec<(usize, CropBox)>, String>>,
     },
+    /// Search & Redact (#594) over every page of the live document.
+    FindRedactions {
+        doc_id: u64,
+        matcher: omni_core::pdf_redact_patterns::Matcher,
+        reply: oneshot::Sender<Result<search_redact::Found, String>>,
+    },
     SetPermissions {
         doc_id: u64,
         request: permissions::SavePermissions,
@@ -472,6 +479,7 @@ enum WorkerReq {
         path: PathBuf,
         expected: Option<Stamp>,
         redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         reply: oneshot::Sender<Result<SaveOutcome, String>>,
     },
     /// Serialize the current (edited) document into a never-overwrite
@@ -488,6 +496,7 @@ enum WorkerReq {
         source: PathBuf,
         suffix: &'static str,
         redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
     /// Extract every markup annotation (#442) for the Highlights & Notes
@@ -621,6 +630,8 @@ enum PageMutation {
     Stamp(Box<omni_core::pdf_stamp::Rewrite>),
     Undo,
     Redo,
+    /// Several pages' `Shapes` staged as one history step (#594).
+    Batch(Vec<PageMutation>),
 }
 
 /// A pure layout snapshot of a document's page list: sizes as rendered
@@ -946,6 +957,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 let _ = reply.send(result);
             }
             WorkerReq::Stamp(request) => request.run(pdfium, &docs),
+            WorkerReq::FindRedactions {
+                doc_id,
+                matcher,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_owned())
+                    .and_then(|doc| search_redact::find_in_worker(doc, &matcher));
+                let _ = reply.send(result);
+            }
             WorkerReq::Serialize { doc_id, reply } => {
                 let result = docs
                     .get(&doc_id)
@@ -1001,12 +1023,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 path,
                 expected,
                 redactions,
+                check,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
                     .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| match &check {
+                        Some(check) => check.prepare(pdfium, bytes),
+                        None => Ok(bytes),
+                    })
                     .and_then(|bytes| {
                         // Load before writing, so the swap below cannot fail
                         // once the file is replaced.
@@ -1020,6 +1047,9 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                             )
                         };
                         save_pdf_atomic(&path, &bytes, expected)?;
+                        if let Some(check) = &check {
+                            check.confirm(pdfium, &path)?;
+                        }
                         // Permanent: the live document becomes the saved
                         // bytes and every earlier snapshot is dropped.
                         if let Some(scrubbed) = scrubbed {
@@ -1046,12 +1076,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 source,
                 suffix,
                 redactions,
+                check,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
                     .and_then(|doc| redacted_bytes(pdfium, doc, &redactions))
+                    .and_then(|bytes| match &check {
+                        Some(check) => check.prepare(pdfium, bytes),
+                        None => Ok(bytes),
+                    })
                     .and_then(|bytes| {
                         let stem = source
                             .file_stem()
@@ -1061,6 +1096,17 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                         publish_copy(&requested, |file| {
                             io::Write::write_all(file, &bytes).map_err(|e| e.to_string())
                         })
+                    })
+                    .and_then(|path| match &check {
+                        // A copy that fails the post-save pass is withdrawn.
+                        Some(check) => match check.confirm(pdfium, &path) {
+                            Ok(()) => Ok(path),
+                            Err(reason) => {
+                                let _ = fs::remove_file(&path);
+                                Err(reason)
+                            }
+                        },
+                        None => Ok(path),
                     });
                 let _ = reply.send(result);
             }
@@ -1269,38 +1315,44 @@ fn mutate_document_in_worker<'a>(
             | PageMutation::AutoCrop { .. }
             | PageMutation::Annotate(_)
             | PageMutation::Shapes { .. }
+            | PageMutation::Batch(_)
     ) {
         let mut staged = pdfium
             .load_pdf_from_byte_vec(before.clone(), None)
             .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
-        let mut mutation = mutation;
-        // A record on the page knows the baked count better than the
-        // viewer does: the page may have turned since the bake.
-        if let PageMutation::Shapes {
-            page,
-            tail,
-            overlays_before,
-            ..
-        } = &mut mutation
-            && let Some(objects) = omni_core::pdf_markup_record::tail_objects(&before, *page)
-        {
-            *tail = objects + *overlays_before;
+        let steps = match mutation {
+            PageMutation::Batch(steps) => steps,
+            other => vec![other],
+        };
+        for mut mutation in steps {
+            // A record on the page knows the baked count better than the
+            // viewer does: the page may have turned since the bake.
+            if let PageMutation::Shapes {
+                page,
+                tail,
+                overlays_before,
+                ..
+            } = &mut mutation
+                && let Some(objects) = omni_core::pdf_markup_record::tail_objects(&before, *page)
+            {
+                *tail = objects + *overlays_before;
+            }
+            apply_page_mutation(pdfium, &mut staged, &mutation)?;
+            if let PageMutation::Shapes {
+                page,
+                shapes,
+                signatures,
+                contents,
+                redactions,
+                ..
+            } = &mutation
+            {
+                staged = record_markup(
+                    pdfium, &staged, *page, shapes, signatures, contents, redactions,
+                )?;
+            }
         }
-        apply_page_mutation(pdfium, &mut staged, &mutation)?;
         let outcome = layout_outcome(&staged)?;
-        if let PageMutation::Shapes {
-            page,
-            shapes,
-            signatures,
-            contents,
-            redactions,
-            ..
-        } = &mutation
-        {
-            staged = record_markup(
-                pdfium, &staged, *page, shapes, signatures, contents, redactions,
-            )?;
-        }
         *doc = staged;
         history.entry(doc_id).or_default().record(before);
         return Ok(outcome);
@@ -1545,6 +1597,9 @@ fn apply_page_mutation(
         } => shapes::apply_shape_mutation(
             doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
         ),
+        PageMutation::Batch(_) => {
+            unreachable!("batches are split before this point")
+        }
         PageMutation::Stamp(_) | PageMutation::OcrLayer(_) => {
             return Err("This edit is applied to the serialized document".to_owned());
         }
@@ -2547,6 +2602,8 @@ pub struct PdfView {
     /// session still carries pending marks; cleared by cancel or by
     /// either confirmed save path.
     redaction_confirm: Option<redact::RedactionConfirm>,
+    search_panel: Option<search_redact::SearchPanel>,
+    redaction_queue: search_redact::Queued,
     /// The in-progress shape drag (#443): the page it started on and the
     /// pure draft growing with the pointer.
     draw_draft: Option<(u32, omni_core::pdf_markup::ShapeDraft)>,
@@ -2848,6 +2905,8 @@ impl PdfView {
             shape_text_draft: false,
             redact_tool: false,
             redaction_confirm: None,
+            search_panel: None,
+            redaction_queue: Default::default(),
             draw_draft: None,
             selected_shape: None,
             shape_drag: None,
@@ -4007,7 +4066,7 @@ impl PdfView {
             // Not saved yet: a close that asked to save must keep the tab.
             return Task::ready(Err("Confirm the redactions before saving".to_owned()));
         }
-        self.save_edits_inner(Vec::new(), "Saved PDF", cx)
+        self.save_edits_inner(Vec::new(), None, "Saved PDF", cx)
     }
 
     /// The confirmed redacted in-place save (#445): the worker scrubs a
@@ -4021,14 +4080,16 @@ impl PdfView {
             let save = self.after_form_writes(cx, |this, _, cx| this.save_edits_redacted(cx));
             return cx.spawn(async move |_, _| save.await?.await);
         }
+        let check = self.redaction_check();
         self.redaction_confirm = None;
         let edits = self.pending_redactions();
-        self.save_edits_inner(edits, "Redacted PDF saved", cx)
+        self.save_edits_inner(edits, Some(check), "Redacted PDF saved", cx)
     }
 
     fn save_edits_inner(
         &mut self,
         redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         success_status: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Task<Result<(), String>> {
@@ -4078,6 +4139,7 @@ impl PdfView {
                 path: path.clone(),
                 expected: Some(expected),
                 redactions,
+                check: check.clone(),
                 reply: tx,
             })
             .is_ok();
@@ -4100,7 +4162,11 @@ impl PdfView {
                         } else {
                             this.session.commit_saved();
                         }
-                        this.edit_status = Some(success_status.into());
+                        let status = success_status.to_owned();
+                        this.edit_status = Some(match &check {
+                            Some(check) => check.status(status),
+                            None => status,
+                        });
                         cx.notify();
                         Ok(())
                     }
@@ -4158,7 +4224,7 @@ impl PdfView {
             self.begin_redaction_confirmation(cx);
             return;
         }
-        self.save_copy_inner("copy", Vec::new(), "Saving copy…", window, cx);
+        self.save_copy_inner("copy", Vec::new(), None, "Saving copy…", window, cx);
     }
 
     /// Save Redacted Copy (#445): serialize the current document into a
@@ -4167,15 +4233,24 @@ impl PdfView {
     /// scrubbing the copy performs is never a surprise; the original
     /// file and the session's dirty state stay untouched.
     fn save_redacted_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let check = self.redaction_check();
         self.redaction_confirm = None;
         let edits = self.pending_redactions();
-        self.save_copy_inner("redacted", edits, "Saving redacted copy…", window, cx);
+        self.save_copy_inner(
+            "redacted",
+            edits,
+            Some(check),
+            "Saving redacted copy…",
+            window,
+            cx,
+        );
     }
 
     fn save_copy_inner(
         &mut self,
         suffix: &'static str,
         redactions: Vec<PageRedaction>,
+        check: Option<search_redact::RedactionCheck>,
         busy_status: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4206,6 +4281,7 @@ impl PdfView {
                 source: source.clone(),
                 suffix,
                 redactions,
+                check: check.clone(),
                 reply: tx,
             })
             .is_ok();
@@ -4224,7 +4300,10 @@ impl PdfView {
                     return;
                 }
                 this.edit_status = Some(match result {
-                    Ok(path) => format!("Saved copy · {}", name(&path)),
+                    Ok(path) => match &check {
+                        Some(check) => check.status(format!("Saved copy · {}", name(&path))),
+                        None => format!("Saved copy · {}", name(&path)),
+                    },
                     Err(reason) => format!("Copy failed · {reason}"),
                 });
                 cx.notify();
@@ -4612,6 +4691,11 @@ impl PdfView {
         {
             return self.close_organize(window, cx);
         }
+        if self.search_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_search_redact(window, cx);
+        }
         match cmd {
             PdfCommand::SplitPdf => self.open_split(window, cx),
             PdfCommand::MergePdfs => self.open_merge(Vec::new(), window, cx),
@@ -4778,6 +4862,7 @@ impl PdfView {
             // the confirmation gates every destruction, and the confirmed
             // save makes it permanent — never a removable overlay.
             PdfCommand::RedactRegion => self.toggle_redact_tool(window, cx),
+            PdfCommand::SearchAndRedact => self.open_search_redact(window, cx),
             PdfCommand::RedactSelection => self.redact_selection(window, cx),
             PdfCommand::ApplyRedactions => self.begin_redaction_confirmation(cx),
             PdfCommand::SaveRedactedCopy => {
@@ -4787,6 +4872,7 @@ impl PdfView {
                     self.save_copy_inner(
                         "redacted",
                         Vec::new(),
+                        None,
                         "Saving redacted copy…",
                         window,
                         cx,
@@ -5677,6 +5763,8 @@ impl PdfView {
         self.permission_dialog = None;
         self.stamp_panel = None;
         self.organize = None;
+        self.search_panel = None;
+        self.redaction_queue = Default::default();
         self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
@@ -8409,6 +8497,7 @@ impl Render for PdfView {
                             | PdfCommand::DrawLoupe
                             | PdfCommand::CaptureSignature
                             | PdfCommand::RedactRegion
+                            | PdfCommand::SearchAndRedact
                             | PdfCommand::ApplyRedactions
                             | PdfCommand::SaveRedactedCopy
                     ))
@@ -8558,6 +8647,9 @@ impl Render for PdfView {
             })
             .when_some(self.organize.as_ref(), |el, panel| {
                 el.child(self.render_organize_panel(panel, cx))
+            })
+            .when_some(self.search_panel.as_ref(), |el, panel| {
+                el.child(self.search_redact_panel(panel, cx))
             })
             .when(self.redaction_confirm.is_some(), |el| {
                 el.child(self.redaction_confirm_panel(cx))
@@ -10461,6 +10553,7 @@ mod tests {
                 path: source.clone(),
                 expected: Some(stamp),
                 redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -10518,6 +10611,7 @@ mod tests {
                         path: source.clone(),
                         expected: Some(stamp),
                         redactions: Vec::new(),
+                        check: None,
                         reply: tx,
                     })
                     .unwrap();
@@ -10532,6 +10626,7 @@ mod tests {
                         source: source.clone(),
                         suffix: "copy",
                         redactions: Vec::new(),
+                        check: None,
                         reply: tx,
                     })
                     .unwrap();
@@ -11088,6 +11183,7 @@ mod tests {
                 path: source.clone(),
                 expected: Some(stamp),
                 redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -11712,6 +11808,7 @@ mod tests {
                 path: path.to_path_buf(),
                 expected,
                 redactions,
+                check: None,
                 reply: tx,
             };
             send(worker, req, rx)
@@ -11735,6 +11832,7 @@ mod tests {
             source: source.clone(),
             suffix: "redacted",
             redactions: edits(),
+            check: None,
             reply: tx,
         };
         let copy = send(&worker, req, rx).expect("redacted copy");
@@ -12064,6 +12162,7 @@ mod tests {
                 path: saved_path.clone(),
                 expected: None,
                 redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -12109,6 +12208,7 @@ mod tests {
                 path: source.clone(),
                 expected: Some(stamp),
                 redactions: Vec::new(),
+                check: None,
                 reply: ctx,
             })
             .unwrap();
@@ -12126,6 +12226,7 @@ mod tests {
                 path: source.clone(),
                 expected: Some(first.stamp),
                 redactions: Vec::new(),
+                check: None,
                 reply: stx,
             })
             .unwrap();
@@ -12224,6 +12325,7 @@ mod tests {
                 source: source.clone(),
                 suffix: "copy",
                 redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -12920,6 +13022,7 @@ mod tests {
                 source: ai_path.clone(),
                 suffix: "copy",
                 redactions: Vec::new(),
+                check: None,
                 reply: tx,
             })
             .unwrap();
@@ -13227,6 +13330,7 @@ mod tests {
                     path: source.clone(),
                     expected: Some(stamp),
                     redactions: Vec::new(),
+                    check: None,
                     reply: tx,
                 })
                 .unwrap();

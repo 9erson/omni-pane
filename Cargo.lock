@@ -5799,6 +5799,7 @@ dependencies = [
  "oxipng",
  "plist",
  "pulldown-cmark",
+ "regex",
  "resvg",
  "roxmltree 0.21.3",
  "rusqlite",

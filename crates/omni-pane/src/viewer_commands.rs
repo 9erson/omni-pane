@@ -693,6 +693,8 @@ pub(crate) enum PdfCommand {
     /// Mark the selected text for permanent redaction (#445), one region
     /// per selected line.
     RedactSelection,
+    /// #594: find patterns on every page and mark the reviewed hits.
+    SearchAndRedact,
     /// Open the explicit redaction confirmation (#445), naming the
     /// pending regions and pages and what a confirmed save destroys.
     /// Nothing is scrubbed until one of its save buttons runs.

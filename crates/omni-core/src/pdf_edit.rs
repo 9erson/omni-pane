@@ -376,6 +376,10 @@ pub enum PdfEditOp {
     /// Refused after nothing has been marked; before the confirmed save a
     /// removed mark leaves nothing behind in the file.
     DeleteRedaction { page: usize, index: usize },
+    /// Marks on several pages as one step: a reviewed search (#594).
+    AddRedactions {
+        pages: Vec<(usize, Vec<RedactionMark>)>,
+    },
     /// Set one AcroForm field's value (#446), addressed by the widget's
     /// stable `key`. The value's content travels with the op; the worker
     /// writes it into the live document through the staged pipeline, and
@@ -635,6 +639,32 @@ impl PdfEditSession {
 
     /// Validate and apply `op`, recording an undo entry. Returns the
     /// outcome; a no-op leaves history and the dirty flag untouched.
+    /// Append `marks` to one page; `false` when all were already there.
+    fn add_redaction_marks(
+        &mut self,
+        page: usize,
+        marks: &[RedactionMark],
+    ) -> Result<bool, String> {
+        self.markup_page_bounds(page)?;
+        let mut next = self.state.pages[page].redactions.clone();
+        for mark in marks {
+            // The mark must survive a validation round trip: a hand-built
+            // one off the page or below the minimum extent refuses here.
+            if RedactionMark::new(mark.rect) != Some(*mark) {
+                return Err("The redaction region is too small or off the page".to_owned());
+            }
+            if !next.contains(mark) {
+                next.push(*mark);
+            }
+        }
+        if next.len() > crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
+            return Err("This page has too many redaction marks".to_owned());
+        }
+        let changed = next.len() != self.state.pages[page].redactions.len();
+        self.state.pages[page].redactions = next;
+        Ok(changed)
+    }
+
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
         let snapshot = self.state.clone();
         let outcome = match op {
@@ -996,32 +1026,31 @@ impl PdfEditSession {
             // shapes and signatures: session-owned, undoable pre-save, one
             // markup epoch bump per change.
             PdfEditOp::AddRedaction { page, marks } => {
-                self.markup_page_bounds(*page)?;
-                let mut next = self.state.pages[*page].redactions.clone();
-                for mark in marks {
-                    // The mark must survive a validation round trip: a
-                    // hand-built one off the page or below the minimum
-                    // extent refuses here.
-                    if RedactionMark::new(mark.rect) != Some(*mark) {
-                        return Err("The redaction region is too small or off the page".to_owned());
-                    }
-                    if !next.contains(mark) {
-                        next.push(*mark);
-                    }
+                let changed = self.add_redaction_marks(*page, marks)?;
+                if changed {
+                    self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 }
-                if next.len() > crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
-                    return Err("This page has too many redaction marks".to_owned());
-                }
-                if next.len() == self.state.pages[*page].redactions.len() {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
-                }
-                self.state.pages[*page].redactions = next;
-                self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 PdfEditOutcome {
-                    changed: true,
+                    changed,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::AddRedactions { pages } => {
+                let mut changed = false;
+                for (page, marks) in pages {
+                    match self.add_redaction_marks(*page, marks) {
+                        Ok(added) => changed |= added,
+                        Err(reason) => {
+                            self.state = snapshot;
+                            return Err(reason);
+                        }
+                    }
+                }
+                if changed {
+                    self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
+                }
+                PdfEditOutcome {
+                    changed,
                     affected_at: None,
                 }
             }
@@ -2271,17 +2300,33 @@ fn redaction_add_delete_undo_and_validation() {
 }
 
 #[test]
+fn marks_on_several_pages_undo_as_one_step() {
+    let mut s = PdfEditSession::original(3);
+    let mark = redaction_mark((0.1, 0.1, 0.4, 0.2));
+    let many = |pages: &[usize]| PdfEditOp::AddRedactions {
+        pages: pages.iter().map(|&p| (p, vec![mark])).collect(),
+    };
+    assert!(s.apply(&many(&[0, 9])).is_err());
+    assert!(!s.is_dirty(), "a refused batch marks nothing");
+    assert!(s.apply(&many(&[0, 2])).unwrap().changed);
+    assert_eq!(s.pages()[2].redactions, [mark]);
+    assert!(!s.apply(&many(&[2])).unwrap().changed);
+    assert!(s.undo());
+    assert!(!s.is_dirty() && s.pages()[0].redactions.is_empty());
+}
+
+#[test]
 fn redactions_are_capped_per_page_like_the_other_markup() {
     let mut s = PdfEditSession::original(1);
     for i in 0..crate::pdf_redact::MAX_REDACTIONS_PER_PAGE {
         // Stack tiny non-overlapping marks down the page.
-        let y = (i as f64 * 0.006).min(0.99);
+        let (x, y) = ((i / 160) as f64 * 0.1, (i % 160) as f64 * 0.006);
         s.apply(&PdfEditOp::AddRedaction {
             page: 0,
             marks: vec![redaction_mark((
-                0.1,
+                x,
                 y,
-                0.3,
+                0.05,
                 crate::pdf_redact::MIN_REDACTION_EXTENT,
             ))],
         })

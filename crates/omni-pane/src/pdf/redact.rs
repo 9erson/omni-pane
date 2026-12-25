@@ -278,6 +278,8 @@ const REDACTION_WARNING: &str = "Text and drawings touching or nearly touching a
 pub(super) struct RedactionConfirm {
     pub(super) regions: usize,
     pub(super) pages: usize,
+    /// Also strip document IDs and hidden data (#594).
+    pub(super) strip: bool,
 }
 
 impl PdfView {
@@ -385,11 +387,20 @@ impl PdfView {
             .then_some("Apply or remove the pending redactions first")
     }
 
+    /// What the confirmed save must verify (#594).
+    pub(super) fn redaction_check(&self) -> search_redact::RedactionCheck {
+        let strip = self.redaction_confirm.as_ref().is_none_or(|c| c.strip);
+        self.redaction_queue
+            .check(&self.pending_redactions(), strip)
+    }
+
     /// Settle the viewer after a confirmed in-place redacted save: the
     /// worker dropped its history and reopened the scrubbed bytes, so the
     /// session restarts too. Nothing can undo back to the removed content.
     pub(super) fn reset_after_redacted_save(&mut self, cx: &mut Context<Self>) {
         self.session = omni_core::pdf_edit::PdfEditSession::original(self.page_sizes.len());
+        self.search_panel = None;
+        self.redaction_queue = Default::default();
         self.draw_draft = None;
         self.selected_shape = None;
         self.shape_drag = None;
@@ -547,7 +558,11 @@ impl PdfView {
             cx.notify();
             return;
         }
-        self.redaction_confirm = Some(RedactionConfirm { regions, pages });
+        self.redaction_confirm = Some(RedactionConfirm {
+            regions,
+            pages,
+            strip: true,
+        });
         cx.notify();
     }
 
@@ -610,6 +625,17 @@ impl PdfView {
                     )
                     .child(summary)
                     .child(div().text_color(cx.theme().muted_foreground).child(warning))
+                    .child(
+                        gpui_component::checkbox::Checkbox::new("pdf-redaction-strip")
+                            .label("Also remove document IDs and other hidden data")
+                            .checked(confirm.strip)
+                            .on_click(cx.listener(|this, strip: &bool, _, cx| {
+                                if let Some(confirm) = &mut this.redaction_confirm {
+                                    confirm.strip = *strip;
+                                    cx.notify();
+                                }
+                            })),
+                    )
                     .child(
                         div()
                             .flex()

@@ -48,6 +48,10 @@ What the confirmed save does:
 
 The save is refused, and nothing is written, if a mark covers a form field; grouped content (a form XObject) holding an image; an inline image; a stencil or separately masked image; a soft mask that is not plain 8-bit gray; or an image also drawn somewhere unmarked.
 
+**Search & Redact…** looks through every page for email addresses, phone numbers, US Social Security numbers, credit card numbers (Luhn-checked), IPv4 addresses, and your own text or regular expression, ignoring case. Untick any match you want to keep, then **Mark for Redaction**: the rest become ordinary pending marks, undone in one step, and nothing is destroyed until you confirm. Pages without searchable text are counted and skipped, so scans and pictures of text are never searched.
+
+Before a redacted file is written, and again after, Omni Pane looks for every marked string in the text layer, page content, decompressed data streams, document strings, metadata and raw bytes. If one survives, nothing is written and the message says where. If it survives only because you also left a match of it unticked or deleted its mark, the file is saved and the message lists what remains. Redaction always drops document properties, XMP and earlier revisions; the ticked-by-default option in the confirmation also removes document IDs and other hidden data.
+
 Not scrubbed: attached files, named destinations, page labels, form field values away from the marks, images used only inside pattern fills or Type 3 fonts, and the same words anywhere outside the marked regions. While marks are pending, export, permissions and flattened copy are unavailable, and marked pages cannot be cropped.
 
 ## Crop PDF
