@@ -103,6 +103,7 @@ pub mod pdf_markup_record;
 pub mod pdf_merge;
 pub mod pdf_metadata;
 pub mod pdf_normalize;
+pub mod pdf_ocr;
 pub mod pdf_permissions;
 pub mod pdf_reading;
 pub mod pdf_redact;

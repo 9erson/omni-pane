@@ -129,9 +129,9 @@ impl Export {
                     reply,
                 })
                 .map_err(|_| "PDF worker unavailable")?;
-            let (png, upright) = rx.await.map_err(|_| "PDF worker unavailable")??;
+            let png = rx.await.map_err(|_| "PDF worker unavailable")??;
             self.check()?;
-            scans.push(ocr::recognize(index, &png, upright)?);
+            scans.push(ocr::recognize(index, &png)?);
         }
         self.check()?;
         if scans.iter().all(|scan| scan.text().is_empty()) {
@@ -230,9 +230,6 @@ impl Export {
             copy.pages_mut()
                 .copy_page_from_document(doc, page as u16, index as u16)
                 .map_err(|_| format!("Cannot copy page {}", page + 1))?;
-            if self.format == Format::Searchable {
-                self.review()?[index].add_layer(&mut copy, index as u16)?;
-            }
             if self.format == Format::Rotate {
                 use PdfPageRenderRotation::*;
                 let mut page = copy
@@ -282,9 +279,23 @@ impl Export {
             Format::Searchable => "-searchable.pdf",
             _ => "-pages.pdf",
         };
-        let path = self.write(suffix, |file| {
-            copy.save_to_writer(file)
-                .map_err(|_| "Cannot write PDF".to_string())
+        let layered = if self.format == Format::Searchable {
+            let spans: Vec<_> = self
+                .review()?
+                .iter()
+                .enumerate()
+                .map(|(index, scan)| (index, scan.spans()))
+                .collect();
+            let bytes = copy.save_to_bytes().map_err(|_| "Cannot write PDF")?;
+            Some(omni_core::pdf_ocr::add_text_layer(&bytes, &spans)?)
+        } else {
+            None
+        };
+        let path = self.write(suffix, |file| match &layered {
+            Some(bytes) => file.write_all(bytes).map_err(|e| e.to_string()),
+            None => copy
+                .save_to_writer(file)
+                .map_err(|_| "Cannot write PDF".to_string()),
         })?;
         Ok(format!("Saved {} · {count} pages", name(&path)))
     }

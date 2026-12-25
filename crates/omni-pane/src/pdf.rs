@@ -16,6 +16,8 @@ mod metadata;
 #[cfg(test)]
 mod metadata_window_tests;
 mod ocr;
+#[cfg(test)]
+mod ocr_layer_tests;
 mod organize;
 mod permissions;
 mod print_source;
@@ -412,7 +414,7 @@ enum WorkerReq {
     PrepareScan {
         doc_id: u64,
         index: u32,
-        reply: oneshot::Sender<Result<(Vec<u8>, bool), String>>,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
     },
     ExportPages {
         doc_id: u64,
@@ -5468,10 +5470,6 @@ impl PdfView {
                 ("pdf-ocr-text", "Save TXT", Format::OcrText),
                 ("pdf-ocr-pdf", "Searchable PDF", Format::Searchable),
             ] {
-                if format == Format::Searchable && !scans.iter().all(ocr::Scan::searchable) {
-                    panel = panel.child("Searchable PDF needs upright pages with ASCII text.");
-                    continue;
-                }
                 controls = controls.child(Button::new(id).small().label(label).on_click(
                     cx.listener(move |this, _, w, cx| {
                         if let Some(scans) = &this.scans {

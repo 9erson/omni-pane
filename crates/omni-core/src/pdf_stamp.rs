@@ -2,13 +2,13 @@
 //! [`Rewrite`] drives Apply to Document, Export Copy and the live preview, so
 //! the three can never disagree.
 
-mod font;
+pub(crate) mod font;
 mod geometry;
 mod headers;
 mod image;
 mod labels;
 mod watermark;
-mod write;
+pub(crate) mod write;
 
 #[cfg(test)]
 mod tests;

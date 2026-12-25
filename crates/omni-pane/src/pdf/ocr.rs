@@ -1,6 +1,7 @@
 //! Scan-only OCR. Recognition stays on device and the exact reviewed lines
 //! drive both exports. Input images stay in memory.
 use super::*;
+use omni_core::pdf_ocr::Span;
 
 pub(super) struct Line {
     text: String,
@@ -14,7 +15,6 @@ pub(super) struct Line {
 pub(super) struct Scan {
     pub page: u32,
     lines: Vec<Line>,
-    upright: bool,
 }
 
 impl Scan {
@@ -35,57 +35,22 @@ impl Scan {
             .join("\n")
     }
 
-    pub fn searchable(&self) -> bool {
-        // The built-in Helvetica font cannot safely round-trip arbitrary Unicode.
-        self.upright && self.lines.iter().all(|line| line.text.is_ascii())
-    }
-
-    pub fn add_layer(&self, copy: &mut PdfDocument<'_>, index: u16) -> Result<(), String> {
-        if !self.searchable() {
-            return Err("Use TXT for rotated pages or non-ASCII text".into());
-        }
-        let font = copy.fonts_mut().helvetica();
-        let mut page = copy
-            .pages()
-            .get(index)
-            .map_err(|_| "Cannot open copied page")?;
-        page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-        let (width, height) = (page.width().value, page.height().value);
-        for line in &self.lines {
-            let mut object = page
-                .objects_mut()
-                .create_text_object(
-                    PdfPoints::new(0.),
-                    PdfPoints::new(0.),
-                    &line.text,
-                    font,
-                    PdfPoints::new((line.height * height).max(1.)),
-                )
-                .map_err(|_| "Cannot add OCR text")?;
-            let advance = object.width().map_err(|_| "Cannot measure OCR line")?.value;
-            if advance > 0. && line.width > 0. {
-                object
-                    .scale(line.width * width / advance, 1.)
-                    .map_err(|_| "Cannot fit OCR line")?;
-            }
-            object
-                .translate(
-                    PdfPoints::new(line.x * width),
-                    PdfPoints::new(line.y * height),
-                )
-                .map_err(|_| "Cannot position OCR line")?;
-            object
-                .as_text_object_mut()
-                .ok_or("Cannot access OCR text")?
-                .set_render_mode(PdfPageTextRenderMode::Invisible)
-                .map_err(|_| "Cannot hide OCR layer")?;
-        }
-        page.regenerate_content()
-            .map_err(|_| "Cannot save OCR layer".into())
+    /// The reviewed lines for the Searchable PDF text layer.
+    pub fn spans(&self) -> Vec<Span> {
+        self.lines
+            .iter()
+            .map(|line| Span {
+                text: line.text.clone(),
+                x: line.x.into(),
+                y: line.y.into(),
+                width: line.width.into(),
+                height: line.height.into(),
+            })
+            .collect()
     }
 }
 
-pub(super) fn prepare(doc: &PdfDocument<'_>, index: u32) -> Result<(Vec<u8>, bool), String> {
+pub(super) fn prepare(doc: &PdfDocument<'_>, index: u32) -> Result<Vec<u8>, String> {
     if !export::unprotected(doc) || index >= u32::from(doc.pages().len()) {
         return Err("Cannot recognize a missing or protected page".into());
     }
@@ -99,7 +64,6 @@ pub(super) fn prepare(doc: &PdfDocument<'_>, index: u32) -> Result<(Vec<u8>, boo
             index + 1
         ));
     }
-    let upright = matches!(page.rotation(), Ok(PdfPageRenderRotation::None));
     let (w, h) = target_raster_dimensions(
         page.width().value as f64,
         page.height().value as f64,
@@ -121,14 +85,13 @@ pub(super) fn prepare(doc: &PdfDocument<'_>, index: u32) -> Result<(Vec<u8>, boo
             image::ExtendedColorType::Rgba8,
         )
         .map_err(|_| "Cannot prepare scan")?;
-    Ok((png, upright))
+    Ok(png)
 }
 
-pub(super) fn recognize(index: u32, png: &[u8], upright: bool) -> Result<Scan, String> {
+pub(super) fn recognize(index: u32, png: &[u8]) -> Result<Scan, String> {
     Ok(Scan {
         page: index,
         lines: vision(png)?,
-        upright,
     })
 }
 
@@ -209,7 +172,7 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn reviewed_text_survives_unicode_and_rotation_when_pdf_is_unavailable() {
+    fn the_summary_and_text_cover_every_reviewed_line() {
         let line = |text: &str, confidence| Line {
             text: text.into(),
             confidence,
@@ -218,18 +181,11 @@ mod tests {
             width: 0.5,
             height: 0.05,
         };
-        let mut scan = Scan {
+        let scan = Scan {
             page: 0,
-            lines: vec![line("one", 0.75), line("two", 0.95)],
-            upright: true,
+            lines: vec![line("one", 0.75), line("café", 0.95)],
         };
-        assert!(scan.searchable());
         assert_eq!(scan.summary(), "English · 85% mean confidence");
-        scan.upright = false;
-        assert!(!scan.searchable());
-        scan.upright = true;
-        scan.lines.push(line("café", 1.));
-        assert!(!scan.searchable());
-        assert_eq!(scan.text(), "one\ntwo\ncafé");
+        assert_eq!(scan.text(), "one\ncafé");
     }
 }

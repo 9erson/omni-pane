@@ -86,6 +86,27 @@ impl Run {
         (self.ascent - self.descent) * size / 1000.
     }
 
+    /// Operators drawing the run as one `TJ`, its box's bottom-left at the
+    /// origin, so extraction reads it as one line at any page rotation.
+    pub(crate) fn draw_joined(&self, fonts: &Fonts, size: f64) -> String {
+        let widths = &fonts.0[self.face].widths;
+        let mut ops = format!(
+            "BT /{} {size:.3} Tf\n0 {:.3} Td [",
+            fonts.name(self.face),
+            -self.descent * size / 1000.
+        );
+        let mut pen = 0.;
+        for &(glyph, dx, _) in &self.glyphs {
+            if (pen - dx).abs() >= 0.5 {
+                ops.push_str(&format!("{:.0}", pen - dx));
+            }
+            ops.push_str(&format!("<{glyph:04X}>"));
+            pen = dx + widths.get(&glyph).copied().unwrap_or(0) as f64;
+        }
+        ops.push_str("] TJ\nET\n");
+        ops
+    }
+
     /// Operators drawing the run with its box's bottom-left at `(x, y)`.
     pub fn draw(&self, fonts: &Fonts, x: f64, y: f64, size: f64) -> String {
         let baseline = y - self.descent * size / 1000.;
