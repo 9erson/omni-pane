@@ -49,11 +49,28 @@ pub(super) fn key_algorithm(der: &[u8]) -> Result<KeyAlgorithm, String> {
         .as_ref()
         .and_then(|p| p.decode_as::<Oid>().ok());
     match (spki.algorithm.oid, curve) {
-        (RSA, _) => Ok(KeyAlgorithm::RsaSha256),
+        (RSA, _) if rsa_bits(spki.subject_public_key.raw_bytes()) >= 2048 => {
+            Ok(KeyAlgorithm::RsaSha256)
+        }
         (EC, Some(P256)) => Ok(KeyAlgorithm::EcdsaP256Sha256),
         (EC, Some(P384)) => Ok(KeyAlgorithm::EcdsaP384Sha384),
-        _ => Err("This certificate's key type isn't supported (RSA, P-256 or P-384)".into()),
+        _ => {
+            Err("This certificate's key can't sign (RSA 2048 bits or more, P-256 or P-384)".into())
+        }
     }
+}
+
+/// The modulus length of a DER `RSAPublicKey`, or 0 if unreadable. A
+/// Keychain will sign with keys too short to be worth anything.
+fn rsa_bits(key: &[u8]) -> usize {
+    let Some(modulus) = values(key).ok().and_then(|v| v.into_iter().next()) else {
+        return 0;
+    };
+    let bytes = modulus.value();
+    let bytes = &bytes[bytes.iter().take_while(|&&b| b == 0).count()..];
+    bytes
+        .first()
+        .map_or(0, |b| bytes.len() * 8 - b.leading_zeros() as usize)
 }
 
 pub(super) fn common_name(der: &[u8]) -> Option<String> {

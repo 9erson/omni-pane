@@ -392,6 +392,29 @@ fn an_openssl_made_rsa_identity_signs() {
     openssl_agrees(&signed);
 }
 
+/// Keychain identities are judged by certificate alone, so the RSA length
+/// floor has to hold there and not only where `ring` loads a key file.
+#[test]
+fn an_rsa_certificate_under_2048_bits_is_not_offered_for_signing() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bits, usable) in [("1024", false), ("2047", false), ("2048", true)] {
+        let made = Command::new("/usr/bin/openssl")
+            .current_dir(dir.path())
+            .args([
+                "req", "-x509", "-nodes", "-keyout", "key", "-outform", "DER",
+            ])
+            .args(["-out", "cert", "-days", "30", "-subj", "/CN=Short Key"])
+            .args(["-newkey", &format!("rsa:{bits}")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            return;
+        }
+        let der = std::fs::read(dir.path().join("cert")).unwrap();
+        assert_eq!(key_algorithm(&der).is_ok(), usable, "{bits}");
+    }
+}
+
 #[test]
 fn a_page_altered_before_a_later_signature_is_not_called_signing() {
     let once = sign(&fixture(0), &identity("First"), &options(), None).unwrap();

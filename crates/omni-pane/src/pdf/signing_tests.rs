@@ -177,3 +177,71 @@ fn the_timestamp_request_is_posted_to_the_given_address() {
     // Nothing is listening any more.
     assert!(post_timestamp(&url, b"x").is_err());
 }
+
+/// Real Keychain identities, only inside the throwaway `HOME` that
+/// `scripts/test-keychain-signing.sh` builds: its own search list holds one
+/// temporary keychain, so the login keychain is never searched.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+#[ignore = "run through scripts/test-keychain-signing.sh"]
+fn keychain_identities_sign_the_open_pdf(cx: &mut TestAppContext) {
+    let sandbox = PathBuf::from(std::env::var_os("OMNI_KEYCHAIN_SANDBOX").expect("sandbox"));
+    assert_eq!(
+        std::env::var_os("HOME").map(PathBuf::from),
+        Some(sandbox.join("home")),
+        "refusing to search a real Keychain"
+    );
+    // A permission prompt becomes an error rather than a hang.
+    let _quiet = security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+        .expect("disable Keychain prompts");
+
+    let mut labels: Vec<String> = keychain::list()
+        .unwrap()
+        .into_iter()
+        .map(|identity| identity.label)
+        .filter(|label| label.starts_with("Omni KC "))
+        .collect();
+    labels.sort();
+    // The 1024-bit identity is in the Keychain too, and is not offered.
+    let expected = ["Omni KC P256", "Omni KC P384", "Omni KC RSA"];
+    assert_eq!(labels, expected);
+
+    let original = build_form_test_pdf();
+    let mut h = Harness::open(cx, "sign-keychain", &original).expect("pdfium");
+    let mut previous = original;
+    for (n, label) in expected.iter().enumerate() {
+        h.settle(|view| view.probed && view.doc.is_some() && !view.page_mutation);
+        open_panel(&mut h);
+        h.update(|view, _, cx| view.list_keychain_identities(cx));
+        h.settle(|view| view.sign_panel.as_ref().unwrap().identities.is_some());
+        h.update(|view, window, cx| {
+            let panel = view.sign_panel.as_mut().unwrap();
+            let identities = panel.identities.as_ref().unwrap();
+            panel.chosen = identities.iter().position(|i| i.label == *label);
+            assert!(panel.chosen.is_some());
+            view.sign_pdf(false, window, cx);
+        });
+        h.settle(|view| !view.saving_pdf);
+        let error = h.read(|view| view.sign_panel.as_ref().and_then(|p| p.error.clone()));
+        assert_eq!(error, None, "{label}");
+        let signed = fs::read(&h.path).unwrap();
+        assert!(signed.starts_with(&previous), "{label}");
+        fs::write(sandbox.join(format!("signed-{}.pdf", n + 1)), &signed).unwrap();
+        let states: Vec<Integrity> = verify(&signed, SystemTime::now())
+            .into_iter()
+            .map(|r| r.integrity)
+            .collect();
+        let mut wanted = vec![Integrity::SignedAgainSince; n];
+        wanted.push(Integrity::Intact);
+        assert_eq!(states, wanted, "{label}");
+        previous = signed;
+    }
+
+    let at = previous.windows(8).position(|w| w == b"FullName").unwrap();
+    previous[at] = b'G';
+    assert!(
+        verify(&previous, SystemTime::now())
+            .iter()
+            .all(|r| r.integrity == Integrity::Tampered)
+    );
+}

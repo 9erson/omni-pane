@@ -99,7 +99,7 @@ The Inspector's **Signatures** section lists each signature in a signed PDF: sig
 
 **Sign PDF with Certificate…** takes a `.p12`/`.pfx` file and its passphrase, or a Keychain signing identity (RSA 2048 bits or more, P-256 or P-384). Reason and location are optional. Enter a page number for a visible box in one of four corners, or leave it blank for an invisible signature. **Sign and Save** or **Sign a Copy** (`name-signed.pdf`) appends a new revision, so earlier signatures stay intact. Save or revert edits and remove password protection first. Editing and saving a signed PDF afterwards rewrites it and breaks its signatures.
 
-Signing is offline. Only if you type a timestamp authority address is a hash of the signature sent there (RFC 3161) for that one signature; the address is not remembered. Passphrases are never stored or logged. Keychain signing includes only the signing certificate, not its chain.
+Signing is offline. Only if you type a timestamp authority address is a hash of the signature sent there (RFC 3161) for that one signature; the address is not remembered. Passphrases are never stored or logged. Keychain signing includes only the signing certificate, not its chain. `scripts/test-keychain-signing.sh` signs with throwaway identities in a temporary keychain under its own `HOME`, so your Keychain is not searched; it does not cover the macOS permission prompt.
 
 ## Flatten a copy
 
