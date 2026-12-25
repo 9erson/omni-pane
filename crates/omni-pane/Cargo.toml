@@ -94,5 +94,7 @@ lopdf = { version = "0.48", default-features = false }
 flate2 = "1"
 # Windowed dispatch tests for editor key handling (tab indent/outdent).
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+# Parses exported Markdown back (#593); the version omni-core uses.
+pulldown-cmark = { version = "0.13", default-features = false }
 # #416: in-test encrypted-header 7z fixtures for the password-card auto-offer.
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "compress"] }

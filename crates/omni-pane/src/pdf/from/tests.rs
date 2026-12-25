@@ -88,6 +88,93 @@ fn export(
 }
 
 #[test]
+fn markdown_keeps_headings_lists_links_and_tables_and_refuses_scans() {
+    if !engine() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("report.pdf");
+    fs::write(&source, report()).unwrap();
+    let (files, error) = export(&source, PdfExportKind::Markdown, OptionValues::new());
+    assert_eq!(files, [dir.path().join("report.md")], "{error:?}");
+    let text = fs::read_to_string(&files[0]).unwrap();
+    for expected in [
+        "# Quarterly Report",
+        "Revenue grew in every region this quarter.",
+        "- North",
+        "- South",
+        "[our site](<https://example.com/>)",
+        "| Part | Count |",
+        "| 007 | 12 |",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let events: Vec<_> = Parser::new_ext(&text, Options::ENABLE_TABLES).collect();
+    let has = |want: fn(&Tag<'_>) -> bool| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Start(tag) if want(tag)))
+    };
+    assert!(has(|t| matches!(t, Tag::Heading { .. })));
+    assert!(has(|t| matches!(t, Tag::List(None))));
+    assert!(has(|t| matches!(t, Tag::Link { .. })));
+    assert!(has(|t| matches!(t, Tag::Table(_))));
+
+    let scan = dir.path().join("scan.pdf");
+    fs::write(&scan, fixture(&["0 0 612 792 re f"], Vec::new())).unwrap();
+    let (files, error) = export(&scan, PdfExportKind::Markdown, OptionValues::new());
+    assert!(files.is_empty());
+    assert_eq!(error.as_deref(), Some(omni_core::pdf_layout::NO_TEXT));
+}
+
+/// A heading, a paragraph, a list, a link and a ruled two-column table.
+pub(crate) fn report() -> Vec<u8> {
+    let text = |font: &str, size: u32, x: u32, y: u32, text: &str| {
+        format!("BT /{font} {size} Tf {x} {y} Td ({text}) Tj ET\n")
+    };
+    let mut page = [
+        text("F1", 24, 72, 720, "Quarterly Report"),
+        text(
+            "F1",
+            11,
+            72,
+            690,
+            "Revenue grew in every region this quarter.",
+        ),
+        text("F1", 11, 72, 660, "- North"),
+        text("F1", 11, 72, 645, "- South"),
+        text("F1", 11, 72, 615, "our site"),
+        text("F1", 11, 80, 565, "Part"),
+        text("F1", 11, 200, 565, "Count"),
+        text("F1", 11, 80, 545, "007"),
+        text("F1", 11, 200, 545, "12"),
+    ]
+    .concat();
+    for y in [580, 560, 540] {
+        page.push_str(&format!("72 {y} m 320 {y} l S\n"));
+    }
+    for x in [72, 190, 320] {
+        page.push_str(&format!("{x} 580 m {x} 540 l S\n"));
+    }
+    let mut doc = Document::load_mem(&fixture(&[&page], Vec::new())).unwrap();
+    let link = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Link",
+        "Rect" => vec![70.into(), 612.into(), 130.into(), 627.into()],
+        "A" => dictionary! {
+            "S" => "URI", "URI" => Object::string_literal("https://example.com/"),
+        },
+    });
+    let first = *doc.get_pages().values().next().unwrap();
+    doc.get_dictionary_mut(first)
+        .unwrap()
+        .set("Annots", vec![link.into()]);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
 fn raster_and_embedded_images_round_trip_through_pdfium() {
     if !engine() {
         return;

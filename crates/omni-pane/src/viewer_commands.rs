@@ -565,6 +565,8 @@ pub(crate) enum PdfCommand {
     ExportWebp,
     ExportTiff,
     ExtractEmbeddedImages,
+    /// The document body as Markdown (#593), not its annotation notes.
+    ExportMarkdown,
     ExportText,
     ExportNotes,
     RecognizeText,

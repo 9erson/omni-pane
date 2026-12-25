@@ -8,6 +8,7 @@ use crate::pdf_raster::RasterFormat;
 pub enum PdfExportKind {
     Raster(RasterFormat),
     Images,
+    Markdown,
 }
 
 const PDF: &[FormatId] = &[FormatId::Pdf];
@@ -180,11 +181,23 @@ pub(super) fn add(routes: &mut Vec<ConversionRoute>) {
         ]),
         "Embedded images at their own resolution, in an -images folder",
     );
+    push(
+        "pdf.markdown",
+        OperationKind::Convert,
+        FormatId::Markdown,
+        PdfExportKind::Markdown,
+        OptionSchema::new(vec![pages()]),
+        "Headings, lists, links and tables as Markdown",
+    );
 }
 
 pub(super) fn note(kind: PdfExportKind) -> (&'static str, &'static str) {
     match kind {
         PdfExportKind::Raster(_) => ("No searchable text", "Each page becomes a picture."),
+        PdfExportKind::Markdown => (
+            "Reflowed text",
+            "Structure is inferred from the layout; images and page design are left out.",
+        ),
         PdfExportKind::Images => (
             "Images only",
             "Vector drawings and text are not images; JPEGs are copied as stored.",

@@ -332,6 +332,7 @@ fn pdf_rows_appear_once_the_document_loads_and_leave_the_inspector(cx: &mut Test
             "Export Page Range as WebP…",
             "Export Pages as Multi-Page TIFF…",
             "Extract Embedded Images…",
+            "Export PDF as Markdown…",
             "Export PDF Text as TXT…",
             "Export PDF Annotations as Markdown…",
         ]

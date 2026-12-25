@@ -1,11 +1,14 @@
 //! `Convert From PDF` (#581): the commands open the conversion sheet with a
 //! target chosen; its jobs read the saved file and draw on the pdfium thread.
 
+mod geometry;
+
 use std::sync::Arc;
 
 use super::*;
 use omni_core::convert::{FormatId, OperationKind, OptionValues, PdfExportKind};
-use omni_core::jobs::{ConcurrencyClass, Job, JobContext, JobKind};
+use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
+use omni_core::pdf_layout;
 use omni_core::pdf_raster::{self, PageSource, RasterOptions};
 
 use super::thumbs::on_engine;
@@ -21,6 +24,7 @@ pub(crate) enum PdfConvert {
     WebP,
     Tiff,
     Images,
+    Markdown,
 }
 
 impl PdfConvert {
@@ -31,6 +35,7 @@ impl PdfConvert {
             PdfCommand::ExportWebp => Self::WebP,
             PdfCommand::ExportTiff => Self::Tiff,
             PdfCommand::ExtractEmbeddedImages => Self::Images,
+            PdfCommand::ExportMarkdown => Self::Markdown,
             _ => return None,
         })
     }
@@ -43,6 +48,7 @@ impl PdfConvert {
             Self::WebP => (Convert, FormatId::WebP),
             Self::Tiff => (Convert, FormatId::Tiff),
             Self::Images => (ExtractImages, FormatId::Png),
+            Self::Markdown => (Convert, FormatId::Markdown),
         }
     }
 }
@@ -123,7 +129,44 @@ fn run(
             };
             omni_core::pdf_extract::run(ctx, source, &pages, min)
         }
+        PdfExportKind::Markdown => {
+            let (document, _) = structure(ctx, source, values)?;
+            let text = pdf_layout::to_markdown(&document);
+            publish(ctx, source, ".md", text.as_bytes())?;
+            Ok(())
+        }
     }
+}
+
+/// The chosen pages' text and tables, reconstructed.
+fn structure(
+    ctx: &JobContext,
+    source: &Path,
+    values: &OptionValues,
+) -> Result<(pdf_layout::Document, Vec<pdf_layout::PageGeometry>), String> {
+    let range = values
+        .get("page_range")
+        .and_then(omni_core::convert::OptionValue::as_text)
+        .unwrap_or_default();
+    let bytes = Arc::new(omni_core::pdf_compress::load_file(source)?);
+    let total = EnginePages(bytes.clone()).page_sizes()?.len();
+    let pages = pdf_raster::selected_pages(range, total)?;
+    let geometry = geometry::read(ctx, &bytes, &pages)?;
+    Ok((pdf_layout::analyze(&geometry)?, geometry))
+}
+
+/// `<stem><suffix>` beside `source`, never replacing a file.
+fn publish(ctx: &JobContext, source: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let mut name = source
+        .file_stem()
+        .ok_or("Missing file name")?
+        .to_os_string();
+    name.push(suffix);
+    let wanted = source.with_file_name(name);
+    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+    let staged = stage.file("out");
+    fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))
 }
 
 pub(crate) fn job(
