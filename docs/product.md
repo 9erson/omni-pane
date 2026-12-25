@@ -176,6 +176,16 @@ Export Mesh As… on a 3D tab (or Convert…) writes OBJ, STL (binary or ASCII),
 
 **File > Export > Export Font As…** writes TTF/OTF, WOFF and WOFF2 copies offline without changing any font table. TTF <-> OTF outline conversion and EOT need a local FontForge. **Subset Font…** keeps Latin, ASCII, Latin Extended or custom `U+0020-007E` ranges and needs fontTools' `pyftsubset`. Outputs never replace an existing file. Collections can be inspected but not converted.
 
+## E-books and comics
+
+**Export as EPUB…** turns a Markdown, HTML, DOCX, ODT, FictionBook or plain-text tab into an EPUB 3 book beside the source, never replacing a file. Chapters split at level-1 headings (levels 1 and 2 when there are fewer than two level-1 headings), and the sheet takes an optional title, author, language and cover image. Markdown pictures inside the source folder travel with the book; remote pictures and pictures outside the folder are reduced to their alt text. HTML sources are reduced to their readable structure and DOCX/ODT to the shared document model, so page layout and embedded pictures in DOCX and ODT are not carried. An unsaved editor buffer is what gets exported.
+
+On a book tab, **Export as Rich Formatted PDF…** prints through WebKit, keeping headings, the book's styles, Unicode, emoji and pictures, with each chapter on a new page. **Export Book as PDF…** remains the fast text-only export.
+
+`.cbz` and `.cbr` comics open in the image viewer as a read-only page list with the thumbnail rail, zoom and pan. Pages are read one at a time and never extracted to disk. Export Current Page and Export All Pages write numbered PNGs beside the comic; Export as PDF… and Convert… write one PDF. A comic is limited to 2,000 pages, 32 MiB per page, 2 GiB unpacked and 512 MiB of PDF output. Encrypted and split archives are refused, and image editing commands are not offered.
+
+`.fb2` books open in the EPUB reader. `.mobi`, `.azw3`, `.pdb` and `.lrf` convert to EPUB, PDF, TXT or HTML through Convert… when Calibre's `ebook-convert` is installed; without it the sheet names the missing tool.
+
 ## Archive extraction
 
 From a ZIP, TAR, gzip/TGZ, bzip2/TBZ2, XZ/TXZ, Zstd/TZST, 7z or RAR listing, use **Extract Archive…** to choose a folder or **Extract Here** to write beside the archive. Existing files stay intact and new copies get numbered names. Extractions run on the background job manager with live progress and cancellation (keeping completed files). The completion message reports skips and failures, including locked or unsupported entries. Encrypted archives unlock through **Unlock with Password…**: a masked card verifies the password against the archive and keeps it only for that tab's session, after which listing and extraction include the encrypted members. See [the paged viewer](paged-viewer.md) for limits and safety details.

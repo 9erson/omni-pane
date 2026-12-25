@@ -1073,6 +1073,10 @@ pub fn detect_imageio_magic_format(
 /// magic-byte sniffing (plus ISO-BMFF HEIF/AVIF brand inspection and the
 /// ImageIO-seam magic set) as the deciding/correcting step.
 pub fn detect_image_format_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<&'static str> {
+    // A comic is a ZIP or RAR the image viewer pages through (#635).
+    if let Some(label) = crate::comics::comic_label(path) {
+        return Some(label);
+    }
     let ext_format = format_from_extension(path);
     let Some(buf) = head else {
         return ext_format;
@@ -1756,6 +1760,14 @@ pub fn file_route(path: &Path) -> FileRoute {
         return FileRoute::Paged;
     }
     let kind = detect_kind_from_bytes(path, head.as_deref());
+    // Comic archives open as pages, not as an archive listing (#635).
+    if crate::comics::comic_label(path).is_some() {
+        return FileRoute::Viewer(ViewerKind::Image);
+    }
+    // FictionBook is XML, read by the EPUB surface (#635).
+    if crate::fb2::is_fb2(path) {
+        return FileRoute::Viewer(ViewerKind::Epub);
+    }
     // USDZ is ZIP-backed. Never send a model to the generic archive browser.
     if kind == Some(ViewerKind::Model3d) {
         return FileRoute::Viewer(ViewerKind::Model3d);

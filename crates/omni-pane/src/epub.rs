@@ -244,6 +244,8 @@ impl EpubView {
             | EpubCommand::CycleFontFamily
             | EpubCommand::CycleAppearance => self.preference_command(cmd, cx),
             EpubCommand::ExportPdf => self.export_pdf(window, cx),
+            // The workspace opens the print sheet for this one.
+            EpubCommand::ExportRichPdf => {}
             EpubCommand::ExportText(scope) => {
                 self.export_text(scope, EpubTextFormat::Text, window, cx)
             }
@@ -391,6 +393,7 @@ impl EpubView {
             EpubCommand::PreviousChapter => reader.go_previous(),
             EpubCommand::CopySelection
             | EpubCommand::ExportPdf
+            | EpubCommand::ExportRichPdf
             | EpubCommand::ExportText(_)
             | EpubCommand::ExportMarkdown(_)
             | EpubCommand::ToggleFocusedReading

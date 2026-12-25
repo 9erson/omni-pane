@@ -391,6 +391,7 @@ fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
         EpubCommand::NextChapter,
         EpubCommand::CopySelection,
         EpubCommand::ExportPdf,
+        EpubCommand::ExportRichPdf,
         EpubCommand::ExportText(EpubExportScope::Book),
         EpubCommand::ExportMarkdown(EpubExportScope::Book),
         EpubCommand::ExportText(EpubExportScope::Chapter),
@@ -408,6 +409,7 @@ fn epub_palette_menu_and_cheatsheet_stay_in_parity() {
             | EpubCommand::NextChapter
             | EpubCommand::CopySelection
             | EpubCommand::ExportPdf
+            | EpubCommand::ExportRichPdf
             | EpubCommand::ExportText(_)
             | EpubCommand::ExportMarkdown(_)
             | EpubCommand::ToggleFocusedReading

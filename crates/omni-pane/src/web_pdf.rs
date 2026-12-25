@@ -168,6 +168,15 @@ pub(crate) fn build_document(
     path: &Path,
     draft: Option<&str>,
 ) -> Result<Document, String> {
+    if matches!(format, FormatId::Epub | FormatId::Fb2) {
+        // Self-contained: pictures travel inside the page.
+        let html = omni_core::epub_rich::document(path).map_err(|e| format!("{e:#}"))?;
+        return Ok(Document {
+            html: html.into_bytes(),
+            utf8: true,
+            root: None,
+        });
+    }
     let bytes = match draft {
         Some(text) => text.as_bytes().to_vec(),
         None => {

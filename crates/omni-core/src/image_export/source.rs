@@ -52,6 +52,11 @@ fn decode_still(path: &Path, slot: Option<ImageRepSlot>) -> Result<RgbaImage, St
             decode_native_image_frame(path, index, None)?
         }
         Some(ImageRepSlot::Primary) => decode_native_image_frame(path, 0, None)?,
+        Some(ImageRepSlot::ComicPage(index)) => {
+            return crate::comics::decode_page(path, index, None)
+                .map(|page| page.into_rgba8())
+                .map_err(|e| format!("{e:#}"));
+        }
         // PNG and JPEG decode color-managed with straight alpha already;
         // ImageIO color-matches everything else.
         None => match crate::viewer::detect_image_format(path) {

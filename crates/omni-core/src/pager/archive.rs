@@ -1314,6 +1314,9 @@ pub(super) fn is_epub_file(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
+    if crate::fb2::is_fb2(path) {
+        return true;
+    }
     let mut head = [0u8; 4];
     if file.read_exact(&mut head).is_err() || !is_zip(&head) {
         return false;
@@ -1340,22 +1343,39 @@ pub(super) fn is_epub_file(path: &Path) -> bool {
     std::str::from_utf8(&buf).is_ok_and(|text| text.trim() == "application/epub+zip")
 }
 
+/// The EPUB package behind a book path: the file itself, or for a
+/// FictionBook an unnamed temporary EPUB made from it (#635).
+pub(crate) fn book_file(path: &Path) -> Result<File> {
+    if !crate::fb2::is_fb2(path) {
+        return Ok(File::open(path)?);
+    }
+    let bytes = crate::epub_write::write_epub(&crate::fb2::read(path)?, &Default::default(), None)?;
+    let mut file = tempfile::tempfile()?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Open the EPUB package at `path` for the dedicated reading surface (#383):
 /// package metadata, spine and navigation resolved through the same bounded
 /// parser the pager uses. `Ok(None)` when the archive is recognized but is
 /// not an EPUB.
 pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<epub::EpubBook>> {
-    let mut file = File::open(path)?;
+    let mut file = book_file(path)?;
     let mut head = vec![0u8; 512];
     let read = file.read(&mut head)?;
     head.truncate(read);
     ensure!(recognized(&head), "Not an archive");
     file.rewind()?;
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    // A FictionBook is read through the EPUB made from it.
+    let extension = if crate::fb2::is_fb2(path) {
+        "epub".to_owned()
+    } else {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
     let (index, mut zip) = zip_index(file, None, None, cancelled)?;
     let enabled: HashSet<&str> = index
         .entries
@@ -1381,7 +1401,7 @@ pub(super) fn epub_chapter_content(
     member: &str,
     cancelled: &AtomicBool,
 ) -> Result<epub::ChapterContent> {
-    let file = File::open(path)?;
+    let file = book_file(path)?;
     let (index, _zip) = zip_index(file, Some(member), None, cancelled)?;
     Ok(epub::chapter_content(index.selected.as_deref()))
 }

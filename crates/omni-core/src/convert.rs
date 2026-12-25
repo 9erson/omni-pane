@@ -138,6 +138,13 @@ pub enum FormatId {
     Odt,
     Rtf,
     Epub,
+    Fb2,
+    Mobi,
+    Azw3,
+    Pdb,
+    Lrf,
+    Cbz,
+    Cbr,
     Latex,
     Rst,
     Ods,
@@ -235,6 +242,13 @@ impl FormatId {
         Self::Odt,
         Self::Rtf,
         Self::Epub,
+        Self::Fb2,
+        Self::Mobi,
+        Self::Azw3,
+        Self::Pdb,
+        Self::Lrf,
+        Self::Cbz,
+        Self::Cbr,
         Self::Latex,
         Self::Rst,
         Self::Ods,
@@ -322,7 +336,14 @@ impl FormatId {
             Self::Pdf | Self::Docx | Self::Odt | Self::Rtf => FormatCategory::Document,
             Self::Latex | Self::Rst => FormatCategory::DataText,
             Self::Ods => FormatCategory::Spreadsheet,
-            Self::Epub => FormatCategory::Ebook,
+            Self::Epub
+            | Self::Fb2
+            | Self::Mobi
+            | Self::Azw3
+            | Self::Pdb
+            | Self::Lrf
+            | Self::Cbz
+            | Self::Cbr => FormatCategory::Ebook,
             Self::Mp4
             | Self::Mov
             | Self::M4v
@@ -416,6 +437,13 @@ impl FormatId {
             Self::Odt => "ODT",
             Self::Rtf => "RTF",
             Self::Epub => "EPUB",
+            Self::Fb2 => "FB2",
+            Self::Mobi => "MOBI",
+            Self::Azw3 => "AZW3",
+            Self::Pdb => "PDB",
+            Self::Lrf => "LRF",
+            Self::Cbz => "CBZ",
+            Self::Cbr => "CBR",
             Self::Latex => "LaTeX",
             Self::Rst => "reStructuredText",
             Self::Ods => "ODS",
@@ -517,6 +545,13 @@ impl FormatId {
             Self::Odt => &["odt"],
             Self::Rtf => &["rtf"],
             Self::Epub => &["epub"],
+            Self::Fb2 => &["fb2"],
+            Self::Mobi => &["mobi"],
+            Self::Azw3 => &["azw3"],
+            Self::Pdb => &["pdb"],
+            Self::Lrf => &["lrf"],
+            Self::Cbz => &["cbz"],
+            Self::Cbr => &["cbr"],
             Self::Latex => &["tex"],
             Self::Rst => &["rst"],
             Self::Ods => &["ods"],
@@ -576,6 +611,8 @@ impl FormatId {
                 "JP2" => Some(Self::Jpeg2000),
                 "SVG" => Some(Self::Svg),
                 "DXF" => Some(Self::Dxf),
+                "CBZ" => Some(Self::Cbz),
+                "CBR" => Some(Self::Cbr),
                 _ => None,
             };
         }
@@ -945,6 +982,10 @@ pub enum RouteProvider {
     },
     /// Web-font wrapping, subsetting, outline changes and EOT (#636).
     Font {
+        target: FormatId,
+    },
+    /// E-book creation, e-book exports and comic exports (#635).
+    Book {
         target: FormatId,
     },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.

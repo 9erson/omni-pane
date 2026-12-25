@@ -53,6 +53,14 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] `cargo test -p omni-core --test omni_convert`: listing, dry run, single and batch conversion, SVG, presets, pipelines, encrypted ZIP over stdin, collision refusal, exit codes and SIGINT staging cleanup.
 - [ ] Run `omni-convert` from a macOS Shortcuts action.
 
+## E-books and comics (#635) — automated evidence recorded 2026-12-25
+
+- [x] Generated EPUB 3 reopens in Omni Pane's reader with chapters, table of contents, metadata and cover (`epub_write` tests).
+- [x] Rich EPUB PDF keeps Unicode text, headings and pictures in a real WebKit render (`web_pdf_epub`); the text-only export is unchanged.
+- [x] CBZ and CBR list, page and export to PDF and numbered PNGs with the source unchanged (`comics` and `ebook_test` tests).
+- [x] FB2 parses and opens in the reader; MOBI/AZW3/PDB/LRF routes are unavailable without Calibre (route test). No Calibre conversion has been run: it is not installed here.
+- [ ] Manual macOS check of comic paging smoothness, the sheet's cover chooser and the new menu rows.
+
 ## Known limits
 
 The editor accepts regular UTF-8 files up to 16 MiB. Larger files use read-only 64 KiB pages loaded on demand. Split views share bounded undo and redo history. File search is bounded. File-backed editors check for changes about once per second. Downloads require a new destination and report status without a percentage indicator.

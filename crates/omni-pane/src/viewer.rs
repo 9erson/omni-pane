@@ -700,6 +700,15 @@ const MAX_REP_PARSE_BYTES: u64 = 16 * 1024 * 1024;
 /// list only the auxiliary members actually present beside the implied
 /// primary. Single-representation containers stay empty (quiet).
 fn enumerate_representations(path: &Path, format: &str) -> Vec<ImageRepresentation> {
+    if is_comic_format(format) {
+        let pages = omni_core::comics::open(path).map_or(0, |comic| comic.pages.len());
+        return (0..pages)
+            .map(|index| ImageRepresentation {
+                slot: ImageRepSlot::ComicPage(index),
+                ..ImageRepresentation::primary(0, 0)
+            })
+            .collect();
+    }
     let mut reps = frame_representations(path, format);
     if reps.is_empty() && matches!(format, "ICNS" | "ICO") {
         let parsed = fs::metadata(path)
@@ -748,7 +757,15 @@ fn decode_representation(
             decode_native_image_frame(path, index, max_dim)
         }
         ImageRepSlot::Auxiliary(kind) => decode_native_image_auxiliary(path, kind, max_dim),
+        ImageRepSlot::ComicPage(index) => {
+            let max_dim = max_dim.or(Some(LARGE_IMAGE_LIMIT));
+            omni_core::comics::decode_page(path, index, max_dim).map_err(|e| format!("{e:#}"))
+        }
     }
+}
+
+fn is_comic_format(format: &str) -> bool {
+    matches!(format, "CBZ" | "CBR")
 }
 
 #[cfg(test)]
@@ -823,11 +840,21 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         );
     }
 
-    let representations = if format == "TIFF" || is_imageio_decode_format(&format) {
-        enumerate_representations(path, &format)
-    } else {
-        Vec::new()
-    };
+    if is_comic_format(&format)
+        && let Err(error) = omni_core::comics::open(path)
+    {
+        let none = ExifMetadata {
+            orientation: 1,
+            ..Default::default()
+        };
+        return empty_outcome(stamp, file_size, format, none, Err(format!("{error:#}")));
+    }
+    let representations =
+        if format == "TIFF" || is_comic_format(&format) || is_imageio_decode_format(&format) {
+            enumerate_representations(path, &format)
+        } else {
+            Vec::new()
+        };
     let exif = if format == "TIFF" && representations.len() > 1 {
         // The generic EXIF reader treats IFD 1 as a thumbnail and reports
         // page zero's orientation for the whole document. Use page tags instead.
@@ -942,7 +969,7 @@ fn probe_image_page(path: &Path, target: (u32, u32), page: usize) -> ProbeOutcom
         };
     }
 
-    if is_imageio_decode_format(&format) || representations.len() > 1 {
+    if is_imageio_decode_format(&format) || is_comic_format(&format) || representations.len() > 1 {
         // HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG 2000, OpenEXR,
         // Radiance HDR, MPO, and Apple Raw JPEG all decode in-process through
         // the injectable ImageIO seam (#430) — no sips subprocess and no
@@ -1476,6 +1503,7 @@ impl ImageView {
     /// format decides. The palette and context menu both ask here.
     pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
         match command {
+            cmd if self.comic_refuses(cmd) => false,
             cmd if self.is_multipage_tiff() && cmd.requires_single_raster() => false,
             cmd if cmd.is_tiff_command() => self.is_multipage_tiff(),
             ImageViewCommand::NextImage | ImageViewCommand::PreviousImage => {
@@ -2315,6 +2343,9 @@ impl ImageView {
         cx: &mut Context<Self>,
     ) {
         use crate::viewer_commands::ImageViewCommand;
+        if self.comic_refuses(cmd) {
+            return;
+        }
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let current = self.current_effective_scale();
         let mut zoomed = false;
@@ -3322,7 +3353,10 @@ impl ImageView {
             if let Some(old) = self.large_image.take() {
                 cx.drop_image(old, Some(window));
             }
-            self.dimensions = Some(rep_dims);
+            // A comic page's size is only known once it is decoded.
+            if rep_dims.0 > 0 {
+                self.dimensions = Some(rep_dims);
+            }
             self.error = None;
             self.rail.reveal(selected);
             cx.emit(Stepped);

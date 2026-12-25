@@ -1274,6 +1274,106 @@ fn font_routes(routes: &mut Vec<ConversionRoute>) {
     }
 }
 
+/// Ebooks and comics (#635).
+fn book_routes(routes: &mut Vec<ConversionRoute>) {
+    let text = |key, label, placeholder, max_len| OptionField {
+        key,
+        label,
+        description: "",
+        kind: OptionKind::Text {
+            placeholder,
+            default: "",
+            max_len,
+        },
+        visible_when: VisibilityCondition::Always,
+        required: false,
+    };
+    let metadata = || {
+        OptionSchema::new(vec![
+            text("title", "Title", "From the document", 256),
+            text("author", "Author", "Optional", 256),
+            text("language", "Language", "en", 35),
+            text("cover", "Cover Image", "Optional image path", 1024),
+        ])
+    };
+    let mut push = |id, sources, target, engine, schema, summary| {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target,
+            engine,
+            required_encoders: &[],
+            schema,
+            summary,
+            provider: RouteProvider::Book { target },
+        });
+    };
+    push(
+        "book.epub",
+        &[
+            FormatId::Markdown,
+            FormatId::Html,
+            FormatId::PlainText,
+            FormatId::Docx,
+            FormatId::Odt,
+            FormatId::Fb2,
+        ],
+        FormatId::Epub,
+        EngineTier::BuiltIn,
+        metadata(),
+        "EPUB 3 book with chapters split at headings",
+    );
+    const BOOKS: &[FormatId] = &[FormatId::Epub, FormatId::Fb2];
+    for (id, target) in [
+        ("book.md", FormatId::Markdown),
+        ("book.txt", FormatId::PlainText),
+        ("book.html", FormatId::Html),
+    ] {
+        push(
+            id,
+            BOOKS,
+            target,
+            EngineTier::BuiltIn,
+            OptionSchema::empty(),
+            "Export the whole book",
+        );
+    }
+    const CALIBRE: &[FormatId] = &[FormatId::Mobi, FormatId::Azw3, FormatId::Pdb, FormatId::Lrf];
+    for (id, target) in [
+        ("calibre.epub", FormatId::Epub),
+        ("calibre.pdf", FormatId::Pdf),
+        ("calibre.txt", FormatId::PlainText),
+        ("calibre.html", FormatId::Html),
+    ] {
+        push(
+            id,
+            CALIBRE,
+            target,
+            EngineTier::OptionalCli(ToolId::Calibre),
+            OptionSchema::empty(),
+            "Convert the e-book via Calibre",
+        );
+    }
+    const COMICS: &[FormatId] = &[FormatId::Cbz, FormatId::Cbr];
+    push(
+        "comic.pdf",
+        COMICS,
+        FormatId::Pdf,
+        EngineTier::BuiltIn,
+        OptionSchema::empty(),
+        "Every page in one PDF",
+    );
+    push(
+        "comic.png",
+        COMICS,
+        FormatId::Png,
+        EngineTier::BuiltIn,
+        OptionSchema::empty(),
+        "Every page as a numbered PNG",
+    );
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
     cad_routes(&mut routes);
@@ -1838,6 +1938,12 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
             false,
             "Wrapped monospace PDF with selectable text",
         ),
+        (
+            "web.epub.pdf",
+            &[FormatId::Epub, FormatId::Fb2],
+            false,
+            "Rich Formatted PDF: the book's headings, styles and pictures",
+        ),
     ] {
         routes.push(ConversionRoute {
             id,
@@ -2016,6 +2122,8 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
     routes.extend(crate::video_convert::routes());
 
     routes.extend(archive_routes());
+    // Last, so no book target becomes another format's default.
+    book_routes(&mut routes);
     routes
 }
 

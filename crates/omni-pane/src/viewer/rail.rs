@@ -33,8 +33,18 @@ impl Rail {
 }
 
 impl ImageView {
+    pub(crate) fn is_comic(&self) -> bool {
+        self.probed && is_comic_format(&self.format)
+    }
+
+    /// Whether `cmd` would edit or flatten a comic, which is read-only.
+    pub(crate) fn comic_refuses(&self, cmd: ImageViewCommand) -> bool {
+        self.is_comic() && !cmd.reads_comic()
+    }
+
+    /// Whether the page rail applies: a multi-page TIFF, or a comic (#635).
     pub(crate) fn is_multipage_tiff(&self) -> bool {
-        self.probed && self.format == "TIFF" && self.representations.len() > 1
+        self.is_comic() || self.probed && self.format == "TIFF" && self.representations.len() > 1
     }
 
     pub(crate) fn tiff_selection(&self) -> Option<(PathBuf, usize)> {

@@ -163,6 +163,8 @@ pub(super) enum Command {
     Optimize,
     /// #630: `ConvertSheet` preselected for one vector operation.
     ExportSvgPdf,
+    /// `ConvertSheet` preselected for EPUB (#635).
+    ExportEpub,
     OptimizeSvg,
     TraceImage,
     /// DXF to SVG, PDF or PNG (#646).
@@ -1652,7 +1654,8 @@ impl Workspace {
             Command::Optimize => {
                 self.open_convert_sheet(omni_core::convert::OperationKind::Optimize, w, cx);
             }
-            Command::ExportSvgPdf
+            Command::ExportEpub
+            | Command::ExportSvgPdf
             | Command::OptimizeSvg
             | Command::TraceImage
             | Command::ExportDrawingSvg
@@ -2538,6 +2541,9 @@ impl Workspace {
                     None => {}
                 }
             }
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Epub(
+                crate::viewer_commands::EpubCommand::ExportRichPdf,
+            )) => self.open_web_pdf_sheet(w, cx),
             Command::Viewer(viewer_command) => {
                 // Image transform presets execute in the shell against the
                 // tab's source path; every other viewer verb dispatches to
@@ -2548,10 +2554,25 @@ impl Workspace {
                     use omni_core::image_view::FolderStep;
                     if let Some(crate::tab_view::TabView::Image(view)) =
                         self.views.get(&self.state.current())
-                        && view.read(cx).is_multipage_tiff()
-                        && image_cmd.requires_single_raster()
                     {
-                        return;
+                        let view = view.read(cx);
+                        if view.comic_refuses(image_cmd)
+                            || view.is_multipage_tiff() && image_cmd.requires_single_raster()
+                        {
+                            return;
+                        }
+                        // A comic's PDF is the registry's comic route (#635).
+                        if view.is_comic() && image_cmd == ImageViewCommand::ExportAsPdf {
+                            self.open_convert_sheet(
+                                omni_core::convert::OperationKind::Convert,
+                                w,
+                                cx,
+                            );
+                            if let Some(sheet) = self.convert_sheet_mut() {
+                                sheet.select_target(omni_core::convert::FormatId::Pdf, w, cx);
+                            }
+                            return;
+                        }
                     }
                     match image_cmd {
                         ImageViewCommand::NextImage => {
@@ -2597,16 +2618,30 @@ impl Workspace {
                                 .unwrap_or(std::path::Path::new(""))
                                 .to_path_buf();
                             return self.spawn_transform(
-                                "Export TIFF pages".into(),
+                                "Export pages".into(),
                                 path,
                                 directory,
                                 w,
                                 cx,
                                 move |ctx, source| {
                                     ctx.check()?;
-                                    let paths = omni_core::media_transforms::export_tiff_pages(
-                                        source, current, &edits,
-                                    )?;
+                                    let comic = omni_core::comics::comic_label(source).is_some();
+                                    let paths = if comic {
+                                        let folder = source.parent().unwrap_or(source);
+                                        let stem = source.file_stem().unwrap_or_default();
+                                        omni_core::comics::export_pngs(
+                                            source,
+                                            folder,
+                                            &stem.to_string_lossy(),
+                                            current,
+                                            &mut |_, _| ctx.check().map_err(anyhow::Error::msg),
+                                        )
+                                        .map_err(|e| format!("{e:#}"))?
+                                    } else {
+                                        omni_core::media_transforms::export_tiff_pages(
+                                            source, current, &edits,
+                                        )?
+                                    };
                                     for out in &paths {
                                         let bytes =
                                             std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
@@ -2619,7 +2654,7 @@ impl Workspace {
                                     Ok(if paths.len() == 1 {
                                         format!("Wrote {}", paths[0].display())
                                     } else {
-                                        format!("Exported {} TIFF pages as PNG", paths.len())
+                                        format!("Exported {} pages as PNG", paths.len())
                                     })
                                 },
                             );
@@ -3256,7 +3291,10 @@ impl Workspace {
                 view.read(cx).is_loaded()
             }
             // A paged file has no buffer; an empty browser tab has no page.
-            (Some(TabView::Large(_)), Command::ExportWebPdf(_) | Command::CapturePage) => false,
+            (
+                Some(TabView::Large(_)),
+                Command::ExportWebPdf(_) | Command::CapturePage | Command::ExportEpub,
+            ) => false,
             (Some(TabView::Browser(view)), Command::ExportWebPdf(_) | Command::CapturePage) => {
                 view.read(cx).native_page(cx).is_some()
             }
@@ -3793,7 +3831,8 @@ impl CommandGate<'_> {
                     .convert_source
                     .as_ref()
                     .is_some_and(omni_core::convert::supports_optimize),
-                Command::ExportSvgPdf
+                Command::ExportEpub
+            | Command::ExportSvgPdf
             | Command::OptimizeSvg
             | Command::TraceImage
             | Command::ExportDrawingSvg

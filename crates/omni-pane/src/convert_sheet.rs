@@ -156,6 +156,15 @@ pub(crate) fn vector_command_offers(format: FormatId, command: Command) -> bool 
         Command::ExportFont | Command::SubsetFont => {
             format.category() == FormatCategory::Font && format != FormatId::Ttc
         }
+        Command::ExportEpub => matches!(
+            format,
+            FormatId::Markdown
+                | FormatId::Html
+                | FormatId::PlainText
+                | FormatId::Docx
+                | FormatId::Odt
+                | FormatId::Fb2
+        ),
         Command::ExportMesh => {
             format == FormatId::Usdz || omni_core::mesh_convert::SOURCES.contains(&format)
         }
@@ -699,7 +708,10 @@ impl Workspace {
                     .map(|page| crate::web_pdf::page_source(&browser.title(), page))
             }
             _ => self.capture_convert_source(cx).map(|mut source| {
-                if !matches!(source.info.format, FormatId::Html | FormatId::Markdown) {
+                if !matches!(
+                    source.info.format,
+                    FormatId::Html | FormatId::Markdown | FormatId::Epub | FormatId::Fb2
+                ) {
                     source.info.format = FormatId::PlainText;
                 }
                 // An unsaved import's own folder is internal staging (#460).
@@ -774,6 +786,7 @@ impl Workspace {
                 self.open_convert_sheet(OperationKind::Convert, window, cx);
                 return;
             }
+            Command::ExportEpub => (OperationKind::Convert, FormatId::Epub),
             _ => (OperationKind::Convert, FormatId::Svg),
         };
         self.open_convert_sheet(operation, window, cx);
@@ -799,12 +812,17 @@ impl Workspace {
     }
 
     /// Fill the logo path of a watermark form from the open panel.
-    fn convert_choose_logo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn convert_choose_image(
+        &mut self,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose Logo".into()),
+            prompt: Some("Choose Image".into()),
         });
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(mut paths))) = chosen.await
@@ -815,12 +833,12 @@ impl Workspace {
                     let Some(sheet) = this.convert_sheet_mut() else {
                         return;
                     };
-                    if let Some(inputs) = sheet.field_inputs.get("wm_logo") {
+                    if let Some(inputs) = sheet.field_inputs.get(key) {
                         inputs.primary.update(cx, |input, cx| {
                             input.set_value(path.clone(), window, cx);
                         });
                     }
-                    this.convert_set_value("wm_logo", OptionValue::Text(path), cx);
+                    this.convert_set_value(key, OptionValue::Text(path), cx);
                 });
             }
         })
@@ -1071,7 +1089,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn convert_sheet_mut(&mut self) -> Option<&mut ConvertSheet> {
+    pub(crate) fn convert_sheet_mut(&mut self) -> Option<&mut ConvertSheet> {
         match &mut self.overlay {
             Some(Overlay::Convert(sheet)) => Some(sheet),
             _ => None,
@@ -1490,7 +1508,9 @@ impl Workspace {
                 || sheet_format == FormatId::Dxf
                 || matches!(
                     opt.provider,
-                    RouteProvider::Table { .. } | RouteProvider::Office { .. }
+                    RouteProvider::Table { .. }
+                        | RouteProvider::Office { .. }
+                        | RouteProvider::Book { .. }
                 )
         });
 
@@ -1565,6 +1585,38 @@ impl Workspace {
                     Ok(())
                 },
             ),
+            RouteProvider::Book { target } => {
+                let engines = crate::engines::current_registry(cx);
+                let class = if matches!(opt.engine, convert::EngineTier::OptionalCli(_)) {
+                    ConcurrencyClass::HeavyExclusive
+                } else {
+                    ConcurrencyClass::CpuBounded
+                };
+                Job::new(
+                    JobKind::Convert,
+                    class,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let made = omni_core::book_convert::execute(
+                            ctx,
+                            engines,
+                            source,
+                            draft.as_ref().map(|(_, text)| text.as_str()),
+                            target,
+                            &values,
+                            &stage,
+                            &wanted,
+                        )?;
+                        for (staged, name) in made {
+                            let wanted = wanted.with_file_name(name);
+                            ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                        }
+                        Ok(())
+                    },
+                )
+            }
             RouteProvider::Office { engine, target } => {
                 let engines = crate::engines::current_registry(cx);
                 Job::new(
@@ -2292,14 +2344,14 @@ fn render_option_field(
                                     .xsmall(),
                             ),
                         )
-                        .when(key == "wm_logo", |el| {
+                        .when(matches!(key, "wm_logo" | "cover"), |el| {
                             el.child(
                                 Button::new("convert-choose-logo")
                                     .label("Choose…")
                                     .xsmall()
                                     .tab_index(base_tab_index + 1)
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        this.convert_choose_logo(w, cx);
+                                        this.convert_choose_image(key, w, cx);
                                     })),
                             )
                         }),

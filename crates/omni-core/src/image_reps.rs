@@ -100,6 +100,8 @@ pub enum ImageRepSlot {
         total_pages: Option<u32>,
     },
     Auxiliary(ImageAuxKind),
+    /// A page of a `.cbz`/`.cbr` comic (#635). Its size is known once decoded.
+    ComicPage(usize),
 }
 
 /// TIFF Compression tag (259). Preserve unfamiliar vendor codes.
@@ -198,6 +200,7 @@ impl ImageRepresentation {
                 format!("Page {} · {}", index + 1, tiff_compression(compression))
             }
             ImageRepSlot::Primary => "Primary".to_owned(),
+            ImageRepSlot::ComicPage(index) => format!("Page {}", index + 1),
             ImageRepSlot::Frame(_) => match self.bit_depth {
                 Some(depth) if depth > 0 => format!(
                     "{} × {} · {}",

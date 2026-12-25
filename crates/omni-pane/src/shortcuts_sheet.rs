@@ -402,7 +402,8 @@ pub(crate) const fn categorize(command: &Command) -> ShortcutCategory {
 /// Viewer commands surfaced in the cheatsheet without a default binding
 /// (#398): the four EPUB text/Markdown exports list under Viewers with a
 /// `—` shortcut column, so discovery never invents a keybinding.
-const UNBOUND_EPUB_EXPORTS: [Command; 4] = [
+const UNBOUND_EPUB_EXPORTS: [Command; 5] = [
+    epub_export(EpubCommand::ExportRichPdf),
     epub_export(EpubCommand::ExportText(EpubExportScope::Book)),
     epub_export(EpubCommand::ExportMarkdown(EpubExportScope::Book)),
     epub_export(EpubCommand::ExportText(EpubExportScope::Chapter)),

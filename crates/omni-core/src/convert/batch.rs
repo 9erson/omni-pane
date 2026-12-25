@@ -566,6 +566,27 @@ fn stage_outputs(
             })
             .collect();
     }
+    if let RouteProvider::Book { target } = provider {
+        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
+        let made = crate::book_convert::execute(
+            ctx,
+            tools,
+            &item.source,
+            None,
+            target,
+            values,
+            &pages,
+            wanted,
+        )?;
+        return made
+            .into_iter()
+            .map(|(file, name)| {
+                let kept = folder.join(&name);
+                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
+                Ok((kept, name))
+            })
+            .collect();
+    }
     let name = name_of(wanted)?;
     let staged = folder.join(&name);
     produce(ctx, tools, &item.source, target, provider, values, &staged)?;
@@ -597,6 +618,23 @@ fn run_item(
             ctx.completion_message(note.clone());
         }
         return crate::vector_convert::publish(ctx, &staged, wanted, collision);
+    }
+    if let RouteProvider::Book { target } = provider {
+        let made = crate::book_convert::execute(
+            ctx,
+            crate::tools::registry(),
+            source,
+            None,
+            target,
+            values,
+            &stage,
+            wanted,
+        )?;
+        let mut output = None;
+        for (staged, name) in made {
+            output = Some(ctx.publish(&staged, &wanted.with_file_name(name), collision)?);
+        }
+        return output.ok_or_else(|| "Nothing was written".into());
     }
     let staged = stage.file(&name.to_string_lossy());
     let tools = crate::tools::registry();
@@ -680,6 +718,17 @@ pub(crate) fn produce(
         }
         RouteProvider::Archive { target } => {
             crate::archive_convert::repack(ctx, source, target, values, staged).map(drop)
+        }
+        RouteProvider::Book { target } => {
+            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
+            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
+            let made = crate::book_convert::execute(
+                ctx, tools, source, None, target, values, &stage, staged,
+            )?;
+            match made.as_slice() {
+                [(only, _)] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
+                _ => Err("A multi-page result cannot feed a pipeline step".into()),
+            }
         }
         RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
         RouteProvider::Capture | RouteProvider::Website => {

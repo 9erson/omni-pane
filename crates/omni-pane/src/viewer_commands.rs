@@ -322,6 +322,30 @@ impl ImageViewCommand {
         )
     }
 
+    /// The verbs a read-only comic keeps (#635).
+    pub(crate) fn reads_comic(&self) -> bool {
+        self.is_tiff_command()
+            || matches!(
+                self,
+                Self::ZoomIn
+                    | Self::ZoomOut
+                    | Self::ZoomBy(_)
+                    | Self::ZoomFit
+                    | Self::ZoomActual
+                    | Self::PanUp
+                    | Self::PanDown
+                    | Self::PanLeft
+                    | Self::PanRight
+                    | Self::NextImage
+                    | Self::PreviousImage
+                    | Self::CopyImage
+                    | Self::SelectRepresentation(_)
+                    | Self::ExportAsPdf
+                    | Self::ToggleLoupe
+                    | Self::CycleImageBackground
+            )
+    }
+
     pub(crate) fn is_tiff_command(&self) -> bool {
         matches!(
             self,
@@ -1001,6 +1025,9 @@ pub(crate) enum EpubCommand {
     CopySelection,
     /// Export the whole book as a bounded PDF (#384) to a new path.
     ExportPdf,
+    /// Export the whole book through WebKit, keeping headings, styles,
+    /// Unicode and pictures (#635).
+    ExportRichPdf,
     /// Export as plain text (#398) to a new path.
     ExportText(EpubExportScope),
     /// Export as Markdown (#398) to a new path.

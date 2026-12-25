@@ -820,7 +820,7 @@ pub fn extract_chapter(bytes: &[u8]) -> Result<(String, String)> {
     Ok((format!("{plain}\n"), format!("{md}\n")))
 }
 
-fn prepare_xhtml_source(bytes: &[u8]) -> Result<String> {
+pub(crate) fn prepare_xhtml_source(bytes: &[u8]) -> Result<String> {
     let raw = std::str::from_utf8(bytes)?;
     let stripped = strip_doctype(raw.strip_prefix('\u{feff}').unwrap_or(raw));
     if !stripped.contains('&') {

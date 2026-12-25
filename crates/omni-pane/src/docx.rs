@@ -1348,6 +1348,15 @@ impl Parser {
 
 /// Parses a docx file into a reading-view document. Runs on the background
 /// executor; contains no GPUI types.
+/// The DOCX body as the shared text model, for EPUB creation (#635).
+pub(crate) fn read_text_model(path: &Path) -> Result<document_text::Document, String> {
+    let (doc, _) = load_docx(path)?;
+    if doc.truncated {
+        return Err("This document is too large to make an EPUB from".into());
+    }
+    Ok(shared_document(&doc.blocks))
+}
+
 pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")

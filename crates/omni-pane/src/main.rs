@@ -37,6 +37,8 @@ mod docx_patch;
 mod drag;
 #[cfg(test)]
 mod duplicate_tab_test;
+#[cfg(test)]
+mod ebook_test;
 mod editor;
 #[cfg(test)]
 mod editor_apply_test;
@@ -489,6 +491,7 @@ impl gpui::AssetSource for AppAssets {
 }
 
 fn main() {
+    omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application = Application::new().with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {

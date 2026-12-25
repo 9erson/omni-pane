@@ -1199,6 +1199,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     export("Export Mesh As…", Command::ExportMesh, CommandScope::Always),
     export("Export Font As…", Command::ExportFont, CommandScope::Always),
     export("Subset Font…", Command::SubsetFont, CommandScope::Always),
+    export("Export as EPUB…", Command::ExportEpub, CommandScope::Always),
     export(
         "Export SVG as Vector PDF…",
         Command::ExportSvgPdf,
@@ -2592,6 +2593,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         epub(EpubCommand::ExportPdf),
         CommandScope::Viewer(ViewerKind::Epub),
     ),
+    export(
+        "Export as Rich Formatted PDF…",
+        epub(EpubCommand::ExportRichPdf),
+        CommandScope::Viewer(ViewerKind::Epub),
+    ),
     // #394: palette row gated additionally on a live chapter selection
     // (the workspace's palette gate), mirroring the PDF viewer's Copy
     // Selection row.
@@ -2942,6 +2948,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ClearCompletedJobs,
     Command::Convert,
     Command::Optimize,
+    Command::ExportEpub,
     Command::ExportSvgPdf,
     Command::OptimizeSvg,
     Command::TraceImage,
@@ -4080,7 +4087,8 @@ pub(crate) fn command_applies_with_facts(
     // #630: the named vector verbs follow the tab's own file.
     if matches!(
         command,
-        Command::ExportSvgPdf
+        Command::ExportEpub
+            | Command::ExportSvgPdf
             | Command::OptimizeSvg
             | Command::TraceImage
             | Command::ExportDrawingSvg

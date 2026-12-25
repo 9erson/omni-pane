@@ -363,6 +363,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
     assert_eq!(
         export_labels(&window, &workspace, cx),
         [
+            "Export as EPUB…",
             "Extract Document Text…",
             "Save Simplified Copy of Word Document…",
             "Export Document as Markdown…",
@@ -387,6 +388,7 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
         export_labels(&window, &workspace, cx),
         [
             "Export Book as PDF…",
+            "Export as Rich Formatted PDF…",
             "Export Book as Text…",
             "Export Book as Markdown…",
             "Export Chapter as Text…",
@@ -477,6 +479,7 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
     )
     .unwrap();
 
+    const EPUB: &str = "Export as EPUB…";
     const CODE: &str = "Export Source as Markdown Code Block…";
     const PDF: &str = "Export as PDF…";
     const TEXT: [&str; 3] = [
@@ -521,7 +524,18 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
         };
         assert_eq!(
             export_labels(&window, &workspace, cx),
-            [specific, &TEXT[..], &[pdf], capture].concat(),
+            [
+                if name.ends_with(".json") {
+                    &[][..]
+                } else {
+                    &[EPUB][..]
+                },
+                specific,
+                &TEXT[..],
+                &[pdf],
+                capture,
+            ]
+            .concat(),
             "{name}"
         );
         let inspector = cx.update(|cx| {

@@ -341,3 +341,41 @@ pub(crate) fn job_publishes(_: MainThreadMarker) {
 fn web_pdf_job_publishes_without_clobbering_and_cancels() {
     on_main_thread("web_pdf_job");
 }
+
+/// #635: the formatted book keeps non-Latin text, headings and pictures.
+pub(crate) fn epub_book(mtm: MainThreadMarker) {
+    use omni_core::epub_write::{Metadata, markdown_source, write_epub};
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbImage::from_pixel(64, 64, image::Rgb([200, 30, 30]))
+        .save(dir.path().join("p.png"))
+        .unwrap();
+    let source = markdown_source(
+        "# Chapitre éàü\n\n漢字テキスト\n\n![p](p.png)\n\n# Second\n\nend\n",
+        Some(dir.path()),
+    );
+    let book = dir.path().join("b.epub");
+    let bytes = write_epub(&source, &Metadata::default(), None).unwrap();
+    std::fs::write(&book, bytes).unwrap();
+    let setup = PageSetup::default();
+    let document = build_document(FormatId::Epub, &book, None).unwrap();
+    let pdf = render(document, setup, mtm);
+    let loaded = lopdf::Document::load_mem(&pdf).unwrap();
+    assert!(
+        loaded.objects.values().any(|object| {
+            object.as_stream().is_ok_and(|s| {
+                s.dict.get(b"Subtype").and_then(|v| v.as_name()).ok() == Some(b"Image".as_slice())
+            })
+        }),
+        "no picture in the PDF"
+    );
+    let Some(found) = pages(&pdf) else { return };
+    assert_eq!(found.len(), 2, "each chapter starts its own page");
+    assert!(found[0].text.contains("Chapitre éàü"), "{}", found[0].text);
+    assert!(found[0].text.contains("漢字"), "{}", found[0].text);
+    assert!(found[1].text.contains("Second"));
+}
+
+#[test]
+fn web_pdf_epub_keeps_unicode_and_pictures() {
+    on_main_thread("web_pdf_epub");
+}
