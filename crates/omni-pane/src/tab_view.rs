@@ -837,6 +837,8 @@ impl TabView {
             Self::Audio(view) => view.read(cx).menu_entries(),
             Self::Video(view) => view.read(cx).menu_entries(),
             Self::Sheet(view) => view.read(cx).menu_entries(),
+            Self::Image(view) => view.read(cx).menu_entries(cx),
+            Self::Doc(view) => view.read(cx).menu_entries(),
             _ => panic!("no menu rows for this viewer yet"),
         };
         entries

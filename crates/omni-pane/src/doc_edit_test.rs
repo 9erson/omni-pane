@@ -30,7 +30,7 @@ impl Drop for Fixture {
 const FORMATS: [&str; 3] = ["docx", "odt", "rtf"];
 
 /// A document with one body paragraph per text.
-fn write_document(path: &Path, paragraphs: &[&str]) {
+pub(crate) fn write_document(path: &Path, paragraphs: &[&str]) {
     match path.extension().unwrap().to_str().unwrap() {
         "odt" => {
             let body: String = paragraphs
