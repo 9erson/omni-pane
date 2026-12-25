@@ -179,7 +179,6 @@ const COLOR_SPACES: &[(&str, &str)] = &[
     ("p3", "Display P3"),
     ("gray", "Grayscale"),
 ];
-const SRGB_OR_GRAY: &[(&str, &str)] = &[("srgb", "sRGB"), ("gray", "Grayscale")];
 const TIFF_COMPRESSIONS: &[(&str, &str)] =
     &[("none", "None"), ("lzw", "LZW"), ("deflate", "Deflate")];
 
@@ -265,7 +264,7 @@ fn native_fields(target: FormatId) -> Vec<OptionField> {
                 "color_space",
                 "Color Space",
                 "Colors of the written pixels.",
-                SRGB_OR_GRAY,
+                COLOR_SPACES,
             ));
             return fields;
         }
@@ -290,12 +289,7 @@ fn native_fields(target: FormatId) -> Vec<OptionField> {
         "color_space",
         "Color Space",
         "Convert the pixels and embed the matching profile.",
-        // macOS cannot read back a Display P3 profile in JPEG 2000.
-        if target == FormatId::Jpeg2000 {
-            SRGB_OR_GRAY
-        } else {
-            COLOR_SPACES
-        },
+        COLOR_SPACES,
     ));
     fields
 }

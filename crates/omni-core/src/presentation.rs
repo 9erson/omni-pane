@@ -109,8 +109,9 @@ pub fn screen_points_per_inch(_: u32, _: f64) -> Option<f64> {
 /// Header bytes read while looking for a recorded resolution.
 const DPI_HEAD_BYTES: u64 = 256 * 1024;
 
-/// The resolution `path` records: EXIF/TIFF tags first, then PNG `pHYs` or
-/// JPEG JFIF density. `None` when it records none.
+/// The resolution `path` records: EXIF/TIFF tags first, then PNG `pHYs`,
+/// JPEG JFIF density or the JPEG 2000 resolution box (which macOS ignores,
+/// #628). `None` when it records none.
 pub fn image_dpi(path: &Path) -> Option<f64> {
     let mut head = Vec::new();
     std::fs::File::open(path)
@@ -125,6 +126,7 @@ pub fn dpi_from_bytes(bytes: &[u8]) -> Option<f64> {
     exif_dpi(bytes)
         .or_else(|| png_dpi(bytes))
         .or_else(|| jfif_dpi(bytes))
+        .or_else(|| jp2_dpi(bytes))
         .filter(|dpi| (1.0..=10_000.0).contains(dpi))
 }
 
@@ -175,6 +177,36 @@ fn jfif_dpi(bytes: &[u8]) -> Option<f64> {
         2 => Some(density * 2.54),
         _ => None,
     }
+}
+
+/// The `jp2h` / `res ` box: the display resolution `resd`, else the capture
+/// resolution `resc`. Each is `numerator / denominator * 10^exponent` pixels
+/// per metre, vertical first.
+fn jp2_dpi(bytes: &[u8]) -> Option<f64> {
+    /// The payload of the first `name` box in `bytes`.
+    fn find<'a>(mut bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+        loop {
+            let header = bytes.get(..8)?;
+            let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+            if length < 8 {
+                return None;
+            }
+            if &header[4..] == name {
+                return bytes.get(8..length);
+            }
+            bytes = bytes.get(length..)?;
+        }
+    }
+    if !bytes.starts_with(b"\0\0\0\x0cjP  ") {
+        return None;
+    }
+    let res = find(find(bytes, b"jp2h")?, b"res ")?;
+    let value = find(res, b"resd")
+        .or_else(|| find(res, b"resc"))?
+        .get(..10)?;
+    let part = |i: usize| f64::from(u16::from_be_bytes([value[i], value[i + 1]]));
+    let per_metre = part(4) / part(6) * 10f64.powi(i32::from(value[9] as i8));
+    per_metre.is_finite().then(|| (per_metre * 0.0254).round())
 }
 
 /// The Viewer Canvas Background preference: the theme's own surface or a

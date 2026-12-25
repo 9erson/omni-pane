@@ -98,9 +98,6 @@ fn every_profiled_target_keeps_dpi_and_the_requested_colour_space() {
             ("gray", "Gray", "Gray"),
             ("srgb", "RGB", "sRGB"),
         ] {
-            if target == FormatId::Jpeg2000 && space == "p3" {
-                continue;
-            }
             let bytes = convert(
                 target,
                 &[
@@ -119,6 +116,8 @@ fn every_profiled_target_keeps_dpi_and_the_requested_colour_space() {
                 number(&props, "DPIWidth").unwrap_or_default()
             };
             assert!((dpi - 300.0).abs() < 1.0, "{label} dpi {dpi}");
+            let recorded = crate::presentation::dpi_from_bytes(&bytes).unwrap_or_default();
+            assert!((recorded - 300.0).abs() < 1.0, "{label} read as {recorded}");
             assert_eq!(text(&props, "ColorModel"), model, "{label}");
             let name = text(&props, "ProfileName");
             assert!(name.contains(profile), "{label} profile {name:?}");
@@ -150,6 +149,18 @@ fn progressive_jpeg_writes_a_progressive_scan() {
     assert!(sof2(&on));
     let off = convert(FormatId::Jpeg, &[("dpi", OptionValue::Int(72))]);
     assert!(!sof2(&off));
+}
+
+#[test]
+fn gif_carries_a_display_p3_profile_and_keeps_its_colour() {
+    let bytes = convert(FormatId::Gif, &[("color_space", choice("p3"))]);
+    let name = text(&properties(&bytes), "ProfileName");
+    assert!(name.contains("P3"), "{name:?}");
+    let [r, g, b, _] = decoded_pixel(&bytes);
+    assert!(
+        r.abs_diff(200) <= 6 && g.abs_diff(40) <= 6 && b.abs_diff(20) <= 6,
+        "decodes to {r} {g} {b}"
+    );
 }
 
 #[test]

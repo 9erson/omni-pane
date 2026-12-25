@@ -1623,8 +1623,7 @@ pub fn fidelity_notes(
             notes.push(FidelityNote {
                 severity: FidelitySeverity::Warning,
                 title: "GIF limits".into(),
-                detail: "At most 256 colours, on/off transparency, no DPI or colour profile."
-                    .into(),
+                detail: "At most 256 colours, on/off transparency and no DPI.".into(),
             });
         }
         if target.is_lossy() && !source.format.is_lossy() {
