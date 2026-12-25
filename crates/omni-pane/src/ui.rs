@@ -1786,6 +1786,7 @@ impl Render for Workspace {
                             active_path,
                             image,
                         );
+                        let transforms = self.inspector_actions(transforms, w, cx);
                         // #624: a multi-selection replaces single-target
                         // transforms with the batch verbs that apply to it.
                         let transforms = match &summary {

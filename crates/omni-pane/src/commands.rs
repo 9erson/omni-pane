@@ -23,8 +23,8 @@ use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, TabQuery, UNBOUND_SHORTCUTS, command_applies, editor_keys,
-    label_context, palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, TabQuery, UNBOUND_SHORTCUTS, editor_keys, label_context,
+    palette_iter, palette_label, rebindable_shortcuts,
 };
 use crate::offer::{FileRows, offered};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
@@ -1470,20 +1470,10 @@ impl Workspace {
                 let Resource::Editor(doc) = active.resource else {
                     return;
                 };
-                let (language, pathed) = self.json_gate_languages(doc);
-                let source = self.state.docs()[&doc].path.clone();
-                if !command_applies(
-                    &crate::command_registry::TabQuery {
-                        tab: Some(active),
-                        sniffed_json_language: Some(&language),
-                        pathed_json_language: Some(&pathed),
-                        active_path: source.as_deref(),
-                        ..Default::default()
-                    },
-                    &cmd,
-                ) {
+                if !self.accepts(&cmd, None, w, cx) {
                     return;
                 }
+                let source = self.state.docs()[&doc].path.clone();
                 let Some(snapshot) = self.editor_text(doc) else {
                     return;
                 };
@@ -1524,15 +1514,7 @@ impl Workspace {
             Command::Terminal => self.add(Resource::Terminal(self.cwd(cx)), false, w, cx),
             Command::RunPythonScript => {
                 let current = self.state.current();
-                let tab = self.state.tab(current);
-                if !crate::command_registry::command_applies(
-                    &crate::command_registry::TabQuery {
-                        tab,
-                        active_path: self.path(current).map(|p| p.as_path()),
-                        ..Default::default()
-                    },
-                    &cmd,
-                ) {
+                if !self.accepts(&cmd, None, w, cx) {
                     return;
                 }
                 let Some(path) = self.path(current) else {
@@ -2559,15 +2541,7 @@ impl Workspace {
                     Resource::Editor(doc) => doc,
                     _ => return,
                 };
-                let (gate_language, _) = self.json_gate_languages(doc);
-                if !crate::command_registry::command_applies(
-                    &crate::command_registry::TabQuery {
-                        tab: Some(active),
-                        sniffed_json_language: Some(&gate_language),
-                        ..Default::default()
-                    },
-                    &cmd,
-                ) {
+                if !self.accepts(&cmd, None, w, cx) {
                     return;
                 }
                 let Some(text) = self.editor_text(doc) else {
@@ -2605,14 +2579,10 @@ impl Workspace {
                 cx.notify();
             }
             Command::BrowserNav(nav) => {
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    &crate::command_registry::TabQuery::tab(active),
-                    &Command::BrowserNav(nav),
-                ) {
+                if !self.accepts(&cmd, None, w, cx) {
                     return;
                 }
+                let current = self.state.current();
                 if let Some(crate::tab_view::TabView::Browser(browser)) = self.views.get(&current) {
                     browser.update(cx, |browser, cx| browser.run_command(nav, w, cx));
                 }
@@ -2633,10 +2603,7 @@ impl Workspace {
             // surfaces refuse quietly, Share resolves targets exactly like
             // Show in Finder and presents deferred.
             Command::Speak => {
-                if !command_applies(
-                    &crate::command_registry::TabQuery::tab(self.state.tab(self.state.current())),
-                    &Command::Speak,
-                ) {
+                if !self.accepts(&Command::Speak, None, w, cx) {
                     return;
                 }
                 self.start_speaking(w, cx);
@@ -2649,30 +2616,20 @@ impl Workspace {
                 crate::speech::step_rate(crate::speech::SLOWER);
             }
             Command::Share => {
-                if !command_applies(
-                    &crate::command_registry::TabQuery {
-                        tab: self.state.tab(self.state.current()),
-                        file_targets: &self.resolve_file_targets(w, cx),
-                        ..Default::default()
-                    },
-                    &Command::Share,
-                ) {
+                if !self.accepts(&Command::Share, explicit.as_deref(), w, cx) {
                     return;
                 }
-                self.share(w, cx);
+                self.share(explicit, w, cx);
             }
             Command::Print => {
                 // #459: one unified Print for Image, PDF and Browser tabs;
                 // every other surface refuses here (the palette row, File
                 // menu and ⌘P hide through `CommandScope::Printable`).
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    &crate::command_registry::TabQuery::tab(active),
-                    &Command::Print,
-                ) {
+                if !self.accepts(&Command::Print, None, w, cx) {
                     return;
                 }
+                let current = self.state.current();
+                let active = self.state.tab(current);
                 match crate::print::print_target(active) {
                     Some(crate::print::PrintTarget::Browser) => {
                         if let Some(crate::tab_view::TabView::Browser(browser)) =
@@ -2938,21 +2895,10 @@ impl Workspace {
                     self.run_image_transform(preset, cx);
                     return;
                 }
-                let current = self.state.current();
-                let active = self.state.tab(current);
-                if !command_applies(
-                    &crate::command_registry::TabQuery {
-                        tab: active,
-                        files: crate::command_registry::FilesGate {
-                            score: self.score_gate(current, cx),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
-                    &Command::Viewer(viewer_command),
-                ) {
+                if !self.accepts(&Command::Viewer(viewer_command), None, w, cx) {
                     return;
                 }
+                let current = self.state.current();
                 if viewer_command
                     == crate::viewer_commands::ViewerCommand::Audio(
                         crate::viewer_commands::AudioCommand::ConvertWithOptions,
@@ -3857,6 +3803,39 @@ impl Workspace {
         }
     }
 
+    /// The runner's side of the one answer (#692): the gate without the
+    /// view's part, so that a view which refuses still says why. A command
+    /// carrying explicit targets is judged against those, not the tab.
+    pub(crate) fn accepts(
+        &self,
+        command: &Command,
+        explicit: Option<&[PathBuf]>,
+        w: &Window,
+        cx: &App,
+    ) -> bool {
+        match explicit {
+            Some(paths) => crate::command_registry::target_scope_applies(
+                command,
+                &crate::file_target::probe_paths(paths),
+            ),
+            None => self.command_gate(w, cx).judge(command, true),
+        }
+    }
+
+    /// What the Inspector offers as actions for the active tab: its rows
+    /// that the gate allows.
+    pub(crate) fn inspector_actions(
+        &self,
+        rows: Vec<(&'static str, Command)>,
+        w: &Window,
+        cx: &App,
+    ) -> Vec<(&'static str, Command)> {
+        let gate = self.command_gate(w, cx);
+        rows.into_iter()
+            .filter(|(_, command)| gate.allows(command))
+            .collect()
+    }
+
     /// The active tab's File > Export rows (#657).
     pub(crate) fn export_rows(&self, w: &Window, cx: &App) -> Vec<(&'static str, Command)> {
         let gate = self.command_gate(w, cx);
@@ -4012,13 +3991,14 @@ impl CommandGate<'_> {
                     pathed_json_language: Some(self.pathed_json_language.as_str()),
                     active_path: self.active_path,
                     files: self.files_gate,
-                    // No export row is scoped to file targets.
-                    file_targets: if crate::command_registry::is_export(command) {
-                        &[]
-                    } else {
+                    // Resolving them stats the paths, so only the rows
+                    // scoped to them pay for it.
+                    file_targets: if crate::command_registry::is_target_scoped(command) {
                         self.file_targets.get_or_init(|| {
                             self.workspace.resolve_file_targets(self.window, self.cx)
                         })
+                    } else {
+                        &[]
                     },
                     path_facts: Some(&self.path_facts),
                 },

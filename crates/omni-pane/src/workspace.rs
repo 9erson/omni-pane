@@ -2573,8 +2573,16 @@ impl Workspace {
     /// like Show in Finder, and the picker presents deferred with no GPUI
     /// App borrow held. No network call of our own — the system picker
     /// owns the sharing.
-    pub(super) fn share(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let targets = self.resolve_file_targets(w, cx);
+    pub(super) fn share(
+        &mut self,
+        explicit: Option<Vec<PathBuf>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = match &explicit {
+            Some(paths) => crate::file_target::probe_paths(paths),
+            None => self.resolve_file_targets(w, cx),
+        };
         if !crate::file_target::file_target_applies(&targets) {
             return;
         }

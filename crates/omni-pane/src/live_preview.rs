@@ -362,21 +362,7 @@ impl Workspace {
             Command::PreviewHtml | Command::EditHtmlSource | Command::SplitHtml => Kind::Html,
             _ => Kind::Markdown,
         };
-        let active = self.state.tab(tab);
-        let languages = active.and_then(|t| match t.resource {
-            Resource::Editor(d) => Some(self.json_gate_languages(d)),
-            _ => None,
-        });
-        if !crate::command_registry::command_applies(
-            &crate::command_registry::TabQuery {
-                tab: active,
-                sniffed_json_language: languages.as_ref().map(|l| l.0.as_str()),
-                pathed_json_language: languages.as_ref().map(|l| l.1.as_str()),
-                active_path: self.path(tab).map(|p| p.as_path()),
-                ..Default::default()
-            },
-            &command,
-        ) {
+        if !self.accepts(&command, None, w, cx) {
             return;
         }
         if kind == Kind::Markdown && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
