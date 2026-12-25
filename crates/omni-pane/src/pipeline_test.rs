@@ -76,8 +76,15 @@ fn build_validate_save_and_run_a_two_step_chain(cx: &mut TestAppContext) {
 
     assert!(rows(&h, cx).contains(&"Shrink".to_owned()));
     show_inspector(&h, cx);
-    assert!(h.drawn(cx, "inspector-transform-Run Pipeline: Shrink"));
+    // Image pipelines now live in the docked toolbar's Convert menu (#721).
+    assert!(!h.drawn(cx, "inspector-transform-Run Pipeline: Shrink"));
     let command = Command::RunPipeline(preset_key(&recipe.id));
+    let on_toolbar = h.with(cx, |ws, w, cx| {
+        ws.tab_toolbar(ws.state.current(), w, cx)
+            .and_then(|t| t.group("convert").cloned())
+            .is_some_and(|g| g.tools().any(|t| t.command == command))
+    });
+    assert!(on_toolbar, "Shrink pipeline missing from Convert menu");
     h.with(cx, |ws, w, cx| ws.run(command, w, cx));
     assert!(h.with(cx, |ws, _, _| !ws.has_overlay()));
     assert!(image::open(h.file("photo.jpg")).is_ok());
