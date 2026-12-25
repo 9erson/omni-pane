@@ -193,7 +193,7 @@ if [ "$ext" = pdf ]; then cp '{}' "$out/$name"; else echo "$ext" > "$out/$name";
 }
 
 #[cfg(unix)]
-struct FakePages;
+pub(crate) struct FakePages;
 
 #[cfg(unix)]
 impl crate::thumbnail::PdfPages for FakePages {

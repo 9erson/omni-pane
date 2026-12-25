@@ -24,7 +24,7 @@ use omni_core::convert::{
     FormatCategory, FormatId, OperationKind, OptionField, OptionKind, OptionSchema, OptionValue,
     OptionValues, OutputPolicy, RouteProvider, SourceInfo, TargetOption, ValidationError,
 };
-use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
+use omni_core::jobs::Job;
 use omni_core::route_executor::{self, FileJob, Route};
 use omni_core::tools::ToolCapabilities;
 
@@ -132,24 +132,6 @@ impl BatchState {
             provider: RouteProvider::PlannedOnly,
         }]
     }
-}
-
-/// The file a vector job reads: the unsaved text written into the job's own
-/// stage, or `source` when the file on disk already matches.
-fn draft_source(
-    draft: &Option<(String, String)>,
-    stage: &JobStage,
-    source: &Path,
-) -> Result<PathBuf, String> {
-    let Some((extension, text)) = draft else {
-        return Ok(source.to_path_buf());
-    };
-    if std::fs::read(source).is_ok_and(|bytes| bytes == text.as_bytes()) {
-        return Ok(source.to_path_buf());
-    }
-    let staged = stage.file(&format!("draft.{extension}"));
-    std::fs::write(&staged, text).map_err(|e| e.to_string())?;
-    Ok(staged)
 }
 
 /// Whether one of the named vector commands (#630) applies to `format`.
@@ -1836,7 +1818,10 @@ impl Workspace {
             | RouteProvider::Office { .. }
             | RouteProvider::Audio { .. }
             | RouteProvider::Video { .. }
-            | RouteProvider::Ffmpeg { .. } => {
+            | RouteProvider::Ffmpeg { .. }
+            | RouteProvider::Vector { .. }
+            | RouteProvider::Book { .. }
+            | RouteProvider::Slides { .. } => {
                 let draft = if matches!(opt.provider, RouteProvider::TextExport { .. }) {
                     let Some(snapshot) = editor_snapshot else {
                         self.report_toast("Missing text snapshot", cx);
@@ -1864,74 +1849,6 @@ impl Workspace {
                     },
                 )
             }
-            RouteProvider::Book { target } => {
-                let engines = crate::engines::current_registry(cx);
-                let class = if matches!(opt.engine, convert::EngineTier::OptionalCli(_)) {
-                    ConcurrencyClass::HeavyExclusive
-                } else {
-                    ConcurrencyClass::CpuBounded
-                };
-                Job::new(
-                    JobKind::Convert,
-                    class,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let made = omni_core::book_convert::execute(
-                            ctx,
-                            engines,
-                            source,
-                            draft.as_ref().map(|(_, text)| text.as_str()),
-                            target,
-                            &values,
-                            &stage,
-                            &wanted,
-                        )?;
-                        for (staged, name) in made {
-                            let wanted = wanted.with_file_name(name);
-                            ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                        }
-                        Ok(())
-                    },
-                )
-            }
-            RouteProvider::Vector { op, target } => {
-                let engines = crate::engines::current_registry(cx);
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::CpuBounded,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let input = draft_source(&draft, &stage, source)?;
-                        let staged = omni_core::vector_convert::execute(
-                            op,
-                            target,
-                            &input,
-                            &stage,
-                            &values,
-                            engines,
-                            &|| ctx.is_cancelled(),
-                        )?;
-                        let output = omni_core::vector_convert::publish(
-                            ctx,
-                            &staged,
-                            &wanted,
-                            Collision::NumberFrom(1),
-                        )?;
-                        if operation == OperationKind::Optimize {
-                            ctx.completion_message(crate::jobs::size_delta_message(
-                                &input, &output,
-                            ));
-                        } else if let Some(note) = staged.note {
-                            ctx.completion_message(note);
-                        }
-                        Ok(())
-                    },
-                )
-            }
             RouteProvider::Still { target } => {
                 let Some(sheet) = self.convert_sheet_mut() else {
                     return;
@@ -1943,30 +1860,6 @@ impl Workspace {
                     Some(job) => job,
                     None => return,
                 }
-            }
-            RouteProvider::Slides { target } => {
-                // Slide pictures are drawn by the app's own PDF engine.
-                crate::pdf::register_thumbnail_pages();
-                let engines = crate::engines::current_registry(cx);
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::HeavyExclusive,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let files = omni_core::slides::convert(
-                            engines,
-                            source,
-                            target,
-                            &values,
-                            &stage,
-                            &|| ctx.is_cancelled(),
-                        )?;
-                        omni_core::slides::publish(ctx, &files, &wanted, Collision::NumberFrom(1))?;
-                        Ok(())
-                    },
-                )
             }
             RouteProvider::PdfExport(kind) => crate::pdf::job(title, base_path, kind, values),
             RouteProvider::Viewer { .. }
@@ -1985,6 +1878,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Slide pictures are drawn by the app's own PDF engine.
+        crate::pdf::register_thumbnail_pages();
         self.dismiss_overlay();
         self.ensure_visible(window, cx);
         JobManager::global(cx).update(cx, |jobs, cx| {

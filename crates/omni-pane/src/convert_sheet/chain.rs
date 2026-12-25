@@ -330,6 +330,7 @@ impl Workspace {
     ) {
         // A recipe can run without any sheet having opened.
         crate::svg_raster::register_converters();
+        crate::pdf::register_thumbnail_pages();
         let flatten = plan.needs_flattener().then(crate::pdf::pipeline_flattener);
         match plan.into_job_with(crate::engines::current_registry(cx), password, flatten) {
             Ok(job) => {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::{
     EngineTier, FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
     RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
-    base_output_name, engine_choices, exec, fidelity_notes, registry_routes, resolve_route,
+    base_output_name, engine_choices, fidelity_notes, registry_routes, resolve_route,
     resolve_route_for_options, schema, target_option,
 };
 use crate::archive_create::Entry;
@@ -429,7 +429,7 @@ impl BatchPlan {
             class,
             "Batch into ZIP",
             first.into_iter().collect(),
-            move |ctx, _| run_packed(ctx, tools, &self.items, &wanted, collision),
+            move |ctx, _| run_packed(ctx, tools, self.operation, &self.items, &wanted, collision),
         ))
     }
 
@@ -495,19 +495,17 @@ impl BatchPlan {
                 Some(ItemPlan::Run {
                     target,
                     provider,
+                    engine,
                     wanted,
                     values,
-                    ..
                 }) => {
-                    let ran = run_item(
-                        ctx,
-                        tools,
-                        source,
-                        (*target, *provider),
-                        wanted,
-                        values,
-                        collision,
-                    )?;
+                    let route = Route {
+                        provider: *provider,
+                        target: *target,
+                        operation,
+                        engine: *engine,
+                    };
+                    let ran = run_item(ctx, tools, source, route, wanted, values, collision)?;
                     if operation == OperationKind::Optimize {
                         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
                         let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,6 +542,7 @@ impl BatchPlan {
 fn run_packed(
     ctx: &JobContext,
     tools: &ToolRegistry,
+    operation: OperationKind,
     items: &[BatchItem],
     wanted: &Path,
     collision: Collision,
@@ -562,9 +561,9 @@ fn run_packed(
         let ItemPlan::Run {
             target,
             provider,
+            engine,
             wanted,
             values,
-            ..
         } = &item.plan
         else {
             if let ItemPlan::Skip(reason) = &item.plan {
@@ -576,13 +575,19 @@ fn run_packed(
             continue;
         };
         ctx.step(format!("Converting {}/{}", index + 1, items.len()));
+        let route = Route {
+            provider: *provider,
+            target: *target,
+            operation,
+            engine: *engine,
+        };
         match stage_outputs(
             ctx,
             tools,
             &stage,
             index,
             item,
-            (*target, *provider),
+            route,
             wanted,
             values,
             &mut stages,
@@ -618,102 +623,25 @@ fn run_packed(
     Ok(())
 }
 
-/// One item's outputs inside `stage`, each with the name it takes in the ZIP.
+/// One item's outputs, staged under `stage`, each with the name it takes in
+/// the ZIP.
+#[allow(clippy::too_many_arguments)]
 fn stage_outputs(
     ctx: &JobContext,
     tools: &ToolRegistry,
     stage: &JobStage,
     index: usize,
     item: &BatchItem,
-    (target, provider): (FormatId, RouteProvider),
+    route: Route,
     wanted: &Path,
     values: &OptionValues,
     stages: &mut Vec<JobStage>,
     already_optimized: &mut u64,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    let name_of = |path: &Path| {
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| "Missing file name".to_owned())
-    };
     // Equal names from different folders must not collide on disk.
     let folder = stage.path().join(format!("item{index}"));
     std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
-    if let RouteProvider::Vector { op, target } = provider {
-        // A vector source may yield several pages.
-        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
-        let made = crate::vector_convert::execute(
-            op,
-            target,
-            &item.source,
-            &pages,
-            values,
-            tools,
-            &|| ctx.is_cancelled(),
-        )?;
-        return made
-            .files
-            .iter()
-            .map(|file| {
-                // Out of the page stage before it removes itself.
-                let kept = folder.join(name_of(file)?);
-                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
-                let name = if made.files.len() == 1 {
-                    name_of(wanted)?
-                } else {
-                    name_of(&kept)?
-                };
-                Ok((kept, name))
-            })
-            .collect();
-    }
-    if let RouteProvider::Book { target } = provider {
-        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
-        let made = crate::book_convert::execute(
-            ctx,
-            tools,
-            &item.source,
-            None,
-            target,
-            values,
-            &pages,
-            wanted,
-        )?;
-        return made
-            .into_iter()
-            .map(|(file, name)| {
-                let kept = folder.join(&name);
-                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
-                Ok((kept, name))
-            })
-            .collect();
-    }
-    if let RouteProvider::Slides { target } = provider {
-        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
-        let files = crate::slides::convert(tools, &item.source, target, values, &pages, &|| {
-            ctx.is_cancelled()
-        })?;
-        return files
-            .iter()
-            .map(|file| {
-                let kept = folder.join(name_of(file)?);
-                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
-                let name = if files.len() == 1 {
-                    name_of(wanted)?
-                } else {
-                    name_of(&kept)?
-                };
-                Ok((kept, name))
-            })
-            .collect();
-    }
     let own = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
-    let route = Route {
-        provider,
-        target,
-        operation: OperationKind::Convert,
-        engine: EngineTier::BuiltIn,
-    };
     let done = route_executor::execute(
         ctx,
         tools,
@@ -750,60 +678,20 @@ fn run_item(
     ctx: &JobContext,
     tools: &ToolRegistry,
     source: &Path,
-    (target, provider): (FormatId, RouteProvider),
+    route: Route,
     wanted: &Path,
     values: &OptionValues,
     collision: Collision,
 ) -> Result<Ran, String> {
-    let wrote = |output| Ran {
-        output,
-        already_optimized: false,
-    };
-    let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-    if let RouteProvider::Vector { op, target } = provider {
-        let staged =
-            crate::vector_convert::execute(op, target, source, &stage, values, tools, &|| {
-                ctx.is_cancelled()
-            })?;
-        if let Some(note) = &staged.note {
-            ctx.completion_message(note.clone());
-        }
-        return crate::vector_convert::publish(ctx, &staged, wanted, collision).map(wrote);
-    }
-    if let RouteProvider::Book { target } = provider {
-        let made =
-            crate::book_convert::execute(ctx, tools, source, None, target, values, &stage, wanted)?;
-        let mut output = None;
-        for (staged, name) in made {
-            output = Some(ctx.publish(&staged, &wanted.with_file_name(name), collision)?);
-        }
-        return output
-            .map(wrote)
-            .ok_or_else(|| "Nothing was written".into());
-    }
-    if let RouteProvider::Slides { target } = provider {
-        let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
-            ctx.is_cancelled()
-        })?;
-        return crate::slides::publish(ctx, &files, wanted, collision).map(wrote);
-    }
-    let route = Route {
-        provider,
-        target,
-        // The batch reports its own running total for Optimize.
-        operation: OperationKind::Convert,
-        engine: EngineTier::BuiltIn,
-    };
-    let done = route_executor::execute(
+    let (output, done) = route_executor::convert_beside(
         ctx,
         tools,
         route,
         Source::file(source),
         values,
-        &stage,
         wanted,
+        collision,
     )?;
-    let output = route_executor::publish(ctx, &done.outputs, wanted, collision)?;
     if let Some(note) = done.message(&output) {
         ctx.completion_message(note);
     }
@@ -811,103 +699,6 @@ fn run_item(
         output,
         already_optimized: done.already_optimized(),
     })
-}
-
-/// Run one resolved route from `source` into the not yet existing `staged`
-/// file, which must sit in a private [`JobStage`].
-pub(crate) fn produce(
-    ctx: &JobContext,
-    tools: &ToolRegistry,
-    source: &Path,
-    target: FormatId,
-    provider: RouteProvider,
-    values: &OptionValues,
-    staged: &Path,
-) -> Result<(), String> {
-    match provider {
-        RouteProvider::Image { .. }
-        | RouteProvider::PdfStamp
-        | RouteProvider::ImagesToPdf
-        | RouteProvider::TextExport { .. }
-        | RouteProvider::Table { .. }
-        | RouteProvider::PdfCompress
-        | RouteProvider::Archive { .. }
-        | RouteProvider::Font { .. }
-        | RouteProvider::Office { .. }
-        | RouteProvider::Audio { .. }
-        | RouteProvider::Video { .. }
-        | RouteProvider::Ffmpeg { .. } => {
-            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
-            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
-            let route = Route {
-                provider,
-                target,
-                // Callers that stage one file report their own totals.
-                operation: OperationKind::Convert,
-                engine: EngineTier::BuiltIn,
-            };
-            let done = route_executor::execute(
-                ctx,
-                tools,
-                route,
-                Source::file(source),
-                values,
-                &stage,
-                staged,
-            )?;
-            match done.outputs.as_slice() {
-                [only] => std::fs::rename(&only.path, staged).map_err(|e| e.to_string()),
-                _ => Err("A multi-file result cannot feed a pipeline step".into()),
-            }
-        }
-        RouteProvider::Vector { op, target } => {
-            // Single-output callers only: [`run_item`] publishes every page.
-            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
-            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
-            let made =
-                crate::vector_convert::execute(op, target, source, &stage, values, tools, &|| {
-                    ctx.is_cancelled()
-                })?;
-            match made.files.as_slice() {
-                [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
-                _ => Err("A multi-page result cannot feed a pipeline step".into()),
-            }
-        }
-        RouteProvider::Slides { target } => {
-            // Single-output callers only: [`run_item`] publishes every slide.
-            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
-            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
-            let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
-                ctx.is_cancelled()
-            })?;
-            match files.as_slice() {
-                [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
-                _ => Err("A multi-slide result cannot feed a pipeline step".into()),
-            }
-        }
-        RouteProvider::Book { target } => {
-            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
-            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
-            let made = crate::book_convert::execute(
-                ctx, tools, source, None, target, values, &stage, staged,
-            )?;
-            match made.as_slice() {
-                [(only, _)] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
-                _ => Err("A multi-page result cannot feed a pipeline step".into()),
-            }
-        }
-        RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
-        RouteProvider::Capture | RouteProvider::Website => {
-            return Err("Capture one page at a time".into());
-        }
-        RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
-        RouteProvider::Viewer { .. } | RouteProvider::PdfExport(_) => {
-            return Err("Export one file at a time".into());
-        }
-        RouteProvider::PlannedOnly => {
-            Err(format!("{} output is not available yet", target.label()))
-        }
-    }
 }
 
 #[cfg(test)]

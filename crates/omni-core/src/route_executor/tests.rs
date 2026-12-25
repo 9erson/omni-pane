@@ -1,11 +1,14 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::archive_create::Entry;
 use crate::convert::{
     BatchRequest, BatchSource, OptionValue, OutputPolicy, SourceInfo, plan_batch, resolve_route,
 };
 use crate::jobs::{JobItemOutcome, JobQueue, JobState, SchedulerPolicy};
+use crate::pipeline::{PipelineRecipe, PipelineStep, validate_pipeline};
 use crate::tools::{ToolCapabilities, ToolId, ToolRegistry};
 
 fn tools() -> &'static ToolRegistry {
@@ -591,4 +594,250 @@ fn a_missing_engine_is_named_for_audio_video_and_documents() {
         );
         assert!(!wanted.exists(), "{name}");
     }
+}
+
+/// A comic of two pages.
+fn comic(dir: &Path) -> PathBuf {
+    let entries: Vec<_> = ["1.png", "2.png"]
+        .iter()
+        .map(|name| {
+            let page = dir.join(name);
+            png(&page);
+            Entry::file(&page, (*name).to_owned()).unwrap()
+        })
+        .collect();
+    let path = dir.join("comic.cbz");
+    let packed = path.clone();
+    finish(Job::new(
+        JobKind::Convert,
+        ConcurrencyClass::CpuBounded,
+        "Comic",
+        vec![dir.join("1.png")],
+        move |ctx, _| crate::archive_create::pack_zip(ctx, &entries, &packed, None),
+    ));
+    std::fs::remove_file(dir.join("1.png")).unwrap();
+    std::fs::remove_file(dir.join("2.png")).unwrap();
+    path
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn zipped(path: &Path) -> Vec<String> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut names: Vec<_> = (0..archive.len())
+        .map(|index| archive.by_index(index).unwrap().name().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The files the sheet, a batch and a packed batch make from `source`.
+fn made_everywhere(
+    tools: &'static ToolRegistry,
+    caps: &ToolCapabilities,
+    source: &Path,
+    target: FormatId,
+    wanted_name: &str,
+) -> [Vec<String>; 3] {
+    let info = SourceInfo::from_path(source).unwrap();
+    let found = resolve_route(&info, OperationKind::Convert, target, None, caps)
+        .unwrap()
+        .route;
+    let sheet = tempfile::tempdir().unwrap();
+    let record = finish(job(
+        tools,
+        file_job(
+            source,
+            Route::from(&found),
+            found.schema.defaults(&info),
+            &sheet.path().join(wanted_name),
+        ),
+    ));
+    assert_eq!(record.state, JobState::Succeeded, "{:?}", record.outcomes);
+
+    let request = |folder: &Path| BatchRequest {
+        operation: OperationKind::Convert,
+        target: Some(target),
+        values: OptionValues::new(),
+        output: OutputPolicy::Folder(folder.to_path_buf()),
+    };
+    let sources = [BatchSource::probe(source)];
+    let batch = tempfile::tempdir().unwrap();
+    finish(plan_batch(&sources, &request(batch.path()), caps).into_job(tools));
+    let packed = tempfile::tempdir().unwrap();
+    finish(
+        plan_batch(&sources, &request(packed.path()), caps)
+            .into_packed_job(tools)
+            .unwrap(),
+    );
+    [
+        listing(sheet.path()),
+        listing(batch.path()),
+        zipped(&packed.path().join("Converted.zip")),
+    ]
+}
+
+#[test]
+fn several_outputs_keep_their_format_names_from_every_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = comic(dir.path());
+
+    let made = made_everywhere(
+        tools(),
+        &ToolCapabilities::default(),
+        &source,
+        FormatId::Png,
+        "comic.png",
+    );
+
+    for names in made {
+        assert_eq!(names, ["comic-001.png", "comic-002.png"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn slide_pictures_are_numbered_after_the_wanted_name() {
+    use crate::slides::{fixtures, tests};
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("three.pdf");
+    std::fs::write(&pdf, fixtures::pdf_of(3)).unwrap();
+    let source = dir.path().join("deck.pptx");
+    std::fs::write(&source, fixtures::pptx()).unwrap();
+    let tools: &'static ToolRegistry = Box::leak(Box::new(tests::fake_office(&dir, &pdf)));
+    crate::thumbnail::set_pdf_pages(&tests::FakePages);
+    let caps = tools.rescan();
+
+    let made = made_everywhere(tools, &caps, &source, FormatId::Png, "deck.png");
+
+    for names in made {
+        assert_eq!(
+            names,
+            ["deck-slide1.png", "deck-slide2.png", "deck-slide3.png"]
+        );
+    }
+}
+
+#[test]
+fn a_book_takes_unsaved_text_and_the_wanted_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.md");
+    std::fs::write(&source, "# Saved\n").unwrap();
+    let (route, values) = route(&source, OperationKind::Convert, FormatId::Epub);
+    let wanted = dir.path().join("picked.epub");
+    let mut request = file_job(&source, route, values, &wanted);
+    request.draft = Some(("md".into(), "# Unsaved\n".into()));
+
+    let record = finish(job(tools(), request));
+
+    assert_eq!(record.names, ["picked.epub"], "{:?}", record.outcomes);
+    let mut book = zip::ZipArchive::new(std::fs::File::open(wanted).unwrap()).unwrap();
+    let text: String = (0..book.len())
+        .map(|index| {
+            let mut member = Vec::new();
+            book.by_index(index)
+                .unwrap()
+                .read_to_end(&mut member)
+                .unwrap();
+            String::from_utf8_lossy(&member).into_owned()
+        })
+        .collect();
+    assert!(
+        text.contains("Unsaved") && !text.contains("Saved"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_unsaved_drawing_is_optimized_from_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.svg");
+    std::fs::write(&source, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    let (route, values) = route(&source, OperationKind::Optimize, FormatId::Svg);
+    let wanted = dir.path().join("small.svg");
+    let mut request = file_job(&source, route, values, &wanted);
+    request.draft = Some((
+        "svg".into(),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"7\"/>".into(),
+    ));
+
+    let record = finish(job(tools(), request));
+
+    assert!(
+        std::fs::read_to_string(wanted)
+            .unwrap()
+            .contains("width=\"7\""),
+        "{:?}",
+        record.outcomes
+    );
+}
+
+#[test]
+fn an_e_book_made_by_an_outside_tool_makes_a_batch_heavy() {
+    let dir = tempfile::tempdir().unwrap();
+    let engines = tempfile::tempdir().unwrap();
+    std::fs::write(engines.path().join("ebook-convert"), "").unwrap();
+    let (_, caps) = fake_tools(engines.path());
+    let class = |name: &str| {
+        let source = dir.path().join(name);
+        std::fs::write(&source, "# x\n").unwrap();
+        let plan = plan_batch(
+            &[BatchSource::probe(&source)],
+            &BatchRequest {
+                operation: OperationKind::Convert,
+                target: Some(FormatId::Epub),
+                values: OptionValues::new(),
+                output: OutputPolicy::Sibling,
+            },
+            &caps,
+        );
+        assert_eq!(
+            plan.runnable(),
+            1,
+            "{:?}",
+            plan.skipped().collect::<Vec<_>>()
+        );
+        let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
+        let id = queue.enqueue(plan.into_job(tools()), 0);
+        queue.get(id).unwrap().class()
+    };
+
+    assert_eq!(class("a.mobi"), ConcurrencyClass::HeavyExclusive);
+    assert_eq!(class("a.md"), ConcurrencyClass::CpuBounded);
+}
+
+#[test]
+fn a_pipeline_step_that_would_make_several_files_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = comic(dir.path());
+    let recipe = PipelineRecipe {
+        name: "Pages".into(),
+        steps: vec![PipelineStep::Convert {
+            target: "png".into(),
+            options: Default::default(),
+        }],
+        ..PipelineRecipe::default()
+    };
+    let plan = validate_pipeline(
+        &recipe,
+        &[BatchSource::probe(&source)],
+        &ToolCapabilities::default(),
+    )
+    .unwrap();
+
+    let record = finish(plan.into_job(tools(), None).unwrap());
+
+    let outcomes = format!("{:?}", record.outcomes);
+    assert!(
+        outcomes.contains("A multi-page result cannot feed a pipeline step"),
+        "{outcomes}"
+    );
+    assert_eq!(listing(dir.path()), ["comic.cbz"]);
 }

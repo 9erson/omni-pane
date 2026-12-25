@@ -13,7 +13,7 @@ mod parse;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use convert::{convert, publish};
+pub use convert::convert;
 pub use export::{export_media_zip, export_text, to_markdown, to_text};
 pub use parse::{embedded_thumbnail, read_deck};
 

@@ -13,7 +13,7 @@ pub use trace::{MAX_TRACE_PIXELS, TraceDetail, TraceMode, trace_image};
 
 use crate::convert::exec::SvgSize;
 use crate::convert::{FormatId, OptionValue, OptionValues};
-use crate::jobs::{Collision, JobContext, JobStage};
+use crate::jobs::JobStage;
 use crate::tools::{ToolId, ToolLimits, ToolRegistry};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -181,30 +181,6 @@ fn cad(
         other => return Err(format!("{} is not a drawing export", other.label())),
     }
     Ok(note)
-}
-
-/// Publishes the staged files: the first as `wanted`, later pages beside it.
-pub fn publish(
-    ctx: &JobContext,
-    staged: &Staged,
-    wanted: &Path,
-    collision: Collision,
-) -> Result<PathBuf, String> {
-    let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-    let mut first = None;
-    for (index, file) in staged.files.iter().enumerate() {
-        let requested = match index {
-            0 => wanted.to_owned(),
-            _ => wanted.with_file_name(format!(
-                "{stem}-page{}.{}",
-                index + 1,
-                file.extension().unwrap_or_default().to_string_lossy()
-            )),
-        };
-        let output = ctx.publish(file, &requested, collision)?;
-        first.get_or_insert(output);
-    }
-    first.ok_or_else(|| "The engine wrote no output".into())
 }
 
 fn int(values: &OptionValues, key: &str, default: i64) -> i64 {
