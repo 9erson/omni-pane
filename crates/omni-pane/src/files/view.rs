@@ -13,6 +13,7 @@ use gpui::prelude::{
     FluentBuilder as _, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _,
 };
+use gpui::{AccessibleAction, Role};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Div, DragMoveEvent,
     ExternalPaths, Focusable as _, FontWeight, Hsla, Image, ImageFormat, KeyDownEvent, MouseButton,
@@ -20,6 +21,7 @@ use gpui::{
     UniformListDecoration, Window, anchored, canvas, deferred, div, img, px, uniform_list,
 };
 use gpui_base::A11yDisabledExt as _;
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
     button::ButtonVariants as _,
@@ -37,6 +39,7 @@ use omni_core::explorer_row_style::{
     ResolvedRowStyle, Rgb, RowSelectionInput, RowSelectionState, ThemePaletteInput,
     classify_row_selection, resolve_row_style,
 };
+use omni_core::explorer_row_style::{accessible_row_name, position_in_set};
 use omni_core::favorites::RowSection;
 use omni_core::marquee::{marquee_drag_started, marquee_row_range};
 use omni_core::pane_menu::MenuDescriptor;
@@ -1137,7 +1140,7 @@ impl Files {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&self.input).small()),
+                    .child(Input::new(&self.input).small().aria_label("New folder")),
             )
             .into_any_element()
     }
@@ -1194,15 +1197,26 @@ impl Files {
         &mut self,
         i: usize,
         section: SidebarSection,
+        levels: &[usize],
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chevron = if self.collapsed.contains(&section) {
-            "›"
-        } else {
-            "⌄"
-        };
+        let collapsed = self.collapsed.contains(&section);
+        let chevron = if collapsed { "›" } else { "⌄" };
+        let workspace = cx.weak_entity();
         div()
             .id(("header", i))
+            .role(Role::TreeItem)
+            .aria_label(section.title())
+            .aria_level(1)
+            .aria_expanded(!collapsed)
+            .when(!levels.is_empty(), |d| {
+                let (position, size) = position_in_set(levels, i);
+                d.aria_position_in_set(position).aria_size_of_set(size)
+            })
+            .when(collapsed, |d| d.aria_description("collapsed"))
+            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                let _ = workspace.update(cx, |this, cx| this.toggle_section(section, cx));
+            })
             .flex()
             .items_center()
             .gap_1()
@@ -1224,7 +1238,21 @@ impl Files {
             )
             .into_any_element()
     }
-    fn row(&mut self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Every row's nesting level in row order, for positions in a set.
+    fn row_levels(&self) -> Vec<usize> {
+        let tree = self.history.current().is_none();
+        self.rows
+            .iter()
+            .map(|row| match row.section.header() {
+                Some(_) => 1,
+                None if tree => row.depth + 2,
+                None => 1,
+            })
+            .collect()
+    }
+
+    /// `levels` is empty while no screen reader is listening.
+    fn row(&mut self, i: usize, levels: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let row = self.rows[i].clone();
         let p = row.path.clone();
         let tree = self.history.current().is_none();
@@ -1232,7 +1260,7 @@ impl Files {
         // preview, context menu, drag or drop; headers only toggle their
         // section.
         if let Some(section) = row.section.header() {
-            return self.header_row(i, section, cx);
+            return self.header_row(i, section, levels, cx);
         }
         // #265: `Empty` placeholder rows are fully inert — no icon, star,
         // chevron, git dot, favorite star, hover/selection highlight,
@@ -1241,6 +1269,14 @@ impl Files {
         if row.placeholder {
             return div()
                 .id(("entry", i))
+                .role(if tree { Role::TreeItem } else { Role::Row })
+                .aria_label("Empty")
+                .when(!levels.is_empty(), |d| {
+                    let (position, size) = position_in_set(levels, i);
+                    d.aria_level(levels[i])
+                        .aria_position_in_set(position)
+                        .aria_size_of_set(size)
+                })
                 .flex()
                 .items_center()
                 .h(px(24.))
@@ -1336,6 +1372,8 @@ impl Files {
             Some(
                 div()
                     .id(("fav-star", i))
+                    .role(Role::Button)
+                    .aria_label(tip)
                     .flex_shrink_0()
                     .cursor_pointer()
                     .size(px(13.))
@@ -1621,6 +1659,50 @@ impl Files {
             }
             line = drop_line;
         }
+        let full_name = row.label.clone().unwrap_or_else(|| name(&row.path));
+        let selection = self.row_selection_state(&row);
+        let git = self.git_badges.get(&row.path).copied();
+        line = line
+            .role(if tree { Role::TreeItem } else { Role::Row })
+            .aria_label(accessible_row_name(
+                &full_name,
+                // A directory tab has a Kind cell.
+                tree.then_some(row.kind.as_str()),
+                &[
+                    (row.favorite, "favorite"),
+                    (git == Some(git_status::Badge::Modified), "modified"),
+                    (git == Some(git_status::Badge::Untracked), "untracked"),
+                    (row.missing, "unavailable"),
+                ],
+            ))
+            .aria_selected(selection != RowSelectionState::Unselected)
+            .when(tree && row.folder, |d| d.aria_expanded(expanded))
+            // The list keeps keyboard focus; the highlighted row is what
+            // assistive technology is told about.
+            .when(
+                selection == RowSelectionState::Primary && !inline_rename,
+                |d| d.aria_active_descendant(),
+            );
+        if !levels.is_empty() {
+            let (position, size) = position_in_set(levels, i);
+            line = line.aria_position_in_set(position).aria_size_of_set(size);
+            let mut said = Vec::new();
+            if tree {
+                line = line.aria_level(levels[i]);
+                // macOS is not given level, position or expansion, so they
+                // are also said in words.
+                said.push(format!("level {}, {position} of {size}", levels[i]));
+                if row.folder {
+                    said.push(if expanded { "expanded" } else { "collapsed" }.to_owned());
+                }
+            } else {
+                line = line.aria_row_index(i + 1);
+                said.extend(self.hidden_cells(&row));
+            }
+            if !said.is_empty() {
+                line = line.aria_description(said.join(", "));
+            }
+        }
         if tree {
             // The disclosure arrow toggles expansion only. #260: it reacts on
             // mouse-down and stops propagation there, so its press never
@@ -1633,7 +1715,15 @@ impl Files {
                 .flex_shrink_0()
                 .text_color(token_hsla(style.secondary_fg));
             chevron = if row.folder {
+                let workspace = cx.weak_entity();
+                let folder = row.path.clone();
+                let verb = if expanded { "Collapse" } else { "Expand" };
                 chevron
+                    .role(Role::Button)
+                    .aria_label(format!("{verb} {full_name}"))
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        let _ = workspace.update(cx, |this, cx| this.toggle(folder.clone(), cx));
+                    })
                     .child(if expanded { "⌄" } else { "›" })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1657,7 +1747,6 @@ impl Files {
         // the tooltip carries the complete untruncated case-exact filename.
         // Header rows take another render path and `Empty` placeholders are
         // non-interactive, so only selectable rows get a tooltip.
-        let full_name = row.label.clone().unwrap_or_else(|| name(&row.path));
         // #358: the primary label uses the theme-aware selected foreground
         // (brightened in Dark mode for AA contrast); unselected rows resolve
         // to the ambient foreground, so resting rows are unchanged.
@@ -1668,7 +1757,7 @@ impl Files {
                 .min_w_0()
                 .truncate()
                 .text_color(cx.theme().muted_foreground)
-                .child(full_name)
+                .child(full_name.clone())
                 .into_any_element()
         } else {
             // Tooltip requires a stateful element.
@@ -1679,8 +1768,11 @@ impl Files {
                 .truncate()
                 .text_color(name_fg)
                 .child(full_name.clone())
-                .tooltip(move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                    gpui_component::tooltip::Tooltip::new(full_name.clone()).build(window, cx)
+                .tooltip({
+                    let full_name = full_name.clone();
+                    move |window: &mut gpui::Window, cx: &mut gpui::App| {
+                        gpui_component::tooltip::Tooltip::new(full_name.clone()).build(window, cx)
+                    }
                 })
                 .into_any_element()
         };
@@ -1724,7 +1816,7 @@ impl Files {
                 // selection, preview, open, drag or context-menu handlers.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&self.input).small())
+                .child(Input::new(&self.input).small().aria_label("Rename"))
                 .into_any_element()
         } else {
             name_text
@@ -1748,6 +1840,9 @@ impl Files {
             // the Name header cell exactly.
             let r = resolved.as_ref().expect("directory tab resolves columns");
             let mut name_cell = div()
+                .id(("name-cell", i))
+                .role(Role::Cell)
+                .aria_label(full_name.clone())
                 .flex()
                 .items_center()
                 .gap_1()
@@ -1771,6 +1866,7 @@ impl Files {
         if !tree {
             line = self.columns(
                 line,
+                i,
                 resolved.as_ref().expect("directory tab resolves columns"),
                 row.date,
                 row.size,
@@ -1781,9 +1877,28 @@ impl Files {
         }
         line.into_any_element()
     }
+    /// The metadata of the columns too narrow to show, for assistive
+    /// technology.
+    fn hidden_cells(&self, row: &Row) -> Vec<String> {
+        let shown = self
+            .column_layout
+            .resolve(f32::from(self.width), HORIZONTAL_CHROME);
+        [
+            (DirectoryColumn::DateModified, &row.date),
+            (DirectoryColumn::Size, &row.size),
+            (DirectoryColumn::Kind, &row.kind),
+        ]
+        .into_iter()
+        .filter(|(column, _)| !shown.visible.iter().any(|c| c.column == *column))
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(column, value)| format!("{}: {value}", column.label()))
+        .collect()
+    }
+
     fn columns(
         &self,
         mut line: Stateful<Div>,
+        i: usize,
         resolved: &omni_core::directory_columns::ResolvedColumns,
         date: String,
         size: String,
@@ -1806,13 +1921,28 @@ impl Files {
         // stay legible on selected fills; the header row keeps
         // `muted_foreground` (see its own call site).
         if let Some(col) = find(DirectoryColumn::DateModified) {
-            line = line.child(directory_cell(&col, date, fg))
+            line = line.child(
+                directory_cell(&col, date.clone(), fg)
+                    .id(("date-cell", i))
+                    .role(Role::Cell)
+                    .aria_label(date),
+            )
         }
         if let Some(col) = find(DirectoryColumn::Size) {
-            line = line.child(directory_cell(&col, size, fg))
+            line = line.child(
+                directory_cell(&col, size.clone(), fg)
+                    .id(("size-cell", i))
+                    .role(Role::Cell)
+                    .aria_label(size),
+            )
         }
         if let Some(col) = find(DirectoryColumn::Kind) {
-            line = line.child(directory_cell(&col, kind, fg))
+            line = line.child(
+                directory_cell(&col, kind.clone(), fg)
+                    .id(("kind-cell", i))
+                    .role(Role::Cell)
+                    .aria_label(kind),
+            )
         }
         line
     }
@@ -1832,7 +1962,14 @@ impl Files {
         cell: Div,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let name = match self.sort {
+            sort if sort.column != column => column.label().to_owned(),
+            sort if sort.descending => format!("{}, sorted descending", column.label()),
+            _ => format!("{}, sorted ascending", column.label()),
+        };
         cell.id(column.label())
+            .role(Role::ColumnHeader)
+            .aria_label(name)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.sort_by_column(column, cx)))
     }
@@ -1851,8 +1988,15 @@ impl Files {
     ) -> impl IntoElement {
         let start = start_x.clone();
         let start_for_drag = start_x.clone();
+        let name = match border {
+            ColumnBorder::Interior(left) => format!("Resize {} Column", left.label()),
+            ColumnBorder::Boundary => "Resize Columns".to_owned(),
+        };
         div()
             .id(id)
+            .role(Role::Splitter)
+            .aria_label(name)
+            .aria_orientation(gpui::accesskit::Orientation::Vertical)
             .w(px(6.))
             .h_full()
             .flex_shrink_0()
@@ -2734,14 +2878,18 @@ impl Files {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(dialog.label()),
             )
-            .child(Input::new(&self.add_input).small());
+            .child(
+                Input::new(&self.add_input)
+                    .small()
+                    .aria_label(dialog.label()),
+            );
         if let Some(err) = &dialog.error {
             card = card.child(
                 div()
                     .id("add-folder-error")
                     .truncate()
                     .text_color(cx.theme().danger)
-                    .child(err.clone()),
+                    .child(LiveRegion::new("add-folder-error-text", err.clone()).assertive()),
             );
         }
         card.child(
@@ -2813,6 +2961,8 @@ impl Files {
             .child(
                 div()
                     .id("add-root")
+                    .role(Role::Button)
+                    .aria_label("Create")
                     .px_1()
                     .rounded_sm()
                     .truncate()
@@ -2853,6 +3003,7 @@ impl Files {
         let button = |id: usize, label: String, cmd, p: PathBuf| {
             div()
                 .id(("file-control", id))
+                .role(Role::Button)
                 .px_1()
                 .rounded_sm()
                 .truncate()
@@ -3059,7 +3210,7 @@ impl Files {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.path_input).small()),
+                        .child(Input::new(&self.path_input).small().aria_label("Path")),
                 );
             } else {
                 // #275: width-aware derivation — narrow panes show fewer
@@ -3079,6 +3230,8 @@ impl Files {
                     crumbs = crumbs.child(
                         div()
                             .id(("crumb", i))
+                            .role(Role::Button)
+                            .aria_label(segment.name.clone())
                             .truncate()
                             .px_1()
                             .rounded_sm()
@@ -3134,7 +3287,7 @@ impl Files {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.path_input).small()),
+                                .child(Input::new(&self.path_input).small().aria_label("Path")),
                         ),
                 );
             } else {
@@ -3161,6 +3314,8 @@ impl Files {
                     crumbs = crumbs.child(
                         div()
                             .id(("sidebar-crumb", i))
+                            .role(Role::Button)
+                            .aria_label(segment.name.clone())
                             .truncate()
                             .px_1()
                             .rounded_sm()
@@ -3212,6 +3367,8 @@ impl Files {
         bar.child(
             div()
                 .id("file-control-4")
+                .role(Role::Button)
+                .aria_label(crate::files::hidden_files_tooltip(hidden, _w))
                 .size(px(22.))
                 .flex()
                 .items_center()
@@ -3248,10 +3405,12 @@ impl Files {
         )
         .child(
             button(5, "↻".into(), Refresh, current.clone())
+                .aria_label(tip("Refresh", "Refresh"))
                 .tooltip(tooltip(tip("Refresh", "Refresh"))),
         )
         .child(
             button(6, "•••".into(), Location, current.clone())
+                .aria_label(tip("More Actions", ""))
                 .tooltip(tooltip(tip("More Actions", "")))
                 .context_menu(self.menu(current, true, true, cx)),
         )
@@ -3265,6 +3424,8 @@ impl Render for Files {
         let target = dir.clone();
         let mut root = div()
             .id("files")
+            .role(Role::Group)
+            .aria_label("Files")
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -3344,7 +3505,7 @@ impl Render for Files {
                     .px_2()
                     .text_color(cx.theme().danger)
                     .truncate()
-                    .child(err),
+                    .child(LiveRegion::new("path-error-text", err).assertive()),
             );
         }
         let inline_slot = inline_new_folder_slot(
@@ -3378,7 +3539,7 @@ impl Render for Files {
                     .gap_1()
                     .items_center()
                     .child(label)
-                    .child(Input::new(&self.input).small()),
+                    .child(Input::new(&self.input).small().aria_label(label)),
             );
         }
         if let Some(err) = self.error.clone() {
@@ -3387,13 +3548,30 @@ impl Render for Files {
                     .id("file-error")
                     .px_2()
                     .text_color(cx.theme().danger)
-                    .child(err)
+                    .child(LiveRegion::new("file-error-text", err).assertive())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.error = None;
                         cx.notify()
                     })),
             )
         }
+        // Header and rows are one table, or the sidebar's rows one tree.
+        let mut listing = div().id("listing").flex_1().min_h_0().flex().flex_col();
+        listing = match self.history.current() {
+            Some(dir) => {
+                let columns = self
+                    .column_layout
+                    .resolve(f32::from(self.width), HORIZONTAL_CHROME)
+                    .visible
+                    .len();
+                listing
+                    .role(Role::Table)
+                    .aria_label(name(dir))
+                    .aria_row_count(self.rows.len() + 1)
+                    .aria_column_count(columns + 1)
+            }
+            None => listing.role(Role::Tree).aria_label("Files"),
+        };
         if let Some(dir) = self.history.current().map(Path::to_path_buf) {
             // #226: the header carries an interactive resize handle on every
             // interior column border plus the trailing boundary. Handles are
@@ -3408,6 +3586,8 @@ impl Render for Files {
             let start_x = Arc::new(Mutex::new(px(0.)));
             let mut header = div()
                 .id("columns")
+                .role(Role::Row)
+                .aria_row_index(0)
                 .flex()
                 .items_center()
                 .px_2()
@@ -3454,7 +3634,7 @@ impl Render for Files {
                     cx,
                 ));
             }
-            root = root.child(header.context_menu(self.menu(dir, true, true, cx)));
+            listing = listing.child(header.context_menu(self.menu(dir, true, true, cx)));
         }
         let total_rows = self.rows.len() + usize::from(inline_slot.is_some());
         let dir_tab = self.history.current().is_some();
@@ -3475,7 +3655,12 @@ impl Render for Files {
         let mut list = uniform_list(
             "files-list",
             total_rows,
-            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, w, cx| {
+                let levels = if w.is_a11y_active() {
+                    this.row_levels()
+                } else {
+                    Vec::new()
+                };
                 let slot = inline_new_folder_slot(
                     this.edit.as_ref(),
                     this.history.current().is_none(),
@@ -3488,9 +3673,10 @@ impl Render for Files {
                                 return Some(this.inline_new_folder_row(depth, cx));
                             }
                             let row_idx = if i > insert_at { i - 1 } else { i };
-                            return (row_idx < this.rows.len()).then(|| this.row(row_idx, cx));
+                            return (row_idx < this.rows.len())
+                                .then(|| this.row(row_idx, &levels, cx));
                         }
-                        (i < this.rows.len()).then(|| this.row(i, cx))
+                        (i < this.rows.len()).then(|| this.row(i, &levels, cx))
                     })
                     .collect()
             }),
@@ -3683,9 +3869,35 @@ impl Render for Files {
                     }),
                 )
             });
-        root = root
-            .child(list_area)
-            .when(self.busy, |s| s.child(div().px_2().child("Working…")));
+        root = root.child(listing.child(list_area)).when(self.busy, |s| {
+            s.child(div().px_2().child(LiveRegion::new("working", "Working…")))
+        });
+        if w.is_a11y_active() {
+            // Said, not shown: the screen already draws these states.
+            let entries = self.rows.iter().any(super::listing::is_entry);
+            let state = if self.listing && !entries {
+                "Loading folder"
+            } else if show_empty_dir_state {
+                "Empty Folder"
+            } else {
+                ""
+            };
+            let selected = match self.selection.len() {
+                0 | 1 => String::new(),
+                count => format!("{count} items selected"),
+            };
+            for (id, text) in [
+                ("listing-state", state.to_owned()),
+                ("selection-count", selected),
+            ] {
+                root = root.child(
+                    LiveRegion::new(id, text)
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden(),
+                );
+            }
+        }
         // #304: the Control-click row menu, anchored at the press point.
         if let Some((at, menu)) = self.ctrl_menu.clone() {
             root = root.child(
