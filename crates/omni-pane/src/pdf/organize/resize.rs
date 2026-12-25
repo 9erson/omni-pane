@@ -69,7 +69,12 @@ impl PdfView {
         let blocker = self
             .page_edit_blocker()
             .or_else(|| self.redaction_export_blocker())
-            .or_else(|| self.doc.is_none().then_some("Wait for the PDF to load"));
+            .or_else(|| {
+                self.session
+                    .doc()
+                    .is_none()
+                    .then_some("Wait for the PDF to load")
+            });
         let selected_only = !self.rail_selection.selected().is_empty();
         self.show_organize(
             blocker,
@@ -92,7 +97,7 @@ impl PdfView {
     }
 
     pub(super) fn submit_resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.is_saving() {
+        if self.session.is_busy() || self.is_saving() {
             return;
         }
         let selected = self.selected_or_current();
@@ -138,37 +143,41 @@ impl PdfView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = &self.doc else {
-            return;
+        let measure = match self.session.measure(indices, padding) {
+            Ok(measure) => measure,
+            Err(reason) => {
+                self.export_message = Some(reason);
+                return cx.notify();
+            }
         };
-        let reply = doc.measure_ink(indices, padding);
-        self.page_mutation = true;
         self.edit_status = None;
         self.export_message = Some("Measuring margins…".into());
-        let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
-            let result = reply.await;
+            let measured = measure.answer().await;
             let _ = weak.update_in(cx, |this, w, cx| {
-                if !this.shell.watch.fresh(generation) {
+                let Some(result) = this.session.finish_measure(measured) else {
                     return;
-                }
-                this.page_mutation = false;
+                };
                 this.export_message = None;
                 match result {
                     Ok(boxes) if boxes.is_empty() => {
                         this.export_message = Some("Blank pages · nothing to crop".into());
                     }
-                    Ok(boxes) => this.apply_page_op(
-                        PdfEditOp::AutoCropMargins {
-                            boxes: boxes.clone(),
-                        },
-                        PageMutation::AutoCrop { boxes },
-                        true,
-                        w,
-                        cx,
-                    ),
+                    Ok(boxes) => {
+                        this.apply_page_op(
+                            PdfEditOp::AutoCropMargins {
+                                boxes: boxes.clone(),
+                            },
+                            PageMutation::AutoCrop { boxes },
+                            true,
+                            w,
+                            cx,
+                        );
+                    }
                     Err(reason) => this.export_message = Some(reason),
                 }
+                // With no crop to follow, waiting form writes go now.
+                this.drain_form_queue(w, cx);
                 cx.notify();
             });
         })

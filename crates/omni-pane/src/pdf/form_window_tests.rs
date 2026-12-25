@@ -188,7 +188,9 @@ impl Harness {
         &mut self,
         body: impl FnOnce(&pdfium_render::prelude::Pdfium) -> T + Send + 'static,
     ) -> T {
-        let doc = self.read(|view| view.doc.clone()).expect("open document");
+        let doc = self
+            .read(|view| view.session.doc().cloned())
+            .expect("open document");
         smol::block_on(doc.worker.on_engine(|pdfium| Ok(body(pdfium)))).expect("the PDF worker")
     }
 
@@ -213,7 +215,7 @@ impl Harness {
     /// Writes finished and the widgets re-read from the written document.
     pub(super) fn settle_form(&mut self) {
         let mark = self.read(|view| view.form_extraction);
-        self.settle(|view| !view.page_mutation && view.form_queue.is_empty());
+        self.settle(|view| !view.session.is_busy() && !view.session.form_writes_pending());
         // Let the newest extraction answer before reading widget state.
         for _ in 0..10 {
             self.cx.run_until_parked();
@@ -447,7 +449,7 @@ fn detected_blanks_take_text_on_every_page(cx: &mut TestAppContext) {
     let extra = dir.join("flat.pdf");
     fs::write(&extra, &flat).unwrap();
     h.update(|view, window, cx| view.insert_pages_from_file(extra, 1, window, cx));
-    h.settle(|view| !view.page_mutation && view.page_sizes.len() == 2);
+    h.settle(|view| !view.session.is_busy() && view.page_sizes.len() == 2);
 
     h.update(|view, window, cx| {
         view.apply_pdf_command(

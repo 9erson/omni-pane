@@ -142,7 +142,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        if self.doc.is_none() || self.page_mutation {
+        if self.session.doc().is_none() || self.session.is_busy() {
             self.export_message =
                 Some("Wait for an unlocked PDF to finish loading or editing".into());
             cx.notify();
@@ -212,7 +212,7 @@ impl PdfView {
     }
 
     pub(super) fn write_permissions(&mut self, copy: bool, cx: &mut Context<Self>) {
-        if self.is_saving() || self.page_mutation || self.doc.is_none() {
+        if self.is_saving() || self.session.is_busy() || self.session.doc().is_none() {
             return;
         }
         if !copy {
@@ -234,7 +234,7 @@ impl PdfView {
                 return;
             }
         }
-        let (Some(dialog), Some(doc)) = (&mut self.permission_dialog, &self.doc) else {
+        let (Some(dialog), Some(doc)) = (&mut self.permission_dialog, self.session.doc()) else {
             return;
         };
         let value = |field: &Entity<InputState>| field.read(cx).value().to_string();

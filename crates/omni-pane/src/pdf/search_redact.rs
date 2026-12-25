@@ -241,7 +241,7 @@ impl PdfView {
 
     pub(super) fn search_for_redactions(&mut self, cx: &mut Context<Self>) {
         let pages = self.session.pages().to_vec();
-        let (Some(panel), Some(doc)) = (&mut self.search_panel, &self.doc) else {
+        let (Some(panel), Some(doc)) = (&mut self.search_panel, self.session.doc()) else {
             return;
         };
         let builtins: Vec<Builtin> = Builtin::ALL
@@ -343,7 +343,7 @@ impl PdfView {
 
     /// Queue every ticked hit as one undoable step.
     pub(super) fn mark_redact_hits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation {
+        if self.session.is_busy() {
             return;
         }
         if let Some(reason) = self.page_edit_blocker() {
@@ -406,7 +406,7 @@ impl PdfView {
         let Some(panel) = self.search_panel.take() else {
             return;
         };
-        self.apply_page_op(
+        let started = self.apply_page_op(
             PdfEditOp::AddRedactions {
                 pages: pages.into_iter().collect(),
             },
@@ -415,7 +415,7 @@ impl PdfView {
             window,
             cx,
         );
-        if !self.page_mutation {
+        if started.is_none() {
             // Refused (too many marks on a page): keep the review open.
             self.search_panel = Some(panel);
             return;
@@ -559,7 +559,7 @@ impl PdfView {
                             .primary()
                             .label(format!("Mark {ticked} for Redaction"))
                             .on_press_unless(
-                                ticked == 0 || self.page_mutation,
+                                ticked == 0 || self.session.is_busy(),
                                 cx.listener(|this, _, w, cx| this.mark_redact_hits(w, cx)),
                             ),
                     )

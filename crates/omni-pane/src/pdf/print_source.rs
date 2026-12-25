@@ -15,11 +15,11 @@ impl PdfView {
             let source = self.after_form_writes(cx, |this, _, cx| this.print_source(cx));
             return cx.spawn(async move |_, _| source.await?.await);
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             let reason = self.error.as_deref().unwrap_or("the PDF is still loading");
             return Task::ready(Err(reason.to_owned()));
         };
-        if self.page_mutation {
+        if self.session.is_busy() {
             return Task::ready(Err("wait for the page edit to finish".to_owned()));
         }
         if !self.session.is_dirty() && !self.info.protected {

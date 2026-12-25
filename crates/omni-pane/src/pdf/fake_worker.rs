@@ -96,6 +96,14 @@ impl FakeWorker {
         })
     }
 
+    #[allow(clippy::type_complexity)]
+    pub(super) fn next_measure(&self) -> Option<HeldRead<Result<Vec<(usize, CropBox)>, String>>> {
+        self.take(|request| match request {
+            WorkerReq::MeasureInk { reply, .. } => Ok(HeldRead(reply)),
+            other => Err(other),
+        })
+    }
+
     pub(super) fn next_open(&self) -> Option<HeldOpen> {
         self.take(|request| match request {
             WorkerReq::Open { reply, .. } => Ok(HeldOpen(reply)),
@@ -357,5 +365,85 @@ mod tests {
                 assert!(view.is_loaded() && view.export_message.is_none());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_failed_thumbnail_move_puts_the_order_and_selection_back(cx: &mut TestAppContext) {
+        let (_, window, _, worker) = crate::pdf::tests::edit_test_view(cx, "failed-move");
+        let original = shown(cx, window).0;
+        window
+            .update(cx, |view, w, cx| {
+                view.rail_selection.select_single(0, 5);
+                view.rail_drag = Some(RailDrag {
+                    from: vec![0],
+                    press_y: 0.,
+                    active: true,
+                    drop: 5,
+                });
+                view.rail_drag_release(w, cx);
+                assert_eq!(view.rail_selection.selected(), [4]);
+            })
+            .unwrap();
+        assert_ne!(shown(cx, window).0, original);
+        worker.next_edit().expect("the move").refuse("No room");
+        cx.run_until_parked();
+        assert_eq!(shown(cx, window), (original, Some("No room".into())));
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.rail_selection.selected(), [0]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn measuring_margins_refuses_edits_and_says_why(cx: &mut TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        let (_, window, _, worker) = crate::pdf::tests::edit_test_view(cx, "measuring");
+        let measure = window
+            .update(cx, |view, _, _| view.session.measure(vec![0], 0.))
+            .unwrap()
+            .expect("a free document");
+        let original = shown(cx, window).0;
+        run(cx, window, PdfCommand::RotatePagesRight);
+        assert_eq!(
+            shown(cx, window),
+            (original, Some(session::MEASURING.into()))
+        );
+        assert!(worker.next_edit().is_none());
+        drop(measure);
+    }
+
+    #[gpui::test]
+    fn form_entries_behind_a_failed_edit_still_land_under_its_reason(cx: &mut TestAppContext) {
+        use crate::viewer_commands::PdfCommand;
+        use omni_core::pdf_edit::PdfEditOp;
+        use omni_core::pdf_forms::FormFieldValue;
+        let (_, window, _, worker) = crate::pdf::tests::edit_test_view(cx, "queued-forms");
+        run(cx, window, PdfCommand::DeletePages);
+        window
+            .update(cx, |view, w, cx| {
+                for text in ["a", "ab"] {
+                    let op = PdfEditOp::SetFormField {
+                        page: 0,
+                        key: "Name#0".into(),
+                        value: FormFieldValue::Text(text.into()),
+                    };
+                    view.queue_form_op(op, w, cx);
+                }
+            })
+            .unwrap();
+        worker.next_edit().expect("the delete").refuse("No room");
+        cx.run_until_parked();
+        for text in ["a", "ab"] {
+            let write = worker.next_edit().expect("a form write");
+            assert!(matches!(
+                &write.mutation,
+                PageMutation::SetFormField { value: FormFieldValue::Text(t), .. } if t == text
+            ));
+            write.apply(5);
+            cx.run_until_parked();
+        }
+        assert!(worker.next_edit().is_none());
+        assert_eq!(shown(cx, window).1.as_deref(), Some("No room"));
     }
 }

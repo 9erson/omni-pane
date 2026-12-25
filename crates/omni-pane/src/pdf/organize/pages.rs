@@ -71,7 +71,12 @@ impl PdfView {
         let blocker = self
             .page_edit_blocker()
             .or_else(|| self.redaction_export_blocker())
-            .or_else(|| self.doc.is_none().then_some("Wait for the PDF to load"));
+            .or_else(|| {
+                self.session
+                    .doc()
+                    .is_none()
+                    .then_some("Wait for the PDF to load")
+            });
         self.show_organize(
             blocker,
             |_, _| {
@@ -112,7 +117,7 @@ impl PdfView {
         let Some(Organize::Pages(PagesPanel::Interleave { reverse, .. })) = self.organize else {
             return;
         };
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.worker.probe(path.clone());
@@ -162,7 +167,7 @@ impl PdfView {
         let Some(Organize::Pages(PagesPanel::Extract { per_page, folder })) = self.organize else {
             return;
         };
-        if self.page_mutation {
+        if self.session.is_busy() {
             return;
         }
         // Marks can be added while the panel is open.
@@ -184,7 +189,7 @@ impl PdfView {
             },
             folder,
         };
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.serialize();

@@ -89,9 +89,9 @@ fn outline_job(source: PathBuf, bookmarks: Vec<(u32, String)>, copy: bool) -> Jo
 impl PdfView {
     /// Why the file on disk can't be rewritten or copied right now.
     fn metadata_blocker(&self) -> Option<&'static str> {
-        if self.info.protected || self.doc.is_none() {
+        if self.info.protected || self.session.doc().is_none() {
             Some("Locked PDF · its metadata and outline can't be changed")
-        } else if self.is_dirty() || self.page_mutation || self.is_saving() {
+        } else if self.is_dirty() || self.session.is_busy() || self.is_saving() {
             Some("Save or revert your edits first")
         } else {
             None
@@ -114,10 +114,10 @@ impl PdfView {
     /// #582: compression reads the file on disk, so it is refused while that
     /// differs from what is on screen.
     pub(super) fn compress_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.info.protected || self.doc.is_none() {
+        if self.info.protected || self.session.doc().is_none() {
             return self.refuse_metadata("Locked PDF · it can't be compressed", cx);
         }
-        if self.is_dirty() || self.page_mutation || self.is_saving() {
+        if self.is_dirty() || self.session.is_busy() || self.is_saving() {
             return self.refuse_metadata("Save or revert your edits first", cx);
         }
         // Deferred: the sheet reads this view as it opens.

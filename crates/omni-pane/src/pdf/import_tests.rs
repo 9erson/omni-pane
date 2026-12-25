@@ -51,7 +51,7 @@ impl Import {
         import.run(Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
             PdfCommand::RotatePagesRight,
         )));
-        import.settle(|view| view.is_dirty() && !view.page_mutation);
+        import.settle(|view| view.is_dirty() && !view.session.is_busy());
         Some(import)
     }
 

@@ -44,7 +44,12 @@ impl PdfView {
         let refusal = self
             .page_edit_blocker()
             .or_else(|| self.redaction_export_blocker())
-            .or_else(|| self.doc.is_none().then_some("Wait for the PDF to load"));
+            .or_else(|| {
+                self.session
+                    .doc()
+                    .is_none()
+                    .then_some("Wait for the PDF to load")
+            });
         if let Some(reason) = refusal {
             self.export_message = Some(reason.into());
             cx.notify();
@@ -71,7 +76,7 @@ impl PdfView {
 
     /// Fill the label rows from the open document, unsaved edits included.
     fn read_label_rows(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.label_ranges();
@@ -110,7 +115,7 @@ impl PdfView {
     }
 
     fn open_pending_bates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_none() && self.error.is_none() {
+        if self.session.doc().is_none() && self.error.is_none() {
             return;
         }
         let Some(paths) = self.pending_bates.take() else {
@@ -180,7 +185,7 @@ impl PdfView {
             return;
         };
         if panel.applying {
-            if self.page_mutation {
+            if self.session.is_busy() {
                 return;
             }
             match self.edit_status.clone() {
@@ -229,7 +234,7 @@ impl PdfView {
             return;
         }
         panel.requested = Some(key.clone());
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.stamp_preview(
@@ -303,7 +308,7 @@ impl PdfView {
 
     /// Stamp the open document as one undoable edit; ⌘S writes it.
     pub(super) fn apply_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.is_saving() {
+        if self.session.is_busy() || self.is_saving() {
             return self.fail_stamp("Page edit in progress".into(), cx);
         }
         if self.form_busy() || self.form_draft || self.shape_text_draft {
@@ -332,7 +337,7 @@ impl PdfView {
 
     /// Write a never-overwrite sibling; the document stays as it is.
     pub(super) fn export_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.stamp_panel.as_ref().is_none_or(|p| p.exporting) {
+        if self.session.is_busy() || self.stamp_panel.as_ref().is_none_or(|p| p.exporting) {
             return;
         }
         if let Some(reason) = self.redaction_export_blocker() {
@@ -348,7 +353,7 @@ impl PdfView {
             Ok(rewrite) => rewrite,
             Err(reason) => return self.fail_stamp(reason, cx),
         };
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.stamped_copy(self.path.clone(), rewrite);

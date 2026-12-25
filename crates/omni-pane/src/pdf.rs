@@ -54,6 +54,9 @@ mod repair;
 #[cfg(test)]
 mod save_tests;
 mod search_redact;
+mod session;
+#[cfg(test)]
+mod session_tests;
 mod shapes;
 mod signatures;
 mod signing;
@@ -2480,7 +2483,6 @@ pub struct PdfView {
     /// Accumulated wheel travel in Single Page mode (#437); a full step
     /// turns one page and resets.
     wheel_page_travel: f64,
-    doc: Option<Arc<PdfDocHandle>>,
     /// Reaches the PDF worker: the shared engine, or a test's fake.
     connect: Arc<dyn Fn() -> Result<WorkerClient, String> + Send + Sync>,
     page_sizes: Vec<(f64, f64)>,
@@ -2553,11 +2555,9 @@ pub struct PdfView {
     /// in-app browser tab through the same seam as Word and Markdown viewers.
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
 
-    /// The in-memory page-edit session (#438): the logical page list over
-    /// the worker document, undo/redo accounting, and the dirty flag the
-    /// tab strip, close prompts and ⌘S all read. Pure state lives in
-    /// `omni_core::pdf_edit`; the worker holds the byte snapshots.
-    session: omni_core::pdf_edit::PdfEditSession,
+    /// The open document, its page model and the edit under way (#693):
+    /// what the tab strip, close prompts and ⌘S read.
+    session: session::DocumentSession,
     /// The Thumbnails rail's multi-selection (Explorer semantics: plain
     /// click replaces, ⌘ toggles, ⇧ extends).
     rail_selection: omni_core::pdf_edit::PageSelection,
@@ -2569,14 +2569,13 @@ pub struct PdfView {
     /// The Thumbnails list's on-screen bounds, captured each frame for the
     /// drop-index math.
     rail_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// One page mutation in flight: further mutations, saves, reverts and
-    /// undo/redo wait until it settles so the session and the worker
-    /// document stay in lockstep.
-    page_mutation: bool,
     crop: Option<CropSelection>,
     /// The last page-edit status: honest refusal reasons and save/revert
     /// outcomes, shown at the foot of the Thumbnails rail.
     edit_status: Option<String>,
+    /// Why an edit was rolled back, shown again once the form writes that
+    /// waited behind it are done.
+    kept_reason: Option<String>,
     /// The status to show once the reload in progress has finished.
     reloaded_status: Option<String>,
     /// Every markup annotation in the document (#442), extracted by the
@@ -2658,10 +2657,6 @@ pub struct PdfView {
     /// Counts extraction requests and local writes, so only an answer
     /// newer than both lands.
     form_extraction: u64,
-    /// Form writes waiting for the worker.
-    form_queue: std::collections::VecDeque<omni_core::pdf_edit::PdfEditOp>,
-    /// A queued form write is on the worker.
-    form_writing: bool,
     /// The open editor holds text the document does not.
     form_draft: bool,
     /// The overlay last edited, which the palette's delete still reaches
@@ -2694,6 +2689,15 @@ pub struct PdfView {
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
+}
+
+/// What the view remembers about an edit until it ends.
+struct AfterEdit {
+    /// `None` for undo and redo.
+    op: Option<omni_core::pdf_edit::PdfEditOp>,
+    structural: bool,
+    pages_before: usize,
+    selection: omni_core::pdf_edit::PageSelection,
 }
 
 impl PdfView {
@@ -2852,7 +2856,6 @@ impl PdfView {
             bookmark_input,
             bookmark_editing: None,
             wheel_page_travel: 0.0,
-            doc: None,
             connect: Arc::new(ensure_engine),
             page_sizes: Vec::new(),
             max_page_width: 612.0,
@@ -2896,12 +2899,12 @@ impl PdfView {
             link_cache: HashMap::new(),
             jump_history: omni_core::pdf_links::JumpHistory::new(page),
             open_url,
-            session: omni_core::pdf_edit::PdfEditSession::default(),
+            session: Default::default(),
             rail_selection: omni_core::pdf_edit::PageSelection::default(),
             rail_drag: None,
             rail_did_drag: false,
             rail_bounds: Rc::new(Cell::new(Bounds::default())),
-            page_mutation: false,
+            kept_reason: None,
             crop: None,
             reloaded_status: None,
             edit_status: None,
@@ -2940,8 +2943,6 @@ impl PdfView {
             signature_drag: None,
             form_fields: Vec::new(),
             form_extraction: 0,
-            form_queue: Default::default(),
-            form_writing: false,
             form_draft: false,
             form_last_overlay: None,
             window_handle: window.window_handle(),
@@ -2956,7 +2957,7 @@ impl PdfView {
             tab_id,
         };
         cx.on_release(|this, cx| {
-            this.doc = None;
+            this.session.reset();
             for img in this
                 .page_cache
                 .clear()
@@ -2980,7 +2981,7 @@ impl PdfView {
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
                 if this.shell.skip_reload(this.is_dirty())
-                    || this.page_mutation
+                    || this.session.is_busy()
                     || this.permission_dialog.is_some()
                 {
                     this.edit_status =
@@ -3125,7 +3126,7 @@ impl PdfView {
         page: u32,
         display_scale: f64,
     ) -> Option<(Reply<Result<RasterBitmap, String>>, (f64, f64))> {
-        let doc = self.doc.as_ref()?;
+        let doc = self.session.doc()?;
         let &(w, h) = self.page_sizes.get(page as usize)?;
         let size = target_raster_dimensions(w, h, display_scale, self.backing_scale);
         Some((doc.raster(page, size, Current::always()), (w, h)))
@@ -3144,8 +3145,8 @@ impl PdfView {
         let pixel_w = (w * scale).round().clamp(16.0, max_w) as u32;
         let pixel_h = (h * scale).round().clamp(16.0, max_h) as u32;
         let reply = self
-            .doc
-            .as_ref()?
+            .session
+            .doc()?
             .raster(0, (pixel_w, pixel_h), Current::always());
         let subtitle = format!(
             "{} page{}",
@@ -3339,8 +3340,8 @@ impl PdfView {
     /// A background read came back empty: say so if the engine stopped.
     fn note_stopped_engine(&mut self, cx: &mut Context<Self>) {
         let stopped = self
-            .doc
-            .as_ref()
+            .session
+            .doc()
             .is_some_and(|doc| !doc.worker.is_running());
         if stopped && self.export_message.as_deref() != Some(client::ENGINE_STOPPED) {
             self.export_message = Some(client::ENGINE_STOPPED.to_owned());
@@ -3591,7 +3592,7 @@ impl PdfView {
         if self.is_saving() || self.permission_dialog.is_some() {
             return Some("Finish saving or close Edit Permissions first");
         }
-        omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.doc.is_some())
+        omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.session.doc().is_some())
     }
 
     /// Whether this PDF, or a copy that has to finish first, is being
@@ -3633,11 +3634,10 @@ impl PdfView {
             .min(self.session.page_count())
     }
 
-    /// Apply one page mutation (#438). The session updates optimistically —
-    /// the rail re-renders immediately — and the worker confirms against the
-    /// still-old document; a worker failure rolls the session back wholesale
-    /// and surfaces the reason. Structural mutations invalidate the raster
-    /// caches (page indices shift); rotations only stale the bitmaps.
+    /// Start one page edit (#438) through the document session: it shows at
+    /// once, and [`Self::finish_edit`] settles it. `None` when it was
+    /// refused, with the reason on screen, or changes nothing. Structural
+    /// edits shift page indices; the rest only stale the bitmaps.
     fn apply_page_op(
         &mut self,
         op: omni_core::pdf_edit::PdfEditOp,
@@ -3645,128 +3645,136 @@ impl PdfView {
         structural: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        // A rotation that touches the viewed page re-anchors the reading
-        // position once the worker confirms (its slot changed shape).
-        let reanchor = match &op {
-            omni_core::pdf_edit::PdfEditOp::RotatePages { indices, .. }
-                if indices.contains(&(self.current_page as usize)) =>
-            {
-                Some(self.current_page)
-            }
-            _ => None,
-        };
+    ) -> Option<omni_core::pdf_edit::PdfEditOutcome> {
         if let Some(reason) = self.page_edit_blocker() {
             self.edit_status = Some(reason.to_owned());
             // Reveal the explanation where the edit surface lives.
-            if self.rail != Some(Rail::Thumbnails) {
-                self.rail = Some(Rail::Thumbnails);
-            }
+            self.rail = Some(Rail::Thumbnails);
             cx.notify();
-            return;
+            return None;
         }
-        if self.page_mutation {
-            self.edit_status = Some("Page edit in progress".to_owned());
-            cx.notify();
-            return;
-        }
-        let pre = self.session.clone();
         let was_dirty = self.session.is_dirty();
-        let outcome = match self.session.apply(&op) {
-            Ok(outcome) => outcome,
+        let after = AfterEdit {
+            structural,
+            pages_before: self.session.page_count(),
+            selection: self.rail_selection.clone(),
+            op: Some(op.clone()),
+        };
+        let edit = match self.session.edit(&op, mutation) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => {
+                cx.notify();
+                return None;
+            }
             Err(reason) => {
                 self.edit_status = Some(reason);
                 cx.notify();
-                return;
+                return None;
             }
         };
-        if !outcome.changed {
-            self.session.restore_snapshot(&pre);
-            cx.notify();
-            return;
-        }
-        // Recognized boxes belong to the pages as they were.
-        self.ocr.review = None;
         // The first edit promotes a preview tab to permanent, exactly like
         // an edited text tab (#438): an edited preview must survive opening
         // another file.
         if !was_dirty && let Some(run) = self.shell.workspace_run.clone() {
             run(Command::PromoteTab(self.tab_id), window, cx);
         }
-        let Some(doc) = self.doc.as_ref() else {
-            self.session.restore_snapshot(&pre);
-            return;
+        let outcome = edit.outcome.clone();
+        self.follow_edit(edit, after, window, cx);
+        Some(outcome)
+    }
+
+    /// Undo or redo one step (#438); the worker swaps in the matching byte
+    /// snapshot.
+    fn page_undo(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let refusal = match self.page_edit_blocker() {
+            Some(reason) => reason.to_owned(),
+            None => match self.session.step(forward) {
+                Ok(Some(edit)) => {
+                    let after = AfterEdit {
+                        structural: true,
+                        pages_before: 0,
+                        selection: self.rail_selection.clone(),
+                        op: None,
+                    };
+                    return self.follow_edit(edit, after, window, cx);
+                }
+                Ok(None) => return,
+                Err(reason) => reason,
+            },
         };
-        let marked = !self.pending_redactions().is_empty();
-        let reply = doc.mutate(mutation, marked);
-        let prev_count = pre.page_count();
-        let bookmark_op = (structural
-            && !matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }))
-        .then(|| (op.clone(), prev_count));
-        self.page_mutation = true;
-        let generation = self.shell.watch.generation();
+        self.edit_status = Some(refusal);
+        cx.notify();
+    }
+
+    fn follow_edit(
+        &mut self,
+        edit: session::RunningEdit,
+        after: AfterEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Recognized boxes belong to the pages as they were.
+        self.ocr.review = None;
         cx.spawn_in(window, async move |weak, cx| {
-            let result = reply.await;
+            let answer = edit.answer().await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.shell.watch.fresh(generation) {
-                    // A reload superseded this document; the completion from
-                    // the open path owns the session now.
-                    return;
-                }
-                this.page_mutation = false;
-                match result {
-                    Ok(outcome) => this.apply_layout_outcome(
-                        outcome,
-                        structural,
-                        reanchor,
-                        bookmark_op,
-                        window,
-                        cx,
-                    ),
-                    Err(reason) => {
-                        this.session.restore_snapshot(&pre);
-                        if matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }) {
-                            this.rail = Some(Rail::Thumbnails);
-                        }
-                        this.abandon_form_writes(window, cx);
-                        this.edit_status = Some(reason);
-                        cx.notify();
-                    }
-                }
+                this.finish_edit(answer, after, window, cx)
             });
         })
         .detach();
         cx.notify();
     }
 
-    /// Apply a worker mutation's fresh layout snapshot (#438): page sizes,
-    /// labels and slot geometry refresh, the raster caches invalidate (page
-    /// indices shifted or pages rotated), and the current page and rail
-    /// selection clamp to the new list. The worker is authoritative: a
-    /// count mismatch against the session resets it to document order.
-    fn apply_layout_outcome(
+    /// React to how an edit ended.
+    fn finish_edit(
         &mut self,
-        outcome: MutationOutcome,
-        structural: bool,
-        reanchor: Option<u32>,
-        bookmark_op: Option<(omni_core::pdf_edit::PdfEditOp, usize)>,
+        answer: session::AnsweredEdit,
+        after: AfterEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use omni_core::pdf_edit::PdfEditOp;
+        match self.session.finish(answer) {
+            session::EditEnd::Superseded => {}
+            session::EditEnd::Applied { layout, diverged } => {
+                self.show_layout(layout, diverged, after, window, cx)
+            }
+            session::EditEnd::RolledBack { reason, form_write } => {
+                match after.op {
+                    Some(PdfEditOp::CropPages { .. }) => self.rail = Some(Rail::Thumbnails),
+                    Some(PdfEditOp::MovePages { .. }) => self.rail_selection = after.selection,
+                    _ => {}
+                }
+                self.kept_reason = self.session.form_writes_pending().then(|| reason.clone());
+                self.edit_status = Some(reason);
+                if form_write {
+                    // Show what the document really holds.
+                    self.refresh_form_fields(window, cx);
+                } else {
+                    self.drain_form_queue(window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Show an applied edit's layout (#438): page sizes, labels and slot
+    /// geometry refresh, the raster caches invalidate (page indices shifted
+    /// or pages rotated), and the current page and rail selection clamp to
+    /// the new list.
+    fn show_layout(
+        &mut self,
+        layout: LayoutSnapshot,
+        diverged: bool,
+        after: AfterEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use omni_core::pdf_edit::PdfEditOp;
+        let structural = after.structural;
         self.crop = None;
-        let layout = outcome.layout;
         let count = layout.page_sizes.len();
-        if count != self.session.page_count() {
-            omni_core::observability::warn(
-                "omni_pane::pdf",
-                "page_edit_divergence",
-                "Worker layout disagrees with the edit session; resetting the session",
-                Some(serde_json::json!({
-                    "worker_pages": count,
-                    "session_pages": self.session.page_count(),
-                })),
-            );
-            self.session = omni_core::pdf_edit::PdfEditSession::original(count);
+        if diverged {
             self.rail_selection.clear();
             self.draw_tool = None;
             self.redact_tool = false;
@@ -3775,14 +3783,25 @@ impl PdfView {
             self.selected_shape = None;
             self.shape_drag = None;
             self.bookmarks.retain_len(count);
-        } else if let Some((op, prev_count)) = bookmark_op {
-            self.bookmarks.remap(count, |p| {
-                op.map_page_index(p as usize, prev_count)
-                    .and_then(|i| u32::try_from(i).ok())
-            });
         } else if structural {
-            self.bookmarks.retain_len(count);
+            match &after.op {
+                Some(op) if !matches!(op, PdfEditOp::CropPages { .. }) => {
+                    self.bookmarks.remap(count, |p| {
+                        op.map_page_index(p as usize, after.pages_before)
+                            .and_then(|i| u32::try_from(i).ok())
+                    });
+                }
+                _ => self.bookmarks.retain_len(count),
+            }
         }
+        // A rotation that touched the viewed page re-anchors the reading
+        // position: its slot changed shape.
+        let reanchor = match &after.op {
+            Some(PdfEditOp::RotatePages { indices, .. }) => indices
+                .contains(&(self.current_page as usize))
+                .then_some(self.current_page),
+            _ => None,
+        };
         self.page_sizes = layout.page_sizes;
         self.page_labels = omni_core::pdf_reading::PageLabels::from_labels(layout.page_labels);
         self.max_page_width = layout.max_page_width;
@@ -3840,78 +3859,12 @@ impl PdfView {
             self.form_last_overlay = None;
         }
         self.refresh_form_fields(window, cx);
-        self.edit_status = None;
+        self.edit_status = if self.session.form_writes_pending() {
+            self.kept_reason.clone()
+        } else {
+            self.kept_reason.take()
+        };
         self.drain_form_queue(window, cx);
-        cx.notify();
-    }
-
-    /// Undo/Redo over the page-edit session (#438): the session moves its
-    /// logical page list and the worker swaps in the matching byte
-    /// snapshot; a worker failure rolls the session forward (or back) again
-    /// so the two never diverge.
-    fn page_undo(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reason) = self.page_edit_blocker() {
-            self.edit_status = Some(reason.to_owned());
-            cx.notify();
-            return;
-        }
-        if self.page_mutation {
-            self.edit_status = Some("Page edit in progress".to_owned());
-            cx.notify();
-            return;
-        }
-        let can = if forward {
-            self.session.can_redo()
-        } else {
-            self.session.can_undo()
-        };
-        if !can {
-            return;
-        }
-        let pre = self.session.clone();
-        let moved = if forward {
-            self.session.redo()
-        } else {
-            self.session.undo()
-        };
-        if !moved {
-            return;
-        }
-        self.ocr.review = None;
-        let Some(doc) = self.doc.as_ref() else {
-            self.session.restore_snapshot(&pre);
-            return;
-        };
-        let reply = doc.mutate(
-            if forward {
-                PageMutation::Redo
-            } else {
-                PageMutation::Undo
-            },
-            !self.pending_redactions().is_empty(),
-        );
-        self.page_mutation = true;
-        let generation = self.shell.watch.generation();
-        cx.spawn_in(window, async move |weak, cx| {
-            let result = reply.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.shell.watch.fresh(generation) {
-                    return;
-                }
-                this.page_mutation = false;
-                match result {
-                    Ok(outcome) => this.apply_layout_outcome(outcome, true, None, None, window, cx),
-                    Err(reason) => {
-                        // The worker never moved: put the session back so
-                        // both sides still agree.
-                        this.session.restore_snapshot(&pre);
-                        this.edit_status = Some(reason);
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
         cx.notify();
     }
 
@@ -3990,7 +3943,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.worker.probe(path.clone());
@@ -4002,17 +3955,19 @@ impl PdfView {
                     return;
                 }
                 match result {
-                    Ok(count) => this.apply_page_op(
-                        omni_core::pdf_edit::PdfEditOp::InsertPagesFromFile {
-                            at,
-                            count: count as usize,
-                            path: path.clone(),
-                        },
-                        PageMutation::InsertFromFile { at, path },
-                        true,
-                        w,
-                        cx,
-                    ),
+                    Ok(count) => {
+                        this.apply_page_op(
+                            omni_core::pdf_edit::PdfEditOp::InsertPagesFromFile {
+                                at,
+                                count: count as usize,
+                                path: path.clone(),
+                            },
+                            PageMutation::InsertFromFile { at, path },
+                            true,
+                            w,
+                            cx,
+                        );
+                    }
                     Err(reason) => {
                         this.edit_status = Some(reason);
                         cx.notify();
@@ -4145,13 +4100,13 @@ impl PdfView {
             cx.notify();
             return Task::ready(Err(reason.to_owned()));
         }
-        if self.page_mutation {
-            let reason = "Page edit in progress".to_owned();
+        if let Some(reason) = self.session.busy() {
+            let reason = reason.to_owned();
             self.edit_status = Some(reason.clone());
             cx.notify();
             return Task::ready(Err(reason));
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             let reason = "Open a readable PDF before saving".to_owned();
             return Task::ready(Err(reason));
         };
@@ -4206,7 +4161,7 @@ impl PdfView {
     /// document from disk. Confirmed with a prompt — a dirty session means
     /// real content is about to be thrown away.
     fn revert_to_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_dirty() || self.page_mutation {
+        if !self.is_dirty() || self.session.is_busy() {
             return;
         }
         let response = window.prompt(
@@ -4272,7 +4227,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
             cx.notify();
             return;
@@ -4283,8 +4238,8 @@ impl PdfView {
             cx.notify();
             return;
         }
-        if self.page_mutation {
-            self.edit_status = Some("Page edit in progress".to_owned());
+        if let Some(reason) = self.session.busy() {
+            self.edit_status = Some(reason.to_owned());
             cx.notify();
             return;
         }
@@ -4584,10 +4539,10 @@ impl PdfView {
     /// worker walk. Superseded by the next refresh after every mutation,
     /// so a stale answer never lands.
     fn refresh_markup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.markup_in_flight || self.page_mutation {
+        if self.markup_in_flight || self.session.is_busy() {
             return;
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.annotations(self.raster_current());
@@ -5140,7 +5095,7 @@ impl PdfView {
             cx.notify();
             return false;
         }
-        if self.doc.is_none() {
+        if self.session.doc().is_none() {
             self.export_message = Some("Open a readable PDF before exporting".into());
             cx.notify();
             return false;
@@ -5309,10 +5264,9 @@ impl PdfView {
         if !self.can_export(cx) {
             return;
         }
-        let Some(doc) = self.doc.clone() else {
+        let Some(doc) = self.session.doc().cloned() else {
             return;
         };
-        let doc_id = doc.id;
         let next = pages.last().map(|&p| p as usize + 2).filter(|&n| {
             n <= self.page_sizes.len()
                 && pages.len() == omni_core::media_transforms::PDF_EXPORT_PAGE_CAP
@@ -5678,7 +5632,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(doc) = self.doc.clone() else {
+        let Some(doc) = self.session.doc().cloned() else {
             self.searching = false;
             cx.notify();
             return;
@@ -5781,6 +5735,7 @@ impl PdfView {
             self.sign_panel = None;
         }
         self.reloaded_status = None;
+        self.kept_reason = None;
         self.stamp_panel = None;
         self.organize = None;
         self.search_panel = None;
@@ -5812,7 +5767,7 @@ impl PdfView {
         self.settled_scale_key = None;
         self.settled_display_scale = None;
         self.bump_raster_generation();
-        self.doc = None;
+        self.session.reset();
 
         // Clear search highlights on reload per design; if search bar was open, close & reset cleanly.
         self.searching = false;
@@ -5882,7 +5837,6 @@ impl PdfView {
                 this.load_inspector_metadata(cx);
                 match outcome.result {
                     Ok(opened) => {
-                        this.doc = handle;
                         let last_page = (opened.page_sizes.len().saturating_sub(1)) as u32;
                         let clamped_page = this.current_page.min(last_page);
                         let need_scroll = this.pending_scroll_page.take().is_some()
@@ -5901,8 +5855,7 @@ impl PdfView {
                         // disk state is the baseline, no history, nothing
                         // selected. Covers open, external-change reload and
                         // Revert to Saved alike.
-                        this.session =
-                            omni_core::pdf_edit::PdfEditSession::original(this.page_sizes.len());
+                        this.session.open(handle, this.page_sizes.len());
                         for (page, markup) in opened.markup {
                             let placements = markup
                                 .signatures
@@ -5921,7 +5874,6 @@ impl PdfView {
                         this.rail_drag = None;
                         this.rail_did_drag = false;
                         this.edit_status = this.reloaded_status.take();
-                        this.page_mutation = false;
                         // A fresh document means a fresh annotation list (#442).
                         this.markup.clear();
                         this.note_editing = None;
@@ -5940,8 +5892,6 @@ impl PdfView {
                         this.form_editing = None;
                         this.form_overlay_editing = None;
                         this.form_choice = None;
-                        this.form_queue.clear();
-                        this.form_writing = false;
                         this.form_draft = false;
                         this.form_last_overlay = None;
                         this.form_focus.clear();
@@ -5955,17 +5905,14 @@ impl PdfView {
                         }
                     }
                     Err(reason) => {
-                        this.doc = None;
                         this.page_sizes.clear();
                         this.title = None;
                         this.author = None;
                         this.error = Some(reason);
-                        this.session = omni_core::pdf_edit::PdfEditSession::default();
                         this.rail_selection.clear();
                         this.rail_drag = None;
                         this.rail_did_drag = false;
                         this.edit_status = this.reloaded_status.take();
-                        this.page_mutation = false;
                         this.markup.clear();
                         this.draw_tool = None;
                         this.draw_draft = None;
@@ -6116,7 +6063,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = self.doc.clone() else {
+        let Some(doc) = self.session.doc().cloned() else {
             return;
         };
         let Some(&(page_w, page_h)) = self.page_sizes.get(page_index as usize) else {
@@ -6191,7 +6138,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = self.doc.clone() else {
+        let Some(doc) = self.session.doc().cloned() else {
             return;
         };
         self.text_in_flight.insert(page_index);
@@ -7178,78 +7125,28 @@ impl PdfView {
         if from.is_empty() {
             return;
         }
-        // The session records the move; `apply_layout_outcome` remaps the
-        // selection onto the moved pages via the worker's outcome.
-        let pre = self.session.clone();
-        let was_dirty = self.session.is_dirty();
-        let move_op = omni_core::pdf_edit::PdfEditOp::MovePages {
-            indices: from.clone(),
-            to,
-        };
-        let outcome = match self.session.apply(&move_op) {
-            Ok(outcome) => outcome,
-            Err(reason) => {
-                self.edit_status = Some(reason);
-                cx.notify();
-                return;
-            }
-        };
-        if !outcome.changed {
-            self.session.restore_snapshot(&pre);
-            cx.notify();
-            return;
-        }
-        if let Some(moved_to) = &outcome.affected_at {
-            let mapping = moved_to.iter().copied();
-            self.rail_selection.remap(&|i| {
-                from.iter()
-                    .position(|&f| f == i)
-                    .and_then(|k| mapping.clone().nth(k))
-            });
-        }
-        if !was_dirty && let Some(run) = self.shell.workspace_run.clone() {
-            run(Command::PromoteTab(self.tab_id), window, cx);
-        }
-        let Some(doc) = self.doc.as_ref() else {
-            self.session.restore_snapshot(&pre);
-            return;
-        };
-        let reply = doc.mutate(
+        let Some(outcome) = self.apply_page_op(
+            omni_core::pdf_edit::PdfEditOp::MovePages {
+                indices: from.clone(),
+                to,
+            },
             PageMutation::Move {
                 indices: from.iter().map(|&i| i as u32).collect(),
                 to,
             },
-            !self.pending_redactions().is_empty(),
-        );
-        let prev_count = pre.page_count();
-        self.page_mutation = true;
-        let generation = self.shell.watch.generation();
-        cx.spawn_in(window, async move |weak, cx| {
-            let result = reply.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                if !this.shell.watch.fresh(generation) {
-                    return;
-                }
-                this.page_mutation = false;
-                match result {
-                    Ok(outcome) => this.apply_layout_outcome(
-                        outcome,
-                        true,
-                        None,
-                        Some((move_op, prev_count)),
-                        window,
-                        cx,
-                    ),
-                    Err(reason) => {
-                        this.session.restore_snapshot(&pre);
-                        this.edit_status = Some(reason);
-                        cx.notify();
-                    }
-                }
+            true,
+            window,
+            cx,
+        ) else {
+            return;
+        };
+        // The selection follows the moved pages.
+        if let Some(moved_to) = &outcome.affected_at {
+            self.rail_selection.remap(&|i| {
+                let moved = from.iter().position(|&f| f == i)?;
+                moved_to.get(moved).copied()
             });
-        })
-        .detach();
-        cx.notify();
+        }
     }
 
     /// The Thumbnails rail's edit toolbar (#438): undo/redo, rotate, insert
@@ -8659,9 +8556,10 @@ impl Render for PdfView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when_some(self.rail.filter(|_| self.doc.is_some()), |el, rail| {
-                        el.child(self.render_rail(rail, window, cx))
-                    })
+                    .when_some(
+                        self.rail.filter(|_| self.session.doc().is_some()),
+                        |el, rail| el.child(self.render_rail(rail, window, cx)),
+                    )
                     .children(spoken_page.map(|page| announce("pdf-page-announcement", page)))
                     .child(page_area),
             )
@@ -12444,15 +12342,12 @@ mod tests {
     #[gpui::test]
     fn pdf_bookmarks_remap_on_structural_outcomes_and_clear_editing(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        use omni_core::pdf_edit::{PdfEditOp, PdfEditSession};
+        use omni_core::pdf_edit::PdfEditOp;
         use omni_core::pdf_reading::PdfBookmark;
 
-        let (_, window, _, _worker) = edit_test_view(cx, "bookmark-remap");
+        let (_, window, _, worker) = edit_test_view(cx, "bookmark-remap");
         window
             .update(cx, |this, w, cx| {
-                this.probed = true;
-                this.page_sizes = vec![(612., 792.); 4];
-                this.session = PdfEditSession::original(4);
                 this.bookmarks = omni_core::pdf_reading::PdfBookmarks::from_entries(vec![
                     PdfBookmark {
                         page: 0,
@@ -12483,54 +12378,73 @@ mod tests {
                 assert_eq!(this.bookmark_editing, None);
                 this.apply_pdf_command(PdfCommand::ToggleBookmark, w, cx);
                 this.bookmarks.rename(1, "P1");
-
-                let make_outcome = |n: usize| MutationOutcome {
-                    layout: LayoutSnapshot {
-                        page_sizes: vec![(612., 792.); n],
-                        page_labels: Vec::new(),
-                        max_page_width: 612.,
-                        max_page_height: 792.,
-                    },
-                };
-
-                // Delete page 1 drops P1 and shifts P3 -> 2; clears bookmark_editing.
-                let del = PdfEditOp::DeletePages { indices: vec![1] };
-                this.session.apply(&del).unwrap();
                 this.bookmark_editing = Some(0);
-                this.apply_layout_outcome(make_outcome(3), true, None, Some((del, 4)), w, cx);
-                assert_eq!(this.bookmark_editing, None);
-                assert_eq!(this.bookmarks.name(0), Some("P0"));
-                assert_eq!(this.bookmarks.name(2), Some("P3"));
-                assert_eq!(this.bookmarks.entries().len(), 2);
+            })
+            .unwrap();
 
-                // Move page 0 to end (to: 3) shifts P0 -> 2, P3 -> 1.
-                let mv = PdfEditOp::MovePages {
-                    indices: vec![0],
-                    to: 3,
-                };
-                this.session.apply(&mv).unwrap();
-                this.apply_layout_outcome(make_outcome(3), true, None, Some((mv, 3)), w, cx);
-                assert_eq!(this.bookmarks.name(2), Some("P0"));
-                assert_eq!(this.bookmarks.name(1), Some("P3"));
+        // Apply `op` through the worker, which reports `pages` pages, and
+        // read back the bookmarks.
+        let mut edit = |op: PdfEditOp, mutation: PageMutation, pages: usize| {
+            window
+                .update(cx, |this, w, cx| {
+                    assert!(this.apply_page_op(op, mutation, true, w, cx).is_some());
+                })
+                .unwrap();
+            cx.run_until_parked();
+            worker.next_edit().expect("the edit").apply(pages);
+            cx.run_until_parked();
+            window
+                .update(cx, |this, _, _| {
+                    assert_eq!(this.bookmark_editing, None);
+                    let entries = this.bookmarks.entries().iter();
+                    let mut named: Vec<_> = entries.map(|b| (b.page, b.name.clone())).collect();
+                    named.sort();
+                    named
+                })
+                .unwrap()
+        };
+        let named = |page: u32, name: &str| (page, Some(name.to_owned()));
 
-                // Insert blank at 1 shifts P3 -> 2, P0 -> 3.
-                let ins = PdfEditOp::InsertBlankPage { at: 1 };
-                this.session.apply(&ins).unwrap();
-                this.apply_layout_outcome(make_outcome(4), true, None, Some((ins, 3)), w, cx);
-                assert_eq!(this.bookmarks.name(2), Some("P3"));
-                assert_eq!(this.bookmarks.name(3), Some("P0"));
+        // Delete page 1 drops P1 and shifts P3 -> 2.
+        let del = PdfEditOp::DeletePages { indices: vec![1] };
+        assert_eq!(
+            edit(del, PageMutation::Delete { indices: vec![1] }, 4),
+            [named(0, "P0"), named(2, "P3")]
+        );
+        // Move page 0 to the end shifts P0 -> 3, P3 -> 1.
+        let mv = PdfEditOp::MovePages {
+            indices: vec![0],
+            to: 4,
+        };
+        let moved = PageMutation::Move {
+            indices: vec![0],
+            to: 4,
+        };
+        assert_eq!(edit(mv, moved, 4), [named(1, "P3"), named(3, "P0")]);
+        // Insert blank at 1 shifts P3 -> 2, P0 -> 4.
+        let blank = PageMutation::InsertBlank {
+            at: 1,
+            width: 612.,
+            height: 792.,
+        };
+        assert_eq!(
+            edit(PdfEditOp::InsertBlankPage { at: 1 }, blank, 5),
+            [named(2, "P3"), named(4, "P0")]
+        );
+        // Insert 2 pages from file at 0 shifts P3 -> 4, P0 -> 6.
+        let path = PathBuf::from("extra.pdf");
+        let imp = PdfEditOp::InsertPagesFromFile {
+            at: 0,
+            count: 2,
+            path: path.clone(),
+        };
+        assert_eq!(
+            edit(imp, PageMutation::InsertFromFile { at: 0, path }, 7),
+            [named(4, "P3"), named(6, "P0")]
+        );
 
-                // Insert 2 pages from file at 0 shifts P3 -> 4, P0 -> 5.
-                let imp = PdfEditOp::InsertPagesFromFile {
-                    at: 0,
-                    count: 2,
-                    path: PathBuf::from("extra.pdf"),
-                };
-                this.session.apply(&imp).unwrap();
-                this.apply_layout_outcome(make_outcome(6), true, None, Some((imp, 4)), w, cx);
-                assert_eq!(this.bookmarks.name(4), Some("P3"));
-                assert_eq!(this.bookmarks.name(5), Some("P0"));
-
+        window
+            .update(cx, |this, w, cx| {
                 // MediaState::Pdf persists valid remapped indices.
                 let Resource::Media { state, .. } = this.resource() else {
                     panic!("PDF media resource expected");
@@ -12538,7 +12452,7 @@ mod tests {
                 let MediaState::Pdf { bookmarks, .. } = state else {
                     panic!("PDF state expected");
                 };
-                assert!(bookmarks.iter().all(|b| (b.page as usize) < 6));
+                assert!(bookmarks.iter().all(|b| (b.page as usize) < 7));
                 assert_eq!(bookmarks.len(), 2);
 
                 // Reload clears bookmark_editing.
@@ -12861,19 +12775,20 @@ mod tests {
     fn in_place_save_refuses_ai_files_and_leaves_the_source_untouched(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (placeholder_path, window, _, _worker) = edit_test_view(cx, "ai-save");
+        use crate::viewer_commands::PdfCommand;
+        let (placeholder_path, window, _, worker) = edit_test_view(cx, "ai-save");
         let ai_path = placeholder_path.with_file_name("logo.ai");
         let source = build_searchable_test_pdf(&["alpha beta"]);
         fs::write(&ai_path, &source).unwrap();
         window
+            .update(cx, |this, w, cx| {
+                this.apply_pdf_command(PdfCommand::RotatePagesRight, w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
             .update(cx, |this, _w, cx| {
                 this.path = ai_path.clone();
-                this.session
-                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
-                        indices: vec![0],
-                        quarter_turns: 1,
-                    })
-                    .unwrap();
                 assert!(this.session.is_dirty());
                 this.save_edits(cx).detach();
                 assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));
@@ -12890,21 +12805,22 @@ mod tests {
 
     #[gpui::test]
     fn in_place_save_refuses_lpdf_bundle_documents(cx: &mut gpui::TestAppContext) {
-        let (placeholder_path, window, _, _worker) = edit_test_view(cx, "lpdf-save");
+        use crate::viewer_commands::PdfCommand;
+        let (placeholder_path, window, _, worker) = edit_test_view(cx, "lpdf-save");
         let dir = placeholder_path.parent().unwrap().to_owned();
         let bundle_pdf = dir.join("Guide.lpdf").join("en.lproj").join("Guide.pdf");
         let source = build_searchable_test_pdf(&["alpha beta"]);
         fs::create_dir_all(bundle_pdf.parent().unwrap()).unwrap();
         fs::write(&bundle_pdf, &source).unwrap();
         window
+            .update(cx, |this, w, cx| {
+                this.apply_pdf_command(PdfCommand::RotatePagesRight, w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
             .update(cx, |this, _w, cx| {
                 this.path = bundle_pdf.clone();
-                this.session
-                    .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
-                        indices: vec![0],
-                        quarter_turns: 1,
-                    })
-                    .unwrap();
                 assert!(this.session.is_dirty());
                 this.save_edits(cx).detach();
                 assert_eq!(this.edit_status.as_deref(), Some(READ_ONLY_SOURCE_MESSAGE));

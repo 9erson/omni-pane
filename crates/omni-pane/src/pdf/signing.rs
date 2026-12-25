@@ -144,11 +144,11 @@ pub(super) struct SignPanel {
 
 impl PdfView {
     fn signing_blocker(&self) -> Option<&'static str> {
-        if self.doc.is_none() {
+        if self.session.doc().is_none() {
             Some("Wait for an unlocked PDF to finish loading")
         } else if self.info.protected {
             Some("Remove password protection before signing (Unlock PDF…)")
-        } else if self.is_dirty() || self.page_mutation || self.is_saving() {
+        } else if self.is_dirty() || self.session.is_busy() || self.is_saving() {
             Some("Save or revert your edits before signing")
         } else {
             None

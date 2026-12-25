@@ -24,7 +24,12 @@ impl PdfView {
     fn organize_blocker(&self) -> Option<&'static str> {
         self.page_edit_blocker()
             .or_else(|| self.redaction_export_blocker())
-            .or_else(|| self.doc.is_none().then_some("Wait for the PDF to load"))
+            .or_else(|| {
+                self.session
+                    .doc()
+                    .is_none()
+                    .then_some("Wait for the PDF to load")
+            })
             .or_else(|| {
                 self.is_dirty()
                     .then_some("Save or revert this PDF's edits first")

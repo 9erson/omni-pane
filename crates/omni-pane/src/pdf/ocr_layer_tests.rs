@@ -269,9 +269,9 @@ mod vision {
         assert_eq!(std::fs::read(&h.path).unwrap(), source);
 
         h.update(|view, window, cx| view.apply_ocr(window, cx));
-        h.settle(|view| !view.page_mutation && view.is_dirty());
+        h.settle(|view| !view.session.is_busy() && view.is_dirty());
         h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
-        h.settle(|view| !view.page_mutation && !view.is_dirty());
+        h.settle(|view| !view.session.is_busy() && !view.is_dirty());
         assert_eq!(std::fs::read(&h.path).unwrap(), source);
     }
 
@@ -356,7 +356,7 @@ mod vision {
         let Some(mut h) = Harness::open(cx, "ocr-cancel", &bytes) else {
             return;
         };
-        let (doc, stamp) = h.read(|view| (view.doc.clone().unwrap(), view.info.stamp));
+        let (doc, stamp) = h.read(|view| (view.session.doc().cloned().unwrap(), view.info.stamp));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let export = Export {
             review: None,

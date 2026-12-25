@@ -165,14 +165,18 @@ fn protect_then_unlock_round_trips_a_utf8_password(cx: &mut TestAppContext) {
     assert!(h.read(|view| !view.is_saving()), "a password is required");
     typed(&mut h, ["", "", "Cafe\u{301}-пароль"]);
     h.update(|view, _, cx| view.write_permissions(false, cx));
-    h.settle(|view| !view.is_saving() && view.probed && view.info.protected && view.doc.is_some());
+    h.settle(|view| {
+        !view.is_saving() && view.probed && view.info.protected && view.session.doc().is_some()
+    });
     let locked = fs::read(&h.path).unwrap();
     assert!(Document::load_mem(&locked).unwrap().was_encrypted());
 
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::UnlockPdf, window, cx));
     typed(&mut h, ["Café-пароль", "", ""]);
     h.update(|view, _, cx| view.write_permissions(false, cx));
-    h.settle(|view| !view.is_saving() && view.probed && !view.info.protected && view.doc.is_some());
+    h.settle(|view| {
+        !view.is_saving() && view.probed && !view.info.protected && view.session.doc().is_some()
+    });
     let plain = Document::load_mem(&fs::read(&h.path).unwrap()).unwrap();
     assert!(!plain.was_encrypted() && !plain.is_encrypted());
 }
@@ -191,7 +195,7 @@ fn an_open_password_typed_decomposed_still_opens(cx: &mut TestAppContext) {
             .update(cx, |input, cx| input.set_text("Cafe\u{301}", window, cx));
         view.unlock(window, cx);
     });
-    h.settle(|view| view.doc.is_some() && view.error.is_none());
+    h.settle(|view| view.session.doc().is_some() && view.error.is_none());
 }
 
 #[test]
