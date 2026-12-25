@@ -158,6 +158,9 @@ fn file_offers(query: &TabQuery<'_>, rows: &FileRows<'_>, command: &Command) -> 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FileFacts {
     pub(crate) selection: Vec<PathBuf>,
+    /// The tab's path as the gate resolves it: `Some(None)` for an unsaved
+    /// import. `None` until the workspace has published.
+    pub(crate) active_path: Option<Option<PathBuf>>,
     pub(crate) path_facts: Option<GatePathFacts>,
 }
 
@@ -227,7 +230,10 @@ fn build(
     };
     let query = TabQuery {
         tab: Some(&tab),
-        active_path: Some(path),
+        active_path: match &facts.active_path {
+            Some(published) => published.as_deref(),
+            None => Some(path),
+        },
         files,
         path_facts: facts.path_facts.as_ref(),
         ..Default::default()

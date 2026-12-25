@@ -666,7 +666,6 @@ impl Workspace {
 
     /// Hand each viewer on screen the facts its context menu needs (#692).
     pub(super) fn publish_file_facts(&self, cx: &App) {
-        let mut selection = None;
         for pane in self.state.layout().panes() {
             let Some(verbs) = self
                 .views
@@ -680,9 +679,8 @@ impl Workspace {
                 .borrow_mut()
                 .path_facts(self.state.tab(pane.active));
             *verbs.file_facts(cx).borrow_mut() = crate::offer::FileFacts {
-                selection: selection
-                    .get_or_insert_with(|| self.multi_selection(cx))
-                    .clone(),
+                selection: self.multi_selection_for(pane.active, cx),
+                active_path: Some(self.copyable_active_path(pane.active).cloned()),
                 path_facts: Some(path_facts),
             };
         }
