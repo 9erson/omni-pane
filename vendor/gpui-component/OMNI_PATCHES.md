@@ -16,5 +16,6 @@ change is marked `Omni patch`. The upstream license is kept in
 
 0.5.1 is the last release on gpui 0.2. The 1.x line has equivalents (scroll
 offset, selected range and text decorations in `gpui-base`) but needs gpui 0.3
-and drops the `webview` feature and the assets crate this app uses. Drop the
+and replaces the assets crate this app uses (the app hosts its own web views,
+in `omni-pane::webview`). Drop the
 copy and the `[patch.crates-io]` entry as part of that upgrade.

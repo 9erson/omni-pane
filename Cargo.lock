@@ -3324,7 +3324,6 @@ dependencies = [
  "gpui-macros",
  "html5ever 0.27.0",
  "itertools 0.13.0",
- "lb-wry",
  "lsp-types",
  "markdown",
  "markup5ever_rcdom",
