@@ -98,6 +98,14 @@ pub(super) fn connect(deck: Arc<Deck>) -> Result<(), String> {
     Ok(())
 }
 
+/// Held while an instance starts or goes. macOS aborts the process when the
+/// two overlap (#685), and a closed score is disposed of on its own thread.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn lifecycle() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One instance of the system synthesizer, which has sixteen channels.
 struct Synth(AudioUnit);
 
@@ -140,10 +148,11 @@ impl Synth {
                 return Err(SYNTH_UNAVAILABLE.into());
             }
             let mut unit: AudioUnit = null_mut();
-            check(AudioComponentInstanceNew(
-                component,
-                NonNull::from(&mut unit),
-            ))?;
+            let made = {
+                let _alone = lifecycle();
+                AudioComponentInstanceNew(component, NonNull::from(&mut unit))
+            };
+            check(made)?;
             let synth = Self(unit);
             check(AudioUnitSetProperty(
                 unit,
@@ -162,7 +171,12 @@ impl Synth {
                 (&raw const frames).cast(),
                 size_of_val(&frames) as u32,
             ))?;
-            check(AudioUnitInitialize(unit))?;
+            let started = {
+                let _alone = lifecycle();
+                AudioUnitInitialize(unit)
+            };
+            // Disposing on failure takes the lock itself.
+            check(started)?;
             Ok(synth)
         }
     }
@@ -214,6 +228,7 @@ impl Synth {
 
 impl Drop for Synth {
     fn drop(&mut self) {
+        let _alone = lifecycle();
         // SAFETY: this is the only owner of the instance.
         unsafe { AudioComponentInstanceDispose(self.0) };
     }
@@ -591,6 +606,20 @@ mod tests {
         // One past the last channel joins its instrument, and changes none.
         assert_eq!(given.parts[399], given.parts[7]);
         assert_eq!(given.programs.len(), MAX_SYNTHS * PITCHED);
+    }
+
+    /// macOS aborts the process when these overlap (#685).
+    #[test]
+    fn synthesizers_come_and_go_on_several_threads() {
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        drop(Synth::new(RATE).unwrap());
+                    }
+                });
+            }
+        });
     }
 
     /// The mixer drops a source that ended on the audio thread.
