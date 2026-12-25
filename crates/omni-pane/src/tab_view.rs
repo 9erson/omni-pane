@@ -13,6 +13,7 @@ use crate::{
     markdown::MarkdownView,
     model3d::ModelView,
     pdf::{CompareView, PdfView},
+    score::ScoreView,
     slides::SlidesView,
     terminal::Terminal,
     video::VideoView,
@@ -221,6 +222,11 @@ impl InspectorPreview {
                 badge: format.clone().into(),
                 subtitle: slides.map_or_else(String::new, |n| format!("{n} slides")),
             },
+            TabSummary::Score { format, title, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: title.clone().unwrap_or_default(),
+            },
             TabSummary::Model3d { metadata, .. } => Self::Card {
                 icon: IconName::Frame,
                 badge: metadata.format.into(),
@@ -346,6 +352,7 @@ pub(super) enum TabView {
     Model3d(Entity<ModelView>),
     Font(Entity<FontView>),
     Slides(Entity<SlidesView>),
+    Score(Entity<ScoreView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
     Compare(Entity<CompareView>),
@@ -617,6 +624,12 @@ impl TabView {
                 cx.observe(&view, |_, _, cx| cx.notify()).detach();
                 Self::Slides(view)
             }
+            MediaState::Score {} => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| ScoreView::new(path, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Score(view)
+            }
             MediaState::Compare { other } => {
                 let run = command_callback(cx.weak_entity(), tab);
                 let view = cx.new(|cx| CompareView::new(path, other, run, w, cx));
@@ -649,6 +662,7 @@ impl TabView {
             Self::Model3d(view) => view,
             Self::Font(view) => view,
             Self::Slides(view) => view,
+            Self::Score(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
             Self::Compare(view) => view,

@@ -200,9 +200,12 @@ mod reading;
 mod reveal_activation_test;
 mod rtf_edit;
 mod save_flow;
+mod score;
 // The Score viewer (#668) is the first caller outside tests.
 #[cfg_attr(not(test), allow(dead_code))]
 mod score_engine;
+#[cfg(test)]
+mod score_test;
 mod settings_panel;
 mod share;
 #[cfg(test)]

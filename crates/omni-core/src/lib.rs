@@ -135,6 +135,7 @@ pub mod reading;
 pub mod row_click;
 pub mod rtf;
 pub mod scan_generation;
+pub mod score;
 pub mod secondary_click;
 pub mod selection_model;
 pub mod settings;

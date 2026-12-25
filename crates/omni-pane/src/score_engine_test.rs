@@ -159,6 +159,35 @@ fn system_breaks_without_page_breaks_fill_pages() {
     assert_eq!(systems, 60);
 }
 
+/// The engine reads only partwise files; `omni_core::score` converts.
+#[test]
+fn a_timewise_score_engraves_after_reading() {
+    if !available() {
+        return;
+    }
+    let measure = |number: u32, attributes: &str| {
+        let note = "<note><rest/><duration>4</duration><type>whole</type></note>";
+        format!(
+            "<measure number=\"{number}\"><part id=\"P1\">{attributes}{note}</part>\
+             <part id=\"P2\">{attributes}{note}</part></measure>"
+        )
+    };
+    let source = format!(
+        "<score-timewise><part-list><score-part id=\"P1\"><part-name>Alto</part-name></score-part>\
+         <score-part id=\"P2\"><part-name>Bass</part-name></score-part></part-list>{}{}</score-timewise>",
+        measure(1, "<attributes><divisions>1</divisions></attributes>"),
+        measure(2, ""),
+    );
+    let reading = omni_core::score::read(&source);
+    assert_eq!(reading.score.diagnostics, []);
+    let options = EngraveOptions::default();
+    let engraving = engrave(&reading.engravable.unwrap(), &options).unwrap();
+    let svg = engraving.page_svg(0).unwrap();
+    assert_eq!(svg.matches("class=\"measure\"").count(), 2);
+    assert_eq!(svg.matches("class=\"staff\"").count(), 4);
+    assert!(svg.contains("Alto") && svg.contains("Bass"));
+}
+
 #[test]
 fn unusable_input_is_an_error_not_a_crash() {
     if !available() {

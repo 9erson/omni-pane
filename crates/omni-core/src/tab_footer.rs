@@ -140,6 +140,16 @@ pub enum TabSummary {
         current: usize,
         file_size: u64,
     },
+    /// MusicXML score tab (#667).
+    Score {
+        format: String,
+        title: Option<String>,
+        parts: usize,
+        measures: usize,
+        /// Entries in the score's problem list.
+        problems: usize,
+        file_size: u64,
+    },
     /// Font specimen tab (#636).
     Font {
         family: String,
@@ -430,6 +440,28 @@ impl TabFooterInfo {
                 right_parts.push(format.clone());
                 right_parts.push(format_bytes(*file_size));
             }
+            TabSummary::Score {
+                format,
+                title: _,
+                parts,
+                measures,
+                problems,
+                file_size,
+            } => {
+                let count = |n: usize, one: &str| match n {
+                    1 => format!("1 {one}"),
+                    n => format!("{n} {one}s"),
+                };
+                if *measures > 0 {
+                    left_parts.push(count(*parts, "part"));
+                    left_parts.push(count(*measures, "measure"));
+                }
+                if *problems > 0 {
+                    left_parts.push(format!("⚠ {}", count(*problems, "problem")));
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
+            }
             TabSummary::Font {
                 family,
                 format,
@@ -564,6 +596,26 @@ pub fn format_bytes_verbose(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scores_show_their_size_and_problems() {
+        let footer = |parts, measures, problems| {
+            TabFooterInfo::from_summary(&TabSummary::Score {
+                format: "MXL".into(),
+                title: Some("Hymn".into()),
+                parts,
+                measures,
+                problems,
+                file_size: 2048,
+            })
+        };
+        assert_eq!(
+            footer(4, 1, 0),
+            TabFooterInfo::new("4 parts · 1 measure", "MXL · 2.0 KB")
+        );
+        assert_eq!(footer(1, 12, 3).left, "1 part · 12 measures · ⚠ 3 problems");
+        assert_eq!(footer(0, 0, 1).left, "⚠ 1 problem");
+    }
 
     #[test]
     fn text_metrics_handles_empty_unicode_and_crlf() {

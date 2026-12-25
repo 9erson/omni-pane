@@ -1,0 +1,158 @@
+//! MusicXML scores (#667): recognition, reading and problem reports, without
+//! GPUI or the engraving engine.
+//!
+//! [`source_of`] turns a file into MusicXML text, unpacking `.mxl`. [`read`]
+//! turns that text into a [`Score`] and the document to engrave. Reading
+//! never fails: whatever is wrong with the text becomes a [`Diagnostic`].
+
+mod file;
+mod read;
+#[cfg(test)]
+mod tests;
+
+pub use file::{MAX_SOURCE_BYTES, ScoreFormat, detect, source_of};
+pub use read::{MAX_DIAGNOSTICS, Reading, read};
+
+/// Everything the app shows about a score besides the engraved pages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Score {
+    pub metadata: Metadata,
+    pub parts: Vec<Part>,
+    /// The measures in playing order of the page; an index into this list is
+    /// how the rest of the model names a measure.
+    pub measures: Vec<Measure>,
+    pub outline: Vec<OutlineEntry>,
+    pub page: PageLayout,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Metadata {
+    /// The work title, else the movement title, else a title credit.
+    pub title: Option<String>,
+    pub movement: Option<String>,
+    /// `(role, name)` as written, such as `("composer", "J. S. Bach")`.
+    pub creators: Vec<(String, String)>,
+    pub rights: Option<String>,
+    pub software: Option<String>,
+    pub encoded: Option<String>,
+    /// The MusicXML version the file declares.
+    pub version: Option<String>,
+}
+
+impl Metadata {
+    pub fn creator(&self, role: &str) -> Option<&str> {
+        self.creators
+            .iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(role))
+            .map(|(_, name)| name.as_str())
+    }
+
+    pub fn composer(&self) -> Option<&str> {
+        self.creator("composer")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The `id` that links the part list to the music.
+    pub id: String,
+    pub name: String,
+    pub abbreviation: Option<String>,
+    pub staves: u32,
+}
+
+/// One measure with the key, time and tempo in force when it starts or set
+/// within it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Measure {
+    /// The printed number, which need not be numeric or unique.
+    pub number: String,
+    /// One-based line of the first part's measure in the source.
+    pub line: usize,
+    pub key: Option<Key>,
+    pub time: Option<String>,
+    pub tempo: Option<Tempo>,
+    /// The rehearsal mark placed in this measure.
+    pub rehearsal: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// Sharps when positive, flats when negative.
+    pub fifths: i8,
+    pub minor: bool,
+}
+
+impl Key {
+    pub fn name(self) -> String {
+        const NAMES: [&str; 18] = [
+            "C♭", "G♭", "D♭", "A♭", "E♭", "B♭", "F", "C", "G", "D", "A", "E", "B", "F♯", "C♯",
+            "G♯", "D♯", "A♯",
+        ];
+        // A minor key is named three fifths above its relative major.
+        let index = i32::from(self.fifths) + 7 + if self.minor { 3 } else { 0 };
+        let mode = if self.minor { "minor" } else { "major" };
+        match usize::try_from(index).ok().and_then(|i| NAMES.get(i)) {
+            Some(tonic) => format!("{tonic} {mode}"),
+            None => format!("{} fifths, {mode}", self.fifths),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tempo {
+    /// The words over the staff, such as "Andante".
+    pub words: Option<String>,
+    /// Quarter notes per minute.
+    pub quarters: Option<f64>,
+}
+
+impl Tempo {
+    pub fn label(&self) -> String {
+        let beat = self
+            .quarters
+            .map(|bpm| format!("♩ = {}", (bpm * 10.).round() / 10.));
+        match (&self.words, beat) {
+            (Some(words), Some(beat)) => format!("{words} {beat}"),
+            (Some(words), None) => words.clone(),
+            (None, beat) => beat.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineKind {
+    /// The start of a movement: the named one, or a restart of the numbering.
+    Movement,
+    /// A tempo heading, segno or coda.
+    Section,
+    Rehearsal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineEntry {
+    pub kind: OutlineKind,
+    pub label: String,
+    /// Index into [`Score::measures`].
+    pub measure: usize,
+}
+
+/// The paper the file was laid out for, where it says.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PageLayout {
+    /// Page width and height in millimetres.
+    pub size_mm: Option<(f64, f64)>,
+    /// Height of a five-line staff in millimetres.
+    pub staff_mm: Option<f64>,
+}
+
+/// A problem in the source. None of them stops the score from opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// One-based line in the MusicXML text.
+    pub line: usize,
+    /// The printed number of the measure, when the problem is inside one.
+    pub measure: Option<String>,
+    pub message: String,
+}

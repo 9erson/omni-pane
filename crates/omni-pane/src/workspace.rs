@@ -684,16 +684,18 @@ impl Workspace {
             }
             // Sessions saved before EPUB became a viewer kind (#475) hold
             // books as paged file tabs; reopen those in the EPUB viewer.
+            // Scores packed as `.mxl` were archive listings before #667.
             if let Resource::File(path) = &self.state.tabs()[&id].resource
-                && omni_core::viewer::file_route(path)
-                    == omni_core::viewer::FileRoute::Viewer(omni_core::viewer::ViewerKind::Epub)
+                && let omni_core::viewer::FileRoute::Viewer(
+                    kind @ (omni_core::ViewerKind::Epub | omni_core::ViewerKind::Score),
+                ) = omni_core::viewer::file_route(path)
             {
                 let path = path.clone();
                 self.state.set_tab_resource(
                     id,
                     Resource::Media {
                         path,
-                        state: MediaState::Epub {},
+                        state: MediaState::for_kind(kind),
                     },
                 );
             }

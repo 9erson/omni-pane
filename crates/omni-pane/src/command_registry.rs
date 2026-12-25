@@ -42,6 +42,7 @@ pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
 pub(crate) const KEY_CTX_FONT: &str = "FontViewer";
 pub(crate) const KEY_CTX_SLIDES: &str = "SlidesViewer";
+pub(crate) const KEY_CTX_SCORE: &str = "ScoreViewer";
 /// The Compare PDF tab (#599).
 pub(crate) const KEY_CTX_COMPARE: &str = "CompareViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.

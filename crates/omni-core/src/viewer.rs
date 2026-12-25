@@ -41,6 +41,8 @@ pub enum ViewerKind {
     Epub,
     Font,
     Slides,
+    /// Engraved MusicXML (#667).
+    Score,
     /// Two PDFs side by side (#599); the tab's path is document A.
     Compare,
 }
@@ -425,6 +427,8 @@ pub enum MediaState {
     Font {},
     /// Read-only presentation (#634).
     Slides {},
+    /// MusicXML score (#667).
+    Score {},
     Model3d {
         #[serde(default)]
         camera: crate::model3d::CameraPreset,
@@ -542,6 +546,7 @@ impl MediaState {
             ViewerKind::Epub => Self::Epub {},
             ViewerKind::Font => Self::Font {},
             ViewerKind::Slides => Self::Slides {},
+            ViewerKind::Score => Self::Score {},
             ViewerKind::Compare => Self::Compare {
                 other: Default::default(),
             },
@@ -563,6 +568,7 @@ impl MediaState {
             Self::Epub { .. } => ViewerKind::Epub,
             Self::Font { .. } => ViewerKind::Font,
             Self::Slides { .. } => ViewerKind::Slides,
+            Self::Score { .. } => ViewerKind::Score,
             Self::Compare { .. } => ViewerKind::Compare,
         }
     }
@@ -587,6 +593,7 @@ impl MediaState {
             | Self::Epub { .. }
             | Self::Font { .. }
             | Self::Slides { .. }
+            | Self::Score { .. }
             | Self::Compare { .. } => true,
         }
     }
@@ -1802,6 +1809,11 @@ pub fn file_route(path: &Path) -> FileRoute {
     // FictionBook is XML, read by the EPUB surface (#635).
     if crate::fb2::is_fb2(path) {
         return FileRoute::Viewer(ViewerKind::Epub);
+    }
+    // MusicXML, plain or packed (#667); any other `.xml` stays text and any
+    // other `.mxl` package stays an archive.
+    if crate::score::detect(path).is_some() {
+        return FileRoute::Viewer(ViewerKind::Score);
     }
     // USDZ is ZIP-backed. Never send a model to the generic archive browser.
     if kind == Some(ViewerKind::Model3d) {

@@ -75,6 +75,7 @@ fn every_kind(
         ("video", "a.mp4", ViewerKind::Video),
         ("epub", "a.epub", ViewerKind::Epub),
         ("slides", "a.pptx", ViewerKind::Slides),
+        ("score", "a.musicxml", ViewerKind::Score),
     ]
     .into_iter()
     .enumerate()
@@ -323,7 +324,8 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
                     "Read-only · 3 B",
                 ),
                 ("editor", "1 line · 0 words", "text · 0 B"),
-                ("directory", "11 items", shown.as_str()),
+                ("directory", "12 items", shown.as_str()),
+                ("score", "⚠ 1 problem", "MusicXML · 2 B"),
                 ("terminal", shown.as_str(), "Terminal"),
                 ("error", "Cannot open", "Unavailable"),
             ] {
