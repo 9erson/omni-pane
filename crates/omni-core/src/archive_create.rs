@@ -774,9 +774,6 @@ fn run(
         "Created {}",
         output.file_name().unwrap_or_default().to_string_lossy()
     );
-    if total > crate::pager::archive::EXPANDED {
-        message.push_str(" · over 64 MiB expanded, too large to browse or extract here");
-    }
     if let Some((path, reason)) = skipped.first() {
         message.push_str(&format!(
             " · {} skipped ({}: {reason})",

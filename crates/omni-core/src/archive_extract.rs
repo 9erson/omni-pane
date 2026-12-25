@@ -3,7 +3,7 @@
 //! supplies inputs and renders [`Extraction`] through [`summary`].
 
 /// Expanded-bytes budget for one extraction run: deliberately distinct from
-/// the 64 MiB listing cap so legitimately larger archives still unpack
+/// any one preview so legitimately larger archives still unpack
 /// (spec #391). Hitting the cap stops the run with a truncation note.
 pub const DEFAULT_EXPANDED: u64 = 2 << 30;
 
@@ -354,7 +354,8 @@ pub fn collisions(
             .take(512)
             .read_to_end(&mut inner)?;
         if listing::is_tar(&inner) {
-            let bounded = std::io::Cursor::new(inner).chain(decoder.take(DEFAULT_EXPANDED));
+            let bounded = std::io::Cursor::new(inner)
+                .chain(decoder.take(DEFAULT_EXPANDED + listing::TAR_OVERHEAD));
             scan_tar(tar::Archive::new(bounded), &mut consider)?;
         } else {
             let name = archive

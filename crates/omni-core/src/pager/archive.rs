@@ -14,7 +14,15 @@ use zip::ZipArchive;
 
 pub(crate) const ENTRIES: usize = 2048;
 pub(crate) const PACKED: u64 = 128 << 20;
+/// Expanded cap for document containers (EPUB, OFD), whose members are read
+/// into memory together.
 pub(crate) const EXPANDED: u64 = 64 << 20;
+/// Expanded cap for listing an ordinary archive: the same as one extraction,
+/// so whatever can be created can also be opened (#614). Listing holds names
+/// and sizes, plus at most one member of [`MEMBER`] bytes.
+pub(crate) const LISTED: u64 = crate::archive_extract::DEFAULT_EXPANDED;
+/// What TAR headers, long-name records and padding may add to [`LISTED`].
+pub(crate) const TAR_OVERHEAD: u64 = 32 << 20;
 const MEMBER: u64 = 8 << 20;
 
 pub(crate) fn is_zip(head: &[u8]) -> bool {
@@ -287,8 +295,9 @@ impl Member {
     }
 }
 
-#[derive(Default)]
 struct Index {
+    /// Declared expanded bytes this listing admits.
+    limit: u64,
     entries: Vec<Member>,
     names: HashSet<String>,
     expanded: u64,
@@ -297,14 +306,25 @@ struct Index {
     unlocked: bool,
 }
 impl Index {
+    fn new(limit: u64, unlocked: bool) -> Self {
+        Self {
+            limit,
+            unlocked,
+            entries: Vec::new(),
+            names: HashSet::new(),
+            expanded: 0,
+            selected: None,
+        }
+    }
     fn add(&mut self, entry: Member, selected: Option<&str>) -> Result<bool> {
         ensure!(
             self.entries.len() < ENTRIES,
             "Over {ENTRIES} archive entries"
         );
         ensure!(
-            entry.size <= EXPANDED - self.expanded,
-            "Archive exceeds 64 MiB expanded"
+            entry.size <= self.limit - self.expanded,
+            "Archive exceeds {} expanded",
+            size_label(self.limit)
         );
         ensure!(
             entry.name.len() <= 4096 && self.names.insert(entry.name.clone()),
@@ -325,6 +345,28 @@ impl Index {
         ensure!(bytes.len() as u64 == size, "Member size mismatch");
         self.selected = Some(bytes);
         Ok(())
+    }
+}
+
+fn size_label(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{} GiB", bytes >> 30)
+    } else {
+        format!("{} MiB", bytes >> 20)
+    }
+}
+
+/// Stops a long decompression as soon as the preview is no longer wanted.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancelled: &'a AtomicBool,
+}
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("Cancelled"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -364,15 +406,13 @@ fn zip_index(
     mut file: File,
     member: Option<&str>,
     password: Option<&str>,
+    limit: u64,
     cancelled: &AtomicBool,
 ) -> Result<(Index, ZipArchive<File>)> {
     let count = zip_count(&mut file)?;
     let mut zip = ZipArchive::new(file)?;
     ensure!(zip.len() == count, "Duplicate or inconsistent ZIP entries");
-    let mut index = Index {
-        unlocked: password.is_some(),
-        ..Index::default()
-    };
+    let mut index = Index::new(limit, password.is_some());
     for i in 0..count {
         ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         let entry = zip.by_index_raw(i)?;
@@ -620,10 +660,7 @@ fn sevenz_index(
     let pw = password.map(Password::from).unwrap_or_else(Password::empty);
     let mut reader = ArchiveReader::new(file, pw).map_err(sevenz_error)?;
     let archive = reader.archive().clone();
-    let mut index = Index {
-        unlocked: password.is_some(),
-        ..Index::default()
-    };
+    let mut index = Index::new(LISTED, password.is_some());
     for (i, entry) in archive.files.iter().enumerate() {
         ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         let name = entry.name().to_owned();
@@ -665,8 +702,12 @@ fn sevenz_method(methods: &[EncoderMethod]) -> String {
 }
 
 fn tar_index(reader: impl Read, member: Option<&str>, cancelled: &AtomicBool) -> Result<Index> {
-    let mut index = Index::default();
-    let mut tar = tar::Archive::new(reader.take(EXPANDED + 1));
+    let mut index = Index::new(LISTED, false);
+    let reader = Cancellable {
+        inner: reader,
+        cancelled,
+    };
+    let mut tar = tar::Archive::new(reader.take(LISTED + TAR_OVERHEAD));
     for entry in tar.entries()? {
         ensure!(!cancelled.load(Ordering::Relaxed), "Cancelled");
         let entry = entry?;
@@ -691,7 +732,7 @@ fn tar_index(reader: impl Read, member: Option<&str>, cancelled: &AtomicBool) ->
     // Also check trailing padding, gzip trailers and concatenated streams.
     let mut reader = tar.into_inner();
     std::io::copy(&mut reader, &mut std::io::sink())?;
-    ensure!(reader.limit() > 0, "TAR stream exceeds 64 MiB");
+    ensure!(reader.limit() > 0, "TAR stream exceeds 2 GiB");
     Ok(index)
 }
 
@@ -718,7 +759,7 @@ fn stream_index(
         bytes.len() as u64 <= MEMBER,
         "{single_fmt} member exceeds 8 MiB"
     );
-    let mut index = Index::default();
+    let mut index = Index::new(LISTED, false);
     if index.add(
         Member {
             name: kind.payload_name().into(),
@@ -750,10 +791,7 @@ fn rar_index(
         Some(password) => unrar::Archive::with_password(path, password),
         None => unrar::Archive::new(path),
     };
-    let mut index = Index {
-        unlocked: password.is_some(),
-        ..Index::default()
-    };
+    let mut index = Index::new(LISTED, password.is_some());
     {
         let mut listing = open().open_for_listing().map_err(rar_error)?;
         for entry in &mut listing {
@@ -826,7 +864,12 @@ pub(super) fn browse(
     let selected = member.as_deref();
     let unlocked = password.is_some();
     let (format, index, mut zip_archive) = if is_zip(head) {
-        let (index, zip) = zip_index(file, selected, password, cancelled)?;
+        let limit = if matches!(extension, "epub" | "ofd") {
+            EXPANDED
+        } else {
+            LISTED
+        };
+        let (index, zip) = zip_index(file, selected, password, limit, cancelled)?;
         ("ZIP", index, Some(zip))
     } else if is_tar(head) {
         ("TAR", tar_index(file, selected, cancelled)?, None)
@@ -1376,7 +1419,7 @@ pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<ep
             .unwrap_or_default()
             .to_ascii_lowercase()
     };
-    let (index, mut zip) = zip_index(file, None, None, cancelled)?;
+    let (index, mut zip) = zip_index(file, None, None, EXPANDED, cancelled)?;
     let enabled: HashSet<&str> = index
         .entries
         .iter()
@@ -1402,7 +1445,7 @@ pub(super) fn epub_chapter_content(
     cancelled: &AtomicBool,
 ) -> Result<epub::ChapterContent> {
     let file = book_file(path)?;
-    let (index, _zip) = zip_index(file, Some(member), None, cancelled)?;
+    let (index, _zip) = zip_index(file, Some(member), None, EXPANDED, cancelled)?;
     Ok(epub::chapter_content(index.selected.as_deref()))
 }
 

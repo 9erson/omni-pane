@@ -403,3 +403,31 @@ fn numbered_names_keep_compound_tar_extensions() {
     let made = crate::jobs::publish_no_clobber(&staged, &wanted, Collision::NumberFrom(1)).unwrap();
     assert_eq!(made, root.path().join("a-1.tar.zst"));
 }
+
+/// #614: whatever Create Archive accepts must open again, including past the
+/// 64 MiB an ordinary preview would hold in memory.
+#[test]
+fn an_archive_over_64_mib_expanded_lists_previews_and_extracts() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("big");
+    fs::create_dir(&folder).unwrap();
+    let block = vec![0u8; 33 << 20];
+    fs::write(folder.join("one.bin"), &block).unwrap();
+    fs::write(folder.join("two.bin"), &block).unwrap();
+    fs::write(folder.join("z-note.txt"), "after the bulk").unwrap();
+    for format in ArchiveFormat::CONTAINERS {
+        let mut options = CreateOptions::new(format);
+        options.level = Level::Fast;
+        let out = make(root.path(), &[folder.clone()], &options);
+        let listed = listing(&out, None);
+        assert!(listed.contains("big/two.bin"), "{format:?}: {listed}");
+        let request = Request {
+            mode: crate::pager::Mode::Archive(Some("big/z-note.txt".into())),
+            ..Request::default()
+        };
+        let shown = read(&out, &request, None, Default::default()).unwrap();
+        assert_eq!(shown.text, "after the bulk", "{format:?}");
+        let found = unpack(&out, None);
+        assert_eq!(found["big/two.bin"].len(), block.len(), "{format:?}");
+    }
+}
