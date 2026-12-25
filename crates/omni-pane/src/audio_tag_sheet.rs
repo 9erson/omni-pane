@@ -195,10 +195,6 @@ impl Workspace {
         paths
     }
 
-    pub(crate) fn audio_tags_offered(&self, cx: &App) -> bool {
-        !self.tag_targets(None, cx).is_empty()
-    }
-
     pub(crate) fn open_audio_tag_sheet(
         &mut self,
         explicit: Option<Vec<PathBuf>>,

@@ -834,6 +834,9 @@ impl TabView {
         use crate::viewer_shell::ViewerMenuEntry;
         let entries = match self {
             Self::Pdf(view) => view.read(cx).menu_state().entries(),
+            Self::Audio(view) => view.read(cx).menu_entries(),
+            Self::Video(view) => view.read(cx).menu_entries(),
+            Self::Sheet(view) => view.read(cx).menu_entries(),
             _ => panic!("no menu rows for this viewer yet"),
         };
         entries

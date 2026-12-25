@@ -3983,8 +3983,6 @@ impl CommandGate<'_> {
                 }
                 Command::Slideshow(_) => self.slideshow_active,
                 Command::ZoomAll(_) => self.has_media_tabs,
-                Command::MergeAudio => self.workspace.merge_audio_offered(self.cx),
-                Command::EditAudioMetadata => self.workspace.audio_tags_offered(self.cx),
                 Command::ExportSelectionMetadata(_) => {
                     self.workspace.selection_metadata_offered(self.cx)
                 }

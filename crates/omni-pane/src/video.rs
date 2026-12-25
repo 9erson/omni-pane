@@ -17,7 +17,7 @@ use crate::command_registry::KEY_CTX_VIDEO;
 use crate::commands::Command;
 use crate::file_watch;
 use crate::viewer_commands::{VideoCommand, ViewerCommand};
-use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, render_error_card};
+use crate::viewer_shell::{ViewerMenuEntry, ViewerShell, render_error_card};
 use gpui_component::{
     button::ButtonVariants as _,
     menu::{ContextMenuExt, PopupMenu},
@@ -510,17 +510,32 @@ impl Focusable for VideoView {
     }
 }
 
-fn menu_rows() -> Vec<ViewerMenuEntry> {
-    let mut rows = ViewerMenuBuilder::registry(|cmd| {
-        matches!(
-            cmd,
-            Command::Viewer(ViewerCommand::Video(_))
-                | Command::Convert
-                | Command::Optimize
-                | Command::GenerateThumbnail
-                | Command::CreateContactSheet
-        )
-    })
+impl VideoView {
+    /// The context menu: the rows the gate offers for this video.
+    pub(crate) fn menu_entries(&self) -> Vec<ViewerMenuEntry> {
+        menu_for(&self.path, &self.shell.facts)
+    }
+}
+
+fn menu_for(path: &std::path::Path, facts: &crate::offer::SharedFacts) -> Vec<ViewerMenuEntry> {
+    let mut rows = crate::offer::menu(
+        path,
+        omni_core::ViewerKind::Video,
+        Default::default(),
+        facts,
+        |cmd| {
+            matches!(
+                cmd,
+                Command::Viewer(ViewerCommand::Video(_))
+                    | Command::Convert
+                    | Command::Optimize
+                    | Command::GenerateThumbnail
+                    | Command::CreateContactSheet
+            )
+        },
+        // The registry and the file's format decide every video row.
+        |_| true,
+    )
     .build();
     // Local video files only offer Finder and Open With.
     rows.retain(|entry| !matches!(entry, ViewerMenuEntry::Row(row) if row.command == Command::OpenInDefaultBrowser));
@@ -632,11 +647,12 @@ impl Render for VideoView {
                 cx,
             ));
         let run = self.shell.workspace_run.clone();
+        let rows = self.menu_entries();
         div()
             .id("video-viewer-menu")
             .size_full()
             .child(surface.context_menu(move |menu: PopupMenu, w, _| {
-                crate::viewer_shell::fill_popup_menu(menu, &menu_rows(), &run, w)
+                crate::viewer_shell::fill_popup_menu(menu, &rows, &run, w)
             }))
             .into_any_element()
     }
@@ -850,12 +866,14 @@ mod native {
                 )
             };
             // Never hold a GPUI borrow across AppKit's nested tracking loop.
-            cx.spawn_in(w, async move |_, cx| {
+            cx.spawn_in(w, async move |this, cx| {
                 while let Ok(point) = rx.recv().await {
+                    let Ok(rows) = this.read_with(cx, |view, _| view.menu_entries()) else {
+                        break;
+                    };
                     let Ok(menu) = cx.update(|w, _| {
                         MenuDescriptor::new(
-                            super::menu_rows()
-                                .into_iter()
+                            rows.into_iter()
                                 .map(|entry| match entry {
                                     ViewerMenuEntry::Separator => MenuEntry::Separator,
                                     ViewerMenuEntry::Row(row) => MenuEntry::Item(MenuItem::pane(

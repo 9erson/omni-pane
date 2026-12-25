@@ -1654,6 +1654,56 @@ impl AudioView {
         Ok((self.path.clone(), AudioSplitPlan::new(&markers, duration)?))
     }
 
+    /// Stand in for what a probe of another file would have found.
+    #[cfg(test)]
+    pub(crate) fn probed_as_for_test(
+        &mut self,
+        format: &str,
+        codec: &str,
+        artwork: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.format = format.into();
+        self.meta.codec = Some(codec.into());
+        self.meta.artwork = artwork;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_probed_for_test(&self) -> bool {
+        self.shell.load.probed
+    }
+
+    /// What the view can run right now: [`Self::offers`] for its own verbs.
+    fn offers_command(&self, command: &Command) -> bool {
+        match command {
+            Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(command)) => {
+                self.offers(*command)
+            }
+            _ => true,
+        }
+    }
+
+    /// The context menu: the rows the gate offers for this audio file.
+    pub(crate) fn menu_entries(&self) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        crate::offer::menu(
+            &self.path,
+            omni_core::ViewerKind::Audio,
+            Default::default(),
+            &self.shell.facts,
+            |c| {
+                matches!(
+                    c,
+                    Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
+                        | Command::MergeAudio
+                        | Command::EditAudioMetadata
+                )
+            },
+            |c| self.offers_command(c),
+        )
+        .build()
+    }
+
     /// The audio player's own command surface, matched exhaustively over
     /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
     /// Whether the probed source can serve `command`: stream copies need AAC
@@ -3485,13 +3535,7 @@ impl TabCapabilities for gpui::Entity<AudioView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        use crate::viewer_commands::ViewerCommand;
-        match command {
-            crate::commands::Command::Viewer(ViewerCommand::Audio(command)) => {
-                self.read(cx).offers(*command)
-            }
-            _ => true,
-        }
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, cx: &gpui::App) -> Activity {
@@ -3618,15 +3662,7 @@ impl Render for AudioView {
         // and shortcuts already show, plus the shared #326 tail — palette,
         // shortcuts and right-click menu share one truth (ViewerShell).
         let run_cb = self.shell.workspace_run.clone();
-        let menu_rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-            matches!(
-                c,
-                Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(_))
-                    | Command::MergeAudio
-                    | Command::EditAudioMetadata
-            )
-        })
-        .build();
+        let menu_rows = self.menu_entries();
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
             crate::viewer_shell::fill_popup_menu(menu, &menu_rows, &run_cb, w)
         };
