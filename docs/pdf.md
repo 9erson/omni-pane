@@ -6,7 +6,7 @@ Four reading layouts (#437) switch live from the palette, shortcuts (⌥⌘1–4
 
 **Use Dark Appearance for PDF** (⌥⌘D) renders bright pages comfortably in dark themes by inverting each rastered page at display time. It is a live, non-destructive transform — the file on disk is never modified, and toggling off restores the original colors.
 
-Documents that define logical page labels (a `/PageLabels` tree, such as roman-numeral front matter) show those labels in the HUD page indicator, the footer, thumbnails, the Table of Contents, and Go to Page, which accepts labels (`iv`) as well as plain numbers. Documents without labels keep plain 1-based numbering everywhere.
+Documents that define logical page labels (a `/PageLabels` tree, such as roman-numeral front matter) show those labels in the HUD page indicator, the footer, thumbnails, the Table of Contents, and Go to Page. There an entry means the first page carrying that label (`iv`, or `1` after roman front matter); digits no page carries are physical page numbers. Documents without labels keep plain 1-based numbering everywhere.
 
 Personal **Bookmarks** (⌘B adds or removes one on the current page; ⌥⌘B opens their rail) are your own page marks, listed separately from the document's read-only Table of Contents outline. Both rails jump to pages and feed Go Back / Go Forward. Name a bookmark with **Rename Bookmark on Current Page…**, the ✎ button, or a double-click on its row; Enter keeps the name, Esc cancels, and a blank name restores the page label. The bin button removes it.
 

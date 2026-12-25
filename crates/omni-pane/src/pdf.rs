@@ -9905,6 +9905,15 @@ mod tests {
                 this.commit_page_edit(window, cx);
                 assert_eq!(this.current_page, 4);
 
+                // Digits that name a label jump to that page, not the first.
+                this.page_editing = true;
+                this.page_input.update(cx, |input, cx| {
+                    input.set_value("1", window, cx);
+                });
+                this.commit_page_edit(window, cx);
+                assert_eq!(this.current_page, 3, "label `1` is physical page 4");
+                this.current_page = 4;
+
                 // Command-driven navigation stays label-agnostic.
                 this.apply_pdf_command(
                     crate::viewer_commands::PdfCommand::PreviousPage,

@@ -89,21 +89,24 @@ impl PageLabels {
             .unwrap_or_else(|| (page + 1).to_string())
     }
 
-    /// Resolve a Go-to-Page entry. Decimal input keeps the existing
-    /// clamp-to-ends behavior; any other token matches a logical label
-    /// case-insensitively. `None` means invalid input (revert the draft).
+    /// Resolve a Go-to-Page entry. A token matching a label
+    /// (case-insensitively) goes to the first page carrying it; other digits
+    /// are physical page numbers clamped to the ends. `None` means invalid
+    /// input (revert the draft).
     pub fn parse_input(&self, text: &str, total_pages: usize) -> Option<usize> {
         if total_pages == 0 {
             return None;
         }
-        let token = text.trim().split_whitespace().next()?;
-        if let Ok(page) = token.parse::<u64>() {
-            return Some((page.max(1) as usize).min(total_pages) - 1);
-        }
-        self.by_label
+        let token = text.split_whitespace().next()?;
+        let labelled = self
+            .by_label
             .get(&token.to_ascii_lowercase())
             .copied()
-            .filter(|&page| page < total_pages)
+            .filter(|&page| page < total_pages);
+        labelled.or_else(|| {
+            let page = token.parse::<u64>().ok()?;
+            Some((page.max(1) as usize).min(total_pages) - 1)
+        })
     }
 }
 
@@ -551,8 +554,10 @@ mod tests {
             "1".into(),
             "2".into(),
         ]);
-        // Decimal input still works, with the same clamping as before.
-        assert_eq!(labels.parse_input("1", 5), Some(0));
+        // Digits name the page labelled that way, not the physical page.
+        assert_eq!(labels.parse_input("1", 5), Some(3));
+        assert_eq!(labels.parse_input("2 of 5", 5), Some(4));
+        // Digits no page is labelled with are physical, clamped to the ends.
         assert_eq!(labels.parse_input("12 of 5", 5), Some(4));
         assert_eq!(labels.parse_input("9999", 5), Some(4));
         assert_eq!(labels.parse_input("0", 5), Some(0));
@@ -566,7 +571,6 @@ mod tests {
         assert_eq!(labels.parse_input("vii", 5), None);
         assert_eq!(labels.parse_input("", 5), None);
         assert_eq!(labels.parse_input("1", 0), None);
-        // A decimal-looking token never hits the label map.
         assert_eq!(labels.parse_input("3", 5), Some(2));
     }
 
