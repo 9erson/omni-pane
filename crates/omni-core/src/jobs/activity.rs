@@ -44,6 +44,31 @@ impl JobQueue {
             .collect()
     }
 
+    /// What assistive technology is told about each job whose start or end
+    /// it may not have heard. The text changes only with the job's state,
+    /// never with its progress.
+    pub fn announcements(&self) -> Vec<JobAnnouncement> {
+        self.recent()
+            .filter(|record| !record.acknowledged)
+            .chain(self.active())
+            .filter_map(|record| {
+                let (word, failed) = match record.state() {
+                    JobState::Queued => return None,
+                    JobState::Running => ("started", false),
+                    JobState::Succeeded => ("finished", false),
+                    JobState::Cancelled => ("cancelled", false),
+                    JobState::CompletedWithErrors => ("finished with errors", true),
+                    JobState::Failed => ("failed", true),
+                };
+                Some(JobAnnouncement {
+                    job: record.id(),
+                    text: format!("{} {word}", record.title()),
+                    failed,
+                })
+            })
+            .collect()
+    }
+
     /// Dismiss a finished job's pill. Its history entry stays.
     pub fn acknowledge(&mut self, id: JobId) -> bool {
         self.recent_mut()
@@ -74,6 +99,14 @@ impl JobQueue {
         }
         changed
     }
+}
+
+/// One job's state, in words. See [`JobQueue::announcements`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct JobAnnouncement {
+    pub job: JobId,
+    pub text: String,
+    pub failed: bool,
 }
 
 fn active_label(record: &JobRecord, others: usize) -> String {

@@ -196,7 +196,7 @@ impl Workspace {
                     Ok(Ok(Some(paths))) => paths.into_iter().next(),
                     Ok(Ok(None)) => None,
                     _ => {
-                        this.report_toast("Could not open the extraction folder picker", cx);
+                        this.report_failure("Could not open the extraction folder picker", cx);
                         return;
                     }
                 };
@@ -466,7 +466,11 @@ impl Workspace {
                                     Ok(run) => archive_extract::completion_message(run),
                                     Err(e) => format!("Extraction stopped · {e}"),
                                 };
-                                this.report_toast(message, cx);
+                                if result.is_ok() {
+                                    this.report_toast(message, cx);
+                                } else {
+                                    this.report_failure(message, cx);
+                                }
                                 for files in this.favorites_surfaces() {
                                     files.update(cx, |files, cx| files.refresh(cx));
                                 }
@@ -502,7 +506,11 @@ impl Workspace {
                         Ok(run) => archive_extract::completion_message(run),
                         Err(e) => format!("Extraction stopped · {e}"),
                     };
-                    this.report_toast(message, cx);
+                    if result.is_ok() {
+                        this.report_toast(message, cx);
+                    } else {
+                        this.report_failure(message, cx);
+                    }
                     for files in this.favorites_surfaces() {
                         files.update(cx, |files, cx| files.refresh(cx));
                     }

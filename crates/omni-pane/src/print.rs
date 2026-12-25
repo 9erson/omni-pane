@@ -101,7 +101,7 @@ pub(crate) fn print(
         let outcome = content.and_then(|content| present(content, window_ns));
         if let Err(reason) = outcome {
             let _ = weak.update(cx, |this, cx| {
-                this.report_toast(format!("Cannot print: {reason}"), cx);
+                this.report_failure(format!("Cannot print: {reason}"), cx);
             });
         }
     })

@@ -110,7 +110,7 @@ impl Workspace {
             let output = match output {
                 Ok(output) => output,
                 Err(reason) => {
-                    let _ = weak.update(cx, |ws, cx| ws.report_toast(&reason, cx));
+                    let _ = weak.update(cx, |ws, cx| ws.report_failure(&reason, cx));
                     return;
                 }
             };

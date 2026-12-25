@@ -230,7 +230,7 @@ impl Workspace {
         if !open.is_some_and(|doc| self.has_live_buffer(doc))
             && let Err(error) = omni_core::read_text(&path)
         {
-            self.report_toast(format!("This score opens read-only: {error}"), cx);
+            self.report_failure(format!("This score opens read-only: {error}"), cx);
             return;
         }
         let doc = self.state.ensure_document_for_path(path);

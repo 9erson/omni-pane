@@ -279,7 +279,7 @@ impl Workspace {
                 reload(cx);
                 self.report_toast(format!("Saved preset “{name}”"), cx);
             }
-            Err(error) => self.report_toast(format!("{error:#}"), cx),
+            Err(error) => self.report_failure(format!("{error:#}"), cx),
         }
         cx.notify();
     }
