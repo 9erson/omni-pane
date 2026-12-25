@@ -2,6 +2,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use super::commands::Command;
+use super::surface_a11y::A11yDisabled as _;
 use super::tab_capabilities::TabCapabilities;
 use super::{Workspace, commands, drag};
 use gpui::prelude::{
@@ -495,6 +496,7 @@ impl Workspace {
                                     px(size),
                                     cx,
                                 )
+                                .aria_label(self.title(pane.active, cx))
                                 .line_height(px((size * 1.5).round())),
                             )),
                         )
@@ -2587,6 +2589,10 @@ impl Workspace {
                         d.child(Icon::new(i).size(px(13.)).flex_shrink_0())
                     })
                     .child(div().min_w_0().truncate().child(button.label))
+                    .role(Role::Button)
+                    .aria_label(button.label)
+                    .aria_description(commands::tooltip_text(button.tooltip, command, w))
+                    .when(!button.enabled, |d| d.a11y_disabled())
                     .when(button.enabled, |d| {
                         let text = commands::tooltip_text(button.tooltip, command, w);
                         d.cursor_pointer()
@@ -2629,6 +2635,9 @@ impl Workspace {
                         d.child(Icon::new(i).size(px(13.)))
                     })
                     .child(option.label)
+                    .role(Role::RadioButton)
+                    .aria_label(option.label)
+                    .aria_toggled(option.active.into())
                     // Neutral emphasis: background + border on the active
                     // segment — never the primary accent CTA.
                     .when(option.active, |d| {
@@ -2656,6 +2665,7 @@ impl Workspace {
         Some(
             div()
                 .id(("tab-toolbar", tab))
+                .role(Role::Toolbar)
                 .h(px(28.))
                 .flex_shrink_0()
                 .px_2()

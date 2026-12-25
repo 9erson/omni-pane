@@ -840,6 +840,14 @@ impl Render for LargeFile {
                 body = body.child(
                     div().flex_1().min_h_0().font_family("Menlo").child(
                         Textarea::new(&self.input)
+                            .aria_label(format!(
+                                "{}, read-only",
+                                self.watch
+                                    .path()
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ))
                             .h(gpui::relative(1.))
                             .disabled(true),
                     ),
