@@ -237,9 +237,10 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
                     "{label}"
                 );
                 assert!(!inspector.iter().any(|(_, c)| *c == command), "{label}");
-                assert!(
+                assert_eq!(
                     menu.iter().any(|entry| matches!(entry,
                         crate::viewer_shell::ViewerMenuEntry::Row(row) if row.command == command)),
+                    !is_clear,
                     "{label}"
                 );
                 assert!(

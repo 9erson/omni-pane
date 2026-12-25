@@ -528,11 +528,26 @@ impl Focusable for VideoView {
 impl VideoView {
     /// The context menu: the rows the gate offers for this video.
     pub(crate) fn menu_entries(&self) -> Vec<ViewerMenuEntry> {
-        menu_for(&self.path, &self.shell.facts)
+        let has_trim = self.trim != (None, None);
+        menu_with(&self.path, &self.shell.facts, |cmd| {
+            !matches!(
+                cmd,
+                Command::Viewer(ViewerCommand::Video(VideoCommand::ClearTrim))
+            ) || has_trim
+        })
     }
 }
 
+#[cfg(test)]
 fn menu_for(path: &std::path::Path, facts: &crate::offer::SharedFacts) -> Vec<ViewerMenuEntry> {
+    menu_with(path, facts, |_| true)
+}
+
+fn menu_with(
+    path: &std::path::Path,
+    facts: &crate::offer::SharedFacts,
+    offers: impl Fn(&Command) -> bool,
+) -> Vec<ViewerMenuEntry> {
     let mut rows = crate::offer::menu(
         path,
         omni_core::ViewerKind::Video,
@@ -548,8 +563,7 @@ fn menu_for(path: &std::path::Path, facts: &crate::offer::SharedFacts) -> Vec<Vi
                     | Command::CreateContactSheet
             )
         },
-        // The registry and the file's format decide every video row.
-        |_| true,
+        offers,
     )
     .build();
     // Local video files only offer Finder and Open With.
