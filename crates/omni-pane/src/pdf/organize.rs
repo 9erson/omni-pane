@@ -92,7 +92,16 @@ impl PdfView {
 
 /// A panel's title.
 fn heading(title: &'static str) -> gpui::Div {
-    div().font_weight(gpui::FontWeight::SEMIBOLD).child(title)
+    div()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(gpui::text!(title))
+}
+
+/// Why the panel cannot go on, said when it changes.
+fn failure(reason: String, cx: &App) -> gpui::Div {
+    div()
+        .text_color(cx.theme().danger)
+        .child(LiveRegion::new("pdf-organize-error", reason).assertive())
 }
 
 /// A wrapping row of controls.

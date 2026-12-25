@@ -6,6 +6,7 @@
 
 use super::ImageView;
 use crate::commands::Command;
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
@@ -377,7 +378,7 @@ impl ImageView {
                 option.label().to_owned(),
                 option == format,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.change_export(|s| *s = s.with_format(option), cx)
             }))
         });
@@ -410,7 +411,11 @@ impl ImageView {
             .on_action(
                 cx.listener(|this, _: &Escape, window, cx| this.close_export_dialog(window, cx)),
             )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Export"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(gpui::text!("Export")),
+            )
             .child(div().flex().flex_wrap().gap_1().children(format_buttons));
 
         let frames = match dialog.source {
@@ -427,7 +432,7 @@ impl ImageView {
                             current.into(),
                             !settings.all_frames,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_press(cx.listener(|this, _, _, cx| {
                             this.change_export(|s| s.all_frames = false, cx)
                         })),
                     )
@@ -474,7 +479,7 @@ impl ImageView {
                         label.into(),
                         settings.matte == color,
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_press(cx.listener(move |this, _, window, cx| {
                         this.set_export_matte(color, window, cx)
                     }))
                 });
@@ -493,7 +498,7 @@ impl ImageView {
                     format!("{depth}-bit"),
                     settings.depth == depth,
                 )
-                .on_click(
+                .on_press(
                     cx.listener(move |this, _, _, cx| this.change_export(|s| s.depth = depth, cx)),
                 )
             });
@@ -503,23 +508,25 @@ impl ImageView {
             .edits
             .session_profile()
             .map(|(name, _)| name.to_owned());
-        for note in omni_core::image_export::notes(
+        for (index, note) in omni_core::image_export::notes(
             settings,
             dialog.source,
             profile.as_deref(),
             self.dimensions,
-        ) {
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let note = gpui::Text::new(("image-export-note", index).into(), note.into());
             card = card.child(div().text_size(px(11.)).text_color(muted).child(note));
         }
         card = card
-            .child(
-                div().text_color(muted).child(
+            .child(div().text_color(muted).child(gpui::text!(
                     dialog
                         .estimate
                         .clone()
-                        .unwrap_or_else(|| "Estimating size…".into()),
-                ),
-            )
+                        .unwrap_or_else(|| "Estimating size…".into())
+                )))
             .child(
                 div()
                     .flex()
@@ -531,7 +538,7 @@ impl ImageView {
                         )
                         .primary()
                         .label("Export…")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.confirm_export(window, cx)),
                         ),
                     )
@@ -541,7 +548,7 @@ impl ImageView {
                             gpui_component::Size::Small,
                         )
                         .label("Cancel")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.close_export_dialog(window, cx)),
                         ),
                     ),

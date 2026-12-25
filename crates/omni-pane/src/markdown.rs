@@ -6,7 +6,9 @@
 //! Link activation opens an in-app browser tab through the shared open-url
 //! seam the Word viewer uses; Wry isolation is unchanged.
 
+use crate::surface_a11y::OnPress as _;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use gpui::Role;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -580,20 +582,24 @@ impl MarkdownView {
                 .children(items.iter().enumerate().map(|(index, item)| {
                     let marker = match item.task {
                         Some(done) => {
-                            let task_byte = ctx
-                                .tasks
-                                .and_then(|tasks| tasks.get(ctx.task_cursor))
-                                .map(|t| t.0);
+                            let task = (ctx.tasks).and_then(|tasks| tasks.get(ctx.task_cursor));
+                            let label = task.map(|task| task.2.clone());
+                            let task_byte = task.map(|task| task.0);
                             ctx.task_cursor += 1;
                             let mut box_el = render_checkbox(14.0, done, ctx.palette)
                                 .id(("md-checkbox", ctx.next_id()))
                                 .mt(px(3.));
                             if let (Some(byte), Some(toggle)) = (task_byte, ctx.on_toggle_task) {
                                 let toggle = toggle.clone();
-                                box_el = box_el.cursor_pointer().on_click(move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    toggle(byte, w, cx);
-                                });
+                                box_el = box_el
+                                    .role(Role::CheckBox)
+                                    .aria_label(label.unwrap_or_default())
+                                    .aria_toggled(done.into())
+                                    .cursor_pointer()
+                                    .on_press(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        toggle(byte, w, cx);
+                                    });
                             }
                             box_el.into_any_element()
                         }
@@ -809,15 +815,17 @@ impl Render for MarkdownView {
                     .mt_2()
                     .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
+                    .child(gpui::text!(format!(
                         "Preview truncated at {} blocks.",
                         omni_core::markdown::BLOCK_BUDGET
-                    ))
+                    )))
                     .into_any_element(),
             );
         }
         div()
             .id("markdown-view")
+            .role(Role::Group)
+            .aria_label(format!("{}, preview", crate::name(self.watch.path())))
             .track_focus(&self.focus)
             .on_mouse_down(
                 MouseButton::Left,
@@ -885,8 +893,11 @@ impl crate::Workspace {
                         .cursor_pointer()
                         .text_color(cx.theme().foreground)
                         .hover(|s| s.bg(cx.theme().background))
+                        .role(Role::Link)
+                        .aria_label(h.title.clone())
+                        .aria_level(h.level as usize)
                         .child(h.title.clone())
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             if let Some(p) = this
                                 .previews
                                 .get(&tab)
@@ -916,9 +927,11 @@ impl crate::Workspace {
                         .cursor_pointer()
                         .text_color(cx.theme().foreground)
                         .hover(|s| s.bg(cx.theme().background))
+                        .role(Role::Link)
+                        .aria_label(format!("{label}, {}", if done { "done" } else { "to do" }))
                         .child(render_checkbox(12.0, done, palette))
                         .child(div().min_w_0().truncate().child(label.clone()))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.jump_to_source(tab, revision, byte, true, w, cx)
                         })),
                 );
@@ -932,7 +945,7 @@ impl crate::Workspace {
                     .py_1()
                     .text_size(px(12.))
                     .text_color(cx.theme().warning)
-                    .child("Preview or outline truncated"),
+                    .child(gpui::text!("Preview or outline truncated")),
             );
         }
         let opener = crate::tab_view::browser_opener(cx.weak_entity());
@@ -965,7 +978,7 @@ impl crate::Workspace {
                     return wrapper
                         .id(("md-jump", byte))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.jump_to_source(tab, revision, byte, false, w, cx)
                         }))
                         .into_any_element();

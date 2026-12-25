@@ -1,9 +1,10 @@
 mod autofill;
 mod compare;
 use crate::surface_a11y::announce;
-use crate::surface_a11y::option_row;
+use crate::surface_a11y::{OnPress as _, option_row};
 pub(crate) use compare::CompareView;
 use gpui::Role;
+use gpui_component::live_region::LiveRegion;
 #[cfg(test)]
 pub(crate) mod compare_tests;
 mod crop;
@@ -5572,7 +5573,7 @@ impl PdfView {
         let mut controls = div().flex().items_center().gap_2().flex_wrap();
         if let Some(format) = self.export_format {
             panel = panel
-                .child(format!(
+                .child(gpui::text!(format!(
                     "{} · New copy beside original · Up to {} pages",
                     name(&self.path),
                     if format == Format::Recognize {
@@ -5580,12 +5581,12 @@ impl PdfView {
                     } else {
                         100
                     }
-                ))
-                .child(format.description())
+                )))
+                .child(gpui::text!(format.description()))
                 .child(
                     div()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Enter pages in order, e.g. 3, 1-2"),
+                        .child(gpui::text!("Enter pages in order, e.g. 3, 1-2")),
                 );
             controls = controls
                 .child(
@@ -5610,7 +5611,9 @@ impl PdfView {
             // when the machine has local filters. Off macOS this stays hidden.
             if format == Format::Pdf && !self.quartz_filters.is_empty() {
                 panel = panel
-                    .child("Quartz filter · restyles a copy, original untouched")
+                    .child(gpui::text!(
+                        "Quartz filter · restyles a copy, original untouched"
+                    ))
                     .child(
                         div().flex().items_center().gap_1().flex_wrap().child(
                             crate::ui::labeled_button(
@@ -5657,7 +5660,7 @@ impl PdfView {
             controls = controls.children(self.ocr_actions(cx));
         }
         if let Some(message) = &self.export_message {
-            panel = panel.child(message.clone());
+            panel = panel.child(LiveRegion::new("pdf-export-message", message.clone()));
         }
         if let Some((format, first)) = self.next_batch {
             controls = controls.child(
@@ -6942,6 +6945,8 @@ impl PdfView {
                 card = card.child(
                     div()
                         .id(("pdf-link", link_idx))
+                        .role(Role::Link)
+                        .aria_label(hint.clone())
                         .absolute()
                         .left(px(rx))
                         .top(px(ry))
@@ -7200,6 +7205,7 @@ impl PdfView {
                         gpui_component::Size::XSmall,
                     )
                     .label("✎")
+                    .accessibility_label("Rename Bookmark")
                     .tooltip("Rename Bookmark")
                     .on_click(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
@@ -7447,6 +7453,7 @@ impl PdfView {
                 None => b.label(label),
             };
             b.disabled(disabled)
+                .accessibility_label(action)
                 .tooltip(tip(action, command))
                 .on_click(run(command))
         };
@@ -7749,7 +7756,7 @@ impl PdfView {
                 div()
                     .p_2()
                     .text_color(cx.theme().muted_foreground)
-                    .child(empty),
+                    .child(gpui::text!(empty)),
             );
         }
         for row in filtered {
@@ -7893,7 +7900,7 @@ impl PdfView {
                         div()
                             .id(SharedString::from(format!("pdf-shape-row-{page}-{index}")))
                             .role(Role::Button)
-                            .aria_label(format!("Shape on page {}", page + 1))
+                            .aria_label(format!("{kind_label} on page {page_label}"))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.jump(page_u32, ScrollStrategy::Top);
                                 this.reveal_hud(w, cx);
@@ -7982,14 +7989,14 @@ impl PdfView {
                         div()
                             .text_size(px(11.))
                             .text_color(cx.theme().muted_foreground)
-                            .child("Enter to save · Esc to cancel"),
+                            .child(gpui::text!("Enter to save · Esc to cancel")),
                     );
             } else {
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("pdf-markup-row-{page}-{index}")))
                         .role(Role::Button)
-                        .aria_label(preview.to_string())
+                        .aria_label(format!("{kind_label} on page {page_label}: {preview}"))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             // Click-to-jump: the row's annotation lives on
                             // this page.
@@ -8071,7 +8078,7 @@ impl PdfView {
                 Rail::Marks => "No bookmarks yet. Press ⌘B on a page to add one.",
                 _ => "Nothing to show",
             };
-            div().p_2().child(empty).into_any_element()
+            div().p_2().child(gpui::text!(empty)).into_any_element()
         } else {
             let list = uniform_list(
                 ("pdf-rail", rail as usize),
@@ -8117,10 +8124,11 @@ impl PdfView {
                     .items_center()
                     .justify_between()
                     .p_1()
-                    .child(heading)
+                    .child(gpui::text!(heading))
                     .child(
                         crate::ui::labeled_button("pdf-close-rail", gpui_component::Size::XSmall)
                             .label("×")
+                            .accessibility_label("Close Sidebar")
                             .tooltip("Close Sidebar")
                             .on_click(
                                 cx.listener(move |this, _, w, cx| this.toggle_rail(rail, w, cx)),
@@ -8146,7 +8154,7 @@ impl PdfView {
                         .py_0p5()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(status),
+                        .child(LiveRegion::new("pdf-edit-status", status)),
                 );
             }
         }
@@ -8223,6 +8231,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("pdf-prev-page", gpui_component::Size::XSmall)
                     .label("‹")
+                    .accessibility_label("Previous Page")
                     .disabled(at_first)
                     .tooltip(prev_page_tip)
                     .on_click(run(cmd(PdfCommand::PreviousPage))),
@@ -8256,6 +8265,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("pdf-next-page", gpui_component::Size::XSmall)
                     .label("›")
+                    .accessibility_label("Next Page")
                     .disabled(at_last)
                     .tooltip(next_page_tip)
                     .on_click(run(cmd(PdfCommand::NextPage))),
@@ -8264,6 +8274,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("pdf-zoom-out", gpui_component::Size::XSmall)
                     .label("-")
+                    .accessibility_label("Zoom Out")
                     .on_click(run(cmd(PdfCommand::ZoomOut))),
             )
             .child(if zoom_editing {
@@ -8287,6 +8298,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("pdf-zoom-in", gpui_component::Size::XSmall)
                     .label("+")
+                    .accessibility_label("Zoom In")
                     .on_click(run(cmd(PdfCommand::ZoomIn))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
@@ -8341,12 +8353,13 @@ impl PdfView {
                         div()
                             .min_w(px(36.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(count_label),
+                            .child(LiveRegion::new("pdf-match-count", count_label)),
                     )
                 })
                 .child(
                     crate::ui::labeled_button("pdf-match-prev", gpui_component::Size::XSmall)
                         .label("‹")
+                        .accessibility_label("Previous Match")
                         .disabled(!has_matches)
                         .tooltip(match_prev_tip)
                         .on_click(move |_, w, cx| {
@@ -8366,6 +8379,7 @@ impl PdfView {
                 .child(
                     crate::ui::labeled_button("pdf-match-next", gpui_component::Size::XSmall)
                         .label("›")
+                        .accessibility_label("Next Match")
                         .disabled(!has_matches)
                         .tooltip(match_next_tip)
                         .on_click(move |_, w, cx| {
@@ -8385,6 +8399,7 @@ impl PdfView {
                 .child(
                     crate::ui::labeled_button("pdf-search-close", gpui_component::Size::XSmall)
                         .label("×")
+                        .accessibility_label("Close Find")
                         .tooltip(find_close_tip)
                         .on_click(move |_, w, cx| {
                             if let Some(run) = &run_close {
@@ -8729,7 +8744,10 @@ impl Render for PdfView {
                 cx,
             )
         } else if !self.probed || self.page_sizes.is_empty() {
-            div().size_full().into_any_element()
+            div()
+                .size_full()
+                .child(crate::surface_a11y::loading())
+                .into_any_element()
         } else {
             let count = self.page_sizes.len().div_ceil(self.columns());
             let weak = cx.weak_entity();

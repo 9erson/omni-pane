@@ -213,12 +213,12 @@ impl PdfView {
                 }
                 body.child(heading("Normalize Page Sizes"))
                     .child(sizes)
-                    .child("Pages are scaled proportionally and centered. A4 and Letter keep each page's orientation.")
+                    .child(gpui::text!("Pages are scaled proportionally and centered. A4 and Letter keep each page's orientation."))
             }
             Resize::AutoCrop(padding) => body
                 .child(heading("Auto-Crop Whitespace Margins"))
-                .child("Padding to keep around the ink (pt or mm)")
-                .child(Input::new(padding).small()),
+                .child(gpui::text!("Padding to keep around the ink (pt or mm)"))
+                .child(Input::new(padding).aria_label("Padding").small()),
         };
         body.child(
             row()
@@ -238,7 +238,7 @@ impl PdfView {
                 )),
         )
         .when_some(panel.error.clone(), |el, reason| {
-            el.child(div().text_color(cx.theme().danger).child(reason))
+            el.child(failure(reason, cx))
         })
         .child(
             row()

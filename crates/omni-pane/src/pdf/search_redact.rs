@@ -516,7 +516,7 @@ impl PdfView {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Search & Redact"),
+                    .child(gpui::text!("Search & Redact")),
             )
             .child(patterns)
             .child(
@@ -528,7 +528,7 @@ impl PdfView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&panel.custom).small()),
+                            .child(Input::new(&panel.custom).aria_label("Search text").small()),
                     )
                     .child(
                         Checkbox::new("pdf-redact-regex")
@@ -552,7 +552,9 @@ impl PdfView {
                             .on_click(cx.listener(|this, _, _, cx| this.search_for_redactions(cx))),
                     ),
             )
-            .when_some(panel.message.clone(), |el, message| el.child(message))
+            .when_some(panel.message.clone(), |el, message| {
+                el.child(LiveRegion::new("pdf-redact-message", message))
+            })
             .when(rows > 0, |el| el.child(list))
             .child(
                 div()

@@ -134,7 +134,7 @@ impl PdfView {
                 .when(on, |b| b.primary())
                 .toggled(on)
         };
-        let mut modes = row().child("Pages:");
+        let mut modes = row().child(gpui::text!("Pages:"));
         for (i, mode) in OcrPageMode::ALL.into_iter().enumerate() {
             modes = modes.child(
                 choice(
@@ -155,7 +155,7 @@ impl PdfView {
             .collect::<Vec<_>>()
             .join(", then ");
         let languages = row()
-            .child("Language:")
+            .child(gpui::text!("Language:"))
             .child(
                 choice(
                     "pdf-ocr-auto".into(),
@@ -191,8 +191,8 @@ impl PdfView {
             .child(languages);
         if self.ocr.pick_languages {
             panel = panel.child(match &self.ocr.supported {
-                None => div().child("Asking Vision…"),
-                Some(Err(reason)) => div().child(reason.clone()),
+                None => div().child(gpui::text!("Asking Vision…")),
+                Some(Err(reason)) => div().child(gpui::text!(reason.clone())),
                 Some(Ok(supported)) => {
                     let mut all = row();
                     for (i, tag) in supported.iter().enumerate() {
@@ -220,7 +220,7 @@ impl PdfView {
                 }
             });
         }
-        let mut after = row().child("Then:");
+        let mut after = row().child(gpui::text!("Then:"));
         for (i, (label, then)) in [
             ("Review", Then::Review),
             ("Save Searchable PDF", Then::Save(Format::Searchable)),
@@ -252,23 +252,26 @@ impl PdfView {
                 Some((end, _)) => format!("{}…", &text[..end]),
                 None => text,
             };
-            list = list
-                .child(
-                    div()
-                        .py_1()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(format!("Page {} · {}", scan.page + 1, scan.summary())),
-                )
-                .child(shown);
+            list =
+                list.child(div().py_1().font_weight(gpui::FontWeight::SEMIBOLD).child(
+                    gpui::Text::new(
+                        ("ocr-page", scan.page as usize).into(),
+                        format!("Page {} · {}", scan.page + 1, scan.summary()).into(),
+                    ),
+                ))
+                .child(gpui::Text::new(
+                    ("ocr-text", scan.page as usize).into(),
+                    shown.into(),
+                ));
         }
         if let Some(more) = review.scans.len().checked_sub(PREVIEW_PAGES + 1) {
-            list = list.child(format!(
+            list = list.child(gpui::text!(format!(
                 "{} more pages not previewed · saved output has them all",
                 more + 1
-            ));
+            )));
         }
         div()
-            .child(review.summary(&self.ocr.options.languages))
+            .child(gpui::text!(review.summary(&self.ocr.options.languages)))
             .child(list)
             .into_any_element()
     }

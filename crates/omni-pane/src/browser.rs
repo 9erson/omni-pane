@@ -650,6 +650,47 @@ mod tests {
         assert_address_selected(&browser, cx);
     }
 
+    /// Text nobody shows is `None`; a live region says it as it appears.
+    fn announced(cx: &mut VisualTestContext, text: &str) -> bool {
+        use crate::accessibility_tree::AccessibilityTree;
+        cx.run_until_parked();
+        let tree = AccessibilityTree::connect(cx.window_handle(), cx);
+        (tree.all(Role::Status).iter())
+            .any(|status| status.name().is_some_and(|name| name.contains(text)))
+    }
+
+    #[gpui::test]
+    fn an_address_that_cannot_be_opened_is_announced(cx: &mut TestAppContext) {
+        let (_, browser, cx) = browser_tab(cx);
+        assert!(!announced(cx, "Couldn't open"));
+        for (address, said) in [
+            ("/no/such/file.html", "Couldn't open"),
+            (
+                "javascript:alert(1)",
+                omni_core::address_bar::REJECTED_ADDRESS_ERROR,
+            ),
+        ] {
+            cx.update(|window, cx| {
+                browser.update(cx, |browser, cx| {
+                    browser.submit_address(address, window, cx)
+                })
+            });
+            assert!(announced(cx, said), "{address}");
+        }
+    }
+
+    #[gpui::test]
+    fn an_unreachable_page_is_announced_with_its_fallback(cx: &mut TestAppContext) {
+        let (_, browser, cx) = browser_tab(cx);
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.submit_address("nowhere.invalid", window, cx);
+                browser.resolve_navigation_failure(window, cx);
+            })
+        });
+        assert!(announced(cx, "Couldn't reach the address."));
+    }
+
     #[test]
     fn sanitizes_download_names() {
         assert_eq!(safe_download_name("../../file.txt"), "file.txt");

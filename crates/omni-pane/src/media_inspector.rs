@@ -3,6 +3,7 @@
 //! count as unsaved content until an explicit Save or safe copy.
 
 use crate::commands::Command;
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, IntoElement, Subscription,
@@ -158,7 +159,7 @@ pub(crate) fn render(
                                 .label("×")
                                 .xsmall()
                                 .ghost()
-                                .on_click(move |_, _, cx| remove(index, cx)),
+                                .on_press(move |_, _, cx| remove(index, cx)),
                         )
                 }),
             ))
@@ -194,7 +195,7 @@ pub(crate) fn render(
                     .toggled(toggle.on)
                     .accessibility_label(format!("{} {}", toggle.tooltip, part.name))
                     .tooltip(format!("{} {}", toggle.tooltip, part.name))
-                    .on_click(move |_, window, cx| run(toggle.command, window, cx))
+                    .on_press(move |_, window, cx| run(toggle.command, window, cx))
                 });
                 let toggles: Vec<_> = toggles.collect();
                 div()
@@ -227,7 +228,7 @@ pub(crate) fn render(
                             gpui_component::Size::XSmall,
                         )
                         .label(label)
-                        .on_click(move |_, window, cx| run(command, window, cx))
+                        .on_press(move |_, window, cx| run(command, window, cx))
                     },
                 )),
         )

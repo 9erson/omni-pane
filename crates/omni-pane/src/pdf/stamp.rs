@@ -439,11 +439,15 @@ impl PdfView {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(panel.form.kind.title()),
+                    .child(gpui::text!(panel.form.kind.title())),
             )
             .child(panel.form.render(cx))
             .when_some(panel.error.clone(), |el, reason| {
-                el.child(div().text_color(cx.theme().danger).child(reason))
+                el.child(
+                    div()
+                        .text_color(cx.theme().danger)
+                        .child(LiveRegion::new("pdf-stamp-error", reason).assertive()),
+                )
             })
             .child(
                 div()

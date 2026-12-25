@@ -620,10 +620,14 @@ impl PdfView {
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Apply Redactions?"),
+                            .child(gpui::text!("Apply Redactions?")),
                     )
-                    .child(summary)
-                    .child(div().text_color(cx.theme().muted_foreground).child(warning))
+                    .child(gpui::text!(summary))
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(gpui::text!(warning)),
+                    )
                     .child(
                         gpui_component::checkbox::Checkbox::new("pdf-redaction-strip")
                             .label("Also remove document IDs and other hidden data")

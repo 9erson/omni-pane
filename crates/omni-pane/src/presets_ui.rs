@@ -2,6 +2,7 @@
 //! hot-reload, the `Run Preset:` rows shared by ⌘K and the Inspector, and the
 //! Settings management list.
 
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
@@ -337,7 +338,7 @@ pub(crate) fn render_section(
                     .child(
                         crate::ui::labeled_button("presets-open", gpui_component::Size::XSmall)
                             .label("Open presets.toml")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_presets_file(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.open_presets_file(w, cx))),
                     )
                     .when(!library.hidden_builtins.is_empty(), |el| {
                         el.child(
@@ -346,7 +347,7 @@ pub(crate) fn render_section(
                                 gpui_component::Size::XSmall,
                             )
                             .label("Restore Built-ins")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.edit_presets(presets::restore_builtins, cx);
                             })),
                         )
@@ -398,7 +399,7 @@ fn render_row(
                 )
                 .primary()
                 .label("Save")
-                .on_click(cx.listener(|this, _, _, cx| this.preset_commit_rename(cx))),
+                .on_press(cx.listener(|this, _, _, cx| this.preset_commit_rename(cx))),
             )
         })
         .when(!builtin && renaming.is_none(), |el| {
@@ -406,7 +407,7 @@ fn render_row(
                 crate::ui::labeled_button(("preset-rename", index), gpui_component::Size::XSmall)
                     .label("Rename")
                     .accessibility_label(format!("Rename {name}"))
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         this.preset_start_rename(rename_id.clone(), w, cx);
                     })),
             )
@@ -415,7 +416,7 @@ fn render_row(
             crate::ui::labeled_button(("preset-duplicate", index), gpui_component::Size::XSmall)
                 .label("Duplicate")
                 .accessibility_label(format!("Duplicate {name}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.preset_duplicate(&copy_id, cx);
                 })),
         )
@@ -434,7 +435,7 @@ fn render_row(
                     (false, true) => "Confirm Delete",
                     (false, false) => "Delete",
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.preset_delete(&delete_id, builtin, cx);
                 })),
         )

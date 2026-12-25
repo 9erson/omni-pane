@@ -491,7 +491,7 @@ impl ImageView {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Adjust Color"),
+                    .child(gpui::text!("Adjust Color")),
             )
             .child(
                 div()

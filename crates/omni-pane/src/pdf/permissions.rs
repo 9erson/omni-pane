@@ -318,12 +318,18 @@ impl PdfView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(155.)).child(label))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(field).small().disabled(self.saving_pdf)),
+                        .w(px(155.))
+                        .child(gpui::Text::new(label.into(), label.into())),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(field)
+                            .aria_label(label)
+                            .small()
+                            .disabled(self.saving_pdf),
+                    ),
                 )
         };
         let unlock = dialog.verb == SecurityVerb::Unlock;
@@ -352,15 +358,19 @@ impl PdfView {
             .bg(cx.theme().popover)
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_permissions(w, cx)))
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-            .child(explanation)
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(gpui::text!(title)),
+            )
+            .child(gpui::text!(explanation))
             .when_some(dialog.current.as_ref(), |el, field| {
                 el.child(row("Current owner password", field))
             })
             .when(!unlock, |el| {
                 el.child(row("New open password", &dialog.open))
                     .child(row("New owner password", &dialog.owner))
-                    .child("Allow readers to")
+                    .child(gpui::text!("Allow readers to"))
             });
         let mut switches = div().flex().flex_wrap().gap_2();
         for (i, label) in [
@@ -402,10 +412,15 @@ impl PdfView {
         let hint = "Restrictions require an owner password and a compatible reader. Annotations include form filling.";
         panel
             .when(!unlock, |el| {
-                el.child(switches)
-                    .child(div().text_color(cx.theme().muted_foreground).child(hint))
+                el.child(switches).child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(gpui::text!(hint)),
+                )
             })
-            .when_some(dialog.error.clone(), |el, reason| el.child(reason))
+            .when_some(dialog.error.clone(), |el, reason| {
+                el.child(LiveRegion::new("pdf-permissions-error", reason).assertive())
+            })
             .child(
                 div()
                     .flex()

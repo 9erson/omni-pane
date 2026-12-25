@@ -2,6 +2,7 @@
 //! configures a step; this list orders them. Every change re-runs the core
 //! pre-flight, and Run submits one managed pipeline job.
 
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
@@ -561,7 +562,7 @@ pub(super) fn add_button(
     crate::ui::labeled_button(id, gpui_component::Size::XSmall)
         .tab_index(tab)
         .label(label)
-        .on_click(cx.listener(move |this, _, _, cx| this.chain_add(new, cx)))
+        .on_press(cx.listener(move |this, _, _, cx| this.chain_add(new, cx)))
 }
 
 pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyElement {
@@ -577,7 +578,7 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                     .ghost()
                     .tab_index(890)
                     .label("+ Add Step")
-                    .on_click(cx.listener(|this, _, w, cx| this.chain_start(w, cx))),
+                    .on_press(cx.listener(|this, _, w, cx| this.chain_start(w, cx))),
             )
             .into_any_element();
     };
@@ -616,7 +617,7 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                         .tab_index(301 + 2 * index as isize)
                         .label("Remove")
                         .accessibility_label(format!("Remove step {}", index + 1))
-                        .on_click(cx.listener(move |this, _, _, cx| this.chain_remove(index, cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.chain_remove(index, cx))),
                 )
                 .into_any_element()
         })

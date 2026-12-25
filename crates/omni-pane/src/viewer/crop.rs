@@ -294,10 +294,11 @@ impl ImageView {
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
             .text_size(px(13.))
-            .child(readout)
+            .child(gpui::text!(readout))
             .child(
                 crate::ui::labeled_button("image-crop-aspect", gpui_component::Size::XSmall)
                     .label(aspect_label)
+                    .accessibility_label(format!("Aspect ratio: {aspect_label}"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cycle_crop_aspect(cx);
                     })),

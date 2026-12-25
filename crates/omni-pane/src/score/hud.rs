@@ -4,6 +4,7 @@
 use super::*;
 use crate::command_registry::palette_label;
 use crate::commands::tooltip_text;
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::SetText as _;
 use gpui::ClickEvent;
 use gpui::Role;
@@ -272,7 +273,7 @@ impl ScoreView {
                 Some(target) => row
                     .cursor_pointer()
                     .hover(move |row| row.bg(hover))
-                    .on_click(self.runs_command(target)),
+                    .on_press(self.runs_command(target)),
                 None => row,
             }
         });
@@ -298,13 +299,14 @@ impl ScoreView {
                     .px_3()
                     .py_1()
                     .text_color(muted)
-                    .child("Problems")
+                    .child(gpui::text!("Problems"))
                     .child(
                         crate::ui::labeled_button(
                             "score-problems-close",
                             gpui_component::Size::XSmall,
                         )
                         .label("×")
+                        .accessibility_label("Close Problems")
                         .on_click(self.runs(ScoreCommand::ToggleProblems)),
                     ),
             )

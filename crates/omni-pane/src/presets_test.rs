@@ -77,6 +77,10 @@ pub(crate) fn harness(cx: &mut TestAppContext, files: &[&str], presets: Option<&
 }
 
 impl Harness {
+    pub(crate) fn window(&self) -> gpui::WindowHandle<Root> {
+        self.window
+    }
+
     pub(crate) fn with<R>(
         &self,
         cx: &mut TestAppContext,

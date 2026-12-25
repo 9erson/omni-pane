@@ -280,15 +280,17 @@ impl Form {
         if self.kind == Kind::Labels {
             return match &self.rows {
                 Some(rows) => super::labels::render(rows, cx),
-                None => div().child("Reading page labels…").into_any_element(),
+                None => div()
+                    .child(gpui::text!("Reading page labels…"))
+                    .into_any_element(),
             };
         }
         let values = self.values(cx);
         let mut list = div().flex().flex_col().gap_1();
         if self.kind == Kind::Numbers {
-            list = list.child(
-                "Tokens: {n} {total} {roman} {ROMAN} {filename} {date}, and {n:06} for Bates padding.",
-            );
+            list = list.child(gpui::text!(
+                "Tokens: {n} {total} {roman} {ROMAN} {filename} {date}, and {n:06} for Bates padding."
+            ));
         }
         for (index, field) in self.fields.iter().enumerate() {
             if !visible(field.key, &values) {
@@ -298,7 +300,7 @@ impl Form {
                 Control::Text(input) => div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(input).small())
+                    .child(Input::new(input).aria_label(field.label).small())
                     .into_any_element(),
                 Control::Choice(options, at) => {
                     let mut row = div().flex().flex_1().flex_wrap().gap_1();
@@ -308,6 +310,8 @@ impl Form {
                             gpui_component::Size::Small,
                         )
                         .label(*label)
+                        .accessibility_label(format!("{}: {label}", field.label))
+                        .toggled(option == *at)
                         .when(option == *at, |b| b.primary())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(panel) = &mut this.stamp_panel

@@ -12,6 +12,7 @@ use super::*;
 use crate::text_input::SetText as _;
 use gpui::Role;
 use gpui::StatefulInteractiveElement as _;
+use gpui_base::A11yDisabledExt as _;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_forms::{
     self, FormField, FormFieldKind, FormFieldValue, MAX_FORM_OVERLAYS_PER_PAGE,
@@ -985,6 +986,25 @@ impl PdfView {
 }
 
 impl PdfView {
+    /// What a field is called: its name in the document, with its place in
+    /// the group where several share one.
+    fn form_field_name(&self, index: usize) -> String {
+        let field = &self.form_fields[index];
+        let name = if field.name.is_empty() {
+            field.kind.label()
+        } else {
+            &field.name
+        };
+        let group: Vec<_> = (self.form_fields.iter().enumerate())
+            .filter(|(_, other)| other.name == field.name)
+            .map(|(at, _)| at)
+            .collect();
+        match group.iter().position(|at| *at == index) {
+            Some(at) if group.len() > 1 => format!("{name}, {} of {}", at + 1, group.len()),
+            _ => name.to_owned(),
+        }
+    }
+
     /// The form layer for one page card: field outlines and the focus ring,
     /// overlay boxes, the open inline editor with its AutoFill chips, and
     /// the open choice menu. Values themselves come from the page raster.
@@ -1019,8 +1039,33 @@ impl PdfView {
             }
             let (x, y, w, h) = place(wide(field.rect));
             let focused = self.form_focus.cursor == Some(index);
+            let editing = self.form_editor_open() || self.form_choice.is_some();
+            let role = match field.kind {
+                FormFieldKind::Text => Role::TextInput,
+                FormFieldKind::CheckBox => Role::CheckBox,
+                FormFieldKind::RadioButton => Role::RadioButton,
+                FormFieldKind::ComboBox | FormFieldKind::ListBox => Role::ComboBox,
+            };
+            let view = cx.weak_entity();
             layer = layer.child(
+                // The page is a picture, and its own press handler serves
+                // the pointer; this is the field for a screen reader.
                 div()
+                    .id(("form-field", index))
+                    .role(role)
+                    .aria_label(self.form_field_name(index))
+                    .map(|el| match field.kind {
+                        FormFieldKind::CheckBox | FormFieldKind::RadioButton => {
+                            el.aria_toggled(field.is_checked.into())
+                        }
+                        _ => el.aria_value(field.value.clone().unwrap_or_default()),
+                    })
+                    .when(focused && !editing, |el| el.aria_active_descendant())
+                    .on_a11y_action(gpui::AccessibleAction::Click, move |_, window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.begin_form_interaction(index, window, cx)
+                        });
+                    })
                     .absolute()
                     .left(px(x))
                     .top(px(y))
@@ -1032,7 +1077,8 @@ impl PdfView {
                         el.border_2()
                             .border_color(gpui::rgba(0x3b82f6cc))
                             .bg(gpui::rgba(0x3b82f610))
-                    }),
+                    })
+                    .a11y_disabled(field.read_only),
             );
         }
         for overlay in &overlays {
@@ -1079,7 +1125,10 @@ impl PdfView {
                     .key_context(crate::command_registry::KEY_CTX_PDF_FORM_EDIT)
                     .child(
                         Input::new(&self.form_input)
-                            .aria_label("Form field")
+                            .aria_label(self.form_editing.map_or_else(
+                                || "Form field".into(),
+                                |index| self.form_field_name(index),
+                            ))
                             .small(),
                     ),
             );
@@ -1158,6 +1207,7 @@ impl PdfView {
                         .aria_label(label.clone())
                         .aria_selected(chosen)
                         .aria_position_in_set(at + 1)
+                        .aria_size_of_set(field.options.len() + 1)
                         .px(px(8.))
                         .py(px(3.))
                         .text_sm()

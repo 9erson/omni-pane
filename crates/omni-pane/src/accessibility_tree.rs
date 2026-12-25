@@ -30,6 +30,8 @@ pub(crate) struct AccessibilityTree {
     nodes: serde_json::Map<String, Value>,
     root: String,
     focus: Option<String>,
+    /// The keyboard is on an element that has no node.
+    focus_is_lost: bool,
 }
 
 impl AccessibilityTree {
@@ -54,14 +56,18 @@ impl AccessibilityTree {
         window: impl Into<AnyWindowHandle>,
         cx: &mut TestAppContext,
     ) -> Option<Self> {
-        let json = window
+        let (json, has_focus) = window
             .into()
-            .update(cx, |_, window, _| window.debug_a11y_tree_json())
-            .unwrap()?;
+            .update(cx, |_, window, cx| {
+                (window.debug_a11y_tree_json(), window.focused(cx).is_some())
+            })
+            .unwrap();
+        let json = json?;
         let mut json: Value = serde_json::from_str(&json).unwrap();
         let id = |value: &Value| value.as_str().map(str::to_owned);
         Some(Self {
             root: id(&json["root"]).unwrap(),
+            focus_is_lost: has_focus && json["gpui_focus"].is_null(),
             focus: id(&json["active_descendant_focus"]).or_else(|| id(&json["gpui_focus"])),
             nodes: match json["nodes"].take() {
                 Value::Object(nodes) => nodes,
@@ -126,19 +132,76 @@ impl AccessibilityTree {
         }
     }
 
-    /// Everything a user can act on needs a name to be announced by.
+    /// Everything a user can act on needs a name to be announced by. A glyph
+    /// such as `×` is not one: it is read as a symbol, or not at all.
     pub(crate) fn assert_actionable_nodes_are_named(&self) {
-        let unnamed: Vec<_> = self
-            .nodes()
-            .into_iter()
-            .filter(|node| node.is_actionable() && node.name().is_none())
-            .map(|node| node.describe())
-            .collect();
+        let spoken = |name: String| name.chars().any(char::is_alphanumeric);
+        self.assert_no_node("actionable nodes without a spoken name", |node| {
+            node.is_actionable() && !node.name().is_some_and(spoken)
+        });
+    }
+
+    /// Controls beside each other need names that tell them apart. Rows and
+    /// metadata are left out: they are named by the user's files.
+    pub(crate) fn assert_sibling_controls_are_distinct(&self) {
+        let rows = [
+            Role::TreeItem,
+            Role::Row,
+            Role::ListBoxOption,
+            Role::ListItem,
+        ];
+        let mut repeated = Vec::new();
+        for parent in self.nodes() {
+            let mut seen = std::collections::HashSet::new();
+            for child in parent.children() {
+                let role = child.property("role").as_str().unwrap_or_default();
+                let is_fact = child
+                    .name()
+                    .is_some_and(|name| name.ends_with(", copyable"));
+                if child.is_actionable()
+                    && !is_fact
+                    && !rows.into_iter().any(|row| child.is(row))
+                    && !seen.insert((role.to_owned(), child.name()))
+                {
+                    repeated.push(child.describe());
+                }
+            }
+        }
         assert!(
-            unnamed.is_empty(),
-            "actionable nodes without a name:\n{}",
-            unnamed.join("\n")
+            repeated.is_empty(),
+            "sibling controls with the same name:\n{}",
+            repeated.join("\n")
         );
+    }
+
+    fn assert_no_node(&self, problem: &str, is_bad: impl Fn(&Node) -> bool) {
+        let bad: Vec<_> = self
+            .nodes()
+            .iter()
+            .filter(|node| is_bad(node))
+            .map(Node::describe)
+            .collect();
+        assert!(bad.is_empty(), "{problem}:\n{}", bad.join("\n"));
+    }
+
+    /// A screen reader told of no focused element announces the whole window.
+    pub(crate) fn assert_focus_is_in_the_tree(&self) {
+        assert!(
+            !self.focus_is_lost,
+            "the focused element has no node:\n{}",
+            self.outline()
+        );
+    }
+
+    /// Everything the tree says in text: labels, headings and live regions.
+    pub(crate) fn text(&self) -> String {
+        let read = [Role::Label, Role::Heading, Role::Status];
+        self.nodes()
+            .iter()
+            .filter(|node| read.into_iter().any(|role| node.is(role)))
+            .filter_map(Node::name)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// One indented line per node, for failure messages.

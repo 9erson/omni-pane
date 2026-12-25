@@ -99,6 +99,11 @@ impl Workspace {
             return editor;
         }
         let compare = snapshot.compare;
+        let title = if compare {
+            "Saved ↔ Draft · Snapshot"
+        } else {
+            "Reading snapshot"
+        };
         let mut side = div()
             .flex_1()
             .h_full()
@@ -114,15 +119,13 @@ impl Workspace {
                     .gap_2()
                     .px_2()
                     .h(px(28.))
-                    .child(div().flex_1().truncate().child(if compare {
-                        "Saved ↔ Draft · Snapshot"
-                    } else {
-                        "Reading snapshot"
-                    }))
+                    .child(div().flex_1().truncate().child(gpui::text!(title)))
                     .child(
                         div()
                             .id(("refresh-reading", tab))
                             .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label("Refresh")
                             .child("Refresh")
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.activate(tab, w, cx);
@@ -141,6 +144,8 @@ impl Workspace {
                         div()
                             .id(("close-reading", tab))
                             .cursor_pointer()
+                            .role(gpui::Role::Button)
+                            .aria_label("Close")
                             .child("Close")
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.activate(tab, w, cx);
@@ -152,6 +157,7 @@ impl Workspace {
             side = side.child(
                 div().flex_1().min_h_0().child(
                     Textarea::new(input)
+                        .aria_label(title)
                         .disabled(true)
                         .appearance(false)
                         .bordered(false)
@@ -159,7 +165,7 @@ impl Workspace {
                 ),
             );
         } else {
-            side = side.child("Preparing snapshot…")
+            side = side.child(gpui::text!("Preparing snapshot…"))
         }
         div()
             .flex()

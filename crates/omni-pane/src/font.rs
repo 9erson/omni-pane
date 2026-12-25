@@ -15,6 +15,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, RenderImage, Subscription, Window, div, img,
     prelude::*, px,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme,
     input::{Input, InputEvent, InputState},
@@ -333,8 +334,12 @@ impl Render for FontView {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
-                .child(div().text_color(muted).child(facts))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(gpui::text!(heading)),
+                )
+                .child(div().text_color(muted).child(gpui::text!(facts)))
                 .child(
                     div()
                         .flex_none()
@@ -342,10 +347,18 @@ impl Render for FontView {
                         .border_1()
                         .border_color(border)
                         .rounded_md()
-                        .child(Input::new(&self.preview).appearance(false)),
+                        .child(
+                            Input::new(&self.preview)
+                                .aria_label("Preview text")
+                                .appearance(false),
+                        ),
                 )
                 .children(self.waterfall.as_ref().map(sheet))
-                .child(div().text_color(muted).child(set))
+                .child(
+                    div()
+                        .text_color(muted)
+                        .child(LiveRegion::new("font-character-set", set)),
+                )
                 .children(self.charset.as_ref().map(sheet))
                 .into_any_element()
         } else {

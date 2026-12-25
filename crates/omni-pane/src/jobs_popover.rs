@@ -3,6 +3,7 @@
 //! diagnostics, Reveal in Finder, Open Output, Cancel, Retry Failed, and
 //! Clear Completed.
 
+use crate::surface_a11y::OnPress as _;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -365,7 +366,7 @@ fn render_outcome_row(
                                 "Reveal in Finder",
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, w, cx| {
                                     cx.stop_propagation();
                                     this.run_with_targets(
@@ -384,7 +385,7 @@ fn render_outcome_row(
                                 "Open Output",
                                 cx,
                             )
-                            .on_click(cx.listener(
+                            .on_press(cx.listener(
                                 move |this, _, w, cx| {
                                     cx.stop_propagation();
                                     this.open_job_output(open_target.clone(), w, cx);
@@ -467,7 +468,7 @@ fn render_outcome_row(
                                 .truncate()
                                 .cursor_pointer()
                                 .child(format!("{source_name} — {message}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.copy_job_error(&text_copy, cx);
                                 })),
@@ -480,7 +481,7 @@ fn render_outcome_row(
                         "Copy Error",
                         cx,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.copy_job_error(&copy_text, cx);
                     })),
@@ -511,7 +512,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                 "Cancel",
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.jobs.update(cx, |jobs, cx| jobs.cancel(id, cx));
             })),
@@ -525,7 +526,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                 "Retry Failed",
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.jobs.update(cx, |jobs, cx| {
                     jobs.retry_failed(id, cx);
@@ -541,7 +542,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                 "Reveal in Finder",
                 cx,
             )
-            .on_click(cx.listener(move |this, _, w, cx| {
+            .on_press(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
                 this.run_with_targets(
                     Command::ShowInFinder,
@@ -560,7 +561,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                 "Open Output",
                 cx,
             )
-            .on_click(cx.listener(move |this, _, w, cx| {
+            .on_press(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
                 this.open_job_output(output.clone(), w, cx);
             })),
@@ -574,7 +575,7 @@ fn render_job_row(job: JobSnapshot, cx: &Context<Workspace>) -> AnyElement {
                 if expanded { "Hide" } else { "Details" },
                 cx,
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.jobs_popover_toggle_expanded(id, cx);
             })),
@@ -762,7 +763,7 @@ pub(crate) fn render_overlay_jobs(
                 "Cancel All",
                 cx,
             )
-            .on_click(cx.listener(|this, _, w, cx| {
+            .on_press(cx.listener(|this, _, w, cx| {
                 this.run(Command::CancelAllJobs, w, cx);
             })),
         );
@@ -775,7 +776,7 @@ pub(crate) fn render_overlay_jobs(
                 "Clear Completed",
                 cx,
             )
-            .on_click(cx.listener(|this, _, w, cx| {
+            .on_press(cx.listener(|this, _, w, cx| {
                 this.run(Command::ClearCompletedJobs, w, cx);
             })),
         );

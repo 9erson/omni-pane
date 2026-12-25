@@ -635,36 +635,49 @@ impl CompareView {
         let (danger, muted) = (theme.danger, theme.muted_foreground);
         let this = &self.sides[side];
         let title = format!("{} · {}", side_name(side), name(&this.path));
-        let body = div().flex().flex_col().gap_1().child(title);
-        let body = match &this.state {
-            SideState::Ready(_) => return None,
-            SideState::Loading => body.child(div().text_color(muted).child("Reading…")),
-            SideState::Failed(reason) => body.child(div().text_color(danger).child(reason.clone())),
-            SideState::Locked(rejected) => body
-                .child(div().text_color(danger).child(if *rejected {
-                    "That password did not open this document"
-                } else {
-                    "Locked PDF. Enter its password to compare it"
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(div().w(px(220.)).child(Input::new(&this.password)))
-                        .child(
-                            crate::ui::labeled_button(
-                                ("compare-unlock", side),
-                                gpui_component::Size::Medium,
+        let body = div()
+            .id(("compare-side", side))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(gpui::text!(title));
+        let body =
+            match &this.state {
+                SideState::Ready(_) => return None,
+                SideState::Loading => {
+                    body.child(div().text_color(muted).child(gpui::text!("Reading…")))
+                }
+                SideState::Failed(reason) => {
+                    body.child(div().text_color(danger).child(gpui::text!(reason.clone())))
+                }
+                SideState::Locked(rejected) => body
+                    .child(div().text_color(danger).child(gpui::text!(if *rejected {
+                        "That password did not open this document"
+                    } else {
+                        "Locked PDF. Enter its password to compare it"
+                    })))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div().w(px(220.)).child(
+                                    Input::new(&this.password)
+                                        .aria_label(format!("Password for {}", name(&this.path))),
+                                ),
                             )
-                            .label("Unlock")
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.unlock(side, window, cx)
-                                }),
+                            .child(
+                                crate::ui::labeled_button(
+                                    ("compare-unlock", side),
+                                    gpui_component::Size::Medium,
+                                )
+                                .label("Unlock")
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.unlock(side, window, cx),
+                                )),
                             ),
-                        ),
-                ),
-        };
+                    ),
+            };
         Some(
             body.flex_1()
                 .p_3()
@@ -756,7 +769,11 @@ impl CompareView {
             return div().flex_1().flex().children(notices).into_any_element();
         }
         if self.result.is_none() {
-            return div().flex_1().p_4().child("Comparing…").into_any_element();
+            return div()
+                .flex_1()
+                .p_4()
+                .child(gpui::text!("Comparing…"))
+                .into_any_element();
         }
         let pairs = self.pairs();
         let mut shown: [HashSet<usize>; 2] = Default::default();
@@ -896,7 +913,7 @@ impl CompareView {
                             .child(div().text_color(muted).child(change.location())),
                     )
                     .child(div().truncate().child(change.summary()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.jump(index, cx)))
+                    .on_press(cx.listener(move |this, _, _, cx| this.jump(index, cx)))
                     .into_any_element()
             })
             .collect();
@@ -908,10 +925,10 @@ impl CompareView {
             .flex_col()
             .border_l_1()
             .border_color(border)
-            .child(div().p_2().child(format!(
+            .child(div().p_2().child(gpui::text!(format!(
                 "Changes: {} · {added} added, {removed} removed, {modified} changed",
                 changes.len()
-            )))
+            ))))
             .child(
                 div()
                     .id("compare-changes")
@@ -920,12 +937,9 @@ impl CompareView {
                     .overflow_y_scroll()
                     .children(rows)
                     .when(changes.len() > LISTED_CHANGES, |el| {
-                        el.child(
-                            div()
-                                .p_2()
-                                .text_color(muted)
-                                .child("More changes: use Next Change, or export the report"),
-                        )
+                        el.child(div().p_2().text_color(muted).child(gpui::text!(
+                            "More changes: use Next Change, or export the report"
+                        )))
                     }),
             )
             .into_any_element()
@@ -949,7 +963,13 @@ impl CompareView {
     /// The controls only one mode has.
     fn mode_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let button = |id: &'static str, label: String, command: CompareCommand| {
+            let name = crate::command_registry::palette_label(&Command::Viewer(
+                ViewerCommand::Compare(command),
+            ));
             crate::ui::labeled_button(id, gpui_component::Size::XSmall)
+                .when(!label.chars().any(char::is_alphanumeric), |b| {
+                    b.when_some(name, |b, name| b.accessibility_label(name))
+                })
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
                 .into_any_element()
@@ -961,7 +981,7 @@ impl CompareView {
                 text("A".into()),
                 div()
                     .w(px(140.))
-                    .child(Slider::new(&self.blend))
+                    .child(Slider::new(&self.blend).accessibility_label("Blend from A to B"))
                     .into_any_element(),
                 text("B".into()),
                 button(
@@ -985,7 +1005,9 @@ impl CompareView {
                     CompareCommand::ToggleScrollLock,
                 ),
                 button("compare-earlier", "−".into(), CompareCommand::OffsetEarlier),
-                text(format!("B offset {:+}", self.offset)),
+                div()
+                    .child(gpui::text!(format!("B offset {:+}", self.offset)))
+                    .into_any_element(),
                 button("compare-later", "+".into(), CompareCommand::OffsetLater),
             ],
         }
@@ -1018,18 +1040,22 @@ impl CompareView {
             .p_1()
             .border_b_1()
             .border_color(border)
-            .child(div().truncate().child(format!(
+            .child(div().truncate().child(gpui::text!(format!(
                 "A: {}  ↔  B: {}",
                 name(&self.sides[0].path),
                 name(&self.sides[1].path)
-            )))
+            ))))
             .child(div().flex_1())
-            .children(
-                self.status
-                    .clone()
-                    .map(|s| div().text_color(muted).child(s)),
+            .children(self.status.clone().map(|s| {
+                div()
+                    .text_color(muted)
+                    .child(LiveRegion::new("compare-status", s))
+            }))
+            .child(
+                div()
+                    .text_color(muted)
+                    .child(LiveRegion::new("compare-position", position)),
             )
-            .child(div().text_color(muted).child(position))
             .children(modes)
             .children(controls)
             .child(button(

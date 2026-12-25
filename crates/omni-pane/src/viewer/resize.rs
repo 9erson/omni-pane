@@ -12,6 +12,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight,
     Subscription, Task, Window, div, prelude::*, px,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme, Sizable,
     button::ButtonVariants as _,
@@ -389,7 +390,11 @@ impl ImageView {
             .on_action(
                 cx.listener(|this, _: &Escape, window, cx| this.close_resize_dialog(window, cx)),
             )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Adjust Size"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(gpui::text!("Adjust Size")),
+            )
             .child(
                 div()
                     .flex()
@@ -436,13 +441,12 @@ impl ImageView {
             .children(dialog.estimate.as_ref().map(|estimate| {
                 div()
                     .text_color(muted)
-                    .child(format!("Estimated output · {estimate}"))
+                    .child(gpui::text!(format!("Estimated output · {estimate}")))
             }))
-            .children(
-                dialog
-                    .error
-                    .map(|error| div().text_color(cx.theme().danger).child(error)),
-            )
+            .children(dialog.error.map(|error| {
+                let error = LiveRegion::new("image-resize-error", error).assertive();
+                div().text_color(cx.theme().danger).child(error)
+            }))
             .child(
                 div()
                     .flex()

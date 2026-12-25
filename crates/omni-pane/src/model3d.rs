@@ -1,4 +1,5 @@
 //! GPUI owns clipping, focus and overlay order. No native child covers workspace popovers.
+use crate::surface_a11y::OnPress as _;
 use crate::text_input::{DEFAULT_INDENT, SetText as _, editor_state, fit_tabs, frame};
 use crate::{
     commands::Command,
@@ -1091,7 +1092,7 @@ impl ModelView {
                 .flex_col()
                 .gap_1()
                 .when(selected, |row| row.bg(theme.background))
-                .on_click({
+                .on_press({
                     let weak = cx.weak_entity();
                     move |_, w, cx| {
                         let _ = weak.update(cx, |this, cx| this.select_annotation(id, w, cx));
@@ -1137,7 +1138,7 @@ impl ModelView {
                                 gpui_component::Size::XSmall,
                             )
                             .label("Color")
-                            .on_click({
+                            .on_press({
                                 let weak = cx.weak_entity();
                                 move |_, w, cx| {
                                     let _ = weak
@@ -1151,7 +1152,7 @@ impl ModelView {
                                 gpui_component::Size::XSmall,
                             )
                             .label("Delete")
-                            .on_click({
+                            .on_press({
                                 let weak = cx.weak_entity();
                                 move |_, w, cx| {
                                     let _ = weak.update(cx, |this, cx| {
@@ -1576,7 +1577,7 @@ impl ModelView {
                             gpui_component::Size::XSmall,
                         )
                         .label("Save Copy")
-                        .on_click({
+                        .on_press({
                             let weak = cx.weak_entity();
                             move |_, w, cx| {
                                 let _ = weak.update(cx, |this, cx| {
@@ -1588,7 +1589,7 @@ impl ModelView {
                     .child(
                         crate::ui::labeled_button("model3d-reset", gpui_component::Size::XSmall)
                             .label("Reset")
-                            .on_click({
+                            .on_press({
                                 let weak = cx.weak_entity();
                                 move |_, w, cx| {
                                     let _ = weak.update(cx, |this, cx| {
@@ -1603,7 +1604,7 @@ impl ModelView {
                             gpui_component::Size::XSmall,
                         )
                         .label("Close")
-                        .on_click({
+                        .on_press({
                             let weak = cx.weak_entity();
                             move |_, w, cx| {
                                 let _ = weak.update(cx, |this, cx| {

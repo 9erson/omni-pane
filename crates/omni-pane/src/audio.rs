@@ -3631,7 +3631,10 @@ impl Render for AudioView {
                 cx,
             )
         } else if !self.shell.load.probed {
-            div().size_full().into_any_element()
+            div()
+                .size_full()
+                .child(crate::surface_a11y::loading())
+                .into_any_element()
         } else {
             self.render_summary(cx)
         };

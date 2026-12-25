@@ -65,7 +65,7 @@ impl MarkupTool {
         }
     }
 
-    fn command(self) -> ImageViewCommand {
+    pub(super) fn command(self) -> ImageViewCommand {
         match self {
             Self::Select => ImageViewCommand::MarkupSelect,
             Self::Rectangle => ImageViewCommand::MarkupRectangle,
@@ -898,7 +898,7 @@ impl ImageView {
                 div()
                     .id(("image-signature-row", index))
                     .role(Role::Button)
-                    .aria_label(format!("Place signature {}", index + 1))
+                    .aria_label(format!("Place signature {}", saved.preview(48)))
                     .px_2()
                     .py_1()
                     .text_size(px(12.))
@@ -920,12 +920,12 @@ impl ImageView {
                 .py_1()
                 .text_size(px(12.))
                 .text_color(theme.muted_foreground)
-                .child(if let Some(reason) = &error {
+                .child(gpui::text!(if let Some(reason) = &error {
                     format!("The signature library is unavailable: {reason}")
                 } else {
                     "No saved signatures yet — capture one in a PDF tab's signature panel"
                         .to_owned()
-                })
+                }))
         });
         let cancel = {
             let run = run.clone();

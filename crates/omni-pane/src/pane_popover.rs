@@ -7,7 +7,9 @@
 //! embedded browser views hidden for its whole duration. macOS never takes
 //! this path; it presents the same descriptor through `native_menu`.
 
+use gpui::Role;
 use gpui::{AnyElement, Context, div, prelude::*, px, relative};
+use gpui_base::A11yDisabledExt as _;
 use gpui_component::ActiveTheme;
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -128,6 +130,8 @@ pub(crate) fn render_pane_menu_popover(
     let theme = cx.theme();
     let card = div()
         .id("pane-menu-popover")
+        .role(Role::Menu)
+        .aria_label("Tab Actions")
         .absolute()
         .left(px(popover.anchor.0 as f32))
         .top(px(popover.anchor.1 as f32))
@@ -158,6 +162,8 @@ pub(crate) fn render_pane_menu_popover(
                     Some(
                         div()
                             .id(("pane-menu-popover-item", ix))
+                            .role(Role::MenuItem)
+                            .aria_label(entry.label.clone())
                             .px_2()
                             .py_1()
                             .rounded_sm()
@@ -176,18 +182,27 @@ pub(crate) fn render_pane_menu_popover(
                                 d.child(div().text_color(theme.muted_foreground).child(hint))
                             })
                             .when(entry.interactable(), |d| {
-                                d.on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(move |this, _, w, cx| {
+                                let choose =
+                                    move |this: &mut Workspace,
+                                          w: &mut gpui::Window,
+                                          cx: &mut Context<Workspace>| {
                                         this.pane_menu_popover = None;
                                         this.popover_closed(w, cx);
                                         if crate::pane_menu::pane_menu_activates(&command) {
                                             this.activate(this.state.current(), w, cx);
                                         }
                                         this.run(command, w, cx);
-                                    }),
+                                    };
+                                d.on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |this, _, w, cx| choose(this, w, cx)),
+                                )
+                                .on_a11y_action(
+                                    gpui::AccessibleAction::Click,
+                                    crate::ui::on_press(cx, choose),
                                 )
                             })
+                            .a11y_disabled(!entry.interactable())
                             .into_any_element(),
                     )
                 }),
