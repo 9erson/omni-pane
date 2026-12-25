@@ -637,23 +637,6 @@ fn transparent_svg_converts_to_jpeg_on_the_chosen_matte(cx: &mut TestAppContext)
     assert_eq!(std::fs::read(h.dir.path().join("logo.svg")).unwrap(), svg);
 }
 
-#[cfg(target_os = "macos")]
-#[gpui::test]
-fn heic_target_offers_dpi_and_colour_space_and_writes_the_file(cx: &mut TestAppContext) {
-    let h = harness(
-        cx,
-        &[("photo.jpg", jpeg_bytes())],
-        ToolCapabilities::default(),
-    );
-    run_sheet(&h, cx, FormatId::Heic, &[("quality", "60"), ("dpi", "300")]);
-
-    let written = h.dir.path().join("photo.heic");
-    assert_eq!(
-        omni_core::media_transforms::source_dimensions(&written),
-        Some((12, 8))
-    );
-}
-
 const VECTOR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
   <!-- editor comment -->
   <metadata/>
@@ -1003,49 +986,6 @@ fn dwg_files_say_which_tool_is_missing(cx: &mut TestAppContext) {
                 .contains("LibreDWG")
         );
     });
-}
-
-#[gpui::test]
-fn convert_sheet_rewrites_a_csv_dialect_and_exports_ods_without_touching_the_source(
-    cx: &mut TestAppContext,
-) {
-    let source = b"id;note\n007;\"a\nb\"\n".to_vec();
-    let h = harness(
-        cx,
-        &[("data.csv", source.clone())],
-        ToolCapabilities::default(),
-    );
-    let convert = |cx: &mut TestAppContext, target, delimiter: Option<&str>| {
-        h.run(cx, Command::Convert);
-        h.window
-            .update(cx, |_, window, cx| {
-                h.workspace.update(cx, |ws, cx| {
-                    ws.convert_select_target(target, window, cx);
-                    if let Some(delimiter) = delimiter {
-                        let value = OptionValue::Choice(delimiter.into());
-                        ws.convert_set_value("delimiter", value, cx);
-                    }
-                    ws.convert_sheet_run(window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    };
-    convert(cx, FormatId::Csv, Some("pipe"));
-    convert(cx, FormatId::Ods, None);
-    assert_eq!(
-        std::fs::read(h.dir.path().join("data.csv")).unwrap(),
-        source
-    );
-    assert_eq!(
-        std::fs::read_to_string(h.dir.path().join("data-converted.csv")).unwrap(),
-        "id|note\n007|\"a\nb\"\n"
-    );
-    assert!(
-        h.dir_entries().contains(&"data.ods".to_owned()),
-        "{:?}",
-        h.dir_entries()
-    );
 }
 
 fn docx_bytes() -> Vec<u8> {

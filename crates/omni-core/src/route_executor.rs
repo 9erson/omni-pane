@@ -42,9 +42,10 @@ impl Route {
 
     /// What Activity calls a job over this route.
     pub fn kind(&self) -> JobKind {
-        match self.provider {
-            RouteProvider::Audio { .. } => JobKind::AudioExport,
-            _ => JobKind::Convert,
+        if matches!(self.provider, RouteProvider::Audio { .. }) {
+            JobKind::AudioExport
+        } else {
+            JobKind::Convert
         }
     }
 }
