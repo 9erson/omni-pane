@@ -244,6 +244,13 @@ pub(crate) enum ImageViewCommand {
     /// Cycle the selected markup item (or the next placement's color) to
     /// the next local palette color.
     CycleMarkupColor,
+    /// Give the selected item the next fill, line width or text size, as
+    /// the PDF shape verbs do (#454).
+    CycleMarkupFill,
+    CycleMarkupWidth,
+    CycleMarkupTextSize,
+    /// Reopen the selected callout's text editor.
+    EditMarkupText,
     /// Open the shared signature library picker (#454): the encrypted
     /// store the PDF viewer writes, listed for placement on this image.
     AddSignature,
@@ -307,6 +314,10 @@ impl ImageViewCommand {
                     | Self::CancelMarkupTool
                     | Self::DeleteMarkupSelection
                     | Self::CycleMarkupColor
+                    | Self::CycleMarkupFill
+                    | Self::CycleMarkupWidth
+                    | Self::CycleMarkupTextSize
+                    | Self::EditMarkupText
                     | Self::AddSignature
                     | Self::PlaceSignature(_) // Save Copy decodes upright pixels and writes one frame;
                                               // a multi-page container would silently flatten.
@@ -471,6 +482,10 @@ impl ImageViewCommand {
             | Self::CancelMarkupTool
             | Self::DeleteMarkupSelection
             | Self::CycleMarkupColor
+            | Self::CycleMarkupFill
+            | Self::CycleMarkupWidth
+            | Self::CycleMarkupTextSize
+            | Self::EditMarkupText
             | Self::AddSignature
             | Self::PlaceSignature(_) => None,
         }

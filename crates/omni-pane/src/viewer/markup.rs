@@ -564,14 +564,70 @@ impl ImageView {
         if let Some(index) = self.markup.selected
             && let Some(item) = self.markup_items().get(index).cloned()
         {
-            self.apply_edit(
-                ImageEditOp::ReplaceMarkup {
-                    index,
-                    item: item.recolored(self.markup.color),
-                },
-                window,
-                cx,
-            );
+            self.replace_keeping_selection(index, item.recolored(self.markup.color), window, cx);
+        }
+    }
+
+    /// The selected item as `command` would restyle it, when it applies.
+    fn restyled_selection(&self, command: ImageViewCommand) -> Option<(usize, MarkupItem)> {
+        let index = self.markup.selected?;
+        let item = self.markup_items().get(index)?.clone();
+        let next = match command {
+            ImageViewCommand::CycleMarkupFill => item.with_next_fill(),
+            ImageViewCommand::CycleMarkupWidth => item.with_next_width(),
+            ImageViewCommand::CycleMarkupTextSize => item.with_next_font_size(),
+            _ => None,
+        }?;
+        Some((index, next))
+    }
+
+    pub(crate) fn can_restyle_markup(&self, command: ImageViewCommand) -> bool {
+        self.can_mark_up()
+            && match command {
+                ImageViewCommand::EditMarkupText => self.selected_callout(),
+                _ => self.restyled_selection(command).is_some(),
+            }
+    }
+
+    /// Apply one style cycle to the selected item as one undoable step.
+    pub(crate) fn restyle_markup_selection(
+        &mut self,
+        command: ImageViewCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((index, item)) = self.restyled_selection(command) {
+            self.replace_keeping_selection(index, item, window, cx);
+        }
+    }
+
+    /// Replace one item and leave it selected, so restyles can repeat. Every
+    /// other history change drops the selection.
+    fn replace_keeping_selection(
+        &mut self,
+        index: usize,
+        item: MarkupItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_edit(ImageEditOp::ReplaceMarkup { index, item }, window, cx);
+        self.markup.selected = Some(index);
+    }
+
+    /// Whether the selected item is a text callout.
+    pub(crate) fn selected_callout(&self) -> bool {
+        self.markup
+            .selected
+            .and_then(|index| self.markup_items().get(index).cloned())
+            .is_some_and(
+                |item| matches!(item, MarkupItem::Shape(shape) if shape.kind == ShapeKind::Text),
+            )
+    }
+
+    pub(crate) fn edit_markup_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.markup.selected.filter(|_| self.selected_callout()) {
+            self.open_callout_editor(index, window, cx);
+            cx.notify();
         }
     }
 

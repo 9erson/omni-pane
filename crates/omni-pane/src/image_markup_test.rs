@@ -369,3 +369,59 @@ fn undo_clears_open_callout_editor_before_commit(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn fill_width_text_size_and_callout_edits_restyle_the_selected_item(cx: &mut TestAppContext) {
+    let h = harness(cx, "restyle");
+    let view = h.view(cx);
+    h.window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let text = MarkupItem::text(DEFAULT_COLOR, (0.1, 0.1, 0.6, 0.4), "Note").unwrap();
+                view.markup_test_place(text, window, cx)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // Nothing selected: the style verbs stay quiet.
+    let palette = h.palette(cx);
+    assert!(!palette.iter().any(|row| row == "Cycle Markup Fill"));
+    h.run(cx, ImageViewCommand::MarkupSelect);
+    h.view(cx).update(cx, |view, _| {
+        assert!(view.markup_test_select((0.3, 0.3)));
+    });
+    let palette = h.palette(cx);
+    for label in [
+        "Cycle Markup Fill",
+        "Cycle Markup Line Width",
+        "Cycle Markup Text Size",
+        "Edit Markup Text",
+    ] {
+        assert!(palette.iter().any(|row| row == label), "{label} missing");
+    }
+    h.run(cx, ImageViewCommand::CycleMarkupFill);
+    h.run(cx, ImageViewCommand::CycleMarkupWidth);
+    h.run(cx, ImageViewCommand::CycleMarkupTextSize);
+    h.view(cx)
+        .update(cx, |view, _| match &view.markup_test_items()[0] {
+            MarkupItem::Shape(shape) => {
+                assert_eq!(shape.style.fill, Some(PALETTE[0]));
+                assert_eq!(shape.style.width, 1);
+                assert_eq!(shape.style.font_size, 18);
+            }
+            other => panic!("text expected, got {other:?}"),
+        });
+    // Each restyle is its own undo step.
+    h.run(cx, ImageViewCommand::Undo);
+    h.view(cx)
+        .update(cx, |view, _| match &view.markup_test_items()[0] {
+            MarkupItem::Shape(shape) => assert_eq!(shape.style.font_size, 14),
+            other => panic!("text expected, got {other:?}"),
+        });
+    h.view(cx).update(cx, |view, _| {
+        assert!(view.markup_test_select((0.3, 0.3)));
+    });
+    h.run(cx, ImageViewCommand::EditMarkupText);
+    h.view(cx)
+        .update(cx, |view, _| assert!(view.markup_test_callout_open()));
+}

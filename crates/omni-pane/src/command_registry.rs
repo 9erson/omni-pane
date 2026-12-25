@@ -1266,6 +1266,26 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Cycle Markup Fill",
+        img(ImageViewCommand::CycleMarkupFill),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Markup Line Width",
+        img(ImageViewCommand::CycleMarkupWidth),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Cycle Markup Text Size",
+        img(ImageViewCommand::CycleMarkupTextSize),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
+        "Edit Markup Text",
+        img(ImageViewCommand::EditMarkupText),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Delete Markup",
         img(ImageViewCommand::DeleteMarkupSelection),
         CommandScope::Viewer(ViewerKind::Image),

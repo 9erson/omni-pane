@@ -1559,6 +1559,10 @@ impl ImageView {
                 self.can_mark_up() && self.markup.selected.is_some()
             }
             ImageViewCommand::CycleMarkupColor => self.can_mark_up(),
+            ImageViewCommand::CycleMarkupFill
+            | ImageViewCommand::CycleMarkupWidth
+            | ImageViewCommand::CycleMarkupTextSize
+            | ImageViewCommand::EditMarkupText => self.can_restyle_markup(command),
             // Selection tools (#449): arming needs a full-resolution,
             // honestly-saveable raster; the verbs need a live selection.
             ImageViewCommand::SelectRectangle
@@ -2549,6 +2553,12 @@ impl ImageView {
                 self.delete_markup_selection(window, cx)
             }
             ImageViewCommand::CycleMarkupColor => self.cycle_markup_color(window, cx),
+            verb @ (ImageViewCommand::CycleMarkupFill
+            | ImageViewCommand::CycleMarkupWidth
+            | ImageViewCommand::CycleMarkupTextSize) => {
+                self.restyle_markup_selection(verb, window, cx)
+            }
+            ImageViewCommand::EditMarkupText => self.edit_markup_text(window, cx),
             ImageViewCommand::AddSignature => self.open_signature_picker(cx),
             ImageViewCommand::PlaceSignature(index) => self.place_signature(index, window, cx),
             // Crop and size commits (#448): each records one undoable step
@@ -3271,6 +3281,24 @@ impl ImageView {
                 "image-markup-color",
                 "Color",
                 ImageViewCommand::CycleMarkupColor,
+                cx,
+            ))
+            .child(button(
+                "image-markup-fill",
+                "Fill",
+                ImageViewCommand::CycleMarkupFill,
+                cx,
+            ))
+            .child(button(
+                "image-markup-width",
+                "≡",
+                ImageViewCommand::CycleMarkupWidth,
+                cx,
+            ))
+            .child(button(
+                "image-markup-text-size",
+                "Aa",
+                ImageViewCommand::CycleMarkupTextSize,
                 cx,
             ))
             .child(div().w(px(6.)))
@@ -4075,6 +4103,11 @@ impl ImageView {
             // An armed markup tool routes presses into draft anchoring or
             // item selection instead of panning (#454).
             self.markup_drag_start(event.position, window, cx);
+            // A double-click on a callout reopens its words.
+            if event.click_count == 2 && self.selected_callout() {
+                self.markup.drag = None;
+                self.edit_markup_text(window, cx);
+            }
         } else if self.error.is_none() && self.selection.tool.is_some() {
             // An armed selection tool routes drags into selection drawing
             // instead of panning (#449).

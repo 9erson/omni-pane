@@ -21,7 +21,7 @@
 
 use crate::pdf_markup::{
     CanvasShape, DEFAULT_COLOR, MarkupColor, SHAPE_STROKE_POINTS, ShapeGeometry, ShapeKind,
-    ShapeStyle, bubble_points, star_points,
+    ShapeStyle, TEXT_LINE_HEIGHT, TEXT_PADDING, bubble_points, star_points, wrap_text,
 };
 use crate::pdf_signature::SignatureContent;
 
@@ -268,6 +268,45 @@ impl MarkupItem {
         }
     }
 
+    /// The item with the next fill (none, then each palette color). `None`
+    /// for kinds that have no interior.
+    #[must_use]
+    pub fn with_next_fill(&self) -> Option<MarkupItem> {
+        self.restyled(
+            |kind| !matches!(kind, ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Ink),
+            CanvasShape::with_next_fill,
+        )
+    }
+
+    /// The item with the next line or border width.
+    #[must_use]
+    pub fn with_next_width(&self) -> Option<MarkupItem> {
+        self.restyled(|_| true, CanvasShape::with_next_width)
+    }
+
+    /// The text callout with the next text size.
+    #[must_use]
+    pub fn with_next_font_size(&self) -> Option<MarkupItem> {
+        self.restyled(
+            |kind| kind == ShapeKind::Text,
+            CanvasShape::with_next_font_size,
+        )
+    }
+
+    /// A loupe's ring is fixed and a signature has no style of its own.
+    fn restyled(
+        &self,
+        applies: impl Fn(ShapeKind) -> bool,
+        change: impl Fn(&CanvasShape) -> CanvasShape,
+    ) -> Option<MarkupItem> {
+        match self {
+            Self::Shape(shape) if shape.kind != ShapeKind::Loupe && applies(shape.kind) => {
+                Some(Self::Shape(change(shape)))
+            }
+            _ => None,
+        }
+    }
+
     /// The text callout's new text. `None` for anything [`Self::text`]
     /// would refuse, or for a non-text item.
     pub fn with_text(&self, text: &str) -> Option<MarkupItem> {
@@ -507,13 +546,7 @@ fn composite_shape(canvas: &mut RgbaImage, shape: &CanvasShape, stroke: f64) {
                     if shape.style.fill.is_some() || shape.style.width > 0 {
                         outlined(canvas, vec![(l, t), (r, t), (r, b), (l, b)]);
                     }
-                    draw_text(
-                        canvas,
-                        &shape.text,
-                        map_rect(shape.bounds(), w, h),
-                        shape.color,
-                        false,
-                    );
+                    draw_callout(canvas, shape, map_rect(shape.bounds(), w, h));
                 }
                 ShapeKind::Line | ShapeKind::Arrow => {
                     stroke_segment(canvas, (x0, y0), (x1, y1), shape.color, stroke);
@@ -545,6 +578,17 @@ fn composite_shape(canvas: &mut RgbaImage, shape: &CanvasShape, stroke: f64) {
                     if rx <= 0. || ry <= 0. {
                         return;
                     }
+                    if let Some(fill) = shape.style.fill {
+                        for y in t.floor() as i64..=(b.ceil() as i64) {
+                            for x in l.floor() as i64..=(r.ceil() as i64) {
+                                let dx = (x as f64 + 0.5 - cx) / rx;
+                                let dy = (y as f64 + 0.5 - cy) / ry;
+                                if dx.hypot(dy) <= 1. {
+                                    paint(canvas, x, y, fill);
+                                }
+                            }
+                        }
+                    }
                     let half = stroke / 2.;
                     for y in (t - stroke).floor() as i64..=((b + stroke).ceil() as i64) {
                         for x in (l - stroke).floor() as i64..=((r + stroke).ceil() as i64) {
@@ -569,6 +613,28 @@ fn composite_shape(canvas: &mut RgbaImage, shape: &CanvasShape, stroke: f64) {
                 stroke_polyline(canvas, &pixel_points, false, shape.color, stroke);
             }
         }
+    }
+}
+
+/// A callout's words at its own point size, wrapped like a PDF text box.
+/// One "point" is the pixel length of the default stroke over its points,
+/// so text and line widths scale with the raster together.
+fn draw_callout(canvas: &mut RgbaImage, shape: &CanvasShape, rect: (f64, f64, f64, f64)) {
+    let unit = stroke_width_px(canvas.width(), canvas.height()) / SHAPE_STROKE_POINTS;
+    let size = f64::from(shape.style.font_size);
+    let (x, y, w, h) = rect;
+    let line_height = size * TEXT_LINE_HEIGHT * unit;
+    let lines = wrap_text(&shape.text, w / unit, h / unit, shape.style.font_size);
+    let pad = TEXT_PADDING * unit;
+    for (index, line) in lines.iter().enumerate() {
+        // `draw_text` sizes glyphs at 0.8 of the box it is given.
+        let row = (
+            x + pad,
+            y + pad + line_height * index as f64,
+            (w - 2. * pad).max(0.),
+            size * unit / 0.8,
+        );
+        draw_text(canvas, line, row, shape.color, false);
     }
 }
 
@@ -1112,10 +1178,7 @@ mod tests {
         let mut canvas = image::RgbaImage::new(200, 100);
         let callout = MarkupItem::text(C, (0.05, 0.25, 0.9, 0.5), "Review").unwrap();
         composite(&mut canvas, &[callout]);
-        let painted: usize = canvas
-            .pixels()
-            .filter(|p| p.0[..3] == [C.r, C.g, C.b])
-            .count();
+        let painted = canvas.pixels().filter(|p| p[3] > 0).count();
         assert!(painted > 50, "glyph pixels painted: {painted}");
     }
 
@@ -1223,5 +1286,68 @@ mod tests {
             }
             other => panic!("ink geometry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fill_width_and_text_size_restyle_only_the_kinds_that_draw_them() {
+        let star = rect_item();
+        let text = MarkupItem::text(C, (0.1, 0.1, 0.5, 0.3), "hi").unwrap();
+        let loupe = MarkupItem::loupe(C, (0.1, 0.1, 0.3, 0.3)).unwrap();
+        assert!(star.with_next_fill().is_some() && star.with_next_width().is_some());
+        assert!(star.with_next_font_size().is_none());
+        assert!(text.with_next_font_size().is_some());
+        assert!(loupe.with_next_fill().is_none() && loupe.with_next_width().is_none());
+        let sig = MarkupItem::signature(
+            "s".into(),
+            C,
+            (0.1, 0.1, 0.5, 0.5),
+            SignatureContent::Ink {
+                strokes: vec![vec![(0., 0.), (1., 1.)]],
+                aspect: 1.,
+            },
+        )
+        .unwrap();
+        assert!(sig.with_next_fill().is_none() && sig.with_next_width().is_none());
+        assert!(sig.with_next_font_size().is_none());
+    }
+
+    #[test]
+    fn a_wider_line_and_a_filled_oval_change_the_baked_pixels() {
+        let painted = |item: &MarkupItem| {
+            let mut canvas = image::RgbaImage::new(400, 400);
+            composite(&mut canvas, std::slice::from_ref(item));
+            canvas.pixels().filter(|p| p[3] == 255).count()
+        };
+        let oval = MarkupItem::Shape(CanvasShape {
+            kind: ShapeKind::Oval,
+            color: C,
+            geometry: ShapeGeometry::Corners {
+                from: (0.1, 0.1),
+                to: (0.9, 0.9),
+            },
+            style: Default::default(),
+            text: Default::default(),
+        });
+        let wider = oval.with_next_width().unwrap();
+        assert!(painted(&wider) > painted(&oval));
+        let filled = oval.with_next_fill().unwrap();
+        let mut canvas = image::RgbaImage::new(400, 400);
+        composite(&mut canvas, &[filled]);
+        assert_eq!(canvas.get_pixel(200, 200)[3], 255, "the middle is filled");
+    }
+
+    #[test]
+    fn a_larger_text_size_bakes_more_ink() {
+        if system_font().is_none() {
+            return;
+        }
+        let painted = |item: &MarkupItem| {
+            let mut canvas = image::RgbaImage::new(800, 600);
+            composite(&mut canvas, std::slice::from_ref(item));
+            canvas.pixels().filter(|p| p[3] > 0).count()
+        };
+        let text = MarkupItem::text(C, (0.05, 0.05, 0.9, 0.9), "Review").unwrap();
+        let larger = text.with_next_font_size().unwrap();
+        assert!(painted(&larger) > painted(&text));
     }
 }
