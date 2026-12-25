@@ -84,26 +84,23 @@ fn sections_default_expanded_and_collapse_only_in_memory(cx: &mut TestAppContext
     let (_window, _path, workspace) = text_workspace(cx);
     cx.run_until_parked();
 
-    let (default_all_expanded, transforms_after_toggle) = cx.update(|cx| {
+    let (default_all_expanded, preview_after_toggle) = cx.update(|cx| {
         workspace.update(cx, |workspace, _| {
             let sections = workspace.inspector_sections();
-            let expanded = sections.preview && sections.transforms && sections.metadata;
+            let expanded = sections.preview && sections.outline && sections.metadata;
             (
                 expanded,
-                workspace.toggle_inspector_section(InspectorSection::Transforms),
+                workspace.toggle_inspector_section(InspectorSection::Preview),
             )
         })
     });
     assert!(default_all_expanded, "all sections default expanded");
-    assert!(
-        !transforms_after_toggle,
-        "Transforms collapsed after toggle"
-    );
+    assert!(!preview_after_toggle, "Preview collapsed after toggle");
 
     // Collapse state is runtime-only: a fresh snapshot (what any new window
     // starts from — nothing was persisted) is fully expanded again.
     let fresh = crate::inspector::InspectorSections::default();
-    assert!(fresh.preview && fresh.transforms && fresh.metadata);
+    assert!(fresh.preview && fresh.outline && fresh.metadata);
 }
 
 #[gpui::test]

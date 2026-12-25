@@ -117,24 +117,12 @@ fn the_menu_acts_on_its_own_tab_not_the_explorers_selection(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn the_inspector_leaves_presets_to_the_toolbar(cx: &mut TestAppContext) {
-    let h = markdown(cx, "cv-inspector");
-    let rows = |h: &Harness, cx: &mut TestAppContext| {
-        h.window
-            .update(cx, |_, window, cx| {
-                h.workspace.read(cx).inspector_transform_rows(window, cx)
-            })
-            .unwrap()
-    };
-    assert_eq!(rows(&h, cx), []);
-
-    // Images also moved their presets to the toolbar (#721).
+fn images_put_presets_in_the_convert_menu(cx: &mut TestAppContext) {
     let dir = folder("cv-image", &[]);
     image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
         .save(dir.join("a.png"))
         .unwrap();
     let h = open(cx, vec![dir.join("a.png")]);
-    assert_eq!(rows(&h, cx), []);
     let convert = h
         .window
         .update(cx, |_, window, cx| {

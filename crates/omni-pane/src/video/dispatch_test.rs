@@ -222,7 +222,6 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
             let ws = workspace.read(cx);
             let palette = ws.palette_matches(w, cx);
             let toolbar = ws.tab_toolbar(ws.state.current(), w, cx).unwrap();
-            let inspector = ws.inspector_transform_rows(w, cx);
             for command in edits {
                 let label = crate::command_registry::palette_label(&command).unwrap();
                 let is_clear =
@@ -236,7 +235,6 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
                     toolbar.tools().iter().any(|t| t.command == command),
                     "{label}"
                 );
-                assert!(!inspector.iter().any(|(_, c)| *c == command), "{label}");
                 assert_eq!(
                     menu.iter().any(|entry| matches!(entry,
                         crate::viewer_shell::ViewerMenuEntry::Row(row) if row.command == command)),

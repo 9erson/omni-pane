@@ -14,9 +14,6 @@
 //! `DECL`, return the live state from its view's `TabCapabilities::toolbar`,
 //! and answer `TabCapabilities::unavailable` for tools that should stay in
 //! place, grayed out, when they cannot run.
-//!
-//! The Inspector leaves out every command
-//! its tab's declaration places, so moving a file type is one edit here.
 
 use gpui::{App, Window};
 use gpui_kit_assets::IconName;
@@ -53,9 +50,9 @@ pub(crate) mod reader;
 pub(crate) mod row;
 pub(crate) mod score;
 pub(crate) mod sheet;
-pub(crate) mod style_popover;
 #[cfg(test)]
 mod sheet_test;
+pub(crate) mod style_popover;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod text;

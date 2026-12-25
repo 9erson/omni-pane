@@ -22,7 +22,7 @@ The Edit-mode header labels how saves work for the open format: Save in place (n
 
 ## Export a copy
 
-Edit a WAV Copy creates a sibling PCM16 file and opens it for editing. The Inspector and command palette also offer WAV, FLAC, AAC in M4A, MP3 and tag JSON. The palette includes Opus, cover PNG, AAC stream extraction, raw AAC remux to M4A and Cancel Audio Export. Files use a `-copy` suffix and a number when needed. Publishing requires a writable source directory and a filesystem supporting hard links.
+Edit a WAV Copy creates a sibling PCM16 file and opens it for editing. The toolbar's **Convert** group and command palette also offer WAV, FLAC, AAC in M4A, MP3 and tag JSON. The palette includes Opus, cover PNG, AAC stream extraction, raw AAC remux to M4A and Cancel Audio Export. Files use a `-copy` suffix and a number when needed. Publishing requires a writable source directory and a filesystem supporting hard links.
 
 Audio conversions in Edit use the selected samples from the current buffer. In Play they use the full unsaved buffer if one exists, otherwise the selected stream on disk or its A/B interval. Solo affects monitoring. AAC extraction and remux use the entire compatible disk stream. Artwork and tag reports come from the source. These fields are temporary export options.
 

@@ -1716,12 +1716,6 @@ impl Workspace {
         Vec::new()
     }
 
-    /// Inspector `Transforms` rows for a multi-selection.
-    #[cfg(test)]
-    pub(crate) fn batch_transforms(&self, cx: &App) -> Vec<(&'static str, Command)> {
-        batch_rows(&self.multi_selection(cx))
-    }
-
     pub(crate) fn convert_set_pack(&mut self, pack: bool, cx: &mut Context<Self>) {
         if let Some(batch) = self.convert_sheet_mut().and_then(|s| s.batch.as_mut()) {
             batch.pack = pack;

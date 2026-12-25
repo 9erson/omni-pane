@@ -163,21 +163,11 @@ fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn protect_still_offers_unlock_when_protected_and_inspector_is_empty(cx: &mut TestAppContext) {
+fn protect_still_offers_unlock_when_protected(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "tb-protect-unlock") else {
         return;
     };
     let tab = h.current(cx);
-    let inspector_rows = h
-        .window
-        .update(cx, |_, window, cx| {
-            h.workspace.read(cx).inspector_transform_rows(window, cx)
-        })
-        .unwrap();
-    assert!(
-        inspector_rows.is_empty(),
-        "PDF transform rows should be gone from the Inspector: {inspector_rows:?}"
-    );
 
     let view = h.pdf(cx);
     cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
@@ -276,28 +266,11 @@ fn pages_menu_separates_extract_and_acts_on_selected_pages_with_rail_closed(
 }
 
 #[gpui::test]
-fn pages_menu_is_grayed_out_when_protected_and_absent_from_inspector(cx: &mut TestAppContext) {
+fn pages_menu_is_grayed_out_when_protected(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "tb-pages-locked") else {
         return;
     };
     let tab = h.current(cx);
-    let inspector_cmds: Vec<Command> = h
-        .window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .read(cx)
-                .inspector_transform_rows(window, cx)
-                .into_iter()
-                .map(|(_, c)| c)
-                .collect()
-        })
-        .unwrap();
-    for command in PAGES {
-        assert!(
-            !inspector_cmds.contains(&command),
-            "{command:?} should be gone from the Inspector"
-        );
-    }
 
     let view = h.pdf(cx);
     cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));

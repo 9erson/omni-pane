@@ -92,13 +92,10 @@ fn file_offers(query: &TabQuery<'_>, rows: &FileRows<'_>, command: &Command) -> 
             return omni_core::thumbnail::applicable(&paths);
         }
         Command::WatermarkImage => {
-            if !rows
+            return rows
                 .convert_source
                 .is_some_and(omni_core::convert::supports_watermark)
-                && !batch_offers()
-            {
-                return false;
-            }
+                || batch_offers();
         }
         Command::BatchConvert
         | Command::BatchOptimize

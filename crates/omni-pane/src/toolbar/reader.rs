@@ -13,7 +13,7 @@ mod tests {
 
     use gpui::TestAppContext;
 
-    use crate::command_offer_test::{Harness, folder, open};
+    use crate::command_offer_test::{folder, open};
 
     fn settle(cx: &mut TestAppContext) {
         for _ in 0..30 {
@@ -22,19 +22,8 @@ mod tests {
         }
     }
 
-    fn inspector_rows(h: &Harness, cx: &mut TestAppContext) -> usize {
-        h.window
-            .update(cx, |_, window, cx| {
-                h.workspace
-                    .read(cx)
-                    .inspector_transform_rows(window, cx)
-                    .len()
-            })
-            .unwrap()
-    }
-
     #[gpui::test]
-    fn epub_font_and_slides_show_convert_only_and_drop_inspector_rows(cx: &mut TestAppContext) {
+    fn epub_font_and_slides_show_convert_only(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let dir = folder(
             "reader-tb",
@@ -51,7 +40,6 @@ mod tests {
             let toolbar = h.toolbar(cx).unwrap_or_else(|| panic!("{name}: toolbar"));
             assert_eq!(toolbar.controls.len(), 1, "{name}");
             assert!(toolbar.group("convert").is_some(), "{name}");
-            assert_eq!(inspector_rows(&h, cx), 0, "{name}");
             h.assert_toolbar_agrees(cx);
         }
     }

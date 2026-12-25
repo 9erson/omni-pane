@@ -1,5 +1,6 @@
 //! What the Inspector offered before its transformations moved to the toolbar
-//! (#714), and where each of those commands went.
+//! (#714), proof that every command has a toolbar place or a named exception
+//! (#729), and toolbar/⌘K parity across every file type and state.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -9,7 +10,9 @@ use gpui::TestAppContext;
 
 use crate::command_offer_test::{Harness, folder, open, pdf_bytes};
 use crate::commands::Command;
-use crate::viewer_commands::{DocCommand, SheetCommand, ViewerCommand};
+use crate::viewer_commands::{
+    AudioCommand, DocCommand, ImageViewCommand, SheetCommand, ViewerCommand,
+};
 
 /// `type<TAB>command`, one per line, recorded before anything moved.
 const BEFORE: &str = include_str!("testdata/inspector_before.txt");
@@ -35,6 +38,20 @@ const TYPES: &[(&str, &[&str])] = &[
     ("epub", &["book.epub"]),
     ("font", &["face.ttf"]),
     ("slides", &["deck.pptx"]),
+];
+
+/// Corrupt files that fail to load in each viewer kind.
+const FAILED: &[(&str, &str, &[u8])] = &[
+    ("image", "bad.png", b"not a png"),
+    ("pdf", "bad.pdf", b"%PDF-1.7\nnot valid"),
+    ("document", "bad.docx", b"not a docx"),
+    ("audio", "bad.wav", b"not a wav"),
+    ("video", "bad.mp4", b"not an mp4"),
+    ("score", "bad.musicxml", b"<score-partwise><broken"),
+    ("3d", "bad.obj", b"f 1 2 3\n"),
+    ("epub", "bad.epub", b"not an epub"),
+    ("font", "bad.ttf", b"not a font"),
+    ("slides", "bad.pptx", b"not a pptx"),
 ];
 
 fn files(kind: &str) -> PathBuf {
@@ -103,34 +120,69 @@ fn name(command: &Command) -> String {
     }
 }
 
-fn inspector(h: &Harness, cx: &mut TestAppContext) -> BTreeSet<String> {
-    h.window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .read(cx)
-                .inspector_transform_rows(window, cx)
-                .iter()
-                .map(|(_, command)| name(command))
-                .collect()
-        })
-        .unwrap()
-}
-
-/// The command that shows a type's editing surface, if it opens without it.
+/// The command that switches a type between its viewing and editing modes.
 fn edit(kind: &str) -> Option<Command> {
     Some(match kind {
         "markdown" => Command::EditMarkdownSource,
         "html" => Command::EditHtmlSource,
+        "image" => Command::Viewer(ViewerCommand::Image(ImageViewCommand::ToggleEdit)),
         "document" => Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit)),
         "spreadsheet" => Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
+        "audio" => Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit)),
         "score" => Command::EditScoreSource,
         _ => return None,
     })
 }
 
-/// Commands that have neither a toolbar place nor an Inspector row any more,
-/// and why.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[];
+/// Commands recorded before the move that intentionally have no toolbar place
+/// anymore, and why.
+const EXCEPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "selection",
+        "BatesNumberPdfs",
+        "multi-selection batch action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "CombineImagesToPdf",
+        "multi-selection batch action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "ComparePdfs",
+        "multi-selection action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "CompressSelectedPdfs",
+        "multi-selection batch action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "CreateArchive",
+        "multi-selection action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "EditAudioMetadata",
+        "multi-selection action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "MergeSelectedPdfs",
+        "multi-selection batch action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "MergeSheets",
+        "multi-selection batch action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+    (
+        "selection",
+        "RunPdfPipeline",
+        "multi-selection PDF pipeline action kept in Explorer/directory context menus and ⌘K (#713, #718)",
+    ),
+];
 
 fn recorded(kind: &str) -> BTreeSet<String> {
     BEFORE
@@ -149,8 +201,9 @@ fn toolbar(h: &Harness, cx: &mut TestAppContext) -> BTreeSet<String> {
     tools.map(|tool| name(&tool.command)).collect()
 }
 
-/// Every command recorded for `kind` is on the toolbar in one of its states,
-/// or still in the Inspector, and never in both.
+/// Every command recorded for `kind` is on the toolbar in one of its states
+/// (or named in `EXCEPTIONS`), and every loading, loaded, viewing and editing
+/// state agrees with ⌘K and the command runner.
 #[track_caller]
 fn check(kind: &str, cx: &mut TestAppContext) {
     let (_, names) = TYPES.iter().find(|(of, _)| *of == kind).unwrap();
@@ -158,19 +211,20 @@ fn check(kind: &str, cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let mut found = BTreeSet::new();
     let mut state = |h: &Harness, cx: &mut TestAppContext| {
-        settle(cx);
         h.assert_toolbar_agrees(cx);
-        let (toolbar, inspector) = (toolbar(h, cx), inspector(h, cx));
-        let both: Vec<_> = toolbar.intersection(&inspector).collect();
-        assert!(both.is_empty(), "{kind}: in both places: {both:?}");
-        found.extend(toolbar);
-        found.extend(inspector);
+        found.extend(toolbar(h, cx));
     };
     for file in *names {
         let h = open(cx, vec![dir.join(file)]);
+        // Loading state, before background loaders finish.
+        h.assert_toolbar_agrees(cx);
+        settle(cx);
+        // Loaded / viewing state.
         state(&h, cx);
         if let Some(command) = edit(kind) {
             h.run(cx, command);
+            settle(cx);
+            // Editing state.
             state(&h, cx);
         }
     }
@@ -214,8 +268,107 @@ nothing_is_lost! {
     slides_keep_every_command: "slides",
 }
 
+#[gpui::test]
+fn selection_keeps_every_command_or_names_its_exception(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = folder("inspector-selection", &[]);
+    let images = ["a.png", "b.png"].map(|f| dir.join(f));
+    for path in &images {
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(path)
+            .unwrap();
+    }
+    let h = open(cx, vec![]);
+    let root = dir.clone();
+    h.window
+        .update(cx, |_, window, cx| {
+            h.workspace.update(cx, |ws, cx| {
+                ws.open_path(root, false, window, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let ws = h.workspace.read(cx);
+        let files = ws
+            .views
+            .get(&ws.state.current())
+            .and_then(|v| v.as_directory())
+            .expect("directory tab")
+            .clone();
+        files.update(cx, |files, cx| {
+            files.select_paths_for_test(&images);
+            cx.emit(crate::files::FileEvent::Selected);
+        });
+    });
+    cx.run_until_parked();
+    h.assert_toolbar_agrees(cx);
+    let found = toolbar(&h, cx);
+    let lost: Vec<_> = recorded("selection")
+        .into_iter()
+        .filter(|command| !found.contains(command))
+        .filter(|command| {
+            !EXCEPTIONS
+                .iter()
+                .any(|(of, excused, _)| *of == "selection" && excused == command)
+        })
+        .collect();
+    assert!(lost.is_empty(), "selection: lost {lost:?}");
+}
+
+#[test]
+fn exceptions_refer_to_recorded_commands() {
+    for (kind, command, reason) in EXCEPTIONS {
+        assert!(!reason.is_empty(), "{kind}/{command}: empty reason");
+        assert!(
+            recorded(kind).contains(*command),
+            "{kind}/{command} is not in inspector_before.txt"
+        );
+    }
+}
+
+#[gpui::test]
+fn failed_protected_and_copy_only_states_agree_with_palette(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+
+    // Failed loads for every viewer type that parses files.
+    for (kind, file, bytes) in FAILED {
+        let dir = folder(&format!("parity-failed-{kind}"), &[(file, bytes)]);
+        let h = open(cx, vec![dir.join(file)]);
+        settle(cx);
+        h.assert_toolbar_agrees(cx);
+    }
+
+    // Protected PDF.
+    if let Some(h) = crate::command_offer_test::loaded_pdf(cx, "parity-protected") {
+        let view = h.pdf(cx);
+        cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+        cx.run_until_parked();
+        h.assert_toolbar_agrees(cx);
+    }
+
+    // Copy-only document (DOCX with a hyperlink that the model refuses to save in place).
+    let dir = folder("parity-copy-only", &[]);
+    let path = dir.join("links.docx");
+    crate::docx_edit::tests::write_body(
+        &path,
+        "<w:p><w:r><w:t>text</w:t></w:r><w:hyperlink/></w:p>",
+        &[],
+    );
+    let h = open(cx, vec![path]);
+    settle(cx);
+    h.assert_toolbar_agrees(cx);
+    h.run(
+        cx,
+        Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit)),
+    );
+    settle(cx);
+    h.assert_toolbar_agrees(cx);
+}
+
 /// Holds the declarations to the registry: a placed command has a palette
-/// row, is no export, and has one place per kind of tab.
+/// row, is no export (except the #728 score commands), and has one place per
+/// kind of tab.
 #[test]
 fn declarations_place_registered_commands_once() {
     use super::*;

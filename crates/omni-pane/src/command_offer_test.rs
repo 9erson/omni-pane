@@ -854,29 +854,6 @@ fn an_explicit_target_is_judged_instead_of_the_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn inspector_actions_follow_the_gate(cx: &mut TestAppContext) {
-    let Some(h) = loaded_pdf(cx, "inspector") else {
-        return;
-    };
-    let unplaced = ("Crop Current Page", pdf(PdfCommand::CropPage));
-    let offered = |h: &Harness, cx: &mut TestAppContext| {
-        h.window
-            .update(cx, |_, window, cx| {
-                !h.workspace
-                    .read(cx)
-                    .inspector_actions(vec![unplaced], window, cx)
-                    .is_empty()
-            })
-            .unwrap()
-    };
-    assert!(offered(&h, cx));
-    let view = h.pdf(cx);
-    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
-    cx.run_until_parked();
-    assert!(!offered(&h, cx));
-}
-
-#[gpui::test]
 fn regression_a_background_pane_menu_reflects_its_own_tab(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "background") else {
         return;
