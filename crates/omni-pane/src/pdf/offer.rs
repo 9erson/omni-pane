@@ -43,7 +43,13 @@ impl PdfOffer {
             | P::UnderlineSelection
             | P::StrikeoutSelection
             | P::RedactSelection => self.page_blocker.or(selection),
-            P::DetectFormFields => return self.form_blocker.clone(),
+            P::DetectFormFields => {
+                return if self.loaded {
+                    self.form_blocker.clone()
+                } else {
+                    Some(LOADING.to_owned())
+                };
+            }
             P::RevertToSaved => self
                 .page_blocker
                 .or((!self.dirty).then_some("No unsaved changes")),
@@ -147,5 +153,40 @@ impl PdfMenu {
         .row("Actual Size (100%)", zoom(PdfCommand::ZoomActual))
         .separator()
         .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_form_fields_reports_loading_before_form_blocker() {
+        let command = Command::Viewer(ViewerCommand::Pdf(PdfCommand::DetectFormFields));
+        let loading = PdfOffer {
+            loaded: false,
+            selection: false,
+            dirty: false,
+            page_blocker: None,
+            form_blocker: None,
+        };
+        assert_eq!(loading.reason(&command).as_deref(), Some(LOADING));
+        assert!(!loading.offers(&command));
+
+        let ready = PdfOffer {
+            loaded: true,
+            ..loading.clone()
+        };
+        assert_eq!(ready.reason(&command), None);
+        assert!(ready.offers(&command));
+
+        let blocked = PdfOffer {
+            form_blocker: Some("Already has fields".to_owned()),
+            ..ready
+        };
+        assert_eq!(
+            blocked.reason(&command).as_deref(),
+            Some("Already has fields")
+        );
     }
 }

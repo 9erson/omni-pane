@@ -4282,6 +4282,9 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         if view.live_text_active() {
             active.push(img(ImageViewCommand::ToggleLiveText));
         }
+        if view.soft_proof.as_ref().is_some_and(|proof| proof.enabled) {
+            active.push(img(ImageViewCommand::ToggleSoftProof));
+        }
         let style = (editing && view.can_mark_up()).then(|| view.style_control());
         Some(crate::toolbar::ToolbarLive {
             shown: view.probed && view.error.is_none(),

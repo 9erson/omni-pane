@@ -155,8 +155,9 @@ fn close_and_run(
     w: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    this.style_popover = None;
-    this.popover_closed(w, cx);
+    if this.style_popover.take().is_some() {
+        this.popover_closed(w, cx);
+    }
     this.press_tool(tab, command, w, cx);
 }
 
@@ -389,8 +390,9 @@ fn render_popover(popover: &StylePopover, cx: &mut Context<Workspace>) -> AnyEle
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|this, _, w, cx| {
-                this.style_popover = None;
-                this.popover_closed(w, cx);
+                if this.style_popover.take().is_some() {
+                    this.popover_closed(w, cx);
+                }
             }),
         )
         .child(card)

@@ -144,9 +144,9 @@ impl Workspace {
     ) {
         cx.stop_propagation();
         self.activate(tab, w, cx);
-        self.toolbar_scope.set(true);
+        let outer = self.toolbar_scope.replace(true);
         self.run(command, w, cx);
-        self.toolbar_scope.set(false);
+        self.toolbar_scope.set(outer);
     }
 
     /// The dropdown `id` of `tab`'s toolbar as it is now, as a menu.
@@ -230,6 +230,7 @@ impl Workspace {
             width: bounds.size.width.to_f64(),
             height: bounds.size.height.to_f64(),
         };
+        self.teardown_pane_menu_popover(w, cx);
         let size = w.viewport_size();
         self.style_popover = Some(super::style_popover::StylePopover::open(
             tab,

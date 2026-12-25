@@ -1171,8 +1171,10 @@ impl Workspace {
     /// opens or dismisses so the two never stack.
     #[allow(dead_code)]
     pub(super) fn teardown_pane_menu_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let had = self.pane_menu_popover.take().is_some() | self.style_popover.take().is_some();
-        if had {
+        if self.pane_menu_popover.take().is_some() {
+            self.popover_closed(w, cx);
+        }
+        if self.style_popover.take().is_some() {
             self.popover_closed(w, cx);
         }
     }
