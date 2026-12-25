@@ -4,6 +4,7 @@
 
 mod font;
 mod geometry;
+mod headers;
 mod image;
 mod labels;
 mod watermark;
@@ -14,6 +15,7 @@ mod tests;
 
 pub use font::{FontChoice, FontFamily};
 pub use geometry::{PageFrame, Placed, place};
+pub use headers::{HeaderFooter, ZONES, bates_job, bates_starts, expand};
 pub use labels::{LabelStyle, PageLabelRange, read as read_page_labels, validate};
 pub use watermark::{ImageWidth, Layer, Mark, Watermark};
 
@@ -30,6 +32,7 @@ pub struct AsPage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rewrite {
     Watermark(Watermark),
+    HeaderFooter(HeaderFooter),
     /// The whole `/PageLabels` tree; no page content changes.
     Labels(Vec<PageLabelRange>),
 }
@@ -39,6 +42,7 @@ impl Rewrite {
     pub fn suffix(&self) -> &'static str {
         match self {
             Self::Watermark(_) => "watermarked",
+            Self::HeaderFooter(_) => "numbered",
             Self::Labels(_) => "labeled",
         }
     }
@@ -47,6 +51,7 @@ impl Rewrite {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Watermark(_) => "Watermark",
+            Self::HeaderFooter(_) => "Page numbers",
             Self::Labels(_) => "Page labels",
         }
     }
@@ -55,9 +60,18 @@ impl Rewrite {
     pub fn pages(&self, page_count: usize) -> Result<Vec<usize>, String> {
         match self {
             Self::Watermark(spec) => select_pages(&spec.pages, page_count),
+            Self::HeaderFooter(spec) => spec.selected(page_count),
             Self::Labels(ranges) => validate(ranges, page_count).map(|()| Vec::new()),
         }
     }
+}
+
+/// Whether `paths` is a selection of several PDFs.
+pub fn numberable(paths: &[std::path::PathBuf]) -> bool {
+    paths.len() >= 2
+        && paths
+            .iter()
+            .all(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
 }
 
 /// The pages a range such as `2-4, 7, 9-end` names; blank means all.
@@ -106,6 +120,7 @@ fn run(bytes: &[u8], rewrite: &Rewrite, preview: Option<AsPage>) -> Result<Vec<u
     }
     match rewrite {
         Rewrite::Watermark(spec) => watermark::stamp(&mut doc, &targets, spec)?,
+        Rewrite::HeaderFooter(spec) => headers::stamp(&mut doc, &targets, count, spec)?,
         Rewrite::Labels(ranges) => labels::write(&mut doc, count, ranges)?,
     }
     let mut out = Vec::new();

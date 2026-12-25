@@ -1417,6 +1417,10 @@ impl Workspace {
         )
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
+            omni_core::pdf_stamp::numberable(&paths)
+                .then_some(("Bates Number Selected PDFs…", Command::BatesNumberPdfs)),
+        )
+        .chain(
             omni_core::sheet_convert::merge_applicable(&paths)
                 .then_some(("Merge CSVs / Sheets into Workbook…", Command::MergeSheets)),
         )

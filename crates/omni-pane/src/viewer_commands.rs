@@ -537,6 +537,7 @@ pub(crate) enum PdfCommand {
     EditPermissions,
     AddWatermark,
     EditPageLabels,
+    AddPageNumbers,
     ExportPdf,
     ExportRotated,
     MergePdf,

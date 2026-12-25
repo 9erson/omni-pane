@@ -660,7 +660,7 @@ fn unix_group_name(gid: u32) -> String {
     gid.to_string()
 }
 
-fn local_time(time: std::time::SystemTime) -> Option<String> {
+pub(crate) fn local_time(time: std::time::SystemTime) -> Option<String> {
     let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut buf = [0u8; 64];
@@ -824,6 +824,7 @@ pub(crate) fn inspector_transforms(
                     crate::viewer_commands::PdfCommand::EditPermissions
                         | crate::viewer_commands::PdfCommand::AddWatermark
                         | crate::viewer_commands::PdfCommand::EditPageLabels
+                        | crate::viewer_commands::PdfCommand::AddPageNumbers
                         | crate::viewer_commands::PdfCommand::EditMetadata
                         | crate::viewer_commands::PdfCommand::StripMetadata
                         | crate::viewer_commands::PdfCommand::CompressPdf
@@ -1117,6 +1118,7 @@ mod tests {
                 "Merge PDF Copies…",
                 "Review PDF OCR…",
                 "Add Watermark…",
+                "Add Page Numbers / Headers & Footers…",
                 "Edit Page Labels…",
                 "Edit Permissions…",
                 "Edit PDF Metadata…",

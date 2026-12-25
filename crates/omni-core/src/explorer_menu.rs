@@ -72,6 +72,7 @@ pub enum ExplorerMenuAction {
     RepairPdf,
     /// #645: two or more CSV files or spreadsheets.
     MergeSheets,
+    BatesNumber,
     Watermark,
     /// #643: only present when an image, PDF or video is selected.
     GenerateThumbnail,
@@ -128,6 +129,7 @@ pub struct ExplorerMenuFlags {
     pub watermark_available: bool,
     pub stills_available: bool,
     pub merge_sheets_available: bool,
+    pub bates_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
     pub metadata_edit_available: bool,
@@ -148,6 +150,7 @@ impl Default for ExplorerMenuFlags {
             watermark_available: false,
             stills_available: false,
             merge_sheets_available: false,
+            bates_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
             metadata_edit_available: false,
@@ -214,6 +217,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::CompressPdfs => "Compress Selected PDFs…",
         ExplorerMenuAction::RepairPdf => "Repair PDF…",
         ExplorerMenuAction::MergeSheets => "Merge CSVs / Sheets into Workbook…",
+        ExplorerMenuAction::BatesNumber => "Bates Number Selected PDFs…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
         ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
         ExplorerMenuAction::CreateContactSheet => "Create Contact Sheet…",
@@ -495,6 +499,9 @@ pub fn build_explorer_menu(
     // #624: conversions of the selection, hidden when nothing applies.
     if flags.batch_convert_available {
         item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);
+    }
+    if flags.bates_available {
+        item(&mut entries, ExplorerMenuAction::BatesNumber, true, None);
     }
     if flags.merge_sheets_available {
         item(&mut entries, ExplorerMenuAction::MergeSheets, true, None);

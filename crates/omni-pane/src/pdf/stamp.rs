@@ -26,6 +26,8 @@ struct PreviewKey {
 
 pub(super) struct StampPanel {
     pub(super) form: Form,
+    /// Bates numbering across these files, in order.
+    batch: Option<Vec<PathBuf>>,
     error: Option<String>,
     /// Waiting for Apply to Document to reach the worker.
     applying: bool,
@@ -53,7 +55,8 @@ impl PdfView {
         self.export_format = None;
         self.export_message = None;
         self.stamp_panel = Some(StampPanel {
-            form: Form::new(kind, self, w, cx),
+            form: Form::new(kind, false, w, cx),
+            batch: None,
             error: None,
             applying: false,
             exporting: false,
@@ -111,6 +114,45 @@ impl PdfView {
         .detach();
     }
 
+    /// `Bates Number Selected PDFs…`: opens once the first file has loaded.
+    pub(crate) fn number_batch(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stamp_panel = None;
+        self.pending_bates = Some(paths);
+        cx.notify();
+    }
+
+    fn open_pending_bates(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.is_none() && self.error.is_none() {
+            return;
+        }
+        let Some(paths) = self.pending_bates.take() else {
+            return;
+        };
+        self.open_stamp(Kind::Numbers, w, cx);
+        if let Some(panel) = &mut self.stamp_panel {
+            panel.form = Form::new(Kind::Numbers, true, w, cx);
+            panel.batch = Some(paths);
+        }
+    }
+
+    /// Submit the batch: one numbered sibling per file.
+    fn number_files(&mut self, paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        let spec = match self.stamp_rewrite(cx) {
+            Ok(Rewrite::HeaderFooter(spec)) => spec,
+            Ok(_) => return,
+            Err(reason) => return self.fail_stamp(reason, cx),
+        };
+        // The batch reads the files on disk.
+        if self.is_dirty() {
+            return self.fail_stamp("Save or revert this PDF's edits first".into(), cx);
+        }
+        let count = paths.len();
+        let job = omni_core::pdf_stamp::bates_job(paths, spec);
+        crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.submit(job, cx));
+        self.close_stamp(w, cx);
+        self.export_message = Some(format!("Numbering {count} PDFs"));
+    }
+
     pub(super) fn close_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.stamp_panel.take() {
             if let Some((_, image)) = panel.preview {
@@ -145,6 +187,7 @@ impl PdfView {
     /// Called on every render: settle a finished apply and bring the
     /// preview up to date with the form and the viewed page.
     pub(super) fn sync_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_pending_bates(w, cx);
         let Some(panel) = &self.stamp_panel else {
             return;
         };
@@ -315,6 +358,9 @@ impl PdfView {
         if self.page_mutation || self.stamp_panel.as_ref().is_none_or(|p| p.exporting) {
             return;
         }
+        if let Some(paths) = self.stamp_panel.as_ref().and_then(|p| p.batch.clone()) {
+            return self.number_files(paths, w, cx);
+        }
         if self.form_busy() || self.form_draft || self.shape_text_draft {
             return self.fail_stamp("Finish the pending form or text edit first".into(), cx);
         }
@@ -401,19 +447,24 @@ impl PdfView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(
-                        Button::new("pdf-stamp-apply")
-                            .small()
-                            .primary()
-                            .disabled(busy)
-                            .label("Apply to Document")
-                            .on_click(cx.listener(|this, _, w, cx| this.apply_stamp(w, cx))),
-                    )
+                    .when(panel.batch.is_none(), |el| {
+                        el.child(
+                            Button::new("pdf-stamp-apply")
+                                .small()
+                                .primary()
+                                .disabled(busy)
+                                .label("Apply to Document")
+                                .on_click(cx.listener(|this, _, w, cx| this.apply_stamp(w, cx))),
+                        )
+                    })
                     .child(
                         Button::new("pdf-stamp-export")
                             .small()
                             .disabled(busy)
-                            .label("Export Copy")
+                            .label(match &panel.batch {
+                                Some(paths) => format!("Number {} PDFs", paths.len()),
+                                None => "Export Copy".to_owned(),
+                            })
                             .on_click(cx.listener(|this, _, w, cx| this.export_stamp(w, cx))),
                     )
                     .child(
@@ -425,5 +476,24 @@ impl PdfView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+impl crate::Workspace {
+    /// Open the first PDF with the Bates panel over the whole selection.
+    pub(crate) fn number_pdfs(
+        &mut self,
+        paths: Vec<PathBuf>,
+        w: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if !omni_core::pdf_stamp::numberable(&paths) {
+            return;
+        }
+        self.open_path(paths[0].clone(), false, w, cx);
+        if let Some(crate::tab_view::TabView::Pdf(view)) = self.active_view() {
+            view.clone()
+                .update(cx, |view, cx| view.number_batch(paths, cx));
+        }
     }
 }

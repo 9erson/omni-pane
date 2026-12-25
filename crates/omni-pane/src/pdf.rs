@@ -2201,6 +2201,7 @@ pub struct PdfView {
     page_info: PageBitmapLru<PageInfo>,
     permission_dialog: Option<permissions::PermissionDialog>,
     stamp_panel: Option<stamp::StampPanel>,
+    pending_bates: Option<Vec<PathBuf>>,
     /// Security rows and the Keywords draft (#463).
     inspect: inspect::Inspect,
     password_input: Entity<InputState>,
@@ -2586,6 +2587,7 @@ impl PdfView {
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
             permission_dialog: None,
             stamp_panel: None,
+            pending_bates: None,
             inspect: Default::default(),
             password_input,
             range_input,
@@ -4499,6 +4501,7 @@ impl PdfView {
         match cmd {
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
+            PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
             PdfCommand::ToggleLoupe => self.toggle_loupe(window, cx),
             PdfCommand::Crop => self.begin_crop(window, cx),
             PdfCommand::CropPage | PdfCommand::CropPages => {
@@ -8206,6 +8209,7 @@ impl Render for PdfView {
                             | PdfCommand::InsertPagesFromFile
                             | PdfCommand::AddWatermark
                             | PdfCommand::EditPageLabels
+                            | PdfCommand::AddPageNumbers
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved

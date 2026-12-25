@@ -505,6 +505,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Bates Number Selected PDFs…",
+        Command::BatesNumberPdfs,
+        CommandScope::Always,
+    ),
+    spec(
         "Merge CSVs / Sheets into Workbook…",
         Command::MergeSheets,
         CommandScope::Always,
@@ -1518,6 +1523,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Add Watermark…",
         pdf(PdfCommand::AddWatermark),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Add Page Numbers / Headers & Footers…",
+        pdf(PdfCommand::AddPageNumbers),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -3064,6 +3074,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSelectionMetadata(false),
     Command::ExportSelectionMetadata(true),
     Command::MergeSheets,
+    Command::BatesNumberPdfs,
 ];
 
 /// Editor shortcuts: `(default_key, command)`. Rebindable in Settings like

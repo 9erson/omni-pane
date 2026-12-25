@@ -7,7 +7,8 @@ use super::super::*;
 use super::labels::Row;
 use omni_core::convert::parse_color_hex;
 use omni_core::pdf_stamp::{
-    FontChoice, FontFamily, ImageWidth, LabelStyle, Layer, Mark, Rewrite, Watermark,
+    FontChoice, FontFamily, HeaderFooter, ImageWidth, LabelStyle, Layer, Mark, Rewrite, Watermark,
+    ZONES,
 };
 use omni_core::watermark::{Anchor, Placement};
 
@@ -15,6 +16,7 @@ use omni_core::watermark::{Anchor, Placement};
 pub(in super::super) enum Kind {
     Watermark,
     Labels,
+    Numbers,
 }
 
 impl Kind {
@@ -22,6 +24,7 @@ impl Kind {
         match self {
             Self::Watermark => "Add Watermark",
             Self::Labels => "Edit Page Labels",
+            Self::Numbers => "Add Page Numbers, Headers & Footers",
         }
     }
 }
@@ -29,14 +32,28 @@ impl Kind {
 /// Field key to value.
 pub(super) type Values = BTreeMap<&'static str, String>;
 
-/// Facts about the document that templates and defaults read.
-pub(super) struct Context;
+/// Facts about the document that templates read.
+pub(super) struct Context {
+    pub(super) filename: String,
+    pub(super) date: String,
+}
 
 impl Context {
-    pub(super) fn of(_path: &Path) -> Self {
-        Self
+    pub(super) fn of(path: &Path) -> Self {
+        let date = crate::inspector::local_time(std::time::SystemTime::now())
+            .and_then(|t| t.get(..10).map(str::to_owned))
+            .unwrap_or_default();
+        Self {
+            filename: path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            date,
+        }
     }
 }
+
+const ZONE_KEYS: [&str; 6] = ["tl", "tc", "tr", "bl", "bc", "br"];
 
 enum Control {
     Text(Entity<InputState>),
@@ -124,7 +141,7 @@ impl Builder<'_, '_, '_> {
 impl Form {
     pub(super) fn new(
         kind: Kind,
-        _view: &PdfView,
+        batch: bool,
         window: &mut Window,
         cx: &mut gpui::Context<PdfView>,
     ) -> Self {
@@ -135,6 +152,50 @@ impl Form {
         };
         match kind {
             Kind::Labels => {}
+            Kind::Numbers => {
+                let defaults = if batch {
+                    ["", "", "", "", "", "EXHIBIT-{n:06}"]
+                } else {
+                    ["", "", "", "", "{n}", ""]
+                };
+                for ((key, label), value) in ZONE_KEYS.into_iter().zip(ZONES).zip(defaults) {
+                    b.text(key, label, value);
+                }
+                b.choice(
+                    "facing",
+                    "Pages",
+                    &[("no", "Single pages"), ("yes", "Facing pages")],
+                );
+                b.choice(
+                    "preset",
+                    "Margins",
+                    &[
+                        ("36", "Medium"),
+                        ("18", "Small"),
+                        ("54", "Large"),
+                        ("", "Custom"),
+                    ],
+                );
+                b.choice("unit", "Margin unit", &[("pt", "Points"), ("mm", "mm")]);
+                b.text("mx", "Side margin", "36");
+                b.text("my", "Top / bottom margin", "36");
+                b.text(
+                    "start",
+                    if batch {
+                        "First Bates number"
+                    } else {
+                        "Start at"
+                    },
+                    "1",
+                );
+                b.choice("skip", "Skip cover page", YES_NO);
+                b.text("pages", "Pages (blank = all)", "");
+                b.choice("family", "Font", FAMILIES);
+                b.choice("bold", "Bold", YES_NO);
+                b.choice("italic", "Italic", YES_NO);
+                b.text("size", "Font size (pt)", "11");
+                b.text("color", "Color", "#000000");
+            }
             Kind::Watermark => {
                 b.choice("type", "Watermark", &[("text", "Text"), ("image", "Image")]);
                 b.text("text", "Text", "CONFIDENTIAL");
@@ -223,6 +284,11 @@ impl Form {
         }
         let values = self.values(cx);
         let mut list = div().flex().flex_col().gap_1();
+        if self.kind == Kind::Numbers {
+            list = list.child(
+                "Tokens: {n} {total} {roman} {ROMAN} {filename} {date}, and {n:06} for Bates padding.",
+            );
+        }
         for (index, field) in self.fields.iter().enumerate() {
             if !visible(field.key, &values) {
                 continue;
@@ -278,6 +344,7 @@ fn visible(key: &str, values: &Values) -> bool {
         "spacing" => is("position", "tile"),
         "margin" if values.contains_key("position") => !is("position", "tile"),
         "angle" => is("preset", ""),
+        "unit" | "mx" | "my" => is("preset", ""),
         _ => true,
     }
 }
@@ -368,9 +435,42 @@ fn watermark(values: &Values) -> Result<Watermark, String> {
     })
 }
 
-pub(super) fn rewrite(kind: Kind, values: &Values, _context: &Context) -> Result<Rewrite, String> {
+fn numbers(values: &Values, context: &Context) -> Result<HeaderFooter, String> {
+    let margin = if get(values, "preset").is_empty() {
+        let scale = if get(values, "unit") == "mm" {
+            72. / 25.4
+        } else {
+            1.
+        };
+        (
+            number(values, "mx", "Side margin", (0., 2000.))? * scale,
+            number(values, "my", "Top / bottom margin", (0., 2000.))? * scale,
+        )
+    } else {
+        let preset = number(values, "preset", "Margin", (0., 2000.))?;
+        (preset, preset)
+    };
+    Ok(HeaderFooter {
+        zones: ZONE_KEYS.map(|key| get(values, key).to_owned()),
+        facing: get(values, "facing") == "yes",
+        margin,
+        start: get(values, "start")
+            .parse()
+            .map_err(|_| "Start at a whole number".to_owned())?,
+        skip_first: get(values, "skip") == "yes",
+        pages: get(values, "pages").to_owned(),
+        font: font(values),
+        size: number(values, "size", "Font size", (4., 200.))?,
+        color: color(values)?,
+        filename: context.filename.clone(),
+        date: context.date.clone(),
+    })
+}
+
+pub(super) fn rewrite(kind: Kind, values: &Values, context: &Context) -> Result<Rewrite, String> {
     match kind {
         Kind::Watermark => watermark(values).map(Rewrite::Watermark),
+        Kind::Numbers => numbers(values, context).map(Rewrite::HeaderFooter),
         // Read from the rows by the panel.
         Kind::Labels => Err("Page labels come from their rows".into()),
     }

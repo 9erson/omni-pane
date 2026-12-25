@@ -196,6 +196,7 @@ pub(super) enum Command {
     RepairPdf,
     /// #645: merge a CSV / spreadsheet selection into one workbook.
     MergeSheets,
+    BatesNumberPdfs,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
     /// A thumbnail per file of the tab or selection (#643).
@@ -1708,6 +1709,10 @@ impl Workspace {
                 self.open_still_sheet(operation, explicit, w, cx);
             }
             Command::MergeAudio => self.open_merge_sheet(explicit, w, cx),
+            Command::BatesNumberPdfs => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.number_pdfs(paths, w, cx);
+            }
             Command::MergeSheets => {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.merge_sheets(paths, w, cx);
@@ -3882,7 +3887,8 @@ impl CommandGate<'_> {
                 Command::BatchConvert
                 | Command::BatchOptimize
                 | Command::CompressSelectedPdfs
-                | Command::MergeSheets => self
+                | Command::MergeSheets
+                | Command::BatesNumberPdfs => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

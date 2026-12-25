@@ -23,7 +23,10 @@ pub(super) fn text_of(h: &mut Harness, path: PathBuf, page: u16) -> String {
             .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
                 let page = doc.pages().get(page).expect("page");
-                let _ = tx.send(page.text().expect("text").all());
+                // Not `all()`: it clips to a box at the origin.
+                let text = page.text().expect("text");
+                let chars = text.chars();
+                let _ = tx.send(chars.iter().filter_map(|c| c.unicode_char()).collect());
             })))
             .ok()
             .expect("worker");
@@ -252,4 +255,57 @@ fn page_labels_reorder_apply_to_the_hud_undo_and_save(cx: &mut TestAppContext) {
     // Reopening the dialog starts from the document's ranges.
     open(&mut h, Kind::Labels);
     h.settle(move |view| rows(view) == Some(2));
+}
+
+#[gpui::test]
+fn headers_and_numbers_apply_in_one_pass(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "numbers", &rotated_pages(&[0, 90, 180])) else {
+        return;
+    };
+    open(&mut h, Kind::Numbers);
+    h.settle(|view| view.stamp_preview(0).is_some());
+    h.update(|view, window, cx| {
+        let form = &mut view.stamp_panel.as_mut().unwrap().form;
+        form.set("tl", "{filename}", window, cx);
+        form.set("bc", "Page {n} of {total}", window, cx);
+        form.set("skip", "yes", window, cx);
+        view.apply_stamp(window, cx);
+    });
+    h.settle(|view| idle(view) && view.stamp_panel.is_none());
+    h.update(|view, _, cx| view.save_edits(cx).detach());
+    h.settle(|view| idle(view) && !view.is_dirty());
+    let path = h.path.clone();
+    assert!(!text_of(&mut h, path.clone(), 0).contains("Page"));
+    let second = text_of(&mut h, path.clone(), 1);
+    let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+    assert!(
+        second.contains("Page 1 of 2") && second.contains(&stem),
+        "{second:?}"
+    );
+    let third = text_of(&mut h, path, 2);
+    assert!(third.contains("Page 2 of 2"), "{third:?}");
+}
+
+#[gpui::test]
+fn bates_runs_on_through_the_selected_files(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "bates", &rotated_pages(&[0, 0])) else {
+        return;
+    };
+    let first = h.path.clone();
+    let second = first.with_file_name("second.pdf");
+    std::fs::write(&second, rotated_pages(&[0])).unwrap();
+    let files = vec![first.clone(), second.clone()];
+    h.update(|view, _, cx| view.number_batch(files, cx));
+    h.settle(|view| view.stamp_panel.is_some());
+    h.update(|view, window, cx| view.export_stamp(window, cx));
+    let numbered = second.with_file_name("second-bates.pdf");
+    let wanted = numbered.clone();
+    h.settle(move |view| view.stamp_panel.is_none() && wanted.exists());
+    let text = text_of(&mut h, numbered, 0);
+    assert!(text.contains("EXHIBIT-000003"), "{text:?}");
+    let own = first.with_file_name(format!(
+        "{}-bates.pdf",
+        first.file_stem().unwrap().to_string_lossy()
+    ));
+    assert!(text_of(&mut h, own, 1).contains("EXHIBIT-000002"));
 }

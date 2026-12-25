@@ -61,6 +61,11 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] FB2 parses and opens in the reader; MOBI/AZW3/PDB/LRF routes are unavailable without Calibre (route test). No Calibre conversion has been run: it is not installed here.
 - [ ] Manual macOS check of comic paging smoothness, the sheet's cover chooser and the new menu rows.
 
+## PDF stamping (#577) — automated evidence recorded 2026-12-25
+
+- [x] Watermarks, page labels, headers/footers and Bates numbering: `omni-core` `pdf_stamp` tests and PDFium-backed `pdf::stamp` window tests cover preview, Apply/Undo/save, Export Copy, rotated and cropped pages, Unicode extraction and batch continuation.
+- [ ] Hands-on macOS check of the stamp panels, context menu, Inspector rows and Explorer Bates item.
+
 ## Known limits
 
 The editor accepts regular UTF-8 files up to 16 MiB. Larger files use read-only 64 KiB pages loaded on demand. Split views share bounded undo and redo history. File search is bounded. File-backed editors check for changes about once per second. Downloads require a new destination and report status without a percentage indicator.

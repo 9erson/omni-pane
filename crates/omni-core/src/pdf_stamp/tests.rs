@@ -262,3 +262,71 @@ fn page_labels_refuse_shared_or_missing_start_pages() {
     };
     assert!(validate(&[zero], 3).is_err());
 }
+
+fn numbers(bottom_left: &str) -> HeaderFooter {
+    let mut zones: [String; 6] = Default::default();
+    zones[3] = bottom_left.into();
+    HeaderFooter {
+        zones,
+        facing: false,
+        margin: (36., 36.),
+        start: 1,
+        skip_first: false,
+        pages: String::new(),
+        font: FontChoice::default(),
+        size: 12.,
+        color: [0, 0, 0],
+        filename: "brief".into(),
+        date: "2026-12-25".into(),
+    }
+}
+
+#[test]
+fn templates_fill_every_token_and_leave_other_braces() {
+    assert_eq!(
+        expand(
+            "{filename} {date} p{n} of {total} {roman}/{ROMAN} EX-{n:06} {x} {",
+            14,
+            20,
+            "brief",
+            "2026-12-25"
+        ),
+        "brief 2026-12-25 p14 of 20 xiv/XIV EX-000014 {x} {"
+    );
+}
+
+/// The x of the first glyph on a stamped page.
+fn first_x(out: &[u8], page: usize) -> f64 {
+    let stamp = streams(out, page).pop().unwrap();
+    let line = stamp.lines().find(|l| l.contains("Tm <")).unwrap();
+    line.split_whitespace().nth(4).unwrap().parse().unwrap()
+}
+
+#[test]
+fn facing_pages_mirror_and_a_skipped_cover_stays_bare() {
+    let input = sample(&[(0, None), (0, None), (0, None)]);
+    let spec = HeaderFooter {
+        facing: true,
+        skip_first: true,
+        ..numbers("{n}")
+    };
+    let out = apply(&input, &Rewrite::HeaderFooter(spec)).unwrap();
+    assert_eq!(streams(&out, 0).len(), 1);
+    // Page 2 is even, so bottom left moves to the right edge.
+    assert!(first_x(&out, 1) > 500.);
+    assert_eq!(first_x(&out, 2), 36.);
+}
+
+#[test]
+fn bates_numbers_run_on_across_files_without_collisions() {
+    let spec = HeaderFooter {
+        start: 100,
+        skip_first: true,
+        ..numbers("{n:06}")
+    };
+    assert_eq!(
+        bates_starts(&spec, &[Ok(3), Err("unreadable".into()), Ok(1), Ok(4)]),
+        [Ok(100), Err("unreadable".into()), Ok(102), Ok(102)]
+    );
+    assert!(apply(&sample(&[(0, None)]), &Rewrite::HeaderFooter(numbers(" "))).is_err());
+}
