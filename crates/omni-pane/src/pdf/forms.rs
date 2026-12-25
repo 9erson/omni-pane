@@ -8,6 +8,7 @@
 //! survives page moves. The pure model, tab order, validation and AutoFill
 //! classification live in `omni_core::pdf_forms`.
 
+use super::form_state::Editing;
 use super::*;
 use crate::text_input::SetText as _;
 use gpui::Role;
@@ -263,25 +264,9 @@ impl PdfView {
         None
     }
 
-    /// Drop the document's fields and whatever was open over them. An
-    /// extraction still on its way is out of date.
-    pub(super) fn reset_forms(&mut self) {
-        self.form_extraction += 1;
-        self.form_fields.clear();
-        self.form_focus = Default::default();
-        self.form_editing = None;
-        self.form_overlay_editing = None;
-        self.form_choice = None;
-        self.form_draft = false;
-        self.form_last_overlay = None;
-        self.autofill_consent = false;
-        self.autofill_consent_asked = false;
-        self.autofill_suggestions.clear();
-    }
-
     /// Whether an inline editor (widget or flat-form overlay) is open.
     pub(super) fn form_editor_open(&self) -> bool {
-        self.form_editing.is_some() || self.form_overlay_editing.is_some()
+        self.forms.editing().is_some()
     }
 
     /// Whether form input has not yet reached the document.
@@ -293,13 +278,15 @@ impl PdfView {
 
     /// The stored text of whatever the open editor is editing.
     fn form_editor_original(&self) -> Option<String> {
-        if let Some(index) = self.form_editing {
-            let field = self.form_fields.get(index)?;
-            return Some(field.value.clone().unwrap_or_default());
+        match self.forms.editing()? {
+            Editing::Field(index) => {
+                Some(self.forms.field(index)?.value.clone().unwrap_or_default())
+            }
+            Editing::Overlay(page, index) => {
+                let entry = self.session.pages().get(page as usize)?;
+                Some(entry.form_overlays.get(index)?.text.clone())
+            }
         }
-        let (page, index) = self.form_overlay_editing?;
-        let entry = self.session.pages().get(page as usize)?;
-        Some(entry.form_overlays.get(index)?.text.clone())
     }
 
     /// Typed-but-uncommitted text is unsaved content: it dirties the tab
@@ -307,21 +294,19 @@ impl PdfView {
     pub(super) fn form_draft_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self
             .form_editor_original()
-            .is_some_and(|original| self.form_input.read(cx).value().as_ref() != original);
+            .is_some_and(|original| self.forms.input().read(cx).value().as_ref() != original);
         if draft
             && !self.is_dirty()
             && let Some(run) = self.shell.workspace_run.clone()
         {
             run(Command::PromoteTab(self.tab_id), window, cx);
         }
-        self.form_draft = draft;
+        self.forms.set_draft(draft);
         cx.notify();
     }
 
     fn close_form_editor(&mut self, cx: &mut Context<Self>) {
-        self.form_editing = None;
-        self.form_overlay_editing = None;
-        self.form_draft = false;
+        self.forms.close_editor();
         cx.notify();
     }
 
@@ -336,45 +321,27 @@ impl PdfView {
         if !self.commit_shape_text(window, cx) {
             return false;
         }
-        if !self.form_editor_open() {
+        let Some(editing) = self.forms.editing() else {
             return true;
-        }
-        let text = self.form_input.read(cx).value().to_string();
+        };
+        let text = self.forms.input().read(cx).value().to_string();
         if let Err(reason) = omni_core::pdf_form_write::require_encodable(&text) {
             self.edit_status = Some(reason);
             cx.notify();
             return false;
         }
-        let widget = self.form_editing;
-        let overlay = self.form_overlay_editing;
         self.close_form_editor(cx);
-        if let Some(index) = widget {
-            self.set_form_value(index, FormFieldValue::Text(text), window, cx);
-        } else if let Some((page, index)) = overlay {
-            self.queue_form_op(
-                PdfEditOp::SetFormOverlayText {
-                    page: page as usize,
-                    index,
-                    text,
-                },
-                window,
-                cx,
-            );
+        match editing {
+            Editing::Field(index) => {
+                self.set_form_value(index, FormFieldValue::Text(text), window, cx);
+            }
+            Editing::Overlay(page, index) => {
+                let page = page as usize;
+                let op = PdfEditOp::SetFormOverlayText { page, index, text };
+                self.queue_form_op(op, window, cx);
+            }
         }
         true
-    }
-
-    /// The form field under a normalized page point, topmost-first.
-    pub(super) fn form_field_at(&self, page: u32, x: f32, y: f32) -> Option<usize> {
-        self.form_fields.iter().rposition(|field| {
-            let (fx, fy, fw, fh) = field.rect;
-            let pad = 0.002;
-            field.page == page
-                && x >= fx - pad
-                && x <= fx + fw + pad
-                && y >= fy - pad
-                && y <= fy + fh + pad
-        })
     }
 
     /// The flat-form overlay under a normalized page point.
@@ -405,7 +372,7 @@ impl PdfView {
         }
         if let Some((page, x, y)) = self.pdf_page_point(position, false) {
             let page = page as u32;
-            if let Some(index) = self.form_field_at(page, x, y) {
+            if let Some(index) = self.forms.field_at(page, x, y) {
                 self.begin_form_interaction(index, window, cx);
                 // The press must not take focus back from the editor.
                 window.prevent_default();
@@ -418,9 +385,7 @@ impl PdfView {
             }
         }
         if self.commit_form_editor(window, cx) {
-            self.form_choice = None;
-            self.form_last_overlay = None;
-            self.form_focus.clear();
+            self.forms.leave();
         }
         false
     }
@@ -438,10 +403,12 @@ impl PdfView {
             cx.notify();
             return;
         }
-        if self.form_editing == Some(index) || !self.commit_form_editor(window, cx) {
+        if self.forms.editing() == Some(Editing::Field(index))
+            || !self.commit_form_editor(window, cx)
+        {
             return;
         }
-        let Some(field) = self.form_fields.get(index) else {
+        let Some(field) = self.forms.field(index) else {
             return;
         };
         if !field.editable() {
@@ -450,8 +417,8 @@ impl PdfView {
             return;
         }
         let (kind, checked) = (field.kind, field.is_checked);
-        self.form_focus.focus(index);
-        self.form_choice = None;
+        self.forms.focus(index);
+        self.forms.close_choice();
         if kind == FormFieldKind::Text {
             self.begin_form_edit(index, window, cx);
             return;
@@ -465,7 +432,7 @@ impl PdfView {
             FormFieldKind::RadioButton => {
                 self.set_form_value(index, FormFieldValue::Checked(true), window, cx);
             }
-            _ => self.form_choice = Some(index),
+            _ => self.forms.open_choice(index),
         }
         cx.notify();
     }
@@ -477,15 +444,15 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.form_fields.get(index) else {
+        let Some(field) = self.forms.field(index) else {
             return;
         };
         let value = field.value.clone().unwrap_or_default();
         if self.autofill_pending_consent(field, cx) {
             self.ask_autofill_consent(window, cx);
         }
-        self.form_editing = Some(index);
-        self.form_input.update(cx, |input, cx| {
+        self.forms.open_editor(Editing::Field(index));
+        self.forms.input().clone().update(cx, |input, cx| {
             input.set_text(&value, window, cx);
             input.focus(window, cx);
         });
@@ -506,7 +473,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(field) = self.form_fields.get(index) else {
+        let Some(field) = self.forms.field(index) else {
             return;
         };
         if !value.is_valid_for(field) {
@@ -526,23 +493,8 @@ impl PdfView {
         if unchanged {
             return;
         }
-        let (page, key, name) = (field.page as usize, field.key.clone(), field.name.clone());
-        match &value {
-            FormFieldValue::Text(text) => {
-                self.form_fields[index].value = Some(text.clone()).filter(|t| !t.is_empty());
-            }
-            FormFieldValue::Selection(label) => self.form_fields[index].value = label.clone(),
-            FormFieldValue::Checked(checked) => {
-                if self.form_fields[index].kind == FormFieldKind::RadioButton {
-                    for other in self.form_fields.iter_mut().filter(|f| f.name == name) {
-                        other.is_checked = false;
-                    }
-                }
-                self.form_fields[index].is_checked = *checked;
-            }
-        }
-        // An extraction already in flight predates this write.
-        self.form_extraction += 1;
+        let (page, key) = (field.page as usize, field.key.clone());
+        self.forms.show_value(index, &value);
         self.queue_form_op(PdfEditOp::SetFormField { page, key, value }, window, cx);
     }
 
@@ -613,19 +565,22 @@ impl PdfView {
     /// Tab / Shift-Tab: commit the open editor, then move focus along the
     /// document's fields (or the flat-form overlays).
     pub(super) fn form_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let overlay = self.form_overlay_editing;
+        let overlay = match self.forms.editing() {
+            Some(Editing::Overlay(page, index)) => Some((page, index)),
+            _ => None,
+        };
         if !self.commit_form_editor(window, cx) {
             return;
         }
-        self.form_choice = None;
-        if overlay.is_some() || self.form_focus.order.is_empty() {
+        self.forms.close_choice();
+        if overlay.is_some() || !self.forms.has_tab_order() {
             self.overlay_tab(overlay, step, window, cx);
             return;
         }
-        let Some(index) = self.form_focus.step(step) else {
+        let Some(index) = self.forms.step_focus(step) else {
             return;
         };
-        let Some(field) = self.form_fields.get(index) else {
+        let Some(field) = self.forms.field(index) else {
             return;
         };
         let (page, kind) = (field.page, field.kind);
@@ -679,7 +634,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self.form_focus.cursor
+        if let Some(index) = self.forms.focused()
             && !self.form_editor_open()
         {
             self.begin_form_interaction(index, window, cx);
@@ -693,7 +648,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.form_focus.current(&self.form_fields) else {
+        let Some(field) = self.forms.focused_field() else {
             return;
         };
         if !matches!(field.kind, FormFieldKind::ComboBox | FormFieldKind::ListBox)
@@ -708,7 +663,7 @@ impl PdfView {
             .and_then(|value| field.options.iter().position(|o| o == value));
         let next = at.map_or(0, |at| (at as isize + step).clamp(0, last));
         let label = field.options[next as usize].clone();
-        if let Some(index) = self.form_focus.cursor {
+        if let Some(index) = self.forms.focused() {
             self.set_form_value(index, FormFieldValue::Selection(Some(label)), window, cx);
         }
     }
@@ -716,11 +671,11 @@ impl PdfView {
     /// Escape: close the editor or menu without writing; with neither
     /// open, leave form focus.
     pub(super) fn cancel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form_editor_open() || self.form_choice.is_some() {
+        if self.form_editor_open() || self.forms.choice().is_some() {
             self.close_form_editor(cx);
-            self.form_choice = None;
+            self.forms.close_choice();
         } else {
-            self.form_focus.clear();
+            self.forms.clear_focus();
         }
         window.focus(&self.shell.focus, cx);
         cx.notify();
@@ -739,7 +694,8 @@ impl PdfView {
             cx.notify();
             return;
         }
-        if self.form_overlay_editing == Some((page, index)) || !self.commit_form_editor(window, cx)
+        if self.forms.editing() == Some(Editing::Overlay(page, index))
+            || !self.commit_form_editor(window, cx)
         {
             return;
         }
@@ -752,11 +708,8 @@ impl PdfView {
             return;
         };
         let text = overlay.text.clone();
-        self.form_choice = None;
-        self.form_focus.clear();
-        self.form_overlay_editing = Some((page, index));
-        self.form_last_overlay = Some((page, index));
-        self.form_input.update(cx, |input, cx| {
+        self.forms.open_editor(Editing::Overlay(page, index));
+        self.forms.input().clone().update(cx, |input, cx| {
             input.set_text(&text, window, cx);
             input.focus(window, cx);
         });
@@ -765,11 +718,9 @@ impl PdfView {
 
     /// Delete the flat-form overlay being edited.
     pub(super) fn delete_form_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.form_overlay_editing.or(self.form_last_overlay);
-        let Some((page, index)) = target else {
+        let Some((page, index)) = self.forms.take_overlay() else {
             return;
         };
-        self.form_last_overlay = None;
         self.close_form_editor(cx);
         window.focus(&self.shell.focus, cx);
         self.queue_form_op(
@@ -786,7 +737,7 @@ impl PdfView {
     /// the overlays land in the session, one undoable op per page.
     pub(super) fn detect_form_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let refusal = self.form_fill_blocker().or_else(|| {
-            (!self.form_fields.is_empty())
+            (!self.forms.fields().is_empty())
                 .then(|| "This PDF already has fillable form fields".to_owned())
         });
         if let Some(reason) = refusal {
@@ -837,34 +788,18 @@ impl PdfView {
             return;
         };
         let reply = doc.form_fields(self.raster_current());
-        self.form_extraction += 1;
-        let request = self.form_extraction;
+        let read = self.forms.begin_read();
         cx.spawn_in(window, async move |weak, cx| {
             let Some(fields) = reply.await else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {
-                if this.form_extraction == request {
-                    this.adopt_form_fields(fields);
+                if this.forms.adopt(read, fields) {
                     cx.notify();
                 }
             });
         })
         .detach();
-    }
-
-    pub(super) fn adopt_form_fields(&mut self, fields: Vec<omni_core::pdf_forms::FormField>) {
-        let key =
-            |index: Option<usize>| index.and_then(|i| self.form_fields.get(i)).map(|f| &f.key);
-        let find = |key: Option<&String>| fields.iter().position(|f| Some(&f.key) == key);
-        let focused = find(key(self.form_focus.cursor));
-        let editing = find(key(self.form_editing));
-        let choice = find(key(self.form_choice));
-        self.form_focus = omni_core::pdf_forms::FormFieldFocus::beginning(&fields);
-        self.form_focus.cursor = focused;
-        self.form_editing = editing;
-        self.form_choice = choice;
-        self.form_fields = fields;
     }
 
     // --- Opt-in local Contacts AutoFill (#446) ---
@@ -875,9 +810,7 @@ impl PdfView {
         field: &omni_core::pdf_forms::FormField,
         cx: &App,
     ) -> bool {
-        self.autofill_setting_enabled(cx)
-            && !self.autofill_consent_asked
-            && omni_core::pdf_forms::classify_field_name(&field.name).is_some()
+        self.autofill_setting_enabled(cx) && self.forms.needs_consent(field)
     }
 
     /// The Settings toggle (default off).
@@ -888,7 +821,7 @@ impl PdfView {
 
     /// Ask before anything reads Contacts.
     fn ask_autofill_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.autofill_consent_asked = true;
+        self.forms.consent_asked();
         let answer = window.prompt(
             gpui::PromptLevel::Info,
             "Fill forms from your Contacts card?",
@@ -903,7 +836,7 @@ impl PdfView {
         cx.spawn(async move |weak, cx| {
             if let Ok(0) = answer.await {
                 let _ = weak.update(cx, |this, cx| {
-                    this.autofill_consent = true;
+                    this.forms.allow_autofill();
                     this.load_autofill_suggestions(cx);
                 });
             }
@@ -922,7 +855,7 @@ impl PdfView {
         cx.spawn(async move |weak, cx| {
             if let Ok(Ok(suggestions)) = rx.recv().await {
                 let _ = weak.update(cx, |this, cx| {
-                    this.autofill_suggestions = suggestions;
+                    this.forms.set_suggestions(suggestions);
                     cx.notify();
                 });
             }
@@ -933,16 +866,10 @@ impl PdfView {
     /// The AutoFill suggestions that apply to field `index`, after consent
     /// and only while the setting stays on.
     pub(super) fn autofill_candidates(&self, index: usize, cx: &App) -> Vec<String> {
-        if !self.autofill_consent || !self.autofill_setting_enabled(cx) {
+        if !self.autofill_setting_enabled(cx) {
             return Vec::new();
         }
-        let Some(field) = self.form_fields.get(index) else {
-            return Vec::new();
-        };
-        omni_core::pdf_forms::suggestions_for_field(field, &self.autofill_suggestions)
-            .into_iter()
-            .map(|s| s.value.clone())
-            .collect()
+        self.forms.suggestions_for(index)
     }
 
     /// Accept one suggestion into the open field and commit it.
@@ -952,10 +879,12 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form_editing.is_none() {
+        if self.forms.editing_field().is_none() {
             return;
         }
-        self.form_input
+        self.forms
+            .input()
+            .clone()
             .update(cx, |input, cx| input.set_text(&value, window, cx));
         if self.commit_form_editor(window, cx) {
             window.focus(&self.shell.focus, cx);
@@ -964,25 +893,6 @@ impl PdfView {
 }
 
 impl PdfView {
-    /// What a field is called: its name in the document, with its place in
-    /// the group where several share one.
-    fn form_field_name(&self, index: usize) -> String {
-        let field = &self.form_fields[index];
-        let name = if field.name.is_empty() {
-            field.kind.label()
-        } else {
-            &field.name
-        };
-        let group: Vec<_> = (self.form_fields.iter().enumerate())
-            .filter(|(_, other)| other.name == field.name)
-            .map(|(at, _)| at)
-            .collect();
-        match group.iter().position(|at| *at == index) {
-            Some(at) if group.len() > 1 => format!("{name}, {} of {}", at + 1, group.len()),
-            _ => name.to_owned(),
-        }
-    }
-
     /// The form layer for one page card: field outlines and the focus ring,
     /// overlay boxes, the open inline editor with its AutoFill chips, and
     /// the open choice menu. Values themselves come from the page raster.
@@ -995,7 +905,7 @@ impl PdfView {
     ) -> Option<AnyElement> {
         let overlays = self.overlay_list(page as usize);
         if self.crop.is_some()
-            || (overlays.is_empty() && !self.form_fields.iter().any(|f| f.page == page))
+            || (overlays.is_empty() && !self.forms.fields().iter().any(|f| f.page == page))
         {
             return None;
         }
@@ -1011,13 +921,13 @@ impl PdfView {
             (f64::from(x), f64::from(y), f64::from(w), f64::from(h))
         };
         let mut layer = div().absolute().inset_0();
-        for (index, field) in self.form_fields.iter().enumerate() {
+        for (index, field) in self.forms.fields().iter().enumerate() {
             if field.page != page {
                 continue;
             }
             let (x, y, w, h) = place(wide(field.rect));
-            let focused = self.form_focus.cursor == Some(index);
-            let editing = self.form_editor_open() || self.form_choice.is_some();
+            let focused = self.forms.focused() == Some(index);
+            let editing = self.form_editor_open() || self.forms.choice().is_some();
             let role = match field.kind {
                 FormFieldKind::Text => Role::TextInput,
                 FormFieldKind::CheckBox => Role::CheckBox,
@@ -1031,7 +941,7 @@ impl PdfView {
                 div()
                     .id(("form-field", index))
                     .role(role)
-                    .aria_label(self.form_field_name(index))
+                    .aria_label(self.forms.field_name(index))
                     .map(|el| match field.kind {
                         FormFieldKind::CheckBox | FormFieldKind::RadioButton => {
                             el.aria_toggled(field.is_checked.into())
@@ -1075,13 +985,13 @@ impl PdfView {
 
         // The one shared input mounts over whatever is being edited, only
         // in that page's card.
-        let editor_rect = match (self.form_editing, self.form_overlay_editing) {
-            (Some(index), _) => self
-                .form_fields
-                .get(index)
+        let editor_rect = match self.forms.editing() {
+            Some(Editing::Field(index)) => self
+                .forms
+                .field(index)
                 .filter(|field| field.page == page)
                 .map(|field| wide(field.rect)),
-            (None, Some((on, index))) if on == page => overlays.get(index).map(|o| o.rect),
+            Some(Editing::Overlay(on, index)) if on == page => overlays.get(index).map(|o| o.rect),
             _ => None,
         };
         if let Some(rect) = editor_rect {
@@ -1102,16 +1012,17 @@ impl PdfView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .key_context(crate::command_registry::KEY_CTX_PDF_FORM_EDIT)
                     .child(
-                        Input::new(&self.form_input)
-                            .aria_label(self.form_editing.map_or_else(
+                        Input::new(self.forms.input())
+                            .aria_label(self.forms.editing_field().map_or_else(
                                 || "Form field".into(),
-                                |index| self.form_field_name(index),
+                                |index| self.forms.field_name(index),
                             ))
                             .small(),
                     ),
             );
             let candidates = self
-                .form_editing
+                .forms
+                .editing_field()
                 .map(|index| self.autofill_candidates(index, cx))
                 .unwrap_or_default();
             if !candidates.is_empty() {
@@ -1151,8 +1062,8 @@ impl PdfView {
             }
         }
 
-        if let Some(index) = self.form_choice
-            && let Some(field) = self.form_fields.get(index)
+        if let Some(index) = self.forms.choice()
+            && let Some(field) = self.forms.field(index)
             && field.page == page
         {
             let (x, y, w, h) = place(wide(field.rect));
@@ -1194,7 +1105,7 @@ impl PdfView {
                         .hover(|el| el.bg(gpui::rgba(0x94a3b833)))
                         .child(SharedString::from(label))
                         .on_press(cx.listener(move |this, _, window, cx| {
-                            if let Some(index) = this.form_choice.take() {
+                            if let Some(index) = this.forms.close_choice() {
                                 let value = FormFieldValue::Selection(option.clone());
                                 this.set_form_value(index, value, window, cx);
                             }

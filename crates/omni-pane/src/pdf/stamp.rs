@@ -311,7 +311,7 @@ impl PdfView {
         if self.session.is_busy() || self.is_saving() {
             return self.fail_stamp("Page edit in progress".into(), cx);
         }
-        if self.form_busy() || self.form_draft || self.shape_text_draft {
+        if self.form_busy() || self.forms.has_draft() || self.shape_text_draft {
             return self.fail_stamp("Finish the pending form or text edit first".into(), cx);
         }
         let indices = self.stamp_rewrite(cx).and_then(|rewrite| {
@@ -346,7 +346,7 @@ impl PdfView {
         if let Some(paths) = self.stamp_panel.as_ref().and_then(|p| p.batch.clone()) {
             return self.number_files(paths, w, cx);
         }
-        if self.form_busy() || self.form_draft || self.shape_text_draft {
+        if self.form_busy() || self.forms.has_draft() || self.shape_text_draft {
             return self.fail_stamp("Finish the pending form or text edit first".into(), cx);
         }
         let rewrite = match self.stamp_rewrite(cx) {

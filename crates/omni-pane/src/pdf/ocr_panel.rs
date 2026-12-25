@@ -93,7 +93,7 @@ impl PdfView {
         if self.session.is_busy() || self.is_saving() || self.exporting.is_some() {
             return;
         }
-        if self.form_busy() || self.form_draft || self.shape_text_draft {
+        if self.form_busy() || self.forms.has_draft() || self.shape_text_draft {
             self.export_message = Some("Finish the pending form or text edit first".into());
             cx.notify();
             return;

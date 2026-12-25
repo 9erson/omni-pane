@@ -214,18 +214,16 @@ impl Harness {
 
     /// Writes finished and the widgets re-read from the written document.
     pub(super) fn settle_form(&mut self) {
-        let mark = self.read(|view| view.form_extraction);
         self.settle(|view| !view.session.is_busy() && !view.session.form_writes_pending());
         // Let the newest extraction answer before reading widget state.
         for _ in 0..10 {
             self.cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let _ = mark;
     }
 
     fn loaded(&mut self) {
-        self.settle(|view| view.form_fields.len() == 6);
+        self.settle(|view| view.forms.fields().len() == 6);
     }
 
     pub(super) fn keys(&mut self, keys: &str) {
@@ -263,12 +261,20 @@ impl Harness {
     }
 
     fn rect(&mut self, key: &str) -> (f32, f32, f32, f32) {
-        self.read(|view| view.form_fields.iter().find(|f| f.key == key).unwrap().rect)
+        self.read(|view| {
+            view.forms
+                .fields()
+                .iter()
+                .find(|f| f.key == key)
+                .unwrap()
+                .rect
+        })
     }
 
     fn text(&mut self, key: &str) -> Option<String> {
         self.read(|view| {
-            view.form_fields
+            view.forms
+                .fields()
                 .iter()
                 .find(|f| f.key == key)
                 .and_then(|f| f.value.clone())
@@ -277,24 +283,22 @@ impl Harness {
 
     fn checked(&mut self, key: &str) -> bool {
         self.read(|view| {
-            view.form_fields
+            view.forms
+                .fields()
                 .iter()
                 .any(|f| f.key == key && f.is_checked)
         })
     }
 
     fn focused(&mut self) -> Option<String> {
-        self.read(|view| {
-            view.form_focus
-                .current(&view.form_fields)
-                .map(|f| f.key.clone())
-        })
+        self.read(|view| view.forms.focused_field().map(|f| f.key.clone()))
     }
 
     fn editing(&mut self) -> Option<String> {
         self.read(|view| {
-            view.form_editing
-                .and_then(|i| view.form_fields.get(i))
+            view.forms
+                .editing_field()
+                .and_then(|i| view.forms.field(i))
                 .map(|f| f.key.clone())
         })
     }
@@ -503,12 +507,15 @@ fn autofill_asks_first_and_only_fills_on_a_pick(cx: &mut TestAppContext) {
     h.cx.simulate_prompt_answer("Allow");
     h.cx.run_until_parked();
     h.update(|view, _, _| {
-        view.autofill_suggestions = vec![omni_core::pdf_forms::AutofillSuggestion {
-            kind: omni_core::pdf_forms::AutofillKind::FullName,
-            value: "Ada Lovelace".into(),
-        }];
+        view.forms
+            .set_suggestions(vec![omni_core::pdf_forms::AutofillSuggestion {
+                kind: omni_core::pdf_forms::AutofillKind::FullName,
+                value: "Ada Lovelace".into(),
+            }]);
     });
-    let index = h.read(|view| view.form_editing).expect("still editing");
+    let index = h
+        .read(|view| view.forms.editing_field())
+        .expect("still editing");
     let view = h.view.clone();
     let offered =
         h.cx.update(|_, cx| view.read(cx).autofill_candidates(index, cx));

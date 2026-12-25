@@ -74,7 +74,7 @@ fn busy_document(cx: &mut TestAppContext, tag: &str) -> (View, FakeWorker) {
             view.begin_form_edit(0, w, cx);
             assert!(view.is_dirty() && view.can_undo() && view.form_busy());
             assert!(view.session.form_writes_pending());
-            assert_eq!((view.form_fields.len(), view.markup.len()), (1, 1));
+            assert_eq!((view.forms.fields().len(), view.markup.len()), (1, 1));
         })
         .unwrap();
     (window, worker)
@@ -85,8 +85,8 @@ fn assert_nothing_left(cx: &mut TestAppContext, window: View) {
         .update(cx, |view, _, _| {
             assert!(!view.is_dirty() && !view.can_undo() && !view.can_redo());
             assert!(!view.session.is_busy() && !view.form_busy());
-            assert!(view.form_fields.is_empty() && view.markup.is_empty());
-            assert!(view.form_focus.order.is_empty());
+            assert!(view.forms.fields().is_empty() && view.markup.is_empty());
+            assert!(!view.forms.has_tab_order());
             assert!(view.rail_selection.is_empty());
             assert!(view.selection_page.is_none() && view.search_matches.is_empty());
             assert!(!view.search_open && view.draw_tool.is_none());
@@ -130,7 +130,7 @@ fn a_reload_starts_clean_and_ignores_late_answers(cx: &mut TestAppContext) {
     window
         .update(cx, |view, _, _| {
             assert_eq!((view.page_sizes.len(), view.session.page_count()), (7, 7));
-            assert_eq!((view.form_fields.len(), view.markup.len()), (1, 1));
+            assert_eq!((view.forms.fields().len(), view.markup.len()), (1, 1));
         })
         .unwrap();
 }
