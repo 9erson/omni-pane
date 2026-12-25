@@ -2042,6 +2042,11 @@ impl Files {
             bates_available: omni_core::pdf_stamp::numberable(&ordered),
             combine_images_available: omni_core::images_to_pdf::combinable(&ordered),
             merge_pdfs_available: omni_core::pdf_merge::selection_applicable(&ordered),
+            pdf_pipeline_available: ordered.iter().all(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    && path.is_file()
+            }),
             compare_pdfs_available: omni_core::pdf_compare::selection_applicable(&ordered),
             metadata_edit_available: ordered
                 .iter()
@@ -2351,6 +2356,12 @@ impl Files {
             ),
             ExplorerMenuAction::MergePdfs => self.dispatch_explicit(
                 crate::commands::Command::MergeSelectedPdfs,
+                self.menu_targets(p),
+                w,
+                cx,
+            ),
+            ExplorerMenuAction::PdfPipeline => self.dispatch_explicit(
+                crate::commands::Command::RunPdfPipeline,
                 self.menu_targets(p),
                 w,
                 cx,

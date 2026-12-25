@@ -485,6 +485,8 @@ pub(crate) enum ProfileMode {
 pub(crate) enum PdfCommand {
     /// Pick a second PDF and open the Compare tab (#599).
     CompareWithPdf,
+    /// Open the step builder over this PDF (#605).
+    RunPipeline,
     ZoomIn,
     ZoomOut,
     ZoomBy(f64),

@@ -48,7 +48,8 @@ fn build_validate_save_and_run_a_two_step_chain(cx: &mut TestAppContext) {
     // An illegal order is reported and cannot run.
     h.with(cx, |ws, w, cx| {
         ws.chain_add(NewStep::MergePdf, cx);
-        ws.chain_add(NewStep::StripMetadata, cx);
+        // Only PDF steps may follow a merge.
+        ws.chain_add(NewStep::Resize, cx);
         ws.convert_sheet_run(w, cx);
         assert!(ws.has_overlay());
     });

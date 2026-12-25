@@ -23,6 +23,7 @@ use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use omni_core::tools::ToolCapabilities;
 
 pub(crate) mod chain;
+mod pdf_steps;
 mod presets;
 
 use crate::Workspace;
@@ -1460,6 +1461,10 @@ impl Workspace {
             Command::CombineImagesToPdf,
         )))
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
+        .chain(
+            omni_core::pdf_compress::selection_applicable(&paths)
+                .then_some(("Run Pipeline on Selected PDFs…", Command::RunPdfPipeline)),
+        )
         .chain(
             omni_core::pdf_compare::selection_applicable(&paths)
                 .then_some(("Compare Selected PDFs", Command::ComparePdfs)),

@@ -18,7 +18,7 @@ use omni_core::pipeline::{
 };
 use omni_core::presets::{self, ConvertPreset, PresetOperation};
 
-use super::{ConvertSheet, ConvertSource};
+use super::{ConvertSheet, ConvertSource, pdf_steps};
 use crate::Workspace;
 use crate::jobs::JobManager;
 use crate::presets_ui::{library, preset_key, presets_file, reload};
@@ -33,6 +33,8 @@ pub(crate) struct ChainState {
     pub(crate) plan: Result<PipelinePlan, String>,
     pub(crate) resize: Entity<InputState>,
     pub(crate) watermark: Entity<InputState>,
+    pub(crate) numbers: Entity<InputState>,
+    pub(crate) split: Entity<InputState>,
     /// Masked; its text never leaves the sheet except into the job.
     pub(crate) password: Entity<InputState>,
 }
@@ -53,8 +55,14 @@ impl ChainState {
         let password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("ZIP password (never saved)")
+                .placeholder("Password (never saved)")
         });
+        let numbers = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("{n} or DOC-{n:06}");
+            input.set_value("Page {n} of {total}", window, cx);
+            input
+        });
+        let split = cx.new(|cx| InputState::new(window, cx).placeholder("Per page, N or 1-3"));
         cx.subscribe(&password, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -67,6 +75,8 @@ impl ChainState {
             plan: Err(String::new()),
             resize,
             watermark,
+            numbers,
+            split,
             password,
         };
         chain.revalidate(cx);
@@ -88,7 +98,7 @@ impl ChainState {
     }
 
     pub(crate) fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        [&self.resize, &self.watermark]
+        [&self.resize, &self.watermark, &self.numbers, &self.split]
             .iter()
             .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
@@ -103,6 +113,11 @@ pub(crate) enum NewStep {
     StripMetadata,
     MergePdf,
     Zip { encrypt: bool },
+    PageNumbers,
+    Flatten,
+    Compress,
+    Protect { read_only: bool },
+    Split,
 }
 
 impl ConvertSheet {
@@ -207,6 +222,15 @@ impl Workspace {
             NewStep::StripMetadata => Some(PipelineStep::StripMetadata),
             NewStep::MergePdf => Some(PipelineStep::MergePdf),
             NewStep::Zip { encrypt } => Some(PipelineStep::Zip { encrypt }),
+            NewStep::PageNumbers
+            | NewStep::Flatten
+            | NewStep::Compress
+            | NewStep::Protect { .. }
+            | NewStep::Split => pdf_steps::step(
+                new,
+                &chain.numbers.read(cx).value(),
+                &chain.split.read(cx).value(),
+            ),
         };
         let Some(step) = step else {
             self.report_toast("Choose a target format first", cx);
@@ -224,6 +248,16 @@ impl Workspace {
             },
             cx,
         );
+    }
+
+    /// Put a saved pipeline in the builder, to run or edit.
+    pub(crate) fn chain_load(&mut self, id: &str, cx: &mut Context<Self>) {
+        let recipe = library(cx).and_then(|l| l.recipes.iter().find(|r| r.id == id).cloned());
+        if let (Some(recipe), Some(chain)) = (recipe, self.chain_mut()) {
+            chain.recipe = recipe;
+            chain.revalidate(cx);
+            cx.notify();
+        }
     }
 
     /// Swap step `index` with the one above it.
@@ -271,7 +305,8 @@ impl Workspace {
     ) {
         // A recipe can run without any sheet having opened.
         crate::svg_raster::register_converters();
-        match plan.into_job(crate::engines::current_registry(cx), password) {
+        let flatten = plan.needs_flattener().then(crate::pdf::pipeline_flattener);
+        match plan.into_job_with(crate::engines::current_registry(cx), password, flatten) {
             Ok(job) => {
                 if self.convert_sheet_mut().is_some() {
                     self.submit_convert_job(job, window, cx);
@@ -289,6 +324,13 @@ impl Workspace {
         let Some(chain) = self.chain_mut() else {
             return;
         };
+        // Saving a loaded pipeline under its own name edits it; any other name
+        // makes a new one.
+        let edited = library(cx).is_some_and(|library| {
+            library.recipes.iter().any(|saved| {
+                !saved.builtin && saved.id == chain.recipe.id && saved.name == name.trim()
+            })
+        });
         let result = match &chain.plan {
             Err(error) => Err(anyhow::anyhow!("{error}")),
             Ok(_) => {
@@ -300,9 +342,14 @@ impl Workspace {
                         name: None,
                         ..chain.recipe.naming.clone()
                     },
+                    id: if edited {
+                        chain.recipe.id.clone()
+                    } else {
+                        String::new()
+                    },
                     ..chain.recipe.clone()
                 };
-                presets::add_recipe(&presets_file(), recipe)
+                presets::save_recipe(&presets_file(), recipe)
             }
         };
         match result {
@@ -326,6 +373,9 @@ impl Workspace {
             return Ok(multi);
         }
         let current = self.state.current();
+        if self.dirty(current, cx) {
+            return Err("Save the file before running a pipeline");
+        }
         match self.state.tab(current).map(|tab| &tab.resource) {
             Some(omni_core::Resource::Media { path, .. }) => return Ok(vec![path.clone()]),
             Some(omni_core::Resource::Editor(doc)) => {
@@ -398,6 +448,36 @@ impl Workspace {
         }
     }
 
+    /// `Run PDF Pipeline…`: the builder over the selected PDFs.
+    pub(crate) fn open_pdf_pipeline(
+        &mut self,
+        explicit: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = match explicit.map_or_else(|| self.pipeline_paths(cx), Ok) {
+            Ok(paths) => paths,
+            Err(problem) => {
+                self.report_toast(problem, cx);
+                return;
+            }
+        };
+        let pdf = |p: &PathBuf| {
+            convert::FormatId::from_path(p) == Some(convert::FormatId::Pdf) && p.is_file()
+        };
+        if paths.is_empty() || !paths.iter().all(pdf) {
+            self.report_toast("Select PDF files to run a pipeline on", cx);
+            return;
+        }
+        self.convert_sheet_cancel(window, cx);
+        let sources = paths.iter().map(|p| BatchSource::probe(p)).collect();
+        let recipe = PipelineRecipe {
+            name: "Pipeline".into(),
+            ..PipelineRecipe::default()
+        };
+        self.open_chain_sheet(sources, recipe, window, cx);
+    }
+
     fn open_chain_sheet(
         &mut self,
         sources: Vec<BatchSource>,
@@ -446,7 +526,7 @@ pub(super) fn notes(chain: &ChainState) -> Vec<FidelityNote> {
         .unwrap_or_default()
 }
 
-fn add_button(
+pub(super) fn add_button(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
     new: NewStep,
@@ -637,6 +717,9 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
                 .children(rows),
         )
         .child(adds)
+        .when(pdf_steps::applies(chain), |el| {
+            el.child(pdf_steps::render(chain, cx))
+        })
         .children(status)
         .when(password, |el| {
             el.child(Input::new(&chain.password).xsmall().tab_index(620))

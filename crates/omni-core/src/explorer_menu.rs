@@ -76,6 +76,7 @@ pub enum ExplorerMenuAction {
     BatesNumber,
     MergePdfs,
     ComparePdfs,
+    PdfPipeline,
     Watermark,
     /// #643: only present when an image, PDF or video is selected.
     GenerateThumbnail,
@@ -136,6 +137,7 @@ pub struct ExplorerMenuFlags {
     pub combine_images_available: bool,
     pub merge_pdfs_available: bool,
     pub compare_pdfs_available: bool,
+    pub pdf_pipeline_available: bool,
     pub merge_audio_available: bool,
     pub audio_tags_available: bool,
     pub metadata_edit_available: bool,
@@ -160,6 +162,7 @@ impl Default for ExplorerMenuFlags {
             combine_images_available: false,
             merge_pdfs_available: false,
             compare_pdfs_available: false,
+            pdf_pipeline_available: false,
             merge_audio_available: false,
             audio_tags_available: false,
             metadata_edit_available: false,
@@ -230,6 +233,7 @@ const fn label(action: ExplorerMenuAction) -> &'static str {
         ExplorerMenuAction::BatesNumber => "Bates Number Selected PDFs…",
         ExplorerMenuAction::MergePdfs => "Merge Selected PDFs…",
         ExplorerMenuAction::ComparePdfs => "Compare Selected PDFs",
+        ExplorerMenuAction::PdfPipeline => "Run PDF Pipeline…",
         ExplorerMenuAction::Watermark => "Watermark Image…",
         ExplorerMenuAction::GenerateThumbnail => "Generate Thumbnail…",
         ExplorerMenuAction::CreateContactSheet => "Create Contact Sheet…",
@@ -511,6 +515,9 @@ pub fn build_explorer_menu(
     // #624: conversions of the selection, hidden when nothing applies.
     if flags.batch_convert_available {
         item(&mut entries, ExplorerMenuAction::BatchConvert, true, None);
+    }
+    if flags.pdf_pipeline_available {
+        item(&mut entries, ExplorerMenuAction::PdfPipeline, true, None);
     }
     if flags.compare_pdfs_available {
         item(&mut entries, ExplorerMenuAction::ComparePdfs, true, None);

@@ -550,6 +550,30 @@ pub fn add_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
     })
 }
 
+/// Replace the user recipe with `recipe`'s id, or add it as a new one.
+pub fn save_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
+    let exists = PresetFile::read(path)?
+        .pipelines
+        .iter()
+        .any(|saved| saved.id == recipe.id);
+    if !exists {
+        return add_recipe(path, recipe);
+    }
+    edit(path, |file| {
+        recipe.name = checked_name(&recipe.name)?;
+        ensure!(!recipe.steps.is_empty(), "Add at least one step");
+        if file.recipe_name_taken(&recipe.name, &recipe.id) {
+            bail!("A recipe named “{}” already exists", recipe.name);
+        }
+        recipe.builtin = false;
+        let id = recipe.id.clone();
+        if let Some(saved) = file.pipelines.iter_mut().find(|saved| saved.id == id) {
+            *saved = recipe;
+        }
+        Ok(id)
+    })
+}
+
 /// Copy a user or built-in preset into an editable one, returning its id.
 pub fn duplicate(path: &Path, id: &str) -> Result<String> {
     edit(path, |file| {

@@ -7,6 +7,10 @@
 
 mod pdf;
 mod run;
+mod transforms;
+
+use transforms::PdfAction;
+pub use transforms::PdfFlattener;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +37,34 @@ pub enum Corner {
     BottomRight,
 }
 
+/// Where page numbers are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NumberAt {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomCenter,
+    BottomRight,
+}
+
+impl NumberAt {
+    /// Its index in [`crate::pdf_stamp::ZONES`] order.
+    fn zone(self) -> usize {
+        self as usize
+    }
+}
+
+fn first_number() -> u32 {
+    1
+}
+
+fn allowed() -> bool {
+    true
+}
+
 /// The name a target is saved under: its extension, or its label when the
 /// extension belongs to another format (ALAC shares `.m4a`).
 pub fn target_key(format: FormatId) -> String {
@@ -55,7 +87,7 @@ pub fn target_named(key: &str) -> Option<FormatId> {
 }
 
 /// One stage of a chain. [`Self::MergePdf`] and [`Self::Zip`] are fan-in
-/// stages and may only come last.
+/// stages: ZIP comes last, and only PDF steps may follow a merge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PipelineStep {
@@ -79,6 +111,43 @@ pub enum PipelineStep {
         corner: Corner,
     },
     StripMetadata,
+    /// Stamp a header or footer on every PDF page. `{n}`, `{n:06}`, `{total}`
+    /// and `{filename}` are filled in.
+    PageNumbers {
+        text: String,
+        #[serde(default)]
+        at: NumberAt,
+        #[serde(default = "first_number")]
+        start: u32,
+        /// One Bates sequence running through every file of the batch.
+        #[serde(default)]
+        bates: bool,
+    },
+    /// Bake annotations and form fields into the page.
+    Flatten {
+        #[serde(default)]
+        print: bool,
+    },
+    /// Encrypt with a password asked for at run time and never stored.
+    Protect {
+        #[serde(default = "allowed")]
+        printing: bool,
+        #[serde(default = "allowed")]
+        copying: bool,
+        #[serde(default = "allowed")]
+        annotating: bool,
+        #[serde(default = "allowed")]
+        assembly: bool,
+        #[serde(default = "allowed")]
+        forms: bool,
+    },
+    /// One PDF per range, every `every` pages, or per page.
+    Split {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        ranges: String,
+        #[serde(default)]
+        every: usize,
+    },
     MergePdf,
     Zip {
         /// Ask for a password when the pipeline runs. It is never stored.
@@ -102,6 +171,11 @@ impl PipelineStep {
             Self::Resize { width, height } => format!("Resize to {width}×{height}"),
             Self::Watermark { .. } => "Watermark".into(),
             Self::StripMetadata => "Strip Metadata".into(),
+            Self::PageNumbers { bates: false, .. } => "Page Numbers".into(),
+            Self::PageNumbers { bates: true, .. } => "Bates Numbering".into(),
+            Self::Flatten { .. } => "Flatten".into(),
+            Self::Protect { .. } => "Protect".into(),
+            Self::Split { .. } => "Split".into(),
             Self::MergePdf => "Merge into PDF".into(),
             Self::Zip { encrypt: false } => "Create ZIP".into(),
             Self::Zip { encrypt: true } => "Create Encrypted ZIP".into(),
@@ -179,8 +253,15 @@ fn first_step_takes(step: &PipelineStep, info: &SourceInfo) -> bool {
         PipelineStep::Convert { target, .. } => target_named(target)
             .is_some_and(|target| target != info.format && routed(OperationKind::Convert, target)),
         PipelineStep::Optimize { .. } => routed(OperationKind::Optimize, info.format),
-        PipelineStep::Resize { .. } | PipelineStep::Watermark { .. } => writable_image(info.format),
-        PipelineStep::StripMetadata => strippable(info.format),
+        PipelineStep::Resize { .. } => writable_image(info.format),
+        PipelineStep::Watermark { .. } => {
+            info.format == FormatId::Pdf || writable_image(info.format)
+        }
+        PipelineStep::StripMetadata => info.format == FormatId::Pdf || strippable(info.format),
+        PipelineStep::PageNumbers { .. }
+        | PipelineStep::Flatten { .. }
+        | PipelineStep::Protect { .. }
+        | PipelineStep::Split { .. } => info.format == FormatId::Pdf,
         PipelineStep::MergePdf => mergeable(info.format),
         PipelineStep::Zip { .. } => true,
     }
@@ -233,6 +314,7 @@ enum Action {
         format: FormatId,
     },
     Strip,
+    Pdf(PdfAction),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -256,6 +338,8 @@ pub struct PipelinePlan {
     name: String,
     items: Vec<PlannedItem>,
     fan_in: Option<FanIn>,
+    /// PDF steps run on the merged document.
+    after: Vec<PlannedStep>,
     naming: OutputNaming,
     /// Distinct disclosures across every step.
     pub notes: Vec<FidelityNote>,
@@ -309,6 +393,22 @@ impl PipelinePlan {
 
     pub fn needs_password(&self) -> bool {
         matches!(self.fan_in, Some(FanIn::Zip { encrypt: true }))
+            || self
+                .all_steps()
+                .any(|step| matches!(step.action, Action::Pdf(PdfAction::Protect(_))))
+    }
+
+    /// Whether a step needs the app's PDFium to run.
+    pub fn needs_flattener(&self) -> bool {
+        self.all_steps()
+            .any(|step| matches!(step.action, Action::Pdf(PdfAction::Flatten(_))))
+    }
+
+    fn all_steps(&self) -> impl Iterator<Item = &PlannedStep> {
+        self.items
+            .iter()
+            .flat_map(|item| item.steps.iter().flatten())
+            .chain(&self.after)
     }
 
     pub fn fan_in(&self) -> Option<FanIn> {
@@ -368,6 +468,18 @@ enum Refusal {
     Engine(String),
 }
 
+impl Refusal {
+    /// As the error of the step at `index`, which no file choice can fix.
+    fn at(self, index: usize) -> PipelineError {
+        let missing_engine = matches!(self, Self::Engine(_));
+        let (Self::Format(reason) | Self::Chain(reason) | Self::Engine(reason)) = self;
+        PipelineError {
+            message: format!("Step {}: {reason}", index + 1),
+            missing_engine,
+        }
+    }
+}
+
 /// Why a whole pipeline cannot run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineError {
@@ -402,18 +514,10 @@ pub fn check_pipeline(
     if recipe.steps.is_empty() {
         return Err(String::from("Add at least one step").into());
     }
+    check_order(&recipe.steps)?;
     let fan_in_at = recipe.steps.iter().position(PipelineStep::is_fan_in);
-    if let Some(at) = fan_in_at
-        && at + 1 != recipe.steps.len()
-    {
-        return Err(format!(
-            "“{}” combines every file, so it must be the last step",
-            recipe.steps[at].label()
-        )
-        .into());
-    }
     let linear = &recipe.steps[..fan_in_at.unwrap_or(recipe.steps.len())];
-    let fan_in = match recipe.steps.last() {
+    let fan_in = match fan_in_at.map(|at| &recipe.steps[at]) {
         Some(PipelineStep::MergePdf) => Some(FanIn::MergePdf),
         Some(PipelineStep::Zip { encrypt }) => Some(FanIn::Zip { encrypt: *encrypt }),
         _ => None,
@@ -436,6 +540,28 @@ pub fn check_pipeline(
             .unwrap_or_else(|| "No file is selected".into());
         return Err(format!("No file can run this pipeline: {reason}").into());
     }
+    // Steps after a merge see one PDF.
+    let mut after = Vec::new();
+    if let Some(at) = fan_in_at {
+        let merged = SourceInfo::new(FormatId::Pdf);
+        for (index, step) in recipe.steps.iter().enumerate().skip(at + 1) {
+            let (action, output) = plan_step(step, index, &merged, caps, &mut notes)
+                .map_err(|refusal| refusal.at(index))?;
+            if !matches!(action, Action::Pdf(_)) {
+                return Err(format!(
+                    "Step {}: “{}” cannot follow a merge",
+                    index + 1,
+                    step.label()
+                )
+                .into());
+            }
+            after.push(PlannedStep {
+                label: step.label(),
+                action,
+                output,
+            });
+        }
+    }
     match fan_in {
         Some(FanIn::MergePdf) => note(
             &mut notes,
@@ -455,12 +581,35 @@ pub fn check_pipeline(
         name: recipe.name.clone(),
         items,
         fan_in,
+        after,
         naming: recipe.naming.clone(),
         notes,
         step_count: recipe.steps.len(),
         output_dir: None,
         collision: Collision::NumberFrom(1),
     })
+}
+
+/// The rules that hold whatever the files are.
+fn check_order(steps: &[PipelineStep]) -> Result<(), PipelineError> {
+    let count = |wanted: fn(&PipelineStep) -> bool| steps.iter().filter(|s| wanted(s)).count();
+    if count(|s| matches!(s, PipelineStep::Protect { .. })) > 1 {
+        return Err(String::from("Protect the PDF only once").into());
+    }
+    if count(|s| matches!(s, PipelineStep::MergePdf)) > 1 {
+        return Err(String::from("Merge only once").into());
+    }
+    let rest = steps.iter().take(steps.len().saturating_sub(1));
+    for step in rest {
+        let why = match step {
+            PipelineStep::Zip { .. } => "combines every file",
+            PipelineStep::Protect { .. } => "locks the PDF",
+            PipelineStep::Split { .. } => "writes several files",
+            _ => continue,
+        };
+        return Err(format!("“{}” {why}, so it must be the last step", step.label()).into());
+    }
+    Ok(())
 }
 
 fn note(
@@ -526,15 +675,7 @@ fn plan_item(
                     format!("Step {} cannot follow step {index}: {reason}", index + 1).into(),
                 );
             }
-            Err(Refusal::Chain(reason)) => {
-                return Err(format!("Step {}: {reason}", index + 1).into());
-            }
-            Err(Refusal::Engine(reason)) => {
-                return Err(PipelineError {
-                    message: format!("Step {}: {reason}", index + 1),
-                    missing_engine: true,
-                });
-            }
+            Err(refusal) => return Err(refusal.at(index)),
         }
     }
     if fan_in == Some(FanIn::MergePdf) && !mergeable(current.format) {
@@ -542,7 +683,7 @@ fn plan_item(
         return if linear.is_empty() {
             Ok(Err(reason))
         } else {
-            Err(format!("Step {}: {reason}", recipe.steps.len()).into())
+            Err(format!("Step {}: {reason}", linear.len() + 1).into())
         };
     }
     Ok(Ok(planned))
@@ -587,15 +728,31 @@ fn plan_step(
                 notes,
             )
         }
-        PipelineStep::Optimize { options } => routed(
-            info,
-            OperationKind::Optimize,
-            format,
-            options,
-            info,
-            caps,
-            notes,
-        ),
+        PipelineStep::Optimize { options } => {
+            let (action, output) = routed(
+                info,
+                OperationKind::Optimize,
+                format,
+                options,
+                info,
+                caps,
+                notes,
+            )?;
+            // A PDF is compressed in memory, like every other PDF step.
+            match action {
+                Action::Route {
+                    provider: RouteProvider::PdfCompress,
+                    values,
+                    ..
+                } => Ok((
+                    Action::Pdf(PdfAction::Compress(
+                        crate::pdf_compress::Settings::from_values(&values),
+                    )),
+                    output,
+                )),
+                action => Ok((action, output)),
+            }
+        }
         PipelineStep::Resize { width, height } => {
             if *width == 0 || *height == 0 {
                 return Err(Refusal::Chain("Enter a size of at least 1 pixel".into()));
@@ -627,6 +784,15 @@ fn plan_step(
                     "Watermark text is 1 to 120 characters".into(),
                 ));
             }
+            if format == FormatId::Pdf {
+                return Ok((
+                    Action::Pdf(PdfAction::Watermark {
+                        text: text.to_owned(),
+                        corner: *corner,
+                    }),
+                    format,
+                ));
+            }
             pixel_step(info, "watermarked", notes)?;
             note(
                 notes,
@@ -642,6 +808,78 @@ fn plan_step(
                 },
                 format,
             ))
+        }
+        PipelineStep::PageNumbers {
+            text,
+            at,
+            start,
+            bates,
+        } => {
+            let text = text.trim();
+            if text.is_empty() || text.chars().count() > 120 {
+                return Err(Refusal::Chain(
+                    "Page number text is 1 to 120 characters".into(),
+                ));
+            }
+            pdf_only(info, "numbered")?;
+            Ok((
+                Action::Pdf(PdfAction::Number {
+                    text: text.to_owned(),
+                    at: *at,
+                    start: *start,
+                    bates: *bates,
+                }),
+                format,
+            ))
+        }
+        PipelineStep::Flatten { print } => {
+            pdf_only(info, "flattened")?;
+            let mode = if *print {
+                crate::pdf_flatten::FlattenMode::Print
+            } else {
+                crate::pdf_flatten::FlattenMode::Display
+            };
+            Ok((Action::Pdf(PdfAction::Flatten(mode)), format))
+        }
+        PipelineStep::Protect {
+            printing,
+            copying,
+            annotating,
+            assembly,
+            forms,
+        } => {
+            pdf_only(info, "protected")?;
+            let allowed = [*printing, *copying, *annotating, *assembly, *forms];
+            if allowed != [true; 5] {
+                note(
+                    notes,
+                    FidelitySeverity::Info,
+                    "Restrictions",
+                    "A random owner password is used and not kept, so restrictions cannot be lifted.",
+                );
+            }
+            Ok((Action::Pdf(PdfAction::Protect(allowed)), format))
+        }
+        PipelineStep::Split { ranges, every } => {
+            pdf_only(info, "split")?;
+            let ranges = ranges.trim();
+            let mode = if !ranges.is_empty() {
+                // Checked against each document's page count when it runs.
+                crate::pdf_split::parse_ranges(ranges, 100_000)
+                    .map_err(|_| Refusal::Chain("Use page ranges such as 1-4, 10".into()))?;
+                crate::pdf_split::SplitMode::Ranges {
+                    ranges: ranges.to_owned(),
+                    merge: false,
+                }
+            } else if *every > 0 {
+                crate::pdf_split::SplitMode::Every(*every)
+            } else {
+                crate::pdf_split::SplitMode::Burst
+            };
+            Ok((Action::Pdf(PdfAction::Split(mode)), format))
+        }
+        PipelineStep::StripMetadata if format == FormatId::Pdf => {
+            Ok((Action::Pdf(PdfAction::Strip), format))
         }
         PipelineStep::StripMetadata => {
             if !strippable(format) {
@@ -661,6 +899,17 @@ fn plan_step(
         PipelineStep::MergePdf | PipelineStep::Zip { .. } => {
             Err(Refusal::Chain("A fan-in step must be last".into()))
         }
+    }
+}
+
+fn pdf_only(info: &SourceInfo, verb: &str) -> Result<(), Refusal> {
+    if info.format == FormatId::Pdf {
+        Ok(())
+    } else {
+        Err(Refusal::Format(format!(
+            "{} cannot be {verb}; this step takes PDFs",
+            info.format.label()
+        )))
     }
 }
 
@@ -808,5 +1057,7 @@ pub fn builtin_recipes() -> Vec<PipelineRecipe> {
     ]
 }
 
+#[cfg(test)]
+mod pdf_tests;
 #[cfg(test)]
 mod tests;

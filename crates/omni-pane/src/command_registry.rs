@@ -595,6 +595,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Compare),
     ),
     spec(
+        "Run Pipeline on Selected PDFs…",
+        Command::RunPdfPipeline,
+        CommandScope::Always,
+    ),
+    spec(
         "Compare Selected PDFs",
         Command::ComparePdfs,
         CommandScope::Always,
@@ -1768,6 +1773,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Compare with Another PDF…",
         pdf(PdfCommand::CompareWithPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Run PDF Pipeline…",
+        pdf(PdfCommand::RunPipeline),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -3296,6 +3306,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::MergeSheets,
     Command::MergeSelectedPdfs,
     Command::ComparePdfs,
+    Command::RunPdfPipeline,
     Command::BatesNumberPdfs,
     Command::CombineImagesToPdf,
 ];

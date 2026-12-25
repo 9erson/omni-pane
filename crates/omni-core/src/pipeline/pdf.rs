@@ -52,6 +52,12 @@ pub(super) fn merge(
     staged: &Path,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut merged = build(inputs, check)?;
+    let mut file = std::fs::File::create_new(staged).map_err(|e| e.to_string())?;
+    merged.save_to(&mut file).map_err(|e| e.to_string())
+}
+
+fn build(inputs: &[&Path], check: &dyn Fn() -> Result<(), String>) -> Result<Document, String> {
     let mut merged = Document::with_version("1.7");
     let pages_id = merged.new_object_id();
     let mut kids: Vec<Object> = Vec::new();
@@ -72,8 +78,19 @@ pub(super) fn merge(
     merged.trailer.set("Root", catalog);
     merged.prune_objects();
     merged.compress();
-    let mut file = std::fs::File::create_new(staged).map_err(|e| e.to_string())?;
-    merged.save_to(&mut file).map_err(|e| e.to_string())
+    Ok(merged)
+}
+
+/// The merged document in memory, for steps that follow the merge.
+pub(super) fn merged(
+    inputs: &[&Path],
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    build(inputs, check)?
+        .save_to(&mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 fn append_pdf(

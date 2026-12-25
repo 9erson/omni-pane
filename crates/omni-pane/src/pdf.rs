@@ -2,7 +2,7 @@ mod autofill;
 mod compare;
 pub(crate) use compare::CompareView;
 #[cfg(test)]
-mod compare_tests;
+pub(crate) mod compare_tests;
 mod crop;
 mod draw;
 mod export;
@@ -28,6 +28,12 @@ mod ocr_layer_tests;
 mod ocr_panel;
 mod organize;
 mod permissions;
+mod pipeline_flatten;
+pub(crate) use pipeline_flatten::pipeline_flattener;
+#[cfg(test)]
+pub(crate) fn ensure_engine_for_test() -> Result<(), String> {
+    ensure_engine().map(drop)
+}
 mod print_source;
 #[cfg(test)]
 mod repair_window_tests;
@@ -4751,6 +4757,13 @@ impl PdfView {
             }
             PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
             PdfCommand::CompareWithPdf => self.compare_with(window, cx),
+            PdfCommand::RunPipeline => {
+                if let Some(run) = self.shell.workspace_run.clone() {
+                    window.defer(cx, move |window, cx| {
+                        run(Command::RunPdfPipeline, window, cx)
+                    });
+                }
+            }
             PdfCommand::CompressPdf => self.compress_pdf(window, cx),
             PdfCommand::RepairPdf => {
                 if let Some(run) = self.shell.workspace_run.clone() {

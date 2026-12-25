@@ -3,11 +3,15 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use super::{Action, Corner, FanIn, PipelinePlan, PlannedItem, PlannedStep, pdf};
+use super::transforms::{self, PdfAction, StepContext};
+use super::{Action, Corner, FanIn, PdfFlattener, PipelinePlan, PlannedItem, PlannedStep, pdf};
 use crate::archive_create::{self, Entry};
 use crate::convert::{FormatId, OptionValues, RouteProvider, Secret, batch, exec};
-use crate::jobs::{ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage};
+use crate::jobs::{
+    ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage, publish_no_clobber,
+};
 use crate::media_transforms::strip_metadata_image;
 use crate::tools::ToolRegistry;
 use crate::watermark::{self, Anchor, Mark, Placement, WatermarkSpec};
@@ -20,9 +24,28 @@ impl PipelinePlan {
         tools: &'static ToolRegistry,
         password: Option<Secret>,
     ) -> Result<Job, String> {
+        self.into_job_with(tools, password, None)
+    }
+
+    /// [`Self::into_job`] with the PDFium a Flatten step needs.
+    pub fn into_job_with(
+        self,
+        tools: &'static ToolRegistry,
+        password: Option<Secret>,
+        flatten: Option<PdfFlattener>,
+    ) -> Result<Job, String> {
         if self.needs_password() && password.as_ref().is_none_or(|p| p.reveal().is_empty()) {
             return Err("Enter a password".into());
         }
+        if self.needs_flattener() && flatten.is_none() {
+            return Err("Flatten runs only inside Omni Pane".into());
+        }
+        let run = Run {
+            tools,
+            password,
+            flatten,
+            bates: OnceLock::new(),
+        };
         let heavy = self
             .items
             .iter()
@@ -51,7 +74,7 @@ impl PipelinePlan {
                 class,
                 title,
                 sources,
-                move |ctx, source| self.run_linear(ctx, tools, source),
+                move |ctx, source| self.run_linear(ctx, &run, source),
             ));
         };
         let first = self
@@ -65,16 +88,44 @@ impl PipelinePlan {
             class,
             title,
             vec![first],
-            move |ctx, first| self.run_fan_in(ctx, tools, first, fan_in, password.as_ref()),
+            move |ctx, first| self.run_fan_in(ctx, &run, first, fan_in),
         ))
     }
 
-    fn run_linear(
-        &self,
-        ctx: &JobContext,
-        tools: &ToolRegistry,
-        source: &Path,
-    ) -> Result<(), String> {
+    /// Pages the files before `source` take in the batch's Bates sequence.
+    fn bates_offset(&self, run: &Run, source: &Path) -> u32 {
+        let numbered = |item: &PlannedItem| {
+            item.steps.as_ref().is_ok_and(|steps| {
+                steps.iter().any(|step| {
+                    matches!(
+                        step.action,
+                        Action::Pdf(PdfAction::Number { bates: true, .. })
+                    )
+                })
+            })
+        };
+        let offsets = run.bates.get_or_init(|| {
+            let mut next = 0u32;
+            self.items
+                .iter()
+                .map(|item| {
+                    let at = next;
+                    if numbered(item)
+                        && let Ok(bytes) = crate::pdf_compress::load_file(&item.source)
+                    {
+                        next = next.saturating_add(transforms::page_count(&bytes).unwrap_or(0));
+                    }
+                    (item.source.clone(), at)
+                })
+                .collect()
+        });
+        offsets
+            .iter()
+            .find(|(path, _)| path == source)
+            .map_or(0, |(_, at)| *at)
+    }
+
+    fn run_linear(&self, ctx: &JobContext, run: &Run, source: &Path) -> Result<(), String> {
         let item = self
             .items
             .iter()
@@ -90,31 +141,80 @@ impl PipelinePlan {
         let format = steps.last().ok_or("Add at least one step")?.output;
         let wanted = self.item_output(source, format);
         let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-        let output = self.run_steps(ctx, tools, &stage, item, steps)?;
-        ctx.publish(&output, &wanted, self.collision)?;
+        let data = self.run_steps(ctx, run, &stage, item, steps)?;
+        self.finish(ctx, &stage, source, data, steps, &wanted)?;
         Ok(())
     }
 
-    /// Run one item's chain inside `stage`, returning the last file written.
+    /// Publish what a chain produced, returning the single output if there is
+    /// one.
+    fn finish(
+        &self,
+        ctx: &JobContext,
+        stage: &JobStage,
+        source: &Path,
+        data: Data,
+        steps: &[PlannedStep],
+        wanted: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let last = steps.last().map(|step| &step.action);
+        let bytes = match data {
+            Data::File(path) => return ctx.publish(&path, wanted, self.collision).map(Some),
+            Data::Bytes(bytes) => bytes,
+        };
+        let staged = stage.file(&wanted.file_name().unwrap_or_default().to_string_lossy());
+        if let Some(Action::Pdf(PdfAction::Split(mode))) = last {
+            let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
+            let parts = transforms::split(&bytes, mode, &stem, &|| ctx.check())?;
+            // Every part is staged first, so a failure publishes none.
+            let mut files = Vec::with_capacity(parts.len());
+            for (name, part) in parts {
+                let file = stage.file(&name);
+                std::fs::write(&file, part).map_err(|e| e.to_string())?;
+                files.push((file, name));
+            }
+            ctx.check()?;
+            // Not `ctx.publish`: cancelling now would leave only some parts.
+            for (file, name) in files {
+                let output =
+                    publish_no_clobber(&file, &wanted.with_file_name(name), self.collision)
+                        .map_err(|e| e.to_string())?;
+                ctx.record(JobItemOutcome::Written {
+                    source: source.to_path_buf(),
+                    bytes: std::fs::metadata(&output).map_or(0, |m| m.len()),
+                    output,
+                });
+            }
+            return Ok(None);
+        }
+        let protected = matches!(last, Some(Action::Pdf(PdfAction::Protect(_))));
+        transforms::verify(&bytes, protected)?;
+        std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
+        ctx.publish(&staged, wanted, self.collision).map(Some)
+    }
+
+    /// Run one item's chain. PDF steps pass bytes along in memory; anything
+    /// else works on files inside `stage`. A final Split is left to `finish`.
     fn run_steps(
         &self,
         ctx: &JobContext,
-        tools: &ToolRegistry,
+        run: &Run,
         stage: &JobStage,
         item: &PlannedItem,
         steps: &[PlannedStep],
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Data, String> {
         let name = item
             .source
             .file_name()
             .unwrap_or_default()
-            .to_string_lossy();
+            .to_string_lossy()
+            .into_owned();
         let stem = item
             .source
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy();
-        let mut input = item.source.clone();
+        let mut data = Data::File(item.source.clone());
         for (index, step) in steps.iter().enumerate() {
             ctx.check()?;
             ctx.step(format!(
@@ -123,6 +223,28 @@ impl PipelinePlan {
                 self.step_count,
                 step.label
             ));
+            if let Action::Pdf(action) = &step.action {
+                let bytes = match data {
+                    Data::File(path) => crate::pdf_compress::load_file(&path)?,
+                    Data::Bytes(bytes) => bytes,
+                };
+                data = Data::Bytes(match action {
+                    PdfAction::Split(_) => bytes,
+                    action => {
+                        let bates_offset = self.bates_offset(run, &item.source);
+                        run.apply(ctx, bytes, action, &name, bates_offset)?
+                    }
+                });
+                continue;
+            }
+            let input = match data {
+                Data::File(path) => path,
+                Data::Bytes(bytes) => {
+                    let path = stage.file(&format!("bytes{index}-{stem}.pdf"));
+                    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    path
+                }
+            };
             let output = stage.file(&format!(
                 "step{}-{stem}.{}",
                 index + 1,
@@ -133,7 +255,7 @@ impl PipelinePlan {
                     target,
                     provider,
                     values,
-                } => batch::produce(ctx, tools, &input, *target, *provider, values, &output)?,
+                } => batch::produce(ctx, run.tools, &input, *target, *provider, values, &output)?,
                 Action::Watermark {
                     text,
                     corner,
@@ -146,19 +268,19 @@ impl PipelinePlan {
                 Action::Strip => {
                     strip_metadata_image(&input, &output)?;
                 }
+                Action::Pdf(_) => {}
             }
-            input = output;
+            data = Data::File(output);
         }
-        Ok(input)
+        Ok(data)
     }
 
     fn run_fan_in(
         &self,
         ctx: &JobContext,
-        tools: &ToolRegistry,
+        run: &Run,
         first: &Path,
         fan_in: FanIn,
-        password: Option<&Secret>,
     ) -> Result<(), String> {
         let wanted = self.fan_in_output(first, fan_in);
         let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
@@ -179,8 +301,16 @@ impl PipelinePlan {
                 }
             };
             let done = self
-                .run_steps(ctx, tools, &stage, item, steps)
-                .and_then(|artifact| {
+                .run_steps(ctx, run, &stage, item, steps)
+                .and_then(|data| {
+                    let artifact = match data {
+                        Data::File(path) => path,
+                        Data::Bytes(bytes) => {
+                            let path = stage.file(&format!("item{index}.pdf"));
+                            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                            path
+                        }
+                    };
                     if fan_in == FanIn::MergePdf {
                         // Checked now so one bad file fails alone.
                         pdf::check(&artifact)?;
@@ -220,30 +350,112 @@ impl PipelinePlan {
             FanIn::Zip { .. } => "Create ZIP",
         };
         ctx.step(format!(
-            "Step {0}/{0}: {label} · {1} files",
+            "Step {}/{}: {label} · {} files",
+            self.step_count - self.after.len(),
             self.step_count,
             collected.len()
         ));
         let staged = stage.file(&wanted.file_name().unwrap_or_default().to_string_lossy());
-        match fan_in {
+        let data = match fan_in {
             FanIn::MergePdf => {
                 let inputs: Vec<&Path> = collected.iter().map(|c| c.1.as_path()).collect();
-                pdf::merge(&inputs, &staged, &|| ctx.check())?;
+                if self.after.is_empty() {
+                    pdf::merge(&inputs, &staged, &|| ctx.check())?;
+                    Data::File(staged)
+                } else {
+                    Data::Bytes(self.run_after(
+                        ctx,
+                        run,
+                        pdf::merged(&inputs, &|| ctx.check())?,
+                        &wanted,
+                    )?)
+                }
             }
             FanIn::Zip { encrypt } => {
-                let password = password.filter(|_| encrypt).map(Secret::reveal);
+                let password = run
+                    .password
+                    .as_ref()
+                    .filter(|_| encrypt)
+                    .map(Secret::reveal);
                 write_zip(ctx, &collected, &staged, password)?;
+                Data::File(staged)
             }
-        }
-        let output = ctx.publish(&staged, &wanted, self.collision)?;
+        };
+        let used = collected.len();
+        let Some(output) = self.finish(ctx, &stage, first, data, &self.after, &wanted)? else {
+            return Ok(());
+        };
         ctx.completion_message(format!(
-            "Created {} from {} of {} files",
+            "Created {} from {used} of {} files",
             output.file_name().unwrap_or_default().to_string_lossy(),
-            collected.len(),
             self.items.len()
         ));
         Ok(())
     }
+
+    /// The steps that follow a merge.
+    fn run_after(
+        &self,
+        ctx: &JobContext,
+        run: &Run,
+        mut bytes: Vec<u8>,
+        wanted: &Path,
+    ) -> Result<Vec<u8>, String> {
+        let name = wanted.file_name().unwrap_or_default().to_string_lossy();
+        let first = self.step_count - self.after.len();
+        for (index, step) in self.after.iter().enumerate() {
+            ctx.check()?;
+            ctx.step(format!(
+                "Step {}/{}: {} · {name}",
+                first + index + 1,
+                self.step_count,
+                step.label
+            ));
+            match &step.action {
+                Action::Pdf(PdfAction::Split(_)) => {}
+                Action::Pdf(action) => bytes = run.apply(ctx, bytes, action, &name, 0)?,
+                _ => return Err("Only PDF steps can follow a merge".into()),
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+/// What one job run needs beyond its plan.
+struct Run {
+    tools: &'static ToolRegistry,
+    password: Option<Secret>,
+    flatten: Option<PdfFlattener>,
+    bates: OnceLock<Vec<(PathBuf, u32)>>,
+}
+
+impl Run {
+    fn apply(
+        &self,
+        ctx: &JobContext,
+        bytes: Vec<u8>,
+        action: &PdfAction,
+        file_name: &str,
+        bates_offset: u32,
+    ) -> Result<Vec<u8>, String> {
+        transforms::apply(
+            bytes,
+            action,
+            &StepContext {
+                file_name,
+                bates_offset,
+                password: self.password.as_ref(),
+                flatten: self.flatten.as_ref(),
+                check: &|| ctx.check(),
+            },
+        )
+    }
+}
+
+/// A chain's work so far.
+enum Data {
+    File(PathBuf),
+    Bytes(Vec<u8>),
 }
 
 fn write_zip(

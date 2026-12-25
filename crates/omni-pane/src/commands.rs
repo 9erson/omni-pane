@@ -201,6 +201,8 @@ pub(super) enum Command {
     BatesNumberPdfs,
     CombineImagesToPdf,
     MergeSelectedPdfs,
+    /// The step builder over the selected PDFs (#605).
+    RunPdfPipeline,
     /// Compare the two selected PDFs (#599).
     ComparePdfs,
     /// Text or logo watermark on the Image tab or the file selection (#639).
@@ -1724,6 +1726,7 @@ impl Workspace {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.number_pdfs(paths, w, cx);
             }
+            Command::RunPdfPipeline => self.open_pdf_pipeline(explicit, w, cx),
             Command::ComparePdfs => {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.compare_pdfs(paths, w, cx);
@@ -3915,7 +3918,8 @@ impl CommandGate<'_> {
                 | Command::BatesNumberPdfs
                 | Command::CombineImagesToPdf
                 | Command::MergeSelectedPdfs
-                | Command::ComparePdfs => self
+                | Command::ComparePdfs
+                | Command::RunPdfPipeline => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

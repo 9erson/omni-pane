@@ -74,8 +74,9 @@ fn preflight_rejects_bad_chains_before_anything_runs() {
     let one = std::slice::from_ref(&image);
 
     assert!(plan(vec![], one).unwrap_err().contains("at least one step"));
+    // Only PDF steps may follow a merge.
     let error = plan(vec![PipelineStep::MergePdf, resize(10)], one).unwrap_err();
-    assert!(error.contains("must be the last step"), "{error}");
+    assert!(error.contains("Step 2: PDF cannot be resized"), "{error}");
     let error = plan(
         vec![PipelineStep::Zip { encrypt: false }, PipelineStep::MergePdf],
         one,

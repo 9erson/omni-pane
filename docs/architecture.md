@@ -168,6 +168,8 @@ Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_t
 
 Compare PDF (#599) is a `MediaState::Compare { other }` tab, so a session restores it from the two paths. `omni_core::pdf_compare` aligns pages by word overlap, diffs words and writes the report; `pdf/compare.rs` reads text and rasters from the shared PDFium worker one page per request. The pixel comparator is pure; `pdf/compare/visual.rs` composites only the rows on screen, at a fixed raster width so on-screen and reported percentages agree (#601).
 
+PDF pipeline steps (#605) live in the one `omni_core::pipeline` engine: `pipeline/transforms.rs` applies each to bytes in memory. Flatten needs PDFium, so the app passes a `PdfFlattener` to `into_job_with`.
+
 ## Inspector metadata and outlines
 
 `omni_core::metadata_io` (#644) normalizes one file into a `MetadataDocument`: filesystem facts, canonical descriptive `fields`, read-only `technical` facts, per-format `groups` and `warnings`. Readers only read, and record names rather than paths. A file that opens but does not parse still reports its facts; a missing or unreadable one is an error, which a manifest records per file. `metadata_io::job` writes a JSON report or a CSV/JSON manifest through `JobManager` to a new name only. CSV cells that a spreadsheet would run as a formula are prefixed with `'`. Video streams and container tags need FFprobe.

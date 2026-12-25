@@ -175,6 +175,8 @@ mod password_sheet;
 mod password_sheet_test;
 mod pdf;
 #[cfg(test)]
+mod pdf_pipeline_test;
+#[cfg(test)]
 mod pipeline_test;
 #[cfg(test)]
 mod presentation_test;
