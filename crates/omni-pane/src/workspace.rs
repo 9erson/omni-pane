@@ -433,6 +433,7 @@ impl Workspace {
             inspected_multi: None,
             open_popovers: Default::default(),
             pane_menu_popover: None,
+            style_popover: None,
             slideshow: crate::slideshow::SlideShow::new(cx),
         };
         cx.observe(&this.jobs, |_, _, cx| cx.notify()).detach();
@@ -1170,7 +1171,8 @@ impl Workspace {
     /// opens or dismisses so the two never stack.
     #[allow(dead_code)]
     pub(super) fn teardown_pane_menu_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pane_menu_popover.take().is_some() {
+        let had = self.pane_menu_popover.take().is_some() | self.style_popover.take().is_some();
+        if had {
             self.popover_closed(w, cx);
         }
     }
@@ -1181,6 +1183,7 @@ impl Workspace {
     /// nothing here is persisted.
     fn teardown_pane_menu_popover_plain(&mut self) {
         self.pane_menu_popover = None;
+        self.style_popover = None;
         while self.open_popovers.has_open() {
             self.open_popovers.close();
         }

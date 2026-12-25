@@ -40,6 +40,8 @@ pub(crate) mod doc;
 mod doc_test;
 pub(crate) mod image;
 #[cfg(test)]
+mod image_test;
+#[cfg(test)]
 mod inspector_test;
 #[cfg(test)]
 mod keyboard_test;
@@ -51,6 +53,7 @@ pub(crate) mod reader;
 pub(crate) mod row;
 pub(crate) mod score;
 pub(crate) mod sheet;
+pub(crate) mod style_popover;
 #[cfg(test)]
 mod sheet_test;
 #[cfg(test)]
@@ -281,6 +284,9 @@ pub(crate) struct ToolbarLive {
     pub(crate) labels: Vec<(Command, String)>,
     /// Rows added at the end of the group with that id.
     pub(crate) rows: Vec<(&'static str, Vec<LiveRow>)>,
+    /// Shared Style picker (#720, #722), placed right after the `markup`
+    /// group when present, else at the end of `Section::Groups`.
+    pub(crate) style: Option<omni_core::tab_toolbar::StyleControl<Command>>,
 }
 
 impl ToolbarLive {
@@ -296,6 +302,7 @@ impl ToolbarLive {
             active: Vec::new(),
             labels: Vec::new(),
             rows: Vec::new(),
+            style: None,
         }
     }
 }
@@ -451,6 +458,28 @@ impl Builder<'_> {
         // Undo and Save stay in reach of a draft that is being previewed.
         let keeps_work = self.live.editing || self.dirty;
         let history = keeps_work.then(|| self.history()).into_iter().flatten();
+        let mut groups: Vec<Control<Command, IconName>> = decl
+            .groups
+            .iter()
+            .filter_map(|group| self.group(group))
+            .map(|group| Control {
+                section: Section::Groups,
+                priority: priority::GROUP,
+                kind: ControlKind::Group(group),
+            })
+            .collect();
+        if let Some(style) = self.live.style.clone() {
+            let control = Control {
+                section: Section::Groups,
+                priority: priority::GROUP,
+                kind: ControlKind::Style(style),
+            };
+            let at = groups
+                .iter()
+                .position(|c| matches!(&c.kind, ControlKind::Group(g) if g.id == "markup"))
+                .map_or(groups.len(), |i| i + 1);
+            groups.insert(at, control);
+        }
         let controls = history
             .map(|tool| Control {
                 section: Section::History,
@@ -464,16 +493,7 @@ impl Builder<'_> {
                     kind: ControlKind::Tool(self.place(*place)?),
                 })
             }))
-            .chain(
-                decl.groups
-                    .iter()
-                    .filter_map(|group| self.group(group))
-                    .map(|group| Control {
-                        section: Section::Groups,
-                        priority: priority::GROUP,
-                        kind: ControlKind::Group(group),
-                    }),
-            )
+            .chain(groups)
             .chain(self.convert().map(|group| Control {
                 section: Section::Convert,
                 priority: priority::CONVERT,

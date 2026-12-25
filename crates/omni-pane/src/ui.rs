@@ -2556,6 +2556,7 @@ impl Render for Workspace {
             // The controlled pane-menu popover (non-macOS) renders last, above
             // every overlay sibling; its guard keeps browsers hidden beneath it.
             .child(crate::pane_popover::render_if_open(self, cx))
+            .child(crate::toolbar::style_popover::render_if_open(self, cx))
     }
 }
 

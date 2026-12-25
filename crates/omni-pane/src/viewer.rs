@@ -1562,6 +1562,84 @@ impl ImageView {
 
     /// Whether this view offers `command` right now, beyond what the file's
     /// format decides. The palette and context menu both ask here.
+    /// Why an image command that could apply to this file cannot run right
+    /// now (#720). Hidden commands (wrong format, read-only comic, animated
+    /// single-raster tools) return `None`.
+    pub(crate) fn unavailable_reason(&self, command: ImageViewCommand) -> Option<String> {
+        if !self.probed || self.error.is_some() || self.comic_refuses(command) {
+            return None;
+        }
+        let reason = match command {
+            ImageViewCommand::Undo if !self.edits.can_undo() => "Nothing to undo",
+            ImageViewCommand::Redo if !self.edits.can_redo() => "Nothing to redo",
+            ImageViewCommand::SaveEdits
+                if !self.is_dirty()
+                    && !self.is_vector()
+                    && matches!(
+                        save_plan(&self.format, self.animated_source()),
+                        SavePlan::InPlace
+                    ) =>
+            {
+                "No unsaved changes"
+            }
+            ImageViewCommand::RevertToSaved
+                if !self.is_dirty()
+                    && !self.is_vector()
+                    && matches!(
+                        save_plan(&self.format, self.animated_source()),
+                        SavePlan::InPlace
+                    ) =>
+            {
+                "No unsaved changes"
+            }
+            ImageViewCommand::CycleImageBackground if !self.shows_checkerboard() => {
+                "No transparent pixels"
+            }
+            ImageViewCommand::InvertSelection
+            | ImageViewCommand::CopySelection
+            | ImageViewCommand::CutSelection
+            | ImageViewCommand::DeleteSelection
+            | ImageViewCommand::CropToSelection
+            | ImageViewCommand::ZoomToSelection
+                if self.can_select() && !self.selection_active() =>
+            {
+                "Make a selection first"
+            }
+            ImageViewCommand::DeselectSelection
+                if self.can_select()
+                    && !self.selection_active()
+                    && self.selection.tool.is_none()
+                    && !self.live_text_active()
+                    && self.markup.tool.is_none() =>
+            {
+                "Nothing to deselect"
+            }
+            ImageViewCommand::SelectAllText if self.can_recognize() && !self.live_text_active() => {
+                "Turn on Live Text first"
+            }
+            ImageViewCommand::CopyText
+                if self.can_recognize() && self.live_text_selection().is_none() =>
+            {
+                "Select recognized text first"
+            }
+            ImageViewCommand::EditMarkupText if self.can_mark_up() && !self.selected_callout() => {
+                "Select a text callout first"
+            }
+            ImageViewCommand::DeleteMarkupSelection
+                if self.can_mark_up() && self.markup.selected.is_none() =>
+            {
+                "Select a markup item first"
+            }
+            ImageViewCommand::CancelMarkupTool
+                if self.can_mark_up() && !self.markup.any_active() =>
+            {
+                "No markup tool is active"
+            }
+            _ => return None,
+        };
+        Some(reason.to_owned())
+    }
+
     pub(crate) fn offers(&self, command: ImageViewCommand, cx: &App) -> bool {
         match command {
             cmd if self.comic_refuses(cmd) => false,
@@ -1621,6 +1699,10 @@ impl ImageView {
             | ImageViewCommand::CycleMarkupWidth
             | ImageViewCommand::CycleMarkupTextSize
             | ImageViewCommand::EditMarkupText => self.can_restyle_markup(command),
+            ImageViewCommand::SetMarkupColor(_)
+            | ImageViewCommand::SetMarkupFill(_)
+            | ImageViewCommand::SetMarkupWidth(_)
+            | ImageViewCommand::SetMarkupTextSize(_) => self.can_mark_up(),
             // Selection tools (#449): arming needs a full-resolution,
             // honestly-saveable raster; the verbs need a live selection.
             ImageViewCommand::SelectRectangle
@@ -2619,6 +2701,12 @@ impl ImageView {
                 self.delete_markup_selection(window, cx)
             }
             ImageViewCommand::CycleMarkupColor => self.cycle_markup_color(window, cx),
+            ImageViewCommand::SetMarkupColor(index) => self.set_markup_color(index, window, cx),
+            ImageViewCommand::SetMarkupFill(index) => self.set_markup_fill(index, window, cx),
+            ImageViewCommand::SetMarkupWidth(width) => self.set_markup_width(width, window, cx),
+            ImageViewCommand::SetMarkupTextSize(size) => {
+                self.set_markup_text_size(size, window, cx)
+            }
             verb @ (ImageViewCommand::CycleMarkupFill
             | ImageViewCommand::CycleMarkupWidth
             | ImageViewCommand::CycleMarkupTextSize) => {
@@ -3180,273 +3268,6 @@ impl ImageView {
             }
         })
         .detach();
-    }
-
-    /// The compact contextual Edit toolbar (#447): revealed by Edit Image
-    /// or any recorded edit, hidden by Done. Every button dispatches the
-    /// same registry command the palette and shortcuts use.
-    fn edit_toolbar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if !self.editing || !self.probed || self.error.is_some() || self.svg_split {
-            return None;
-        }
-        let armed = (self.markup.tool.map(|tool| tool.command()))
-            .or_else(|| self.selection.tool.map(|tool| tool.command()));
-        let tools = [
-            ImageViewCommand::SelectRectangle,
-            ImageViewCommand::SelectEllipse,
-            ImageViewCommand::SelectLasso,
-            ImageViewCommand::SelectSmartLasso,
-            ImageViewCommand::SelectInstantAlpha,
-            ImageViewCommand::MarkupSelect,
-            ImageViewCommand::MarkupRectangle,
-            ImageViewCommand::MarkupOval,
-            ImageViewCommand::MarkupArrow,
-            ImageViewCommand::MarkupInk,
-            ImageViewCommand::MarkupText,
-            ImageViewCommand::MarkupLoupe,
-        ];
-        let button = |id: &'static str,
-                      label: &'static str,
-                      command: crate::viewer_commands::ImageViewCommand,
-                      cx: &mut Context<Self>| {
-            // Several are drawn as a glyph, so the command names them.
-            let name = crate::command_registry::palette_label(&Command::Viewer(
-                crate::viewer_commands::ViewerCommand::Image(command),
-            ));
-            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
-                .label(label)
-                .accessibility_label(name.unwrap_or(label))
-                .when(tools.contains(&command), |b| {
-                    b.toggled(armed == Some(command))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // The dispatch reaches back into this view, so it runs
-                    // after this update returns — the palette's exact path.
-                    if let Some(run) = this.shell.workspace_run.clone() {
-                        let command =
-                            Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command));
-                        window.defer(cx, move |window, cx| run(command, window, cx));
-                    }
-                }))
-        };
-        let toolbar = div()
-            .id("image-edit-toolbar")
-            .occlude()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .text_size(px(12.))
-            .child(button(
-                "image-edit-undo",
-                "Undo",
-                ImageViewCommand::Undo,
-                cx,
-            ))
-            .child(button(
-                "image-edit-redo",
-                "Redo",
-                ImageViewCommand::Redo,
-                cx,
-            ))
-            .child(div().w(px(6.)))
-            .child(button(
-                "image-edit-ccw",
-                "⟲ 90°",
-                ImageViewCommand::RotateViewCcw,
-                cx,
-            ))
-            .child(button(
-                "image-edit-cw",
-                "⟳ 90°",
-                ImageViewCommand::RotateViewCw,
-                cx,
-            ))
-            .child(button(
-                "image-edit-180",
-                "180°",
-                ImageViewCommand::RotateView180,
-                cx,
-            ))
-            .child(button(
-                "image-edit-flip-h",
-                "Flip H",
-                ImageViewCommand::FlipViewHorizontal,
-                cx,
-            ))
-            .child(button(
-                "image-edit-flip-v",
-                "Flip V",
-                ImageViewCommand::FlipViewVertical,
-                cx,
-            ))
-            .child(div().w(px(6.)))
-            // Selection tools (#449): the verbs over a committed selection
-            // (invert, copy/cut/delete, crop/zoom to it) live in the
-            // palette and context menu; the toolbar arms the tools.
-            .child(button(
-                "image-sel-rect",
-                "Rect Select",
-                ImageViewCommand::SelectRectangle,
-                cx,
-            ))
-            .child(button(
-                "image-sel-ellipse",
-                "Oval Select",
-                ImageViewCommand::SelectEllipse,
-                cx,
-            ))
-            .child(button(
-                "image-sel-lasso",
-                "Lasso",
-                ImageViewCommand::SelectLasso,
-                cx,
-            ))
-            .child(button(
-                "image-sel-smart-lasso",
-                "Smart Lasso",
-                ImageViewCommand::SelectSmartLasso,
-                cx,
-            ))
-            .child(button(
-                "image-sel-alpha",
-                "Instant Alpha",
-                ImageViewCommand::SelectInstantAlpha,
-                cx,
-            ))
-            .child(div().w(px(6.)))
-            // Markup tools (#454): the same registry commands the palette
-            // and context menu show; drags place items as undoable ops.
-            // The image-only kinds (polygon, star, bubble) and the
-            // signature picker ride the palette and context menu.
-            .child(button(
-                "image-markup-select",
-                "Markup",
-                ImageViewCommand::MarkupSelect,
-                cx,
-            ))
-            .child(button(
-                "image-markup-rect",
-                "□",
-                ImageViewCommand::MarkupRectangle,
-                cx,
-            ))
-            .child(button(
-                "image-markup-oval",
-                "◯",
-                ImageViewCommand::MarkupOval,
-                cx,
-            ))
-            .child(button(
-                "image-markup-arrow",
-                "➔",
-                ImageViewCommand::MarkupArrow,
-                cx,
-            ))
-            .child(button(
-                "image-markup-sketch",
-                "✎",
-                ImageViewCommand::MarkupInk,
-                cx,
-            ))
-            .child(button(
-                "image-markup-text",
-                "T",
-                ImageViewCommand::MarkupText,
-                cx,
-            ))
-            .child(button(
-                "image-markup-loupe",
-                "🔍",
-                ImageViewCommand::MarkupLoupe,
-                cx,
-            ))
-            .child(button(
-                "image-markup-color",
-                "Color",
-                ImageViewCommand::CycleMarkupColor,
-                cx,
-            ))
-            .child(button(
-                "image-markup-fill",
-                "Fill",
-                ImageViewCommand::CycleMarkupFill,
-                cx,
-            ))
-            .child(button(
-                "image-markup-width",
-                "≡",
-                ImageViewCommand::CycleMarkupWidth,
-                cx,
-            ))
-            .child(button(
-                "image-markup-text-size",
-                "Aa",
-                ImageViewCommand::CycleMarkupTextSize,
-                cx,
-            ))
-            .child(div().w(px(6.)))
-            .child(button(
-                "image-edit-backdrop",
-                "Background",
-                ImageViewCommand::CycleImageBackground,
-                cx,
-            ))
-            .child(div().w(px(6.)))
-            .child(button(
-                "image-edit-save",
-                "Save",
-                ImageViewCommand::SaveEdits,
-                cx,
-            ))
-            .child(button(
-                "image-edit-copy",
-                "Save Copy",
-                ImageViewCommand::SaveCopy,
-                cx,
-            ))
-            .child(button(
-                "image-edit-revert",
-                "Revert",
-                ImageViewCommand::RevertToSaved,
-                cx,
-            ))
-            .child(button(
-                "image-edit-done",
-                "Done",
-                ImageViewCommand::ToggleEdit,
-                cx,
-            ));
-        let dirty_dot = self.edits.is_dirty().then(|| {
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(cx.theme().warning)
-                .mr_1()
-        });
-        Some(
-            div()
-                .absolute()
-                .top_2()
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .children(dirty_dot)
-                        .child(toolbar),
-                )
-                .into_any_element(),
-        )
     }
 
     /// Switch to the embedded representation at `index` (#434): re-decode
@@ -4362,6 +4183,14 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         self.read(cx).offers_command(command, cx)
     }
 
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        let Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command)) = *command
+        else {
+            return None;
+        };
+        self.read(cx).unavailable_reason(command)
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -4439,10 +4268,31 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        Some(crate::toolbar::ToolbarLive::new(
-            &crate::toolbar::image::DECL,
-        ))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let view = self.read(cx);
+        let img = |c| Command::Viewer(crate::viewer_commands::ViewerCommand::Image(c));
+        let editing = view.editing && !view.svg_split;
+        let mut active = Vec::new();
+        if let Some(tool) = view.selection.tool {
+            active.push(img(tool.command()));
+        }
+        if let Some(tool) = view.markup.tool {
+            active.push(img(tool.command()));
+        }
+        if view.live_text_active() {
+            active.push(img(ImageViewCommand::ToggleLiveText));
+        }
+        let style = (editing && view.can_mark_up()).then(|| view.style_control());
+        Some(crate::toolbar::ToolbarLive {
+            shown: view.probed && view.error.is_none(),
+            editing,
+            can_undo: view.edits.can_undo(),
+            can_redo: view.edits.can_redo(),
+            view: usize::from(editing),
+            active,
+            style,
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::image::DECL)
+        })
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
@@ -4713,7 +4563,6 @@ impl Render for ImageView {
             .children(self.loupe_lens(window, cx))
             .children(self.adjust_card(cx))
             .children(self.profile_card(cx))
-            .children(self.edit_toolbar(cx))
             .context_menu(context_menu);
 
         let body = if self.svg_split

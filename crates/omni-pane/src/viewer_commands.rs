@@ -249,6 +249,12 @@ pub(crate) enum ImageViewCommand {
     CycleMarkupFill,
     CycleMarkupWidth,
     CycleMarkupTextSize,
+    /// Set markup style explicitly from the shared Style popover (#720).
+    /// No palette rows; the popover's swatches and chips dispatch them.
+    SetMarkupColor(usize),
+    SetMarkupFill(Option<usize>),
+    SetMarkupWidth(u8),
+    SetMarkupTextSize(u8),
     /// Reopen the selected callout's text editor.
     EditMarkupText,
     /// Open the shared signature library picker (#454): the encrypted
@@ -317,6 +323,10 @@ impl ImageViewCommand {
                     | Self::CycleMarkupFill
                     | Self::CycleMarkupWidth
                     | Self::CycleMarkupTextSize
+                    | Self::SetMarkupColor(_)
+                    | Self::SetMarkupFill(_)
+                    | Self::SetMarkupWidth(_)
+                    | Self::SetMarkupTextSize(_)
                     | Self::EditMarkupText
                     | Self::AddSignature
                     | Self::PlaceSignature(_) // Save Copy decodes upright pixels and writes one frame;
@@ -485,6 +495,10 @@ impl ImageViewCommand {
             | Self::CycleMarkupFill
             | Self::CycleMarkupWidth
             | Self::CycleMarkupTextSize
+            | Self::SetMarkupColor(_)
+            | Self::SetMarkupFill(_)
+            | Self::SetMarkupWidth(_)
+            | Self::SetMarkupTextSize(_)
             | Self::EditMarkupText
             | Self::AddSignature
             | Self::PlaceSignature(_) => None,
