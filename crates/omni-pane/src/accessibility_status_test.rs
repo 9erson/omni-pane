@@ -113,8 +113,11 @@ fn toasts_are_announced_without_moving_focus(cx: &mut TestAppContext) {
         ["Saved a copy", "Moved a.txt to Trash"]
     );
     assert!(
-        tree.node(Role::Button, "Undo")
-            .offers(AccessibleAction::Click)
+        // The toolbar has an Undo of its own.
+        tree.all(Role::Button)
+            .iter()
+            .any(|button| button.name().as_deref() == Some("Undo")
+                && button.offers(AccessibleAction::Click))
     );
     assert_eq!(tree.focused().map(|node| node.name()), before);
 }

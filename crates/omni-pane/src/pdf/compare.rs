@@ -1310,10 +1310,7 @@ impl TabCapabilities for Entity<CompareView> {
             cx.notify();
         });
     }
-    fn toolbar_state(
-        &self,
-        _: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
         None
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {

@@ -1,7 +1,6 @@
-//! Windowed Inspector tests (issue #255): the Transforms section dispatches
-//! through the workspace's unified command runner (single-undo buffer edit,
-//! ⌘K-identical MRU), and section collapse state is runtime-only per window
-//! — default expanded, toggling never touches persistence.
+//! Windowed Inspector tests (issue #255): section collapse state is
+//! runtime-only per window — default expanded, toggling never touches
+//! persistence.
 
 use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
@@ -9,7 +8,7 @@ use omni_core::Store;
 use std::path::PathBuf;
 
 use crate::commands::Command;
-use crate::inspector::{InspectorSection, inspector_transforms};
+use crate::inspector::InspectorSection;
 use crate::{Database, Preferences, Workspace};
 
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
@@ -63,30 +62,8 @@ fn text_workspace(
     (window, path, workspace)
 }
 
-fn editor_buffer(workspace: &Entity<Workspace>, cx: &mut gpui::App) -> String {
-    workspace.update(cx, |workspace, cx| {
-        let current = workspace.state.current();
-        let doc = match &workspace.state.tabs()[&current].resource {
-            omni_core::Resource::Editor(id) => *id,
-            other => panic!("expected an editor tab, got {other:?}"),
-        };
-        workspace
-            .views
-            .get(&current)
-            .and_then(|v| v.as_editor())
-            .map(|input| input.read(cx).value().to_string())
-            .unwrap_or_else(|| {
-                workspace
-                    .buffers
-                    .get(doc)
-                    .map(|b| b.text().to_string())
-                    .unwrap_or_default()
-            })
-    })
-}
-
-/// Dispatch a command the same way an Inspector Transforms button does:
-/// through the workspace's unified `run`.
+/// Dispatch a command the way an Inspector button does: through the
+/// workspace's unified `run`.
 fn run_as_button_does(
     window: &gpui::WindowHandle<Root>,
     workspace: &Entity<Workspace>,
@@ -100,52 +77,6 @@ fn run_as_button_does(
             });
         })
         .unwrap();
-}
-
-#[gpui::test]
-fn transforms_dispatch_through_the_unified_runner_with_single_undo(cx: &mut TestAppContext) {
-    let (window, _path, workspace) = text_workspace(cx);
-    cx.run_until_parked();
-
-    // The active tab is a text editor: the descriptor offers exactly the
-    // 8 text transforms.
-    let labels = cx.update(|cx| {
-        workspace.update(cx, |workspace, _cx| {
-            let current = workspace.state.current();
-            let tab = workspace.state.tab(current);
-            let (sniffed, pathed) = match tab.map(|t| &t.resource) {
-                Some(omni_core::Resource::Editor(doc)) => workspace.json_gate_languages(*doc),
-                _ => (String::new(), String::new()),
-            };
-            inspector_transforms(tab, Some(sniffed.as_str()), Some(pathed.as_str()), None)
-                .into_iter()
-                .map(|(label, _)| label.to_owned())
-                .collect::<Vec<_>>()
-        })
-    });
-    assert_eq!(labels.len(), 8, "text editor transforms: {labels:?}");
-
-    // Dispatching Sort Lines sorts the buffer and records the same MRU
-    // entry ⌘K would.
-    run_as_button_does(&window, &workspace, cx, Command::SortLines);
-    cx.run_until_parked();
-    let buffer = cx.update(|cx| editor_buffer(&workspace, cx));
-    assert_eq!(buffer, "apple\nbanana\nbanana\n");
-    let rank = cx
-        .update(|cx| workspace.update(cx, |workspace, _| workspace.command_mru.rank("Sort Lines")));
-    assert_eq!(rank, Some(0), "MRU identical to ⌘K");
-
-    // One undo step reverts the whole transform (single-undo semantics).
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.route_editor_history(false, window, cx)
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
-    let buffer = cx.update(|cx| editor_buffer(&workspace, cx));
-    assert_eq!(buffer, "banana\napple\nbanana\n");
 }
 
 #[gpui::test]

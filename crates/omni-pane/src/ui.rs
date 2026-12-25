@@ -667,12 +667,8 @@ impl Workspace {
                 }),
             );
         let body = self.pane_drop(pane_id, body, cx);
-        // Contextual 28px tab toolbar (issue #254): descriptor built from the
-        // active tab's multi-view state; left-aligned tool buttons and the
-        // right-aligned neutral segmented Views group dispatch through the
-        // unified runner with activation-before-dispatch (per-pane toolbars
-        // must activate their own pane's tab first). Hidden entirely for
-        // single-view/plain tabs and single-tab Zen, matching the strip rule.
+        // The docked toolbar (#713), hidden for a tab with nothing to show and
+        // for single-tab Zen, matching the strip rule.
         let toolbar_el = if !self.toolbar_hidden_for_zen(pane.tabs.len()) {
             self.render_tab_toolbar(pane.active, w, cx)
         } else {
@@ -1040,7 +1036,7 @@ impl Workspace {
 /// AppKit popup on macOS, controlled popover elsewhere, then dispatch the
 /// selected command through the unified runner with
 /// activation-before-dispatch on the triggering pane.
-fn present_pane_header_menu(
+pub(crate) fn present_pane_header_menu(
     _this: &mut Workspace,
     descriptor: MenuDescriptor<crate::commands::Command>,
     trigger: TriggerRect,
@@ -1750,70 +1746,8 @@ impl Render for Workspace {
                             .as_ref()
                             .filter(|r| r.target == crate::RenameTarget::Inspector(current_id))
                             .map(|r| r.input.clone());
-                        // Tab-aware transforms descriptor: the same registry
-                        // guards the palette uses, so Inspector buttons and
-                        // ⌘K always offer the same verbs for this tab.
-                        let tab = self.state.tab(current_id);
-                        // #309/#331: while a Get Info override (or a live
-                        // multi-selection summary) binds the Inspector,
-                        // transform verbs (active-tab scoped) hide;
-                        // metadata-only display.
-                        let transforms_tab = if inspected.is_some()
-                            || summary.is_some()
-                            || self.views.get(&current_id).is_some_and(|v| v.is_large())
-                        {
-                            None
-                        } else {
-                            tab
-                        };
-                        let (sniffed_json_language, pathed_json_language) =
-                            match tab.map(|t| &t.resource) {
-                                Some(Resource::Editor(doc)) => self.json_gate_languages(*doc),
-                                _ => (String::new(), String::new()),
-                            };
-                        let image = match self.views.get(&current_id) {
-                            Some(crate::tab_view::TabView::Image(view))
-                                if transforms_tab.is_some() =>
-                            {
-                                Some(view.read(cx))
-                            }
-                            _ => None,
-                        };
-                        let transforms = crate::inspector::inspector_rows(
-                            transforms_tab,
-                            Some(sniffed_json_language.as_str()),
-                            Some(pathed_json_language.as_str()),
-                            active_path,
-                            image,
-                        );
-                        let transforms = self.inspector_actions(transforms, w, cx);
-                        // #624: a multi-selection replaces single-target
-                        // transforms with the batch verbs that apply to it.
-                        let transforms = match &summary {
-                            Some(_) => self.batch_transforms(cx),
-                            None => {
-                                // #641: a row picked in a directory tab.
-                                let picked = inspected.is_none()
-                                    && self
-                                        .views
-                                        .get(&current)
-                                        .and_then(|v| v.as_directory())
-                                        .is_some_and(|f| !f.read(cx).selected_paths().is_empty());
-                                let mut rows = transforms;
-                                rows.extend(picked.then_some((
-                                    "Create Archive…",
-                                    crate::commands::Command::CreateArchive,
-                                )));
-                                rows
-                            }
-                        };
-                        // #626: presets follow their own subject, hidden
-                        // while Get Info binds the card to another file.
-                        let preset_rows = if inspected.is_some() {
-                            Vec::new()
-                        } else {
-                            self.preset_rows(cx)
-                        };
+                        // The rows the active tab's own toolbar does not hold.
+                        let transforms = self.inspector_transform_rows(w, cx);
                         let sections = self.inspector_sections;
                         let title_el = if let Some(current_summary) = &summary {
                             // #331: the dedicated summary card replaces the
@@ -2247,7 +2181,7 @@ impl Render for Workspace {
                                 // Transforms section: rendered only when the
                                 // descriptor offers at least one verb; buttons
                                 // dispatch through the unified command runner.
-                                .when(!transforms.is_empty() || !preset_rows.is_empty(), |d| {
+                                .when(!transforms.is_empty(), |d| {
                                     d.child(self.inspector_section_header(
                                         "transforms",
                                         "Transforms",
@@ -2261,10 +2195,6 @@ impl Render for Workspace {
                                             d.children(
                                                 transforms
                                                     .into_iter()
-                                                    .map(|(label, command)| {
-                                                        (label.to_owned(), command)
-                                                    })
-                                                    .chain(preset_rows)
                                                     .map(|(label, command)| {
                                                         div()
                                                         .id(SharedString::from(format!(
@@ -2597,278 +2527,6 @@ impl Workspace {
     /// Zen keeps it.
     pub(super) fn toolbar_hidden_for_zen(&self, tab_count: usize) -> bool {
         self.zen.is_on() && tab_count == 1
-    }
-
-    /// The GPUI-free toolbar descriptor for a tab: `None` on single-view /
-    /// plain tabs. Markdown source mode is an Editor tab with markdown
-    /// identity, classified here from the tab path.
-    pub(super) fn tab_toolbar_descriptor(
-        &self,
-        tab: Id,
-        cx: &App,
-    ) -> Option<omni_core::tab_toolbar::TabToolbar> {
-        use omni_core::tab_toolbar::{ToolbarViewKind, build_tab_toolbar};
-        if self
-            .views
-            .get(&tab)
-            .is_some_and(|view| view.is_large() || view.is_error())
-        {
-            return None;
-        }
-        let (kind, edit_mode, dirty) =
-            match self.views.get(&tab).and_then(|view| view.toolbar_state(cx)) {
-                Some(state) => state,
-                None => {
-                    let is_editor = matches!(
-                        self.state.tab(tab).map(|t| &t.resource),
-                        Some(Resource::Editor(_))
-                    );
-                    let path = self.path(tab);
-                    let markdown_source = is_editor
-                        && path.is_some_and(|p| {
-                            omni_core::viewer::markdown_format_from_extension(p).is_some()
-                        });
-                    // Other editor tabs: Python scripts (`.py`) derive the
-                    // Run item directly from the current path — untitled
-                    // scratchpads gain it on Save As, `.pyi` stubs and plain
-                    // editors stay chrome-free (issue #340).
-                    let html_source =
-                        is_editor && path.is_some_and(|p| omni_core::viewer::is_html_path(p));
-                    if let Some((preview, split)) = self.score_mode(tab) {
-                        let dirty = self.dirty(tab, cx);
-                        return Some(
-                            build_tab_toolbar(ToolbarViewKind::Score, dirty || !preview, dirty)
-                                .view_mode(preview, split),
-                        );
-                    }
-                    if is_editor && !markdown_source && !html_source {
-                        if let Some(toolbar) = omni_core::tab_toolbar::python_editor_run_toolbar(
-                            path.map(|p| p.as_path()),
-                        ) {
-                            return Some(toolbar);
-                        }
-                        // JSON editors (issue #256): a `.json` path is the
-                        // truth for file-backed tabs; an untitled scratchpad
-                        // qualifies when its buffer content sniffs as JSON.
-                        // Re-derived every render, so Save As to a `.json`
-                        // name (or retyping a scratchpad) updates live.
-                        let sniffs_json = path.is_none()
-                            && self.state.tab(tab).and_then(|t| match &t.resource {
-                                omni_core::Resource::Editor(doc) => self
-                                    .buffers
-                                    .text(*doc)
-                                    .map(omni_core::buffers::json_content_sniffs),
-                                _ => None,
-                            }) == Some(true);
-                        return omni_core::tab_toolbar::json_editor_toolbar(
-                            path.map(|p| p.as_path()),
-                            sniffs_json || self.json_split(tab),
-                        )
-                        .map(|toolbar| toolbar.json_split(self.json_split(tab)));
-                    }
-                    (markdown_source || html_source).then(|| {
-                        let dirty = self.dirty(tab, cx);
-                        (
-                            if html_source {
-                                ToolbarViewKind::Html
-                            } else {
-                                ToolbarViewKind::Markdown
-                            },
-                            dirty || !self.preview_only(tab),
-                            dirty,
-                        )
-                    })?
-                }
-            };
-        let mut toolbar = build_tab_toolbar(kind, edit_mode, dirty);
-        if kind == ToolbarViewKind::Markdown {
-            let md_state = self.markdown_toolbar_state(tab);
-            toolbar = toolbar
-                .view_mode(self.preview_only(tab) || !edit_mode, md_state.split)
-                .markdown_controls(md_state);
-        }
-        if let Some(crate::tab_view::TabView::Doc(view)) = self.views.get(&tab) {
-            let view = view.read(cx);
-            if view.saves_in_place() {
-                toolbar = toolbar.document_structure(view.has_tables());
-            } else {
-                // #405: a copy-only save would drop formatting, so its
-                // toolbar group hides with the structural verbs.
-                toolbar = toolbar.document_formatting(false);
-            }
-        }
-        if kind == ToolbarViewKind::Html {
-            let (has_outline, open) = self.html_outline_state(tab);
-            toolbar = toolbar
-                .view_mode(self.preview_only(tab) || !edit_mode, self.html_split(tab))
-                .html_outline(has_outline, open);
-        }
-        (!toolbar.is_empty()).then_some(toolbar)
-    }
-
-    /// Contextual 28px tab toolbar for the pane's active tab (issue #254),
-    /// rendered below the tab strip when the GPUI-free descriptor
-    /// (`omni_core::tab_toolbar`) is non-empty — the four multi-view formats
-    /// only. Left tool buttons and the neutral segmented Views group
-    /// dispatch through the unified command runner with
-    /// activation-before-dispatch, so every click preserves unsaved-content
-    /// protection, undo history and Markdown tab/buffer identity.
-    fn render_tab_toolbar(
-        &self,
-        tab: Id,
-        w: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        use omni_core::tab_toolbar::ToolbarIcon;
-        let Some(toolbar) = self.tab_toolbar_descriptor(tab, cx) else {
-            return None;
-        };
-        let icon = |semantic| match semantic {
-            ToolbarIcon::Eye => Some(IconName::Eye),
-            // JSON tool glyphs (#256) — the closest matches in the bundled
-            // Lucide set; unmapped segments (pencil/play/table/save) still
-            // render label-only.
-            ToolbarIcon::Format => Some(IconName::SortAscending),
-            ToolbarIcon::Minify => Some(IconName::Minimize),
-            ToolbarIcon::Validate => Some(IconName::CircleCheck),
-            ToolbarIcon::Tree => Some(IconName::Frame),
-            ToolbarIcon::Outline => Some(IconName::BookOpen),
-            // Follow/Unlink renders label-only to stay visually quiet beside
-            // the Preview eye icon.
-            ToolbarIcon::Follow => None,
-            _ => None,
-        };
-        let left: Vec<AnyElement> = toolbar
-            .left_buttons()
-            .iter()
-            .map(|button| {
-                let button = *button;
-                let command = crate::tab_view::TabView::toolbar_command(button.action);
-                div()
-                    .id(SharedString::from(format!(
-                        "toolbar-left-{}-{tab}",
-                        button.label.to_lowercase()
-                    )))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_size(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .overflow_hidden()
-                    // Narrow-pane collapse (#256): the icon stays fixed and
-                    // the label shrinks/truncates first, so a tight split
-                    // pane degrades toward icon-only without clipping or
-                    // wrapping; the tooltip always carries the full label.
-                    .when_some(icon(button.icon), |d, i| {
-                        d.child(Icon::new(i).size(px(13.)).flex_shrink_0())
-                    })
-                    .child(div().min_w_0().truncate().child(button.label))
-                    .role(Role::Button)
-                    .aria_label(button.label)
-                    .aria_description(commands::tooltip_text(button.tooltip, command, w))
-                    .when(button.enabled, |d| {
-                        let text = commands::tooltip_text(button.tooltip, command, w);
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(cx.theme().background))
-                            .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-                    })
-                    .when(!button.enabled, |d| {
-                        d.text_color(cx.theme().muted_foreground).opacity(0.6)
-                    })
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if !button.enabled {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        this.activate(tab, w, cx);
-                        this.run(command, w, cx);
-                    }))
-                    .a11y_disabled(!button.enabled)
-                    .into_any_element()
-            })
-            .collect();
-        let views: Vec<AnyElement> = toolbar
-            .views()
-            .into_iter()
-            .flatten()
-            .map(|option| {
-                let option = *option;
-                let command = crate::tab_view::TabView::toolbar_command(option.action);
-                div()
-                    .id(SharedString::from(format!(
-                        "toolbar-view-{}-{tab}",
-                        option.label.to_lowercase()
-                    )))
-                    .px_2()
-                    .py_0p5()
-                    .text_size(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .when_some(icon(option.icon), |d, i| {
-                        d.child(Icon::new(i).size(px(13.)))
-                    })
-                    .child(option.label)
-                    .role(Role::RadioButton)
-                    .aria_label(option.label)
-                    .aria_toggled(option.active.into())
-                    // Neutral emphasis: background + border on the active
-                    // segment — never the primary accent CTA.
-                    .when(option.active, |d| {
-                        d.bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_sm()
-                    })
-                    .when(!option.active, |d| {
-                        d.cursor_pointer()
-                            .text_color(cx.theme().muted_foreground)
-                            .hover(|s| s.bg(cx.theme().background))
-                    })
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if option.active {
-                            return;
-                        }
-                        cx.stop_propagation();
-                        this.activate(tab, w, cx);
-                        this.run(command, w, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        Some(
-            div()
-                .id(("tab-toolbar", tab))
-                .role(Role::Toolbar)
-                .h(px(28.))
-                .flex_shrink_0()
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_size(px(12.))
-                .bg(cx.theme().muted)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .overflow_hidden()
-                .child(div().flex().items_center().gap_1().children(left))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_0p5()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .p_0p5()
-                        .children(views),
-                )
-                .into_any_element(),
-        )
     }
 
     /// A collapsible Inspector section header: chevron plus label, clicking

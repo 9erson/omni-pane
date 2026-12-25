@@ -142,6 +142,10 @@ pub struct MenuItem<T> {
     pub command: T,
     /// Result of the shared activation rule for this entry.
     pub activates_target: bool,
+    /// Whether the entry carries a check mark: a tool or choice that is on.
+    pub checked: bool,
+    /// Why a disabled entry cannot run, shown and read with its label.
+    pub reason: Option<String>,
 }
 
 impl<T> MenuItem<T> {
@@ -153,6 +157,16 @@ impl<T> MenuItem<T> {
             enabled: true,
             command,
             activates_target: activates_target(MenuCommandScope::Pane),
+            checked: false,
+            reason: None,
+        }
+    }
+
+    /// The label as presented: a disabled entry says why.
+    pub fn title(&self) -> String {
+        match &self.reason {
+            Some(reason) if !self.enabled => format!("{} — {reason}", self.label),
+            _ => self.label.clone(),
         }
     }
 

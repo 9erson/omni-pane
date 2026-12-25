@@ -325,10 +325,7 @@ impl TabCapabilities for ErrorTab {
 
     fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
 
-    fn toolbar_state(
-        &self,
-        _: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
         None
     }
 
@@ -762,13 +759,6 @@ impl TabView {
         self.capabilities().live_title(cx)
     }
 
-    pub(super) fn toolbar_state(
-        &self,
-        cx: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        self.capabilities().toolbar_state(cx)
-    }
-
     pub(super) fn render(&self) -> AnyElement {
         self.capabilities().element()
     }
@@ -951,74 +941,6 @@ impl TabView {
 
     pub(super) fn is_error(&self) -> bool {
         matches!(self, Self::Error(_))
-    }
-
-    /// The command a descriptor action resolves to for the unified runner.
-    /// Each descriptor action is produced by the builder for exactly one
-    /// kind, so the mapping needs no kind input.
-    pub(super) fn toolbar_command(action: omni_core::tab_toolbar::ToolbarAction) -> Command {
-        use crate::viewer_commands::{AudioCommand, DocCommand, SheetCommand, ViewerCommand};
-        use omni_core::tab_toolbar::ToolbarAction;
-        match action {
-            ToolbarAction::Save => Command::Save,
-            ToolbarAction::MarkdownPreview => Command::PreviewMarkdown,
-            ToolbarAction::MarkdownEdit => Command::EditMarkdownSource,
-            ToolbarAction::MarkdownSplit => Command::SplitMarkdown,
-            ToolbarAction::MarkdownToggleOutline => Command::ToggleMarkdownOutline,
-            ToolbarAction::MarkdownToggleFollow => Command::ToggleMarkdownFollow,
-            ToolbarAction::JsonSource => Command::EditJsonSource,
-            ToolbarAction::HtmlPreview => Command::PreviewHtml,
-            ToolbarAction::HtmlEdit => Command::EditHtmlSource,
-            ToolbarAction::HtmlSplit => Command::SplitHtml,
-            ToolbarAction::HtmlToggleOutline => Command::ToggleHtmlOutline,
-            ToolbarAction::ScorePreview => Command::PreviewScore,
-            ToolbarAction::ScoreEdit => Command::EditScoreSource,
-            ToolbarAction::ScoreSplit => Command::SplitScore,
-            ToolbarAction::WordToggleEdit => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit))
-            }
-            ToolbarAction::WordBold => Command::Viewer(ViewerCommand::Doc(DocCommand::Bold)),
-            ToolbarAction::WordItalic => Command::Viewer(ViewerCommand::Doc(DocCommand::Italic)),
-            ToolbarAction::WordUnderline => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::Underline))
-            }
-            ToolbarAction::WordStrikethrough => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::Strikethrough))
-            }
-            ToolbarAction::WordCycleHeading => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::CycleHeading))
-            }
-            ToolbarAction::WordToggleList => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleList))
-            }
-            ToolbarAction::WordFind => Command::Viewer(ViewerCommand::Doc(DocCommand::OpenFind)),
-            ToolbarAction::WordAddParagraph => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::AddParagraph))
-            }
-            ToolbarAction::WordRemoveParagraph => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::RemoveParagraph))
-            }
-            ToolbarAction::WordNextCell => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::NextCell))
-            }
-            ToolbarAction::WordPreviousCell => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::PreviousCell))
-            }
-            ToolbarAction::WordClearCell => {
-                Command::Viewer(ViewerCommand::Doc(DocCommand::ClearCell))
-            }
-            ToolbarAction::SpreadsheetToggleEdit => {
-                Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit))
-            }
-            ToolbarAction::AudioToggleEdit => {
-                Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit))
-            }
-            ToolbarAction::RunPython => Command::RunPythonScript,
-            ToolbarAction::FormatJson => Command::FormatJson,
-            ToolbarAction::MinifyJson => Command::MinifyJson,
-            ToolbarAction::ValidateJson => Command::ValidateJson,
-            ToolbarAction::OpenJsonTree => Command::ShowJsonTree,
-        }
     }
 }
 

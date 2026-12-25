@@ -27,6 +27,7 @@ pub(crate) struct PaneMenuPopoverEntry {
     /// `None` for a non-dispatchable row (a separator divider).
     pub command: Option<Command>,
     pub enabled: bool,
+    pub checked: bool,
     /// True for a descriptor separator row: rendered as a visual divider,
     /// never clickable.
     pub is_separator: bool,
@@ -102,13 +103,15 @@ impl PaneMenuPopover {
                         shortcut: None,
                         command: None,
                         enabled: false,
+                        checked: false,
                         is_separator: true,
                     }),
                     omni_core::pane_menu::MenuEntry::Item(item) => Some(PaneMenuPopoverEntry {
-                        label: item.label.clone(),
+                        label: item.title(),
                         shortcut: item.shortcut.clone(),
                         command: Some(to_command(item.command)),
                         enabled: item.enabled,
+                        checked: item.checked,
                         is_separator: false,
                     }),
                     // The popover presenter flattens submenus away (#324),
@@ -177,6 +180,11 @@ pub(crate) fn render_pane_menu_popover(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .when(entry.checked, |d| {
+                                d.aria_toggled(true.into()).child(gpui_component::Icon::new(
+                                    gpui_component::IconName::Check,
+                                ))
+                            })
                             .child(entry.label.clone())
                             .when_some(entry.shortcut.clone(), |d, hint| {
                                 d.child(div().text_color(theme.muted_foreground).child(hint))
@@ -243,6 +251,7 @@ mod tests {
             shortcut: None,
             command: Some(command),
             enabled: true,
+            checked: false,
             is_separator: false,
         }
     }

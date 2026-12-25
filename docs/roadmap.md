@@ -92,7 +92,7 @@ Media editing varies by format. HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG
 
 ## Workspace
 
-- [ ] Start with clean state. Confirm a numbered scratch editor accepts typing, sidebars are collapsed, appearance follows macOS, text is 13 px and no permanent toolbar or status bar appears.
+- [ ] Start with clean state. Confirm a numbered scratch editor accepts typing, sidebars are collapsed, appearance follows macOS, text is 13 px and no toolbar or status bar appears.
 - [ ] Create two windows. Nest splits in both directions, drag dividers and tabs, then close a leaf. Confirm the other window stays unchanged.
 - [ ] Preview two files in succession. Pin one and edit another. Verify subsequent previews preserve both.
 - [ ] Fuzzy-search with ⌘K, execute by keyboard and compare the result with the same context command.

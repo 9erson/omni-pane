@@ -115,6 +115,14 @@ impl Buffer {
         true
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Step backward one undo entry, returning the restored text if available.
     pub fn undo(&mut self) -> Option<&str> {
         let previous = self.undo.pop()?;

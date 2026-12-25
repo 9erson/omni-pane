@@ -855,12 +855,13 @@ impl TabCapabilities for Entity<ScoreView> {
             }
         });
     }
-    fn toolbar_state(
-        &self,
-        cx: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        let kind = omni_core::tab_toolbar::ToolbarViewKind::Score;
-        self.read(cx).has_source().then_some((kind, false, false))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(crate::toolbar::ToolbarLive {
+            // Without plain MusicXML there is no source to switch to.
+            shown: self.read(cx).has_source(),
+            editing: false,
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::score::DECL)
+        })
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.read(cx).focus_handle(cx))

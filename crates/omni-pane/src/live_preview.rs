@@ -247,6 +247,15 @@ impl Preview {
     }
 }
 
+/// What a rendered Markdown page offers for finding one's way around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MarkdownToolbarState {
+    pub(super) has_outline: bool,
+    pub(super) outline_open: bool,
+    pub(super) split: bool,
+    pub(super) follow: bool,
+}
+
 impl Workspace {
     pub(super) fn preview_only(&self, tab: Id) -> bool {
         self.previews
@@ -257,6 +266,12 @@ impl Workspace {
         self.previews
             .get(&tab)
             .is_some_and(|p| p.kind == Kind::Json && p.mode == Mode::Split)
+    }
+    /// Whether any tab shows `doc` beside its JSON tree.
+    pub(super) fn json_split_of(&self, doc: Id) -> bool {
+        self.previews
+            .values()
+            .any(|p| p.doc == doc && p.kind == Kind::Json && p.mode == Mode::Split)
     }
     pub(super) fn markdown_split(&self, tab: Id) -> bool {
         self.previews
@@ -296,23 +311,20 @@ impl Workspace {
 
     /// State controlling the contextual Markdown toolbar's navigation controls.
     /// Only populated in Preview or Split mode.
-    pub(super) fn markdown_toolbar_state(
-        &self,
-        tab: Id,
-    ) -> omni_core::tab_toolbar::MarkdownToolbarState {
+    pub(super) fn markdown_toolbar_state(&self, tab: Id) -> MarkdownToolbarState {
         let Some(p) = self
             .previews
             .get(&tab)
             .filter(|p| p.kind == Kind::Markdown && p.mode != Mode::Source)
         else {
-            return omni_core::tab_toolbar::MarkdownToolbarState::default();
+            return MarkdownToolbarState::default();
         };
         let has_outline = matches!(
             &p.model,
             Some(Model::Markdown(index, _))
                 if !(index.headings.is_empty() && index.tasks.is_empty())
         );
-        omni_core::tab_toolbar::MarkdownToolbarState {
+        MarkdownToolbarState {
             has_outline,
             outline_open: p.outline,
             split: p.mode == Mode::Split,

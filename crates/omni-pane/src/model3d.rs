@@ -1931,11 +1931,10 @@ impl TabCapabilities for Entity<ModelView> {
             }
         });
     }
-    fn toolbar_state(
-        &self,
-        _: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        None
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(crate::toolbar::ToolbarLive::new(
+            &crate::toolbar::model3d::DECL,
+        ))
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.focus_handle(cx))
