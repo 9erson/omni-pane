@@ -17,8 +17,8 @@ use gpui::{
     UnderlineStyle, Window, div, hash, img, prelude::*, px, relative,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    ActiveTheme, Sizable,
+    menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::document_draft::DocumentDraft;
 use omni_core::document_text::{self, Align, Document as SharedDocument, Source};

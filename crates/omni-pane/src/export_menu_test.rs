@@ -381,7 +381,15 @@ fn document_and_book_rows_follow_the_format(cx: &mut TestAppContext) {
             "Export Word Media as ZIP…",
         ]
     );
-    assert!(inspector_labels(&workspace, cx).contains(&"Convert…"));
+    assert!(!inspector_labels(&workspace, cx).contains(&"Convert…"));
+    let has_convert = window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+                .is_some_and(|tb| tb.tools().iter().any(|t| t.command == Command::Convert))
+        })
+        .unwrap();
+    assert!(has_convert);
     open(&window, &workspace, dir.join("note.rtf"), cx);
     assert_eq!(
         export_labels(&window, &workspace, cx),
@@ -468,13 +476,22 @@ fn audio_rows_are_limited_to_what_the_source_supports(cx: &mut TestAppContext) {
         wait_for(cx, name, |cx| {
             export_labels(&window, &workspace, cx) == expected
         });
-        let inspector = inspector_labels(&workspace, cx);
+        assert!(inspector_labels(&workspace, cx).is_empty());
+        let toolbar_labels: Vec<String> = window
+            .update(cx, |_, window, cx| {
+                let ws = workspace.read(cx);
+                ws.tab_toolbar(ws.state.current(), window, cx)
+                    .map(|tb| tb.tools().into_iter().map(|t| t.label.clone()).collect())
+                    .unwrap_or_default()
+            })
+            .unwrap();
+        assert!(toolbar_labels.contains(&"Edit a WAV Copy".to_owned()));
+        assert!(toolbar_labels.contains(&"Copy Audio Technical Details".to_owned()));
         // Raw AAC streams carry no tags the editor writes.
-        let mut rows = vec!["Edit a WAV Copy", "Copy Audio Technical Details"];
-        if name != "tone.aac" {
-            rows.push("Edit Audio Metadata…");
-        }
-        assert_eq!(inspector, rows);
+        assert_eq!(
+            toolbar_labels.contains(&"Edit Audio Metadata…".to_owned()),
+            name != "tone.aac"
+        );
     }
 }
 
