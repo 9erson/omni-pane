@@ -72,6 +72,18 @@ Unchecked items are targets awaiting evidence. Record the build, macOS version a
 - [x] Watermarks, page labels, headers/footers and Bates numbering: `omni-core` `pdf_stamp` tests and PDFium-backed `pdf::stamp` window tests cover preview, Apply/Undo/save, Export Copy, rotated and cropped pages, Unicode extraction and batch continuation.
 - [ ] Hands-on macOS check of the stamp panels, context menu, Inspector rows and Explorer Bates item.
 
+## VoiceOver (#251) — evidence recorded 2026-12-25
+
+Release package on macOS 27.2, temporary home folder, driven only through the macOS accessibility API and keys sent to the app.
+
+- [x] Every tab kind and overlay passes the name, repeated-name and focus checks (`accessibility_app_test`).
+- [x] Open a folder and a file, edit, save, switch and close tabs, run Split Right from the palette, toggle Wrap in Settings, and answer the unsaved-change prompt with Cancel and then Save.
+- [x] Reading order in the live tree is title strip, Explorer, tabs, content, footer, Inspector.
+- [x] Focus enters a web page and leaves it by ⌘L and by assistive focus, and returns to it after the palette closes. A terminal that ended and an address that failed are announced.
+- [x] A 10,000-entry directory with a client connected: End and Home report the new row within 50 ms, 60 arrow presses take 2.7 s of which 2.4 s is the script's own delay, and idle CPU is 0.1%.
+- [x] Audio with the tree active: 20% CPU playing, under 1.5% paused. In a 4 s sample of playback, accessibility code was under 1% of the main thread.
+- [ ] A person completes the VoiceOver walkthrough (#687). Nobody has listened to it yet.
+
 ## Known limits
 
 The editor accepts regular UTF-8 files up to 16 MiB. Larger files use read-only 64 KiB pages loaded on demand. Split views share bounded undo and redo history. File search is bounded. File-backed editors check for changes about once per second. Downloads require a new destination and report status without a percentage indicator.
