@@ -224,6 +224,7 @@ fn declarations_place_registered_commands_once() {
         ("markdown", &text::MARKDOWN),
         ("html", &text::HTML),
         ("score", &score::DECL),
+        ("score-packed", &score::PACKED),
         ("document", &doc::DECL),
         ("spreadsheet", &sheet::DECL),
         ("audio", &audio::DECL),
@@ -241,8 +242,11 @@ fn declarations_place_registered_commands_once() {
                 crate::command_registry::palette_label(&command).is_some(),
                 "{kind}: {command:?} is not registered"
             );
+            // #728: Transpose, Extract Part, Explode and Implode stay in
+            // File > Export but are explicitly allowed in the score toolbar.
             assert!(
-                !crate::command_registry::is_export(&command),
+                !crate::command_registry::is_export(&command)
+                    || test_support::allowed_export(&command),
                 "{kind}: {command:?} is an export"
             );
         }

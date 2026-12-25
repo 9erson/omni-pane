@@ -170,38 +170,68 @@ fn the_pages_follow_the_playhead_until_the_user_scrolls_away(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn the_inspector_mutes_and_solos_parts_while_they_play(cx: &mut TestAppContext) {
+fn the_toolbar_mutes_and_solos_parts_while_they_play(cx: &mut TestAppContext) {
     use crate::tab_capabilities::TabCapabilities as _;
+    use crate::toolbar::test_support::ToolbarExt as _;
+    use omni_core::tab_toolbar::GroupRow;
     if !engine() {
         return;
     }
     let h = opened(cx);
-    let toggles = |cx: &mut TestAppContext| {
-        let view = h.view(cx);
-        let media = h.window.update(cx, |_, window, cx| {
-            view.inspector_media(window, cx).unwrap()
-        });
-        let parts = media.unwrap().parts.into_iter();
-        parts
-            .map(|part| {
-                let toggles = part.toggles.into_iter();
-                toggles.map(|t| (t.on, t.command)).collect::<Vec<_>>()
+    // Inspector still lists the parts, without mute/solo toggles (#728).
+    let view = h.view(cx);
+    let media = h
+        .window
+        .update(cx, |_, window, cx| view.inspector_media(window, cx))
+        .unwrap()
+        .unwrap();
+    assert_eq!(media.parts.len(), 4);
+    assert!(media.parts.iter().all(|part| part.toggles.is_empty()));
+
+    let parts = |cx: &mut TestAppContext| {
+        let toolbar = h
+            .window
+            .update(cx, |_, window, cx| {
+                let tab = h.workspace.read(cx).state.current();
+                h.workspace.read(cx).tab_toolbar(tab, window, cx)
+            })
+            .unwrap()
+            .expect("score toolbar");
+        toolbar
+            .group(crate::toolbar::score::PARTS_ID)
+            .expect("Parts menu")
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                GroupRow::Tool(tool) => Some((tool.active == Some(true), tool.command)),
+                GroupRow::Separator => None,
             })
             .collect::<Vec<_>>()
     };
-    let (mute, solo) = (0, 1);
+    let rows = parts(cx);
+    assert_eq!(rows.len(), 8);
     h.keys(cx, "space");
-    let alto = toggles(cx)[1].clone();
-    h.run(cx, alto[mute].1);
+    // Each part contributes two rows: Mute then Solo.
+    let alto_mute = rows[2].1;
+    let bass_solo = rows[7].1;
+    h.run(cx, alto_mute);
     assert_eq!(h.listen(cx, BAR), [(0, 65), (2, 65), (3, 65)]);
-    let bass = toggles(cx)[3].clone();
-    h.run(cx, bass[solo].1);
+    h.run(cx, bass_solo);
     assert_eq!(h.listen(cx, BAR), [(3, 65)]);
-    let now = toggles(cx);
-    assert!(now[1][mute].0 && now[3][solo].0 && !now[0][mute].0);
-    h.run(cx, bass[solo].1);
-    h.run(cx, alto[mute].1);
+    let now = parts(cx);
+    assert!(now[2].0 && now[7].0 && !now[0].0);
+    h.run(cx, bass_solo);
+    h.run(cx, alto_mute);
     assert_eq!(h.listen(cx, BAR).len(), 4);
+    let toolbar = h
+        .window
+        .update(cx, |_, window, cx| {
+            let tab = h.workspace.read(cx).state.current();
+            h.workspace.read(cx).tab_toolbar(tab, window, cx)
+        })
+        .unwrap()
+        .expect("score toolbar");
+    assert!(!toolbar.is_on(alto_mute) && !toolbar.is_on(bass_solo));
 }
 
 #[gpui::test]

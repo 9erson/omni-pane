@@ -6,6 +6,20 @@ use omni_core::Id;
 use super::Toolbar;
 use crate::command_offer_test::Harness;
 use crate::commands::Command;
+use crate::viewer_commands::{PlaybackCommand, ScoreCommand, ViewerCommand};
+
+/// Score commands flagged as exports in the registry because they write a copy,
+/// yet required in the score toolbar's Transpose & Voices menu (#728). They
+/// remain in File > Export as well.
+pub(super) fn allowed_export(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::TransposeScore
+            | Command::ExtractScorePart
+            | Command::ExplodeScore
+            | Command::ImplodeScore
+    )
+}
 
 impl Harness {
     pub(crate) fn toolbar_of(&self, cx: &mut TestAppContext, tab: Id) -> Option<Toolbar> {
@@ -53,7 +67,16 @@ impl Harness {
         let available: Vec<_> = toolbar
             .available()
             .into_iter()
-            .filter(|c| !matches!(c, Command::RunPreset(_) | Command::RunPipeline(_)))
+            .filter(|c| {
+                !matches!(
+                    c,
+                    Command::RunPreset(_)
+                        | Command::RunPipeline(_)
+                        | Command::Viewer(ViewerCommand::Score(ScoreCommand::Playback(
+                            PlaybackCommand::ToggleMute(_) | PlaybackCommand::ToggleSolo(_)
+                        )))
+                )
+            })
             .collect();
         for command in &available {
             assert!(offered.contains(command), "⌘K does not offer {command:?}");
@@ -62,7 +85,7 @@ impl Harness {
         for tool in toolbar.tools() {
             assert!(!tool.label.is_empty(), "{:?} has no name", tool.command);
             assert!(
-                !crate::command_registry::is_export(&tool.command),
+                !crate::command_registry::is_export(&tool.command) || allowed_export(&tool.command),
                 "{:?} is an export",
                 tool.command
             );
