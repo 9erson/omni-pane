@@ -1,5 +1,7 @@
 use super::{Command, name};
+use crate::surface_a11y::announce;
 use crate::text_input::SetText as _;
+use gpui::Role;
 mod hidden;
 mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -2954,6 +2956,7 @@ impl SheetView {
     fn cell_editor(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         self.editor_host("sheet-cell-editor", cx).size_full().child(
             gpui_component::input::Input::new(&self.edit_input)
+                .aria_label("Cell editor")
                 .appearance(false)
                 .h_full()
                 .py_0()
@@ -2985,6 +2988,7 @@ impl SheetView {
                 .h_full()
                 .child(
                     gpui_component::input::Input::new(&self.edit_input)
+                        .aria_label("Formula bar")
                         .appearance(false)
                         .h_full(),
                 )
@@ -3006,6 +3010,14 @@ impl SheetView {
         div()
             .id("sheet-formula-bar")
             .debug_selector(|| "sheet-formula-bar".into())
+            // The selected cell: its address is the name, its content the
+            // value.
+            .role(Role::Group)
+            .aria_label(format!(
+                "Cell {}",
+                address((sheet.start.0 + r as u32, sheet.start.1 + c as u32))
+            ))
+            .aria_value(self.raw_value(sheet, r, c))
             .flex()
             .items_center()
             .gap_2()
@@ -3208,6 +3220,9 @@ impl SheetView {
             header = header.child(
                 div()
                     .id(("sheet-header-cell", j))
+                    .role(Role::Button)
+                    .aria_label(format!("Column {label}"))
+                    .aria_selected(sorted)
                     .absolute()
                     .left(px(self.screen_x(j) as f32))
                     .bg(cx.theme().muted)
@@ -3286,6 +3301,7 @@ impl SheetView {
         };
         let mut strip = div()
             .id("sheet-tab-strip")
+            .role(Role::TabList)
             .flex_shrink_0()
             .h(px(STRIP_HEIGHT as f32))
             .w_full()
@@ -3304,6 +3320,10 @@ impl SheetView {
             strip = strip.child(
                 div()
                     .id(("sheet-tab", index))
+                    .role(Role::Tab)
+                    .aria_label(name_label.clone())
+                    .aria_selected(active)
+                    .aria_position_in_set(index + 1)
                     .h_full()
                     .px_2()
                     .flex()
@@ -3940,7 +3960,11 @@ impl SheetView {
                             .w(px(146.))
                             .flex_shrink_0()
                             .key_context(crate::command_registry::KEY_CTX_SHEET_FIND)
-                            .child(gpui_component::input::Input::new(&self.query).small()),
+                            .child(
+                                gpui_component::input::Input::new(&self.query)
+                                    .aria_label("Find")
+                                    .small(),
+                            ),
                     )
                     .child(button("sheet-find-prev", "Prev".into(), A::FindPrev))
                     .child(button("sheet-find-next", "Next".into(), A::Find))
@@ -3950,7 +3974,11 @@ impl SheetView {
                             .w(px(96.))
                             .flex_shrink_0()
                             .key_context(crate::command_registry::KEY_CTX_SHEET_GOTO)
-                            .child(gpui_component::input::Input::new(&self.go_to_input).small()),
+                            .child(
+                                gpui_component::input::Input::new(&self.go_to_input)
+                                    .aria_label("Go To cell")
+                                    .small(),
+                            ),
                     )
                     .child(button("sheet-reset", "Reset".into(), A::Reset))
                     .child(button(
@@ -3991,10 +4019,11 @@ impl SheetView {
                 let mut compose = bar("sheet-filter-composer")
                     .child("Filter".to_string())
                     .child(
-                        div()
-                            .w(px(130.))
-                            .flex_shrink_0()
-                            .child(gpui_component::input::Input::new(&self.filter_input).small()),
+                        div().w(px(130.)).flex_shrink_0().child(
+                            gpui_component::input::Input::new(&self.filter_input)
+                                .aria_label("Filter")
+                                .small(),
+                        ),
                     )
                     .child(button(
                         "sheet-filter-op",
@@ -4717,7 +4746,23 @@ impl Render for SheetView {
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(self.controls(cx))
-            .child(div().flex_1().min_h_0().relative().child(content));
+            .child(div().flex_1().min_h_0().relative().child(content))
+            .children(self.loaded.as_ref().and_then(|sheet| {
+                let name = sheet.sheet_names.get(self.sheet as usize)?;
+                Some(announce("sheet-announcement", format!("Sheet {name}")))
+            }))
+            // The grid is painted, so the selected cell is said instead.
+            .children(self.loaded.as_ref().and_then(|sheet| {
+                let (r, c) = self.selected_source()?;
+                Some(announce(
+                    "cell-announcement",
+                    format!(
+                        "Cell {} {}",
+                        address((sheet.start.0 + r as u32, sheet.start.1 + c as u32)),
+                        self.raw_value(sheet, r, c)
+                    ),
+                ))
+            }));
 
         div()
             .id("sheet-viewer-menu")

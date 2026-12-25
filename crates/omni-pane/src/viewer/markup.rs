@@ -14,6 +14,7 @@
 use super::ImageView;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
+use gpui::Role;
 use gpui::{AnyElement, App, Context, Pixels, Window, canvas, div, point, prelude::*, px};
 use gpui_component::{ActiveTheme, Sizable as _, input::InputState};
 use omni_core::image_edit::ImageEditOp;
@@ -853,7 +854,11 @@ impl ImageView {
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
-                        .child(gpui_component::input::Input::new(&input).xsmall()),
+                        .child(
+                            gpui_component::input::Input::new(&input)
+                                .aria_label("Markup text")
+                                .xsmall(),
+                        ),
                 )
         });
 
@@ -892,6 +897,8 @@ impl ImageView {
                 ));
                 div()
                     .id(("image-signature-row", index))
+                    .role(Role::Button)
+                    .aria_label(format!("Place signature {}", index + 1))
                     .px_2()
                     .py_1()
                     .text_size(px(12.))
@@ -924,6 +931,8 @@ impl ImageView {
             let run = run.clone();
             div()
                 .id("image-signature-cancel")
+                .role(Role::Button)
+                .aria_label("Cancel")
                 .px_2()
                 .py_1()
                 .text_size(px(12.))

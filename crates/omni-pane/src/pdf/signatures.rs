@@ -1172,11 +1172,17 @@ impl PdfView {
                 .signature_typed_input
                 .clone()
                 .expect("typed input exists while the panel is open");
-            card = card.child(Input::new(&typed_input).small()).child(
-                crate::ui::labeled_button("sig-font", gpui_component::Size::Small)
-                    .label(format!("Font: {font_label}"))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_capture_font(cx))),
-            );
+            card = card
+                .child(
+                    Input::new(&typed_input)
+                        .aria_label("Signature text")
+                        .small(),
+                )
+                .child(
+                    crate::ui::labeled_button("sig-font", gpui_component::Size::Small)
+                        .label(format!("Font: {font_label}"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cycle_capture_font(cx))),
+                );
         }
 
         // Name field + save.
@@ -1184,13 +1190,15 @@ impl PdfView {
             .signature_name_input
             .clone()
             .expect("name input exists while the panel is open");
-        card = card.child(Input::new(&name_input).small()).child(
-            crate::ui::labeled_button("sig-save", gpui_component::Size::Small)
-                .label("Save & Place")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.commit_signature_capture(window, cx);
-                })),
-        );
+        card = card
+            .child(Input::new(&name_input).aria_label("Signature name").small())
+            .child(
+                crate::ui::labeled_button("sig-save", gpui_component::Size::Small)
+                    .label("Save & Place")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.commit_signature_capture(window, cx);
+                    })),
+            );
         if let Some(status) = status {
             card = card.child(div().text_xs().text_color(cx.theme().danger).child(status));
         }

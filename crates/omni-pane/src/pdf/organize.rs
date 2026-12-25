@@ -111,6 +111,7 @@ fn chip(
     crate::ui::labeled_button(id, gpui_component::Size::Small)
         .label(label)
         .when(selected, |b| b.primary())
+        .toggled(selected)
         .on_click(cx.listener(move |this, _, _, cx| {
             pick(this, cx);
             cx.notify();

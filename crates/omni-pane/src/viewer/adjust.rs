@@ -440,7 +440,11 @@ impl ImageView {
                     .items_center()
                     .gap_2()
                     .child(div().w(px(76.)).child((*param).label()))
-                    .child(div().flex_1().child(Slider::new(slider)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Slider::new(slider).accessibility_label((*param).label())),
+                    )
                     .child(
                         div()
                             .w(px(52.))

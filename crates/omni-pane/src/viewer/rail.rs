@@ -4,6 +4,8 @@
 //! paint straight from the decoded animation, so they hold nothing extra.
 use super::*;
 use crate::viewer_commands::ViewerCommand;
+use gpui::Role;
+use gpui::StatefulInteractiveElement as _;
 use gpui::{AnyElement, ScrollStrategy, UniformListScrollHandle, uniform_list};
 use std::ops::Range;
 
@@ -152,6 +154,10 @@ impl ImageView {
         Some(
             div()
                 .id(("animation-frame", index))
+                .role(Role::ListBoxOption)
+                .aria_label(format!("Frame {}, {delay} ms", index + 1))
+                .aria_selected(index == self.transport.frame)
+                .aria_position_in_set(index + 1)
                 .w_full()
                 .h(px(124.))
                 .flex()
@@ -261,6 +267,11 @@ impl ImageView {
         let run = self.shell.workspace_run.clone();
         div()
             .id(("tiff-page", index))
+            .role(Role::ListBoxOption)
+            .aria_label(format!("Page {}", index + 1))
+            .aria_selected(index == self.selected_rep)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(self.representations.len())
             .h(px(138.))
             .flex()
             .flex_col()

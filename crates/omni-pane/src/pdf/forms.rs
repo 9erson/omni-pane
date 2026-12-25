@@ -10,6 +10,8 @@
 
 use super::*;
 use crate::text_input::SetText as _;
+use gpui::Role;
+use gpui::StatefulInteractiveElement as _;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_forms::{
     self, FormField, FormFieldKind, FormFieldValue, MAX_FORM_OVERLAYS_PER_PAGE,
@@ -1075,7 +1077,11 @@ impl PdfView {
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .key_context(crate::command_registry::KEY_CTX_PDF_FORM_EDIT)
-                    .child(Input::new(&self.form_input).small()),
+                    .child(
+                        Input::new(&self.form_input)
+                            .aria_label("Form field")
+                            .small(),
+                    ),
             );
             let candidates = self
                 .form_editing
@@ -1098,6 +1104,8 @@ impl PdfView {
                     chips = chips.child(
                         div()
                             .id(("form-autofill-chip", at))
+                            .role(Role::Button)
+                            .aria_label(value.clone())
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
@@ -1146,6 +1154,10 @@ impl PdfView {
                 menu = menu.child(
                     div()
                         .id(("form-choice-row", at))
+                        .role(Role::ListBoxOption)
+                        .aria_label(label.clone())
+                        .aria_selected(chosen)
+                        .aria_position_in_set(at + 1)
                         .px(px(8.))
                         .py(px(3.))
                         .text_sm()

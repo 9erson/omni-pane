@@ -9,6 +9,7 @@
 
 use super::ImageView;
 use crate::viewer_commands::{ImageViewCommand, ProfileMode};
+use gpui::Role;
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use gpui_component::ActiveTheme;
 use omni_core::image_color::{IccProfile, LocalProfile, list_profiles, profile_search_dirs};
@@ -252,6 +253,8 @@ impl ImageView {
             rows.push(
                 div()
                     .id(("image-profile-row", index))
+                    .role(Role::Button)
+                    .aria_label(format!("Profile {}", index + 1))
                     .cursor_pointer()
                     .px_2()
                     .py_1()

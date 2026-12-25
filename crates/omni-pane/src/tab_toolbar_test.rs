@@ -99,7 +99,7 @@ fn write_wav(path: &std::path::Path) {
     }
 }
 
-fn write_minimal_docx(path: &std::path::Path) {
+pub(crate) fn write_minimal_docx(path: &std::path::Path) {
     use std::io::Write as _;
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);

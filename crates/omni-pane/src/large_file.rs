@@ -7,10 +7,12 @@ use crate::{
     command_registry::{CommandScope, PALETTE_COMMANDS},
     viewer_shell::{ViewerMenuBuilder, fill_popup_menu},
 };
+use gpui::Role;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Render, Window,
     div, prelude::*, px,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::menu::ContextMenuExt;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
@@ -644,7 +646,7 @@ impl Render for LargeFile {
                     div()
                         .w(px(174.))
                         .flex_shrink_0()
-                        .child(Input::new(&self.location).small()),
+                        .child(Input::new(&self.location).aria_label("Location").small()),
                 )
                 .child(button("Go", cx, move |this, w, cx| {
                     match Request::jump(&this.location.read(cx).value(), encoding) {
@@ -687,7 +689,7 @@ impl Render for LargeFile {
                     div()
                         .w(px(140.))
                         .flex_shrink_0()
-                        .child(Input::new(&self.query).small()),
+                        .child(Input::new(&self.query).aria_label("Find").small()),
                 );
                 if view.raw.is_some() {
                     actions = actions.child(button("Find UTF-8", cx, |this, w, cx| {
@@ -761,11 +763,17 @@ impl Render for LargeFile {
             }
             body = body.child(actions);
             if let Some(warning) = &view.warning {
-                body = body.child(div().px_2().truncate().child(warning.clone()));
+                body = body.child(
+                    div()
+                        .px_2()
+                        .truncate()
+                        .child(LiveRegion::new("large-file-warning", warning.clone())),
+                );
             }
             if matches!(view.mode, Mode::Sqlite(None) | Mode::Archive(None)) {
                 let mut list = div()
                     .id(("entry-list", self.watch.generation()))
+                    .role(Role::ListBox)
                     .w_full()
                     .min_h_0()
                     .flex_1()
@@ -778,6 +786,11 @@ impl Render for LargeFile {
                     list = list.child(
                         div()
                             .id(("entry", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(label.clone())
+                            .aria_selected(selected)
+                            .aria_position_in_set(i + 1)
+                            .aria_size_of_set(view.choices.len())
                             .truncate()
                             .px_2()
                             .py_1()
@@ -855,13 +868,22 @@ impl Render for LargeFile {
             }
         } else {
             body = body.child(
-                div()
-                    .p_2()
-                    .child(self.error.clone().unwrap_or_else(|| "Loading…".into())),
+                div().p_2().child(gpui::Text::new(
+                    "large-file-state".into(),
+                    self.error
+                        .clone()
+                        .unwrap_or_else(|| "Loading…".into())
+                        .into(),
+                )),
             );
         }
         if let Some(message) = &self.notice {
-            body = body.child(div().px_2().truncate().child(message.clone()));
+            body = body.child(
+                div()
+                    .px_2()
+                    .truncate()
+                    .child(LiveRegion::new("large-file-notice", message.clone())),
+            );
         }
         body.into_any_element()
     }
@@ -1019,7 +1041,12 @@ impl LargeFile {
                     .child(card),
             );
         if let Some(message) = &self.notice {
-            body = body.child(div().px_2().truncate().child(message.clone()));
+            body = body.child(
+                div()
+                    .px_2()
+                    .truncate()
+                    .child(LiveRegion::new("large-file-notice", message.clone())),
+            );
         }
         body
     }

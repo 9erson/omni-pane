@@ -653,7 +653,10 @@ impl Render for ScoreView {
                 .items_center()
                 .justify_center()
                 .text_color(muted)
-                .child("Engraving score…")
+                .child(gpui::Text::new(
+                    "score-loading".into(),
+                    "Engraving score…".into(),
+                ))
                 .into_any_element()
         };
         let rows = self.menu_rows();

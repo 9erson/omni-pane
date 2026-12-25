@@ -1,5 +1,6 @@
 use super::name;
 use crate::text_input::SetText as _;
+use gpui::Role;
 mod print;
 #[cfg(test)]
 pub(crate) use print::print_document;
@@ -2945,6 +2946,7 @@ impl DocxView {
                 use gpui_component::Selectable as _;
                 button("docx-find-case", "Aa", DocCommand::ToggleMatchCase)
                     .selected(self.find.match_case)
+                    .toggled(self.find.match_case)
             })
             .child(field(&self.find.replacement))
             .child(button("docx-replace", "Replace", DocCommand::ReplaceMatch))
@@ -3946,6 +3948,7 @@ impl DocxView {
         if lines.is_empty() {
             column = column.child("No entries");
         }
+        let total = lines.len();
         for (index, line) in lines.into_iter().enumerate() {
             let hover = cx.theme().muted;
             let row = div()
@@ -3959,6 +3962,11 @@ impl DocxView {
                     row.pl(px(depth as f32 * 8.))
                         .cursor_pointer()
                         .hover(move |row| row.bg(hover))
+                        .role(Role::TreeItem)
+                        .aria_label(line.trim_start().to_owned())
+                        .aria_level(depth / 2 + 1)
+                        .aria_position_in_set(index + 1)
+                        .aria_size_of_set(total)
                         .on_click(cx.listener(move |this, _, _, cx| this.open_heading(index, cx)))
                         .child(line.trim_start().to_owned())
                 }
@@ -4376,6 +4384,7 @@ impl Render for DocxView {
                         &self.editor,
                         crate::text_input::DEFAULT_INDENT,
                         gpui_component::input::Textarea::new(&self.editor)
+                            .aria_label("Document text")
                             .h(gpui::relative(1.))
                             .appearance(false)
                             .bordered(false),

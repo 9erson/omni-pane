@@ -368,6 +368,7 @@ impl ImageView {
                 .label(label)
                 .selected(selected)
                 .when(selected, |b| b.primary())
+                .toggled(selected)
         };
         let formats = dialog.formats.clone().unwrap_or_else(|| vec![format]);
         let format_buttons = formats.into_iter().enumerate().map(|(index, option)| {
@@ -446,7 +447,11 @@ impl ImageView {
         if format.has_quality() {
             card = card.child(
                 row("Quality")
-                    .child(div().flex_1().child(Slider::new(&dialog.quality)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Slider::new(&dialog.quality).accessibility_label("Quality")),
+                    )
                     .child(div().w(px(28.)).child(settings.quality.to_string())),
             );
         }
@@ -474,9 +479,11 @@ impl ImageView {
                     }))
                 });
             card = card.child(
-                row("Matte")
-                    .children(swatches)
-                    .child(div().flex_1().child(Input::new(&dialog.matte).xsmall())),
+                row("Matte").children(swatches).child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&dialog.matte).aria_label("Matte color").xsmall()),
+                ),
             );
         }
         if format.depths().len() > 1 {
