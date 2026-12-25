@@ -1,0 +1,220 @@
+//! PDF writes through the shared save flow (#690): the real window and
+//! PDFium worker over real files. Tests skip without the engine.
+
+use super::form_window_tests::{Harness, build_form_test_pdf};
+use super::*;
+use crate::viewer_commands::PdfCommand;
+use gpui::TestAppContext;
+
+/// The view's requests, stopped on their way to the worker so a test
+/// decides what happens while a write is running.
+pub(super) struct Held {
+    real: Arc<PdfDocHandle>,
+    requests: mpsc::Receiver<WorkerReq>,
+}
+
+impl Held {
+    pub(super) fn new(h: &mut Harness) -> Self {
+        let (tx, requests) = mpsc::channel();
+        h.update(|view, _, _| {
+            let id = view.doc.as_ref().expect("open document").id;
+            let real = view.doc.replace(Arc::new(PdfDocHandle { id, tx })).unwrap();
+            Self { real, requests }
+        })
+    }
+
+    /// The write waiting to run, if one was sent; the rest pass through.
+    pub(super) fn write(&self) -> Option<WorkerReq> {
+        let mut write = None;
+        while let Ok(request) = self.requests.try_recv() {
+            if matches!(
+                request,
+                WorkerReq::SaveDocument { .. } | WorkerReq::SetPermissions { .. }
+            ) {
+                assert!(write.is_none(), "two writes at once");
+                write = Some(request);
+            } else {
+                self.release(request);
+            }
+        }
+        write
+    }
+
+    pub(super) fn release(&self, request: WorkerReq) {
+        assert!(self.real.tx.send(request).is_ok(), "the worker is running");
+    }
+
+    /// Hand the document back to the worker.
+    fn end(self, h: &mut Harness) {
+        let _ = self.write();
+        h.update(|view, _, _| view.doc = Some(self.real));
+    }
+}
+
+pub(super) const ELSEWHERE: &[u8] = b"%PDF-1.4 written by another app";
+
+/// Nothing but `names` is left beside the document.
+pub(super) fn assert_only(h: &Harness, names: &[&str]) {
+    let mut found: Vec<_> = fs::read_dir(h.path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    found.sort();
+    assert_eq!(found, names);
+}
+
+fn rotated(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
+    let mut h = Harness::open(cx, tag, &build_form_test_pdf())?;
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::RotatePagesRight, window, cx));
+    h.settle(|view| view.is_dirty() && !view.page_mutation);
+    Some(h)
+}
+
+fn turns(h: &mut Harness) -> usize {
+    h.read(|view| usize::from(view.session.pages()[0].rotation.quarters()))
+}
+
+#[gpui::test]
+fn a_page_save_never_overwrites_an_outside_change(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-conflict") else {
+        return;
+    };
+    // Before the save starts.
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    h.settle(|view| !view.is_saving());
+    let reason = smol::block_on(save).unwrap_err();
+    assert!(reason.contains("changed on disk"), "{reason}");
+    assert_eq!(h.read(|view| view.edit_status.clone()), Some(reason));
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+    assert!(h.read(|view| view.is_dirty() && view.can_undo()));
+
+    // While it is waiting for the worker.
+    let original = build_form_test_pdf();
+    fs::write(&h.path, &original).unwrap();
+    let stamp = Stamp::read(&h.path);
+    h.update(|view, _, _| view.info.stamp = stamp);
+    let held = Held::new(&mut h);
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    let request = held.write().expect("the save reached the worker");
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert!(
+        smol::block_on(save)
+            .unwrap_err()
+            .contains("changed on disk")
+    );
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+    assert!(h.read(|view| view.is_dirty()));
+    held.end(&mut h);
+    assert_only(&h, &["form.pdf"]);
+
+    // The edits are still there to undo.
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    h.settle(|view| !view.page_mutation);
+    assert_eq!(turns(&mut h), 0);
+}
+
+#[gpui::test]
+fn one_page_save_runs_at_a_time_and_blocks_edits(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-twice") else {
+        return;
+    };
+    let held = Held::new(&mut h);
+    let first = h.update(|view, _, cx| view.save_edits(cx));
+    let request = held.write().expect("the first save");
+    let second = h.update(|view, _, cx| view.save_edits(cx));
+    assert!(smol::block_on(second).is_err());
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    assert!(held.write().is_none(), "no second write");
+    assert_eq!(turns(&mut h), 1, "an edit waits for the save");
+
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert_eq!(smol::block_on(first), Ok(()));
+    assert!(h.read(|view| !view.is_dirty()));
+    held.end(&mut h);
+}
+
+#[gpui::test]
+fn a_worker_that_disappears_leaves_the_edits_to_save_again(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-gone") else {
+        return;
+    };
+    let original = fs::read(&h.path).unwrap();
+    let held = Held::new(&mut h);
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    drop(held.write().expect("the save"));
+    h.settle(|view| !view.is_saving());
+    assert_eq!(
+        smol::block_on(save),
+        Err("PDF worker unavailable".to_owned())
+    );
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    assert!(h.read(|view| view.is_dirty()));
+
+    held.end(&mut h);
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    h.settle(|view| !view.is_saving());
+    assert_eq!(smol::block_on(save), Ok(()));
+    assert_ne!(fs::read(&h.path).unwrap(), original);
+}
+
+#[gpui::test]
+fn a_save_whose_tab_moved_does_not_touch_the_new_document(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-moved") else {
+        return;
+    };
+    let other = h.path.with_file_name("other.pdf");
+    fs::write(&other, build_form_test_pdf()).unwrap();
+    let held = Held::new(&mut h);
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    let request = held.write().expect("the save");
+    let next = other.clone();
+    h.update(|view, window, cx| view.set_path(next, window, cx));
+    h.settle(|view| view.probed && view.doc.is_some());
+    // An unsaved edit in the new document.
+    h.update(|view, _, _| {
+        view.session
+            .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
+                indices: vec![0],
+                quarter_turns: 1,
+            })
+            .unwrap();
+        assert!(view.session.is_dirty());
+    });
+
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert_eq!(
+        smol::block_on(save),
+        Err("The PDF tab moved while saving".to_owned())
+    );
+    assert_eq!(fs::read(&other).unwrap(), build_form_test_pdf());
+    let stamp = Stamp::read(&other);
+    h.read(|view| {
+        assert!(view.session.is_dirty(), "the new edits stay unsaved");
+        assert_eq!(view.info.stamp, stamp);
+        assert_eq!(view.shell.watch.observed(), Some(stamp));
+    });
+}
+
+#[gpui::test]
+fn a_refresh_during_a_page_save_does_not_lose_its_result(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-refresh") else {
+        return;
+    };
+    let save = h.update(|view, window, cx| {
+        let save = view.save_edits(cx);
+        view.reload(window, cx);
+        save
+    });
+    h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+    assert_eq!(smol::block_on(save), Ok(()));
+    let stamp = Stamp::read(&h.path);
+    h.read(|view| {
+        assert!(!view.is_dirty());
+        assert_eq!(view.info.stamp, stamp);
+    });
+}

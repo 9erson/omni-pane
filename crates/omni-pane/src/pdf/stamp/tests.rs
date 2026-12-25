@@ -9,7 +9,7 @@ use gpui::TestAppContext;
 use std::path::PathBuf;
 
 fn idle(view: &PdfView) -> bool {
-    !view.page_mutation && !view.saving_pdf
+    !view.page_mutation && !view.is_saving()
 }
 
 /// Page `page` of the file at `path`, as PDFium extracts its text.

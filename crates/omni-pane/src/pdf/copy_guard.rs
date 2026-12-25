@@ -25,7 +25,10 @@ pub(super) fn admit(req: WorkerReq, marked: &HashSet<u64>) -> Option<WorkerReq> 
             redactions,
             reply,
             ..
-        } if held(&doc_id) && redactions.is_empty() => refuse(reply),
+        } if held(&doc_id) && redactions.is_empty() => {
+            let _ = reply.send(Err(SaveFailure::refused(PENDING_MARKS)));
+            None
+        }
         WorkerReq::SaveCopy {
             doc_id,
             redactions,

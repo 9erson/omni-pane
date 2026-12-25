@@ -38,7 +38,7 @@ pub(super) struct StampPanel {
 
 impl PdfView {
     pub(super) fn open_stamp(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_pdf || self.permission_dialog.is_some() || self.exporting.is_some() {
+        if self.is_saving() || self.permission_dialog.is_some() || self.exporting.is_some() {
             return;
         }
         let refusal = self
@@ -326,7 +326,7 @@ impl PdfView {
 
     /// Stamp the open document as one undoable edit; ⌘S writes it.
     pub(super) fn apply_stamp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.saving_pdf {
+        if self.page_mutation || self.is_saving() {
             return self.fail_stamp("Page edit in progress".into(), cx);
         }
         if self.form_busy() || self.form_draft || self.shape_text_draft {

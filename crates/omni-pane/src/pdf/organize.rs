@@ -39,7 +39,7 @@ impl PdfView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.saving_pdf || self.permission_dialog.is_some() || self.exporting.is_some() {
+        if self.is_saving() || self.permission_dialog.is_some() || self.exporting.is_some() {
             return;
         }
         if let Some(reason) = blocker {

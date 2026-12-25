@@ -20,6 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use futures::channel::oneshot;
+
 use crate::file_watch::{FileWatch, Stamp, check_save_conflict};
 
 /// Why a save could not complete. `Refused` keeps the file byte-identical
@@ -58,6 +60,28 @@ impl SaveFailure {
             Self::Refused(reason) | Self::Conflict(reason) | Self::Failed(reason) => reason,
         }
     }
+
+    /// [`Self::message`] for a viewer that puts its own lead-in in front:
+    /// the "Save failed: " an I/O error carries is not repeated.
+    pub(crate) fn reason(self) -> String {
+        let message = self.message();
+        match message.strip_prefix("Save failed: ") {
+            Some(reason) => reason.to_owned(),
+            None => message,
+        }
+    }
+}
+
+/// Wait, without blocking, for a writer that lives on its own thread (the
+/// PDF worker) and answers through a channel. A writer that goes away
+/// before answering is a failed save, reported as `gone`.
+pub(crate) async fn worker_reply<T>(
+    reply: oneshot::Receiver<Result<T, SaveFailure>>,
+    gone: &str,
+) -> Result<T, SaveFailure> {
+    reply
+        .await
+        .unwrap_or_else(|_| Err(SaveFailure::failed(gone)))
 }
 
 /// What a completed save hands the viewer: the fresh on-disk stamp (the
@@ -172,11 +196,23 @@ pub(crate) fn publish_bytes(
     expected: Option<Stamp>,
     reverify: Option<&dyn Fn() -> Result<(), SaveFailure>>,
 ) -> Result<(Stamp, Arc<[u8]>), SaveFailure> {
+    let bytes: Arc<[u8]> = bytes.into();
+    let stamp = publish(path, &bytes, expected, reverify)?;
+    Ok((stamp, bytes))
+}
+
+/// [`publish_bytes`] for a writer that keeps its own bytes: the PDF worker
+/// calls this between serializing and swapping its live document.
+pub(crate) fn publish(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<Stamp>,
+    reverify: Option<&dyn Fn() -> Result<(), SaveFailure>>,
+) -> Result<Stamp, SaveFailure> {
     if let Err(message) = check_save_conflict(path, expected) {
         return Err(SaveFailure::Conflict(message));
     }
-    let bytes: Arc<[u8]> = bytes.into();
-    let tmp = write_temp(path, &bytes)?;
+    let tmp = write_temp(path, bytes)?;
     let result = (|| -> Result<(), SaveFailure> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {
@@ -200,7 +236,7 @@ pub(crate) fn publish_bytes(
         let _ = std::fs::remove_file(&tmp);
         return Err(failure);
     }
-    Ok((Stamp::read(path), bytes))
+    Ok(Stamp::read(path))
 }
 
 /// Unique per-invocation temp name beside the target, created exclusive so
@@ -500,6 +536,21 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_reply_keeps_its_type_and_a_vanished_worker_fails() {
+        let (reply, rx) = oneshot::channel::<Result<Stamp, SaveFailure>>();
+        reply
+            .send(Err(SaveFailure::Conflict("changed on disk".into())))
+            .unwrap();
+        let conflict = smol::block_on(worker_reply(rx, "worker gone"));
+        assert!(matches!(conflict, Err(SaveFailure::Conflict(m)) if m == "changed on disk"));
+
+        let (reply, rx) = oneshot::channel::<Result<Stamp, SaveFailure>>();
+        drop(reply);
+        let gone = smol::block_on(worker_reply(rx, "worker gone"));
+        assert!(matches!(gone, Err(SaveFailure::Failed(m)) if m == "worker gone"));
+    }
+
+    #[test]
     fn failure_messages_are_viewer_ready_verbatim() {
         assert_eq!(
             SaveFailure::refused("lossless only").message(),
@@ -513,5 +564,6 @@ mod tests {
             SaveFailure::io("disk full").message(),
             "Save failed: disk full"
         );
+        assert_eq!(SaveFailure::io("disk full").reason(), "disk full");
     }
 }

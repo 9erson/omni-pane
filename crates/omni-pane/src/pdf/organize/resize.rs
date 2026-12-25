@@ -92,7 +92,7 @@ impl PdfView {
     }
 
     pub(super) fn submit_resize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.saving_pdf {
+        if self.page_mutation || self.is_saving() {
             return;
         }
         let selected = self.selected_or_current();
