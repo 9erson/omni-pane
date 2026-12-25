@@ -291,3 +291,40 @@ fn cancelling_a_pdf_batch_publishes_no_partial_output() {
     );
     assert_eq!(std::fs::read(dir.path().join("b.pdf")).unwrap(), original);
 }
+
+#[test]
+fn a_compression_batch_counts_the_files_that_were_already_optimized() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("page.png");
+    png(&image);
+    let layout = crate::images_to_pdf::Layout::from_values(&OptionValues::new());
+    let pdf = crate::images_to_pdf::write(&[&image], &layout, &|| false).unwrap();
+    // Two files that one pass already shrank as far as it goes.
+    let small = crate::pdf_compress::compress(
+        &pdf,
+        &crate::pdf_compress::Settings::from_values(&OptionValues::new()),
+        &mut |_| Ok(()),
+    )
+    .unwrap()
+    .bytes;
+    let sources: Vec<BatchSource> = ["a.pdf", "b.pdf"]
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &small).unwrap();
+            BatchSource::probe(&path)
+        })
+        .collect();
+    let plan = plan_batch(
+        &sources,
+        &request(OperationKind::Optimize, None),
+        &ToolCapabilities::default(),
+    );
+
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
+    let id = run(&mut queue, plan.into_job());
+
+    let message = queue.get(id).unwrap().message().unwrap();
+    assert!(message.starts_with("Optimized 2 of 2 files ("), "{message}");
+    assert!(message.ends_with(" · 2 already optimized"), "{message}");
+}

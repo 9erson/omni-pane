@@ -484,8 +484,9 @@ impl BatchPlan {
         let sources: Vec<PathBuf> = self.items.iter().map(|i| i.source.clone()).collect();
         let plans: HashMap<PathBuf, ItemPlan> =
             self.items.into_iter().map(|i| (i.source, i.plan)).collect();
-        // Running (files, bytes before, bytes after) of an Optimize batch.
-        let totals = std::sync::Mutex::new((0u64, 0u64, 0u64));
+        // Running (files, bytes before, bytes after, already optimized) of an
+        // Optimize batch.
+        let totals = std::sync::Mutex::new((0u64, 0u64, 0u64, 0u64));
         Job::new(
             JobKind::BatchConvert,
             class,
@@ -498,14 +499,14 @@ impl BatchPlan {
                     wanted,
                     values,
                 }) => {
-                    let output =
-                        run_item(ctx, source, *target, *provider, wanted, values, collision)?;
+                    let ran = run_item(ctx, source, *target, *provider, wanted, values, collision)?;
                     if operation == OperationKind::Optimize {
                         let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
                         let mut totals = totals.lock().unwrap_or_else(|e| e.into_inner());
                         totals.0 += 1;
                         totals.1 += len(source);
-                        totals.2 += len(&output);
+                        totals.2 += len(&ran.output);
+                        totals.3 += u64::from(ran.already_optimized);
                         let mut message = format!(
                             "Optimized {} of {count} files ({})",
                             totals.0,
@@ -515,6 +516,7 @@ impl BatchPlan {
                             let saved = short_size(totals.1 - totals.2);
                             message.push_str(&format!(" · saved {saved}"));
                         }
+                        message.push_str(&already_optimized_note(totals.3));
                         ctx.completion_message(message);
                     }
                     Ok(())
@@ -541,6 +543,9 @@ fn run_packed(
     let mut taken = std::collections::HashSet::new();
     let mut entries = Vec::new();
     let mut converted = 0;
+    let mut already_optimized = 0;
+    // Each file's stage lives until the ZIP is packed.
+    let mut stages = Vec::new();
     for (index, item) in items.iter().enumerate() {
         ctx.check()?;
         ctx.fraction(index as f32 / (items.len() + 1) as f32);
@@ -569,6 +574,8 @@ fn run_packed(
             (*target, *provider),
             wanted,
             values,
+            &mut stages,
+            &mut already_optimized,
         ) {
             Ok(files) => {
                 converted += 1;
@@ -592,9 +599,10 @@ fn run_packed(
     crate::archive_create::pack_zip(ctx, &entries, &staged, None)?;
     let output = ctx.publish(&staged, wanted, collision)?;
     ctx.completion_message(format!(
-        "Created {} from {converted} of {} files",
+        "Created {} from {converted} of {} files{}",
         output.file_name().unwrap_or_default().to_string_lossy(),
-        items.len()
+        items.len(),
+        already_optimized_note(already_optimized)
     ));
     Ok(())
 }
@@ -608,6 +616,8 @@ fn stage_outputs(
     (target, provider): (FormatId, RouteProvider),
     wanted: &Path,
     values: &OptionValues,
+    stages: &mut Vec<JobStage>,
+    already_optimized: &mut u64,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let name_of = |path: &Path| {
         path.file_name()
@@ -686,10 +696,42 @@ fn stage_outputs(
             })
             .collect();
     }
-    let name = name_of(wanted)?;
-    let staged = folder.join(&name);
-    produce(ctx, tools, &item.source, target, provider, values, &staged)?;
-    Ok(vec![(staged, name)])
+    let own = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
+    let route = Route {
+        provider,
+        target,
+        operation: OperationKind::Convert,
+    };
+    let done = route_executor::execute(
+        ctx,
+        tools,
+        route,
+        Source::file(&item.source),
+        values,
+        &own,
+        wanted,
+    )?;
+    stages.push(own);
+    *already_optimized += u64::from(done.already_optimized());
+    Ok(done
+        .outputs
+        .into_iter()
+        .map(|output| (output.path, output.name))
+        .collect())
+}
+
+/// What one batch item wrote.
+struct Ran {
+    output: PathBuf,
+    already_optimized: bool,
+}
+
+/// The suffix counting files compression could not shrink.
+fn already_optimized_note(count: u64) -> String {
+    match count {
+        0 => String::new(),
+        _ => format!(" · {count} already optimized"),
+    }
 }
 
 fn run_item(
@@ -700,8 +742,11 @@ fn run_item(
     wanted: &Path,
     values: &OptionValues,
     collision: Collision,
-) -> Result<PathBuf, String> {
-    let name = wanted.file_name().ok_or("Missing file name")?;
+) -> Result<Ran, String> {
+    let wrote = |output| Ran {
+        output,
+        already_optimized: false,
+    };
     let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
     if let RouteProvider::Vector { op, target } = provider {
         let staged = crate::vector_convert::execute(
@@ -716,7 +761,7 @@ fn run_item(
         if let Some(note) = &staged.note {
             ctx.completion_message(note.clone());
         }
-        return crate::vector_convert::publish(ctx, &staged, wanted, collision);
+        return crate::vector_convert::publish(ctx, &staged, wanted, collision).map(wrote);
     }
     if let RouteProvider::Book { target } = provider {
         let made = crate::book_convert::execute(
@@ -733,19 +778,41 @@ fn run_item(
         for (staged, name) in made {
             output = Some(ctx.publish(&staged, &wanted.with_file_name(name), collision)?);
         }
-        return output.ok_or_else(|| "Nothing was written".into());
+        return output
+            .map(wrote)
+            .ok_or_else(|| "Nothing was written".into());
     }
     if let RouteProvider::Slides { target } = provider {
         let tools = crate::tools::registry();
         let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
             ctx.is_cancelled()
         })?;
-        return crate::slides::publish(ctx, &files, wanted, collision);
+        return crate::slides::publish(ctx, &files, wanted, collision).map(wrote);
     }
-    let staged = stage.file(&name.to_string_lossy());
+    let route = Route {
+        provider,
+        target,
+        // The batch reports its own running total for Optimize.
+        operation: OperationKind::Convert,
+    };
     let tools = crate::tools::registry();
-    produce(ctx, tools, source, target, provider, values, &staged)?;
-    ctx.publish(&staged, wanted, collision)
+    let done = route_executor::execute(
+        ctx,
+        tools,
+        route,
+        Source::file(source),
+        values,
+        &stage,
+        wanted,
+    )?;
+    let output = route_executor::publish(ctx, &done.outputs, wanted, collision)?;
+    if let Some(note) = done.message(&output) {
+        ctx.completion_message(note);
+    }
+    Ok(Ran {
+        output,
+        already_optimized: done.already_optimized(),
+    })
 }
 
 /// Run one resolved route from `source` into the not yet existing `staged`
@@ -764,7 +831,10 @@ pub(crate) fn produce(
         | RouteProvider::PdfStamp
         | RouteProvider::ImagesToPdf
         | RouteProvider::TextExport { .. }
-        | RouteProvider::Table { .. } => {
+        | RouteProvider::Table { .. }
+        | RouteProvider::PdfCompress
+        | RouteProvider::Archive { .. }
+        | RouteProvider::Font { .. } => {
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));
             let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
             let route = Route {
@@ -829,11 +899,6 @@ pub(crate) fn produce(
                 _ => Err("A multi-page result cannot feed a pipeline step".into()),
             }
         }
-        RouteProvider::Font { target } => {
-            crate::fonts::convert_file(tools, source, staged, target, values, &|| {
-                ctx.is_cancelled()
-            })
-        }
         RouteProvider::Slides { target } => {
             // Single-output callers only: [`run_item`] publishes every slide.
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));
@@ -845,9 +910,6 @@ pub(crate) fn produce(
                 [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
                 _ => Err("A multi-slide result cannot feed a pipeline step".into()),
             }
-        }
-        RouteProvider::Archive { target } => {
-            crate::archive_convert::repack(ctx, source, target, values, staged).map(drop)
         }
         RouteProvider::Book { target } => {
             let parent = staged.parent().unwrap_or_else(|| Path::new("."));
@@ -867,16 +929,6 @@ pub(crate) fn produce(
         RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
         RouteProvider::Viewer { .. } | RouteProvider::PdfExport(_) => {
             return Err("Export one file at a time".into());
-        }
-        RouteProvider::PdfCompress => {
-            let settings = crate::pdf_compress::Settings::from_values(values);
-            let input = crate::pdf_compress::load_file(source)?;
-            let done = crate::pdf_compress::compress(&input, &settings, &mut |fraction| {
-                ctx.check()?;
-                ctx.fraction(fraction);
-                Ok(())
-            })?;
-            std::fs::write(staged, done.bytes).map_err(|e| e.to_string())
         }
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
