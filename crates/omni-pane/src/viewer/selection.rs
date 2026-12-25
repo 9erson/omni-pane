@@ -626,6 +626,14 @@ impl ImageView {
         if self.crop.is_some() {
             return None;
         }
+        // Nothing to show or say until a tool is armed or a region exists.
+        if self.selection.tool.is_none()
+            && self.selection.committed.is_none()
+            && self.selection.drag.is_none()
+            && !self.selection.snapping
+        {
+            return None;
+        }
         let dims = self.display_dimensions()?;
         let (iw, ih, vw, vh) = self.image_and_view_size();
         let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
