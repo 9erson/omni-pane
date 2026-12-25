@@ -189,8 +189,15 @@ impl PdfView {
             return;
         }
         self.permission_dialog = None;
-        // The watcher records a change while the dialog is open but defers
-        // reloading. On Cancel, rejoin the disk revision if no edits remain.
+        self.rejoin_disk(w, cx);
+        w.focus(&self.shell.focus, cx);
+        cx.notify();
+    }
+
+    /// The watcher records a change while a dialog is open or a file is
+    /// being written, but defers reloading. Once that ends, rejoin the disk
+    /// revision if no edits remain.
+    pub(super) fn rejoin_disk(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.is_dirty()
             && self
                 .shell
@@ -202,11 +209,9 @@ impl PdfView {
             self.reload(w, cx);
             self.export_message = message;
         }
-        w.focus(&self.shell.focus, cx);
-        cx.notify();
     }
 
-    pub(super) fn write_permissions(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn write_permissions(&mut self, copy: bool, cx: &mut Context<Self>) {
         if self.is_saving() || self.page_mutation || self.doc.is_none() {
             return;
         }
@@ -467,7 +472,7 @@ impl PdfView {
                         .label(if busy { "Saving…" } else { "Save PDF" })
                         .on_press_unless(
                             disabled || dialog.read_only,
-                            cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),
+                            cx.listener(|this, _, _, cx| this.write_permissions(false, cx)),
                         ),
                     )
                     .child(
@@ -478,7 +483,7 @@ impl PdfView {
                         .label("Export Copy")
                         .on_press_unless(
                             disabled,
-                            cx.listener(|this, _, w, cx| this.write_permissions(true, w, cx)),
+                            cx.listener(|this, _, _, cx| this.write_permissions(true, cx)),
                         ),
                     )
                     .child(

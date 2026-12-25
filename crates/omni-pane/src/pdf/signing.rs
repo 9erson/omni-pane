@@ -84,35 +84,46 @@ struct SignJob {
 }
 
 impl SignJob {
-    fn run(self) -> Result<PathBuf, String> {
-        let check = || crate::file_watch::check_save_conflict(&self.path, Some(self.expected));
+    /// The file written, and its stamp.
+    fn run(self) -> Result<(PathBuf, Stamp), SaveFailure> {
+        let check = || {
+            crate::file_watch::check_save_conflict(&self.path, Some(self.expected))
+                .map_err(SaveFailure::Conflict)
+        };
         check()?;
         if self.expected.len > MAX_PDF_BYTES {
-            return Err("PDF exceeds the 128 MiB signing limit".into());
+            return Err(SaveFailure::refused(
+                "PDF exceeds the 128 MiB signing limit",
+            ));
         }
-        let input = fs::read(&self.path).map_err(|_| "Cannot read the PDF".to_owned())?;
-        let signer = self.identity.open()?;
+        let input = fs::read(&self.path).map_err(|_| SaveFailure::failed("Cannot read the PDF"))?;
+        let signer = self.identity.open().map_err(SaveFailure::Refused)?;
         let url = self.tsa;
         let post = |request: &[u8]| post_timestamp(url.as_deref().unwrap_or_default(), request);
         let tsa = url
             .is_some()
             .then_some(&post as &omni_core::pdf_signing::Transport<'_>);
-        let signed = sign(&input, signer.as_ref(), &self.options, tsa)?;
+        let signed =
+            sign(&input, signer.as_ref(), &self.options, tsa).map_err(SaveFailure::Failed)?;
+        // `input` was read after the first check: only the version that was
+        // reviewed is ever signed, in place or into a copy.
         check()?;
-        if self.copy {
-            let stem = self
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or("Missing file name")?;
-            publish_copy(
-                &self.path.with_file_name(format!("{stem}-signed.pdf")),
-                |file| file.write_all(&signed).map_err(|e| e.to_string()),
-            )
-        } else {
-            save_pdf_atomic(&self.path, &signed, Some(self.expected))?;
-            Ok(self.path)
+        if !self.copy {
+            let stamp = crate::save_flow::publish(&self.path, &signed, Some(self.expected), None)?;
+            return Ok((self.path, stamp));
         }
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SaveFailure::failed("Missing file name"))?;
+        let copy = publish_copy(
+            &self.path.with_file_name(format!("{stem}-signed.pdf")),
+            |file| file.write_all(&signed).map_err(|e| e.to_string()),
+        )
+        .map_err(SaveFailure::Failed)?;
+        let stamp = Stamp::read(&copy);
+        Ok((copy, stamp))
     }
 }
 
@@ -182,6 +193,7 @@ impl PdfView {
             return;
         }
         self.sign_panel = None;
+        self.rejoin_disk(window, cx);
         window.focus(&self.shell.focus, cx);
         cx.notify();
     }
@@ -292,7 +304,7 @@ impl PdfView {
         })
     }
 
-    pub(super) fn sign_pdf(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sign_pdf(&mut self, copy: bool, cx: &mut Context<Self>) {
         if self.is_saving() {
             return;
         }
@@ -306,40 +318,69 @@ impl PdfView {
                 return;
             }
         };
-        self.saving_pdf = true;
-        let generation = self.shell.watch.generation();
-        let work = cx.background_executor().spawn(async move { job.run() });
-        cx.notify();
-        cx.spawn_in(window, async move |weak, cx| {
-            let result = work.await;
-            let result = if copy {
-                crate::import_copy::place_copy(result, cx).await
-            } else {
-                result
-            };
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.saving_pdf = false;
-                if !this.shell.watch.fresh(generation) {
-                    return;
-                }
-                match result {
-                    Ok(path) => {
+        let task = if copy {
+            self.shell.run_copy(
+                cx,
+                |this| &mut this.shell,
+                Self::copy_plan(),
+                |cx| {
+                    let work = cx.background_executor().spawn(async move { job.run() });
+                    Self::place_written(work, cx)
+                },
+                |this, cx, result| {
+                    let path = this.signing_result(result, cx)?;
+                    this.in_window(cx, move |this, window, cx| {
                         this.close_sign_panel(window, cx);
-                        if !copy {
-                            this.reload(window, cx);
-                        }
-                        this.edit_status = Some(format!("Signed · {}", name(&path)));
-                    }
-                    Err(reason) => {
-                        if let Some(panel) = &mut this.sign_panel {
-                            panel.error = Some(reason);
-                        }
-                    }
-                }
-                cx.notify();
-            });
+                        this.report_signed(&path);
+                    });
+                    Ok(())
+                },
+            )
+        } else {
+            self.shell.run_save_with(
+                cx,
+                |this| &mut this.shell,
+                Self::save_plan(),
+                move || job.run(),
+                |this, cx, result| {
+                    let (path, stamp) = this.signing_result(result, cx)?;
+                    this.info.stamp = stamp;
+                    this.sign_panel = None;
+                    this.in_window(cx, move |this, window, cx| {
+                        window.focus(&this.shell.focus, cx);
+                        this.reload(window, cx);
+                        this.report_signed(&path);
+                    });
+                    Ok(())
+                },
+            )
+        };
+        task.detach();
+    }
+
+    /// Shown now, and again after a reload, which clears the status.
+    fn report_signed(&mut self, path: &Path) {
+        let status = format!("Signed · {}", name(path));
+        self.edit_status = Some(status.clone());
+        self.reloaded_status = Some(status);
+    }
+
+    /// A failure keeps the panel open with its reason.
+    fn signing_result<T>(
+        &mut self,
+        result: Result<T, SaveFailure>,
+        cx: &mut Context<Self>,
+    ) -> Result<T, String> {
+        result.map_err(|failure| {
+            let reason = failure.reason();
+            match &mut self.sign_panel {
+                Some(panel) => panel.error = Some(reason.clone()),
+                // The tab moved to another file, which closed the panel.
+                None => self.edit_status = Some(reason.clone()),
+            }
+            cx.notify();
+            reason
         })
-        .detach();
     }
 
     pub(super) fn sign_panel_view(&self, panel: &SignPanel, cx: &mut Context<Self>) -> AnyElement {
@@ -465,12 +506,12 @@ impl PdfView {
                         crate::ui::labeled_button("pdf-sign-save", gpui_component::Size::Small)
                             .primary()
                             .label(if busy { "Signing…" } else { "Sign and Save" })
-                            .on_press_unless(busy || panel.read_only, cx.listener(|this, _, w, cx| this.sign_pdf(false, w, cx))),
+                            .on_press_unless(busy || panel.read_only, cx.listener(|this, _, _, cx| this.sign_pdf(false, cx))),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-sign-copy", gpui_component::Size::Small)
                             .label("Sign a Copy")
-                            .on_press_unless(busy, cx.listener(|this, _, w, cx| this.sign_pdf(true, w, cx))),
+                            .on_press_unless(busy, cx.listener(|this, _, _, cx| this.sign_pdf(true, cx))),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-sign-cancel", gpui_component::Size::Small)
