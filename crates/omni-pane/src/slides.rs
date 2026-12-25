@@ -10,9 +10,7 @@ use crate::{
     file_watch,
     tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture},
     viewer_commands::{SlidesCommand, ViewerCommand},
-    viewer_shell::{
-        ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card,
-    },
+    viewer_shell::{ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card},
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, RenderImage, UniformListScrollHandle, Window,
@@ -202,23 +200,39 @@ impl SlidesView {
         }
     }
 
+    /// What the view can run right now: notes and the built-in exports need
+    /// a package, stepping a second slide.
+    fn offers_command(&self, command: &Command) -> bool {
+        let package = || slides::is_package_path(self.shell.watch.path());
+        match command {
+            Command::Viewer(ViewerCommand::Slides(SlidesCommand::ToggleNotes)) => package(),
+            Command::Viewer(ViewerCommand::Slides(_)) => self.count() > 1,
+            _ => true,
+        }
+    }
+
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
-        let path = self.shell.watch.path();
-        let package = slides::is_package_path(path);
-        let count = self.count();
-        ViewerMenuBuilder::registry(|command| match command {
-            Command::Viewer(ViewerCommand::Slides(SlidesCommand::ToggleNotes)) => package,
-            Command::Viewer(ViewerCommand::Slides(_)) => count > 1,
-            Command::ExportSlidesMarkdown
-            | Command::ExportSlidesText
-            | Command::ExportSlidesMedia => package,
-            Command::ExportSlidesPdf | Command::ExportSlidesImages => true,
-            // #643.
-            Command::GenerateThumbnail | Command::CreateContactSheet => {
-                omni_core::thumbnail::MediaKind::of(path).is_some()
-            }
-            _ => false,
-        })
+        crate::offer::menu(
+            self.shell.watch.path(),
+            omni_core::ViewerKind::Slides,
+            Default::default(),
+            &self.shell.facts,
+            |command| {
+                matches!(
+                    command,
+                    Command::Viewer(ViewerCommand::Slides(_))
+                        | Command::ExportSlidesMarkdown
+                        | Command::ExportSlidesText
+                        | Command::ExportSlidesMedia
+                        | Command::ExportSlidesPdf
+                        | Command::ExportSlidesImages
+                        // #643.
+                        | Command::GenerateThumbnail
+                        | Command::CreateContactSheet
+                )
+            },
+            |command| self.offers_command(command),
+        )
         .build()
     }
 
@@ -463,8 +477,8 @@ impl TabCapabilities for Entity<SlidesView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
-    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
-        true
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &App) -> Activity {

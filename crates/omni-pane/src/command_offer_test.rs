@@ -11,7 +11,8 @@ use omni_core::{Id, Store};
 use crate::commands::Command;
 use crate::tab_view::TabView;
 use crate::viewer_commands::{
-    AudioCommand, DocCommand, ImageViewCommand, PdfCommand, SheetCommand, ViewerCommand,
+    AudioCommand, DocCommand, EpubCommand, ImageViewCommand, PdfCommand, SheetCommand,
+    ViewerCommand,
 };
 use crate::viewer_shell::EXTERNAL_HANDOFF_TAIL;
 use crate::{Database, Preferences, Workspace};
@@ -33,6 +34,13 @@ pub(crate) fn folder(tag: &str, files: &[(&str, &[u8])]) -> PathBuf {
 }
 
 pub(crate) fn open(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> Harness {
+    let h = open_unparked(cx, paths);
+    cx.run_until_parked();
+    h
+}
+
+/// The workspace before any background load has had a chance to run.
+pub(crate) fn open_unparked(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> Harness {
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -48,7 +56,6 @@ pub(crate) fn open(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> Harness {
         *captured.borrow_mut() = Some(workspace.clone());
         gpui_component::Root::new(workspace, window, cx)
     });
-    cx.run_until_parked();
     let workspace = slot.borrow().clone().expect("workspace captured");
     Harness { window, workspace }
 }
@@ -418,6 +425,168 @@ fn every_document_format_offers_convert_and_edits_only_in_edit_mode(cx: &mut Tes
             assert!(menu.contains(&bold), "{name} in Edit mode");
         }
     }
+}
+
+/// The rows a viewer's menu carries of its own: its sub-enum, or the shared
+/// verbs named for its kind of file.
+fn own_rows(kind: &str) -> impl Fn(&Command) -> bool {
+    move |command| match kind {
+        "font" => matches!(
+            command,
+            Command::Viewer(ViewerCommand::Font(_)) | Command::ExportFont | Command::SubsetFont
+        ),
+        "slides" => matches!(
+            command,
+            Command::Viewer(ViewerCommand::Slides(_))
+                | Command::ExportSlidesMarkdown
+                | Command::ExportSlidesText
+                | Command::ExportSlidesMedia
+                | Command::ExportSlidesPdf
+                | Command::ExportSlidesImages
+        ),
+        "epub" => matches!(command, Command::Viewer(ViewerCommand::Epub(_))),
+        "3d" => matches!(
+            command,
+            Command::Viewer(ViewerCommand::Model3d(_)) | Command::ExportMesh
+        ),
+        "score" => matches!(
+            command,
+            Command::Viewer(ViewerCommand::Score(_))
+                | Command::PreviewScore
+                | Command::EditScoreSource
+                | Command::SplitScore
+                | Command::ExtractScore
+                | Command::ExportScorePdf
+                | Command::ExportScoreMidi
+                | Command::ExportScoreMxl
+                | Command::TransposeScore
+                | Command::ExtractScorePart
+                | Command::ExplodeScore
+                | Command::ImplodeScore
+        ),
+        "archive" => crate::command_registry::PALETTE_COMMANDS
+            .iter()
+            .any(|spec| {
+                spec.scope == crate::command_registry::CommandScope::ArchiveListing
+                    && spec.command == *command
+            }),
+        other => panic!("unknown kind {other}"),
+    }
+}
+
+const CUBE: &[u8] = b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n";
+
+#[gpui::test]
+fn the_remaining_viewer_menus_match_loading_loaded_and_failed(cx: &mut TestAppContext) {
+    let font = omni_core::fonts::fixtures::minimal_ttf("Omni");
+    let deck = omni_core::slides::fixtures::pptx();
+    let packed = crate::score_test::packed();
+    // A container with no package document.
+    let hollow = {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("mimetype", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let archive = include_bytes!("../../omni-core/src/pager/fixtures/basic.rar");
+    let dir = folder(
+        "rest",
+        &[
+            ("face.ttf", &font),
+            ("bad.ttf", b"not a font"),
+            ("deck.pptx", &deck),
+            ("bad.pptx", b"nope"),
+            ("cube.obj", CUBE),
+            ("bad.glb", b"nope"),
+            ("hymn.musicxml", crate::score_test::SCORE.as_bytes()),
+            ("hymn.mxl", &packed),
+            ("junk.musicxml", b"not a score"),
+            ("bad.epub", &hollow),
+            ("sample.rar", archive),
+        ],
+    );
+    crate::epub_dispatch_test::write_epub(&dir.join("book.epub"));
+    cx.executor().allow_parking();
+    for (name, kind) in [
+        ("face.ttf", "font"),
+        ("bad.ttf", "font"),
+        ("deck.pptx", "slides"),
+        ("bad.pptx", "slides"),
+        ("book.epub", "epub"),
+        ("bad.epub", "epub"),
+        ("cube.obj", "3d"),
+        ("bad.glb", "3d"),
+        ("hymn.musicxml", "score"),
+        ("hymn.mxl", "score"),
+        ("junk.musicxml", "score"),
+        ("sample.rar", "archive"),
+    ] {
+        let h = open_unparked(cx, vec![dir.join(name)]);
+        let tab = h.current(cx);
+        h.assert_menu_matches(cx, tab, own_rows(kind));
+        // Let the loaders, some of them on real threads, finish.
+        for _ in 0..50 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let menu = h.assert_menu_matches(cx, tab, own_rows(kind));
+        let offered = h.offered(cx, tab);
+        match name {
+            "hymn.musicxml" => {
+                assert!(menu.contains(&Command::PreviewScore));
+                assert!(!menu.contains(&Command::ExtractScore));
+            }
+            "hymn.mxl" => {
+                assert!(menu.contains(&Command::ExtractScore));
+                assert!(!menu.contains(&Command::PreviewScore));
+            }
+            "sample.rar" => {
+                assert!(!menu.is_empty());
+                assert!(
+                    !offered
+                        .iter()
+                        .any(crate::command_registry::requires_loaded_view)
+                );
+            }
+            "cube.obj" => assert!(menu.contains(&Command::ExportMesh)),
+            "bad.glb" => assert!(!menu.contains(&Command::ExportMesh)),
+            _ => {}
+        }
+    }
+}
+
+#[gpui::test]
+fn book_copy_selection_needs_a_live_selection_everywhere(cx: &mut TestAppContext) {
+    let dir = folder("copy", &[]);
+    crate::epub_dispatch_test::write_epub(&dir.join("book.epub"));
+    cx.executor().allow_parking();
+    let h = open(cx, vec![dir.join("book.epub")]);
+    let tab = h.current(cx);
+    let view = cx.update(|cx| {
+        h.workspace.read(cx).views[&tab]
+            .as_epub()
+            .expect("book tab")
+            .clone()
+    });
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
+    let copy = Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection));
+    assert!(
+        !h.assert_menu_matches(cx, tab, own_rows("epub"))
+            .contains(&copy)
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.epub_selection_set_for_test();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        h.assert_menu_matches(cx, tab, own_rows("epub"))
+            .contains(&copy)
+    );
 }
 
 #[gpui::test]

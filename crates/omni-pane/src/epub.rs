@@ -12,7 +12,7 @@ use crate::surface_a11y::OnPress as _;
 use crate::surface_a11y::announce;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
-use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
+use crate::viewer_shell::{ViewerMenuEntry, ViewerShell};
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, WeakEntity, Window, div, prelude::*, px, rgba,
@@ -1220,7 +1220,7 @@ impl EpubView {
 
         // Context menu: the same registry rows the palette and shortcuts
         // show, plus the shared external-handoff tail.
-        let rows = menu_entries(has_selection);
+        let rows = self.menu_entries();
         let run_cb = self.shell.workspace_run.clone();
         self.shell
             .surface("epub-surface", crate::command_registry::KEY_CTX_EPUB)
@@ -1260,16 +1260,52 @@ impl EpubView {
     }
 }
 
-/// The reading surface's context menu: the EPUB viewer's registry rows in
-/// palette order, Copy Selection only while a chapter selection is live
-/// (#394).
-pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
-    ViewerMenuBuilder::registry(|command| match command {
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) => has_selection,
-        Command::Viewer(ViewerCommand::Epub(_)) | Command::EditMetadata | Command::Convert => true,
-        _ => false,
-    })
+impl EpubView {
+    /// What the view can run right now: exports need the opened book, and
+    /// Copy Selection (#394) a live chapter selection.
+    fn offers_command(&self, command: &Command) -> bool {
+        if *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)) {
+            return self.epub_selection_live();
+        }
+        !crate::command_registry::is_export(command) || self.is_loaded()
+    }
+
+    /// The reading surface's context menu.
+    pub(crate) fn menu_entries(&self) -> Vec<ViewerMenuEntry> {
+        menu_for(self.shell.watch.path(), &self.shell.facts, |command| {
+            self.offers_command(command)
+        })
+    }
+}
+
+fn menu_for(
+    path: &Path,
+    facts: &crate::offer::SharedFacts,
+    view: impl Fn(&Command) -> bool,
+) -> Vec<ViewerMenuEntry> {
+    crate::offer::menu(
+        path,
+        omni_core::ViewerKind::Epub,
+        Default::default(),
+        facts,
+        |command| {
+            matches!(
+                command,
+                Command::Viewer(ViewerCommand::Epub(_)) | Command::EditMetadata | Command::Convert
+            )
+        },
+        view,
+    )
     .build()
+}
+
+/// The menu of a loaded book, with or without a selection.
+#[cfg(test)]
+pub(crate) fn menu_entries(has_selection: bool) -> Vec<ViewerMenuEntry> {
+    let copy = Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection));
+    menu_for(Path::new("book.epub"), &Default::default(), |command| {
+        has_selection || *command != copy
+    })
 }
 
 fn file_stem(path: &Path) -> String {
@@ -1285,15 +1321,7 @@ impl TabCapabilities for gpui::Entity<EpubView> {
     }
 
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
-        use crate::viewer_commands::{EpubCommand, ViewerCommand};
-        let view = self.read(cx);
-        // #394: Copy Selection only exists while a chapter selection is live.
-        if *command
-            == crate::commands::Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
-        {
-            return view.epub_selection_live();
-        }
-        !crate::command_registry::is_export(command) || view.is_loaded()
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {

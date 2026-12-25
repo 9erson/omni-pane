@@ -7,9 +7,7 @@ use crate::{
     file_watch,
     tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture},
     viewer_commands::{FontCommand, ViewerCommand},
-    viewer_shell::{
-        ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card,
-    },
+    viewer_shell::{ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card},
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, RenderImage, Subscription, Window, div, img,
@@ -231,17 +229,37 @@ impl FontView {
         self.redraw(window, cx);
     }
 
+    /// What the view can run right now: stepping needs a second face or
+    /// character page, and a collection converts by neither route.
+    fn offers_command(&self, command: &Command) -> bool {
+        match command {
+            Command::Viewer(ViewerCommand::Font(
+                FontCommand::NextFace | FontCommand::PreviousFace,
+            )) => self.faces() > 1,
+            Command::Viewer(ViewerCommand::Font(
+                FontCommand::NextCharacters | FontCommand::PreviousCharacters,
+            )) => self.pages() > 1,
+            _ => true,
+        }
+    }
+
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
-        menu_rows(
-            self.faces(),
-            self.pages(),
-            omni_core::fonts::is_font_path(self.shell.watch.path()),
-            self.shell
-                .watch
-                .path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("ttc")),
+        crate::offer::menu(
+            self.shell.watch.path(),
+            ViewerKind::Font,
+            Default::default(),
+            &self.shell.facts,
+            |command| {
+                matches!(
+                    command,
+                    Command::Viewer(ViewerCommand::Font(_))
+                        | Command::ExportFont
+                        | Command::SubsetFont
+                )
+            },
+            |command| self.offers_command(command),
         )
+        .build()
     }
 
     #[cfg(test)]
@@ -258,22 +276,6 @@ impl FontView {
     pub(crate) fn menu_for_test(&self) -> Vec<ViewerMenuEntry> {
         self.menu_rows()
     }
-}
-
-fn menu_rows(faces: u32, pages: usize, font: bool, collection: bool) -> Vec<ViewerMenuEntry> {
-    ViewerMenuBuilder::registry(|command| match command {
-        Command::Viewer(ViewerCommand::Font(FontCommand::NextFace | FontCommand::PreviousFace)) => {
-            faces > 1
-        }
-        Command::Viewer(ViewerCommand::Font(
-            FontCommand::NextCharacters | FontCommand::PreviousCharacters,
-        )) => pages > 1,
-        Command::Viewer(viewer) => viewer.kind() == ViewerKind::Font,
-        // A collection holds several faces; neither route reads one.
-        Command::ExportFont | Command::SubsetFont => font && !collection,
-        _ => false,
-    })
-    .build()
 }
 
 impl Focusable for FontView {
@@ -407,8 +409,8 @@ impl TabCapabilities for Entity<FontView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
-    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
-        true
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, _: &App) -> Activity {

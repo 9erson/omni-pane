@@ -6,7 +6,7 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::text_input::{DEFAULT_INDENT, SetText as _, fit_tabs};
 use crate::{
     command_registry::{CommandScope, PALETTE_COMMANDS},
-    viewer_shell::{ViewerMenuBuilder, fill_popup_menu},
+    viewer_shell::fill_popup_menu,
 };
 use gpui::Role;
 use gpui::{
@@ -387,23 +387,44 @@ impl LargeFile {
     }
 }
 
+/// What a paged file can run: it has no loaded view and no editor buffer.
+fn offers_command(command: &crate::commands::Command) -> bool {
+    use crate::commands::Command;
+    !crate::command_registry::requires_loaded_view(command)
+        && !matches!(
+            command,
+            Command::Undo
+                | Command::Redo
+                | Command::ExportWebPdf(_)
+                | Command::CapturePage
+                | Command::ExportEpub
+        )
+}
+
+impl LargeFile {
+    /// The archive listing's context menu.
+    pub(crate) fn menu_entries(&self) -> Vec<crate::viewer_shell::ViewerMenuEntry> {
+        crate::offer::archive_menu(
+            self.watch.path(),
+            self.archive_listing(),
+            |command| {
+                PALETTE_COMMANDS
+                    .iter()
+                    .any(|row| row.scope == CommandScope::ArchiveListing && row.command == *command)
+            },
+            offers_command,
+        )
+        .build()
+    }
+}
+
 impl TabCapabilities for gpui::Entity<LargeFile> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
     }
 
     fn offers(&self, command: &crate::commands::Command, _: &gpui::App) -> bool {
-        use crate::commands::Command;
-        // A paged file has no loaded view and no editor buffer.
-        !crate::command_registry::requires_loaded_view(command)
-            && !matches!(
-                command,
-                Command::Undo
-                    | Command::Redo
-                    | Command::ExportWebPdf(_)
-                    | Command::CapturePage
-                    | Command::ExportEpub
-            )
+        offers_command(command)
     }
 
     fn activity(&self, _: &gpui::App) -> Activity {
@@ -853,10 +874,7 @@ impl Render for LargeFile {
                     list = list.child(div().p_2().child(gpui::text!("No matching entries")));
                 }
                 if listing {
-                    let rows = ViewerMenuBuilder::registry(|cmd| {
-                        archive_rows().any(|row| row.command == *cmd)
-                    })
-                    .build();
+                    let rows = self.menu_entries();
                     let run = self.workspace_run.clone();
                     body = body.child(
                         list.context_menu(move |menu, w, _| fill_popup_menu(menu, &rows, &run, w)),

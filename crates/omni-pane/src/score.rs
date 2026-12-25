@@ -23,9 +23,7 @@ use crate::{
     score_engine::{EngraveOptions, Engraver, Stop},
     tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture},
     viewer_commands::{ScoreCommand, ViewerCommand},
-    viewer_shell::{
-        ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card,
-    },
+    viewer_shell::{ViewerMenuEntry, ViewerShell, fill_popup_menu, render_error_card},
 };
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, Pixels, RenderImage, Task,
@@ -500,28 +498,51 @@ impl ScoreView {
         }
     }
 
+    /// What the view can run right now: its pages, problems and playback.
+    /// Whether the score is plain or packed is the registry's scope.
+    pub(crate) fn offers_command(&self, command: &Command) -> bool {
+        let Command::Viewer(ViewerCommand::Score(command)) = command else {
+            return true;
+        };
+        match command {
+            ScoreCommand::ToggleProblems => !self.problems.is_empty(),
+            ScoreCommand::NextPage | ScoreCommand::PreviousPage | ScoreCommand::GoToPage => {
+                self.pages() > 1
+            }
+            ScoreCommand::Playback(_) => self.playback.is_ready(),
+            _ => self.pages() > 0,
+        }
+    }
+
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
-        let (pages, problems) = (self.pages(), !self.problems.is_empty());
-        let (source, packed) = (self.has_source(), self.is_packed());
-        let playable = self.playback.is_ready();
-        ViewerMenuBuilder::registry(|command| match command {
-            Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => source,
-            Command::ExtractScore => packed,
-            Command::ExportScorePdf
-            | Command::ExportScoreMidi
-            | Command::TransposeScore
-            | Command::ExtractScorePart
-            | Command::ExplodeScore
-            | Command::ImplodeScore => source || packed,
-            Command::ExportScoreMxl => source,
-            Command::Viewer(ViewerCommand::Score(ScoreCommand::ToggleProblems)) => problems,
-            Command::Viewer(ViewerCommand::Score(
-                ScoreCommand::NextPage | ScoreCommand::PreviousPage | ScoreCommand::GoToPage,
-            )) => pages > 1,
-            Command::Viewer(ViewerCommand::Score(ScoreCommand::Playback(_))) => playable,
-            Command::Viewer(ViewerCommand::Score(_)) => pages > 0,
-            _ => false,
-        })
+        crate::offer::menu(
+            self.shell.watch.path(),
+            omni_core::ViewerKind::Score,
+            crate::score_source::ScoreGate {
+                hosted: false,
+                source: self.has_source(),
+                packed: self.is_packed(),
+            },
+            &self.shell.facts,
+            |command| {
+                matches!(
+                    command,
+                    Command::PreviewScore
+                        | Command::EditScoreSource
+                        | Command::SplitScore
+                        | Command::ExtractScore
+                        | Command::ExportScorePdf
+                        | Command::ExportScoreMidi
+                        | Command::ExportScoreMxl
+                        | Command::TransposeScore
+                        | Command::ExtractScorePart
+                        | Command::ExplodeScore
+                        | Command::ImplodeScore
+                        | Command::Viewer(ViewerCommand::Score(_))
+                )
+            },
+            |command| self.offers_command(command),
+        )
         .build()
     }
 
@@ -708,8 +729,8 @@ impl TabCapabilities for Entity<ScoreView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
-    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
-        true
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        self.read(cx).offers_command(command)
     }
 
     fn activity(&self, cx: &App) -> Activity {

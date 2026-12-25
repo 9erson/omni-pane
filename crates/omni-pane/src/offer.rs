@@ -175,26 +175,63 @@ pub(crate) fn menu(
     shows: impl Fn(&Command) -> bool,
     view: impl Fn(&Command) -> bool,
 ) -> ViewerMenuBuilder {
+    let resource = Resource::Media {
+        path: path.to_owned(),
+        state: MediaState::for_kind(kind),
+    };
+    let files = FilesGate {
+        score,
+        ..Default::default()
+    };
+    let convert_source = omni_core::convert::SourceInfo::from_path_hint(path);
+    build(resource, path, files, convert_source, facts, shows, view)
+}
+
+/// The menu of an archive's listing, which is a plain file tab.
+pub(crate) fn archive_menu(
+    path: &Path,
+    listing: bool,
+    shows: impl Fn(&Command) -> bool,
+    view: impl Fn(&Command) -> bool,
+) -> ViewerMenuBuilder {
+    let files = FilesGate {
+        archive_listing: listing,
+        ..Default::default()
+    };
+    let resource = Resource::File(path.to_owned());
+    build(
+        resource,
+        path,
+        files,
+        None,
+        &Default::default(),
+        shows,
+        view,
+    )
+}
+
+fn build(
+    resource: Resource,
+    path: &Path,
+    files: FilesGate,
+    convert_source: Option<omni_core::convert::SourceInfo>,
+    facts: &SharedFacts,
+    shows: impl Fn(&Command) -> bool,
+    view: impl Fn(&Command) -> bool,
+) -> ViewerMenuBuilder {
     let facts = facts.borrow();
     let tab = Tab {
-        resource: Resource::Media {
-            path: path.to_owned(),
-            state: MediaState::for_kind(kind),
-        },
+        resource,
         pinned: false,
         preview: false,
     };
     let query = TabQuery {
         tab: Some(&tab),
         active_path: Some(path),
-        files: FilesGate {
-            score,
-            ..Default::default()
-        },
+        files,
         path_facts: facts.path_facts.as_ref(),
         ..Default::default()
     };
-    let convert_source = omni_core::convert::SourceInfo::from_path_hint(path);
     let selection = || facts.selection.clone();
     let rows = FileRows {
         convert_source: convert_source.as_ref(),
