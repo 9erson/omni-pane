@@ -200,6 +200,27 @@ fn links_are_skipped_by_default_and_cycles_terminate() {
 }
 
 #[test]
+fn an_archive_too_large_to_open_is_never_published() {
+    let root = tempfile::tempdir().unwrap();
+    let big = root.path().join("big.bin");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len((128 << 20) + 1)
+        .unwrap();
+    let wanted = root.path().join("big.zip");
+    let options = CreateOptions::new(ArchiveFormat::Zip(ZipMethod::Store));
+    let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
+    let id = finish(
+        &mut queue,
+        job(vec![big], wanted.clone(), options, Collision::Refuse),
+    );
+    let outcomes = format!("{:?}", queue.get(id).unwrap().outcomes());
+    assert!(outcomes.contains("128 MiB"), "{outcomes}");
+    assert!(!wanted.exists());
+    assert_eq!(leftovers(root.path()), ["big.bin"]);
+}
+
+#[test]
 fn caps_refuse_the_whole_archive() {
     let root = tempfile::tempdir().unwrap();
     let (project, _) = tree(root.path());

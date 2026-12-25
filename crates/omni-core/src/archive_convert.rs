@@ -151,6 +151,7 @@ pub(crate) fn repack(
     let unread = archive_create::write(&plan.entries, &options, staged, &cancelled, &mut |done| {
         ctx.fraction(done as f32 / total as f32)
     })?;
+    archive_create::check_openable(staged)?;
     if let Some((path, reason)) = unread.first() {
         return Err(format!("{}: {reason}", path.display()));
     }

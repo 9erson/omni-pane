@@ -56,6 +56,8 @@ pub enum SkipReason {
     Collision,
     /// The run stopped (user cancel or conflict-sheet Cancel) before it.
     Cancelled,
+    /// An earlier damaged member ended the run before this one was read.
+    NotReached,
     Budget,
     /// A hostile or unusable path; never composed for the filesystem.
     UnsafePath,
@@ -67,6 +69,7 @@ impl SkipReason {
     pub fn label(self) -> &'static str {
         match self {
             Self::Collision => "Name already exists",
+            Self::NotReached => "not reached after a damaged member",
             Self::Cancelled => "Run stopped",
             Self::Budget => "Over the extraction budget",
             Self::UnsafePath => "Unsafe path",
@@ -94,7 +97,11 @@ pub struct Extraction {
     /// True when cancellation (flag or conflict-sheet Cancel) ended the run
     /// early; what was already written stays.
     pub cancelled: bool,
+    /// True when a damaged member ended the run with members left unread.
+    pub stopped_early: bool,
 }
+
+const STOPPED_EARLY: &str = " · stopped early at a damaged member";
 
 impl Extraction {
     pub fn extracted(&self) -> usize {
@@ -124,6 +131,9 @@ impl Extraction {
 /// cancellation notes when they apply. Mirrors the EPUB export summary.
 pub fn summary(run: &Extraction) -> String {
     let mut out = counts_prefix(run);
+    if run.stopped_early {
+        out.push_str(STOPPED_EARLY);
+    }
     if run.truncated {
         out.push_str(" · stopped at the extraction budget");
     }
@@ -190,6 +200,9 @@ pub fn completion_message(run: &Extraction) -> String {
     let mut text = counts_prefix(run);
     if let Some(detail) = detail {
         text.push_str(&format!(" · {detail}"));
+    }
+    if run.stopped_early {
+        text.push_str(STOPPED_EARLY);
     }
     if run.truncated {
         text.push_str(" · stopped at the extraction budget");
@@ -432,6 +445,14 @@ struct Runner<'a> {
     /// Set for a repack (#649): folders are created too, and each member's
     /// mode and modification time are kept to restore afterwards.
     stamps: Option<Vec<(String, Stamp)>>,
+    /// Unix mode of the member being placed, when the archive records one.
+    mode: Option<u32>,
+}
+
+/// Permission bits an extracted file gets: the archive's, never setuid,
+/// setgid or sticky, and always readable by its owner.
+fn file_mode(mode: Option<u32>) -> u32 {
+    mode.map(|m| m & 0o777).filter(|m| *m != 0).unwrap_or(0o644) | 0o400
 }
 
 /// A member's Unix permission bits and modification time, when recorded.
@@ -486,6 +507,7 @@ impl<'a> Runner<'a> {
     }
 
     fn stamp(&mut self, name: &str, mode: Option<u32>, modified: Option<SystemTime>) {
+        self.mode = mode;
         if let Some(stamps) = &mut self.stamps {
             stamps.push((name.to_owned(), (mode, modified)));
         }
@@ -570,6 +592,8 @@ impl<'a> Runner<'a> {
         }
         let mut temp = tempfile::NamedTempFile::new_in(self.destination)?;
         temp.write_all(data)?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(file_mode(self.mode)))?;
         if self.policy == ConflictPolicy::Numbered {
             let stem = target.file_stem().unwrap().to_string_lossy();
             let ext = target
@@ -816,6 +840,7 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
     };
     // Preflight headers so a split volume lacking the main-header flag is
     // still refused before creating or writing anything.
+    let mut names = Vec::new();
     {
         let mut headers = open().open_for_listing().map_err(listing::rar_error)?;
         for entry in &mut headers {
@@ -824,8 +849,13 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
                 !entry.is_split(),
                 "Split or multi-volume RAR archives are not supported"
             );
+            names.push((
+                entry.filename.to_string_lossy().into_owned(),
+                entry.is_directory(),
+            ));
         }
     }
+    let mut read = 0;
     fs::create_dir_all(runner.destination)?;
     // Never let UnRAR choose output paths. Decode to bytes only after the gate.
     let mut stream = open().open_for_processing().map_err(listing::rar_error)?;
@@ -837,6 +867,7 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
         );
         let name = entry.filename.to_string_lossy().into_owned();
         let size = entry.unpacked_size;
+        read += 1;
         // Unix hosts store the mode here; DOS attributes are far smaller.
         let mode = (entry.file_attr & 0o170000 != 0).then_some(entry.file_attr);
         let (date, time) = (entry.file_time >> 16, entry.file_time & 0xffff);
@@ -870,6 +901,17 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
                         // `cursor.read()` consumes the archive handle on error,
                         // so record the per-entry failure and stop cleanly.
                         runner.fail(&name, listing::rar_error(e).to_string());
+                        for (name, directory) in names.iter().skip(read) {
+                            let selected = runner
+                                .pending
+                                .as_ref()
+                                .is_none_or(|set| set.contains(name.as_str()));
+                            if selected && !directory {
+                                runner.out.stopped_early = true;
+                                runner.take(name);
+                                runner.mark(name, SkipReason::NotReached);
+                            }
+                        }
                         break;
                     }
                 }
@@ -1039,8 +1081,7 @@ fn restore(destination: &Path, stamps: &[(String, Stamp)], run: &Extraction) {
         if let (Some(time), Ok(file)) = (modified, fs::File::open(&path)) {
             let _ = file.set_modified(*time);
         }
-        let mode = mode.map(|m| m & 0o777).filter(|m| *m != 0).unwrap_or(0o644);
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o400));
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(file_mode(*mode)));
     }
 }
 
@@ -1110,6 +1151,7 @@ fn run_stamped(
         used_entries: 0,
         used_bytes: 0,
         stamps,
+        mode: None,
     };
 
     if listing::is_zip(&head) {
@@ -1442,6 +1484,59 @@ mod tests {
         assert_eq!(fs::read(dir.path().join("notes.txt"))?, b"keep");
         assert_eq!(fs::read(dir.path().join("notes-1.txt"))?, b"hello");
         assert!(!dir.path().join("fresh.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn extraction_keeps_file_modes_without_special_bits() -> Result<()> {
+        let dir = tempdir()?;
+        let archive = dir.path().join("modes.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
+        for (name, mode) in [("run.sh", 0o755), ("note.txt", 0o640)] {
+            let options = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+            zip.start_file(name, options)?;
+            zip.write_all(b"x")?;
+        }
+        zip.finish()?;
+        let tar = dir.path().join("suid.tar");
+        let mut builder = tar::Builder::new(fs::File::create(&tar)?);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o6755);
+        header.set_size(1);
+        builder.append_data(&mut header, "suid", &b"x"[..])?;
+        builder.finish()?;
+        let out = dir.path().join("out");
+        extract_all(&archive, &out);
+        extract_all(&tar, &out);
+        for (name, mode) in [("run.sh", 0o755), ("note.txt", 0o640), ("suid", 0o755)] {
+            let held = fs::metadata(out.join(name))?.permissions().mode();
+            assert_eq!(held & 0o7777, mode, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_rar_member_reports_the_members_it_never_reached() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pager/fixtures");
+        let mut bytes = fs::read(fixtures.join("basic.rar"))?;
+        let at = bytes
+            .windows(9)
+            .position(|w| w == b"hello rar")
+            .expect("a stored member");
+        bytes[at] ^= 0xff;
+        let dir = tempdir()?;
+        let archive = dir.path().join("damaged.rar");
+        fs::write(&archive, bytes)?;
+        let run = extract_all(&archive, &dir.path().join("out"));
+        assert!(run.stopped_early, "{:?}", run.outcomes);
+        assert!(run.outcomes.iter().any(|o| matches!(
+            o,
+            Outcome::Skipped {
+                reason: SkipReason::NotReached,
+                ..
+            }
+        )));
+        assert!(summary(&run).contains("stopped early"));
         Ok(())
     }
 

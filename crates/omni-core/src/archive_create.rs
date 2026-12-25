@@ -706,6 +706,18 @@ pub(crate) fn pack_zip(
     }
 }
 
+/// Refuse to publish an archive this app's own reader would turn away.
+pub(crate) fn check_openable(staged: &Path) -> Result<(), String> {
+    let packed = fs::metadata(staged).map_err(|e| e.to_string())?.len();
+    if packed > crate::pager::archive::PACKED {
+        return Err(
+            "The archive would be over 128 MiB, which Omni Pane can't open; nothing was written"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// One managed job: archive `inputs` as `wanted`, leaving every source as is.
 pub fn job(
     inputs: Vec<PathBuf>,
@@ -755,12 +767,16 @@ fn run(
     let unread = write(&plan.entries, options, &staged, &cancelled, &mut |done| {
         ctx.fraction(done as f32 / total as f32)
     })?;
+    check_openable(&staged)?;
     let output = ctx.publish(&staged, wanted, collision)?;
     let skipped: Vec<_> = plan.skipped.into_iter().chain(unread).collect();
     let mut message = format!(
         "Created {}",
         output.file_name().unwrap_or_default().to_string_lossy()
     );
+    if total > crate::pager::archive::EXPANDED {
+        message.push_str(" · over 64 MiB expanded, too large to browse or extract here");
+    }
     if let Some((path, reason)) = skipped.first() {
         message.push_str(&format!(
             " · {} skipped ({}: {reason})",

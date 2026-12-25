@@ -14,7 +14,7 @@ use zip::ZipArchive;
 
 pub(crate) const ENTRIES: usize = 2048;
 pub(crate) const PACKED: u64 = 128 << 20;
-const EXPANDED: u64 = 64 << 20;
+pub(crate) const EXPANDED: u64 = 64 << 20;
 const MEMBER: u64 = 8 << 20;
 
 pub(crate) fn is_zip(head: &[u8]) -> bool {
