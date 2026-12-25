@@ -6094,6 +6094,11 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_failed_for_test(&self) -> bool {
+        self.error.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn protect_for_test(&mut self, cx: &mut Context<Self>) {
         self.info.protected = true;
         cx.notify();
