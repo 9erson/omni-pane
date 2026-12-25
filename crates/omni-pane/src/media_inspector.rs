@@ -8,7 +8,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Selectable, Sizable,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -102,11 +102,25 @@ pub(crate) fn keyword_list<V: KeywordHost>(
     }
 }
 
+pub(crate) struct InspectorPart {
+    pub(crate) name: String,
+    pub(crate) details: String,
+    pub(crate) toggles: Vec<PartToggle>,
+}
+
+/// A small on/off button on a part's row.
+pub(crate) struct PartToggle {
+    pub(crate) label: &'static str,
+    pub(crate) tooltip: &'static str,
+    pub(crate) on: bool,
+    pub(crate) command: Command,
+}
+
 /// What a media view adds to the Inspector beyond its text rows.
 pub(crate) struct InspectorMedia {
     pub(crate) keywords: Option<KeywordList>,
-    /// A score's parts, as `(name, details)`.
-    pub(crate) parts: Vec<(String, String)>,
+    /// A score's parts.
+    pub(crate) parts: Vec<InspectorPart>,
     /// Buttons that dispatch registry commands.
     pub(crate) actions: Vec<(&'static str, Command)>,
 }
@@ -160,20 +174,32 @@ pub(crate) fn render(
     if !media.parts.is_empty() {
         section = section
             .child(div().text_size(px(11.)).text_color(muted).child("Parts"))
-            .children(media.parts.into_iter().map(|(name, details)| {
+            .children(media.parts.into_iter().enumerate().map(|(index, part)| {
+                let toggles = part.toggles.into_iter().enumerate().map(|(at, toggle)| {
+                    let run = run.clone();
+                    let id = format!("inspector-part-{index}-{at}");
+                    Button::new(gpui::SharedString::from(id))
+                        .label(toggle.label)
+                        .xsmall()
+                        .selected(toggle.on)
+                        .tooltip(format!("{} {}", toggle.tooltip, part.name))
+                        .on_click(move |_, window, cx| run(toggle.command, window, cx))
+                });
+                let toggles: Vec<_> = toggles.collect();
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .text_size(px(12.))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .child(div().flex_1().min_w_0().truncate().child(part.name))
                     .child(
                         div()
                             .flex_none()
                             .text_size(px(11.))
                             .text_color(muted)
-                            .child(details),
+                            .child(part.details),
                     )
+                    .children(toggles)
             }));
     }
     section

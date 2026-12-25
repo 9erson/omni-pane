@@ -8,7 +8,8 @@ use crate::editor_find::FindVerb;
 use crate::viewer_commands::Model3dCommand;
 use crate::viewer_commands::{
     AudioCommand, CompareCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand,
-    PdfCommand, ScoreCommand, SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
+    PdfCommand, PlaybackCommand, ScoreCommand, SheetCommand, SlidesCommand, VideoCommand,
+    ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
@@ -240,6 +241,9 @@ const fn slides(c: SlidesCommand) -> Command {
 }
 const fn score(c: ScoreCommand) -> Command {
     Command::Viewer(ViewerCommand::Score(c))
+}
+const fn playback(c: PlaybackCommand) -> Command {
+    score(ScoreCommand::Playback(c))
 }
 const fn find(v: FindVerb) -> Command {
     Command::EditorFind(v)
@@ -3141,6 +3145,51 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Score),
     ),
     spec(
+        "Play/Pause Score",
+        playback(PlaybackCommand::PlayPause),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Return to Start",
+        playback(PlaybackCommand::ReturnToStart),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Slow Down Playback",
+        playback(PlaybackCommand::Slower),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Speed Up Playback",
+        playback(PlaybackCommand::Faster),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Original Tempo",
+        playback(PlaybackCommand::OriginalTempo),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Loop from This Measure",
+        playback(PlaybackCommand::LoopStart),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Loop to This Measure",
+        playback(PlaybackCommand::LoopEnd),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Clear Loop",
+        playback(PlaybackCommand::ClearLoop),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
+        "Toggle Count-In",
+        playback(PlaybackCommand::ToggleCountIn),
+        CommandScope::Viewer(ViewerKind::Score),
+    ),
+    spec(
         "Next Character Page",
         Command::Viewer(ViewerCommand::Font(
             crate::viewer_commands::FontCommand::NextCharacters,
@@ -4286,6 +4335,27 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         "escape",
         score(ScoreCommand::Dismiss),
         KEY_CTX_SCORE_GOTO_INPUT,
+    ),
+    // Score playback (#669), with the audio viewer's keys.
+    (
+        "space",
+        playback(PlaybackCommand::PlayPause),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "cmd-left",
+        playback(PlaybackCommand::ReturnToStart),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "[",
+        playback(PlaybackCommand::LoopStart),
+        KEY_CTX_SCORE_NON_INPUT,
+    ),
+    (
+        "]",
+        playback(PlaybackCommand::LoopEnd),
+        KEY_CTX_SCORE_NON_INPUT,
     ),
     // EPUB reading surface (#383): prev/next chapter under the reader's own
     // key context, so ←/→ and PageUp/PageDown never shadow the pager or

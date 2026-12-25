@@ -23,6 +23,10 @@ impl ScoreView {
         self.score.as_deref()
     }
 
+    pub(crate) fn reload_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(window, cx);
+    }
+
     pub(crate) fn shown_for_test(&self) -> Shown {
         Shown {
             page: (self.page, self.pages()),

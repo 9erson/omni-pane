@@ -10,6 +10,8 @@
 mod hud;
 mod live;
 mod pages;
+mod playback;
+pub(crate) mod synth;
 #[cfg(test)]
 pub(crate) mod testing;
 mod track;
@@ -135,6 +137,8 @@ fn problems(score: &Score, warnings: &[String]) -> Vec<Problem> {
 enum Goal {
     Page(usize),
     Measure(usize),
+    /// A measure the playhead reached, which is not highlighted.
+    Follow(usize),
     /// The foot of a page turned back to.
     Foot(usize),
 }
@@ -200,6 +204,8 @@ pub(crate) struct ScoreView {
     go_to: Option<GoTo>,
     go_to_input: Entity<InputState>,
     go_to_error: Option<String>,
+
+    playback: playback::Playback,
 }
 
 impl ScoreView {
@@ -284,6 +290,7 @@ impl ScoreView {
             go_to: None,
             go_to_input,
             go_to_error: None,
+            playback: playback::Playback::new(window, cx),
         }
     }
 
@@ -321,6 +328,7 @@ impl ScoreView {
                         this.score = None;
                         this.engraver = None;
                         this.problems.clear();
+                        this.playback.retire(0);
                         this.shell.load.error = Some(error);
                     }
                 }
@@ -345,6 +353,7 @@ impl ScoreView {
         self.engrave_error = error;
         self.page_size = engraved.page_size;
         self.map = PageMap::new(pages);
+        self.playback.retire(pages);
         self.page = self.page.min(pages.saturating_sub(1));
         self.measure = None;
         self.marked = None;
@@ -372,20 +381,22 @@ impl ScoreView {
         cx.spawn(async move |weak, cx| {
             for page in 0..engraver.page_count() {
                 let source = engraver.clone();
-                let boxes = cx
+                let found = cx
                     .background_executor()
                     .spawn(
-                        async move { source.page_svg(page).map(|svg| score::measure_boxes(&svg)) },
+                        async move { source.page_svg(page).map(|svg| score::engraved_page(&svg)) },
                     )
                     .await;
                 let current = weak.update(cx, |this, cx| {
                     if !this.is_showing(&engraver) {
                         return false;
                     }
-                    if let Err(error) = &boxes {
+                    if let Err(error) = &found {
                         this.failed.insert(page, error.clone());
                     }
-                    this.map.insert(page, boxes.unwrap_or_default());
+                    let found = found.unwrap_or_default();
+                    this.map.insert(page, found.measures);
+                    this.playback.set_notes(page, found.notes);
                     // A jump may have waited for this page.
                     if this.measure.is_none() || this.goal.is_some() {
                         cx.notify();
@@ -396,6 +407,7 @@ impl ScoreView {
                     return;
                 }
             }
+            let _ = weak.update(cx, |this, cx| this.load_performance(engraver, cx));
         })
         .detach();
     }
@@ -432,6 +444,7 @@ impl ScoreView {
                 }
             }
             ScoreCommand::ShowMeasure(measure) => self.show_measure(measure, cx),
+            ScoreCommand::Playback(command) => self.apply_playback(command, cx),
             ScoreCommand::ToggleProblems => {
                 self.problems_open = !self.problems_open && !self.problems.is_empty();
                 cx.notify();
@@ -478,6 +491,7 @@ impl ScoreView {
     fn menu_rows(&self) -> Vec<ViewerMenuEntry> {
         let (pages, problems) = (self.pages(), !self.problems.is_empty());
         let (source, packed) = (self.has_source(), self.is_packed());
+        let playable = self.playback.is_ready();
         ViewerMenuBuilder::registry(|command| match command {
             Command::PreviewScore | Command::EditScoreSource | Command::SplitScore => source,
             Command::ExtractScore => packed,
@@ -485,6 +499,7 @@ impl ScoreView {
             Command::Viewer(ViewerCommand::Score(
                 ScoreCommand::NextPage | ScoreCommand::PreviousPage | ScoreCommand::GoToPage,
             )) => pages > 1,
+            Command::Viewer(ViewerCommand::Score(ScoreCommand::Playback(_))) => playable,
             Command::Viewer(ViewerCommand::Score(_)) => pages > 0,
             _ => false,
         })
@@ -667,8 +682,12 @@ impl TabCapabilities for Entity<ScoreView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
-    fn activity(&self, _: &App) -> Activity {
-        Activity::Idle
+    fn activity(&self, cx: &App) -> Activity {
+        if self.read(cx).playback.is_playing() {
+            Activity::Playing
+        } else {
+            Activity::Idle
+        }
     }
     fn is_oversized(&self) -> bool {
         false
@@ -683,7 +702,7 @@ impl TabCapabilities for Entity<ScoreView> {
             measures: score.map_or(0, |s| s.measures.len()),
             page: (view.pages() > 0).then(|| (view.page + 1, view.pages())),
             position: score
-                .zip(view.measure)
+                .zip(view.playing_measure().or(view.measure))
                 .and_then(|(score, measure)| score.position_label(measure)),
             file_size: view.shell.load.file_size,
         }
@@ -725,13 +744,18 @@ impl TabCapabilities for Entity<ScoreView> {
         _: &mut Window,
         cx: &mut App,
     ) -> Option<crate::media_inspector::InspectorMedia> {
-        let score = self.read(cx).score.clone()?;
-        let parts = score.parts.iter().map(|part| {
+        let view = self.read(cx);
+        let score = view.score.clone()?;
+        let parts = score.parts.iter().enumerate().map(|(index, part)| {
             let staves = match part.staves {
                 1 => String::new(),
                 n => format!("{n} staves"),
             };
-            (part.name.clone(), staves)
+            crate::media_inspector::InspectorPart {
+                name: part.name.clone(),
+                details: staves,
+                toggles: view.part_toggles(index),
+            }
         });
         Some(crate::media_inspector::InspectorMedia {
             keywords: None,
@@ -748,8 +772,12 @@ impl TabCapabilities for Entity<ScoreView> {
         let command = ViewerCommand::Score(ScoreCommand::ToggleProblems);
         Some((label, Command::Viewer(command)))
     }
-    fn footer_detail(&self, _: &TabSummary, _: &mut TabFooterInfo, cx: &App) -> Option<String> {
-        let load = &self.read(cx).shell.load;
+    fn footer_detail(&self, _: &TabSummary, info: &mut TabFooterInfo, cx: &App) -> Option<String> {
+        let view = self.read(cx);
+        if let Some(time) = view.playback_time() {
+            info.right = format!("{time} · {}", info.right);
+        }
+        let load = &view.shell.load;
         // Until then there is nothing to count or name.
         let waiting = (!load.probed).then(|| "Engraving score…".into());
         load.error.clone().or(waiting)

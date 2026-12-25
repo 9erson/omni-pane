@@ -9,6 +9,11 @@ use roxmltree::Node;
 
 const ID: &str = "omni-measure-";
 
+/// The measure an id made by [`tag_measures`] names.
+pub(super) fn measure_index(id: &str) -> Option<usize> {
+    id.strip_prefix(ID)?.parse().ok()
+}
+
 /// The document from [`super::Reading::engravable`] with each measure's index
 /// into [`super::Score::measures`] as its `id`.
 pub fn tag_measures(engravable: &str) -> String {
@@ -49,10 +54,39 @@ pub struct MeasureBox {
     pub height: f64,
 }
 
+/// A notehead's place on its page, as fractions like [`MeasureBox`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteSpot {
+    /// The engraver's id for the note, which the
+    /// [`Performance`](super::Performance) knows too.
+    pub id: String,
+    /// The engraved measure holding it.
+    pub measure: usize,
+    /// The middle of the notehead.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// What is where on one engraved page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngravedPage {
+    /// In order, each spanning its staves.
+    pub measures: Vec<MeasureBox>,
+    pub notes: Vec<NoteSpot>,
+}
+
 /// The measures on one engraved page, in order, each spanning its staves.
 pub fn measure_boxes(svg: &str) -> Vec<MeasureBox> {
+    engraved_page(svg).measures
+}
+
+/// Half the width of a notehead in the units of a glyph at full scale.
+const HALF_NOTEHEAD: f64 = 157.;
+
+/// Read the places of measures and notes from a page's SVG.
+pub fn engraved_page(svg: &str) -> EngravedPage {
     let Ok(doc) = super::read::parse(svg) else {
-        return Vec::new();
+        return EngravedPage::default();
     };
     let has_class = |node: &Node, class: &str| node.attribute("class") == Some(class);
     // The page is drawn inside a nested <svg> with its own units.
@@ -60,7 +94,7 @@ pub fn measure_boxes(svg: &str) -> Vec<MeasureBox> {
         let view = numbers(node.attribute("viewBox")?);
         (view.len() == 4 && view[2] > 0. && view[3] > 0.).then_some((node, view))
     }) else {
-        return Vec::new();
+        return EngravedPage::default();
     };
     let margin = canvas
         .children()
@@ -82,37 +116,61 @@ pub fn measure_boxes(svg: &str) -> Vec<MeasureBox> {
         }
         _ => (1., 1.),
     };
-    let measures = canvas.descendants().filter(|n| has_class(n, "measure"));
-    measures
-        .filter_map(|node| {
-            let measure = node.attribute("id")?.strip_prefix(ID)?.parse().ok()?;
-            let staves = node.children().filter(|n| has_class(n, "staff"));
-            // Staff lines are the paths directly inside a staff.
-            let lines = staves
-                .flat_map(|staff| staff.children())
-                .filter(|n| n.has_tag_name("path"))
-                .filter_map(|line| Some(numbers(line.attribute("d")?)));
-            let mut edges: Option<[f64; 4]> = None;
-            for line in lines {
-                let [x0, y0, x1, y1] = line[..] else { continue };
-                let [l, t, r, b] = edges.unwrap_or([x0, y0, x1, y1]);
-                edges = Some([
-                    l.min(x0).min(x1),
-                    t.min(y0).min(y1),
-                    r.max(x0).max(x1),
-                    b.max(y0).max(y1),
-                ]);
-            }
-            let [l, t, r, b] = edges?;
-            Some(MeasureBox {
+    let place = |x: f64, y: f64| {
+        (
+            (1. - across) / 2. + (x + left) / view[2] * across,
+            (1. - down) / 2. + (y + top) / view[3] * down,
+        )
+    };
+    let mut page = EngravedPage::default();
+    for node in canvas.descendants().filter(|n| has_class(n, "measure")) {
+        let Some(measure) = node.attribute("id").and_then(measure_index) else {
+            continue;
+        };
+        let staves = node.children().filter(|n| has_class(n, "staff"));
+        // Staff lines are the paths directly inside a staff.
+        let lines = staves
+            .flat_map(|staff| staff.children())
+            .filter(|n| n.has_tag_name("path"))
+            .filter_map(|line| Some(numbers(line.attribute("d")?)));
+        let mut edges: Option<[f64; 4]> = None;
+        for line in lines {
+            let [x0, y0, x1, y1] = line[..] else { continue };
+            let [l, t, r, b] = edges.unwrap_or([x0, y0, x1, y1]);
+            edges = Some([
+                l.min(x0).min(x1),
+                t.min(y0).min(y1),
+                r.max(x0).max(x1),
+                b.max(y0).max(y1),
+            ]);
+        }
+        if let Some([l, t, r, b]) = edges {
+            let (x, y) = place(l, t);
+            page.measures.push(MeasureBox {
                 measure,
-                x: (1. - across) / 2. + (l + left) / view[2] * across,
-                y: (1. - down) / 2. + (t + top) / view[3] * down,
+                x,
+                y,
                 width: (r - l) / view[2] * across,
                 height: (b - t) / view[3] * down,
+            });
+        }
+        let notes = node.descendants().filter(|n| has_class(n, "note"));
+        page.notes.extend(notes.filter_map(|note| {
+            let head = note.children().find(|n| has_class(n, "notehead"))?;
+            let glyph = head.descendants().find(|n| n.has_tag_name("use"))?;
+            let [x, y, scale, ..] = numbers(glyph.attribute("transform")?)[..] else {
+                return None;
+            };
+            let (x, y) = place(x + HALF_NOTEHEAD * scale, y);
+            Some(NoteSpot {
+                id: note.attribute("id")?.to_owned(),
+                measure,
+                x,
+                y,
             })
-        })
-        .collect()
+        }));
+    }
+    page
 }
 
 fn numbers(text: &str) -> Vec<f64> {

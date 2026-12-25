@@ -12,6 +12,7 @@ use crate::{
     live_preview::{Kind, Mode},
     score::{ScoreView, engrave_source},
     score_engine::StopOnDrop,
+    tab_capabilities::{Activity, TabCapabilities as _},
     tab_view::{TabView, command_callback},
 };
 use gpui::{App, AppContext as _, Context, Entity, Focusable, Task, Window};
@@ -89,7 +90,7 @@ impl Workspace {
     }
 
     /// Give every score document on screen its view, and drop those of tabs
-    /// that no longer hold one.
+    /// that no longer hold one. Every score learns whether it is in front.
     pub(crate) fn sync_score_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let previews = &self.previews;
         self.scores
@@ -109,6 +110,40 @@ impl Workspace {
             cx.observe(&view, |_, _, cx| cx.notify()).detach();
             self.scores.insert(tab, view);
         }
+        self.sync_score_playback(window, cx);
+    }
+
+    /// Tell every score whether its pages are in front, so that playback
+    /// pauses when they are not (#669). Edit keeps a document's pages alive
+    /// but hides them.
+    fn sync_score_playback(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.views.iter().filter_map(|(tab, view)| match view {
+            TabView::Score(view) => Some((*tab, view)),
+            _ => None,
+        });
+        let documents = self.scores.iter().map(|(tab, view)| (*tab, view));
+        let scores: Vec<_> = tabs.chain(documents).collect();
+        if scores.is_empty() {
+            return;
+        }
+        let panes = self.state.layout().panes();
+        for (tab, view) in scores {
+            let Some(pane) = panes.iter().find(|pane| pane.tabs.contains(&tab)) else {
+                continue;
+            };
+            let shown = pane.active == tab && self.score_view(tab).is_some();
+            let pane_visible = !self.zen.is_on() || pane.id == self.state.active();
+            view.update(cx, |view, cx| {
+                view.set_host_inputs(shown, pane_visible, window, cx);
+            });
+        }
+    }
+
+    /// Whether `tab` is heard: its own view, or a score document's pages.
+    pub(crate) fn is_tab_playing(&self, tab: Id, cx: &App) -> bool {
+        let pages = self.score_view(tab);
+        pages.is_some_and(|pages| pages.activity(cx) == Activity::Playing)
+            || self.views.get(&tab).is_some_and(|v| v.is_playing(cx))
     }
 
     /// Engrave the document's text once typing pauses. Dropping the task ends

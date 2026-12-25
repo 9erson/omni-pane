@@ -187,7 +187,7 @@ impl ScoreView {
         };
         let (page, place) = match goal {
             Goal::Page(page) | Goal::Foot(page) => (page.min(self.pages() - 1), None),
-            Goal::Measure(measure) => match self.map.locate(measure) {
+            Goal::Measure(measure) | Goal::Follow(measure) => match self.map.locate(measure) {
                 Some((page, place)) => (page, Some(place)),
                 // Not on any page: give up once all of them are known.
                 None => {
@@ -215,12 +215,42 @@ impl ScoreView {
                 self.measure = Some(measure);
                 self.marked = Some(measure);
             }
+            Goal::Follow(measure) => {
+                self.measure = Some(measure);
+                self.marked = None;
+            }
             _ => {
                 self.measure = self.map.first_visible(page, 0.);
                 self.marked = None;
             }
         }
         true
+    }
+
+    pub(super) fn is_in_view(&self, page: usize, place: &score::MeasureBox) -> bool {
+        // Before the first layout there is nothing to move.
+        !self.is_laid_out() || self.track().shows(page, place, self.scroll_position())
+    }
+
+    /// A window position as fractions of `page`.
+    pub(super) fn place_on_page(&self, page: usize, at: Point<Pixels>) -> (f64, f64) {
+        let track = self.track();
+        let ((left, top), (x, y)) = (track.page_origin(page), self.scroll_position());
+        let at = at - self.viewport.origin;
+        (
+            (px_f64(at.x) + x - left) / track.page.0,
+            (px_f64(at.y) + y - top) / track.page.1,
+        )
+    }
+
+    /// The window position of a place on `page`.
+    #[cfg(test)]
+    pub(super) fn point_for_test(&self, page: usize, place: (f64, f64)) -> Point<Pixels> {
+        let track = self.track();
+        let ((left, top), (x, y)) = (track.page_origin(page), self.scroll_position());
+        let across = left - x + place.0 * track.page.0;
+        let down = top - y + place.1 * track.page.1;
+        self.viewport.origin + point(px(across as f32), px(down as f32))
     }
 
     /// Track the page and measure in view as the user scrolls.
@@ -401,7 +431,10 @@ impl ScoreView {
         let image = image.or_else(|| self.rasters.get_fallback(page as u32).cloned());
         let marked = self.marked.and_then(|measure| self.map.locate(measure));
         let accent = cx.theme().primary;
+        let playhead = self.render_playhead(page, (width, height), cx);
         div()
+            .id(("score-page", page))
+            .on_click(cx.listener(move |this, event, _, cx| this.click_page(page, event, cx)))
             .flex_none()
             .relative()
             .w(px(width as f32))
@@ -427,6 +460,7 @@ impl ScoreView {
                     .size_full()
                     .object_fit(ObjectFit::Fill)
             }))
+            .children(playhead)
             .children(self.failed.get(&page).map(|error| {
                 div()
                     .absolute()

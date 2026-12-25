@@ -463,7 +463,7 @@ fn the_inspector_and_the_problem_list_lead_to_measures(cx: &mut TestAppContext) 
             view.inspector_media(window, cx).unwrap().parts
         })
         .unwrap();
-    let names: Vec<_> = parts.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<_> = parts.iter().map(|part| part.name.as_str()).collect();
     assert_eq!(names, ["Soprano", "Alto", "Tenor", "Bass"]);
 
     assert_eq!(problems(&h, cx).as_deref(), Some("⚠ 1 problem"));
@@ -500,10 +500,13 @@ fn every_score_verb_is_in_the_menu_of_an_engraved_score(cx: &mut TestAppContext)
         .map(|spec| spec.command)
         .filter(|c| matches!(c, Command::Viewer(ViewerCommand::Score(_))))
         .collect();
-    assert_eq!(registered.len(), 13);
+    assert_eq!(registered.len(), 22);
     assert_eq!(menu(&h, cx), registered);
 
     let h = open(cx, "junk.musicxml", b"not a score");
     let only = score_command(ScoreCommand::ToggleProblems);
     assert_eq!(menu(&h, cx), [only], "nothing to turn or zoom");
 }
+
+#[path = "score_playback_test.rs"]
+mod playback;

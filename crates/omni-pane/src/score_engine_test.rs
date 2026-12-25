@@ -411,3 +411,35 @@ fn engravings_are_usable_from_any_thread() {
     let pages: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
     assert!(pages.iter().all(|page| page.contains("notehead")));
 }
+
+/// #669: the notes of the performance are the notes on the page, and asking
+/// for it leaves the pages as they were.
+#[test]
+fn a_performance_names_the_notes_on_the_page() {
+    if !available() {
+        return;
+    }
+    let reading = omni_core::score::read(&score("")).score;
+    let source = omni_core::score::tag_measures(&score(""));
+    let engraver = Engraver::new(source, EngraveOptions::default(), &Stop::default()).unwrap();
+    let before = engraver.page_svg(0).unwrap();
+    let (timemap, midi) = engraver.performance().unwrap();
+    assert_eq!(engraver.page_svg(0).unwrap(), before);
+
+    let played = omni_core::score::Performance::new(&reading, &timemap, &midi).unwrap();
+    let starts: Vec<_> = played.notes.iter().map(|n| (n.at, n.key)).collect();
+    // F and C are sharp in D major, but these notes carry no alteration.
+    assert_eq!(
+        starts,
+        [(0., 65), (250., 67), (500., 69), (750., 71), (1000., 74)]
+    );
+    assert_eq!(played.length, 2000.);
+    let page = omni_core::score::engraved_page(&before);
+    let times: Vec<_> = page.notes.iter().map(|n| played.onset(&n.id, 0.)).collect();
+    assert_eq!(
+        times,
+        [0., 250., 500., 750., 1000.].map(Some),
+        "{:?}",
+        page.notes
+    );
+}

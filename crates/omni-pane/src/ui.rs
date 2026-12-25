@@ -42,6 +42,7 @@ impl Workspace {
     fn render_playing_bars(cx: &App) -> AnyElement {
         let accent = cx.theme().accent;
         div()
+            .debug_selector(|| "audio-playing-bars".into())
             .flex()
             .items_end()
             .h(px(12.))
@@ -156,7 +157,7 @@ impl Workspace {
                 }
             });
             let is_source = dragging_tab == Some(id);
-            let audio_playing = self.views.get(&id).is_some_and(|v| v.is_playing(cx));
+            let audio_playing = self.is_tab_playing(id, cx);
             let tab_path = active.then(|| self.path(id).cloned()).flatten();
             let editing_tab = self
                 .inline_rename

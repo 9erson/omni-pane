@@ -100,6 +100,10 @@ symphonia = { version = "0.5", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The built-in General MIDI synthesizer (#669); already in the tree through
+# rodio. Zlib/Apache-2.0/MIT.
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "bitflags", "objc2-core-audio-types", "AUComponent", "AudioComponent", "AudioUnitProperties", "MusicDevice"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "bitflags", "CoreAudioBaseTypes"] }
 # Keychain signing identities (#598); already in the tree. MIT/Apache-2.0.
 security-framework = "3"
 

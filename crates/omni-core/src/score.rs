@@ -4,18 +4,27 @@
 //! [`source_of`] turns a file into MusicXML text, unpacking `.mxl`. [`read`]
 //! turns that text into a [`Score`] and the document to engrave. Reading
 //! never fails: whatever is wrong with the text becomes a [`Diagnostic`].
+//!
+//! [`Performance`] is the score in time, and [`Sequencer`] plays it: it says
+//! which sounds fall in each stretch of audio, without making any (#669).
 
 mod file;
 mod pages;
+mod performance;
 mod read;
+mod sequencer;
 #[cfg(test)]
 mod tests;
 
 pub use file::{
     MAX_SOURCE_BYTES, ScoreFormat, detect, extract_job, has_source_name, is_source, source_of,
 };
-pub use pages::{MeasureBox, PageMap, measure_boxes, tag_measures};
+pub use pages::{
+    EngravedPage, MeasureBox, NoteSpot, PageMap, engraved_page, measure_boxes, tag_measures,
+};
+pub use performance::{Instrument, Performance, PlayedMeasure, PlayedNote};
 pub use read::{MAX_DIAGNOSTICS, Reading, read};
+pub use sequencer::{Sequencer, Sound, TEMPO_STEPS};
 
 /// Everything the app shows about a score besides the engraved pages.
 #[derive(Clone, Debug, Default, PartialEq)]

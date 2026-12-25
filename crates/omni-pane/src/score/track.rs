@@ -47,6 +47,33 @@ impl Track {
         row as f64 * self.slot_height() + (self.slot_height() - self.page.1) / 2.
     }
 
+    /// Where the left top corner of `page` is in the track.
+    pub(super) fn page_origin(&self, page: usize) -> (f64, f64) {
+        let column = (page % self.columns) as f64;
+        let left = column * self.column_width() + (self.column_width() - self.page.0) / 2.;
+        (left, self.page_top(page))
+    }
+
+    /// Whether a measure is in the viewport scrolled to `(x, y)`: all of it,
+    /// or some when it is larger.
+    pub(super) fn shows(&self, page: usize, at: &MeasureBox, (x, y): (f64, f64)) -> bool {
+        if self.only.is_some_and(|only| only != page) {
+            return false;
+        }
+        let (left, top) = self.page_origin(page);
+        let within = |start: f64, length: f64, from: f64, view: f64| {
+            let (start, end) = (start - from, start - from + length);
+            if length > view {
+                start < view && end > 0.
+            } else {
+                start >= -1. && end <= view + 1.
+            }
+        };
+        let (width, height) = self.page;
+        within(left + at.x * width, at.width * width, x, self.view.0)
+            && within(top + at.y * height, at.height * height, y, self.view.1)
+    }
+
     /// Keep a scroll position inside the track.
     pub(super) fn clamp(&self, (x, y): (f64, f64)) -> (f64, f64) {
         let width = self.column_width() * self.columns as f64;
@@ -72,10 +99,9 @@ impl Track {
         if self.slot_height() <= self.view.1 && self.column_width() <= self.view.0 {
             return (x, y);
         }
-        let column = (page % self.columns) as f64;
-        let left = column * self.column_width() + (self.column_width() - self.page.0) / 2.;
+        let (left, top) = self.page_origin(page);
         let center = left + (at.x + at.width / 2.) * self.page.0;
-        let top = self.page_top(page) + at.y * self.page.1;
+        let top = top + at.y * self.page.1;
         let margin = REVEAL_MARGIN.min(self.view.1 / 4.);
         // The page's own top margin stays in view for its first system.
         let top = if top - margin - y < self.view.1 / 3. {
@@ -136,6 +162,28 @@ mod tests {
             width: 0.2,
             height: 0.1,
         }
+    }
+
+    #[test]
+    fn a_measure_shows_when_it_is_whole_in_the_viewport() {
+        let tall = track(1, (1200., 1700.));
+        let place = measure(0.4, 0.5);
+        let shown = tall.reveal_measure(2, &place);
+        assert!(tall.shows(2, &place, shown));
+        assert!(!tall.shows(2, &place, (shown.0, shown.1 + 200.)));
+        assert!(!tall.shows(1, &place, shown));
+        // One wider than the viewport only has to reach into it.
+        let wide = MeasureBox {
+            width: 0.95,
+            ..measure(0., 0.5)
+        };
+        assert!(tall.shows(2, &wide, shown));
+        let single = Track {
+            only: Some(2),
+            ..track(1, (400., 600.))
+        };
+        assert!(single.shows(2, &place, (0., 0.)));
+        assert!(!single.shows(1, &place, (0., 0.)));
     }
 
     #[test]

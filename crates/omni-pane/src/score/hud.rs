@@ -126,6 +126,7 @@ impl ScoreView {
         if !self.hud_visible && self.go_to.is_none() {
             return None;
         }
+        let transport = self.render_transport(window, cx);
         let theme = cx.theme();
         let (border, danger) = (theme.border, theme.danger);
         let button = |id: &'static str, label: &'static str, tip: &'static str, to| {
@@ -144,7 +145,8 @@ impl ScoreView {
                 .child(label)
         };
         let rule = || div().w(px(1.)).h(px(16.)).bg(border);
-        let measure = self.score.as_ref().zip(self.measure);
+        let measure = self.playing_measure().or(self.measure);
+        let measure = self.score.as_ref().zip(measure);
         let measure = measure.and_then(|(score, at)| score.measures.get(at));
         let input = self.go_to.map(|_| {
             div()
@@ -232,7 +234,10 @@ impl ScoreView {
                 .right_0()
                 .bottom(px(14.))
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .children(transport)
                 .child(pill)
                 .into_any_element(),
         )

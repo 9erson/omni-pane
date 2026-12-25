@@ -1222,6 +1222,26 @@ pub(crate) enum ScoreCommand {
     /// outline and the problem list dispatch it.
     ShowMeasure(usize),
     ToggleProblems,
+    Playback(PlaybackCommand),
+}
+
+/// Practice playback of a score (#669). What is "this measure" is where the
+/// playhead stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) enum PlaybackCommand {
+    PlayPause,
+    ReturnToStart,
+    Slower,
+    Faster,
+    OriginalTempo,
+    LoopStart,
+    LoopEnd,
+    ClearLoop,
+    /// Click one bar before playing.
+    ToggleCountIn,
+    /// By the part's index. No palette rows; the Inspector dispatches them.
+    ToggleMute(usize),
+    ToggleSolo(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]

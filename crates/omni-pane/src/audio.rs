@@ -352,17 +352,22 @@ pub(crate) fn control_groups(mode: AudioMode, gating: ControlGating) -> Vec<Cont
 static OUTPUT: Mutex<Option<Arc<MixerDeviceSink>>> = Mutex::new(None);
 
 fn ensure_output() -> Result<Mixer, String> {
+    Ok(shared_output()?.mixer().clone())
+}
+
+/// The shared output stream, also played through by the Score tab (#669).
+pub(crate) fn shared_output() -> Result<Arc<MixerDeviceSink>, String> {
     let mut guard = OUTPUT
         .lock()
         .map_err(|_| "Audio output lock poisoned".to_owned())?;
     if let Some(sink) = guard.as_ref() {
-        return Ok(sink.mixer().clone());
+        return Ok(sink.clone());
     }
     let sink =
         DeviceSinkBuilder::open_default_sink().map_err(|_| AUDIO_OUTPUT_UNAVAILABLE.to_owned())?;
-    let mixer = sink.mixer().clone();
-    *guard = Some(Arc::new(sink));
-    Ok(mixer)
+    let sink = Arc::new(sink);
+    *guard = Some(sink.clone());
+    Ok(sink)
 }
 
 // ---- Probe (metadata only) -------------------------------------------------

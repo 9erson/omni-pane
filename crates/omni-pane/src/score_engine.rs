@@ -115,12 +115,15 @@ enum Request {
     Load { options: String, source: String },
     /// A zero-based page.
     Page(usize),
+    /// What sounds when.
+    Performance,
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Loaded { pages: usize, log: String },
     Svg(String),
+    Performance { timemap: String, midi: String },
     Failed(String),
 }
 
@@ -200,7 +203,7 @@ fn engrave_until(
             warnings: lines(&log),
         }),
         Reply::Failed(error) => Err(error),
-        Reply::Svg(_) => Err(ENGINE_FAILED.into()),
+        Reply::Svg(_) | Reply::Performance { .. } => Err(ENGINE_FAILED.into()),
     }
 }
 
@@ -231,7 +234,18 @@ impl Engraving {
         match worker.ask(&Request::Page(page))? {
             Reply::Svg(svg) => Ok(without_tooltips(svg)),
             Reply::Failed(error) => Err(error),
-            Reply::Loaded { .. } => Err(ENGINE_FAILED.into()),
+            Reply::Loaded { .. } | Reply::Performance { .. } => Err(ENGINE_FAILED.into()),
+        }
+    }
+
+    /// The time map and the MIDI report, both JSON, that
+    /// `omni_core::score::Performance` joins.
+    pub(crate) fn performance(&self) -> Result<(String, String), String> {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        match worker.ask(&Request::Performance)? {
+            Reply::Performance { timemap, midi } => Ok((timemap, midi)),
+            Reply::Failed(error) => Err(error),
+            Reply::Loaded { .. } | Reply::Svg(_) => Err(ENGINE_FAILED.into()),
         }
     }
 }
@@ -278,12 +292,21 @@ impl Engraver {
     /// As [`Engraving::page_svg`]. An error is about this page: ask for it
     /// again only when the user does.
     pub(crate) fn page_svg(&self, page: usize) -> Result<String, String> {
+        self.ask(|engraving| engraving.page_svg(page))
+    }
+
+    /// As [`Engraving::performance`].
+    pub(crate) fn performance(&self) -> Result<(String, String), String> {
+        self.ask(Engraving::performance)
+    }
+
+    fn ask<T>(&self, request: impl Fn(&Engraving) -> Result<T, String>) -> Result<T, String> {
         let mut state = self
             .engraving
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (engraving, restarts) = &mut *state;
-        let error = match engraving.page_svg(page) {
+        let error = match request(engraving) {
             Err(error) if error == ENGINE_FAILED || error == ENGINE_TIMEOUT => error,
             done => return done,
         };
@@ -292,12 +315,12 @@ impl Engraver {
         }
         *restarts += 1;
         *engraving = engrave(&self.source, &self.options)?;
-        // The page may have failed only because an earlier one did, but
+        // It may have failed only because an earlier request did, but
         // nobody waits through a second timeout.
         if error == ENGINE_TIMEOUT {
             return Err(error);
         }
-        engraving.page_svg(page)
+        request(engraving)
     }
 }
 
@@ -519,6 +542,11 @@ fn answer(request: Request, toolkit: &mut Option<Toolkit>) -> Result<Reply, Stri
             }
             Ok(Reply::Svg(svg))
         }
+        Request::Performance => {
+            let toolkit = toolkit.as_ref().ok_or(ENGINE_FAILED)?;
+            let (timemap, midi) = toolkit.performance();
+            Ok(Reply::Performance { timemap, midi })
+        }
     }
 }
 
@@ -533,6 +561,8 @@ struct Toolkit {
     get_log: unsafe extern "C" fn(Handle) -> *const c_char,
     get_page_count: unsafe extern "C" fn(Handle) -> c_int,
     render_to_svg: unsafe extern "C" fn(Handle, c_int, bool) -> *const c_char,
+    render_to_timemap: unsafe extern "C" fn(Handle, *const c_char) -> *const c_char,
+    render_to_midi_json: unsafe extern "C" fn(Handle) -> *const c_char,
     /// Keeps the functions above mapped.
     _library: libloading::Library,
 }
@@ -568,6 +598,8 @@ impl Toolkit {
                 get_log: symbol!("vrvToolkit_getLog"),
                 get_page_count: symbol!("vrvToolkit_getPageCount"),
                 render_to_svg: symbol!("vrvToolkit_renderToSVG"),
+                render_to_timemap: symbol!("vrvToolkit_renderToTimemap"),
+                render_to_midi_json: symbol!("vrvToolkit_renderToMIDIJson"),
                 _library: library,
             })
         }
@@ -602,6 +634,17 @@ impl Toolkit {
         };
         // SAFETY: as in `log`.
         unsafe { copied((self.render_to_svg)(self.handle, number, false)) }
+    }
+
+    fn performance(&self) -> (String, String) {
+        let options = c"{\"includeMeasures\": true}";
+        // SAFETY: as in `log`; the options outlive the call.
+        unsafe {
+            (
+                copied((self.render_to_timemap)(self.handle, options.as_ptr())),
+                copied((self.render_to_midi_json)(self.handle)),
+            )
+        }
     }
 }
 
