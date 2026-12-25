@@ -41,27 +41,161 @@ fn can_undo(h: &Harness, cx: &mut TestAppContext) -> bool {
     cx.update(|cx| view.read(cx).can_undo())
 }
 
+const PAGES: [Command; 14] = [
+    pdf(PdfCommand::RotatePagesLeft),
+    pdf(PdfCommand::RotatePagesRight),
+    pdf(PdfCommand::RotatePages180),
+    pdf(PdfCommand::InsertBlankPage),
+    pdf(PdfCommand::InsertPagesFromFile),
+    pdf(PdfCommand::InsertPagesFromScanner),
+    pdf(PdfCommand::InterleavePages),
+    pdf(PdfCommand::DuplicatePages),
+    pdf(PdfCommand::ReversePages),
+    pdf(PdfCommand::DeletePages),
+    pdf(PdfCommand::Crop),
+    pdf(PdfCommand::AutoCropMargins),
+    pdf(PdfCommand::NormalizePageSizes),
+    pdf(PdfCommand::ExtractPages),
+];
+
 #[gpui::test]
 fn a_pdf_has_its_markup_tools_and_no_edit_mode(cx: &mut TestAppContext) {
     let Some(h) = loaded_pdf(cx, "tb-pdf") else {
         return;
     };
     let toolbar = h.toolbar(cx).unwrap();
-    assert_eq!(
-        toolbar.commands(),
-        [
-            pdf(PdfCommand::Undo),
-            pdf(PdfCommand::Redo),
-            HIGHLIGHT,
-            NOTE,
-            DRAW,
-            REDACT,
-            pdf(PdfCommand::SaveDocument),
-            pdf(PdfCommand::SaveCopy),
-            pdf(PdfCommand::RevertToSaved),
-        ]
-    );
+    let expected: Vec<Command> = [
+        pdf(PdfCommand::Undo),
+        pdf(PdfCommand::Redo),
+        HIGHLIGHT,
+        NOTE,
+        DRAW,
+        REDACT,
+    ]
+    .into_iter()
+    .chain(PAGES)
+    .chain([
+        pdf(PdfCommand::SaveDocument),
+        pdf(PdfCommand::SaveCopy),
+        pdf(PdfCommand::RevertToSaved),
+    ])
+    .collect();
+    assert_eq!(toolbar.commands(), expected);
     assert!(toolbar.views.is_empty());
+    h.assert_toolbar_agrees(cx);
+}
+
+#[gpui::test]
+fn pages_menu_separates_extract_and_acts_on_selected_pages_with_rail_closed(
+    cx: &mut TestAppContext,
+) {
+    let Some(h) = loaded_pdf(cx, "tb-pages") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let toolbar = h.toolbar(cx).unwrap();
+    let pages = toolbar.group("pages").expect("Pages group");
+    let rows = pages.rows();
+    assert_eq!(
+        rows.last(),
+        Some(&omni_core::tab_toolbar::GroupRow::Tool(
+            pages.tools().last().unwrap().clone()
+        ))
+    );
+    assert_eq!(
+        pages.tools().last().unwrap().command,
+        pdf(PdfCommand::ExtractPages)
+    );
+    assert!(
+        matches!(
+            rows[rows.len() - 2],
+            omni_core::tab_toolbar::GroupRow::Separator
+        ),
+        "Extract writes a new file and must be separated from edits"
+    );
+
+    // Build a 3-page PDF, select two pages in the Thumbnails rail, then
+    // verify the rail has no button strip and the toolbar command still acts
+    // on both selected pages after the rail is closed.
+    let view = h.pdf(cx);
+    h.press_tool(cx, tab, pdf(PdfCommand::InsertBlankPage));
+    wait_until(cx, |cx| {
+        cx.update(|cx| view.read(cx).page_count_for_test()) == 2
+    });
+    h.press_tool(cx, tab, pdf(PdfCommand::InsertBlankPage));
+    wait_until(cx, |cx| {
+        cx.update(|cx| view.read(cx).page_count_for_test()) == 3
+    });
+
+    h.run(cx, pdf(PdfCommand::ToggleThumbnails));
+    assert!(sidebar(&h, cx));
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.select_pages_for_test(&[0, 1]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+
+    AccessibilityTree::connect(h.window, cx);
+    let tree = AccessibilityTree::read(h.window, cx);
+    let buttons = tree.all(Role::Button);
+    for removed in [
+        "Rotate Left",
+        "Rotate Right",
+        "Duplicate Pages",
+        "Insert Blank Page",
+    ] {
+        assert!(
+            !buttons.iter().any(|b| b.name().as_deref() == Some(removed)),
+            "old rail button {removed:?} should be gone"
+        );
+    }
+
+    h.run(cx, pdf(PdfCommand::ToggleThumbnails));
+    assert!(!sidebar(&h, cx));
+    h.press_tool(cx, tab, pdf(PdfCommand::DuplicatePages));
+    wait_until(cx, |cx| {
+        cx.update(|cx| view.read(cx).page_count_for_test()) == 5
+    });
+}
+
+#[gpui::test]
+fn pages_menu_is_grayed_out_when_protected_and_absent_from_inspector(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "tb-pages-locked") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let inspector_cmds: Vec<Command> = h
+        .window
+        .update(cx, |_, window, cx| {
+            h.workspace
+                .read(cx)
+                .inspector_transform_rows(window, cx)
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect()
+        })
+        .unwrap();
+    for command in PAGES {
+        assert!(
+            !inspector_cmds.contains(&command),
+            "{command:?} should be gone from the Inspector"
+        );
+    }
+
+    let view = h.pdf(cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+    let toolbar = h.toolbar(cx).unwrap();
+    for command in PAGES {
+        assert_eq!(
+            toolbar.reason(command).as_deref(),
+            Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER),
+            "{command:?}"
+        );
+        assert!(!h.offered(cx, tab).contains(&command), "{command:?}");
+    }
     h.assert_toolbar_agrees(cx);
 }
 

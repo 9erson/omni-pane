@@ -84,7 +84,7 @@ use gpui::{
     Window, canvas, div, ease_out_quint, img, point, prelude::*, px, uniform_list,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenu},
@@ -6164,6 +6164,20 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub(crate) fn select_pages_for_test(&mut self, indices: &[usize]) {
+        let len = self.session.page_count();
+        self.rail_selection.clear();
+        for &index in indices {
+            self.rail_selection.toggle(index, len);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_count_for_test(&self) -> usize {
+        self.session.page_count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn edit_status_for_test(&self) -> Option<&str> {
         self.edit_status.as_deref()
     }
@@ -7120,153 +7134,6 @@ impl PdfView {
         }
     }
 
-    /// The Thumbnails rail's edit toolbar (#438): undo/redo, rotate, insert
-    /// and delete. Every button dispatches the same commands as the
-    /// palette, shortcuts and context menu. Buttons disable (never hide) on
-    /// permission-restricted documents, with the honest reason as tooltip.
-    fn rail_toolbar(&self, w: &Window) -> AnyElement {
-        use crate::viewer_commands::{PdfCommand, ViewerCommand};
-        let run_cb = self.shell.workspace_run.clone();
-        let cmd = |c: PdfCommand| Command::Viewer(ViewerCommand::Pdf(c));
-        let run = |command: Command| {
-            let run_cb = run_cb.clone();
-            move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
-                if let Some(run) = &run_cb {
-                    run(command, w, cx);
-                }
-            }
-        };
-        let blocker = self.page_edit_blocker();
-        let editable = blocker.is_none();
-        let why = blocker.unwrap_or(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER);
-        let tip = |action: &'static str, command: Command| -> String {
-            if editable {
-                crate::commands::tooltip_text(action, command, w)
-            } else {
-                format!("{action} · {why}")
-            }
-        };
-        let button = |id: &'static str,
-                      label: &'static str,
-                      icon: Option<IconName>,
-                      action: &'static str,
-                      command: Command,
-                      disabled: bool| {
-            let mut b = crate::ui::button(id).xsmall();
-            b = match icon {
-                Some(icon) => b.icon(Icon::new(icon)),
-                None => b.label(label),
-            };
-            b.accessibility_label(action)
-                .tooltip(tip(action, command))
-                .on_press_unless(disabled, run(command))
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_0p5()
-            .px_1()
-            .pb_0p5()
-            .child(button(
-                "pdf-rail-duplicate",
-                "⧉",
-                None,
-                "Duplicate Pages",
-                cmd(PdfCommand::DuplicatePages),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-reverse",
-                "⇅",
-                None,
-                "Reverse Page Order",
-                cmd(PdfCommand::ReversePages),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-rotate-180",
-                "180°",
-                None,
-                "Rotate 180°",
-                cmd(PdfCommand::RotatePages180),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-extract",
-                "Extract",
-                None,
-                "Extract Selected Pages",
-                cmd(PdfCommand::ExtractPages),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-undo",
-                "",
-                Some(IconName::Undo2),
-                "Undo",
-                cmd(PdfCommand::Undo),
-                !editable || !self.session.can_undo(),
-            ))
-            .child(button(
-                "pdf-rail-redo",
-                "",
-                Some(IconName::Redo2),
-                "Redo",
-                cmd(PdfCommand::Redo),
-                !editable || !self.session.can_redo(),
-            ))
-            .child(button(
-                "pdf-rail-rotate-left",
-                "⟲",
-                None,
-                "Rotate Left",
-                cmd(PdfCommand::RotatePagesLeft),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-rotate-right",
-                "⟳",
-                None,
-                "Rotate Right",
-                cmd(PdfCommand::RotatePagesRight),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-insert-blank",
-                "",
-                Some(IconName::Plus),
-                "Insert Blank Page",
-                cmd(PdfCommand::InsertBlankPage),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-insert-file",
-                "",
-                Some(IconName::File),
-                "Insert Pages from File…",
-                cmd(PdfCommand::InsertPagesFromFile),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-insert-scan",
-                "",
-                Some(IconName::Frame),
-                "Insert Pages from Scanner…",
-                cmd(PdfCommand::InsertPagesFromScanner),
-                !editable,
-            ))
-            .child(button(
-                "pdf-rail-delete",
-                "",
-                Some(IconName::Delete),
-                "Delete Pages",
-                cmd(PdfCommand::DeletePages),
-                !editable,
-            ))
-            .into_any_element()
-    }
-
     /// The Highlights & Notes sidebar (#442): filter chips, the current
     /// markup color, and one interactive row per annotation — click to
     /// jump to its page, edit note text inline, cycle its color, delete.
@@ -7767,7 +7634,7 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn render_rail(&mut self, rail: Rail, w: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rail(&mut self, rail: Rail, _w: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (heading, count) = match rail {
             Rail::Thumbnails => ("Pages", self.page_sizes.len()),
             Rail::Toc => ("Table of Contents", self.info.bookmarks.len()),
@@ -7839,9 +7706,6 @@ impl PdfView {
                             ),
                     ),
             );
-        if rail == Rail::Thumbnails {
-            container = container.child(self.rail_toolbar(w));
-        }
         if rail == Rail::Marks {
             container = container.on_action(cx.listener(|this, _: &Escape, w, cx| {
                 this.finish_bookmark_rename(false, cx);

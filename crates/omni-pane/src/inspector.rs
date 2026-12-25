@@ -878,13 +878,6 @@ pub(crate) fn inspector_transforms(
                         | crate::viewer_commands::PdfCommand::MergePdf
                         | crate::viewer_commands::PdfCommand::SplitPdf
                         | crate::viewer_commands::PdfCommand::MergePdfs
-                        | crate::viewer_commands::PdfCommand::NormalizePageSizes
-                        | crate::viewer_commands::PdfCommand::AutoCropMargins
-                        | crate::viewer_commands::PdfCommand::DuplicatePages
-                        | crate::viewer_commands::PdfCommand::ReversePages
-                        | crate::viewer_commands::PdfCommand::RotatePages180
-                        | crate::viewer_commands::PdfCommand::InterleavePages
-                        | crate::viewer_commands::PdfCommand::ExtractPages
                         | crate::viewer_commands::PdfCommand::RecognizeText
                 )) | Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
                     crate::viewer_commands::AudioCommand::EditWavCopy
@@ -1113,13 +1106,6 @@ mod tests {
                 "Generate Thumbnail…",
                 "Create Contact Sheet…",
                 "Split PDF…",
-                "Duplicate Selected Pages",
-                "Reverse Page Order",
-                "Rotate Pages 180°",
-                "Interleave / Collate Pages…",
-                "Extract Selected Pages…",
-                "Normalize Page Sizes…",
-                "Auto-Crop Whitespace Margins…",
                 "Merge PDFs…",
                 "Merge PDF Copies…",
                 "Review PDF OCR…",
