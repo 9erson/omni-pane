@@ -16,7 +16,7 @@ use crate::{Database, Preferences, Workspace};
 type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 /// A minimal editable ODT package.
-fn write_odt(path: &std::path::Path) {
+pub(crate) fn write_odt(path: &std::path::Path) {
     let body = r#"<text:p>hello odt</text:p>"#;
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>

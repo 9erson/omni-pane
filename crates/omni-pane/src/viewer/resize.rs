@@ -367,7 +367,11 @@ impl ImageView {
                 .items_center()
                 .gap_2()
                 .child(div().w(px(72.)).child(label))
-                .child(div().flex_1().child(Input::new(input).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(input).aria_label(label).small()),
+                )
         };
         let card = div()
             .id("image-resize-dialog")
@@ -392,7 +396,11 @@ impl ImageView {
                     .items_center()
                     .gap_2()
                     .child(div().w(px(72.)).child("Width"))
-                    .child(div().flex_1().child(Input::new(&dialog.width).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&dialog.width).aria_label("Width").small()),
+                    )
                     .child(
                         crate::ui::labeled_button(
                             "image-resize-unit",

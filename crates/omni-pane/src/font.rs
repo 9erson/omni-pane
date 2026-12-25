@@ -355,7 +355,10 @@ impl Render for FontView {
                 .items_center()
                 .justify_center()
                 .text_color(muted)
-                .child("Reading font…")
+                .child(gpui::Text::new(
+                    "font-loading".into(),
+                    "Reading font…".into(),
+                ))
                 .into_any_element()
         };
         let rows = self.menu_rows();

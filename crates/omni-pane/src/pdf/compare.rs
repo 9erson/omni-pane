@@ -11,6 +11,8 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, 
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{CompareCommand, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu};
+use gpui::Role;
+use gpui::StatefulInteractiveElement as _;
 use gpui::{ScrollHandle, Subscription};
 use gpui_component::menu::ContextMenuExt;
 use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
@@ -866,6 +868,16 @@ impl CompareView {
             .map(|(index, change)| {
                 div()
                     .id(("compare-change", index))
+                    .role(Role::ListBoxOption)
+                    .aria_label(format!(
+                        "{} {}: {}",
+                        change.kind.label(),
+                        change.location(),
+                        change.summary()
+                    ))
+                    .aria_selected(self.current == Some(index))
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(changes.len().min(LISTED_CHANGES))
                     .debug_selector(move || format!("compare-change-{index}"))
                     .px_2()
                     .py_1()
@@ -929,6 +941,7 @@ impl CompareView {
         crate::ui::labeled_button(id, gpui_component::Size::XSmall)
             .label(label)
             .when(self.mode == mode, |b| b.primary())
+            .toggled(self.mode == mode)
             .on_click(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
             .into_any_element()
     }

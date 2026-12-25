@@ -1,6 +1,9 @@
 mod autofill;
 mod compare;
+use crate::surface_a11y::announce;
+use crate::surface_a11y::option_row;
 pub(crate) use compare::CompareView;
+use gpui::Role;
 #[cfg(test)]
 pub(crate) mod compare_tests;
 mod crop;
@@ -5586,10 +5589,11 @@ impl PdfView {
                 );
             controls = controls
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.range_input).small()),
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.range_input)
+                            .aria_label("Page range")
+                            .small(),
+                    ),
                 )
                 .child(
                     crate::ui::labeled_button("pdf-save-copy", gpui_component::Size::Small)
@@ -5615,6 +5619,7 @@ impl PdfView {
                             )
                             .label("None")
                             .when(self.selected_quartz.is_none(), |b| b.primary())
+                            .toggled(self.selected_quartz.is_none())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.selected_quartz = None;
                                 cx.notify();
@@ -5631,6 +5636,7 @@ impl PdfView {
                         )
                         .label(filter.name.clone())
                         .when(selected, |b| b.primary())
+                        .toggled(selected)
                         .on_click(cx.listener({
                             let name = filter.name.clone();
                             move |this, _, _, cx| {
@@ -7086,8 +7092,27 @@ impl PdfView {
                 .rail_drag
                 .as_ref()
                 .is_some_and(|d| d.active && d.drop == index + 1);
-        let mut row = div()
-            .id(("pdf-rail-row", index))
+        let (name, total) = match rail {
+            Rail::Thumbnails => (format!("Page {label}"), self.page_sizes.len()),
+            Rail::Toc => (label.clone(), self.info.bookmarks.len()),
+            Rail::Marks => (
+                match self.bookmarks.name(page) {
+                    Some(name) => format!("{label} · {name}"),
+                    None => format!("Page {label}"),
+                },
+                self.bookmarks.entries().len(),
+            ),
+            Rail::Notes => unreachable!(),
+        };
+        let row = div().id(("pdf-rail-row", index));
+        let row = option_row(
+            row,
+            name,
+            selected || page == self.current_page,
+            index,
+            total,
+        );
+        let mut row = row
             .flex()
             .flex_col()
             .p_1()
@@ -7156,7 +7181,11 @@ impl PdfView {
             let row = row.h(px(34.)).flex_row().gap_1();
             if self.bookmark_editing == Some(page) {
                 return row
-                    .child(Input::new(&self.bookmark_input).small())
+                    .child(
+                        Input::new(&self.bookmark_input)
+                            .aria_label("Bookmark name")
+                            .small(),
+                    )
                     .into_any_element();
             }
             let text = match self.bookmarks.name(page) {
@@ -7563,6 +7592,7 @@ impl PdfView {
                 gpui_component::Size::XSmall,
             )
             .label(filter.label())
+            .toggled(active)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.markup_filter = filter;
                 cx.notify();
@@ -7579,6 +7609,12 @@ impl PdfView {
             let mut swatch =
                 crate::ui::labeled_button(("pdf-markup-color", i), gpui_component::Size::XSmall)
                     .child(dot(*color))
+                    // Colour alone tells the swatches apart on screen.
+                    .accessibility_label(format!(
+                        "Markup color #{:02X}{:02X}{:02X}",
+                        color.r, color.g, color.b
+                    ))
+                    .toggled(self.markup_color == *color)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.markup_color = *color;
                         cx.notify();
@@ -7646,6 +7682,8 @@ impl PdfView {
                 gpui_component::Size::XSmall,
             )
             .label(glyph)
+            .accessibility_label(tip)
+            .toggled(active)
             .tooltip(tip)
             .on_click(move |_, w, cx| {
                 if let Some(run) = &run {
@@ -7739,6 +7777,8 @@ impl PdfView {
                                 .id(SharedString::from(format!(
                                     "pdf-signature-row-{page}-{index}"
                                 )))
+                                .role(Role::Button)
+                                .aria_label(format!("Signature on page {}", page + 1))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.jump(page_u32, ScrollStrategy::Top);
                                     this.reveal_hud(w, cx);
@@ -7794,6 +7834,8 @@ impl PdfView {
                                 .id(SharedString::from(format!(
                                     "pdf-redaction-row-{page}-{index}"
                                 )))
+                                .role(Role::Button)
+                                .aria_label(format!("Redaction on page {}", page + 1))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.jump(page_u32, ScrollStrategy::Top);
                                     this.reveal_hud(w, cx);
@@ -7850,6 +7892,8 @@ impl PdfView {
                     .child(
                         div()
                             .id(SharedString::from(format!("pdf-shape-row-{page}-{index}")))
+                            .role(Role::Button)
+                            .aria_label(format!("Shape on page {}", page + 1))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.jump(page_u32, ScrollStrategy::Top);
                                 this.reveal_hud(w, cx);
@@ -7932,16 +7976,20 @@ impl PdfView {
                 .border_color(cx.theme().border)
                 .child(head);
             if editing {
-                row = row.child(Textarea::new(&self.note_input).small()).child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Enter to save · Esc to cancel"),
-                );
+                row = row
+                    .child(Textarea::new(&self.note_input).aria_label("Note").small())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Enter to save · Esc to cancel"),
+                    );
             } else {
                 row = row.child(
                     div()
                         .id(SharedString::from(format!("pdf-markup-row-{page}-{index}")))
+                        .role(Role::Button)
+                        .aria_label(preview.to_string())
                         .on_click(cx.listener(move |this, _, w, cx| {
                             // Click-to-jump: the row's annotation lives on
                             // this page.
@@ -8106,7 +8154,10 @@ impl PdfView {
     }
 
     fn render_hud_overlay(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if (!self.hud_visible && !self.search_open)
+        // A screen reader reaches the pill without a pointer: it is then
+        // built while hidden, and painted clear.
+        let shown = self.hud_visible || self.search_open;
+        if (!shown && !w.is_a11y_active())
             || !self.probed
             || self.error.is_some()
             || self.page_sizes.is_empty()
@@ -8168,6 +8219,7 @@ impl PdfView {
             .bg(cx.theme().popover)
             .shadow_md()
             .text_size(px(12.))
+            .when(!shown, |el| el.opacity(0.))
             .child(
                 crate::ui::labeled_button("pdf-prev-page", gpui_component::Size::XSmall)
                     .label("‹")
@@ -8179,11 +8231,17 @@ impl PdfView {
                 div()
                     .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
                     .w(px(56.))
-                    .child(Input::new(&self.page_input).xsmall())
+                    .child(Input::new(&self.page_input).aria_label("Page").xsmall())
                     .into_any_element()
             } else {
                 div()
                     .id("pdf-page-label")
+                    .role(Role::Button)
+                    .aria_label(page_indicator(
+                        self.labels(),
+                        self.current_page,
+                        total_pages,
+                    ))
                     .cursor_pointer()
                     .min_w(px(64.))
                     .text_color(cx.theme().foreground)
@@ -8212,11 +8270,13 @@ impl PdfView {
                 div()
                     .key_context(crate::command_registry::KEY_CTX_PDF_EDIT_INPUT)
                     .w(px(64.))
-                    .child(Input::new(&self.zoom_input).xsmall())
+                    .child(Input::new(&self.zoom_input).aria_label("Zoom").xsmall())
                     .into_any_element()
             } else {
                 div()
                     .id("pdf-zoom-label")
+                    .role(Role::Button)
+                    .aria_label(format!("Zoom {zoom_label}"))
                     .cursor_pointer()
                     .min_w(px(64.))
                     .text_color(cx.theme().foreground)
@@ -8270,7 +8330,11 @@ impl PdfView {
                     div()
                         .key_context(crate::command_registry::KEY_CTX_PDF_SEARCH)
                         .w(px(180.))
-                        .child(Input::new(&self.search_input).xsmall()),
+                        .child(
+                            Input::new(&self.search_input)
+                                .aria_label("Find in PDF")
+                                .xsmall(),
+                        ),
                 )
                 .when(!count_label.is_empty(), |el| {
                     el.child(
@@ -8341,7 +8405,7 @@ impl PdfView {
         let animated = pill.with_animation(
             SharedString::from(format!("pdf-hud-in-{}", self.search_open as u8)),
             Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-            |el, delta| el.opacity(0.25 + 0.75 * delta),
+            move |el, delta| el.opacity(if shown { 0.25 + 0.75 * delta } else { 0. }),
         );
 
         div()
@@ -8624,7 +8688,11 @@ impl Render for PdfView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(Input::new(&self.password_input).small())
+                    .child(
+                        Input::new(&self.password_input)
+                            .aria_label("Password")
+                            .small(),
+                    )
                     .child(
                         crate::ui::labeled_button("pdf-unlock", gpui_component::Size::Small)
                             .label("Unlock for Viewing")
@@ -8699,6 +8767,13 @@ impl Render for PdfView {
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(content);
 
+        let spoken_page = (!self.page_sizes.is_empty()).then(|| {
+            let total = self.page_sizes.len();
+            format!(
+                "Page {}",
+                page_indicator(self.labels(), self.current_page, total)
+            )
+        });
         let surface = self
             .shell
             .surface(
@@ -8737,6 +8812,7 @@ impl Render for PdfView {
                     .when_some(self.rail.filter(|_| self.doc.is_some()), |el, rail| {
                         el.child(self.render_rail(rail, window, cx))
                     })
+                    .children(spoken_page.map(|page| announce("pdf-page-announcement", page)))
                     .child(page_area),
             )
             .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))

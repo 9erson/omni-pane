@@ -2,6 +2,8 @@
 //! slide's text and speaker notes, parsed by `omni_core::slides`. `.ppt` and
 //! `.key` show only a preview; LibreOffice converts them.
 
+use crate::surface_a11y::announce;
+use crate::surface_a11y::option_row;
 use crate::{
     commands::Command,
     file_watch,
@@ -249,30 +251,35 @@ impl SlidesView {
                         &slide.title
                     };
                     let first = slide.body.first().map_or("", String::as_str);
-                    div()
-                        .id(index)
-                        .h(px(64.))
-                        .px_2()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(border)
-                        .when(index == current, |row| row.bg(active))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| this.select(index, cx));
-                        })
-                        .child(div().text_color(muted).child(if slide.hidden {
-                            format!("{} · hidden", index + 1)
-                        } else {
-                            format!("{}", index + 1)
-                        }))
-                        .child(div().truncate().child(title.replace('\n', " ")))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(muted)
-                                .child(first.replace('\n', " ")),
-                        )
+                    option_row(
+                        div().id(index),
+                        format!("Slide {}: {}", index + 1, title.replace('\n', " ")),
+                        index == current,
+                        index,
+                        deck.slides.len(),
+                    )
+                    .h(px(64.))
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .when(index == current, |row| row.bg(active))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        view.update(cx, |this, cx| this.select(index, cx));
+                    })
+                    .child(div().text_color(muted).child(if slide.hidden {
+                        format!("{} · hidden", index + 1)
+                    } else {
+                        format!("{}", index + 1)
+                    }))
+                    .child(div().truncate().child(title.replace('\n', " ")))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(muted)
+                            .child(first.replace('\n', " ")),
+                    )
                 })
                 .collect()
         })
@@ -410,13 +417,22 @@ impl Render for SlidesView {
                 .items_center()
                 .justify_center()
                 .text_color(muted)
-                .child("Reading presentation…")
+                .child(gpui::Text::new(
+                    "slides-loading".into(),
+                    "Reading presentation…".into(),
+                ))
                 .into_any_element()
         };
         let rows = self.menu_rows();
         let run = self.shell.workspace_run.clone();
         surface
             .child(content)
+            .children(self.deck.as_ref().map(|deck| {
+                announce(
+                    "slide-announcement",
+                    format!("Slide {} of {}", self.current + 1, deck.slides.len()),
+                )
+            }))
             .context_menu(move |menu, window, _| fill_popup_menu(menu, &rows, &run, window))
     }
 }

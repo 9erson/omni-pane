@@ -132,6 +132,7 @@ impl PdfView {
             crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
                 .when(on, |b| b.primary())
+                .toggled(on)
         };
         let mut modes = row().child("Pages:");
         for (i, mode) in OcrPageMode::ALL.into_iter().enumerate() {

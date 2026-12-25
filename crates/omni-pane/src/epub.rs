@@ -8,6 +8,7 @@ use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_reader::{ReaderContent, ReaderState};
 use crate::large_file::LargeFile;
+use crate::surface_a11y::announce;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell};
@@ -15,6 +16,7 @@ use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Render, WeakEntity, Window, div, prelude::*, px, rgba,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme, Disableable,
     button::Button,
@@ -1147,7 +1149,10 @@ impl EpubView {
             match &reader.content {
                 ReaderContent::Loading => {
                     // Inherits the reader-scoped foreground (#396).
-                    content = content.child(div().child("Loading chapter…"));
+                    content = content.child(div().child(gpui::Text::new(
+                        "epub-loading-chapter".into(),
+                        "Loading chapter…".into(),
+                    )));
                 }
                 ReaderContent::Available(text) => {
                     // Selectable line boxes (#394): one div per rendered
@@ -1227,8 +1232,25 @@ impl EpubView {
             .overflow_hidden()
             .child(nav)
             .child(content)
+            .children(self.reader.as_ref().and_then(|reader| {
+                let chapter = reader.chapters.get(reader.current)?;
+                Some(announce(
+                    "chapter-announcement",
+                    format!(
+                        "Chapter {} of {}: {}",
+                        reader.current + 1,
+                        reader.chapters.len(),
+                        chapter.title
+                    ),
+                ))
+            }))
             .when_some(self.notice.clone(), |surface, message| {
-                surface.child(div().px_2().truncate().child(message))
+                surface.child(
+                    div()
+                        .px_2()
+                        .truncate()
+                        .child(LiveRegion::new("epub-notice", message)),
+                )
             })
             .context_menu(move |menu, w, _cx| {
                 crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
@@ -1396,7 +1418,7 @@ impl Render for EpubView {
             .size_full()
             .p_2()
             .text_size(px(13.))
-            .child("Loading…")
+            .child(gpui::Text::new("epub-loading".into(), "Loading…".into()))
             .into_any_element()
     }
 }

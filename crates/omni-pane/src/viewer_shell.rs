@@ -13,6 +13,7 @@
 //! mirroring the descriptor/presenter split the pane and explorer menus
 //! use.
 
+use gpui::Role;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -103,6 +104,11 @@ impl ViewerShell {
             .id(id)
             .key_context(key_context)
             .track_focus(&self.focus)
+            .role(Role::Group)
+            .aria_label(crate::surface_a11y::surface_name(
+                self.watch.path(),
+                key_context,
+            ))
             .size_full()
     }
 }
@@ -317,17 +323,28 @@ pub(crate) fn render_error_card<V: 'static>(
                 .child(
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title.to_owned()),
+                        .child(gpui::Text::new(
+                            "viewer-error-title".into(),
+                            title.to_owned().into(),
+                        )),
                 )
-                .children(meta_lines.iter().map(|line| {
+                .children(meta_lines.iter().enumerate().map(|(index, line)| {
                     div()
                         .text_size(gpui::px(12.))
                         .text_color(theme.muted_foreground)
-                        .child(line.clone())
+                        .child(gpui::Text::new(
+                            ("viewer-error-line", index).into(),
+                            line.clone().into(),
+                        ))
                 }))
-                .child(div().text_color(theme.danger).child(reason.to_owned()))
+                .child(div().text_color(theme.danger).child(gpui::Text::new(
+                    "viewer-error-reason".into(),
+                    reason.to_owned().into(),
+                )))
                 .when_some(extra, |el, extra| el.child(extra))
-                .when_some(status, |el, status| el.child(status))
+                .when_some(status, |el, status| {
+                    el.child(gpui::Text::new("viewer-error-status".into(), status.into()))
+                })
                 .child(
                     div()
                         .mt_1()

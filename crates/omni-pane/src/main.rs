@@ -284,6 +284,8 @@ mod ui;
 mod video;
 mod video_edit;
 mod viewer;
+#[cfg(test)]
+mod viewer_a11y_test;
 mod viewer_commands;
 #[cfg(test)]
 mod viewer_commands_test;

@@ -2,6 +2,7 @@ use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::{DEFAULT_INDENT, SetText as _, editor_state, fit_tabs};
 use crate::viewer_commands::ImageViewCommand;
+use gpui::Role;
 use omni_core::cad::Drawing;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::collections::BTreeSet;
@@ -2038,6 +2039,9 @@ impl ImageView {
             };
             div()
                 .id(("drawing-layer", index))
+                .role(Role::CheckBox)
+                .aria_label(name.to_string())
+                .aria_toggled(shown.into())
                 .debug_selector(move || format!("drawing-layer-{index}"))
                 .px_2()
                 .py_0p5()
@@ -4226,6 +4230,9 @@ impl ImageView {
                 let run = run.clone();
                 div()
                     .id(("image-rep", index))
+                    .role(Role::RadioButton)
+                    .aria_label(rep.label())
+                    .aria_toggled(active.into())
                     .px_2()
                     .py_0p5()
                     .text_size(px(12.))
