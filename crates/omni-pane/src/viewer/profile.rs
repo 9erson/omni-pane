@@ -77,7 +77,7 @@ impl ImageView {
 
     pub(super) fn close_profile_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profile_picker.take().is_some() {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }

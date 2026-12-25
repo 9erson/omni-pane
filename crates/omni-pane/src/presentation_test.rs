@@ -187,7 +187,7 @@ fn the_loupe_never_changes_tab_zoom_and_dismisses_on_escape(cx: &mut TestAppCont
     assert!(zoom(cx).is_fit(), "the loupe never touches tab zoom");
     h.window
         .update(cx, |_, window, cx| {
-            window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx))
+            window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx), cx)
         })
         .unwrap();
     h.keys(cx, "escape");

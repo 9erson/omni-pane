@@ -227,7 +227,7 @@ impl PdfView {
 
     pub(super) fn close_search_redact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_panel = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -450,7 +450,7 @@ impl PdfView {
             }
         }
         self.rail = Some(Rail::Notes);
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -542,8 +542,7 @@ impl PdfView {
                             })),
                     )
                     .child(
-                        Button::new("pdf-redact-find")
-                            .small()
+                        crate::ui::labeled_button("pdf-redact-find", gpui_component::Size::Small)
                             .disabled(panel.searching)
                             .label(if panel.searching {
                                 "Searching…"
@@ -561,16 +560,14 @@ impl PdfView {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("pdf-redact-mark")
-                            .small()
+                        crate::ui::labeled_button("pdf-redact-mark", gpui_component::Size::Small)
                             .primary()
                             .disabled(ticked == 0 || self.page_mutation)
                             .label(format!("Mark {ticked} for Redaction"))
                             .on_click(cx.listener(|this, _, w, cx| this.mark_redact_hits(w, cx))),
                     )
                     .child(
-                        Button::new("pdf-redact-all")
-                            .small()
+                        crate::ui::labeled_button("pdf-redact-all", gpui_component::Size::Small)
                             .disabled(ticked == rows)
                             .label("Select All")
                             .on_click(
@@ -578,8 +575,7 @@ impl PdfView {
                             ),
                     )
                     .child(
-                        Button::new("pdf-redact-none")
-                            .small()
+                        crate::ui::labeled_button("pdf-redact-none", gpui_component::Size::Small)
                             .disabled(ticked == 0)
                             .label("Select None")
                             .on_click(
@@ -587,8 +583,7 @@ impl PdfView {
                             ),
                     )
                     .child(
-                        Button::new("pdf-redact-close")
-                            .small()
+                        crate::ui::labeled_button("pdf-redact-close", gpui_component::Size::Small)
                             .label("Close")
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.close_search_redact(w, cx)),

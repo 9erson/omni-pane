@@ -1,5 +1,6 @@
 //! Windowed GPUI tests for local conversion presets (#626).
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -116,7 +117,7 @@ impl Harness {
 
     pub(crate) fn drawn(&self, cx: &mut TestAppContext, selector: &'static str) -> bool {
         let mut visual = VisualTestContext::from_window(self.window.into(), cx);
-        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         visual.debug_bounds(selector).is_some()
     }
 }
@@ -138,7 +139,7 @@ fn save_from_the_sheet_then_reload_and_project_by_format(cx: &mut TestAppContext
             panic!("no sheet");
         };
         let name = sheet.save_name.clone().unwrap();
-        name.update(cx, |input, cx| input.set_value("Mine", w, cx));
+        name.update(cx, |input, cx| input.set_text("Mine", w, cx));
         ws.convert_save_preset(cx);
     });
     assert!(h.drawn(cx, "convert-presets"));
@@ -241,7 +242,7 @@ fn a_password_field_is_masked_prompted_and_never_saved(cx: &mut TestAppContext) 
             panic!("no sheet");
         };
         let name = sheet.save_name.clone().unwrap();
-        name.update(cx, |input, cx| input.set_value("Locked", w, cx));
+        name.update(cx, |input, cx| input.set_text("Locked", w, cx));
         ws.convert_save_preset(cx);
     });
     let written = std::fs::read_to_string(h.file("support/presets.toml")).unwrap();

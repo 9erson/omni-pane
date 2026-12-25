@@ -1,9 +1,10 @@
 //! A snapshot beside the editor leaves the real document in charge of Save and Undo.
+use crate::text_input::{DEFAULT_INDENT, SetText as _, fit_tabs};
 use crate::{Workspace, commands::Command};
 use gpui::{AnyElement, Context, Entity, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme,
-    input::{Input, InputState},
+    input::{Textarea, TextareaState},
 };
 use omni_core::{Id, Resource};
 use std::rc::Rc;
@@ -11,7 +12,7 @@ use std::rc::Rc;
 pub(super) struct Snapshot {
     generation: Rc<()>,
     compare: bool,
-    input: Option<Entity<InputState>>,
+    input: Option<Entity<TextareaState>>,
 }
 
 impl Workspace {
@@ -70,8 +71,9 @@ impl Workspace {
                     return;
                 }
                 snapshot.input = Some(cx.new(|cx| {
-                    let mut input = InputState::new(w, cx).multi_line(true);
-                    input.set_value(output, w, cx);
+                    let mut input = TextareaState::new(w, cx);
+                    input.set_text(output, w, cx);
+                    fit_tabs(&mut input, DEFAULT_INDENT, cx);
                     input
                 }));
                 cx.notify();
@@ -149,11 +151,11 @@ impl Workspace {
         if let Some(input) = &snapshot.input {
             side = side.child(
                 div().flex_1().min_h_0().child(
-                    Input::new(input)
+                    Textarea::new(input)
                         .disabled(true)
                         .appearance(false)
                         .bordered(false)
-                        .h_full(),
+                        .h(gpui::relative(1.)),
                 ),
             );
         } else {

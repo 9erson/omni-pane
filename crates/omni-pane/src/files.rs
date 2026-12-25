@@ -35,6 +35,7 @@ mod view;
 pub(crate) mod volumes;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::text_input::SetText as _;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 #[cfg(test)]
 pub(crate) use view::QUICK_LOOKED;
@@ -700,6 +701,8 @@ impl Files {
         .detach();
         let favorites = Favorites::load(&pins_file());
         let persisted = load_explorer_state(&explorer_state_file());
+        #[cfg(test)]
+        crate::allow_foreign_threads(cx);
         let (tx, rx) = smol::channel::unbounded::<Vec<PathBuf>>();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(e) = event
@@ -711,7 +714,9 @@ impl Files {
         .ok();
         cx.spawn(async move |weak, cx| {
             while let Ok(first) = rx.recv().await {
-                Timer::after(std::time::Duration::from_millis(180)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(180))
+                    .await;
                 let mut touched = first;
                 while let Ok(more) = rx.try_recv() {
                     touched.extend(more);
@@ -889,7 +894,7 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         self.add_input
-            .update(cx, |input, cx| input.set_value(value.to_string(), w, cx));
+            .update(cx, |input, cx| input.set_text(value.to_string(), w, cx));
     }
     /// Current selected path in this explorer surface (tree or directory tab).
     pub fn selected(&self) -> Option<&Path> {
@@ -2379,7 +2384,7 @@ impl Files {
         self.path_edit = Some(omni_core::path_bar::PathBarEdit::new());
         let value = dir.display().to_string();
         self.path_input.update(cx, |input, cx| {
-            input.set_value(value, w, cx);
+            input.set_text(value, w, cx);
             input.focus(w, cx);
         });
         // Pre-filled and fully selected: the input context owns ⌘A, deferred
@@ -2403,7 +2408,7 @@ impl Files {
         if self.path_edit.take().is_some() {
             self.path_input
                 .update(cx, |input, cx| input.unselect(w, cx));
-            w.focus(&self.focus);
+            w.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -2509,10 +2514,11 @@ impl Files {
         self.nav_gesture.press(arrow, true, now);
         let generation = self.nav_gesture.active_generation();
         cx.spawn_in(w, async move |weak, cx| {
-            Timer::after(std::time::Duration::from_millis(
-                omni_core::nav_gesture::HOLD_THRESHOLD_MS,
-            ))
-            .await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    omni_core::nav_gesture::HOLD_THRESHOLD_MS,
+                ))
+                .await;
             let _ = cx.update(|w, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     if this.nav_gesture.active_generation() != generation {
@@ -2724,7 +2730,7 @@ impl Files {
         // Set the text before the dialog state exists so the Change
         // subscriber cannot clear the initial full-selection flag.
         self.add_input
-            .update(cx, |input, cx| input.set_value(initial.clone(), w, cx));
+            .update(cx, |input, cx| input.set_text(initial.clone(), w, cx));
         self.add_dialog = Some(AddFolderDialog::open(initial));
         self.add_input.update(cx, |input, cx| input.focus(w, cx));
         // Defer the select-all keystroke: dispatching inside this update
@@ -2742,9 +2748,9 @@ impl Files {
     pub(crate) fn cancel_add_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.add_dialog.take().is_some() {
             self.add_input
-                .update(cx, |input, cx| input.set_value("", w, cx));
+                .update(cx, |input, cx| input.set_text("", w, cx));
             self.add_input.update(cx, |input, cx| input.unselect(w, cx));
-            w.focus(&self.focus);
+            w.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -2778,9 +2784,9 @@ impl Files {
             AddFolderSubmit::Added(path) | AddFolderSubmit::Duplicate(path) => {
                 self.add_dialog = None;
                 self.add_input
-                    .update(cx, |input, cx| input.set_value("", w, cx));
+                    .update(cx, |input, cx| input.set_text("", w, cx));
                 self.add_root(path, cx);
-                w.focus(&self.focus);
+                w.focus(&self.focus, cx);
                 cx.notify();
             }
         }
@@ -2841,7 +2847,7 @@ impl Files {
                     omni_core::path_bar::PathSubmit::Invalid(_) => unreachable!(),
                 }
                 self.path_edit = None;
-                w.focus(&self.focus);
+                w.focus(&self.focus, cx);
                 cx.notify();
             }
         }
@@ -2919,14 +2925,14 @@ impl Files {
             if cmd == Rename {
                 self.edit = None;
                 if refocus {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                 }
             }
         } else {
             self.edit = None;
             self.error = None;
             if refocus {
-                window.focus(&self.focus)
+                window.focus(&self.focus, cx)
             }
         }
         cx.notify()

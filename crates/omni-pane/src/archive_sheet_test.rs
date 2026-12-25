@@ -1,6 +1,7 @@
 //! Windowed tests for `Create Archive…` (#641): where it is offered, the
 //! sheet's job, password isolation, and packing a batch.
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -114,7 +115,7 @@ fn menu_targets_open_the_sheet_and_create_an_encrypted_archive(cx: &mut TestAppC
         assert_eq!(sheet.output_name(), "Archive.zip");
         assert!(sheet.options.exclude_macos_metadata);
         let password = sheet.password.clone();
-        password.update(cx, |input, cx| input.set_value("s3cret pass", w, cx));
+        password.update(cx, |input, cx| input.set_text("s3cret pass", w, cx));
         ws.archive_sheet_set(|o| o.format = ArchiveFormat::SevenZ, cx);
         ws.archive_sheet_run(w, cx);
         assert!(ws.overlay().is_none());

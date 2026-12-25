@@ -166,8 +166,9 @@ fn click(
 fn key(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, keystroke: &str) {
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     vtc.simulate_event(gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
+        keystroke: crate::commands::parse_keystroke(keystroke).unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
 }

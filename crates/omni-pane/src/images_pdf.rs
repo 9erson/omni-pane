@@ -8,10 +8,7 @@ use gpui::{
     AnyElement, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
-use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use omni_core::convert::{OptionKind, OptionSchema, OptionValue, OptionValues};
 use omni_core::images_to_pdf::{self, Layout};
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
@@ -120,7 +117,7 @@ impl Workspace {
             return;
         };
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         self.set_overlay(Overlay::ImagesPdf(ImagesPdfSheet {
             paths,
             schema: route.schema,
@@ -198,8 +195,7 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
         .children(sheet.paths.iter().enumerate().map(|(i, path)| {
             let label = format!("{}. {}", i + 1, crate::name(path));
             let step = |id: &'static str, text: &'static str, to: Option<usize>| {
-                Button::new((id, i))
-                    .xsmall()
+                crate::ui::labeled_button((id, i), gpui_component::Size::XSmall)
                     .label(text)
                     .disabled(to.is_none())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -230,19 +226,21 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
                 .child(up)
                 .child(down)
                 .child(
-                    Button::new(("images-pdf-remove", i))
-                        .xsmall()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.edit_images_pdf(
-                                |s| {
-                                    if i < s.paths.len() {
-                                        s.paths.remove(i);
-                                    }
-                                },
-                                cx,
-                            );
-                        })),
+                    crate::ui::labeled_button(
+                        ("images-pdf-remove", i),
+                        gpui_component::Size::XSmall,
+                    )
+                    .label("Remove")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_images_pdf(
+                            |s| {
+                                if i < s.paths.len() {
+                                    s.paths.remove(i);
+                                }
+                            },
+                            cx,
+                        );
+                    })),
                 )
         }))
         .into_any_element()
@@ -276,8 +274,7 @@ pub(crate) fn render_overlay_images_pdf(
                     .gap_1()
                     .child(div().w(px(90.)).child(field.label))
                     .children(choices.iter().map(|&(value, label)| {
-                        Button::new(value)
-                            .xsmall()
+                        crate::ui::labeled_button(value, gpui_component::Size::XSmall)
                             .label(label)
                             .when(value == selected, |b| b.primary())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -317,14 +314,12 @@ pub(crate) fn render_overlay_images_pdf(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("images-pdf-cancel")
-                        .small()
+                    crate::ui::labeled_button("images-pdf-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.close_images_pdf_sheet(w, cx))),
                 )
                 .child(
-                    Button::new("images-pdf-run")
-                        .small()
+                    crate::ui::labeled_button("images-pdf-run", gpui_component::Size::Small)
                         .primary()
                         .disabled(empty)
                         .label("Create PDF")

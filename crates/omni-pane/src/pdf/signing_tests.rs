@@ -4,6 +4,7 @@
 
 use super::super::form_window_tests::{Harness, build_form_test_pdf};
 use super::*;
+use crate::text_input::SetText as _;
 use crate::viewer_commands::PdfCommand;
 use gpui::TestAppContext;
 use omni_core::pdf_signing::{Integrity, verify};
@@ -41,7 +42,7 @@ fn fill(h: &mut Harness, file: &Path, texts: [&str; 3]) {
             (panel.page.clone(), page),
             (panel.tsa.clone(), tsa),
         ] {
-            field.update(cx, |input, cx| input.set_value(text, window, cx));
+            field.update(cx, |input, cx| input.set_text(text, window, cx));
         }
     });
 }

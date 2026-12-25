@@ -201,15 +201,13 @@ impl PdfView {
             .child(
                 row()
                     .child(
-                        Button::new("pdf-split-run")
-                            .small()
+                        crate::ui::labeled_button("pdf-split-run", gpui_component::Size::Small)
                             .primary()
                             .label("Split")
                             .on_click(cx.listener(|this, _, w, cx| this.submit_split(w, cx))),
                     )
                     .child(
-                        Button::new("pdf-split-cancel")
-                            .small()
+                        crate::ui::labeled_button("pdf-split-cancel", gpui_component::Size::Small)
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
                     ),

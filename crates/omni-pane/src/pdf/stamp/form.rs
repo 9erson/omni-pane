@@ -1,6 +1,7 @@
 //! The stamp panels' fields, and the pure reading of their values into a
 //! [`Rewrite`].
 
+use crate::text_input::SetText as _;
 use std::collections::BTreeMap;
 
 use super::super::*;
@@ -266,9 +267,9 @@ impl Form {
     ) {
         let field = self.fields.iter_mut().find(|f| f.key == key).unwrap();
         match &mut field.control {
-            Control::Text(input) => input.update(cx, |input, cx| {
-                input.set_value(value.to_owned(), window, cx)
-            }),
+            Control::Text(input) => {
+                input.update(cx, |input, cx| input.set_text(value.to_owned(), window, cx))
+            }
             Control::Choice(options, at) => {
                 *at = options.iter().position(|o| o.0 == value).unwrap()
             }
@@ -302,21 +303,23 @@ impl Form {
                 Control::Choice(options, at) => {
                     let mut row = div().flex().flex_1().flex_wrap().gap_1();
                     for (option, (_, label)) in options.iter().enumerate() {
-                        let button = Button::new(("pdf-stamp-choice", index * 32 + option))
-                            .small()
-                            .label(*label)
-                            .when(option == *at, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(panel) = &mut this.stamp_panel
-                                    && let Some(Field {
-                                        control: Control::Choice(_, at),
-                                        ..
-                                    }) = panel.form.fields.get_mut(index)
-                                {
-                                    *at = option;
-                                    cx.notify();
-                                }
-                            }));
+                        let button = crate::ui::labeled_button(
+                            ("pdf-stamp-choice", index * 32 + option),
+                            gpui_component::Size::Small,
+                        )
+                        .label(*label)
+                        .when(option == *at, |b| b.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(panel) = &mut this.stamp_panel
+                                && let Some(Field {
+                                    control: Control::Choice(_, at),
+                                    ..
+                                }) = panel.form.fields.get_mut(index)
+                            {
+                                *at = option;
+                                cx.notify();
+                            }
+                        }));
                         row = row.child(button);
                     }
                     row.into_any_element()

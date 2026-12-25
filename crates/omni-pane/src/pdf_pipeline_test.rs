@@ -1,5 +1,6 @@
 //! Windowed tests for PDF pipelines (#605).
 
+use crate::text_input::SetText as _;
 use std::fs;
 
 use gpui::TestAppContext;
@@ -69,7 +70,7 @@ fn pipelines_are_saved_reloaded_edited_and_prompt_for_passwords(cx: &mut TestApp
                 panic!("no sheet");
             };
             let input = sheet.save_name.clone().unwrap();
-            input.update(cx, |input, cx| input.set_value(name.to_owned(), w, cx));
+            input.update(cx, |input, cx| input.set_text(name.to_owned(), w, cx));
             ws.convert_save_preset(cx);
         });
     };
@@ -119,7 +120,7 @@ fn pipelines_are_saved_reloaded_edited_and_prompt_for_passwords(cx: &mut TestApp
             panic!("ran without a password");
         };
         let password = sheet.chain.as_ref().unwrap().password.clone();
-        password.update(cx, |input, cx| input.set_value("pw-123", w, cx));
+        password.update(cx, |input, cx| input.set_text("pw-123", w, cx));
         ws.convert_sheet_run(w, cx);
     });
     let output = h.file("a-processed.pdf");

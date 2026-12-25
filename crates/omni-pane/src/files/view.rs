@@ -1,4 +1,5 @@
 // Targeted imports (replacing the crate-root glob).
+use crate::text_input::SetText as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
@@ -20,7 +21,7 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::ButtonVariants as _,
     input::Input,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
 };
@@ -446,7 +447,7 @@ impl Files {
             },
         ));
         self.input.update(cx, |input, cx| {
-            input.set_value(value, w, cx);
+            input.set_text(value, w, cx);
             input.focus(w, cx)
         });
         // #372: Rename renders inline inside the target row instead
@@ -592,7 +593,7 @@ impl Files {
                 // #372: Escape also clears the input's selection so a stale
                 // highlight never survives the cancelled edit.
                 self.input.update(cx, |input, cx| input.unselect(w, cx));
-                w.focus(&self.focus);
+                w.focus(&self.focus, cx);
                 cx.notify();
                 cx.stop_propagation()
             }
@@ -952,7 +953,7 @@ impl Files {
                     let target = menu_target.clone();
                     let _ = weak.update(cx, |this, cx| {
                         this.selected = Some(target);
-                        w.focus(&this.focus);
+                        w.focus(&this.focus, cx);
                         cx.notify();
                     });
                     w.dispatch_action(
@@ -1008,7 +1009,7 @@ impl Files {
                         PopupMenuItem::new("Move to Trash").on_click(move |_, w, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.selected = Some(target.clone());
-                                w.focus(&this.focus);
+                                w.focus(&this.focus, cx);
                                 cx.notify();
                             });
                             w.dispatch_action(
@@ -1210,7 +1211,6 @@ impl Files {
             .pr_2()
             .pl(px(7.))
             .text_color(cx.theme().muted_foreground)
-            .when(section != SidebarSection::Favorites, |s| s.mt_1())
             .cursor_pointer()
             .child(chevron)
             .child(div().flex_1().min_w_0().truncate().child(section.title()))
@@ -1390,7 +1390,7 @@ impl Files {
                     if classify_secondary_click(PointerButton::Left, pointer_mods)
                         == SecondaryClick::Yes
                     {
-                        w.focus(&this.focus);
+                        w.focus(&this.focus, cx);
                         this.secondary_select(&p, secondary_section, band, cx);
                         // #337: hold the menu for the mouse-up — see the
                         // right-click handler below.
@@ -1398,7 +1398,7 @@ impl Files {
                         cx.stop_propagation();
                         return;
                     }
-                    w.focus(&this.focus);
+                    w.focus(&this.focus, cx);
                     // #327/#329: both surfaces route ⌘- and ⇧-clicks through
                     // the pure selection model; neither previews, opens or
                     // navigates. Plain clicks keep the row-click outcomes.
@@ -1547,7 +1547,7 @@ impl Files {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    w.focus(&this.focus);
+                    w.focus(&this.focus, cx);
                     this.secondary_select(&secondary_target, secondary_section, band, cx);
                     this.pending_row_menu =
                         Some((secondary_target.clone(), row.folder, e.position));
@@ -2514,7 +2514,7 @@ impl Files {
             }
             ExplorerMenuAction::MoveToTrash => {
                 self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
+                w.focus(&self.focus, cx);
                 w.dispatch_action(
                     Box::new(crate::commands::Run {
                         command: crate::commands::Command::DeleteFile,
@@ -2563,7 +2563,7 @@ impl Files {
                 // Inspector if closed and binds the ephemeral
                 // inspected-path override.
                 self.selected = Some(p.to_owned());
-                w.focus(&self.focus);
+                w.focus(&self.focus, cx);
                 w.dispatch_action(
                     Box::new(crate::commands::Run {
                         command: crate::commands::Command::GetInfo,
@@ -2748,8 +2748,7 @@ impl Files {
                 .flex()
                 .gap_1()
                 .child(
-                    Button::new("add-folder-add")
-                        .small()
+                    crate::ui::labeled_button("add-folder-add", gpui_component::Size::Small)
                         .primary()
                         .label("Add")
                         .on_click(cx.listener(|this, _, w, cx| {
@@ -2758,8 +2757,7 @@ impl Files {
                         })),
                 )
                 .child(
-                    Button::new("add-folder-cancel")
-                        .small()
+                    crate::ui::labeled_button("add-folder-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx))),
                 ),
@@ -3270,7 +3268,7 @@ impl Render for Files {
                     if !this.input.focus_handle(cx).is_focused(w)
                         && !this.path_input.focus_handle(cx).is_focused(w)
                     {
-                        w.focus(&this.focus);
+                        w.focus(&this.focus, cx);
                     }
                 }),
             )
@@ -3477,7 +3475,7 @@ impl Render for Files {
                     .collect()
             }),
         )
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .flex_1()
         .min_h_0()
         .w_full();
@@ -3524,7 +3522,7 @@ impl Render for Files {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                    w.focus(&this.focus);
+                    w.focus(&this.focus, cx);
                     this.open_background_menu(e.position, w, cx);
                     cx.stop_propagation();
                 }),
@@ -3542,7 +3540,7 @@ impl Render for Files {
                     if classify_secondary_click(PointerButton::Left, pointer_mods)
                         == SecondaryClick::Yes
                     {
-                        w.focus(&this.focus);
+                        w.focus(&this.focus, cx);
                         this.open_background_menu(e.position, w, cx);
                         cx.stop_propagation();
                     }
@@ -3589,7 +3587,7 @@ impl Render for Files {
                         }
                         let selectable: Vec<PathBuf> =
                             this.rows.iter().map(|r| r.path.clone()).collect();
-                        w.focus(&this.focus);
+                        w.focus(&this.focus, cx);
                         this.marquee = Some(MarqueeState {
                             start_y: f32::from(e.position.y) - viewport_top,
                             current_y: f32::from(e.position.y) - viewport_top,

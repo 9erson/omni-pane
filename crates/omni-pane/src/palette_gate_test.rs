@@ -5,6 +5,7 @@
 //! directory selection only, sidebar selection only, a stale sidebar
 //! selection alongside a focused directory tab, and neither.
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -136,7 +137,7 @@ fn directory_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
                 let b = f.b.clone();
                 dir.update(cx, |files, _cx| files.select_paths_for_test(&[a, b]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             });
         })
         .unwrap();
@@ -159,7 +160,7 @@ fn sidebar_selection_alone_shows_the_selection_rows(cx: &mut TestAppContext) {
                 // Directory tab stays active but hands keyboard focus to the
                 // visible sidebar.
                 let explorer_focus = ws.explorer_focus(cx);
-                window.focus(&explorer_focus);
+                window.focus(&explorer_focus, cx);
                 let root = f.root.clone();
                 ws.sidebar()
                     .update(cx, |files, _cx| files.select_paths_for_test(&[root]));
@@ -193,7 +194,7 @@ fn stale_sidebar_with_focused_directory_shows_rows_and_acts_on_the_directory(
                 let b = f.b.clone();
                 dir.update(cx, |files, _cx| files.select_paths_for_test(&[b]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             });
         })
         .unwrap();
@@ -227,7 +228,7 @@ fn no_selection_anywhere_hides_the_rows(cx: &mut TestAppContext) {
                 ws.sidebar()
                     .update(cx, |files, _cx| files.select_paths_for_test(&[]));
                 let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
-                window.focus(&handle);
+                window.focus(&handle, cx);
             });
         })
         .unwrap();
@@ -266,7 +267,7 @@ fn focus_directory(f: &Fixture, cx: &mut TestAppContext) -> Entity<files::Files>
         .update(cx, |_, window, cx| {
             f.workspace.update(cx, |ws, _| ws.state.set_explorer(false));
             let handle = gpui::Focusable::focus_handle(dir.read(cx), cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -486,7 +487,7 @@ fn palette_batch_close_protects_unsaved_tabs(cx: &mut TestAppContext) {
                 .as_editor()
                 .expect("editor view")
                 .clone();
-            input.update(cx, |input, cx| input.set_value("unsaved", window, cx));
+            input.update(cx, |input, cx| input.set_text("unsaved", window, cx));
         })
         .unwrap();
     cx.run_until_parked();
@@ -600,7 +601,7 @@ fn focus_sidebar(f: &Fixture, cx: &mut TestAppContext) {
     f.window
         .update(cx, |_, window, cx| {
             let handle = f.workspace.read(cx).explorer_focus(cx);
-            window.focus(&handle);
+            window.focus(&handle, cx);
         })
         .unwrap();
     cx.run_until_parked();

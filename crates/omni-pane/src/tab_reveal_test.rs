@@ -60,7 +60,7 @@ impl RevealStrip {
             tab_bounds.size.width.into(),
             viewport.size.width.into(),
             offset.x.into(),
-            self.scroll.max_offset().width.into(),
+            self.scroll.max_offset().x.into(),
         ) {
             self.scroll.set_offset(point(px(new_x), offset.y));
         }

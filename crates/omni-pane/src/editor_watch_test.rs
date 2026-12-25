@@ -121,6 +121,7 @@ fn wait_for_text(
 ) -> bool {
     for _ in 0..max_ticks {
         std::thread::sleep(Duration::from_millis(1100));
+        cx.executor().advance_clock(Duration::from_millis(1100));
         cx.run_until_parked();
         if buffer_text(workspace, doc, cx).as_deref() == Some(expected) {
             return true;

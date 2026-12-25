@@ -2,8 +2,7 @@
 //! HTML previews. The native view floats above everything GPUI paints, so its
 //! owner hides it whenever something must cover it.
 //!
-//! Adapted from `gpui-component` 0.5.1's `webview.rs` (Apache-2.0, see
-//! `vendor/gpui-component/LICENSE-APACHE`).
+//! Adapted from `gpui-component` 0.5.1's `webview.rs` (Apache-2.0).
 
 use std::rc::Rc;
 
@@ -66,14 +65,6 @@ impl Render for WebView {
 
 /// Keeps the native view over the space GPUI laid out for it.
 struct WebViewElement(Entity<WebView>);
-
-impl IntoElement for WebViewElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl Element for WebViewElement {
     type RequestLayoutState = ();

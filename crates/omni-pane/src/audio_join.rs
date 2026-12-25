@@ -10,10 +10,7 @@ use gpui::{
     AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, Window, div, prelude::*, px,
 };
-use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
 use omni_core::audio_edit::{
     convert::{self, Stage, Target},
     options::{AudioExportOptions, BITRATES_KBPS, RateControl, WavSample, sample_rates},
@@ -226,7 +223,7 @@ impl Workspace {
 
     fn open_audio_sheet(&mut self, mode: JoinMode, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         self.set_overlay(Overlay::AudioJoin(AudioJoinSheet {
             mode,
             targets: None,
@@ -338,8 +335,7 @@ fn choices<T: Clone + PartialEq + 'static>(
         .child(div().w(px(90.)).child(title))
         .children(options.into_iter().enumerate().map(|(i, (label, value))| {
             let chosen = value == selected;
-            Button::new((key, i))
-                .xsmall()
+            crate::ui::labeled_button((key, i), gpui_component::Size::XSmall)
                 .label(label)
                 .when(chosen, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -395,8 +391,7 @@ fn track_rows(sheet: &AudioJoinSheet, cx: &mut Context<Workspace>) -> AnyElement
         JoinMode::Merge { tracks } => list
             .children(tracks.iter().enumerate().map(|(i, track)| {
                 let step = |id: &'static str, label: &'static str, step: isize| {
-                    Button::new((id, i))
-                        .xsmall()
+                    crate::ui::labeled_button((id, i), gpui_component::Size::XSmall)
                         .label(label)
                         .disabled(i.checked_add_signed(step).is_none_or(|n| n >= tracks.len()))
                 };
@@ -420,12 +415,14 @@ fn track_rows(sheet: &AudioJoinSheet, cx: &mut Context<Workspace>) -> AnyElement
                         },
                     )))
                     .child(
-                        Button::new(("audio-join-remove", i))
-                            .xsmall()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_audio_sheet(|s| s.remove_track(i), cx);
-                            })),
+                        crate::ui::labeled_button(
+                            ("audio-join-remove", i),
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_audio_sheet(|s| s.remove_track(i), cx);
+                        })),
                     )
             }))
             .into_any_element(),
@@ -573,9 +570,8 @@ pub(crate) fn render_overlay_audio_join(
         .child(tracks)
         .when(merging, |el| {
             el.child(
-                div().child(
-                    Button::new("audio-join-add")
-                        .xsmall()
+                div().flex().child(
+                    crate::ui::labeled_button("audio-join-add", gpui_component::Size::XSmall)
                         .label("Add Files…")
                         .on_click(cx.listener(|this, _, w, cx| this.add_merge_tracks(w, cx))),
                 ),
@@ -596,14 +592,12 @@ pub(crate) fn render_overlay_audio_join(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("audio-join-cancel")
-                        .small()
+                    crate::ui::labeled_button("audio-join-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.close_audio_sheet(w, cx))),
                 )
                 .child(
-                    Button::new("audio-join-run")
-                        .small()
+                    crate::ui::labeled_button("audio-join-run", gpui_component::Size::Small)
                         .primary()
                         .disabled(blocker.is_some())
                         .label(if merging { "Merge" } else { "Split" })

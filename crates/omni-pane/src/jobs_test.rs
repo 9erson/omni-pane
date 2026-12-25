@@ -95,7 +95,7 @@ impl Harness {
 
     fn click(&self, cx: &mut TestAppContext, selector: &'static str) {
         let mut visual = VisualTestContext::from_window(self.window.into(), cx);
-        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         let bounds = visual.debug_bounds(selector).expect(selector);
         visual.simulate_click(bounds.center(), Default::default());
     }
@@ -256,7 +256,7 @@ fn every_window_shows_the_same_jobs_and_escape_dismisses(cx: &mut TestAppContext
     h.window
         .update(cx, |_, window, cx| {
             let focus = h.workspace.read(cx).focus.clone();
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     cx.simulate_keystrokes(h.window.into(), "escape");
@@ -506,7 +506,7 @@ fn expanding_batch_job_shows_outcomes_copy_reveal_and_open(cx: &mut TestAppConte
     h.click(cx, "jobs-expand-JobId(1)");
 
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
-    visual.update(|window, cx| window.draw(cx).clear());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual.debug_bounds("jobs-outcomes-list").is_some());
     assert!(visual.debug_bounds("job-outcome-written-0").is_some());
     assert!(visual.debug_bounds("job-outcome-skipped-1").is_some());
@@ -774,6 +774,12 @@ fn an_open_popover_repaints_elapsed_time_every_second(cx: &mut TestAppContext) {
 #[gpui::test]
 fn show_jobs_from_the_palette_drops_the_remembered_focus(cx: &mut TestAppContext) {
     let h = harness(cx);
+    h.window
+        .update(cx, |_, w, cx| {
+            let focus = h.workspace.read(cx).explorer_focus(cx);
+            w.focus(&focus, cx);
+        })
+        .unwrap();
     h.dispatch(cx, Command::Palette);
     h.window
         .update(cx, |_, w, cx| {

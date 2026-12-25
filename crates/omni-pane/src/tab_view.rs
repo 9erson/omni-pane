@@ -24,7 +24,7 @@ use crate::{
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, IntoElement, Window, div, prelude::*,
 };
-use gpui_component::{IconName, input::InputState};
+use gpui_component::{IconName, input::EditorState};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{Id, MediaState, Resource, ZoomState};
 use std::{path::PathBuf, sync::Arc};
@@ -356,7 +356,7 @@ pub(super) enum TabView {
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
     Compare(Entity<CompareView>),
-    Editor(Entity<InputState>),
+    Editor(Entity<EditorState>),
     Directory(Entity<Files>),
     Terminal(Entity<Terminal>),
     Browser(Entity<Browser>),
@@ -871,7 +871,7 @@ impl TabView {
 
     // --- Minimal typed accessors for callers that legitimately need the entity ---
 
-    pub(super) fn as_editor(&self) -> Option<&Entity<InputState>> {
+    pub(super) fn as_editor(&self) -> Option<&Entity<EditorState>> {
         match self {
             Self::Editor(input) => Some(input),
             _ => None,

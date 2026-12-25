@@ -273,11 +273,11 @@ impl Workspace {
     }
 
     /// Focus the pages in Preview, else the text.
-    fn focus_score(&self, tab: Id, window: &mut Window, cx: &App) {
+    fn focus_score(&self, tab: Id, window: &mut Window, cx: &mut App) {
         if let Some(handle) = self.score_pages_focus(tab, cx) {
-            window.focus(&handle);
+            window.focus(&handle, cx);
         } else if let Some(input) = self.views.get(&tab).and_then(TabView::as_editor) {
-            window.focus(&input.focus_handle(cx));
+            window.focus(&input.focus_handle(cx), cx);
         }
     }
 

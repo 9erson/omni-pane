@@ -58,7 +58,7 @@ impl PdfView {
 
     pub(super) fn close_organize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.organize.take().is_some() {
-            w.focus(&self.shell.focus);
+            w.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -108,8 +108,7 @@ fn chip(
     pick: impl Fn(&mut PdfView, &mut Context<PdfView>) + 'static,
     cx: &mut Context<PdfView>,
 ) -> Button {
-    Button::new(id)
-        .small()
+    crate::ui::labeled_button(id, gpui_component::Size::Small)
         .label(label)
         .when(selected, |b| b.primary())
         .on_click(cx.listener(move |this, _, _, cx| {

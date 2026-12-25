@@ -276,7 +276,7 @@ impl SlidesView {
                 })
                 .collect()
         })
-        .track_scroll(self.rail.clone())
+        .track_scroll(&self.rail)
         .w(px(RAIL_WIDTH))
         .h_full()
         .flex_none()

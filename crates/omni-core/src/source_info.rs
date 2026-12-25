@@ -389,6 +389,26 @@ fn strip_html_tags(input: &str) -> String {
     out
 }
 
+/// Parse `text`, giving up once `limit` has passed.
+fn parse_within(
+    grammar: &tree_sitter::Language,
+    text: &str,
+    limit: std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(grammar).ok()?;
+    let start = std::time::Instant::now();
+    let mut stop = |_: &tree_sitter::ParseState| {
+        if start.elapsed() > limit {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut stop);
+    parser.parse_with_options(&mut |i, _| &text.as_bytes()[i..], None, Some(options))
+}
+
 fn outline(language: &str, text: &str, base_offset: usize, rows: &mut Rows) -> OutlineData {
     let grammar = match language {
         "rust" => tree_sitter_rust::LANGUAGE,
@@ -403,16 +423,8 @@ fn outline(language: &str, text: &str, base_offset: usize, rows: &mut Rows) -> O
     {
         rows.push(("Shebang".into(), line.chars().take(160).collect()));
     }
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&grammar.into()).is_err() {
-        return OutlineData::default();
-    }
-    let start = std::time::Instant::now();
-    let mut stop = |_: &tree_sitter::ParseState| start.elapsed().as_millis() > 20;
-    let options = tree_sitter::ParseOptions::new().progress_callback(&mut stop);
-    let Some(tree) =
-        parser.parse_with_options(&mut |i, _| &text.as_bytes()[i..], None, Some(options))
-    else {
+    let limit = std::time::Duration::from_millis(20);
+    let Some(tree) = parse_within(&grammar.into(), text, limit) else {
         rows.push(("Outline".into(), "Analysis timed out".into()));
         return OutlineData::default();
     };
@@ -557,6 +569,14 @@ mod tests {
         let rows = info.rows("text", &"猫".repeat(LIMIT));
         assert!(rows.iter().any(|(k, _)| k == "Analysis scope"));
         assert!(rows.contains(&("Final newline".into(), "No".into())));
+    }
+    #[test]
+    fn a_parse_past_its_time_limit_gives_up() {
+        let grammar = tree_sitter_rust::LANGUAGE.into();
+        let source = "fn f() { let x = 1; }\n".repeat(3_000);
+        let parse = |limit| parse_within(&grammar, &source, limit);
+        assert!(parse(std::time::Duration::ZERO).is_none());
+        assert!(parse(std::time::Duration::from_secs(60)).is_some());
     }
     #[test]
     fn outlines_use_syntax_and_omit_shell_values() {

@@ -106,7 +106,7 @@ fn focus_and_select(
                 let id = ws.state.current();
                 let sheet = ws.views[&id].as_sheet().expect("sheet view").clone();
                 let focus = sheet.read(cx).grid_focus_for_test();
-                window.focus(&focus);
+                window.focus(&focus, cx);
             });
         })
         .unwrap();
@@ -134,9 +134,9 @@ fn sheet_view(
 fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
     // Each keystroke in its own update: key events draw synchronously and
     // drawing inside an update double-leases the Root (path-bar prior art).
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -410,7 +410,7 @@ fn a_bar_hosted_session_outlives_its_cell_leaving_the_viewport(cx: &mut TestAppC
     let position = cx
         .update(|cx| sheet.read(cx).cell_point_for_test(4, 1))
         .unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position,
         delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-5000.))),
         ..Default::default()

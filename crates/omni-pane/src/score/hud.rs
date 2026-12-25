@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::commands::tooltip_text;
+use crate::text_input::SetText as _;
 use gpui::ClickEvent;
-use gpui_component::{Disableable, Sizable, button::Button, input::Input};
+use gpui_component::{Disableable, Sizable, input::Input};
 use std::time::Duration;
 
 fn command(command: ScoreCommand) -> Command {
@@ -44,7 +45,7 @@ impl ScoreView {
         self.go_to = Some(to);
         self.go_to_error = None;
         self.go_to_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_text("", window, cx);
             let hint = match to {
                 GoTo::Page => "Page",
                 GoTo::Measure => "Measure or mark",
@@ -64,7 +65,7 @@ impl ScoreView {
     pub(super) fn close_go_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go_to = None;
         self.go_to_error = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         self.reveal_hud(cx);
         cx.notify();
     }
@@ -130,8 +131,7 @@ impl ScoreView {
         let theme = cx.theme();
         let (border, danger) = (theme.border, theme.danger);
         let button = |id: &'static str, label: &'static str, tip: &'static str, to| {
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .tooltip(tooltip_text(tip, command(to), window))
                 .on_click(self.runs(to))
@@ -284,10 +284,12 @@ impl ScoreView {
                     .text_color(muted)
                     .child("Problems")
                     .child(
-                        Button::new("score-problems-close")
-                            .xsmall()
-                            .label("×")
-                            .on_click(self.runs(ScoreCommand::ToggleProblems)),
+                        crate::ui::labeled_button(
+                            "score-problems-close",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("×")
+                        .on_click(self.runs(ScoreCommand::ToggleProblems)),
                     ),
             )
             .child(list)

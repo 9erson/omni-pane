@@ -225,6 +225,8 @@ fn saving_the_source_settles_an_identical_dirty_clone(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(1100));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1100));
         cx.run_until_parked();
         if fx.workspace.read_with(cx, |ws, cx| !ws.dirty(clone, cx)) {
             break;

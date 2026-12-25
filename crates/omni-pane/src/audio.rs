@@ -5,11 +5,11 @@ use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, 
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, FocusHandle, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Render, Task, Timer, Window, canvas, div,
-    ease_out_quint, fill, prelude::*, px, quad,
+    MouseDownEvent, MouseMoveEvent, Pixels, Render, Task, Window, canvas, div, ease_out_quint,
+    fill, prelude::*, px, quad,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
+    ActiveTheme,
     button::Button,
     menu::{ContextMenuExt, PopupMenu},
 };
@@ -2270,8 +2270,7 @@ impl AudioView {
 
     fn command_button(&self, id: &'static str, label: &'static str, cmd: AudioCommand) -> Button {
         let run = self.shell.workspace_run.clone();
-        Button::new(id)
-            .small()
+        crate::ui::labeled_button(id, gpui_component::Size::Small)
             .label(label)
             .on_click(move |_, w, cx| {
                 if let Some(run) = &run {
@@ -2283,8 +2282,7 @@ impl AudioView {
     /// #632: opens the workspace tag and cover sheet for this file.
     fn edit_metadata_button(&self) -> Button {
         let run = self.shell.workspace_run.clone();
-        Button::new("audio-tags")
-            .small()
+        crate::ui::labeled_button("audio-tags", gpui_component::Size::Small)
             .label("Edit Audio Metadata…")
             .on_click(move |_, w, cx| {
                 if let Some(run) = &run {
@@ -2582,7 +2580,9 @@ impl AudioView {
     fn start_position_ticker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |weak, cx| {
             loop {
-                Timer::after(Duration::from_millis(POSITION_TICK_MS)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(POSITION_TICK_MS))
+                    .await;
                 let Ok(()) = weak.update_in(cx, |this, w, cx| this.tick(w, cx)) else {
                     break;
                 };
@@ -2775,7 +2775,9 @@ impl AudioView {
             cx.notify();
         }
         self.hud_hide_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            Timer::after(Duration::from_millis(HUD_FADE_DELAY_MS)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(HUD_FADE_DELAY_MS))
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 // While playing the transport stays visible; the 2s fade only
                 // applies to the paused state.
@@ -3294,8 +3296,7 @@ impl AudioView {
             .bg(cx.theme().popover)
             .text_size(px(12.))
             .child(
-                Button::new("audio-play-pause")
-                    .xsmall()
+                crate::ui::labeled_button("audio-play-pause", gpui_component::Size::XSmall)
                     .label(if playing { "⏸" } else { "▶" })
                     .tooltip(play_tip)
                     .on_click(move |_, w, cx| {
@@ -3329,15 +3330,13 @@ impl AudioView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_seek_down)),
             )
             .child(
-                Button::new("audio-speed")
-                    .xsmall()
+                crate::ui::labeled_button("audio-speed", gpui_component::Size::XSmall)
                     .label(speed_label(self.speed))
                     .tooltip(speed_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_speed(w, cx))),
             )
             .child(
-                Button::new("audio-volume")
-                    .xsmall()
+                crate::ui::labeled_button("audio-volume", gpui_component::Size::XSmall)
                     .label(volume_label(self.volume))
                     .tooltip(volume_tip)
                     .on_click(cx.listener(|this, _, w, cx| this.cycle_volume(w, cx))),

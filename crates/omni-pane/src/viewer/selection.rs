@@ -15,7 +15,7 @@ use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
     AnyElement, App, Context, Pixels, RenderImage, Window, canvas, div, img, point, prelude::*, px,
 };
-use gpui_component::{ActiveTheme, Sizable as _};
+use gpui_component::ActiveTheme;
 use image::RgbaImage;
 use omni_core::image_selection::{
     DEFAULT_INSTANT_ALPHA_TOLERANCE, ImageSelection, SelectionMask, drag_tolerance,
@@ -213,7 +213,7 @@ impl ImageView {
         self.editing = true;
         self.edit_notice = None;
         self.drag_last = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -744,8 +744,7 @@ impl ImageView {
             .text_size(px(13.))
             .child(readout)
             .children(self.selection.committed.is_some().then(|| {
-                gpui_component::button::Button::new("image-selection-deselect")
-                    .xsmall()
+                crate::ui::labeled_button("image-selection-deselect", gpui_component::Size::XSmall)
                     .label("Deselect")
                     .on_click(move |_, window, cx| {
                         if let Some(run) = &run {

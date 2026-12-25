@@ -235,8 +235,7 @@ impl PdfView {
             }
         };
         let body = div().flex().flex_col().gap_2();
-        let cancel = Button::new("pdf-pages-cancel")
-            .small()
+        let cancel = crate::ui::labeled_button("pdf-pages-cancel", gpui_component::Size::Small)
             .label("Cancel")
             .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx)));
         match panel {
@@ -260,13 +259,15 @@ impl PdfView {
                 .child(
                     row()
                         .child(
-                            Button::new("pdf-interleave-choose")
-                                .small()
-                                .primary()
-                                .label("Choose PDF…")
-                                .on_click(
-                                    cx.listener(|this, _, w, cx| this.pick_interleave_file(w, cx)),
-                                ),
+                            crate::ui::labeled_button(
+                                "pdf-interleave-choose",
+                                gpui_component::Size::Small,
+                            )
+                            .primary()
+                            .label("Choose PDF…")
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.pick_interleave_file(w, cx)),
+                            ),
                         )
                         .child(cancel),
                 )
@@ -313,11 +314,13 @@ impl PdfView {
                 .child(
                     row()
                         .child(
-                            Button::new("pdf-extract-run")
-                                .small()
-                                .primary()
-                                .label("Extract")
-                                .on_click(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
+                            crate::ui::labeled_button(
+                                "pdf-extract-run",
+                                gpui_component::Size::Small,
+                            )
+                            .primary()
+                            .label("Extract")
+                            .on_click(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
                         )
                         .child(cancel),
                 )

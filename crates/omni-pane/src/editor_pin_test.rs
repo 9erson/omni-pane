@@ -7,7 +7,7 @@ use std::ops::Range;
 use gpui::{AppContext as _, Bounds, Entity, EntityInputHandler as _, TestAppContext};
 use gpui_component::{
     Root,
-    input::{Enter, InputState},
+    input::{EditorState, Enter},
 };
 use omni_core::{Settings, Store};
 
@@ -16,7 +16,7 @@ use crate::{Database, Preferences, Workspace};
 struct Editor {
     window: gpui::WindowHandle<Root>,
     workspace: Entity<Workspace>,
-    input: Entity<InputState>,
+    input: Entity<EditorState>,
     _dir: tempfile::TempDir,
 }
 
@@ -67,7 +67,7 @@ impl Editor {
 
     fn select(&self, bytes: Range<usize>, cx: &mut TestAppContext) {
         self.input
-            .update(cx, |input, cx| input.restore_selection(bytes, cx));
+            .update(cx, |input, cx| input.set_selected_range(bytes, cx));
     }
 
     fn text(&self, cx: &mut TestAppContext) -> String {
@@ -142,11 +142,61 @@ fn tab_in_a_python_file_indents_by_four_spaces(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn tab_characters_show_wide_without_widening_the_indent(cx: &mut TestAppContext) {
+    let editor = editor("note.txt", "a\tb\n", Settings::default(), cx);
+    let start = editor.position(0, cx).0;
+    let letter = editor.position(1, cx).0 - start;
+    let after_tab = editor.position(2, cx).0 - start;
+    assert!(after_tab > 3.0 * letter, "{after_tab} is not a wide tab");
+    editor.keys("tab", cx);
+    assert_eq!(editor.text(cx), "  a\tb\n");
+    editor.keys("shift-tab", cx);
+    assert_eq!(editor.text(cx), "a\tb\n");
+}
+
+#[gpui::test]
 fn return_keeps_the_previous_indent(cx: &mut TestAppContext) {
     let editor = editor("note.txt", "  a", Settings::default(), cx);
     editor.select(3..3, cx);
     editor.keys("enter b", cx);
     assert_eq!(editor.text(cx), "  a\n  b");
+}
+
+#[gpui::test]
+fn command_return_breaks_the_line_too(cx: &mut TestAppContext) {
+    let editor = editor("note.txt", "  a", Settings::default(), cx);
+    editor.select(3..3, cx);
+    editor.keys("cmd-enter b", cx);
+    assert_eq!(editor.text(cx), "  a\n  b");
+}
+
+/// The component binds ⌘⇧F to its own Replace in every text field.
+#[gpui::test]
+fn find_across_roots_keeps_its_key_in_an_editor(cx: &mut TestAppContext) {
+    let editor = editor("note.txt", "a", Settings::default(), cx);
+    editor.keys("cmd-shift-f", cx);
+    editor.workspace.read_with(cx, |ws, _| {
+        assert!(matches!(
+            ws.overlay,
+            Some(crate::commands::Overlay::FindRoots(_))
+        ));
+    });
+}
+
+#[gpui::test]
+fn an_editor_has_one_caret(cx: &mut TestAppContext) {
+    let editor = editor("note.txt", "one\ntwo\nthree\n", Settings::default(), cx);
+    editor.keys("cmd-alt-down ctrl-alt-down", cx);
+    let bounds = editor.input.read_with(cx, |input, _| input.input_bounds());
+    let mut visual = gpui::VisualTestContext::from_window(editor.window.into(), cx);
+    visual.simulate_click(
+        bounds.origin + gpui::point(gpui::px(90.), gpui::px(40.)),
+        gpui::Modifiers::alt(),
+    );
+    cx.run_until_parked();
+    let carets = editor.input.read_with(cx, |input, _| input.selections());
+    assert_eq!(carets.len(), 1);
+    assert!(carets[0].0.start > 0, "the click moved it: {carets:?}");
 }
 
 #[gpui::test]
@@ -167,7 +217,13 @@ fn undo_and_redo_keys_step_through_an_edit(cx: &mut TestAppContext) {
 fn return_accepts_a_python_completion(cx: &mut TestAppContext) {
     let editor = editor("note.py", "", Settings::default(), cx);
     editor.keys("r e t", cx);
-    cx.dispatch_action(editor.window.into(), Enter { secondary: false });
+    cx.dispatch_action(
+        editor.window.into(),
+        Enter {
+            secondary: false,
+            shift: false,
+        },
+    );
     cx.run_until_parked();
     assert_eq!(editor.text(cx), "return");
 }

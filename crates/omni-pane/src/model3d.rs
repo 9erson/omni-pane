@@ -1,4 +1,5 @@
 //! GPUI owns clipping, focus and overlay order. No native child covers workspace popovers.
+use crate::text_input::{DEFAULT_INDENT, SetText as _, editor_state, fit_tabs, frame};
 use crate::{
     commands::Command,
     file_watch,
@@ -8,13 +9,12 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Window,
-    div, prelude::*, px,
+    MouseUpEvent, Render, RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme, Sizable,
-    button::Button,
-    input::{Input, InputEvent, InputState},
+    input::{EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::ContextMenuExt,
 };
 use omni_core::{
@@ -141,7 +141,7 @@ pub(super) struct ModelView {
     compare: Option<CompareState>,
     // #457 source split: bounded text view beside the live render.
     source_split: bool,
-    source_editor: Option<Entity<InputState>>,
+    source_editor: Option<SourceEditor>,
     source_editor_sub: Option<Subscription>,
     /// The disk source the split opened with (Reset's baseline).
     source_text: Option<String>,
@@ -193,6 +193,56 @@ pub(crate) fn load_mesh(path: &Path) -> Result<(Arc<Mesh>, String), String> {
     let metadata = model3d::inspect(path, &bytes, size)?;
     let mesh = model3d::load_viewport_mesh(path, metadata.format, &bytes)?;
     Ok((Arc::new(mesh), metadata.format.to_owned()))
+}
+
+/// The source split's text: a source editor for the formats it has a grammar
+/// for, plain text for the others.
+#[derive(Clone)]
+enum SourceEditor {
+    Code(Entity<EditorState>),
+    Plain(Entity<TextareaState>),
+}
+
+impl SourceEditor {
+    fn text(&self, cx: &App) -> String {
+        match self {
+            Self::Code(state) => state.read(cx).value(),
+            Self::Plain(state) => state.read(cx).value(),
+        }
+        .to_string()
+    }
+
+    fn set_text(&self, text: &str, window: &mut Window, cx: &mut App) {
+        let text = text.to_owned();
+        match self {
+            Self::Code(state) => state.update(cx, |state, cx| state.set_text(text, window, cx)),
+            Self::Plain(state) => state.update(cx, |state, cx| state.set_text(text, window, cx)),
+        }
+    }
+
+    fn fit_tabs(&self, cx: &mut App) {
+        match self {
+            Self::Code(state) => state.update(cx, |state, cx| fit_tabs(state, DEFAULT_INDENT, cx)),
+            Self::Plain(state) => state.update(cx, |state, cx| fit_tabs(state, DEFAULT_INDENT, cx)),
+        }
+    }
+
+    fn element(&self, cx: &App) -> gpui::Div {
+        match self {
+            Self::Code(state) => {
+                let editor =
+                    crate::text_input::editor(state, true, crate::text_input::SOURCE_TEXT_SIZE, cx);
+                frame(state, DEFAULT_INDENT, editor)
+            }
+            Self::Plain(state) => {
+                let text = Textarea::new(state)
+                    .h(gpui::relative(1.))
+                    .appearance(false)
+                    .bordered(false);
+                frame(state, DEFAULT_INDENT, text)
+            }
+        }
+    }
 }
 
 impl ModelView {
@@ -551,7 +601,7 @@ impl ModelView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, w, cx| {
-                    w.focus(&this.shell.focus);
+                    w.focus(&this.shell.focus, cx);
                     this.gizmo = this.gizmo_under(e.position);
                     if e.click_count == 2 && this.gizmo.is_none() {
                         this.apply(Model3dCommand::View(CameraPreset::Default), w, cx);
@@ -611,7 +661,7 @@ impl ModelView {
                     this.press = None;
                 }),
             )
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, w, cx| {
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, w, cx| {
                 let dy = match e.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y),
                     ScrollDelta::Lines(p) => p.y * 24.,
@@ -821,11 +871,11 @@ impl ModelView {
             Some(a) => {
                 let label = a.label.clone();
                 if let Some(editor) = &self.annotation_editor {
-                    editor.update(cx, |state, cx| state.set_value(label, window, cx));
+                    editor.update(cx, |state, cx| state.set_text(label, window, cx));
                 } else {
                     let editor = cx.new(|cx| {
                         let mut state = InputState::new(window, cx);
-                        state.set_value(label, window, cx);
+                        state.set_text(label, window, cx);
                         state
                     });
                     let sub = cx.subscribe_in(&editor, window, |this, input, event, _, cx| {
@@ -879,7 +929,7 @@ impl ModelView {
 
     fn has_unsaved_source_draft(&self, cx: &App) -> bool {
         self.source_editor.as_ref().is_some_and(|editor| {
-            let draft = editor.read(cx).value().to_string();
+            let draft = editor.text(cx);
             Some(&draft) != self.source_text.as_ref()
                 && Some(&draft) != self.source_saved_draft.as_ref()
         })
@@ -899,11 +949,9 @@ impl ModelView {
     /// Persist any unsaved source-split draft and/or annotations as
     /// never-overwrite sibling copies so the original asset stays untouched.
     pub(super) fn save_edits(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        let source_draft = self.has_unsaved_source_draft(cx).then(|| {
-            self.source_editor
-                .as_ref()
-                .map(|editor| editor.read(cx).value().to_string())
-        });
+        let source_draft = self
+            .has_unsaved_source_draft(cx)
+            .then(|| self.source_editor.as_ref().map(|editor| editor.text(cx)));
         let source_draft = source_draft.flatten();
         let annotations_payload = self
             .has_unsaved_annotations()
@@ -1071,34 +1119,33 @@ impl ModelView {
                         .flex()
                         .gap_1()
                         .child(
-                            Button::new("annotation-color")
-                                .xsmall()
-                                .label("Color")
-                                .on_click({
-                                    let weak = cx.weak_entity();
-                                    move |_, w, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.cycle_selected_color(w, cx)
-                                        });
-                                    }
-                                }),
+                            crate::ui::labeled_button(
+                                "annotation-color",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Color")
+                            .on_click({
+                                let weak = cx.weak_entity();
+                                move |_, w, cx| {
+                                    let _ = weak
+                                        .update(cx, |this, cx| this.cycle_selected_color(w, cx));
+                                }
+                            }),
                         )
                         .child(
-                            Button::new("annotation-delete")
-                                .xsmall()
-                                .label("Delete")
-                                .on_click({
-                                    let weak = cx.weak_entity();
-                                    move |_, w, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.apply(
-                                                Model3dCommand::DeleteSelectedAnnotation,
-                                                w,
-                                                cx,
-                                            )
-                                        });
-                                    }
-                                }),
+                            crate::ui::labeled_button(
+                                "annotation-delete",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Delete")
+                            .on_click({
+                                let weak = cx.weak_entity();
+                                move |_, w, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.apply(Model3dCommand::DeleteSelectedAnnotation, w, cx)
+                                    });
+                                }
+                            }),
                         ),
                 );
             }
@@ -1310,25 +1357,43 @@ impl ModelView {
                 "MaterialX" => Some("xml"),
                 _ => None,
             };
-            let editor = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).multi_line(true);
-                if let Some(language) = language {
-                    state = state
-                        .code_editor(language)
-                        .line_number(true)
-                        .soft_wrap(false);
-                } else {
-                    state = state.soft_wrap(false);
-                }
-                state.set_value(text_for_editor, window, cx);
-                state
-            });
-            let sub = cx.subscribe_in(&editor, window, |this, input, event, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let draft = input.read(cx).value().to_string();
+            let changed = |this: &mut Self,
+                           event: &InputEvent,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(editor) = &this.source_editor
+                {
+                    editor.fit_tabs(cx);
+                    let draft = editor.text(cx);
                     this.schedule_source_diagnostics(draft, window, cx);
                 }
-            });
+            };
+            let (editor, sub) = if let Some(language) = language {
+                let state = cx.new(|cx| {
+                    let mut state = editor_state(language, window, cx)
+                        .line_number(true)
+                        .soft_wrap(false);
+                    state.set_text(text_for_editor, window, cx);
+                    fit_tabs(&mut state, DEFAULT_INDENT, cx);
+                    state
+                });
+                let sub = cx.subscribe_in(&state, window, move |this, _, event, window, cx| {
+                    changed(this, event, window, cx)
+                });
+                (SourceEditor::Code(state), sub)
+            } else {
+                let state = cx.new(|cx| {
+                    let mut state = TextareaState::new(window, cx).soft_wrap(false);
+                    state.set_text(text_for_editor, window, cx);
+                    fit_tabs(&mut state, DEFAULT_INDENT, cx);
+                    state
+                });
+                let sub = cx.subscribe_in(&state, window, move |this, _, event, window, cx| {
+                    changed(this, event, window, cx)
+                });
+                (SourceEditor::Plain(state), sub)
+            };
             self.source_editor = Some(editor);
             self.source_editor_sub = Some(sub);
         }
@@ -1346,7 +1411,7 @@ impl ModelView {
         self.source_diag_task = None;
         self.source_status = None;
         self.source_notice = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -1424,8 +1489,7 @@ impl ModelView {
             return;
         };
         if let Some(editor) = &self.source_editor {
-            let text = initial.clone();
-            editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            editor.set_text(&initial, window, cx);
         }
         self.source_status = Some("Reset to disk source".into());
         self.schedule_source_diagnostics(initial, window, cx);
@@ -1437,7 +1501,7 @@ impl ModelView {
         let Some(editor) = &self.source_editor else {
             return;
         };
-        let draft = editor.read(cx).value().to_string();
+        let draft = editor.text(cx);
         let source = self.shell.watch.path().to_owned();
         let saved = draft.clone();
         let work = cx.background_executor().spawn(async move {
@@ -1494,21 +1558,22 @@ impl ModelView {
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new("model3d-save-copy")
-                            .xsmall()
-                            .label("Save Copy")
-                            .on_click({
-                                let weak = cx.weak_entity();
-                                move |_, w, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.save_source_copy(w, cx);
-                                    });
-                                }
-                            }),
+                        crate::ui::labeled_button(
+                            "model3d-save-copy",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Save Copy")
+                        .on_click({
+                            let weak = cx.weak_entity();
+                            move |_, w, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.save_source_copy(w, cx);
+                                });
+                            }
+                        }),
                     )
                     .child(
-                        Button::new("model3d-reset")
-                            .xsmall()
+                        crate::ui::labeled_button("model3d-reset", gpui_component::Size::XSmall)
                             .label("Reset")
                             .on_click({
                                 let weak = cx.weak_entity();
@@ -1520,17 +1585,19 @@ impl ModelView {
                             }),
                     )
                     .child(
-                        Button::new("model3d-close-split")
-                            .xsmall()
-                            .label("Close")
-                            .on_click({
-                                let weak = cx.weak_entity();
-                                move |_, w, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.close_source_split(w, cx);
-                                    });
-                                }
-                            }),
+                        crate::ui::labeled_button(
+                            "model3d-close-split",
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Close")
+                        .on_click({
+                            let weak = cx.weak_entity();
+                            move |_, w, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.close_source_split(w, cx);
+                                });
+                            }
+                        }),
                     ),
             );
         let Some(editor) = &self.source_editor else {
@@ -1549,14 +1616,7 @@ impl ModelView {
                     .flex_col()
                     .overflow_hidden()
                     .child(header)
-                    .child(
-                        div().flex_1().min_h_0().child(
-                            Input::new(editor)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false),
-                        ),
-                    ),
+                    .child(div().flex_1().min_h_0().child(editor.element(cx))),
             )
             .child(
                 div()
@@ -1611,8 +1671,7 @@ impl ModelView {
         cx: &mut Context<Self>,
     ) {
         let editor = self.source_editor.clone().expect("split open");
-        let draft = draft.to_owned();
-        editor.update(cx, |state, cx| state.set_value(draft, window, cx));
+        editor.set_text(draft, window, cx);
     }
 }
 
@@ -2025,7 +2084,7 @@ fn model3d_window_renders_and_yields_focus_to_palette(cx: &mut gpui::TestAppCont
                     ..
                 })
             ));
-            w.focus(&view.focus_handle(cx));
+            w.focus(&view.focus_handle(cx), cx);
             workspace.update(cx, |ws, cx| ws.run(Command::Palette, w, cx));
             view
         })
@@ -2161,7 +2220,7 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
             assert!(status.contains("Draft parses"), "{status}");
             let editor = this.source_editor.clone().expect("editor seeded");
             assert_eq!(
-                editor.read(cx).value().as_ref(),
+                editor.text(cx),
                 std::str::from_utf8(OBJ).unwrap(),
                 "the split opens with the disk source"
             );
@@ -2193,9 +2252,7 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
             assert!(!view.read(cx).is_dirty(cx));
             view.update(cx, |this, cx| {
                 let editor = this.source_editor.clone().expect("split open");
-                editor.update(cx, |state, cx| {
-                    state.set_value("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", w, cx)
-                });
+                editor.set_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", w, cx);
                 assert!(this.is_dirty(cx), "unsaved draft marks tab dirty");
                 this.save_source_copy(w, cx);
             });
@@ -2229,10 +2286,7 @@ fn model3d_source_split_and_snapshot_never_touch_the_original(cx: &mut gpui::Tes
         .update(cx, |_, _, cx| {
             let this = view.read(cx);
             let editor = this.source_editor.clone().unwrap();
-            assert_eq!(
-                editor.read(cx).value().as_ref(),
-                std::str::from_utf8(OBJ).unwrap()
-            );
+            assert_eq!(editor.text(cx), std::str::from_utf8(OBJ).unwrap());
         })
         .unwrap();
     // Closing the split drops the notice and returns the plain viewport.
@@ -2571,7 +2625,7 @@ fn model3d_tab_renders_usd_with_scenekit_and_switches_renderers(cx: &mut gpui::T
                 panic!("expected USD viewer")
             };
             let view = view.clone();
-            w.focus(&view.focus_handle(cx));
+            w.focus(&view.focus_handle(cx), cx);
             view
         })
         .unwrap();
@@ -2656,7 +2710,7 @@ fn model3d_tab_shows_materialx_and_refines_once_the_camera_rests(cx: &mut gpui::
                 panic!("expected MaterialX viewer")
             };
             let view = view.clone();
-            w.focus(&view.focus_handle(cx));
+            w.focus(&view.focus_handle(cx), cx);
             view
         })
         .unwrap();

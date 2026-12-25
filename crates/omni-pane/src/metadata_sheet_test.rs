@@ -1,6 +1,7 @@
 //! Windowed tests for `Edit Metadata…` (#650): where it is offered, and that
 //! Save and Save Copy write what the sheet shows without losing a file.
 
+use crate::text_input::SetText as _;
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ impl Harness {
                     let index = index.unwrap();
                     let input = sheet.inputs[index].clone();
                     let text = text.to_owned();
-                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                    input.update(cx, |input, cx| input.set_text(text, window, cx));
                 })
             })
             .unwrap();

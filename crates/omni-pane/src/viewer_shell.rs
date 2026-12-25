@@ -18,8 +18,7 @@ use std::sync::Arc;
 
 use gpui::{App, Context, Div, FocusHandle, Window, div, prelude::*};
 use gpui_component::{
-    ActiveTheme, Sizable,
-    button::Button,
+    ActiveTheme,
     menu::{PopupMenu, PopupMenuItem},
 };
 
@@ -335,15 +334,16 @@ pub(crate) fn render_error_card<V: 'static>(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(Button::new("viewer-retry").small().label("Retry").on_click(
-                            cx.listener({
-                                let retry = retry.clone();
-                                move |this, _, window, cx| retry(this, window, cx)
-                            }),
-                        ))
                         .child(
-                            Button::new("viewer-reveal")
-                                .small()
+                            crate::ui::labeled_button("viewer-retry", gpui_component::Size::Small)
+                                .label("Retry")
+                                .on_click(cx.listener({
+                                    let retry = retry.clone();
+                                    move |this, _, window, cx| retry(this, window, cx)
+                                })),
+                        )
+                        .child(
+                            crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
                                 .label("Show in Finder")
                                 .on_click(cx.listener({
                                     let run = shell.workspace_run.clone();
@@ -358,20 +358,22 @@ pub(crate) fn render_error_card<V: 'static>(
                                 })),
                         )
                         .child(
-                            Button::new("viewer-open-with")
-                                .small()
-                                .label("Open With…")
-                                .on_click(cx.listener({
-                                    let run = shell.workspace_run.clone();
-                                    move |_, _, window, cx| {
-                                        ViewerShell::run_for_listener(
-                                            &run,
-                                            Command::OpenWith,
-                                            window,
-                                            cx,
-                                        )
-                                    }
-                                })),
+                            crate::ui::labeled_button(
+                                "viewer-open-with",
+                                gpui_component::Size::Small,
+                            )
+                            .label("Open With…")
+                            .on_click(cx.listener({
+                                let run = shell.workspace_run.clone();
+                                move |_, _, window, cx| {
+                                    ViewerShell::run_for_listener(
+                                        &run,
+                                        Command::OpenWith,
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            })),
                         ),
                 ),
         )

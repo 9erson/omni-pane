@@ -821,7 +821,7 @@ impl Render for MarkdownView {
             .track_focus(&self.focus)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, w, _| w.focus(&this.focus)),
+                cx.listener(|this, _, w, cx| w.focus(&this.focus, cx)),
             )
             .size_full()
             .bg(cx.theme().background)

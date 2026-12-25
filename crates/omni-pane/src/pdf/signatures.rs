@@ -1061,8 +1061,7 @@ impl PdfView {
             .flex()
             .gap_2()
             .child(
-                Button::new("sig-tab-draw")
-                    .small()
+                crate::ui::labeled_button("sig-tab-draw", gpui_component::Size::Small)
                     .label(if mode == CaptureMode::Draw {
                         "● Draw"
                     } else {
@@ -1073,8 +1072,7 @@ impl PdfView {
                     })),
             )
             .child(
-                Button::new("sig-tab-type")
-                    .small()
+                crate::ui::labeled_button("sig-tab-type", gpui_component::Size::Small)
                     .label(if mode == CaptureMode::Type {
                         "● Type"
                     } else {
@@ -1086,8 +1084,7 @@ impl PdfView {
             )
             .child(div().flex_1())
             .child(
-                Button::new("sig-close")
-                    .small()
+                crate::ui::labeled_button("sig-close", gpui_component::Size::Small)
                     .label("Close")
                     .on_click(cx.listener(|this, _, _, cx| this.close_signature_capture(cx))),
             );
@@ -1142,14 +1139,12 @@ impl PdfView {
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("sig-clear")
-                            .small()
+                        crate::ui::labeled_button("sig-clear", gpui_component::Size::Small)
                             .label("Clear")
                             .on_click(cx.listener(|this, _, _, cx| this.clear_capture(cx))),
                     )
                     .child(
-                        Button::new("sig-device")
-                            .small()
+                        crate::ui::labeled_button("sig-device", gpui_component::Size::Small)
                             .label("From iPhone or iPad…")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.capture_signature_from_device(
@@ -1160,8 +1155,7 @@ impl PdfView {
                             })),
                     )
                     .child(
-                        Button::new("sig-camera")
-                            .small()
+                        crate::ui::labeled_button("sig-camera", gpui_component::Size::Small)
                             .label("From Camera…")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.capture_signature_from_device(
@@ -1179,8 +1173,7 @@ impl PdfView {
                 .clone()
                 .expect("typed input exists while the panel is open");
             card = card.child(Input::new(&typed_input).small()).child(
-                Button::new("sig-font")
-                    .small()
+                crate::ui::labeled_button("sig-font", gpui_component::Size::Small)
                     .label(format!("Font: {font_label}"))
                     .on_click(cx.listener(|this, _, _, cx| this.cycle_capture_font(cx))),
             );
@@ -1192,8 +1185,7 @@ impl PdfView {
             .clone()
             .expect("name input exists while the panel is open");
         card = card.child(Input::new(&name_input).small()).child(
-            Button::new("sig-save")
-                .small()
+            crate::ui::labeled_button("sig-save", gpui_component::Size::Small)
                 .label("Save & Place")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.commit_signature_capture(window, cx);
@@ -1226,20 +1218,26 @@ impl PdfView {
                             .child(format!("{name} — {preview}")),
                     )
                     .child(
-                        Button::new(("sig-place", index))
-                            .small()
-                            .label("Place")
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        crate::ui::labeled_button(
+                            ("sig-place", index),
+                            gpui_component::Size::Small,
+                        )
+                        .label("Place")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.place_saved_signature(index, window, cx);
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        Button::new(("sig-delete", index))
-                            .small()
-                            .label("Delete")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_saved_signature(index, cx);
-                            })),
+                        crate::ui::labeled_button(
+                            ("sig-delete", index),
+                            gpui_component::Size::Small,
+                        )
+                        .label("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete_saved_signature(index, cx);
+                        })),
                     ),
             );
         }

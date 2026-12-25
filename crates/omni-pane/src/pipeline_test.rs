@@ -1,5 +1,6 @@
 //! Windowed GPUI tests for chained pipelines (#637).
 
+use crate::text_input::SetText as _;
 use gpui::TestAppContext;
 use omni_core::convert::FormatId;
 use omni_core::pipeline::PipelineStep;
@@ -65,7 +66,7 @@ fn build_validate_save_and_run_a_two_step_chain(cx: &mut TestAppContext) {
             panic!("no sheet");
         };
         let name = sheet.save_name.clone().unwrap();
-        name.update(cx, |input, cx| input.set_value("Shrink", w, cx));
+        name.update(cx, |input, cx| input.set_text("Shrink", w, cx));
         ws.convert_save_preset(cx);
     });
     let saved = h.library();
@@ -116,7 +117,7 @@ fn an_encrypted_recipe_prompts_before_running(cx: &mut TestAppContext) {
             panic!("the sheet waits for a password");
         };
         let password = sheet.chain.as_ref().unwrap().password.clone();
-        password.update(cx, |input, cx| input.set_value("hunter2", w, cx));
+        password.update(cx, |input, cx| input.set_text("hunter2", w, cx));
         ws.convert_sheet_run(w, cx);
     });
     assert!(h.file("Lock.zip").is_file());

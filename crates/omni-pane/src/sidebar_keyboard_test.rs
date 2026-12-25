@@ -116,7 +116,7 @@ fn sidebar_window(
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     (window, files, recorder, root)
@@ -125,8 +125,9 @@ fn sidebar_window(
 fn press(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, key: &str) {
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     vtc.simulate_event(gpui::KeyDownEvent {
-        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        keystroke: crate::commands::parse_keystroke(key).unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
 }
@@ -371,7 +372,7 @@ fn directory_tab_enter_renames_files_and_drills_folders(cx: &mut TestAppContext)
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
 
@@ -391,7 +392,7 @@ fn directory_tab_enter_renames_files_and_drills_folders(cx: &mut TestAppContext)
     window
         .update(cx, |_, window, cx| {
             let focus = files.read(cx).focus_handle(cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
         })
         .unwrap();
     press(&window, cx, "down");

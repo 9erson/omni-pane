@@ -2,6 +2,7 @@
 //! password, no leaks into toasts or request state, and the auto-offer
 //! when a listing or an extraction run hits encrypted entries.
 
+use crate::text_input::SetText as _;
 use crate::{Database, Preferences, Workspace, commands::Command};
 use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
@@ -75,7 +76,7 @@ fn password_card_verifies_refuses_and_unlocks_the_tab(cx: &mut TestAppContext) {
                 // A wrong password refuses honestly and keeps the card open.
                 sheet
                     .input
-                    .update(cx, |input, cx| input.set_value("wrong", w, cx));
+                    .update(cx, |input, cx| input.set_text("wrong", w, cx));
                 ws.password_verify_clicked(w, cx);
             })
         })
@@ -96,7 +97,7 @@ fn password_card_verifies_refuses_and_unlocks_the_tab(cx: &mut TestAppContext) {
                 // The verified password unlocks the tab's session.
                 sheet
                     .input
-                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                    .update(cx, |input, cx| input.set_text("secret", w, cx));
                 ws.password_verify_clicked(w, cx);
             })
         })
@@ -209,7 +210,7 @@ fn encrypted_skips_and_locked_listings_offer_the_password_card(cx: &mut TestAppC
                 };
                 sheet
                     .input
-                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                    .update(cx, |input, cx| input.set_text("secret", w, cx));
                 ws.password_verify_clicked(w, cx);
             })
         })

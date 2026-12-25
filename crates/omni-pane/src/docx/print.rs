@@ -300,7 +300,7 @@ impl DocxView {
                     setup: None,
                 })
             }));
-            let Ok(outcome) = cx.update(|cx| {
+            let outcome = cx.update(|cx| {
                 let (job, served) = crate::web_pdf::job(
                     format!("Export {title} as PDF"),
                     path.clone(),
@@ -313,9 +313,7 @@ impl DocxView {
                 cx.spawn(async move |_| served.await).detach();
                 crate::jobs::JobManager::global(cx)
                     .update(cx, |jobs, cx| jobs.submit_observed(job, cx).1)
-            }) else {
-                return;
-            };
+            });
             let Ok(outcome) = outcome.await else {
                 return;
             };

@@ -69,17 +69,19 @@ pub(crate) fn request<E: 'static>(
             let _ = reply.send(DeviceOutcome::Failed("No window to import into".to_owned()));
             return outcome;
         };
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |_, cx| {
             // Yield so the presenting update's borrow is released before any
             // AppKit tracking loop or sheet (#274/#337 hygiene).
-            gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1))
+                .await;
             match source {
                 DeviceSource::Scanner => {
                     let Some(window) = host.window() else {
                         return;
                     };
                     crate::device_native::start_scan(&window, reply);
-                    gpui::Timer::after(DISCOVERY).await;
+                    cx.background_executor().timer(DISCOVERY).await;
                     crate::device_native::end_discovery();
                 }
                 DeviceSource::Device => {

@@ -1,4 +1,5 @@
 use super::{Command, name};
+use crate::text_input::SetText as _;
 mod hidden;
 mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -17,7 +18,6 @@ use gpui::{
 };
 use gpui_component::{
     ActiveTheme, Sizable,
-    button::Button,
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::sheet_edit::SheetEdits;
@@ -1419,7 +1419,7 @@ impl SheetView {
 
     fn on_scroll_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1768,7 +1768,7 @@ impl SheetView {
         }
         self.panel = Panel::Tools;
         self.go_to_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_text("", window, cx));
         // Deferred: the palette refocuses the tab after running a command,
         // and the field must win that.
         cx.defer_in(window, |this, window, cx| {
@@ -1803,7 +1803,7 @@ impl SheetView {
         self.selection = Some((cell, cell));
         self.reveal_cell(cell);
         self.save_status = None;
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -1994,7 +1994,7 @@ impl SheetView {
             self.selection = Some((head, head));
             self.reveal_cell(head);
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -2020,7 +2020,7 @@ impl SheetView {
         let _ = session.cancel();
         self.close_editor();
         self.paste.clear();
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -2079,7 +2079,7 @@ impl SheetView {
         if let Some(session) = &mut self.cell_edit {
             session.rehost(omni_core::sheet_edit::EditHost::Cell);
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -2842,7 +2842,7 @@ impl SheetView {
             };
             cell.0 = base + visual as u32;
         }
-        window.focus(&self.shell.focus);
+        window.focus(&self.shell.focus, cx);
         if event.modifiers.shift
             && let Some((anchor, _)) = self.selection
         {
@@ -3565,7 +3565,7 @@ impl SheetView {
                     self.filter_op = filter.op;
                     self.filter_edit = Some(index);
                     self.filter_input
-                        .update(cx, |input, cx| input.set_value(filter.operand, window, cx));
+                        .update(cx, |input, cx| input.set_text(filter.operand, window, cx));
                 }
             }
             A::RemoveFilter(index) => {
@@ -3779,8 +3779,7 @@ impl SheetView {
             None
         };
         let button = |id: &'static str, label: String, action: A| {
-            Button::new(id)
-                .xsmall()
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
                 .label(label)
                 .on_click(cx.listener(move |this, _, w, cx| this.run_action(action, w, cx)))
         };
@@ -4332,7 +4331,7 @@ impl SheetView {
         self.panel = Panel::Tools;
         let query = query.to_owned();
         self.query.update(cx, |input, cx| {
-            input.set_value(query, window, cx);
+            input.set_text(query, window, cx);
             input.focus(window, cx);
         });
         cx.notify();
@@ -4422,7 +4421,7 @@ impl SheetView {
         self.run_action(SheetAction::EditFilter(index), window, cx);
         let operand = operand.to_owned();
         self.filter_input
-            .update(cx, |input, cx| input.set_value(operand, window, cx));
+            .update(cx, |input, cx| input.set_text(operand, window, cx));
         self.run_action(SheetAction::AddFilter, window, cx);
     }
 
@@ -4668,7 +4667,7 @@ impl Render for SheetView {
                         .collect()
                 }),
             )
-            .track_scroll(self.scroll.clone())
+            .track_scroll(&self.scroll)
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .with_decoration(VisibilityTracker { weak })
             .flex_1()
@@ -4716,7 +4715,7 @@ impl Render for SheetView {
             .on_key_down(cx.listener(Self::on_surface_key_down))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(self.controls(cx))
             .child(div().flex_1().min_h_0().relative().child(content));
 

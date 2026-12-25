@@ -47,7 +47,7 @@ fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
                     1
                 );
             }
-            w.focus(&view.read(cx).focus_handle(cx));
+            w.focus(&view.read(cx).focus_handle(cx), cx);
             view
         })
         .unwrap();
@@ -68,9 +68,9 @@ fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
     assert_eq!(hints, ["Space"]);
 
     let key = |cx: &mut TestAppContext, key: &str| {
-        window
+        crate::untyped(window)
             .update(cx, |_, w, cx| {
-                w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                w.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();

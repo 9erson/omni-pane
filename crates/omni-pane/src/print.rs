@@ -20,8 +20,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::Context;
-#[cfg(not(test))]
-use gpui::Timer;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -97,7 +95,9 @@ pub(crate) fn print(
         // established #274/#337 hygiene); skipped under cfg(test), where
         // the deferred task must run inside `run_until_parked`.
         #[cfg(not(test))]
-        Timer::after(std::time::Duration::from_millis(1)).await;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(1))
+            .await;
         let outcome = content.and_then(|content| present(content, window_ns));
         if let Err(reason) = outcome {
             let _ = weak.update(cx, |this, cx| {

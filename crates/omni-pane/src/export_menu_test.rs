@@ -216,7 +216,7 @@ fn export_rows_stat_no_selected_path(cx: &mut TestAppContext) {
                     .as_directory()
                     .expect("directory tab")
                     .clone();
-                window.focus(&gpui::Focusable::focus_handle(files.read(cx), cx));
+                window.focus(&gpui::Focusable::focus_handle(files.read(cx), cx), cx);
                 let paths = ["a.png", "notes.txt"].map(|n| dir.join(n));
                 files.update(cx, |files, _| files.select_paths_for_test(&paths));
                 assert!(files.read(cx).selected_paths().len() > 1);

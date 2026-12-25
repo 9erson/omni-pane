@@ -100,8 +100,7 @@ impl PdfView {
         ] {
             let run = self.shell.workspace_run.clone();
             bar = bar.child(
-                Button::new(id)
-                    .small()
+                crate::ui::labeled_button(id, gpui_component::Size::Small)
                     .label(label)
                     .disabled(command != PdfCommand::CancelCrop && bounds.is_none())
                     .on_click(move |_, w, cx| {

@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::Result;
-use gpui::{Context, Task, Window};
-use gpui_component::input::{CompletionProvider, InputState, RopeExt};
+use gpui::{App, Task, Window};
+use gpui_component::input::{CompletionProvider, RopeExt};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit, TextEdit,
 };
@@ -100,16 +100,14 @@ impl CompletionProvider for PythonCompletionProvider {
         offset: usize,
         _: CompletionContext,
         window: &mut Window,
-        cx: &mut Context<InputState>,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         // The items are pure and cheap, but the task must not be ready
         // synchronously: the component awaits the provider inside its own
         // update and resumes `editor.update_in` on completion; a spawned task
         // resumes from the executor instead of inline.
         let items = items_for(text, offset);
-        cx.spawn_in(window, async move |_, _| {
-            Ok(CompletionResponse::Array(items))
-        })
+        window.spawn(cx, async move |_| Ok(CompletionResponse::Array(items)))
     }
 
     /// Only identifier keystrokes trigger the menu machinery, and only once
@@ -117,12 +115,7 @@ impl CompletionProvider for PythonCompletionProvider {
     /// while the component's InputState update is on the stack, so neither
     /// the entity nor the document may be read here; the word length is
     /// tracked by offset continuity.
-    fn is_completion_trigger(
-        &self,
-        offset: usize,
-        new_text: &str,
-        _: &mut Context<InputState>,
-    ) -> bool {
+    fn is_completion_trigger(&self, offset: usize, new_text: &str, _: &mut App) -> bool {
         let Some(last) = new_text.chars().next_back() else {
             return false;
         };

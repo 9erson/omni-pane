@@ -268,6 +268,7 @@ mod tab_reveal_test;
 mod tab_toolbar_test;
 mod tab_view;
 mod terminal;
+mod text_input;
 #[cfg(test)]
 mod title_strip_test;
 mod tooltip;
@@ -379,6 +380,10 @@ struct Workspace {
     find_bars: HashMap<Id, editor_find::FindBar>,
     /// Skippable auto-inserted closers by editor tab (#507).
     auto_pairs: HashMap<Id, omni_core::auto_pair::AutoPairs>,
+    /// Columns the Tab key indents by, by editor tab.
+    editor_indents: HashMap<Id, usize>,
+    /// Cursor and scroll by editor tab (#504).
+    editor_positions: HashMap<Id, editor::EditorPosition>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,
@@ -447,7 +452,10 @@ fn epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App) {
+/// The window exists once the task finishes. Await it before opening another
+/// or looking for a window: both the cascade offset and [`open_paths`] read
+/// the windows already open.
+fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
     let (id, state) = saved.unwrap_or_else(|| {
         let state = Session::default();
         let id = cx
@@ -476,24 +484,32 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.), px(9.))),
         }),
+        // Playback and streaming output keep their frame rate in a window
+        // that is not in front.
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
         ..Default::default()
     };
-    if let Err(error) = cx.open_window(options, move |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
-    }) {
-        omni_core::observability::error(
-            "omni_pane::main",
-            "window_open_error",
-            format!("Cannot open window: {error:#}"),
-            None,
-        );
-    }
+    });
+    cx.spawn(async move |_| {
+        if let Err(error) = opening.await {
+            omni_core::observability::error(
+                "omni_pane::main",
+                "window_open_error",
+                format!("Cannot open window: {error:#}"),
+                None,
+            );
+        }
+    })
 }
 
-fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
+fn open_paths(paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
     if paths.is_empty() {
-        return;
+        return Task::ready(());
     }
     if let Some(handle) = cx
         .active_window()
@@ -505,9 +521,24 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
                 w.activate_window();
             }
         });
+        Task::ready(())
     } else {
         open_window(None, paths, cx)
     }
+}
+
+/// The window without its root view's type. Updating through a typed handle
+/// holds the root, and a keystroke dispatched meanwhile updates it again.
+#[cfg(test)]
+fn untyped(window: impl std::borrow::Borrow<gpui::WindowHandle<Root>>) -> gpui::AnyWindowHandle {
+    (*window.borrow()).into()
+}
+
+/// PDFium and the file watcher wake tasks from their own threads, which the
+/// test scheduler rejects unless parking is allowed.
+#[cfg(test)]
+pub(crate) fn allow_foreign_threads(cx: &App) {
+    cx.background_executor().allow_parking();
 }
 
 /// Application asset source: the embedded gpui-component assets plus this
@@ -522,11 +553,11 @@ impl gpui::AssetSource for AppAssets {
                 include_bytes!("../../../assets/icons/pin.svg").as_slice(),
             )));
         }
-        gpui_component_assets::Assets.load(path)
+        gpui_kit_assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
-        gpui_component_assets::Assets.list(path)
+        gpui_kit_assets::Assets.list(path)
     }
 }
 
@@ -536,7 +567,10 @@ fn main() {
         return;
     }
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
-    let application = Application::new().with_assets(AppAssets);
+    // Accessibility stays off until embedded web and video views survive it:
+    // the accessibility tree replaces them in the window (#251).
+    let application = Application::new_inaccessible(gpui_platform::current_platform(false))
+        .with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
         let _ = tx.try_send(
@@ -547,7 +581,7 @@ fn main() {
     });
     application.on_reopen(|cx| {
         if cx.windows().is_empty() {
-            open_window(None, vec![], cx)
+            open_window(None, vec![], cx).detach();
         }
     });
     application.run(move |cx| {
@@ -671,22 +705,23 @@ fn main() {
         commands::install(cx);
         commands::watch_settings(cx);
         presets_ui::watch(cx);
-        let paths = std::env::args_os()
+        let paths: Vec<PathBuf> = std::env::args_os()
             .skip(1)
             .filter(|s| !s.to_string_lossy().starts_with("-psn_"))
             .map(PathBuf::from)
             .collect();
-        if sessions.is_empty() {
-            open_window(None, paths, cx)
-        } else {
-            for saved in sessions {
-                open_window(Some(saved), vec![], cx)
-            }
-            open_paths(paths, cx)
-        }
         cx.spawn(async move |cx| {
+            for saved in sessions {
+                cx.update(|cx| open_window(Some(saved), vec![], cx)).await;
+            }
+            if cx.update(|cx| cx.windows().is_empty()) {
+                cx.update(|cx| open_window(None, paths, cx)).await;
+            } else {
+                cx.update(|cx| open_paths(paths, cx)).await;
+            }
+            // Files from Finder wait here until the windows above exist.
             while let Ok(paths) = rx.recv().await {
-                let _ = cx.update(|cx| open_paths(paths, cx));
+                cx.update(|cx| open_paths(paths, cx)).await;
             }
         })
         .detach();

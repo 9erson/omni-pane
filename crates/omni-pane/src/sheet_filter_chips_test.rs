@@ -168,9 +168,9 @@ fn editing_a_chip_and_filtered_out_edits_keep_a_valid_selection(cx: &mut TestApp
     );
 
     let key = |cx: &mut TestAppContext, key: &str| {
-        window
+        crate::untyped(window)
             .update(cx, |_, window, cx| {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -184,7 +184,7 @@ fn editing_a_chip_and_filtered_out_edits_keep_a_valid_selection(cx: &mut TestApp
                     cx,
                 );
             });
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();

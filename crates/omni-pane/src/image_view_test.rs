@@ -485,7 +485,7 @@ fn frame_verbs_share_one_registry_across_menu_and_keys(cx: &mut TestAppContext) 
     });
     h.window
         .update(cx, |_, window, cx| {
-            window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx));
+            window.focus(&gpui::Focusable::focus_handle(view.read(cx), cx), cx);
         })
         .unwrap();
     cx.run_until_parked();
@@ -1376,7 +1376,7 @@ fn global_undo_routes_to_the_image_session(cx: &mut TestAppContext) {
     h.window
         .update(cx, |_, window, cx| {
             let focus = gpui::Focusable::focus_handle(view.read(cx), cx);
-            window.focus(&focus);
+            window.focus(&focus, cx);
             h.workspace
                 .update(cx, |workspace, cx| workspace.run(Command::Undo, window, cx))
         })

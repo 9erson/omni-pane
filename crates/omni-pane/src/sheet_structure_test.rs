@@ -230,21 +230,21 @@ fn structural_delete_captures_edited_cells_and_undo_restores_them(cx: &mut TestA
     // Type-to-edit then commit.
     window
         .update(cx, |_, window, cx| {
-            workspace.update(cx, |ws, _cx| {
+            workspace.update(cx, |ws, cx| {
                 let id = ws.state.current();
                 let sheet = ws.views[&id].as_sheet().expect("sheet").clone();
-                let focus = sheet.read(_cx).grid_focus_for_test();
-                window.focus(&focus);
+                let focus = sheet.read(cx).grid_focus_for_test();
+                window.focus(&focus, cx);
             });
         })
         .unwrap();
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
             window.dispatch_keystroke(gpui::Keystroke::parse("Z").unwrap(), cx);
         })
         .unwrap();
     cx.run_until_parked();
-    window
+    crate::untyped(window)
         .update(cx, |_, window, cx| {
             window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
         })
@@ -289,9 +289,9 @@ fn structural_delete_captures_edited_cells_and_undo_restores_them(cx: &mut TestA
 
 fn key(cx: &mut TestAppContext, window: &RootHandle, keys: &[&str]) {
     for key in keys {
-        window
+        crate::untyped(window)
             .update(cx, |_, window, cx| {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -305,7 +305,7 @@ fn focus_grid(
 ) {
     window
         .update(cx, |_, window, cx| {
-            window.focus(&sheet.read(cx).grid_focus_for_test());
+            window.focus(&sheet.read(cx).grid_focus_for_test(), cx);
         })
         .unwrap();
     cx.run_until_parked();

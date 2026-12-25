@@ -2,6 +2,7 @@ mod archive;
 
 use crate::file_watch::{FileWatch, Stamp};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use crate::text_input::{DEFAULT_INDENT, SetText as _, fit_tabs};
 use crate::{
     command_registry::{CommandScope, PALETTE_COMMANDS},
     viewer_shell::{ViewerMenuBuilder, fill_popup_menu},
@@ -14,7 +15,7 @@ use gpui_component::menu::ContextMenuExt;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable,
     button::Button,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
 };
 use omni_core::pager::{self, Encoding, Mode, Preview, Request, Search};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -28,7 +29,7 @@ use std::{
 
 pub struct LargeFile {
     watch: FileWatch,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     location: Entity<InputState>,
     query: Entity<InputState>,
     request: Request,
@@ -70,11 +71,7 @@ impl LargeFile {
     ) -> Self {
         let mut result = Self {
             watch: FileWatch::for_path(path),
-            input: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .multi_line(true)
-                    .soft_wrap(false)
-            }),
+            input: cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false)),
             location: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Byte, start+length, #1-3")),
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Literal text")),
@@ -186,7 +183,7 @@ impl LargeFile {
         self.notice = None;
         self.size = 0;
         self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+            .update(cx, |input, cx| input.set_text("", window, cx));
         cx.notify();
         let work = cx.background_executor().spawn(async move {
             let stamp = Stamp::read(&path);
@@ -229,8 +226,10 @@ impl LargeFile {
                             this.request.offset = view.offset;
                         }
                         let text = std::mem::take(&mut view.text);
-                        this.input
-                            .update(cx, |input, cx| input.set_value(text, w, cx));
+                        this.input.update(cx, |input, cx| {
+                            input.set_text(text, w, cx);
+                            fit_tabs(input, DEFAULT_INDENT, cx);
+                        });
                         this.preview = Some(view);
                     }
                     Err(error) => {
@@ -470,9 +469,8 @@ fn button(
     cx: &Context<LargeFile>,
     run: impl Fn(&mut LargeFile, &mut Window, &mut Context<LargeFile>) + 'static,
 ) -> Button {
-    Button::new(label)
+    crate::ui::labeled_button(label, gpui_component::Size::Small)
         .label(label)
-        .small()
         .on_click(cx.listener(move |this, _, w, cx| run(this, w, cx)))
 }
 
@@ -792,7 +790,7 @@ impl Render for LargeFile {
                                         move |this, event: &gpui::ClickEvent, w, cx| {
                                             if sqlite {
                                                 this.query.update(cx, |state, cx| {
-                                                    state.set_value("", w, cx)
+                                                    state.set_text("", w, cx)
                                                 });
                                                 this.load(
                                                     Request {
@@ -840,11 +838,11 @@ impl Render for LargeFile {
             }
             if !matches!(view.mode, Mode::Archive(None)) || has_text {
                 body = body.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .font_family("Menlo")
-                        .child(Input::new(&self.input).h_full().disabled(true)),
+                    div().flex_1().min_h_0().font_family("Menlo").child(
+                        Textarea::new(&self.input)
+                            .h(gpui::relative(1.))
+                            .disabled(true),
+                    ),
                 );
             }
         } else {

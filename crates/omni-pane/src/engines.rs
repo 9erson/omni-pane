@@ -1,6 +1,7 @@
 //! Settings > Local Engines (#619): a read-only view of the optional
 //! command-line engines [`omni_core::tools`] finds on this Mac.
 
+use crate::text_input::SetText as _;
 use gpui::{App, Context, FontWeight, Global, div, prelude::*, px};
 use gpui_component::ActiveTheme;
 use omni_core::tools::{Detection, ToolCapabilities, ToolId, ToolRegistry};
@@ -328,13 +329,13 @@ mod tests {
                         panic!("Settings is not open");
                     };
                     let search = search.clone();
-                    search.update(cx, |field, cx| field.set_value("pandoc", window, cx));
+                    search.update(cx, |field, cx| field.set_text("pandoc", window, cx));
                     cx.notify();
                 })
             })
             .unwrap();
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.update(|window, cx| window.draw(cx).clear());
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         let button = visual.debug_bounds("settings-engines-rescan").unwrap();
         visual.simulate_click(button.center(), Default::default());
         cx.run_until_parked();

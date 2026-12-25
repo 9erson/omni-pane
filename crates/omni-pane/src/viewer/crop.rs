@@ -8,10 +8,7 @@ use super::{ImageView, px_f64};
 use crate::commands::Command;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{AnyElement, Context, Pixels, Point, Window, div, prelude::*, px};
-use gpui_component::{
-    ActiveTheme, Sizable,
-    button::{Button, ButtonVariants as _},
-};
+use gpui_component::{ActiveTheme, button::ButtonVariants as _};
 use omni_core::image_edit::{
     CropAspect, CropHandle, SavePlan, drag_crop_handle, drag_new_crop, hit_test_crop_handle,
     save_plan, translate_crop,
@@ -83,7 +80,7 @@ impl ImageView {
             self.cancel_markup_tool(cx);
             self.close_resize_dialog(window, cx);
             self.drag_last = None;
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
         }
     }
@@ -299,23 +296,20 @@ impl ImageView {
             .text_size(px(13.))
             .child(readout)
             .child(
-                Button::new("image-crop-aspect")
-                    .xsmall()
+                crate::ui::labeled_button("image-crop-aspect", gpui_component::Size::XSmall)
                     .label(aspect_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cycle_crop_aspect(cx);
                     })),
             )
             .child(
-                Button::new("image-crop-apply")
-                    .xsmall()
+                crate::ui::labeled_button("image-crop-apply", gpui_component::Size::XSmall)
                     .primary()
                     .label("Crop")
                     .on_click(cx.listener(|this, _, window, cx| this.apply_crop(window, cx))),
             )
             .child(
-                Button::new("image-crop-cancel")
-                    .xsmall()
+                crate::ui::labeled_button("image-crop-cancel", gpui_component::Size::XSmall)
                     .label("Cancel")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cancel_crop(cx);

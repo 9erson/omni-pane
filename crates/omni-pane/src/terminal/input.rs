@@ -92,7 +92,7 @@ mod tests {
     use super::*;
     #[test]
     fn shell_controls_and_mac_shortcuts_are_distinct() {
-        let key = |s: &str, mode| encode(&Keystroke::parse(s).unwrap(), mode);
+        let key = |s: &str, mode| encode(&crate::commands::parse_keystroke(s).unwrap(), mode);
         assert_eq!(key("ctrl-c", TermMode::NONE).as_deref(), Some("\x03"));
         assert_eq!(key("ctrl-d", TermMode::NONE).as_deref(), Some("\x04"));
         assert_eq!(key("cmd-k", TermMode::NONE), None);

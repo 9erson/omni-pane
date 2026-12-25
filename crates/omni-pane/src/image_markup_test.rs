@@ -440,7 +440,7 @@ fn double_clicking_a_callout_leaves_its_editor_focused(cx: &mut TestAppContext) 
         .unwrap();
     h.run(cx, ImageViewCommand::MarkupSelect);
     let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
-    visual.update(|window, cx| window.draw(cx).clear());
+    visual.update(|window, cx| window.draw(cx).clear(cx));
     let position = view.read_with(&visual, |view, _| view.markup_test_screen_point((0.5, 0.5)));
     for click_count in [1, 2] {
         visual.simulate_event(gpui::MouseDownEvent {

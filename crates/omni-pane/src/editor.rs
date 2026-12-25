@@ -3,8 +3,11 @@ mod watch;
 use super::{TabView, Workspace, home};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::tab_view::ErrorTab;
+use crate::text_input::{
+    DEFAULT_INDENT, PendingScroll, SetText as _, editor_state, fit_tabs, restore_position,
+};
 use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window, point, px};
-use gpui_component::input::{InputEvent, InputState, TabSize};
+use gpui_component::input::{EditorState, InputEvent};
 use omni_core::buffers::Buffer;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{EditorView, Id, Resource, Tab};
@@ -16,7 +19,7 @@ pub(super) fn language_for_path(path: Option<&Path>) -> std::borrow::Cow<'static
     omni_core::languages::current_language(path)
 }
 
-impl TabCapabilities for gpui::Entity<InputState> {
+impl TabCapabilities for gpui::Entity<EditorState> {
     fn edits(&self) -> Option<&dyn TabEdits> {
         None
     }
@@ -76,7 +79,8 @@ impl TabCapabilities for gpui::Entity<InputState> {
 
     fn element(&self) -> gpui::AnyElement {
         use gpui::IntoElement as _;
-        gpui::Styled::h_full(gpui_component::input::Input::new(self))
+        gpui_component::input::Editor::new(self)
+            .h(gpui::relative(1.))
             .appearance(false)
             .bordered(false)
             .into_any_element()
@@ -159,26 +163,20 @@ impl Workspace {
         let settings = self.settings.clone();
         let python =
             omni_core::languages::language_by_id(&language).is_some_and(|l| l.enter_intercepted);
+        // Python indent levels are four spaces. A language change keeps the
+        // indent this view was built with.
+        let indent = if python { 4 } else { DEFAULT_INDENT };
+        self.editor_indents.insert(tab, indent);
         let input = cx.new(|cx| {
-            // code_editor selects the component's code mode; the language
-            // application itself (highlighter + provider) goes through
-            // apply_language below.
-            let mut input = InputState::new(w, cx)
-                .code_editor(language.clone())
+            // The language application itself (highlighter + provider) goes
+            // through apply_language below.
+            let mut input = editor_state(language.clone(), w, cx)
                 // #502: the app find bar replaces the component's panel.
                 .searchable(false)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.wrap);
-            if python {
-                // Python indent levels are four spaces; the component defaults to two.
-                // Tab size is construction-time: the component exposes it only as a
-                // builder option (documented constraint).
-                input = input.tab_size(TabSize {
-                    tab_size: 4,
-                    hard_tabs: false,
-                });
-            }
-            input.set_value(text, w, cx);
+            input.set_text(text, w, cx);
+            fit_tabs(&mut input, indent, cx);
             input
         });
         // The one apply function makes the fresh view consistent with the
@@ -188,23 +186,13 @@ impl Workspace {
             input.update(cx, |input, cx| {
                 restore_view(input, view.clamped(&input.value()), cx);
             });
+            self.editor_positions.insert(
+                tab,
+                EditorPosition::Restoring(PendingScroll::new(view.scroll_x, view.scroll_y)),
+            );
         }
         // Cursor and selection changes do not emit InputEvent::Change.
-        cx.observe(&input, move |this, input, cx| {
-            // #504: a moved caret or scroll joins the debounced session save.
-            let position = view_of(input.read(cx));
-            let stale = this
-                .state
-                .doc(doc)
-                .is_some_and(|d| d.path.is_some() && d.view.unwrap_or_default() != position);
-            if stale {
-                this.state.set_doc_view(doc, position);
-                this.changed(cx);
-            } else {
-                cx.notify();
-            }
-        })
-        .detach();
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.
@@ -221,6 +209,7 @@ impl Workspace {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
+            source.update(cx, |input, cx| fit_tabs(input, indent, cx));
             let text = source.read(cx).value().to_string();
             if !this.buffers.apply_edit(doc, text.clone()) {
                 return;
@@ -519,14 +508,69 @@ impl Workspace {
             if !edit.insert.is_empty() {
                 input.replace_text_in_range(Some(selected.range), &edit.insert, w, cx);
             }
-            input.restore_selection(edit.select, cx);
+            input.set_selected_range(edit.select, cx);
             true
         })
     }
 }
 
+/// What the session knows about one editor tab's cursor and scroll.
+#[derive(Debug)]
+pub(super) enum EditorPosition {
+    /// The saved position is still being applied, so it stands.
+    Restoring(PendingScroll),
+    /// The position last drawn.
+    Drawn(EditorView),
+}
+
+impl Workspace {
+    /// #504: note where a just-drawn editor is, so a moved caret or scroll
+    /// joins the debounced session save. The component settles its scroll
+    /// while drawing and tells no one, so this is asked after each draw.
+    pub(super) fn editor_drawn(&mut self, tab: Id, cx: &mut Context<Self>) {
+        let Some((input, doc)) = self.editor_tab(tab) else {
+            return;
+        };
+        if let Some(EditorPosition::Restoring(scroll)) = self.editor_positions.get_mut(&tab)
+            && scroll.settle(&input, cx)
+        {
+            return;
+        }
+        let position = view_of(input.read(cx));
+        self.editor_positions
+            .insert(tab, EditorPosition::Drawn(position));
+        if self
+            .state
+            .doc(doc)
+            .is_some_and(|d| d.path.is_some() && d.view.unwrap_or_default() != position)
+        {
+            self.state.set_doc_view(doc, position);
+            self.changed(cx);
+        }
+    }
+
+    /// Columns the Tab key indents by in an editor tab.
+    pub(super) fn editor_indent(&self, tab: Id) -> usize {
+        self.editor_indents
+            .get(&tab)
+            .copied()
+            .unwrap_or(DEFAULT_INDENT)
+    }
+
+    /// Whether [`Self::editor_drawn`] has anything to do. Two tabs may show
+    /// one document at different places, so each is compared with itself.
+    pub(super) fn editor_moved(&self, tab: Id, cx: &App) -> bool {
+        match self.editor_positions.get(&tab) {
+            Some(EditorPosition::Drawn(last)) => self
+                .editor_tab(tab)
+                .is_some_and(|(input, _)| view_of(input.read(cx)) != *last),
+            _ => true,
+        }
+    }
+}
+
 /// The position an editor view would be restored to.
-pub(super) fn view_of(input: &InputState) -> EditorView {
+pub(super) fn view_of(input: &EditorState) -> EditorView {
     let scroll = input.scroll_offset();
     EditorView {
         cursor: input.cursor() as u64,
@@ -535,9 +579,17 @@ pub(super) fn view_of(input: &InputState) -> EditorView {
     }
 }
 
-pub(super) fn restore_view(input: &mut InputState, view: EditorView, cx: &mut Context<InputState>) {
-    input.restore_cursor(view.cursor as usize, cx);
-    input.restore_scroll_offset(point(px(view.scroll_x), px(view.scroll_y)), cx);
+pub(super) fn restore_view(
+    input: &mut EditorState,
+    view: EditorView,
+    cx: &mut Context<EditorState>,
+) {
+    restore_position(
+        input,
+        view.cursor as usize,
+        point(px(view.scroll_x), px(view.scroll_y)),
+        cx,
+    );
 }
 
 /// Python-aware Enter: the component already inserted `\n` plus the previous
@@ -552,11 +604,11 @@ pub(super) fn restore_view(input: &mut InputState, view: EditorView, cx: &mut Co
 /// adjustment consumes it there. The panic class of bug (inline re-entry
 /// during the component's update) is unrepresentable by construction.
 pub(super) struct EnterToken {
-    view: Entity<InputState>,
+    view: Entity<EditorState>,
 }
 
 impl EnterToken {
-    fn from_enter(view: &Entity<InputState>) -> Self {
+    fn from_enter(view: &Entity<EditorState>) -> Self {
         Self { view: view.clone() }
     }
 
@@ -599,16 +651,14 @@ fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Work
 /// Make one editor view consistent with `language`: set the highlighter id
 /// and attach or detach the completion provider. Editor construction and
 /// Save As both call this — no other site sets the highlighter or the
-/// provider directly. Tab size is never touched here: the component
-/// (gpui-component 0.5.1) exposes `tab_size` only as a builder option
-/// (documented constraint, not an omission), so a tab size change lands
-/// when the view is next constructed.
-pub(super) fn apply_language(view: &Entity<InputState>, language: &str, cx: &mut App) {
+/// provider directly. The indent is never touched here: a view keeps the one
+/// it was built with, so a change lands when it is next constructed.
+pub(super) fn apply_language(view: &Entity<EditorState>, language: &str, cx: &mut App) {
     let completions_enabled =
         omni_core::languages::language_by_id(language).is_some_and(|l| l.completions);
     view.update(cx, |input, cx| {
         input.set_highlighter(language.to_owned(), cx);
-        input.lsp.completion_provider = if completions_enabled {
+        input.lsp_mut().completion_provider = if completions_enabled {
             Some(crate::completions::provider())
         } else {
             None
@@ -617,7 +667,7 @@ pub(super) fn apply_language(view: &Entity<InputState>, language: &str, cx: &mut
 }
 
 fn set_editor_values(
-    views: Vec<Entity<InputState>>,
+    views: Vec<Entity<EditorState>>,
     text: &str,
     w: &mut Window,
     cx: &mut Context<Workspace>,
@@ -626,13 +676,13 @@ fn set_editor_values(
     for view in views {
         view.update(cx, |input, cx| {
             let position = input.cursor_position();
-            input.set_value(text.to_owned(), w, cx);
+            input.set_text(text.to_owned(), w, cx);
             if focused.is_some() {
                 input.set_cursor_position(position, w, cx);
             }
         });
     }
     if let Some(handle) = focused {
-        w.focus(&handle);
+        w.focus(&handle, cx);
     }
 }

@@ -4,6 +4,7 @@
 //! through a managed job that either swaps each file for a checked private copy
 //! (`Save`) or publishes a new sibling (`Save Copy`).
 
+use crate::text_input::SetText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,8 @@ use gpui::{
     ParentElement, Styled, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable,
+    button::ButtonVariants,
     input::{Input, InputState},
 };
 use omni_core::jobs::{
@@ -355,7 +356,7 @@ impl Workspace {
         };
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         self.set_overlay(Overlay::Metadata(MetadataSheet {
             id,
             files: Vec::new(),
@@ -411,7 +412,7 @@ impl Workspace {
                         };
                         cx.new(|cx| {
                             let mut input = InputState::new(window, cx).placeholder(hint);
-                            input.set_value(value, window, cx);
+                            input.set_text(value, window, cx);
                             input
                         })
                     })
@@ -591,18 +592,20 @@ pub(crate) fn render_overlay_metadata(
                 .child(div().flex_1().child(Input::new(input)))
                 .when(row.value == Shared::Mixed, |el| {
                     el.child(
-                        Button::new(("metadata-clear", index))
-                            .xsmall()
-                            .label("Clear all")
-                            .when(cleared, |button| button.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(sheet) = this.metadata_sheet() {
-                                    if !sheet.cleared.remove(&field) {
-                                        sheet.cleared.insert(field);
-                                    }
-                                    cx.notify();
+                        crate::ui::labeled_button(
+                            ("metadata-clear", index),
+                            gpui_component::Size::XSmall,
+                        )
+                        .label("Clear all")
+                        .when(cleared, |button| button.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(sheet) = this.metadata_sheet() {
+                                if !sheet.cleared.remove(&field) {
+                                    sheet.cleared.insert(field);
                                 }
-                            })),
+                                cx.notify();
+                            }
+                        })),
                     )
                 })
                 .into_any_element()
@@ -619,8 +622,7 @@ pub(crate) fn render_overlay_metadata(
         .enumerate()
         .map(|(index, scope)| {
             let chosen = sheet.strip == Some(scope);
-            Button::new(("metadata-strip", index))
-                .xsmall()
+            crate::ui::labeled_button(("metadata-strip", index), gpui_component::Size::XSmall)
                 .label(strip_label(scope))
                 .when(chosen, |button| button.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -697,21 +699,18 @@ pub(crate) fn render_overlay_metadata(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("metadata-cancel")
-                        .small()
+                    crate::ui::labeled_button("metadata-cancel", gpui_component::Size::Small)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, w, cx| this.close_metadata_sheet(w, cx))),
                 )
                 .child(
-                    Button::new("metadata-copy")
-                        .small()
+                    crate::ui::labeled_button("metadata-copy", gpui_component::Size::Small)
                         .label("Save Copy")
                         .disabled(blocked)
                         .on_click(cx.listener(|this, _, w, cx| this.save_metadata(true, w, cx))),
                 )
                 .child(
-                    Button::new("metadata-save")
-                        .small()
+                    crate::ui::labeled_button("metadata-save", gpui_component::Size::Small)
                         .primary()
                         .label("Save")
                         .disabled(blocked)

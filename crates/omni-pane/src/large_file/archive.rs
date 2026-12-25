@@ -1,4 +1,5 @@
 use super::LargeFile;
+use crate::text_input::SetText as _;
 use crate::{Workspace, files::OperationGuard, jobs::JobManager, tab_view::TabView};
 use futures::{
     StreamExt,
@@ -76,8 +77,7 @@ impl LargeFile {
             cx.notify();
         } else {
             self.selection.select_single(&path, &selectable);
-            self.query
-                .update(cx, |state, cx| state.set_value("", w, cx));
+            self.query.update(cx, |state, cx| state.set_text("", w, cx));
             self.load(
                 Request {
                     mode: Mode::Archive(Some(key.into())),

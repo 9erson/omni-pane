@@ -1,5 +1,6 @@
 use super::{Command, name};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
+use crate::text_input::{DEFAULT_INDENT, SetText as _, editor_state, fit_tabs};
 use crate::viewer_commands::ImageViewCommand;
 use omni_core::cad::Drawing;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -12,15 +13,14 @@ use exif::{In, Reader as ExifReader, Tag};
 use futures::FutureExt;
 use gpui::{
     AnyImageCache, App, AppContext as _, Asset, AssetLogger, Bounds, Context, Entity, FocusHandle,
-    Focusable, ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Task, Timer, Window,
-    canvas, div, hash, image_cache, img, prelude::*, px,
+    Focusable, ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheProvider, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Subscription, Task, Window, canvas, div, hash,
+    image_cache, img, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Sizable,
-    button::Button,
-    input::{Input, InputEvent, InputState},
+    ActiveTheme,
+    input::{EditorState, InputEvent},
     menu::{ContextMenuExt, PopupMenu},
 };
 #[cfg(test)]
@@ -118,10 +118,29 @@ const MAX_TAB_CACHE_ENTRIES: usize = 1;
 const PAN_STEP_PX: f64 = 40.0;
 const MAX_SVG_SPLIT_BYTES: u64 = 2 * 1024 * 1024;
 
+type LoadedImage = Result<Arc<RenderImage>, ImageCacheError>;
+
+enum CachedImage {
+    Loading(futures::future::Shared<Task<LoadedImage>>),
+    Loaded(LoadedImage),
+}
+
+impl CachedImage {
+    fn get(&mut self) -> Option<LoadedImage> {
+        if let Self::Loading(task) = self {
+            *self = Self::Loaded(task.now_or_never()?);
+        }
+        match self {
+            Self::Loading(_) => None,
+            Self::Loaded(result) => Some(result.clone()),
+        }
+    }
+}
+
 /// Per-tab bounded GPUI `ImageCache` so decoded textures are capped per tab and
 /// evicted from all windows as soon as the tab closes or reloads.
 pub struct BoundedTabImageCache {
-    entries: HashMap<u64, ImageCacheItem>,
+    entries: HashMap<u64, CachedImage>,
     order: VecDeque<u64>,
     orientation: u8,
 }
@@ -205,8 +224,7 @@ impl ImageCache for BoundedTabImageCache {
             cx.background_executor().spawn(fut).shared()
         };
 
-        self.entries
-            .insert(key, ImageCacheItem::Loading(task.clone()));
+        self.entries.insert(key, CachedImage::Loading(task.clone()));
         self.order.push_back(key);
 
         let view = window.current_view();
@@ -623,7 +641,7 @@ pub(crate) fn wheel_zoom_requested(platform: bool, control: bool, alt: bool) -> 
     platform || control || alt
 }
 
-pub(crate) fn scroll_zoom_factor(event: &ScrollWheelEvent) -> Option<f64> {
+pub(crate) fn scroll_zoom_factor(event: &ScrollEvent) -> Option<f64> {
     if !wheel_zoom_requested(
         event.modifiers.platform,
         event.modifiers.control,
@@ -668,10 +686,7 @@ pub(crate) fn apply_doc_pinch_zoom(zoom: &mut omni_core::ZoomState, factor: f64)
     true
 }
 
-pub(crate) fn apply_doc_scroll_zoom(
-    zoom: &mut omni_core::ZoomState,
-    event: &ScrollWheelEvent,
-) -> bool {
+pub(crate) fn apply_doc_scroll_zoom(zoom: &mut omni_core::ZoomState, event: &ScrollEvent) -> bool {
     let Some(factor) = scroll_zoom_factor(event) else {
         return false;
     };
@@ -1355,7 +1370,7 @@ pub struct ImageView {
     downscale_target: (u32, u32),
     resize_debounce: Option<Task<()>>,
     svg_split: bool,
-    svg_editor: Option<Entity<InputState>>,
+    svg_editor: Option<Entity<EditorState>>,
     svg_editor_sub: Option<Subscription>,
     svg_preview_image: Option<Arc<RenderImage>>,
     svg_preview_stale: bool,
@@ -1669,9 +1684,14 @@ impl ImageView {
                 let frame = view
                     .update(cx, |this, _| this.advance_animation(&frames, window))
                     .unwrap_or(0);
-                if let Err(error) =
-                    window.paint_image(bounds, Default::default(), frames.clone(), frame, false)
-                {
+                if let Err(error) = window.paint_image(
+                    bounds,
+                    bounds,
+                    Default::default(),
+                    frames.clone(),
+                    frame,
+                    false,
+                ) {
                     omni_core::observability::error(
                         "omni_pane::viewer",
                         "animation_paint_failed",
@@ -1906,7 +1926,7 @@ impl ImageView {
         }
         if self.svg_split {
             self.svg_split = false;
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
         }
         self.zoom = ZoomState::default();
         self.edits = ImageEdits::default();
@@ -1928,7 +1948,7 @@ impl ImageView {
     ) {
         let editor = self.svg_editor.clone().expect("split open");
         let draft = draft.to_owned();
-        editor.update(cx, |state, cx| state.set_value(draft, window, cx));
+        editor.update(cx, |state, cx| state.set_text(draft, window, cx));
     }
 
     /// SVG and DXF tabs draw from `svg_text` at any zoom.
@@ -3127,8 +3147,9 @@ impl ImageView {
                       label: &'static str,
                       command: crate::viewer_commands::ImageViewCommand,
                       cx: &mut Context<Self>| {
-            Button::new(id).xsmall().label(label).on_click(cx.listener(
-                move |this, _, window, cx| {
+            crate::ui::labeled_button(id, gpui_component::Size::XSmall)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
                     // The dispatch reaches back into this view, so it runs
                     // after this update returns — the palette's exact path.
                     if let Some(run) = this.shell.workspace_run.clone() {
@@ -3136,8 +3157,7 @@ impl ImageView {
                             Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command));
                         window.defer(cx, move |window, cx| run(command, window, cx));
                     }
-                },
-            ))
+                }))
         };
         let toolbar = div()
             .id("image-edit-toolbar")
@@ -3462,7 +3482,7 @@ impl ImageView {
             self.svg_render_task = None;
             self.svg_footer_notice = None;
             self.svg_status = None;
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
             cx.notify();
             return;
         }
@@ -3508,15 +3528,16 @@ impl ImageView {
         if self.svg_editor.is_none() {
             let text_for_editor = initial.clone();
             let editor = cx.new(|cx| {
-                let mut state = InputState::new(window, cx)
-                    .code_editor("xml")
+                let mut state = editor_state("xml", window, cx)
                     .line_number(true)
                     .soft_wrap(false);
-                state.set_value(text_for_editor, window, cx);
+                state.set_text(text_for_editor, window, cx);
+                fit_tabs(&mut state, DEFAULT_INDENT, cx);
                 state
             });
             let sub = cx.subscribe_in(&editor, window, |this, input, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    input.update(cx, |state, cx| fit_tabs(state, DEFAULT_INDENT, cx));
                     let draft = input.read(cx).value().to_string();
                     this.schedule_svg_live_preview(draft, window, cx);
                 }
@@ -3555,7 +3576,7 @@ impl ImageView {
             .unwrap_or_default();
         if let Some(editor) = &self.svg_editor {
             let text = initial.clone();
-            editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            editor.update(cx, |state, cx| state.set_text(text, window, cx));
         }
         self.svg_status = Some("Reset to disk source".into());
         self.schedule_svg_live_preview(initial, window, cx);
@@ -3663,7 +3684,7 @@ impl ImageView {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         if self.resize_focused(window, cx) {
-            window.focus(&self.shell.focus);
+            window.focus(&self.shell.focus, cx);
         }
         self.resize_dialog = None;
         self.close_export_dialog(window, cx);
@@ -3874,7 +3895,9 @@ impl ImageView {
             .get(self.selected_rep)
             .map(|rep| rep.slot);
         self.resize_debounce = Some(cx.spawn_in(window, async move |weak, cx| {
-            Timer::after(Duration::from_millis(400)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
             let work = cx.background_executor().spawn(async move {
                 if let Some(slot) = slot {
                     decode_representation(&path, slot, Some(target.0.max(target.1).max(2048)))
@@ -4002,7 +4025,7 @@ impl ImageView {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.error.is_some() || self.dimensions.is_none() {
             return;
         }
@@ -4636,7 +4659,7 @@ impl Render for ImageView {
                 crate::slideshow::viewer_settings(cx),
                 cx,
             ))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -4697,23 +4720,27 @@ impl Render for ImageView {
                         .items_center()
                         .gap_1()
                         .child(
-                            Button::new("svg-save-copy")
-                                .xsmall()
-                                .label("Save Copy")
-                                .on_click(cx.listener(|this, _, w, cx| this.save_svg_copy(w, cx))),
+                            crate::ui::labeled_button(
+                                "svg-save-copy",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Save Copy")
+                            .on_click(cx.listener(|this, _, w, cx| this.save_svg_copy(w, cx))),
                         )
                         .child(
-                            Button::new("svg-reset").xsmall().label("Reset").on_click(
-                                cx.listener(|this, _, w, cx| this.reset_svg_source(w, cx)),
-                            ),
-                        )
-                        .child(
-                            Button::new("svg-close-split")
-                                .xsmall()
-                                .label("Close")
+                            crate::ui::labeled_button("svg-reset", gpui_component::Size::XSmall)
+                                .label("Reset")
                                 .on_click(
-                                    cx.listener(|this, _, w, cx| this.toggle_svg_split(w, cx)),
+                                    cx.listener(|this, _, w, cx| this.reset_svg_source(w, cx)),
                                 ),
+                        )
+                        .child(
+                            crate::ui::labeled_button(
+                                "svg-close-split",
+                                gpui_component::Size::XSmall,
+                            )
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_svg_split(w, cx))),
                         ),
                 );
             let mut right_col = div()
@@ -4750,14 +4777,16 @@ impl Render for ImageView {
                         .flex_col()
                         .overflow_hidden()
                         .child(header)
-                        .child(
-                            div().flex_1().min_h_0().child(
-                                Input::new(editor)
-                                    .h_full()
-                                    .appearance(false)
-                                    .bordered(false),
+                        .child(div().flex_1().min_h_0().child(crate::text_input::frame(
+                            editor,
+                            crate::text_input::DEFAULT_INDENT,
+                            crate::text_input::editor(
+                                editor,
+                                true,
+                                crate::text_input::SOURCE_TEXT_SIZE,
+                                cx,
                             ),
-                        ),
+                        ))),
                 )
                 .child(right_col)
                 .into_any_element()
@@ -5034,9 +5063,9 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    fn wheel_event(control: bool, alt: bool, platform: bool, dy: f64) -> ScrollWheelEvent {
+    fn wheel_event(control: bool, alt: bool, platform: bool, dy: f64) -> ScrollEvent {
         use gpui::{Modifiers, TouchPhase, point};
-        ScrollWheelEvent {
+        ScrollEvent {
             position: point(px(0.0), px(0.0)),
             delta: ScrollDelta::Lines(point(0.0, dy as f32)),
             modifiers: Modifiers {
@@ -5046,6 +5075,7 @@ mod tests {
                 ..Modifiers::default()
             },
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         }
     }
 

@@ -206,7 +206,14 @@ impl Terminal {
                     &[run],
                     force_width,
                 );
-                let _ = line.paint(span.origin, cell.height, window, cx);
+                let _ = line.paint(
+                    span.origin,
+                    cell.height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
             if let Some((mut rect, shape)) = cursor {
                 let quad = match shape {

@@ -13,11 +13,32 @@ use gpui::{
     MouseButton, Pixels, Point, SharedString, Size, Window, WindowControlArea, canvas, div,
     ease_out_quint, px, relative, svg,
 };
-use gpui_component::{ActiveTheme, Icon, IconName, button::Button, tooltip::Tooltip};
+use gpui_component::{
+    ActiveTheme, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    tooltip::Tooltip,
+};
 use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
 use omni_core::{Id, Layout, Pane, Resource};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+/// The app's plain button: a filled, borderless one. The component library's
+/// default is an outlined button.
+pub(crate) fn button(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id).secondary()
+}
+
+/// [`button`] at `size` with the side padding the app gives a text label.
+pub(crate) fn labeled_button(id: impl Into<gpui::ElementId>, size: gpui_component::Size) -> Button {
+    use gpui_component::Size;
+    match size {
+        Size::XSmall => button(id).with_size(size).px(px(5.)),
+        Size::Small => button(id).with_size(size).px(px(13.)),
+        // Medium's height, with the larger text only Large has now.
+        _ => button(id).with_size(Size::Large).px(px(17.)),
+    }
+}
 
 /// The GPUI window's underlying NSView, used to reach the host `NSWindow`
 /// for native AppKit popup presentation.
@@ -465,14 +486,36 @@ impl Workspace {
                         })
                         .children(self.find_bar(pane.active, cx))
                         .child(
-                            div().flex_1().min_h_0().child(
-                                gpui_component::input::Input::new(input)
-                                    .h_full()
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .text_size(px(size))
-                                    .line_height(px((size * 1.5).round())),
-                            ),
+                            div().flex_1().min_h_0().child(crate::text_input::frame(
+                                input,
+                                self.editor_indent(pane.active),
+                                crate::text_input::editor(
+                                    input,
+                                    self.settings.line_numbers,
+                                    px(size),
+                                    cx,
+                                )
+                                .line_height(px((size * 1.5).round())),
+                            )),
+                        )
+                        // After the editor, so its scroll has settled.
+                        .child(
+                            gpui::canvas(
+                                {
+                                    let (tab, workspace) = (pane.active, cx.entity());
+                                    move |_, _, cx: &mut App| {
+                                        if workspace.read(cx).editor_moved(tab, cx) {
+                                            cx.defer(move |cx| {
+                                                workspace.update(cx, |this, cx| {
+                                                    this.editor_drawn(tab, cx)
+                                                });
+                                            });
+                                        }
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute(),
                         )
                         .into_any_element()
                 } else {
@@ -646,13 +689,16 @@ impl Workspace {
                     .overflow_hidden()
                     .child(self.strip_with_viewport_probe(pane.id, probe_scroll, strip, cx))
                     .child(
-                        Button::new(("new-tab", pane.id))
-                            .label("+")
-                            .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.activate(active_tab, w, cx);
-                                this.run(Command::NewTab, w, cx);
-                            })),
+                        crate::ui::labeled_button(
+                            ("new-tab", pane.id),
+                            gpui_component::Size::Medium,
+                        )
+                        .label("+")
+                        .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.activate(active_tab, w, cx);
+                            this.run(Command::NewTab, w, cx);
+                        })),
                     )
                     .child(
                         div()
@@ -674,10 +720,13 @@ impl Workspace {
                                 .inset_0(),
                             )
                             .child(
-                                Button::new(("new-tab-menu", pane.id))
-                                    .label("▾")
-                                    .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
-                                    .on_click(show_new_tab_menu),
+                                crate::ui::labeled_button(
+                                    ("new-tab-menu", pane.id),
+                                    gpui_component::Size::Medium,
+                                )
+                                .label("▾")
+                                .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
+                                .on_click(show_new_tab_menu),
                             ),
                     )
                     .child(
@@ -700,10 +749,13 @@ impl Workspace {
                                 .inset_0(),
                             )
                             .child(
-                                Button::new(("more", pane.id))
-                                    .label("⋯")
-                                    .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
-                                    .on_click(show_overflow),
+                                crate::ui::labeled_button(
+                                    ("more", pane.id),
+                                    gpui_component::Size::Medium,
+                                )
+                                .label("⋯")
+                                .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
+                                .on_click(show_overflow),
                             ),
                     ),
             );
@@ -1823,7 +1875,7 @@ impl Render for Workspace {
                                     let mut el = div()
                                         .id(id)
                                         .flex_1()
-                                        .px_1p5()
+                                        .px_0p5()
                                         .py_1()
                                         .rounded_sm()
                                         .border_1()
@@ -2799,7 +2851,7 @@ impl Workspace {
         } else {
             "Toggle Inspector"
         };
-        Button::new(id)
+        crate::ui::button(id)
             .compact()
             .icon(Icon::new(icon).size(px(14.)))
             .tooltip(commands::tooltip_text(action, command, w))
@@ -2872,7 +2924,7 @@ fn inspector_tooltip_follows_the_rendered_value_column(cx: &mut gpui::TestAppCon
     }
     let (columns, window) = cx.add_window_view(|_, _| Columns(Vec::new()));
     window.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
         let layouts = &columns.read(cx).0;
         let style = crate::inspector::metadata_row_style("Kind", VALUE);
         assert_eq!(style.value_tooltip(VALUE, &layouts[0].text()), None);

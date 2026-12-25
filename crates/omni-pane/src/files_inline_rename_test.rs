@@ -131,9 +131,9 @@ fn scroll_offset(files: &Entity<files::Files>, cx: &mut TestAppContext) -> f32 {
 
 fn type_keys(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext, keys: &[&str]) {
     for key in keys {
-        window
+        crate::untyped(window)
             .update(cx, |_, window, cx| {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -186,7 +186,7 @@ fn draw_window(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext) {
     // would hold the Root entity open and re-enter it from focus listeners.
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
     vtc.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
 }
 

@@ -2,6 +2,7 @@
 //! configures a step; this list orders them. Every change re-runs the core
 //! pre-flight, and Run submits one managed pipeline job.
 
+use crate::text_input::SetText as _;
 use std::path::PathBuf;
 
 use gpui::{AnyElement, App, Context, Entity, Focusable as _, Window, div, prelude::*, px};
@@ -48,7 +49,7 @@ impl ChainState {
     ) -> Self {
         let resize = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Max px");
-            input.set_value("1600", window, cx);
+            input.set_text("1600", window, cx);
             input
         });
         let watermark = cx.new(|cx| InputState::new(window, cx).placeholder("Watermark text"));
@@ -59,7 +60,7 @@ impl ChainState {
         });
         let numbers = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("{n} or DOC-{n:06}");
-            input.set_value("Page {n} of {total}", window, cx);
+            input.set_text("Page {n} of {total}", window, cx);
             input
         });
         let split = cx.new(|cx| InputState::new(window, cx).placeholder("Per page, N or 1-3"));
@@ -557,8 +558,7 @@ pub(super) fn add_button(
     tab: isize,
     cx: &mut Context<Workspace>,
 ) -> Button {
-    Button::new(id)
-        .xsmall()
+    crate::ui::labeled_button(id, gpui_component::Size::XSmall)
         .tab_index(tab)
         .label(label)
         .on_click(cx.listener(move |this, _, _, cx| this.chain_add(new, cx)))

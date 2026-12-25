@@ -1,5 +1,5 @@
 use super::{Id, Resource, Workspace, set_editor_values};
-use gpui::{Context, PromptLevel, Timer, Window};
+use gpui::{Context, PromptLevel, Window};
 use omni_core::buffers::{ReloadContext, ReloadDecision};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -42,7 +42,7 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let mut observed: Option<(PathBuf, crate::file_watch::Stamp)> = None;
             loop {
-                Timer::after(Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let Ok(path) = weak.update(cx, |this, _| {
                     this.buffers.get(doc)?;
                     Some(this.state.doc(doc)?.path.clone())

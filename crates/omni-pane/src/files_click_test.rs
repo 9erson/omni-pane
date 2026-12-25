@@ -471,6 +471,7 @@ fn sidebar_tree_return_on_selected_folder_toggles_expansion_only(cx: &mut TestAp
     vtc.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert!(
@@ -485,6 +486,7 @@ fn sidebar_tree_return_on_selected_folder_toggles_expansion_only(cx: &mut TestAp
     vtc.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert!(
@@ -569,6 +571,7 @@ fn directory_tab_back_after_drill_in_returns_to_prior_folder(cx: &mut TestAppCon
     vtc.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("cmd-[").unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert_eq!(
@@ -590,6 +593,7 @@ fn return_on_selected_folder_navigates_identically_to_double_click(cx: &mut Test
     vtc.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
         is_held: false,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert_eq!(directory(&files, cx), Some(sub.clone()));

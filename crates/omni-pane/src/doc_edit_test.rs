@@ -140,9 +140,9 @@ impl Fixture {
     }
 
     fn key(&self, cx: &mut TestAppContext, key: &str) {
-        self.window
+        crate::untyped(self.window)
             .update(cx, |_, window, cx| {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -427,7 +427,7 @@ fn format_shortcuts_only_fire_in_the_document_editor(cx: &mut TestAppContext) {
         )]);
     }
     for key in ["cmd-b", "cmd-i", "cmd-u", "cmd-f"] {
-        let stroke = [gpui::Keystroke::parse(key).unwrap()];
+        let stroke = [crate::commands::parse_keystroke(key).unwrap()];
         let hit = |names: &[&str]| {
             !keymap
                 .bindings_for_input(&stroke, &contexts(names))

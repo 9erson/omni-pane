@@ -6,7 +6,7 @@
 //! The presenter holds no persisted state; appearance follows the system
 //! (System/Light/Dark) automatically.
 
-use gpui::{Context, Timer, Window};
+use gpui::{Context, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -241,7 +241,9 @@ pub fn present_deferred<T, E, F>(
         // presenting update's borrow is already released, and any pending
         // highlight frame paints before the tracking loop blocks the main
         // thread (the established #274/#337 hygiene).
-        Timer::after(std::time::Duration::from_millis(1)).await;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(1))
+            .await;
         let selected = show_native_menu_at(&descriptor, origin, &window_ns);
         let command = selected.and_then(|selection| match selection {
             MenuSelection::Item(ix) => descriptor.items().nth(ix).map(|item| item.command.clone()),

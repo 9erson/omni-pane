@@ -128,8 +128,7 @@ pub(super) fn render(chain: &ChainState, cx: &mut Context<Workspace>) -> AnyElem
                 .flex()
                 .items_center()
                 .child(
-                    Button::new(("chain-load", index))
-                        .xsmall()
+                    crate::ui::labeled_button(("chain-load", index), gpui_component::Size::XSmall)
                         .when(current, |b| b.primary())
                         .label(recipe.name.clone())
                         .on_click(cx.listener(move |this, _, _, cx| this.chain_load(&load, cx))),

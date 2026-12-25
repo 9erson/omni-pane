@@ -1,3 +1,4 @@
+use crate::text_input::SetText as _;
 use crate::{Database, Preferences, Workspace, commands::Command};
 use gpui::{AppContext, TestAppContext};
 use gpui_component::Root;
@@ -291,7 +292,7 @@ fn collision_sheet_run_keeps_the_session_password(cx: &mut TestAppContext) {
                 };
                 sheet
                     .input
-                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                    .update(cx, |input, cx| input.set_text("secret", w, cx));
                 ws.password_verify_clicked(w, cx);
             })
         })
@@ -433,7 +434,7 @@ fn extraction_runs_on_job_manager_with_no_password_leak(cx: &mut TestAppContext)
                 };
                 sheet
                     .input
-                    .update(cx, |input, cx| input.set_value("secret", w, cx));
+                    .update(cx, |input, cx| input.set_text("secret", w, cx));
                 ws.password_verify_clicked(w, cx);
             });
         })
