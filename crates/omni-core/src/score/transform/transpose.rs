@@ -102,20 +102,30 @@ impl Name {
     }
 
     fn accidental(self) -> Option<&'static str> {
-        let quarters = ((f64::from(self.alter) + self.micro) * 2.).round() as i32;
-        Some(match quarters {
-            -4 => "flat-flat",
-            -3 => "three-quarters-flat",
-            -2 => "flat",
-            -1 => "quarter-flat",
-            0 => "natural",
-            1 => "quarter-sharp",
-            2 => "sharp",
-            3 => "three-quarters-sharp",
-            4 => "double-sharp",
-            _ => return None,
-        })
+        accidental(f64::from(self.alter) + self.micro)
     }
+}
+
+/// The printed sign for an alteration in semitones.
+pub(super) fn accidental(alter: f64) -> Option<&'static str> {
+    Some(match (alter * 2.).round() as i32 {
+        -4 => "flat-flat",
+        -3 => "three-quarters-flat",
+        -2 => "flat",
+        -1 => "quarter-flat",
+        0 => "natural",
+        1 => "quarter-sharp",
+        2 => "sharp",
+        3 => "three-quarters-sharp",
+        4 => "double-sharp",
+        _ => return None,
+    })
+}
+
+/// The alteration a key of `fifths` gives `step`.
+pub(super) fn key_alter(fifths: i32, step: &str) -> i32 {
+    let place = STEPS.iter().position(|s| *s == step).unwrap_or(0) as i32;
+    (fifths.clamp(-12, 12) + 6 - place).div_euclid(7)
 }
 
 pub(super) fn transpose(doc: &Doc, semitones: i32) -> Result<(String, String), String> {
@@ -190,7 +200,9 @@ impl Mover<'_, '_, '_> {
         // Without a key the part is written in C, whose place the new key
         // takes; the notes' accidentals are right only with it.
         if self.base != 0 && !first_attributes(part).any(|a| child(a, "key").is_some()) {
-            self.add_key(part, edits);
+            let shift = in_range(0, self.base);
+            self.shifts.insert(0, shift);
+            self.add_key(part, shift, edits);
         }
         for measure in elements(part, "measure") {
             self.number = measure.attribute("number").unwrap_or("?").to_owned();
@@ -199,10 +211,8 @@ impl Mover<'_, '_, '_> {
         Ok(())
     }
 
-    fn add_key(&self, part: Node, edits: &mut Edits) {
-        let key = self
-            .doc
-            .element("key", self.doc.element("fifths", self.base));
+    fn add_key(&self, part: Node, fifths: i32, edits: &mut Edits) {
+        let key = self.doc.element("key", self.doc.element("fifths", fifths));
         let Some(measure) = child(part, "measure") else {
             return;
         };
@@ -297,7 +307,6 @@ impl Mover<'_, '_, '_> {
         if staff == 0 {
             self.shifts.clear();
         }
-        let old = self.shifts.get(&staff).copied().unwrap_or(self.base);
         let number = |node: Node| {
             let value: Option<i32> = text_of(node).and_then(|t| t.parse().ok());
             value
@@ -310,7 +319,9 @@ impl Mover<'_, '_, '_> {
             edits.set_content(fifths, &(from + shift).to_string());
             if let Some(cancel) = child(key, "cancel") {
                 let from = number(cancel)?;
-                edits.set_content(cancel, &(from + old).to_string());
+                // The key it takes back was itself moved this way.
+                let shift = in_range(from, self.base);
+                edits.set_content(cancel, &(from + shift).to_string());
             }
             self.shifts.insert(staff, shift);
         } else {
@@ -345,13 +356,16 @@ impl Mover<'_, '_, '_> {
         let old = Name::new(&written, alter.and_then(text_of).as_deref())
             .ok_or_else(|| format!("Measure {}: “{written}” is not a note name", self.number))?;
         let (new, odd) = old.moved(shift);
-        // Some files print another text than the step they mean.
-        match step.attribute_node("text") {
-            Some(_) => {
+        // Some files print another text than the step they mean. An empty one
+        // hides the step, as in "N.C.", and must go on hiding it.
+        let text = step.attribute("text");
+        let hidden = text.is_some_and(|t| t.trim().is_empty());
+        match text {
+            Some(_) if !hidden => {
                 let name = step.tag_name().name();
                 edits.replace(step.range(), self.doc.element(name, STEPS[new.step]));
             }
-            None => edits.set_content(step, STEPS[new.step]),
+            _ => edits.set_content(step, STEPS[new.step]),
         }
         let name = step.tag_name().name().replace("step", "alter");
         match (alter, new.alter_text()) {
@@ -359,7 +373,10 @@ impl Mover<'_, '_, '_> {
                 edits.set_content(node, &text.unwrap_or_else(|| "0".into()));
             }
             (Some(node), _) => edits.replace(node.range(), ""),
-            (None, Some(text)) => edits.insert(step.range().end, self.doc.element(&name, text)),
+            (None, Some(text)) => {
+                let print = if hidden { " print-object=\"no\"" } else { "" };
+                edits.insert(step.range().end, self.doc.tag(&name, print, &text));
+            }
             (None, None) => {}
         }
         Ok((old, new, odd))

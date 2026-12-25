@@ -302,12 +302,14 @@ impl Performance {
 /// The part each track belongs to. The engraver writes one per staff, in
 /// order.
 fn track_parts(score: &Score, tracks: &[Track]) -> Vec<usize> {
-    let staves = score.parts.iter().enumerate();
-    let staves: Vec<usize> = staves
-        .flat_map(|(part, p)| std::iter::repeat_n(part, p.staves.max(1) as usize))
-        .collect();
-    if staves.len() == tracks.len() {
-        return staves;
+    let staves = || score.parts.iter().map(|p| p.staves.max(1) as usize);
+    // Counted before they are listed: a damaged file can declare billions.
+    let total = staves().fold(0, usize::saturating_add);
+    if total == tracks.len() {
+        return staves()
+            .enumerate()
+            .flat_map(|(part, count)| std::iter::repeat_n(part, count))
+            .collect();
     }
     // Otherwise a new name starts a later part.
     let mut part = 0;

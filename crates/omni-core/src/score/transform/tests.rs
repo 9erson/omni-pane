@@ -418,6 +418,67 @@ fn transposing_reports_what_it_cannot_do() {
     assert!(error.contains("H9"), "{error}");
 }
 
+/// F sharp down a semitone is F, ten fifths away; a part in C goes to B.
+#[test]
+fn a_part_without_a_key_gets_one_within_reach() {
+    let bare = "<attributes><divisions>2</divisions></attributes>".to_owned();
+    let source = score(&[
+        (
+            "P1",
+            "Flute",
+            measure(1, &(attributes(6, TREBLE) + &note("F#4", 8, 1, ""))),
+        ),
+        (
+            "P2",
+            "Horn",
+            measure(1, &(bare + &note("C4", 4, 1, "") + &note("F4", 4, 1, ""))),
+        ),
+    ]);
+    for semitones in (-11..=11).filter(|s| *s != 0) {
+        let (_, moved) = run(&source, Transform::Transpose(semitones));
+        for fifths in texts(&moved, "fifths") {
+            let fifths: i32 = fifths.parse().unwrap();
+            assert!(fifths.abs() <= 6, "{semitones}: {fifths}");
+        }
+    }
+    let (_, down) = run(&source, Transform::Transpose(-2));
+    assert_eq!(texts(&down, "fifths"), ["4", "-2"]);
+    assert_eq!(pitches(&down, "Horn"), ["Bb3", "Eb4"]);
+}
+
+#[test]
+fn a_cancelled_key_is_the_one_that_was_written() {
+    // C, then E flat, then C again: up a semitone D flat, E and D flat.
+    let change = |cancel: i32, fifths: i32| {
+        format!(
+            "<attributes><key><cancel>{cancel}</cancel><fifths>{fifths}</fifths></key></attributes>"
+        )
+    };
+    let music = measure(1, &(attributes(0, TREBLE) + &note("C4", 8, 1, "")))
+        + &measure(2, &(change(0, -3) + &note("Eb4", 8, 1, "")))
+        + &measure(3, &(change(-3, 0) + &note("C4", 8, 1, "")));
+    let (_, up) = run(&score(&[("P1", "Solo", music)]), Transform::Transpose(1));
+    assert_eq!(texts(&up, "fifths"), ["-5", "4", "-5"]);
+    assert_eq!(texts(&up, "cancel"), ["-5", "4"]);
+}
+
+#[test]
+fn a_chord_symbol_without_a_root_does_not_get_one() {
+    let harmony = "<harmony><root><root-step text=\"\">C</root-step></root>\
+                   <kind text=\"N.C.\">none</kind></harmony>";
+    let music = attributes(0, TREBLE) + harmony + &note("C4", 8, 1, "");
+    let source = score(&[("P1", "Solo", measure(1, &music))]);
+    let (_, up) = run(&source, Transform::Transpose(2));
+    assert!(up.contains("<root-step text=\"\">D</root-step>"), "{up}");
+    let (_, up) = run(&source, Transform::Transpose(1));
+    assert!(
+        up.contains(
+            "<root-step text=\"\">D</root-step><root-alter print-object=\"no\">-1</root-alter>"
+        ),
+        "{up}"
+    );
+}
+
 // --- Extract ---
 
 #[test]
@@ -653,6 +714,221 @@ fn slurs_of_both_voices_keep_their_own_numbers() {
         .filter_map(|n| n.attribute("number"))
         .collect();
     assert_eq!(numbers, ["1", "1", "4", "4", "1", "1", "4", "4"]);
+}
+
+/// The notes of a part with the accidental printed on each.
+fn signs(xml: &str, name: &str) -> Vec<String> {
+    let doc = parse(xml).unwrap();
+    let entry = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("score-part"))
+        .find(|n| child(*n, "part-name").and_then(text_of).as_deref() == Some(name));
+    let id = entry.unwrap().attribute("id");
+    let part = elements(doc.root_element(), "part").find(|p| p.attribute("id") == id);
+    elements(part.unwrap(), "measure")
+        .flat_map(|m| elements(m, "note"))
+        .filter(|n| child(*n, "pitch").is_some())
+        .map(|n| {
+            let sign = child(n, "accidental").and_then(text_of);
+            format!("{} {}", pitch_name(n), sign.unwrap_or_default())
+        })
+        .map(|s| s.trim_end().to_owned())
+        .collect()
+}
+
+const SHARP: &str = "<accidental>sharp</accidental>";
+
+fn men() -> String {
+    attributes(0, BASS) + &note("C4", 8, 1, "") + BACKUP + &note("C3", 8, 2, "")
+}
+
+#[test]
+fn exploded_voices_print_the_accidentals_they_shared() {
+    // The alto's sharp comes first and also counts for the soprano; the
+    // alto's natural only answers the soprano's sharp.
+    let women = attributes(0, TREBLE)
+        + &note("A4", 2, 1, "")
+        + &note("F#4", 2, 1, "")
+        + &note("G#4", 4, 1, SHARP)
+        + BACKUP
+        + &note("F#4", 2, 2, SHARP)
+        + &note("E4", 4, 2, "")
+        + &note("G4", 2, 2, "<accidental>natural</accidental>");
+    let source = score(&[
+        ("P1", "Women", measure(1, &women)),
+        ("P2", "Men", measure(1, &men())),
+    ]);
+    let (_, open) = run(&source, Transform::Explode);
+    assert_eq!(signs(&open, "Soprano"), ["A4", "F#4 sharp", "G#4 sharp"]);
+    assert_eq!(signs(&open, "Alto"), ["F#4 sharp", "E4", "G4"]);
+    let (_, closed) = run(&open, Transform::Implode);
+    assert_eq!(
+        signs(&closed, "Soprano / Alto"),
+        ["A4", "F#4", "G#4 sharp", "F#4 sharp", "E4", "G4 natural"]
+    );
+}
+
+#[test]
+fn imploded_voices_cancel_each_others_accidentals() {
+    let courtesy = "<accidental cautionary=\"yes\">natural</accidental>";
+    let tie = |kind: &str| format!("<notations><tied type=\"{kind}\"/></notations>");
+    let line = |clef: &str, notes: String| attributes(0, clef) + &notes;
+    let soprano = measure(
+        1,
+        &line(
+            TREBLE,
+            note("F#4", 4, 1, SHARP) + &note("C#5", 4, 1, &format!("{SHARP}{}", tie("start"))),
+        ),
+    ) + &measure(
+        2,
+        &(note("C#5", 4, 1, &tie("stop")) + &note("C#5", 4, 1, SHARP)),
+    );
+    let alto = measure(
+        1,
+        &line(
+            TREBLE,
+            note("D4", 2, 1, "") + &note("F4", 2, 1, "") + &note("E4", 4, 1, courtesy),
+        ),
+    ) + &measure(2, &note("E4", 8, 1, ""));
+    let low = |name: &str| {
+        measure(1, &line(BASS, note(name, 8, 1, ""))) + &measure(2, &note(name, 8, 1, ""))
+    };
+    let source = score(&[
+        ("P1", "Soprano", soprano),
+        ("P2", "Alto", alto),
+        ("P3", "Tenor", low("C4")),
+        ("P4", "Bass", low("C3")),
+    ]);
+    let (_, closed) = run(&source, Transform::Implode);
+    assert_eq!(
+        signs(&closed, "Soprano / Alto"),
+        [
+            "F#4 sharp",
+            "C#5 sharp",
+            "D4",
+            "F4 natural",
+            "E4 natural",
+            "C#5",
+            "C#5 sharp",
+            "E4"
+        ]
+    );
+    let (_, open) = run(&closed, Transform::Explode);
+    for part in ["Soprano", "Alto"] {
+        assert_eq!(signs(&open, part), signs(&source, part), "{part}");
+    }
+}
+
+#[test]
+fn accidentals_follow_the_key_and_clashes_are_spelled_out() {
+    // In A major, F sharp needs nothing and F natural does; both at once
+    // are both marked, and so is what comes next.
+    let later = "<attributes><key><fifths>0</fifths></key></attributes>";
+    let line = |name: &str, last: &str| {
+        measure(
+            1,
+            &(attributes(3, TREBLE) + &note(name, 4, 1, "") + &note(last, 4, 1, "")),
+        ) + &measure(2, &(later.to_owned() + &note("F#4", 8, 1, SHARP)))
+    };
+    let source = score(&[
+        ("P1", "Soprano", line("F#4", "A4")),
+        ("P2", "Alto", line("F4", "F#4")),
+        ("P3", "Tenor", line("A3", "A3")),
+        ("P4", "Bass", line("A2", "A2")),
+    ]);
+    let (_, closed) = run(&source, Transform::Implode);
+    assert_eq!(
+        signs(&closed, "Soprano / Alto"),
+        [
+            "F#4 sharp",
+            "A4",
+            "F4 natural",
+            "F#4 sharp",
+            "F#4 sharp",
+            "F#4"
+        ]
+    );
+}
+
+/// The verse numbers and words of a part, by measure.
+fn verse_words(xml: &str, name: &str) -> Vec<String> {
+    let doc = parse(xml).unwrap();
+    let entry = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("score-part"))
+        .find(|n| child(*n, "part-name").and_then(text_of).as_deref() == Some(name));
+    let id = entry.unwrap().attribute("id");
+    let part = elements(doc.root_element(), "part").find(|p| p.attribute("id") == id);
+    part.unwrap()
+        .descendants()
+        .filter(|n| n.has_tag_name("lyric"))
+        .map(|l| {
+            let text = child(l, "text").and_then(text_of).unwrap_or_default();
+            format!("{}{text}", l.attribute("number").unwrap_or("?"))
+        })
+        .collect()
+}
+
+#[test]
+fn verses_shared_and_not_survive_both_ways() {
+    let verses = |words: &[(u32, &str)]| -> String {
+        let one = |(n, text): &(u32, &str)| {
+            lyric(text).replace("number=\"1\"", &format!("number=\"{n}\""))
+        };
+        words.iter().map(one).collect()
+    };
+    let line = |clef: &str, name: &str, second: &[(u32, &str)]| {
+        measure(
+            1,
+            &(attributes(0, clef) + &note(name, 8, 1, &verses(&[(1, "one"), (2, "two")]))),
+        ) + &measure(2, &note(name, 8, 1, &verses(second)))
+    };
+    // The alto's own words are for both verses, the bass's for the second.
+    let source = score(&[
+        ("P1", "Soprano", line(TREBLE, "A4", &[(1, "la"), (2, "lo")])),
+        ("P2", "Alto", line(TREBLE, "F4", &[(1, "oo"), (2, "ah")])),
+        ("P3", "Tenor", line(BASS, "A3", &[(1, "la"), (2, "lo")])),
+        ("P4", "Bass", line(BASS, "F3", &[(2, "hm")])),
+    ]);
+    let (_, closed) = run(&source, Transform::Implode);
+    assert_eq!(
+        verse_words(&closed, "Soprano / Alto"),
+        ["1one", "2two", "1la", "2lo", "3oo", "4ah"]
+    );
+    let (_, open) = run(&closed, Transform::Explode);
+    for part in VOICES {
+        assert_eq!(
+            verse_words(&open, part),
+            verse_words(&source, part),
+            "{part}"
+        );
+    }
+}
+
+#[test]
+fn an_absurd_verse_number_does_not_overflow() {
+    let absurd = lyric("A").replace("\"1\"", &format!("\"{}\"", i64::MIN));
+    let women = attributes(0, TREBLE) + &note("E4", 8, 1, "") + BACKUP + &note("C4", 8, 2, &absurd);
+    let source = score(&[
+        ("P1", "Women", measure(1, &women)),
+        ("P2", "Men", measure(1, &men())),
+    ]);
+    let (_, open) = run(&source, Transform::Explode);
+    assert_eq!(names(&open), VOICES);
+}
+
+#[test]
+fn an_absurd_alteration_does_not_overflow() {
+    // Chords are split by height, which reads the alteration.
+    let women = attributes(0, TREBLE)
+        + &note("E4", 8, 1, "")
+        + &note_on("G#4", 8, 1, "<chord/>", "").replace("<alter>1<", "<alter>1e30<");
+    let source = score(&[
+        ("P1", "Women", measure(1, &women)),
+        ("P2", "Men", measure(1, &men())),
+    ]);
+    let (_, open) = run(&source, Transform::Explode);
+    assert_eq!(names(&open), VOICES);
 }
 
 #[test]

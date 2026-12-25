@@ -11,8 +11,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use roxmltree::Node;
+use roxmltree::{Node, NodeId};
 
+use super::transpose::{accidental, key_alter};
 use super::{
     Clock, Doc, MarkStyle, Placed, TOO_LARGE, child, common_unit, elements, is_system_mark,
     meaning, text_of,
@@ -172,7 +173,7 @@ fn semitones(note: Node) -> i32 {
     };
     let alter: f64 = get("alter").and_then(|a| a.parse().ok()).unwrap_or(0.);
     let octave: i32 = get("octave").and_then(|o| o.parse().ok()).unwrap_or(4);
-    octave.clamp(-9, 99) * 12 + step + alter as i32
+    octave.clamp(-9, 99) * 12 + step + alter.clamp(-99., 99.) as i32
 }
 
 /// The voices of one staff, upper and lower, each side's main voice first.
@@ -222,6 +223,168 @@ fn is_higher(bars: &[Bar], staff: u32, a: &str, b: &str) -> bool {
     bars.iter().filter_map(gap).sum::<f64>() > 0.
 }
 
+// --- Accidentals ---
+
+/// Whether an attribute says a key or clef is for another staff.
+fn is_for(node: Node, staff: u32) -> bool {
+    let number = node.attribute("number");
+    number.is_none_or(|n| n.trim().parse() == Ok(staff))
+}
+
+/// The key changes of a measure on one of its staves.
+fn keys<'a, 'i>(bar: &Bar<'a, 'i>, staff: u32) -> Vec<(i64, Node<'a, 'i>)> {
+    let mut all = Vec::new();
+    for item in &bar.attributes {
+        let keys = item.node.children().filter(|n| n.has_tag_name("key"));
+        all.extend(keys.filter(|k| is_for(*k, staff)).map(|k| (item.at, k)));
+    }
+    all
+}
+
+/// The notes of an event with their order in time: grace notes come one
+/// after the other before it.
+fn timed<'a, 'i>(
+    at: i64,
+    notes: &[Node<'a, 'i>],
+    grace: &[Vec<Node<'a, 'i>>],
+) -> Vec<((i64, usize), Node<'a, 'i>)> {
+    let before = grace.iter().enumerate();
+    let mut all: Vec<_> = before
+        .flat_map(|(i, chord)| chord.iter().map(move |n| ((at, i), *n)))
+        .collect();
+    all.extend(notes.iter().map(|n| ((at, usize::MAX), *n)));
+    all
+}
+
+/// Reads a staff measure by measure for which notes need an accidental.
+#[derive(Default)]
+struct Signs {
+    /// Alterations the key gives, by step.
+    key: HashMap<String, f64>,
+}
+
+impl Signs {
+    fn set_key(&mut self, key: Node) {
+        self.key.clear();
+        if let Some(fifths) = child(key, "fifths").and_then(text_of) {
+            let fifths = fifths.parse().unwrap_or(0);
+            for step in ["C", "D", "E", "F", "G", "A", "B"] {
+                let alter = key_alter(fifths, step);
+                self.key.insert(step.into(), f64::from(alter));
+            }
+            return;
+        }
+        let mut step = None;
+        for node in key.children() {
+            match node.tag_name().name() {
+                "key-step" => step = text_of(node),
+                "key-alter" => {
+                    let alter = text_of(node).and_then(|a| a.parse().ok());
+                    if let Some((step, alter)) = step.take().zip(alter) {
+                        self.key.insert(step, alter);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The notes of a measure that would be misread without an accidental.
+    /// One is enough for a pitch that several voices start together.
+    fn measure(
+        &mut self,
+        keys: &[(i64, Node)],
+        mut notes: Vec<((i64, usize), Node)>,
+    ) -> HashSet<NodeId> {
+        notes.sort_by_key(|(at, _)| *at);
+        let mut keys = keys.iter().peekable();
+        // What was last printed on each line, and `None` where two voices
+        // disagreed. The key counts for the others.
+        let mut lines: HashMap<(String, String), Option<f64>> = HashMap::new();
+        let mut needed = HashSet::new();
+        for together in notes.chunk_by(|a, b| a.0 == b.0) {
+            while let Some((_, key)) = keys.next_if(|(at, _)| *at <= together[0].0.0) {
+                self.set_key(*key);
+                lines.clear();
+            }
+            let mut sung: Vec<((String, String), f64, bool)> = Vec::new();
+            let mut after = Vec::new();
+            for (_, note) in together {
+                if let Some((line, alter)) = printed_pitch(*note) {
+                    sung.push((line, alter, is_held(*note)));
+                    after.push(*note);
+                }
+            }
+            for (index, (line, alter, held)) in sung.iter().enumerate() {
+                if *held {
+                    continue;
+                }
+                let differs = sung.iter().any(|(l, a, _)| l == line && a != alter);
+                let said = sung[..index]
+                    .iter()
+                    .any(|(l, a, held)| !held && l == line && a == alter);
+                let known = match lines.get(line) {
+                    Some(last) => *last,
+                    None => Some(self.key.get(&line.0).copied().unwrap_or(0.)),
+                };
+                if !said && (differs || known != Some(*alter)) {
+                    needed.insert(after[index].id());
+                }
+            }
+            for (line, alter, _) in sung.iter().filter(|(_, _, held)| !held) {
+                let differs = sung.iter().any(|(l, a, _)| l == line && a != alter);
+                lines.insert(line.clone(), (!differs).then_some(*alter));
+            }
+        }
+        for (_, key) in keys {
+            self.set_key(*key);
+        }
+        needed
+    }
+}
+
+/// A note's step and octave, and its alteration, unless it is not shown.
+fn printed_pitch(note: Node) -> Option<((String, String), f64)> {
+    if note.attribute("print-object") == Some("no") {
+        return None;
+    }
+    let pitch = child(note, "pitch")?;
+    let get = |name| child(pitch, name).and_then(text_of);
+    let alter = get("alter").and_then(|a| a.parse::<f64>().ok());
+    let alter = alter.filter(|a| a.is_finite()).unwrap_or(0.);
+    Some(((get("step")?, get("octave")?), alter))
+}
+
+/// Whether a tie leads to the note, which then needs no accidental.
+fn is_held(note: Node) -> bool {
+    let stops = |n: Node| n.attribute("type") == Some("stop");
+    let tied = elements(note, "notations").flat_map(|n| elements(n, "tied"));
+    elements(note, "tie").chain(tied).any(stops)
+}
+
+/// The notes that need an accidental where they are now: on one staff, or
+/// in a whole part of one staff.
+fn signed(bars: &[Bar], staff: Option<u32>) -> HashSet<NodeId> {
+    let mut signs = Signs::default();
+    let mut all = HashSet::new();
+    for bar in bars {
+        let layers = bar.layers.iter();
+        let events = layers
+            .filter(|((s, _), _)| staff.is_none_or(|staff| *s == staff))
+            .flat_map(|(_, events)| events);
+        let notes = events.flat_map(|e| timed(e.at, &e.notes, &e.grace));
+        all.extend(signs.measure(&keys(bar, staff.unwrap_or(1)), notes.collect()));
+    }
+    all
+}
+
+/// Whether an accidental is there as a reminder or by the editor's choice.
+fn is_courtesy(accidental: Node) -> bool {
+    ["cautionary", "editorial", "parentheses", "bracket"]
+        .iter()
+        .any(|name| accidental.attribute(*name) == Some("yes"))
+}
+
 // --- Writing ---
 
 /// An event as one of the new voices has it.
@@ -232,8 +395,10 @@ struct Sung<'a, 'i> {
     /// The note that carried the beams and words of the chord it is from.
     head: Option<Node<'a, 'i>>,
     grace: Vec<Vec<Node<'a, 'i>>>,
-    /// A note to take the words from.
-    words: Option<Node<'a, 'i>>,
+    /// Added to the verse numbers of its own words.
+    verses: i64,
+    /// A note to take the words from, and what to add to their verses.
+    words: Option<(Node<'a, 'i>, i64)>,
     /// Leave its words out.
     mute: bool,
     /// Do not print the rest.
@@ -243,13 +408,14 @@ struct Sung<'a, 'i> {
 }
 
 impl<'a, 'i> Sung<'a, 'i> {
-    fn whole(event: &Event<'a, 'i>) -> Self {
+    fn whole(event: &Event<'a, 'i>, verses: i64) -> Self {
         Self {
             at: event.at,
             len: event.len,
             head: event.notes.first().copied(),
             notes: event.notes.clone(),
             grace: event.grace.clone(),
+            verses,
             words: None,
             mute: false,
             hide: false,
@@ -258,20 +424,20 @@ impl<'a, 'i> Sung<'a, 'i> {
     }
 
     /// One voice's share of an event written for both.
-    fn half(event: &Event<'a, 'i>, lower: bool, again: bool) -> Self {
+    fn half(event: &Event<'a, 'i>, lower: bool, verses: i64) -> Self {
         Self {
             notes: half(&event.notes, lower),
             grace: event.grace.iter().map(|g| half(g, lower)).collect(),
-            again,
-            ..Self::whole(event)
+            // The upper voice keeps the ids of what both sing.
+            again: lower,
+            ..Self::whole(event, verses)
         }
     }
 
-    /// The note its words are on.
+    /// The note its own words are on.
     fn lyric_note(&self) -> Option<Node<'a, 'i>> {
-        let own = self.notes.iter().copied().chain(self.head);
-        own.chain(self.words)
-            .find(|n| child(*n, "lyric").is_some())
+        let mut own = self.notes.iter().copied().chain(self.head);
+        own.find(|n| child(*n, "lyric").is_some())
             .filter(|_| !self.mute)
     }
 }
@@ -294,8 +460,6 @@ fn half<'a, 'i>(notes: &[Node<'a, 'i>], lower: bool) -> Vec<Node<'a, 'i>> {
 struct VoiceStyle {
     voice: &'static str,
     stem: Option<&'static str>,
-    /// Added to its verse numbers.
-    verses: i64,
     spanners: u32,
 }
 
@@ -314,6 +478,7 @@ struct NewBar<'a, 'i> {
     marks: Vec<Mark<'a, 'i>>,
     /// Rendered attributes and when they apply.
     attributes: Vec<(i64, String)>,
+    keys: Vec<(i64, Node<'a, 'i>)>,
     barlines: Vec<Placed<'a, 'i>>,
     len: i64,
     again: bool,
@@ -381,6 +546,11 @@ struct Writer<'d, 'a, 'i> {
     doc: &'d Doc<'a, 'i>,
     out: String,
     at: i64,
+    signs: Signs,
+    /// Notes that needed an accidental where they come from.
+    before: &'d HashSet<NodeId>,
+    /// Notes that need one here.
+    needed: HashSet<NodeId>,
 }
 
 impl Writer<'_, '_, '_> {
@@ -394,12 +564,24 @@ impl Writer<'_, '_, '_> {
         }
     }
 
+    fn sign(&self, note: Node) -> Sign {
+        match (
+            self.needed.contains(&note.id()),
+            self.before.contains(&note.id()),
+        ) {
+            (true, _) => Sign::Needed,
+            (false, true) => Sign::Obsolete,
+            (false, false) => Sign::AsWritten,
+        }
+    }
+
     fn event(&mut self, event: &Sung, style: VoiceStyle) {
         self.move_to(event.at);
         for chord in &event.grace {
             for (index, note) in chord.iter().enumerate() {
                 let written = Written {
                     chord: index > 0,
+                    sign: self.sign(*note),
                     ..Written::plain(event)
                 };
                 let markup = self.doc.note(*note, &written, style);
@@ -410,6 +592,7 @@ impl Writer<'_, '_, '_> {
             let first = index == 0;
             let written = Written {
                 chord: !first,
+                sign: self.sign(*note),
                 len: Some(event.len),
                 borrow: event.head.filter(|h| first && h != note),
                 words: event.words.filter(|_| first),
@@ -424,6 +607,9 @@ impl Writer<'_, '_, '_> {
     fn bar(&mut self, bar: &NewBar) -> Result<(), String> {
         let doc = self.doc;
         self.at = 0;
+        let events = bar.layers.iter().flat_map(|l| &l.events);
+        let notes = events.flat_map(|e| timed(e.at, &e.notes, &e.grace));
+        self.needed = self.signs.measure(&bar.keys, notes.collect());
         let without: &[&str] = if bar.again {
             &["width", "id"]
         } else {
@@ -518,13 +704,26 @@ impl Writer<'_, '_, '_> {
     }
 }
 
+/// What becomes of a note's accidental on its new staff.
+#[derive(Clone, Copy)]
+enum Sign {
+    Needed,
+    /// Only the notes it shared a staff with called for it.
+    Obsolete,
+    AsWritten,
+}
+
 /// What is particular about one written note.
 struct Written<'a, 'i> {
     chord: bool,
     /// `None` for a grace note.
     len: Option<i64>,
     borrow: Option<Node<'a, 'i>>,
-    words: Option<Node<'a, 'i>>,
+    /// Added to the verse numbers of its own and borrowed words.
+    verses: i64,
+    /// Another voice's words, with their own shift.
+    words: Option<(Node<'a, 'i>, i64)>,
+    sign: Sign,
     mute: bool,
     hide: bool,
     again: bool,
@@ -536,7 +735,9 @@ impl Written<'_, '_> {
             chord: false,
             len: None,
             borrow: None,
+            verses: event.verses,
             words: None,
+            sign: Sign::AsWritten,
             mute: event.mute,
             hide: event.hide,
             again: event.again,
@@ -559,11 +760,19 @@ impl Doc<'_, '_> {
                 "chord" | "duration" | "voice" | "staff" | "instrument" => {}
                 "stem" if text_of(node).as_deref() != Some("none") => {}
                 "lyric" if written.mute => {}
-                "lyric" => items.push(("lyric", self.lyric(node, style.verses, written.again))),
+                "lyric" => items.push(("lyric", self.lyric(node, written.verses, written.again))),
+                "accidental" if matches!(written.sign, Sign::Obsolete) && !is_courtesy(node) => {}
                 name => items.push((name, self.copy(node, style.spanners, written.again))),
             }
         }
         let has = |items: &[(&str, String)], name| items.iter().any(|(n, _)| *n == name);
+        if matches!(written.sign, Sign::Needed)
+            && !has(&items, "accidental")
+            && let Some((_, alter)) = printed_pitch(note)
+            && let Some(name) = accidental(alter)
+        {
+            items.push(("accidental", self.element("accidental", name)));
+        }
         if let Some(head) = written.borrow {
             if !has(&items, "beam") {
                 let beams = elements(head, "beam");
@@ -571,11 +780,11 @@ impl Doc<'_, '_> {
             }
             items.extend(self.borrowed_notations(note, head, style));
         }
-        let lyrics = written.borrow.into_iter().chain(written.words);
-        for from in lyrics {
+        let own = written.borrow.map(|head| (head, written.verses));
+        for (from, verses) in own.into_iter().chain(written.words) {
             if !written.mute && !has(&items, "lyric") {
                 let lyrics = elements(from, "lyric");
-                items.extend(lyrics.map(|l| ("lyric", self.lyric(l, style.verses, true))));
+                items.extend(lyrics.map(|l| ("lyric", self.lyric(l, verses, true))));
             }
         }
         if written.chord {
@@ -655,10 +864,10 @@ impl Doc<'_, '_> {
             {
                 continue;
             }
-            let staff = item.attribute_node("number");
-            if staff.is_some_and(|s| s.value().trim().parse() != Ok(setup.staff)) {
+            if !is_for(item, setup.staff) {
                 continue;
             }
+            let staff = item.attribute_node("number");
             let mut edits = self.edits();
             self.separate(&mut edits, item, 0, setup.again);
             if let Some(staff) = staff {
@@ -698,6 +907,7 @@ impl Doc<'_, '_> {
     fn write_part<'a, 'i: 'a>(
         &self,
         id: &str,
+        before: &HashSet<NodeId>,
         bars: impl Iterator<Item = NewBar<'a, 'i>>,
     ) -> Result<String, String> {
         let mut writer = Writer {
@@ -708,6 +918,9 @@ impl Doc<'_, '_> {
                 crate::xml_tree::escape(id)
             ),
             at: 0,
+            signs: Signs::default(),
+            before,
+            needed: HashSet::new(),
         };
         for bar in bars {
             writer.bar(&bar)?;
@@ -952,15 +1165,20 @@ fn explode_staff(
         return Err("A staff has too many voices to take apart".into());
     }
     let source = part.attribute("id").unwrap_or_default();
+    let own = |side: usize| {
+        let voices = &sides[side];
+        verses(bars.iter().flat_map(|b| of_side(b, staff, voices)))
+    };
+    // Imploding numbers the lower voice's verses after the upper's.
+    let last = own(0).map_or(0, |(_, high)| high.max(0));
+    let shift = match own(1) {
+        Some((low, _)) if low > last => -last,
+        _ => 0,
+    };
+    let before = signed(bars, Some(staff));
     let mut made = Vec::new();
     for (side, name) in NAMES[first_name..first_name + 2].iter().enumerate() {
         let lower = side == 1;
-        let own = bars.iter().flat_map(|b| {
-            let of = |v: &String| b.layers.get(&(staff, v.clone()));
-            sides[side].iter().filter_map(of).flatten()
-        });
-        // Imploding numbers the lower voice's verses after the upper's.
-        let shift = verses(own).map_or(0, |(low, _)| 1 - low);
         let setup = Setup {
             staff,
             unit,
@@ -969,20 +1187,33 @@ fn explode_staff(
         };
         let new = bars.iter().enumerate().map(|(index, bar)| NewBar {
             measure: bar.measure,
-            layers: explode_layers(bar, staff, &sides, side, if lower { shift } else { 0 }),
+            layers: explode_layers(bar, staff, &sides, side, [0, shift]),
             marks: explode_marks(bar, staff, &sides, lower),
             attributes: doc.all_attributes(bar, index == 0, setup),
+            keys: keys(bar, staff),
             barlines: bar.barlines.clone(),
             len: bar.len,
             again: lower || staff > 1,
         });
         let id = ids.take(source, &name[..1]);
         made.push(NewPart {
-            music: doc.write_part(&id, new)?,
+            music: doc.write_part(&id, &before, new)?,
             entry: doc.new_entry(&id, name, &format!("{}.", &name[..1]), source),
         });
     }
     Ok(made)
+}
+
+/// What the voices of one side of a staff have in a measure.
+fn of_side<'b, 'a, 'i>(
+    bar: &'b Bar<'a, 'i>,
+    staff: u32,
+    voices: &'b [String],
+) -> impl Iterator<Item = &'b Event<'a, 'i>> {
+    let layers = voices
+        .iter()
+        .filter_map(move |v| bar.layers.get(&(staff, v.clone())));
+    layers.flatten()
 }
 
 /// Tells whether `other` has nothing written while an event lasts.
@@ -1004,7 +1235,8 @@ fn explode_layers<'a, 'i>(
     staff: u32,
     sides: &[Vec<String>; 2],
     side: usize,
-    shift: i64,
+    // Added to the verse numbers of each side's words, whoever sings them.
+    verses: [i64; 2],
 ) -> Vec<Layer<'a, 'i>> {
     // A hidden rest says that the other voice speaks for both.
     let events = |voice: Option<&String>| -> Vec<Event<'a, 'i>> {
@@ -1027,13 +1259,12 @@ fn explode_layers<'a, 'i>(
         let mut sung: Vec<_> = own
             .iter()
             .map(|e| match mine(e) {
-                true => Sung::half(e, side == 1, side == 1),
-                false => Sung::whole(e),
+                true => Sung::half(e, side == 1, verses[side]),
+                false => Sung::whole(e, verses[side]),
             })
             .collect();
-        // The upper voice keeps the ids of what both sing.
         let given = other.iter().filter(|e| theirs(e));
-        sung.extend(given.map(|e| Sung::half(e, side == 1, side == 1)));
+        sung.extend(given.map(|e| Sung::half(e, side == 1, verses[1 - side])));
         sung.sort_by_key(|s| s.at);
         sung
     };
@@ -1045,13 +1276,15 @@ fn explode_layers<'a, 'i>(
             .collect();
         for event in &mut own {
             if event.notes.first().is_some_and(|n| !is_rest(*n)) {
-                event.words = words.get(&event.at).copied();
+                let words = words.get(&event.at);
+                event.words = words.map(|n| (*n, verses[1 - side]));
             }
         }
     }
     let others = sides[side].iter().skip(1).map(|voice| {
         let events = events(Some(voice));
-        events.iter().map(Sung::whole).collect::<Vec<_>>()
+        let whole = |e| Sung::whole(e, verses[side]);
+        events.iter().map(whole).collect::<Vec<_>>()
     });
     std::iter::once(own)
         .chain(others)
@@ -1060,7 +1293,6 @@ fn explode_layers<'a, 'i>(
             style: VoiceStyle {
                 voice,
                 stem: None,
-                verses: shift,
                 spanners: 0,
             },
             events,
@@ -1166,6 +1398,8 @@ fn implode_pair(
         clef: Some(clef),
         again: false,
     };
+    let mut before = signed(&upper, None);
+    before.extend(signed(&lower, None));
     let bars = upper.iter().zip(&lower).enumerate().map(|(index, (a, b))| {
         let mut barlines = a.barlines.clone();
         let at = |p: &Placed| p.node.attribute("location").unwrap_or("right").to_owned();
@@ -1179,6 +1413,7 @@ fn implode_pair(
             layers: implode_layers([a, b], &voices, shift),
             marks: implode_marks(a, b),
             attributes: doc.all_attributes(a, index == 0, setup),
+            keys: keys(a, setup.staff),
             barlines,
             len: a.len.max(b.len),
             again: false,
@@ -1187,7 +1422,7 @@ fn implode_pair(
     let id = ids.take(source[0], &source[1].replace(char::is_whitespace, ""));
     let short = |name: &str| name.chars().take(1).collect::<String>();
     Ok(NewPart {
-        music: doc.write_part(&id, bars)?,
+        music: doc.write_part(&id, &before, bars)?,
         entry: doc.new_entry(
             &id,
             &names.join(" / "),
@@ -1247,14 +1482,13 @@ fn implode_layers<'a, 'i>(
                 Sung {
                     mute: lower && mute,
                     hide: lower && index == 0 && rest && rests.contains(&(event.at, event.len)),
-                    ..Sung::whole(event)
+                    ..Sung::whole(event, if lower { shift } else { 0 })
                 }
             });
             layers.push(Layer {
                 style: VoiceStyle {
                     voice: if lower { LOWER } else { UPPER }[index],
                     stem: Some(if lower { "down" } else { "up" }),
-                    verses: if lower { shift } else { 0 },
                     spanners: if lower { LOWER_SPANNERS } else { 0 },
                 },
                 events: events.collect(),

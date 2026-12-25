@@ -172,6 +172,20 @@ fn tracks_that_do_not_match_the_staves_go_by_name() {
     assert_eq!(played.notes[7].part, 2);
 }
 
+/// Listing them would take 32 GB, so it is given up on before that.
+#[test]
+fn absurdly_many_staves_cost_nothing() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut score = score();
+        score.parts[1].staves = 4_000_000_000;
+        let played = Performance::new(&score, TIMEMAP, MIDI).unwrap();
+        let _ = done.send((played.notes[1].part, played.notes[7].part));
+    });
+    let parts = finished.recv_timeout(std::time::Duration::from_secs(5));
+    assert_eq!(parts, Ok((1, 2)));
+}
+
 #[test]
 fn damaged_reports_are_errors() {
     let score = score();

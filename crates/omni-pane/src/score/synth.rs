@@ -18,12 +18,13 @@ use objc2_core_audio_types::{
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
     kAudioFormatLinearPCM,
 };
-use omni_core::score::{Instrument, Sequencer, Sound};
+use omni_core::score::{Performance, Sequencer, Sound};
 use std::num::NonZero;
 use std::ptr::{NonNull, null_mut};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
+    mpsc::{SyncSender, sync_channel},
 };
 use std::time::Duration;
 
@@ -33,6 +34,10 @@ const BLOCK: usize = 256;
 /// How long the last notes ring before an idle synthesizer rests.
 const TAIL_SECONDS: usize = 4;
 const PERCUSSION: u8 = 9;
+/// Pitched channels of one synthesizer.
+const PITCHED: usize = 15;
+/// Synthesizers for one score, enough for 120 pitched parts.
+const MAX_SYNTHS: usize = 8;
 /// General MIDI's high and low wood blocks.
 const CLICKS: (u8, u8) = (76, 77);
 const NOTE_ON: u32 = 0x90;
@@ -44,6 +49,18 @@ const PROGRAM: u32 = 0xC0;
 pub(crate) struct Deck {
     sequencer: Mutex<Sequencer>,
     closed: AtomicBool,
+    /// Told on which thread the deck is freed.
+    #[cfg(test)]
+    freed: std::sync::OnceLock<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+}
+
+#[cfg(test)]
+impl Drop for Deck {
+    fn drop(&mut self) {
+        if let Some(freed) = self.freed.get() {
+            let _ = freed.send(std::thread::current().id());
+        }
+    }
 }
 
 impl Deck {
@@ -51,6 +68,8 @@ impl Deck {
         Arc::new(Self {
             sequencer: Mutex::new(sequencer),
             closed: AtomicBool::new(false),
+            #[cfg(test)]
+            freed: Default::default(),
         })
     }
 
@@ -200,27 +219,104 @@ impl Drop for Synth {
     }
 }
 
-/// Where a part plays: which synthesizer, and which of its channels.
-fn channels(instruments: &[Instrument]) -> Vec<(usize, u8)> {
-    let mut pitched = 0;
-    let places = instruments.iter().map(|instrument| {
-        if instrument.percussion {
-            return (0, PERCUSSION);
+/// Which synthesizer, and which of its channels.
+type Place = (usize, u8);
+
+/// Where the parts play.
+struct Channels {
+    /// By part; `None` for one without notes.
+    parts: Vec<Option<Place>>,
+    /// The instrument of each channel in use.
+    programs: Vec<(Place, u8)>,
+    synths: usize,
+}
+
+/// Give every pitched part with notes a channel of its own. Parts past the
+/// last channel share one, with their own instrument where it has one.
+fn channels(performance: &Performance) -> Channels {
+    let mut heard = vec![false; performance.instruments.len()];
+    for note in &performance.notes {
+        if let Some(heard) = heard.get_mut(note.part) {
+            *heard = true;
         }
-        let channel = (pitched % 15) as u8;
-        let place = (pitched / 15, channel + u8::from(channel >= PERCUSSION));
-        pitched += 1;
-        place
+    }
+    let place = |slot: usize| {
+        let channel = (slot % PITCHED) as u8;
+        (slot / PITCHED, channel + u8::from(channel >= PERCUSSION))
+    };
+    let mut pitched: Vec<u8> = Vec::new();
+    let mut programs = Vec::new();
+    let mut shared = 0;
+    let parts = performance.instruments.iter().zip(heard);
+    let parts = parts.map(|(instrument, heard)| {
+        if !heard {
+            return None;
+        }
+        let program = instrument.program;
+        if instrument.percussion {
+            programs.push(((0, PERCUSSION), program));
+            return Some((0, PERCUSSION));
+        }
+        if pitched.len() < MAX_SYNTHS * PITCHED {
+            let own = place(pitched.len());
+            pitched.push(program);
+            programs.push((own, program));
+            return Some(own);
+        }
+        let alike = pitched.iter().position(|p| *p == program);
+        Some(place(alike.unwrap_or_else(|| {
+            shared += 1;
+            (shared - 1) % pitched.len()
+        })))
     });
-    places.collect()
+    Channels {
+        parts: parts.collect(),
+        // The count-in needs one even when no part does.
+        synths: pitched.len().div_ceil(PITCHED).max(1),
+        programs,
+    }
 }
 
 /// The sound of a [`Deck`], silent while it is paused and over once it is
 /// closed.
 pub(super) struct ScoreSource {
+    /// There until the source is dropped.
+    player: Option<Box<Player>>,
+    /// Takes the player to a thread that may wait: the mixer drops a source
+    /// on the audio thread, and the player can hold the last of the deck.
+    bin: SyncSender<Box<Player>>,
+    rate: u32,
+}
+
+impl ScoreSource {
+    pub(super) fn new(deck: Arc<Deck>, rate: u32) -> Result<Self, String> {
+        let player = Box::new(Player::new(deck, rate)?);
+        // Room for the one player, so sending it never waits.
+        let (bin, emptied) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("score-disposal".into())
+            .spawn(move || drop(emptied.recv()))
+            .map_err(|e| format!("{SYNTH_UNAVAILABLE} ({e})"))?;
+        Ok(Self {
+            player: Some(player),
+            bin,
+            rate,
+        })
+    }
+}
+
+impl Drop for ScoreSource {
+    fn drop(&mut self) {
+        if let Some(player) = self.player.take() {
+            let _ = self.bin.try_send(player);
+        }
+    }
+}
+
+struct Player {
     deck: Arc<Deck>,
     synths: Vec<Synth>,
-    channels: Vec<(usize, u8)>,
+    channels: Vec<Option<Place>>,
     rate: u32,
     frame: u64,
     /// Frames made since the sequencer last played.
@@ -232,21 +328,20 @@ pub(super) struct ScoreSource {
     sounds: Vec<(f64, Sound)>,
 }
 
-impl ScoreSource {
-    pub(super) fn new(deck: Arc<Deck>, rate: u32) -> Result<Self, String> {
+impl Player {
+    fn new(deck: Arc<Deck>, rate: u32) -> Result<Self, String> {
         let performance = deck.lock().performance().clone();
-        let channels = channels(&performance.instruments);
-        let count = channels.iter().map(|(synth, _)| synth + 1).max();
-        let mut synths = (0..count.unwrap_or(1))
+        let channels = channels(&performance);
+        let mut synths = (0..channels.synths)
             .map(|_| Synth::new(rate))
             .collect::<Result<Vec<_>, _>>()?;
-        for (instrument, &(synth, channel)) in performance.instruments.iter().zip(&channels) {
-            synths[synth].send(PROGRAM, channel, (instrument.program, 0), 0);
+        for ((synth, channel), program) in channels.programs {
+            synths[synth].send(PROGRAM, channel, (program, 0), 0);
         }
         Ok(Self {
             deck,
             synths,
-            channels,
+            channels: channels.parts,
             rate,
             frame: 0,
             idle: usize::MAX,
@@ -284,8 +379,11 @@ impl ScoreSource {
                 Sound::Click { accent: true } => (None, NOTE_ON, (CLICKS.0, 120)),
                 Sound::Click { accent: false } => (None, NOTE_ON, (CLICKS.1, 95)),
             };
-            let place = part.map_or(Some(&(0, PERCUSSION)), |part| self.channels.get(part));
-            if let Some(&(synth, channel)) = place {
+            let place = match part {
+                Some(part) => self.channels.get(part).copied().flatten(),
+                None => Some((0, PERCUSSION)),
+            };
+            if let Some((synth, channel)) = place {
                 self.synths[synth].send(status, channel, data, after);
             }
         }
@@ -300,12 +398,8 @@ impl ScoreSource {
         }
         self.frame += BLOCK as u64;
     }
-}
 
-impl Iterator for ScoreSource {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
+    fn sample(&mut self) -> Option<f32> {
         if self.used == self.block.len() {
             // Between blocks, so a whole number of frames has been given.
             if self.deck.is_closed() {
@@ -316,6 +410,14 @@ impl Iterator for ScoreSource {
         let sample = self.block[self.used];
         self.used += 1;
         Some(sample)
+    }
+}
+
+impl Iterator for ScoreSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.player.as_mut()?.sample()
     }
 }
 
@@ -342,7 +444,7 @@ impl rodio::Source for ScoreSource {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
-    use omni_core::score::{Performance, PlayedNote};
+    use omni_core::score::{Instrument, PlayedNote};
 
     const RATE: u32 = 44_100;
 
@@ -446,11 +548,79 @@ mod tests {
         assert!(source.count() < BLOCK * 2);
     }
 
+    /// A note for every part.
+    fn all_playing(instruments: Vec<Instrument>) -> Performance {
+        let mut performance = Performance::default();
+        let notes = (0..instruments.len()).map(|part| PlayedNote {
+            at: 0.,
+            end: 500.,
+            part,
+            key: 69,
+            velocity: 100,
+        });
+        performance.notes = notes.collect();
+        performance.instruments = instruments;
+        performance.length = 500.;
+        performance
+    }
+
+    #[test]
+    fn parts_without_notes_get_no_synthesizer() {
+        // Listed parts, of which the first and last have notes.
+        let deck = deck(vec![Instrument::default(); 400]);
+        let source = ScoreSource::new(deck, RATE).unwrap();
+        let player = source.player.as_ref().unwrap();
+        assert_eq!(player.synths.len(), 1);
+        assert_eq!(
+            (player.channels[0], player.channels[1], player.channels[399]),
+            (Some((0, 0)), None, Some((0, 1)))
+        );
+    }
+
+    #[test]
+    fn many_parts_share_a_few_synthesizers() {
+        let mut instruments = vec![Instrument::default(); 400];
+        instruments[7].program = 73;
+        instruments[399].program = 73;
+        instruments[398].program = 12;
+        let given = channels(&all_playing(instruments));
+        assert_eq!(given.synths, MAX_SYNTHS);
+        let places = given.parts.iter().flatten();
+        assert!(places.clone().all(|(synth, _)| *synth < MAX_SYNTHS));
+        assert_eq!(places.count(), 400, "all are heard");
+        // One past the last channel joins its instrument, and changes none.
+        assert_eq!(given.parts[399], given.parts[7]);
+        assert_eq!(given.programs.len(), MAX_SYNTHS * PITCHED);
+    }
+
+    /// The mixer drops a source that ended on the audio thread.
+    #[test]
+    fn the_audio_thread_never_frees_the_deck() {
+        let deck = deck(flute_and_drums());
+        let (freed, told) = std::sync::mpsc::channel();
+        deck.freed.set(freed).unwrap();
+        let mut source = ScoreSource::new(deck.clone(), RATE).unwrap();
+        deck.close();
+        drop(deck);
+        let audio = std::thread::spawn(move || {
+            assert_eq!(source.next(), None);
+            drop(source);
+            std::thread::current().id()
+        });
+        let audio = audio.join().unwrap();
+        let freed = told.recv_timeout(Duration::from_secs(10));
+        assert_ne!(freed.expect("the deck leaks"), audio);
+    }
+
     #[test]
     fn every_pitched_part_has_a_channel_of_its_own() {
         let mut instruments = vec![Instrument::default(); 32];
         instruments[3].percussion = true;
-        let places = channels(&instruments);
+        let places: Vec<_> = channels(&all_playing(instruments.clone()))
+            .parts
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
         assert_eq!(places[3], (0, PERCUSSION));
         assert_eq!(
             (places[0], places[10], places[16]),
