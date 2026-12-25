@@ -115,7 +115,7 @@ pub(super) const fn source_views(
 
 /// The toolbar state of an editor document. A scratch tab has none until its
 /// content is recognized as JSON.
-pub(super) fn live(workspace: &Workspace, tab: Id) -> Option<ToolbarLive> {
+pub(super) fn live(workspace: &Workspace, tab: Id, cx: &gpui::App) -> Option<ToolbarLive> {
     let Some(Resource::Editor(doc)) = workspace.state.tab(tab).map(|t| &t.resource) else {
         return None;
     };
@@ -125,7 +125,11 @@ pub(super) fn live(workspace: &Workspace, tab: Id) -> Option<ToolbarLive> {
     }
     let preview = workspace.preview_only(tab);
     let mut active = Vec::new();
+    let mut rows = Vec::new();
     let (decl, split) = if let Some((_, split)) = workspace.score_mode(tab) {
+        if let Some(score) = workspace.score_view(tab) {
+            rows.push((super::score::PARTS_ID, score.read(cx).part_toolbar_rows()));
+        }
         (&super::score::DECL, split)
     } else if path.is_some_and(|p| omni_core::viewer::is_html_path(p)) {
         if workspace.html_outline_state(tab).1 {
@@ -158,6 +162,7 @@ pub(super) fn live(workspace: &Workspace, tab: Id) -> Option<ToolbarLive> {
             _ => 1,
         },
         active,
+        rows,
         ..ToolbarLive::new(decl)
     })
 }

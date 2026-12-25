@@ -1800,6 +1800,15 @@ impl ModelView {
             Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleSourceSplit)) => {
                 self.shell.load.probed
             }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleAnnotationTool)) => {
+                self.mesh.is_some()
+            }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::DeleteSelectedAnnotation)) => {
+                self.selected.is_some()
+            }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::SaveAnnotationsCopy)) => {
+                !self.annotations.is_empty() || self.annotations_saved_json.is_some()
+            }
             Command::ExportMesh => self.exportable_mesh(),
             _ => true,
         }
@@ -1863,6 +1872,28 @@ impl TabCapabilities for Entity<ModelView> {
     }
     fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
         self.read(cx).offers_command(command)
+    }
+
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        let view = self.read(cx);
+        match command {
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ToggleAnnotationTool))
+                if view.mesh.is_none() =>
+            {
+                Some("Model has not finished loading".into())
+            }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::DeleteSelectedAnnotation))
+                if view.selected.is_none() =>
+            {
+                Some("Select an annotation first".into())
+            }
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::SaveAnnotationsCopy))
+                if view.annotations.is_empty() && view.annotations_saved_json.is_none() =>
+            {
+                Some("No annotations to save".into())
+            }
+            _ => None,
+        }
     }
 
     fn activity(&self, _: &App) -> Activity {
@@ -1931,10 +1962,17 @@ impl TabCapabilities for Entity<ModelView> {
             }
         });
     }
-    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        Some(crate::toolbar::ToolbarLive::new(
-            &crate::toolbar::model3d::DECL,
-        ))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let mut active = Vec::new();
+        if self.read(cx).annotation_tool {
+            active.push(Command::Viewer(ViewerCommand::Model3d(
+                Model3dCommand::ToggleAnnotationTool,
+            )));
+        }
+        Some(crate::toolbar::ToolbarLive {
+            active,
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::model3d::DECL)
+        })
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.focus_handle(cx))

@@ -502,7 +502,7 @@ impl Workspace {
         }
         view.capabilities()
             .toolbar(cx)
-            .or_else(|| text::live(self, tab))
+            .or_else(|| text::live(self, tab, cx))
     }
 
     /// Whether `tab` shows a toolbar in its pane.

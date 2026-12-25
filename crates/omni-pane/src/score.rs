@@ -498,6 +498,27 @@ impl ScoreView {
         }
     }
 
+    /// Toolbar rows for muting and soloing each part during playback (#728).
+    pub(crate) fn part_toolbar_rows(&self) -> Vec<crate::toolbar::LiveRow> {
+        let Some(score) = self.score.as_ref() else {
+            return Vec::new();
+        };
+        score
+            .parts
+            .iter()
+            .enumerate()
+            .flat_map(|(index, part)| {
+                self.part_toggles(index)
+                    .into_iter()
+                    .map(move |toggle| crate::toolbar::LiveRow {
+                        label: format!("{} {}", toggle.tooltip, part.name),
+                        command: toggle.command,
+                        active: Some(toggle.on),
+                    })
+            })
+            .collect()
+    }
+
     /// What the view can run right now: its pages, problems and playback.
     /// Whether the score is plain or packed is the registry's scope.
     pub(crate) fn offers_command(&self, command: &Command) -> bool {
@@ -797,7 +818,7 @@ impl TabCapabilities for Entity<ScoreView> {
     ) -> Option<crate::media_inspector::InspectorMedia> {
         let view = self.read(cx);
         let score = view.score.clone()?;
-        let parts = score.parts.iter().enumerate().map(|(index, part)| {
+        let parts = score.parts.iter().map(|part| {
             let staves = match part.staves {
                 1 => String::new(),
                 n => format!("{n} staves"),
@@ -805,7 +826,7 @@ impl TabCapabilities for Entity<ScoreView> {
             crate::media_inspector::InspectorPart {
                 name: part.name.clone(),
                 details: staves,
-                toggles: view.part_toggles(index),
+                toggles: Vec::new(),
             }
         });
         Some(crate::media_inspector::InspectorMedia {
@@ -856,11 +877,16 @@ impl TabCapabilities for Entity<ScoreView> {
         });
     }
     fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let view = self.read(cx);
+        let decl = if view.has_source() {
+            &crate::toolbar::score::DECL
+        } else {
+            &crate::toolbar::score::PACKED
+        };
         Some(crate::toolbar::ToolbarLive {
-            // Without plain MusicXML there is no source to switch to.
-            shown: self.read(cx).has_source(),
             editing: false,
-            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::score::DECL)
+            rows: vec![(crate::toolbar::score::PARTS_ID, view.part_toolbar_rows())],
+            ..crate::toolbar::ToolbarLive::new(decl)
         })
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
