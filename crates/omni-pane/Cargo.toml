@@ -111,6 +111,9 @@ objc2-core-audio-types = { version = "0.3", default-features = false, features =
 security-framework = "3"
 
 [dev-dependencies]
+# The adapter gpui_platform attaches to each window, for testing embedded views
+# against it (#677). MIT/Apache-2.0.
+accesskit_macos = "=0.26.3"
 tempfile = "3"
 lopdf = { version = "0.48", default-features = false }
 flate2 = "1"

@@ -1,0 +1,168 @@
+use gpui::accesskit::{
+    ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Rect, Role, Tree, TreeId,
+    TreeUpdate,
+};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+use objc2_app_kit::{NSBackingStoreType, NSTextView, NSView, NSWindow, NSWindowStyleMask};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
+
+#[test]
+fn embedded_views_stay_in_the_window() {
+    crate::main_thread_test::on_main_thread("native_accessibility");
+}
+
+/// Stands in for GPUI: a window node holding one button in the lower left.
+struct Interface;
+
+impl ActivationHandler for Interface {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        let mut window = Node::new(Role::Window);
+        window.set_children([NodeId(1)]);
+        let mut button = Node::new(Role::Button);
+        button.set_label("Painted");
+        button.set_bounds(Rect::new(0., 200., 100., 300.));
+        Some(TreeUpdate {
+            nodes: vec![(NodeId(0), window), (NodeId(1), button)],
+            tree: Some(Tree::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+        })
+    }
+}
+
+impl ActionHandler for Interface {
+    fn do_action(&mut self, _: ActionRequest) {}
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+fn text_view(name: &str, frame: NSRect, mtm: MainThreadMarker) -> Retained<NSTextView> {
+    let view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
+    view.setString(&objc2_foundation::NSString::from_str(name));
+    view
+}
+
+/// The window's content as assistive technology sees it.
+struct Content(Retained<NSView>);
+
+impl Content {
+    fn children(&self) -> Vec<Retained<AnyObject>> {
+        let children: Option<Retained<NSArray>> =
+            unsafe { msg_send![&*self.0, accessibilityChildren] };
+        children.unwrap().to_vec()
+    }
+
+    /// How often `view` is listed.
+    fn lists(&self, view: &NSView) -> usize {
+        let listed = self.children();
+        let view = std::ptr::from_ref(view).cast::<AnyObject>();
+        listed
+            .iter()
+            .filter(|c| Retained::as_ptr(c) == view)
+            .count()
+    }
+
+    fn at(&self, x: f64, y: f64) -> *mut AnyObject {
+        let point = self
+            .0
+            .window()
+            .unwrap()
+            .convertPointToScreen(NSPoint::new(x, y));
+        unsafe { msg_send![&*self.0, accessibilityHitTest: point] }
+    }
+
+    fn focused(&self) -> *mut AnyObject {
+        unsafe { msg_send![&*self.0, accessibilityFocusedUIElement] }
+    }
+}
+
+fn is(found: *mut AnyObject, view: &NSView) -> bool {
+    std::ptr::eq(found, std::ptr::from_ref(view).cast())
+}
+
+fn is_painted(found: *mut AnyObject) -> bool {
+    unsafe { found.as_ref() }.is_some_and(|found| found.class().name() == c"AccessKitNode")
+}
+
+pub(crate) fn embedded_views(mtm: MainThreadMarker) {
+    let window = unsafe {
+        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect(0., 0., 400., 300.),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        window.setReleasedWhenClosed(false);
+        window
+    };
+    let content = window.contentView().unwrap();
+    // GPUI paints into a view of its own, which holds the embedded ones.
+    let host = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+    content.addSubview(&host);
+    let mut adapter = unsafe {
+        accesskit_macos::SubclassingAdapter::for_window(
+            Retained::as_ptr(&window).cast_mut().cast(),
+            Interface,
+            Interface,
+        )
+    };
+    super::keep_embedded_views(&host);
+    super::keep_embedded_views(&host);
+    let content = Content(content);
+
+    // Nothing embedded: only what the interface paints.
+    assert_eq!(content.children().len(), 1);
+    assert!(is_painted(content.at(50., 50.)));
+
+    // Shown.
+    let web = text_view("web", rect(200., 0., 200., 300.), mtm);
+    let video = text_view("video", rect(0., 200., 100., 100.), mtm);
+    host.addSubview(&web);
+    host.addSubview(&video);
+    assert_eq!(content.children().len(), 3);
+    assert_eq!((content.lists(&web), content.lists(&video)), (1, 1));
+    assert!(is(content.at(300., 150.), &web));
+    assert!(is(content.at(50., 250.), &video));
+    assert!(is_painted(content.at(50., 50.)));
+
+    // Focus follows the keyboard into an embedded view and back out.
+    adapter.update_view_focus_state(true);
+    assert!(is_painted(content.focused()));
+    // macOS asks the view with the keyboard, which is GPUI's own.
+    let asked: *mut AnyObject = unsafe { msg_send![&*host, accessibilityFocusedUIElement] };
+    assert!(is_painted(asked));
+    assert!(window.makeFirstResponder(Some(&web)));
+    assert!(is(content.focused(), &web));
+    assert!(window.makeFirstResponder(None));
+    assert!(is_painted(content.focused()));
+
+    // Hidden, itself or with what holds it.
+    web.setHidden(true);
+    assert_eq!((content.lists(&web), content.lists(&video)), (0, 1));
+    assert!(is_painted(content.at(300., 150.)));
+    web.setHidden(false);
+    host.setHidden(true);
+    assert_eq!(content.children().len(), 1);
+    host.setHidden(false);
+    assert_eq!(content.children().len(), 3);
+
+    // Laid out beyond the window, where a player waits for its first frame.
+    video.setFrameOrigin(NSPoint::new(400., 0.));
+    assert_eq!(content.lists(&video), 0);
+
+    // Removed.
+    web.removeFromSuperview();
+    video.removeFromSuperview();
+    assert_eq!(content.children().len(), 1);
+    assert!(is_painted(content.at(300., 150.)));
+
+    // GPUI drops its adapter before the window closes.
+    host.addSubview(&web);
+    drop(adapter);
+    assert_eq!(content.lists(&web), 1);
+}
