@@ -170,17 +170,17 @@ fn protect_then_unlock_round_trips_a_utf8_password(cx: &mut TestAppContext) {
 
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::ProtectPdf, window, cx));
     h.update(|view, window, cx| view.write_permissions(false, window, cx));
-    assert!(h.read(|view| !view.saving_pdf), "a password is required");
+    assert!(h.read(|view| !view.is_saving()), "a password is required");
     typed(&mut h, ["", "", "Cafe\u{301}-пароль"]);
     h.update(|view, window, cx| view.write_permissions(false, window, cx));
-    h.settle(|view| !view.saving_pdf && view.probed && view.info.protected && view.doc.is_some());
+    h.settle(|view| !view.is_saving() && view.probed && view.info.protected && view.doc.is_some());
     let locked = fs::read(&h.path).unwrap();
     assert!(Document::load_mem(&locked).unwrap().was_encrypted());
 
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::UnlockPdf, window, cx));
     typed(&mut h, ["Café-пароль", "", ""]);
     h.update(|view, window, cx| view.write_permissions(false, window, cx));
-    h.settle(|view| !view.saving_pdf && view.probed && !view.info.protected && view.doc.is_some());
+    h.settle(|view| !view.is_saving() && view.probed && !view.info.protected && view.doc.is_some());
     let plain = Document::load_mem(&fs::read(&h.path).unwrap()).unwrap();
     assert!(!plain.was_encrypted() && !plain.is_encrypted());
 }

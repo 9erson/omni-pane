@@ -90,7 +90,7 @@ impl PdfView {
 
     /// Add the reviewed text to the open document: undoable, saved by ⌘S.
     pub(super) fn apply_ocr(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.page_mutation || self.saving_pdf || self.exporting.is_some() {
+        if self.page_mutation || self.is_saving() || self.exporting.is_some() {
             return;
         }
         if self.form_busy() || self.form_draft || self.shape_text_draft {

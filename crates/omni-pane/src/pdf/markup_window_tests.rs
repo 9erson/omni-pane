@@ -48,7 +48,7 @@ fn shape(kind: ShapeKind, slot: usize) -> CanvasShape {
 }
 
 fn idle(view: &PdfView) -> bool {
-    !view.page_mutation && !view.saving_pdf && view.form_queue.is_empty()
+    !view.page_mutation && !view.is_saving() && view.form_queue.is_empty()
 }
 
 /// Page objects in the saved file, as pdfium counts them.

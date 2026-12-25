@@ -471,16 +471,47 @@ impl ViewerShell {
         ) -> Result<(), String>
         + 'static,
     ) -> gpui::Task<Result<(), String>> {
+        self.run_save_reply(
+            cx,
+            shell_mut,
+            plan,
+            |cx| cx.background_executor().spawn(async move { work() }),
+            complete,
+        )
+    }
+
+    /// [`Self::run_save_with`] for a writer that answers later instead of
+    /// returning: `start` hands the work over (to the PDF worker's thread)
+    /// and returns the reply to wait for, so the UI thread never blocks.
+    /// It runs only once the saving flag is taken, so a refused second
+    /// save never reaches the writer.
+    pub(crate) fn run_save_reply<V: 'static, T: 'static, F>(
+        &mut self,
+        cx: &mut Context<V>,
+        shell_mut: impl Fn(&mut V) -> &mut ViewerShell + Copy + 'static,
+        plan: crate::save_flow::SavePlan,
+        start: impl FnOnce(&mut Context<V>) -> F,
+        complete: impl FnOnce(
+            &mut V,
+            &mut Context<V>,
+            Result<(T, crate::file_watch::Stamp), crate::save_flow::SaveFailure>,
+        ) -> Result<(), String>
+        + 'static,
+    ) -> gpui::Task<Result<(), String>>
+    where
+        F: Future<Output = Result<(T, crate::file_watch::Stamp), crate::save_flow::SaveFailure>>
+            + 'static,
+    {
         if let Err(message) = self.flow.try_begin(&plan.busy) {
             return gpui::Task::ready(Err(message));
         }
         cx.notify();
         let target = self.watch.target();
-        let background = cx.background_executor().spawn(async move { work() });
+        let reply = start(cx);
         let stale = plan.stale.clone();
         let closed = plan.closed.clone();
         cx.spawn(async move |weak, cx| {
-            let result = background.await;
+            let result = reply.await;
             weak.update(cx, |this, cx| {
                 let judged = {
                     let shell = shell_mut(this);
@@ -569,6 +600,100 @@ mod tests {
                 crate::viewer_commands::PdfCommand::NextPage
             )
         )));
+    }
+
+    struct Saver {
+        shell: ViewerShell,
+        told: Vec<Result<(), &'static str>>,
+    }
+
+    type Reply = futures::channel::oneshot::Sender<
+        Result<((), crate::file_watch::Stamp), crate::save_flow::SaveFailure>,
+    >;
+
+    /// Start a save whose writer answers when the test says so.
+    fn save_later(saver: &gpui::Entity<Saver>, cx: &mut gpui::TestAppContext) -> Option<Reply> {
+        let mut sender = None;
+        saver.update(cx, |saver, cx| {
+            let plan =
+                crate::save_flow::SavePlan::new("busy".into(), "moved".into(), "closed".into());
+            saver
+                .shell
+                .run_save_reply(
+                    cx,
+                    |saver: &mut Saver| &mut saver.shell,
+                    plan,
+                    |_| {
+                        let (reply, rx) = futures::channel::oneshot::channel();
+                        sender = Some(reply);
+                        crate::save_flow::worker_reply(rx, "gone")
+                    },
+                    |saver, _, result| {
+                        use crate::save_flow::SaveFailure::*;
+                        saver.told.push(match &result {
+                            Ok(_) => Ok(()),
+                            Err(Conflict(_)) => Err("conflict"),
+                            Err(Refused(_)) => Err("refused"),
+                            Err(Failed(_)) => Err("failed"),
+                        });
+                        result.map(|_| ()).map_err(|failure| failure.message())
+                    },
+                )
+                .detach();
+        });
+        cx.run_until_parked();
+        sender
+    }
+
+    /// #694: a save that waits for a worker's reply stays the only save
+    /// until the reply arrives, and every way it can end is reported once.
+    #[gpui::test]
+    fn a_save_waits_for_its_workers_reply(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.pdf");
+        std::fs::write(&path, "saved").unwrap();
+        let stamp = crate::file_watch::Stamp::read(&path);
+        let saver = cx.new(|cx| Saver {
+            shell: ViewerShell::new(&path, Arc::new(|_, _, _| {}), cx),
+            told: Vec::new(),
+        });
+
+        let reply = save_later(&saver, cx).expect("the writer starts");
+        assert!(saver.read_with(cx, |s, _| s.told.is_empty() && s.shell.skip_reload(false)));
+        assert!(
+            save_later(&saver, cx).is_none(),
+            "a second save never starts"
+        );
+        saver.update(cx, |s, _| s.shell.watch.bump());
+        reply.send(Ok(((), stamp))).unwrap();
+        cx.run_until_parked();
+        saver.read_with(cx, |s, _| {
+            assert_eq!(s.told, [Ok(())], "a refresh does not lose the result");
+            assert_eq!(s.shell.watch.observed(), Some(stamp));
+            assert!(!s.shell.skip_reload(false));
+        });
+
+        let conflict = crate::save_flow::SaveFailure::Conflict("changed on disk".into());
+        let reply = save_later(&saver, cx).unwrap();
+        reply.send(Err(conflict)).unwrap();
+        cx.run_until_parked();
+        drop(save_later(&saver, cx).expect("a failed save can be retried"));
+        cx.run_until_parked();
+        let reply = save_later(&saver, cx).expect("so can one whose worker vanished");
+        saver.update(cx, |s, _| s.shell.watch.set_path("other.pdf".into()));
+        reply.send(Ok(((), stamp))).unwrap();
+        cx.run_until_parked();
+        saver.read_with(cx, |s, _| {
+            assert_eq!(
+                s.told,
+                [Ok(()), Err("conflict"), Err("failed"), Err("failed")]
+            );
+            assert_eq!(
+                s.shell.watch.observed(),
+                None,
+                "the new file is not touched"
+            );
+        });
     }
 
     /// Spec #473: the shell-owned watch-reload predicate skips auto-reload

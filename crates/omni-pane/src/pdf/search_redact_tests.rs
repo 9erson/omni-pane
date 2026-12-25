@@ -138,7 +138,7 @@ fn reviewed_hits_are_destroyed_and_verified_in_copy_and_in_place(cx: &mut TestAp
         view.begin_redaction_confirmation(cx);
         view.save_edits_redacted(cx).detach();
     });
-    h.settle(|view| !view.saving_pdf);
+    h.settle(|view| !view.is_saving());
     let status = h.read(|view| view.edit_status.clone()).unwrap();
     assert!(status.contains("Verified"), "{status}");
     assert!(!holds(&fs::read(&h.path).unwrap(), "078-05-1120"));
@@ -159,7 +159,7 @@ fn a_copy_hidden_elsewhere_refuses_the_write(cx: &mut TestAppContext) {
     assert!(!h.path.with_file_name("form-redacted.pdf").exists());
 
     h.update(|view, _, cx| view.save_edits_redacted(cx).detach());
-    h.settle(|view| !view.saving_pdf);
+    h.settle(|view| !view.is_saving());
     assert_eq!(fs::read(&h.path).unwrap(), original);
     assert!(h.read(|view| view.is_dirty()), "the marks are kept");
 }
@@ -260,4 +260,47 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
         assert!(doc.tx.send(WorkerReq::Serialize { doc_id, reply }).is_ok());
     });
     assert!(smol::block_on(rx).unwrap().is_ok());
+}
+
+#[gpui::test]
+fn a_redacted_save_that_cannot_publish_keeps_marks_and_history(cx: &mut TestAppContext) {
+    use super::super::save_tests::{ELSEWHERE, assert_only};
+    let original = fixture(None);
+    let Some(mut h) = Harness::open(cx, "search-redact-conflict", &original) else {
+        return;
+    };
+    assert_eq!(search(&mut h, &[2]).len(), 1);
+    h.update(|view, window, cx| view.mark_redact_hits(window, cx));
+    h.settle(|view| !view.page_mutation);
+    fs::write(&h.path, ELSEWHERE).unwrap();
+    let save = h.update(|view, _, cx| view.save_edits_redacted(cx));
+    h.settle(|view| !view.is_saving());
+    assert!(
+        smol::block_on(save)
+            .unwrap_err()
+            .contains("changed on disk")
+    );
+    assert_eq!(fs::read(&h.path).unwrap(), ELSEWHERE);
+    assert_only(&h, &["form.pdf"]);
+    assert_eq!(h.read(|view| view.pending_redactions().len()), 1);
+
+    // The worker still holds the unredacted document and its history.
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    h.settle(|view| !view.page_mutation);
+    assert!(h.read(|view| view.pending_redactions().is_empty() && !view.is_dirty()));
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Redo, window, cx));
+    h.settle(|view| !view.page_mutation);
+
+    // With the file back, the confirmation's own button finishes the job.
+    fs::write(&h.path, &original).unwrap();
+    let stamp = Stamp::read(&h.path);
+    h.update(|view, _, cx| {
+        view.info.stamp = stamp;
+        view.begin_redaction_confirmation(cx);
+    });
+    let button = h.cx.debug_bounds("pdf-redaction-save").expect("button");
+    h.cx.simulate_click(button.center(), Default::default());
+    h.settle(|view| !view.is_saving() && !view.is_dirty());
+    assert!(!holds(&fs::read(&h.path).unwrap(), "078-05-1120"));
+    assert!(h.read(|view| !view.can_undo()), "nothing leads back");
 }

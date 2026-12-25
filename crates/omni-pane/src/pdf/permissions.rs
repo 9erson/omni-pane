@@ -119,7 +119,7 @@ impl PdfView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.permission_dialog.is_some() || self.saving_pdf || self.exporting.is_some() {
+        if self.permission_dialog.is_some() || self.is_saving() || self.exporting.is_some() {
             return;
         }
         if let Some(reason) = self
@@ -173,7 +173,7 @@ impl PdfView {
     }
 
     pub(super) fn close_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_pdf {
+        if self.is_saving() {
             return;
         }
         self.permission_dialog = None;
@@ -195,7 +195,7 @@ impl PdfView {
     }
 
     pub(super) fn write_permissions(&mut self, copy: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_pdf || self.page_mutation || self.doc.is_none() {
+        if self.is_saving() || self.page_mutation || self.doc.is_none() {
             return;
         }
         if !copy {
@@ -329,7 +329,7 @@ impl PdfView {
                         Input::new(field)
                             .aria_label(label)
                             .small()
-                            .disabled(self.saving_pdf),
+                            .disabled(self.is_saving()),
                     ),
                 )
         };
@@ -388,8 +388,8 @@ impl PdfView {
                 Checkbox::new(("pdf-allow", i))
                     .label(label)
                     .checked(dialog.allowed[i])
-                    .when(self.saving_pdf, |tick| tick.disabled(true))
-                    .when(!self.saving_pdf, |tick| {
+                    .when(self.is_saving(), |tick| tick.disabled(true))
+                    .when(!self.is_saving(), |tick| {
                         tick.on_tick(cx.listener(move |this, checked: &bool, _, cx| {
                             if let Some(dialog) = &mut this.permission_dialog {
                                 dialog.allowed[i] = *checked;
@@ -406,7 +406,7 @@ impl PdfView {
                     }),
             );
         }
-        let busy = self.saving_pdf;
+        let busy = self.is_saving();
         let disabled = busy
             || dialog
                 .current

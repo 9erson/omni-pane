@@ -137,7 +137,7 @@ impl PdfView {
             Some("Wait for an unlocked PDF to finish loading")
         } else if self.info.protected {
             Some("Remove password protection before signing (Unlock PDF…)")
-        } else if self.is_dirty() || self.page_mutation || self.saving_pdf {
+        } else if self.is_dirty() || self.page_mutation || self.is_saving() {
             Some("Save or revert your edits before signing")
         } else {
             None
@@ -178,7 +178,7 @@ impl PdfView {
     }
 
     pub(super) fn close_sign_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_pdf {
+        if self.is_saving() {
             return;
         }
         self.sign_panel = None;
@@ -293,7 +293,7 @@ impl PdfView {
     }
 
     pub(super) fn sign_pdf(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving_pdf {
+        if self.is_saving() {
             return;
         }
         let job = match self.sign_job(copy, cx) {
@@ -343,7 +343,7 @@ impl PdfView {
     }
 
     pub(super) fn sign_panel_view(&self, panel: &SignPanel, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.saving_pdf;
+        let busy = self.is_saving();
         let row = |label: &'static str, content: AnyElement| {
             div()
                 .flex()

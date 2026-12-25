@@ -650,16 +650,18 @@ impl PdfView {
                                     "pdf-redaction-save",
                                     gpui_component::Size::Small,
                                 )
+                                .debug_selector(|| "pdf-redaction-save".into())
                                 .primary()
-                                .label(if self.saving_pdf {
+                                .label(if self.is_saving() {
                                     "Saving…"
                                 } else {
                                     "Redact and Save"
                                 })
                                 .on_press_unless(
-                                    self.saving_pdf || self.page_mutation,
+                                    self.is_saving() || self.page_mutation,
                                     cx.listener(|this, _, _, cx| {
-                                        let _ = this.save_edits_redacted(cx);
+                                        // Dropping the task would cancel its completion.
+                                        this.save_edits_redacted(cx).detach();
                                     }),
                                 ),
                             )
@@ -670,7 +672,7 @@ impl PdfView {
                                 )
                                 .label("Save Redacted Copy")
                                 .on_press_unless(
-                                    self.saving_pdf || self.page_mutation,
+                                    self.is_saving() || self.page_mutation,
                                     cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
                                 ),
                             )
@@ -681,7 +683,7 @@ impl PdfView {
                                 )
                                 .label("Cancel")
                                 .on_press_unless(
-                                    self.saving_pdf,
+                                    self.is_saving(),
                                     cx.listener(|this, _, _, cx| {
                                         this.cancel_redaction_confirmation(cx)
                                     }),

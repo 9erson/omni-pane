@@ -402,7 +402,7 @@ fn saving_mid_edit_writes_the_typed_text(cx: &mut TestAppContext) {
     h.click(name);
     h.type_text("Ada Lovelace");
     let save = h.update(|view, _, cx| view.save_edits(cx));
-    h.settle(|view| !view.is_dirty() && !view.saving_pdf && !view.form_busy());
+    h.settle(|view| !view.is_dirty() && !view.is_saving() && !view.form_busy());
     assert_eq!(smol::block_on(save), Ok(()));
     assert_eq!(h.saved_value("FullName").as_deref(), Some("Ada Lovelace"));
 }
@@ -420,7 +420,7 @@ fn text_the_form_cannot_show_stays_in_the_open_editor(cx: &mut TestAppContext) {
     assert_eq!(h.editing().as_deref(), Some("FullName#0"));
     assert!(h.read(|view| view.is_dirty()));
     let save = h.update(|view, _, cx| view.save_edits(cx));
-    h.settle(|view| !view.saving_pdf);
+    h.settle(|view| !view.is_saving());
     assert!(smol::block_on(save).is_err(), "a close must keep the tab");
     h.keys("escape");
     assert!(!h.read(|view| view.is_dirty()));

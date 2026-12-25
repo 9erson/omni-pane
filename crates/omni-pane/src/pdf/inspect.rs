@@ -145,6 +145,9 @@ impl PdfView {
         if fs::metadata(&path).is_ok_and(|m| m.permissions().readonly()) {
             return self.refuse_keywords("Read-only PDF · save a copy instead", cx);
         }
+        if self.is_saving() {
+            return self.refuse_keywords("PDF save already in progress", cx);
+        }
         let expected = self.info.stamp;
         let plan = SavePlan::new(
             "Saving keywords…".into(),

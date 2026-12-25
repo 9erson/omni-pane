@@ -91,7 +91,7 @@ impl PdfView {
     fn metadata_blocker(&self) -> Option<&'static str> {
         if self.info.protected || self.doc.is_none() {
             Some("Locked PDF · its metadata and outline can't be changed")
-        } else if self.is_dirty() || self.page_mutation || self.saving_pdf {
+        } else if self.is_dirty() || self.page_mutation || self.is_saving() {
             Some("Save or revert your edits first")
         } else {
             None
@@ -117,7 +117,7 @@ impl PdfView {
         if self.info.protected || self.doc.is_none() {
             return self.refuse_metadata("Locked PDF · it can't be compressed", cx);
         }
-        if self.is_dirty() || self.page_mutation || self.saving_pdf {
+        if self.is_dirty() || self.page_mutation || self.is_saving() {
             return self.refuse_metadata("Save or revert your edits first", cx);
         }
         // Deferred: the sheet reads this view as it opens.

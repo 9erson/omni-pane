@@ -48,6 +48,8 @@ pub(crate) use thumbs::register_thumbnail_pages;
 mod copy_guard;
 mod redact;
 mod repair;
+#[cfg(test)]
+mod save_tests;
 mod search_redact;
 mod shapes;
 mod signatures;
@@ -56,6 +58,7 @@ mod slides;
 mod stamp;
 use super::{Command, name};
 use crate::file_watch::Stamp;
+use crate::save_flow::{SaveFailure, SavePlan};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::SetText as _;
 use export::{Export, Format};
@@ -494,17 +497,17 @@ enum WorkerReq {
         reply: oneshot::Sender<Result<(i32, u32), String>>,
     },
     /// Atomic in-place save of the edited document (#438): serialize in the
-    /// worker, re-verify the on-disk stamp just before the rename, and
+    /// worker, replace the file through the shared publish step (#694), and
     /// report the fresh stamp so the watch lifecycle re-arms. Pending
     /// redaction edits (#445) scrub the staged copy first — after the
     /// user's explicit confirmation, so nothing is destroyed silently.
     SaveDocument {
         doc_id: u64,
         path: PathBuf,
-        expected: Option<Stamp>,
+        expected: Stamp,
         redactions: Vec<PageRedaction>,
         check: Option<search_redact::RedactionCheck>,
-        reply: oneshot::Sender<Result<SaveOutcome, String>>,
+        reply: oneshot::Sender<Result<SaveOutcome, SaveFailure>>,
     },
     /// Serialize the current (edited) document into a never-overwrite
     /// sibling copy (#438); the original file is never touched. Pending
@@ -1072,21 +1075,21 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                         Some(check) => check.prepare(pdfium, bytes),
                         None => Ok(bytes),
                     })
+                    // Nothing has been written up to here.
+                    .map_err(SaveFailure::Refused)
                     .and_then(|bytes| {
                         // Load before writing, so the swap below cannot fail
                         // once the file is replaced.
                         let scrubbed = if redactions.is_empty() {
                             None
                         } else {
-                            Some(
-                                pdfium
-                                    .load_pdf_from_byte_vec(bytes.clone(), None)
-                                    .map_err(|_| "Cannot verify the redacted PDF".to_owned())?,
-                            )
+                            Some(pdfium.load_pdf_from_byte_vec(bytes.clone(), None).map_err(
+                                |_| SaveFailure::failed("Cannot verify the redacted PDF"),
+                            )?)
                         };
-                        save_pdf_atomic(&path, &bytes, expected)?;
+                        let stamp = crate::save_flow::publish(&path, &bytes, Some(expected), None)?;
                         if let Some(check) = &check {
-                            check.confirm(pdfium, &path)?;
+                            check.confirm(pdfium, &path).map_err(SaveFailure::Failed)?;
                         }
                         // Permanent: the live document becomes the saved
                         // bytes and every earlier snapshot is dropped.
@@ -1095,7 +1098,6 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                             history.remove(&doc_id);
                             marked_docs.remove(&doc_id);
                         }
-                        let stamp = Stamp::read(&path);
                         Ok(SaveOutcome {
                             stamp,
                             file_size: stamp.len,
@@ -3000,9 +3002,9 @@ impl PdfView {
                 // spreadsheet viewer — unsaved edits are never silently
                 // discarded. Saving is refused too (the disk stamp moved),
                 // so Revert to Saved is the way back to the external copy.
-                if this.is_dirty()
-                    || this.page_mutation
+                if this.shell.skip_reload(this.is_dirty())
                     || this.saving_pdf
+                    || this.page_mutation
                     || this.permission_dialog.is_some()
                 {
                     this.edit_status =
@@ -3615,10 +3617,16 @@ impl PdfView {
     /// Whether page edits may run right now, with the honest refusal reason.
     /// Permission-restricted documents and failed opens never edit.
     fn page_edit_blocker(&self) -> Option<&'static str> {
-        if self.saving_pdf || self.permission_dialog.is_some() {
+        if self.is_saving() || self.permission_dialog.is_some() {
             return Some("Finish saving or close Edit Permissions first");
         }
         omni_core::pdf_edit::page_edit_blocker(self.info.protected, self.doc.is_some())
+    }
+
+    /// Whether this PDF is being written: the shared save flow's flag, or
+    /// a permission change or signing, which still keep their own.
+    pub(super) fn is_saving(&self) -> bool {
+        self.saving_pdf || self.shell.flow.is_saving()
     }
 
     /// The unsaved-edit flag the tab strip, the close prompts and the
@@ -4083,11 +4091,11 @@ impl PdfView {
         .detach();
     }
 
-    /// Atomic in-place ⌘S save (#438): the worker serializes the edited
-    /// document and replaces the file only after re-verifying the on-disk
-    /// stamp captured at open, so an external change is never overwritten.
-    /// On success the watch re-arms on the fresh stamp and the session
-    /// re-baselines (undo history survives).
+    /// Atomic in-place ⌘S save (#438) through the shared save flow (#694):
+    /// the worker serializes the edited document and calls the shared
+    /// publish step against the stamp captured at open, so an external
+    /// change is never overwritten. On success the session re-baselines
+    /// (undo history survives).
     ///
     /// A dirty session that still carries pending redaction marks (#445)
     /// never saves directly: it opens the explicit confirmation first —
@@ -4163,71 +4171,68 @@ impl PdfView {
             cx.notify();
             return Task::ready(Err(reason));
         }
-        if self.saving_pdf {
-            let reason = "PDF save already in progress".to_owned();
-            return Task::ready(Err(reason));
-        }
         let Some(doc) = self.doc.as_ref() else {
             let reason = "Open a readable PDF before saving".to_owned();
             return Task::ready(Err(reason));
         };
-        self.saving_pdf = true;
-        let doc_id = doc.id;
-        let path = self.path.clone();
-        let expected = self.info.stamp;
+        let worker = doc.tx.clone();
         let scrubbed = !redactions.is_empty();
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id,
-                path: path.clone(),
-                expected: Some(expected),
-                redactions,
-                check: check.clone(),
-                reply: tx,
-            })
-            .is_ok();
-        cx.spawn(async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
-            weak.update(cx, |this, cx| {
-                this.saving_pdf = false;
-                match result {
-                    Ok(outcome) if this.path == path => {
-                        this.shell.watch.observe(outcome.stamp);
-                        this.info.stamp = outcome.stamp;
-                        this.file_size = outcome.file_size;
-                        if scrubbed {
-                            this.reset_after_redacted_save(cx);
-                        } else {
-                            this.session.commit_saved();
-                        }
-                        let status = success_status.to_owned();
-                        this.edit_status = Some(match &check {
-                            Some(check) => check.status(status),
-                            None => status,
-                        });
-                        cx.notify();
-                        Ok(())
-                    }
-                    // The tab moved to another file mid-save: the write
-                    // landed where it was asked to; the new document's
-                    // session governs now.
-                    Ok(_) => Ok(()),
-                    Err(reason) => {
-                        this.edit_status = Some(format!("Save failed · {reason}"));
-                        cx.notify();
-                        Err(reason)
-                    }
+        let (reply, rx) = oneshot::channel();
+        let request = WorkerReq::SaveDocument {
+            doc_id: doc.id,
+            path: self.path.clone(),
+            expected: self.info.stamp,
+            redactions,
+            check: check.clone(),
+            reply,
+        };
+        let generation = self.shell.watch.generation();
+        let plan = SavePlan::new(
+            "PDF save already in progress".into(),
+            "The PDF tab moved while saving".into(),
+            "The PDF tab closed while saving".into(),
+        );
+        self.shell.run_save_reply(
+            cx,
+            |this| &mut this.shell,
+            plan,
+            move |_| {
+                // A request nobody takes drops its reply channel.
+                let _ = worker.send(request);
+                async move {
+                    crate::save_flow::worker_reply(rx, "PDF worker unavailable")
+                        .await
+                        .map(|outcome| (outcome.file_size, outcome.stamp))
                 }
-            })
-            .map_err(|e| e.to_string())?
-        })
+            },
+            move |this, cx, result| match result {
+                Ok((file_size, stamp)) => {
+                    this.info.stamp = stamp;
+                    this.file_size = file_size;
+                    // After a refresh mid-save the reload rebuilds the view.
+                    if scrubbed && this.shell.watch.fresh(generation) {
+                        this.reset_after_redacted_save(cx);
+                    } else {
+                        this.session.commit_saved();
+                    }
+                    let status = success_status.to_owned();
+                    this.edit_status = Some(match &check {
+                        Some(check) => check.status(status),
+                        None => status,
+                    });
+                    Ok(())
+                }
+                Err(SaveFailure::Conflict(message)) => {
+                    this.edit_status = Some(message.clone());
+                    Err(message)
+                }
+                Err(failure) => {
+                    let reason = failure.reason();
+                    this.edit_status = Some(format!("Save failed · {reason}"));
+                    Err(reason)
+                }
+            },
+        )
     }
 
     /// Revert to Saved (#438): discard every unsaved edit by reloading the
@@ -10755,7 +10760,7 @@ mod tests {
             .send(WorkerReq::SaveDocument {
                 doc_id: 4395,
                 path: source.clone(),
-                expected: Some(stamp),
+                expected: stamp,
                 redactions: Vec::new(),
                 check: None,
                 reply: tx,
@@ -10813,7 +10818,7 @@ mod tests {
                     .send(WorkerReq::SaveDocument {
                         doc_id: 4390,
                         path: source.clone(),
-                        expected: Some(stamp),
+                        expected: stamp,
                         redactions: Vec::new(),
                         check: None,
                         reply: tx,
@@ -11385,7 +11390,7 @@ mod tests {
             .send(WorkerReq::SaveDocument {
                 doc_id: 4420,
                 path: source.clone(),
-                expected: Some(stamp),
+                expected: stamp,
                 redactions: Vec::new(),
                 check: None,
                 reply: tx,
@@ -12004,7 +12009,7 @@ mod tests {
             worker: &PdfWorker,
             doc_id: u64,
             path: &Path,
-            expected: Option<Stamp>,
+            expected: Stamp,
             redactions: Vec<PageRedaction>,
         ) -> Result<SaveOutcome, String> {
             let (tx, rx) = oneshot::channel();
@@ -12016,7 +12021,10 @@ mod tests {
                 check: None,
                 reply: tx,
             };
-            send(worker, req, rx)
+            worker.tx.send(req).unwrap();
+            smol::block_on(rx)
+                .unwrap()
+                .map_err(|failure| failure.message())
         }
 
         open(&worker, base, &source);
@@ -12049,7 +12057,7 @@ mod tests {
 
         // A refused write leaves the pending state intact too.
         let stale = Stamp::synthetic(None, 1);
-        assert!(save(&worker, base, &source, Some(stale), edits()).is_err());
+        assert!(save(&worker, base, &source, stale, edits()).is_err());
         assert!(text(&worker, base).contains("secret alpha"));
 
         let check = |doc_id: u64, path: &Path| {
@@ -12088,7 +12096,7 @@ mod tests {
 
         // The confirmed in-place save is permanent: file, live document
         // and history.
-        save(&worker, base, &source, None, edits()).expect("redacted save");
+        save(&worker, base, &source, Stamp::read(&source), edits()).expect("redacted save");
         check(base + 2, &source);
         assert!(!text(&worker, base).contains("secret"));
         assert!(mutate(&worker, base, PageMutation::Undo).is_err());
@@ -12359,13 +12367,14 @@ mod tests {
         // Round-trip save: the edited document persists order, rotation
         // and inserted pages, and reopens with the same layout.
         let saved_path = dir.join("edit-saved.pdf");
+        fs::write(&saved_path, b"an earlier version").unwrap();
         let (tx, rx) = oneshot::channel();
         worker
             .tx
             .send(WorkerReq::SaveDocument {
                 doc_id,
                 path: saved_path.clone(),
-                expected: None,
+                expected: Stamp::read(&saved_path),
                 redactions: Vec::new(),
                 check: None,
                 reply: tx,
@@ -12411,7 +12420,7 @@ mod tests {
             .send(WorkerReq::SaveDocument {
                 doc_id: doc_id2,
                 path: source.clone(),
-                expected: Some(stamp),
+                expected: stamp,
                 redactions: Vec::new(),
                 check: None,
                 reply: ctx,
@@ -12429,7 +12438,7 @@ mod tests {
             .send(WorkerReq::SaveDocument {
                 doc_id: doc_id2,
                 path: source.clone(),
-                expected: Some(first.stamp),
+                expected: first.stamp,
                 redactions: Vec::new(),
                 check: None,
                 reply: stx,
@@ -12440,13 +12449,9 @@ mod tests {
             refused.is_err(),
             "a save against a changed disk stamp must refuse"
         );
-        let refused = match refused {
-            Err(reason) => reason,
-            Ok(_) => unreachable!(),
-        };
         assert!(
-            refused.contains("changed on disk"),
-            "the refusal is honest: {refused}"
+            matches!(&refused, Err(SaveFailure::Conflict(m)) if m.contains("changed on disk")),
+            "the refusal is a typed conflict"
         );
         assert_eq!(
             fs::read(&source).unwrap(),
@@ -13534,7 +13539,7 @@ mod tests {
                 .send(WorkerReq::SaveDocument {
                     doc_id: 4460,
                     path: source.clone(),
-                    expected: Some(stamp),
+                    expected: stamp,
                     redactions: Vec::new(),
                     check: None,
                     reply: tx,

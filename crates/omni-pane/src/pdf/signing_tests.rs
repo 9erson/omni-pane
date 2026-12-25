@@ -77,7 +77,7 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
     open_panel(&mut h);
     fill(&mut h, &file, ["wrong", "", ""]);
     h.update(|view, window, cx| view.sign_pdf(false, window, cx));
-    h.settle(|view| !view.saving_pdf);
+    h.settle(|view| !view.is_saving());
     let error = h.read(|view| view.sign_panel.as_ref().unwrap().error.clone());
     assert!(error.unwrap().contains("passphrase"));
     assert_eq!(fs::read(&h.path).unwrap(), original);
@@ -85,7 +85,7 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
     for (page, tsa) in [("9", ""), ("", "file:///etc/hosts")] {
         fill(&mut h, &file, [PASS, page, tsa]);
         h.update(|view, window, cx| view.sign_pdf(false, window, cx));
-        assert!(h.read(|view| !view.saving_pdf));
+        assert!(h.read(|view| !view.is_saving()));
         assert_eq!(fs::read(&h.path).unwrap(), original);
     }
 
@@ -222,7 +222,7 @@ fn keychain_identities_sign_the_open_pdf(cx: &mut TestAppContext) {
             assert!(panel.chosen.is_some());
             view.sign_pdf(false, window, cx);
         });
-        h.settle(|view| !view.saving_pdf);
+        h.settle(|view| !view.is_saving());
         let error = h.read(|view| view.sign_panel.as_ref().and_then(|p| p.error.clone()));
         assert_eq!(error, None, "{label}");
         let signed = fs::read(&h.path).unwrap();
