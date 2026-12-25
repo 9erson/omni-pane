@@ -76,6 +76,7 @@ impl PdfView {
         };
         let (reply, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::Stamp(Request::ReadLabels {
                 doc_id: doc.id,
@@ -246,6 +247,7 @@ impl PdfView {
         };
         let (reply, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::Stamp(Request::Preview {
                 doc_id: doc.id,
@@ -376,6 +378,7 @@ impl PdfView {
         };
         let (reply, rx) = oneshot::channel();
         if doc
+            .worker
             .tx
             .send(WorkerReq::Stamp(Request::Copy {
                 doc_id: doc.id,

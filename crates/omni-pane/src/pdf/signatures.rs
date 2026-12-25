@@ -1447,7 +1447,8 @@ mod tests {
 
     #[gpui::test]
     fn missing_signature_content_returns_error(cx: &mut gpui::TestAppContext) {
-        let (_path, window, _dispatched) = crate::pdf::tests::edit_test_view(cx, "missing-sig");
+        let (_path, window, _dispatched, _worker) =
+            crate::pdf::tests::edit_test_view(cx, "missing-sig");
         let _ = window.update(cx, |this, _, _| {
             let placement =
                 SignaturePlacement::new("deadbeef01234567".to_owned(), (0.1, 0.2, 0.3, 0.1))

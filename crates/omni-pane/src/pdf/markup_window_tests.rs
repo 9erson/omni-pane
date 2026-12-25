@@ -59,6 +59,7 @@ fn saved_objects(h: &mut Harness) -> usize {
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(super::WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_file(&path, None).expect("saved PDF");

@@ -108,6 +108,7 @@ impl PdfView {
         };
         let (tx, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::SaveFlattenedCopy {
                 doc_id: doc.id,

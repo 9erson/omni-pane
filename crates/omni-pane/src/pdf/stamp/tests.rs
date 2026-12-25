@@ -19,6 +19,7 @@ pub(in super::super) fn text_of(h: &mut Harness, path: PathBuf, page: u16) -> St
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
@@ -131,6 +132,7 @@ pub(super) fn ink(h: &mut Harness, bytes: Vec<u8>) -> Vec<(f64, f64, f64, f64)> 
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");

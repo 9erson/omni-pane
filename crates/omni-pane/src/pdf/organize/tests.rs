@@ -16,6 +16,7 @@ pub(super) fn pages_of(h: &mut Harness, path: PathBuf) -> u16 {
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(super::super::WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
@@ -152,6 +153,7 @@ fn boxes_of(h: &mut Harness, path: PathBuf) -> Vec<[f32; 4]> {
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(super::super::WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");

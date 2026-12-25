@@ -116,10 +116,12 @@ impl PdfView {
     /// Refuse locked, corrupt and empty files before anything is merged.
     fn probe_merge_row(&mut self, key: u64, path: PathBuf, cx: &mut Context<Self>) {
         let (reply, rx) = oneshot::channel();
-        let sent = self
-            .doc
-            .as_ref()
-            .is_some_and(|doc| doc.tx.send(WorkerReq::ProbeFile { path, reply }).is_ok());
+        let sent = self.doc.as_ref().is_some_and(|doc| {
+            doc.worker
+                .tx
+                .send(WorkerReq::ProbeFile { path, reply })
+                .is_ok()
+        });
         cx.spawn(async move |weak, cx| {
             let result = if sent {
                 rx.await

@@ -797,6 +797,7 @@ impl PdfView {
         let doc_id = doc.id;
         let (tx, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::DetectFormBlanks { doc_id, reply: tx })
             .is_ok();
@@ -848,6 +849,7 @@ impl PdfView {
         let active_gen = self.active_raster_gen.clone();
         let (tx, rx) = oneshot::channel();
         if doc
+            .worker
             .tx
             .send(WorkerReq::ExtractFormFields {
                 doc_id,

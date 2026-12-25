@@ -19,7 +19,13 @@ impl Held {
         let (tx, requests) = mpsc::channel();
         h.update(|view, _, _| {
             let id = view.doc.as_ref().expect("open document").id;
-            let real = view.doc.replace(Arc::new(PdfDocHandle { id, tx })).unwrap();
+            let real = view
+                .doc
+                .replace(Arc::new(PdfDocHandle {
+                    id,
+                    worker: WorkerClient::new(tx),
+                }))
+                .unwrap();
             Self { real, requests }
         })
     }
@@ -42,7 +48,10 @@ impl Held {
     }
 
     pub(super) fn release(&self, request: WorkerReq) {
-        assert!(self.real.tx.send(request).is_ok(), "the worker is running");
+        assert!(
+            self.real.worker.tx.send(request).is_ok(),
+            "the worker is running"
+        );
     }
 
     /// Hand the document back to the worker.
