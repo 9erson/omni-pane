@@ -39,12 +39,21 @@ fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
             assert_eq!(rows.len(), 14);
             for row in rows {
                 assert_eq!(row.scope, CommandScope::Viewer(ViewerKind::Video));
+                let expected = if row.command
+                    == Command::Viewer(ViewerCommand::Video(VideoCommand::ClearTrim))
+                {
+                    0
+                } else {
+                    1
+                };
                 assert_eq!(
                     palette
                         .iter()
                         .filter(|(_, cmd)| *cmd == row.command)
                         .count(),
-                    1
+                    expected,
+                    "{:?}",
+                    row.command
                 );
             }
             w.focus(&view.read(cx).focus_handle(cx), cx);
@@ -212,17 +221,22 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
         .update(cx, |_, w, cx| {
             let ws = workspace.read(cx);
             let palette = ws.palette_matches(w, cx);
-            let inspector = crate::inspector::inspector_rows(
-                ws.state.tab(ws.state.current()),
-                None,
-                None,
-                Some(&path),
-                None,
-            );
+            let toolbar = ws.tab_toolbar(ws.state.current(), w, cx).unwrap();
+            let inspector = ws.inspector_transform_rows(w, cx);
             for command in edits {
                 let label = crate::command_registry::palette_label(&command).unwrap();
-                assert!(palette.iter().any(|(_, c)| *c == command), "{label}");
-                assert!(inspector.iter().any(|(_, c)| *c == command), "{label}");
+                let is_clear =
+                    command == Command::Viewer(ViewerCommand::Video(VideoCommand::ClearTrim));
+                assert_eq!(
+                    palette.iter().any(|(_, c)| *c == command),
+                    !is_clear,
+                    "{label}"
+                );
+                assert!(
+                    toolbar.tools().iter().any(|t| t.command == command),
+                    "{label}"
+                );
+                assert!(!inspector.iter().any(|(_, c)| *c == command), "{label}");
                 assert!(
                     menu.iter().any(|entry| matches!(entry,
                         crate::viewer_shell::ViewerMenuEntry::Row(row) if row.command == command)),

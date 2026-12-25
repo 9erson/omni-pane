@@ -809,21 +809,11 @@ fn converts_from_viewer(tab: &Tab) -> bool {
     )
 }
 
-/// An audio tab whose container `Edit Audio Metadata…` can write.
-fn is_taggable_audio(tab: &Tab) -> bool {
-    matches!(
-        &tab.resource,
-        omni_core::Resource::Media { path, .. }
-            if omni_core::viewer::detect_kind(path) == Some(omni_core::ViewerKind::Audio)
-                && omni_core::audio_tags::is_taggable(path)
-    )
-}
-
 /// The applicable Inspector transform rows for the active tab, in registry
 /// order: the image transform presets on Image tabs
-/// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG), the
-/// PDF merge, permissions and recognition actions, and the WAV edit copy and
-/// technical details on Audio tabs. Marked exports are left to File > Export.
+/// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG).
+/// Marked exports are left to File > Export. PDF, audio and video verbs live
+/// in the toolbar (#723, #724, #725).
 /// An empty list for every other tab kind hides the Transforms section.
 pub(crate) fn inspector_transforms(
     tab: Option<&Tab>,
@@ -851,17 +841,8 @@ pub(crate) fn inspector_transforms(
                     | Command::GenerateThumbnail
                     | Command::CreateContactSheet
             ) || matches!(spec.command,
-                Command::Viewer(crate::viewer_commands::ViewerCommand::Video(verb))
-                    if verb.edits_file()
-            ) || matches!(spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Image(image_cmd))
                     if image_cmd.preset().is_some()
-            ) || matches!(
-                spec.command,
-                Command::Viewer(crate::viewer_commands::ViewerCommand::Audio(
-                    crate::viewer_commands::AudioCommand::EditWavCopy
-                        | crate::viewer_commands::AudioCommand::CopyDetails
-                ))
             )
         })
         .filter(|spec| !spec.export)
@@ -878,10 +859,6 @@ pub(crate) fn inspector_transforms(
             )
         })
         .map(|spec| (spec.label, spec.command))
-        .chain(
-            tab.filter(|tab| is_taggable_audio(tab))
-                .map(|_| ("Edit Audio Metadata…", Command::EditAudioMetadata)),
-        )
         .collect()
 }
 
@@ -950,19 +927,9 @@ mod tests {
     }
 
     #[test]
-    fn audio_exports_share_the_palette_commands() {
-        use crate::viewer_commands::{AudioCommand, ViewerCommand};
+    fn audio_transforms_moved_to_the_toolbar() {
         let tab = media("/tmp/a.mp3", ViewerKind::Audio);
-        let rows = inspector_transforms(Some(&tab), None, None, None);
-        assert!(rows.contains(&(
-            "Edit a WAV Copy",
-            Command::Viewer(ViewerCommand::Audio(AudioCommand::EditWavCopy))
-        )));
-        assert!(rows.contains(&("Edit Audio Metadata…", Command::EditAudioMetadata)));
-        assert!(rows.iter().all(|(_, command)| matches!(
-            command,
-            Command::Viewer(ViewerCommand::Audio(_)) | Command::EditAudioMetadata
-        )));
+        assert!(inspector_transforms(Some(&tab), None, None, None).is_empty());
     }
 
     #[test]
