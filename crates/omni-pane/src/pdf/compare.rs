@@ -1208,6 +1208,10 @@ impl Render for CompareView {
 }
 
 impl ViewerVerbs for Entity<CompareView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand> {
         Some(ViewerCommand::Compare(match gesture {
             ZoomGesture::SmartMagnify => CompareCommand::ZoomFit,
@@ -1232,6 +1236,10 @@ impl TabCapabilities for Entity<CompareView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, _: &App) -> Activity {
         Activity::Idle
     }

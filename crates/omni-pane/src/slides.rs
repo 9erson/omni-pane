@@ -439,6 +439,10 @@ impl Render for SlidesView {
 }
 
 impl ViewerVerbs for Entity<SlidesView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, _: ZoomGesture) -> Option<ViewerCommand> {
         None
     }
@@ -459,6 +463,10 @@ impl TabCapabilities for Entity<SlidesView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, _: &App) -> Activity {
         Activity::Idle
     }

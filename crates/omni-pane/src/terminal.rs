@@ -482,6 +482,11 @@ impl TabCapabilities for gpui::Entity<Terminal> {
         None
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        !matches!(command, crate::commands::Command::TerminalExport(_))
+            || self.read(cx).has_selection()
+    }
+
     fn activity(&self, cx: &gpui::App) -> Activity {
         if self.read(cx).busy() {
             Activity::Busy

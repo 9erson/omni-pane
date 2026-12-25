@@ -165,21 +165,11 @@ fn focused_reading_toggle_applies_only_to_epub_viewer_tabs() {
     });
     // The row follows the tab's viewer kind.
     assert!(crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(epub_tab),
         &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
     ));
     assert!(!crate::command_registry::command_applies(
-        text_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(text_tab),
         &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
     ));
 }

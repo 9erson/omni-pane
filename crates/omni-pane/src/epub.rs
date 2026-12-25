@@ -1284,6 +1284,18 @@ impl TabCapabilities for gpui::Entity<EpubView> {
         None
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::viewer_commands::{EpubCommand, ViewerCommand};
+        let view = self.read(cx);
+        // #394: Copy Selection only exists while a chapter selection is live.
+        if *command
+            == crate::commands::Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
+        {
+            return view.epub_selection_live();
+        }
+        !crate::command_registry::is_export(command) || view.is_loaded()
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -1354,6 +1366,10 @@ impl TabCapabilities for gpui::Entity<EpubView> {
 }
 
 impl ViewerVerbs for gpui::Entity<EpubView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         None
     }

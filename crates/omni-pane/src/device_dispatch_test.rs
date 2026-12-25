@@ -152,7 +152,7 @@ fn the_screenshot_rows_apply_regardless_of_the_active_tab() {
         Command::ImportFromCamera,
     ] {
         assert!(
-            command_applies(none, None, None, None, false, &[], &command),
+            command_applies(&crate::command_registry::TabQuery::tab(none), &command),
             "{command:?} applies without an active tab"
         );
     }

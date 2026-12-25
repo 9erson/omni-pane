@@ -24,6 +24,11 @@ pub(crate) trait TabCapabilities {
     /// The viewer command surface, or `None` for kinds without viewer verbs.
     fn viewer(&self) -> Option<&dyn ViewerVerbs>;
 
+    /// Whether the view can run `command` right now, judged from its own
+    /// live state (#692). Registry scope and file facts are the gate's part,
+    /// so a view answers `true` for anything it has no say in.
+    fn offers(&self, command: &crate::commands::Command, cx: &App) -> bool;
+
     /// What the view is doing right now.
     fn activity(&self, cx: &App) -> Activity;
 
@@ -96,6 +101,8 @@ pub(crate) trait ViewerVerbs {
     /// The viewer's own zoom verb for a trackpad gesture, or `None` when it
     /// does not zoom and the gesture is a no-op.
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand>;
+    /// Where the workspace puts the file facts the view's menu is built from.
+    fn file_facts<'a>(&self, cx: &'a App) -> &'a crate::offer::SharedFacts;
     /// Run a verb of the viewer's own family; `false` for a foreign one.
     fn dispatch(&self, command: ViewerCommand, window: &mut Window, cx: &mut App) -> bool;
 }

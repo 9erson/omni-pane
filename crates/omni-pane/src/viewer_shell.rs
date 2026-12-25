@@ -59,6 +59,9 @@ pub(crate) struct ViewerShell {
     pub(crate) flow: crate::save_flow::SaveFlow,
     /// The load-side fields every viewer used to re-declare (spec #473).
     pub(crate) load: LoadState,
+    /// What the workspace knows about the file that the view cannot, for
+    /// building menus without reading the workspace (#692).
+    pub(crate) facts: crate::offer::SharedFacts,
 }
 
 impl ViewerShell {
@@ -73,6 +76,7 @@ impl ViewerShell {
             workspace_run: Some(on_command),
             flow: Default::default(),
             load: Default::default(),
+            facts: Default::default(),
         }
     }
 
@@ -755,6 +759,7 @@ mod tests {
                 workspace_run: None,
                 flow: Default::default(),
                 load: Default::default(),
+                facts: Default::default(),
             };
             assert!(!shell.skip_reload(false));
             assert!(shell.skip_reload(true), "a dirty viewer declines reload");

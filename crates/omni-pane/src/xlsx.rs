@@ -3352,6 +3352,10 @@ impl TabCapabilities for gpui::Entity<SheetView> {
         Some(self)
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        !crate::command_registry::is_export(command) || self.read(cx).is_loaded()
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -3431,6 +3435,10 @@ impl TabCapabilities for gpui::Entity<SheetView> {
 }
 
 impl ViewerVerbs for gpui::Entity<SheetView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         use crate::viewer_commands::{SheetCommand, ViewerCommand};
         Some(ViewerCommand::Sheet(match gesture {

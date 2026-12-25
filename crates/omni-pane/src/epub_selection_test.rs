@@ -167,12 +167,7 @@ fn copy_selection_applies_only_to_epub_viewer_tabs() {
     for (tab, expected) in [(&book, true), (&paged, false)] {
         assert_eq!(
             crate::command_registry::command_applies(
-                Some(tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(tab)),
                 &Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
             ),
             expected

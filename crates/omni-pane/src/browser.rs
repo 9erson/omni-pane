@@ -415,6 +415,13 @@ impl TabCapabilities for gpui::Entity<Browser> {
         None
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::commands::Command;
+        // An empty browser tab has no page.
+        !matches!(command, Command::ExportWebPdf(_) | Command::CapturePage)
+            || self.read(cx).native_page(cx).is_some()
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }

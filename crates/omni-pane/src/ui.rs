@@ -1222,6 +1222,7 @@ fn inspector_value_column(
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.publish_file_facts(cx);
         self.sync_window_title(w, cx);
         if self.overlay.is_none() && w.is_a11y_active() {
             let tab = self.state.current();

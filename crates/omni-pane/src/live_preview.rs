@@ -368,12 +368,13 @@ impl Workspace {
             _ => None,
         });
         if !crate::command_registry::command_applies(
-            active,
-            languages.as_ref().map(|l| l.0.as_str()),
-            languages.as_ref().map(|l| l.1.as_str()),
-            self.path(tab).map(|p| p.as_path()),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: active,
+                sniffed_json_language: languages.as_ref().map(|l| l.0.as_str()),
+                pathed_json_language: languages.as_ref().map(|l| l.1.as_str()),
+                active_path: self.path(tab).map(|p| p.as_path()),
+                ..Default::default()
+            },
             &command,
         ) {
             return;

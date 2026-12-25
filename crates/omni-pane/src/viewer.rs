@@ -4317,6 +4317,16 @@ impl TabCapabilities for gpui::Entity<ImageView> {
         Some(self)
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::viewer_commands::ViewerCommand;
+        match command {
+            crate::commands::Command::Viewer(ViewerCommand::Image(command)) => {
+                self.read(cx).offers(*command, cx)
+            }
+            _ => true,
+        }
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -4429,6 +4439,10 @@ impl TabEdits for gpui::Entity<ImageView> {
 }
 
 impl ViewerVerbs for gpui::Entity<ImageView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
         Some(ViewerCommand::Image(match gesture {

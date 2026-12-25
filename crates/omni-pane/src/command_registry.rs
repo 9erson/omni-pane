@@ -4710,42 +4710,41 @@ fn probe_path_facts(kind: ViewerKind, path: &Path) -> GatePathFacts {
     }
 }
 
-/// Unified applicability check driven directly by `PALETTE_COMMANDS`.
-pub(crate) fn command_applies(
-    tab: Option<&Tab>,
-    sniffed_json_language: Option<&str>,
-    pathed_json_language: Option<&str>,
-    active_path: Option<&Path>,
-    files: impl Into<FilesGate>,
-    file_targets: &[crate::file_target::FileTarget],
-    command: &Command,
-) -> bool {
-    command_applies_with_facts(
+/// One value describing a tab and the facts the registry judges it by
+/// (#692). Facts left out read as absent.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TabQuery<'a> {
+    pub(crate) tab: Option<&'a Tab>,
+    pub(crate) sniffed_json_language: Option<&'a str>,
+    pub(crate) pathed_json_language: Option<&'a str>,
+    pub(crate) active_path: Option<&'a Path>,
+    pub(crate) files: FilesGate,
+    pub(crate) file_targets: &'a [crate::file_target::FileTarget],
+    /// Precomputed [`GatePathFacts`]; without them the file is read.
+    pub(crate) path_facts: Option<&'a GatePathFacts>,
+}
+
+impl<'a> TabQuery<'a> {
+    pub(crate) fn tab(tab: Option<&'a Tab>) -> Self {
+        Self {
+            tab,
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether the registry and the file's facts admit `command`. The view's own
+/// answer is separate: [`crate::offer::offered`] combines the two.
+pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
+    let TabQuery {
         tab,
         sniffed_json_language,
         pathed_json_language,
         active_path,
         files,
         file_targets,
-        None,
-        command,
-    )
-}
-
-/// Like [`command_applies`], reusing precomputed [`GatePathFacts`] when
-/// supplied so repeated row evaluations do zero file reads or content sniffs.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn command_applies_with_facts(
-    tab: Option<&Tab>,
-    sniffed_json_language: Option<&str>,
-    pathed_json_language: Option<&str>,
-    active_path: Option<&Path>,
-    files: impl Into<FilesGate>,
-    file_targets: &[crate::file_target::FileTarget],
-    path_facts: Option<&GatePathFacts>,
-    command: &Command,
-) -> bool {
-    let files = files.into();
+        path_facts,
+    } = *query;
     if let Command::Export(target) = command {
         let ext = active_path
             .and_then(Path::extension)
@@ -4968,7 +4967,7 @@ mod toggle_hidden_files_tests {
                 preview: false,
             };
             export_rows(|command| {
-                command_applies(Some(&tab), None, None, None, false, &[], command)
+                command_applies(&crate::command_registry::TabQuery::tab(Some(&tab)), command)
             })
             .into_iter()
             .map(|(label, _)| label)
@@ -5028,12 +5027,7 @@ mod toggle_hidden_files_tests {
         assert_eq!(rows[0].label, "Toggle Hidden Files");
         assert_eq!(rows[0].scope, CommandScope::Always);
         assert!(command_applies(
-            None,
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(None),
             &Command::ToggleHiddenFiles
         ));
 
@@ -5330,12 +5324,7 @@ mod tests {
             preview: false,
         };
         assert!(command_applies(
-            Some(&pdf_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
             &pdf(PdfCommand::CopySelection)
         ));
         assert_eq!(
@@ -5361,51 +5350,34 @@ mod tests {
         };
         // File-backed .py editor: yes.
         assert!(command_applies(
-            Some(&editor),
-            None,
-            None,
-            Some(Path::new("/tmp/tools/main.py")),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                active_path: Some(Path::new("/tmp/tools/main.py")),
+                ..Default::default()
+            },
             &Command::RunPythonScript
         ));
         // .pyi stub: no.
         assert!(!command_applies(
-            Some(&editor),
-            None,
-            None,
-            Some(Path::new("/tmp/tools/main.pyi")),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                active_path: Some(Path::new("/tmp/tools/main.pyi")),
+                ..Default::default()
+            },
             &Command::RunPythonScript
         ));
         // Unsaved scratchpad (no path): no until Save As gives it a .py name.
         assert!(!command_applies(
-            Some(&editor),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&editor)),
             &Command::RunPythonScript
         ));
         // Non-editor tabs and no tab at all: no.
         assert!(!command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&image)),
             &Command::RunPythonScript
         ));
         assert!(!command_applies(
-            None,
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(None),
             &Command::RunPythonScript
         ));
     }
@@ -5439,33 +5411,21 @@ mod tests {
         };
         for cmd in [doc(DocCommand::ToggleEdit), doc(DocCommand::SaveEdits)] {
             assert!(command_applies(
-                Some(&doc_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&doc_tab)),
                 &cmd
             ));
             assert!(!command_applies(
-                Some(&editor),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&editor)),
                 &cmd
             ));
             assert!(!command_applies(
-                Some(&image_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&image_tab)),
                 &cmd
             ));
-            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert!(!command_applies(
+                &crate::command_registry::TabQuery::tab(None),
+                &cmd
+            ));
             assert_eq!(palette_label(&cmd).is_some(), true);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -5492,8 +5452,9 @@ mod tests {
         };
         let docx_tab = tab(docx_path);
         let odt_tab = tab(odt_path);
-        let applies =
-            |tab: Option<&Tab>, cmd| command_applies(tab, None, None, None, false, &[], &cmd);
+        let applies = |tab: Option<&Tab>, cmd| {
+            command_applies(&crate::command_registry::TabQuery::tab(tab), &cmd)
+        };
         for cmd in [
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
@@ -5538,75 +5499,62 @@ mod tests {
             preview: false,
         };
         assert!(command_applies(
-            Some(&editor),
-            Some("json"),
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                sniffed_json_language: Some("json"),
+                ..Default::default()
+            },
             &Command::FormatJson
         ));
         assert!(command_applies(
-            Some(&editor),
-            Some("json"),
-            Some("text"),
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                sniffed_json_language: Some("json"),
+                pathed_json_language: Some("text"),
+                ..Default::default()
+            },
             &Command::ShowJsonTree
         ));
         assert!(command_applies(
-            Some(&editor),
-            Some("text"),
-            Some("text"),
-            Some(Path::new("/tmp/notes.md")),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                sniffed_json_language: Some("text"),
+                pathed_json_language: Some("text"),
+                active_path: Some(Path::new("/tmp/notes.md")),
+                ..Default::default()
+            },
             &Command::PreviewMarkdown
         ));
         assert!(command_applies(
-            Some(&editor),
-            Some("text"),
-            Some("text"),
-            Some(Path::new("/tmp/notes.md")),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                sniffed_json_language: Some("text"),
+                pathed_json_language: Some("text"),
+                active_path: Some(Path::new("/tmp/notes.md")),
+                ..Default::default()
+            },
             &Command::ToggleMarkdownOutline
         ));
         assert!(command_applies(
-            Some(&editor),
-            Some("text"),
-            Some("text"),
-            Some(Path::new("/tmp/notes.md")),
-            false,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                sniffed_json_language: Some("text"),
+                pathed_json_language: Some("text"),
+                active_path: Some(Path::new("/tmp/notes.md")),
+                ..Default::default()
+            },
             &Command::ToggleMarkdownFollow
         ));
         assert!(command_applies(
-            Some(&md_preview),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&md_preview)),
             &Command::EditMarkdownSource
         ));
         assert!(command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&image)),
             &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
         assert!(!command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&image)),
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
         // PDF page-export verbs are owned by the Pdf viewer kind alone.
@@ -5662,59 +5610,33 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),
         ] {
             assert!(command_applies(
-                Some(&pdf),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&pdf)),
                 &cmd
             ));
             assert!(!command_applies(
-                Some(&image),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&image)),
                 &cmd
             ));
             assert!(!command_applies(
-                Some(&editor),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&editor)),
                 &cmd
             ));
         }
         assert!(!command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&image)),
             &Command::Save
         ));
         // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
         assert!(command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            true,
-            &[],
+            &crate::command_registry::TabQuery {
+                tab: Some(&image),
+                files: (true).into(),
+                ..Default::default()
+            },
             &Command::DeleteFile
         ));
         assert!(!command_applies(
-            Some(&image),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&image)),
             &Command::DeleteFile
         ));
         let json_tree = Tab {
@@ -5733,24 +5655,17 @@ mod tests {
             Command::Viewer(ViewerCommand::Doc(DocCommand::ZoomIn)),
         ] {
             assert!(!command_applies(
-                Some(&md_preview),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&md_preview)),
                 &cmd
             ));
             assert!(!command_applies(
-                Some(&json_tree),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&json_tree)),
                 &cmd
             ));
-            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert!(!command_applies(
+                &crate::command_registry::TabQuery::tab(None),
+                &cmd
+            ));
         }
     }
     #[test]
@@ -5781,30 +5696,15 @@ mod tests {
         };
         // PNG tab: convert-to-PNG absent, other presets offered.
         assert!(!command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &convert("png")
         ));
         assert!(command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &convert("jpeg")
         ));
         assert!(command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &convert("webp")
         ));
 
@@ -5824,30 +5724,15 @@ mod tests {
         };
         for target in ["png", "jpeg", "webp"] {
             assert!(!command_applies(
-                Some(&pdf_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
                 &convert(target)
             ));
             assert!(!command_applies(
-                Some(&editor),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&editor)),
                 &convert(target)
             ));
             assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(None),
                 &convert(target)
             ));
         }
@@ -5865,31 +5750,16 @@ mod tests {
         };
         for target in ["png", "jpeg", "webp"] {
             assert!(!command_applies(
-                Some(&svg_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&svg_tab)),
                 &convert(target)
             ));
         }
         assert!(command_applies(
-            Some(&svg_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&svg_tab)),
             &img(ImageViewCommand::ToggleSvgSource)
         ));
         assert!(!command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &img(ImageViewCommand::ToggleSvgSource)
         ));
 
@@ -5906,12 +5776,7 @@ mod tests {
         };
         for target in ["png", "jpeg", "webp"] {
             assert!(command_applies(
-                Some(&heic_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&heic_tab)),
                 &convert(target)
             ));
         }
@@ -5922,12 +5787,7 @@ mod tests {
             ImageViewCommand::Compress,
         ] {
             assert!(!command_applies(
-                Some(&heic_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&heic_tab)),
                 &img(cmd)
             ));
         }
@@ -5940,12 +5800,7 @@ mod tests {
             ImageViewCommand::StripMetadata,
         ] {
             assert!(command_applies(
-                Some(&png_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&png_tab)),
                 &img(cmd)
             ));
         }
@@ -5980,30 +5835,15 @@ mod tests {
             .unwrap();
         let png_tab = tab_for(&png);
         assert!(command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &resize_or_compress("r50")
         ));
         assert!(command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &resize_or_compress("r25")
         ));
         assert!(command_applies(
-            Some(&png_tab),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
             &resize_or_compress("compress")
         ));
 
@@ -6015,12 +5855,7 @@ mod tests {
         let jpeg_tab = tab_for(&jpeg);
         for cmd in ["r50", "r25", "compress"] {
             assert!(command_applies(
-                Some(&jpeg_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&jpeg_tab)),
                 &resize_or_compress(cmd)
             ));
         }
@@ -6036,21 +5871,11 @@ mod tests {
                 .unwrap();
             let tab = tab_for(&path);
             assert!(!command_applies(
-                Some(&tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&tab)),
                 &resize_or_compress("compress")
             ));
             assert!(command_applies(
-                Some(&tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&tab)),
                 &resize_or_compress("r50")
             ));
         }
@@ -6071,30 +5896,15 @@ mod tests {
         };
         for cmd in ["r50", "r25", "compress"] {
             assert!(!command_applies(
-                Some(&pdf_tab),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
                 &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
-                Some(&editor),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&editor)),
                 &resize_or_compress(cmd)
             ));
             assert!(!command_applies(
-                None,
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(None),
                 &resize_or_compress(cmd)
             ));
         }
@@ -6107,7 +5917,14 @@ mod palette_parity_tests {
     use super::*;
 
     fn applies(command: &Command, files: FilesGate) -> bool {
-        command_applies(None, None, None, None, files, &[], command)
+        command_applies(
+            &crate::command_registry::TabQuery {
+                tab: None,
+                files,
+                ..Default::default()
+            },
+            command,
+        )
     }
 
     /// #494: creation and Paste need a Files surface, never a selection.
@@ -6177,7 +5994,7 @@ mod palette_parity_tests {
         ] {
             let command = video(verb);
             assert_eq!(palette_label(&command), Some(label));
-            let on = |tab| command_applies(tab, None, None, None, false, &[], &command);
+            let on = |tab| command_applies(&crate::command_registry::TabQuery::tab(tab), &command);
             assert!(on(Some(&video_tab)));
             assert!(!on(None));
             assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
@@ -6305,12 +6122,11 @@ mod copy_path_tests {
         for t in [pathed("/tmp/a.png"), directory, saved_editor, paged] {
             assert!(
                 command_applies(
-                    Some(&t),
-                    None,
-                    None,
-                    Some(Path::new("/tmp/x")),
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery {
+                        tab: Some(&t),
+                        active_path: Some(Path::new("/tmp/x")),
+                        ..Default::default()
+                    },
                     &Command::CopyPath
                 ),
                 "{:?} must apply with a path",
@@ -6325,20 +6141,25 @@ mod copy_path_tests {
         for t in [scratch, browser, terminal] {
             for cmd in [Command::CopyPath, Command::CopyPosixPath] {
                 assert!(!command_applies(
-                    Some(&t),
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery::tab(Some(&t)),
                     &cmd
                 ));
-                assert!(command_applies(Some(&t), None, None, None, true, &[], &cmd));
+                assert!(command_applies(
+                    &crate::command_registry::TabQuery {
+                        tab: Some(&t),
+                        files: (true).into(),
+                        ..Default::default()
+                    },
+                    &cmd
+                ));
             }
         }
         // Media viewer with no path passed and no explorer selection: omitted.
         for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert!(!command_applies(
+                &crate::command_registry::TabQuery::tab(None),
+                &cmd
+            ));
         }
     }
 }
@@ -6429,32 +6250,25 @@ mod file_target_tests {
         let missing = [file_target("/tmp/gone", false, false)];
         for targets in [&existing_file, &existing_folder] {
             assert!(command_applies(
-                Some(&directory),
-                None,
-                None,
-                None,
-                false,
-                targets,
+                &crate::command_registry::TabQuery {
+                    tab: Some(&directory),
+                    file_targets: targets,
+                    ..Default::default()
+                },
                 &Command::ShowInFinder
             ));
         }
         assert!(!command_applies(
-            Some(&directory),
-            None,
-            None,
-            None,
-            false,
-            &missing,
+            &crate::command_registry::TabQuery {
+                tab: Some(&directory),
+                file_targets: &missing,
+                ..Default::default()
+            },
             &Command::ShowInFinder
         ));
         // No resolvable target: omitted everywhere.
         assert!(!command_applies(
-            Some(&directory),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&directory)),
             &Command::ShowInFinder
         ));
     }
@@ -6479,21 +6293,19 @@ mod file_target_tests {
         ];
         let editor = tab(Resource::Editor(1));
         assert!(command_applies(
-            Some(&editor),
-            None,
-            None,
-            None,
-            false,
-            &single_file,
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                file_targets: &single_file,
+                ..Default::default()
+            },
             &Command::OpenWith
         ));
         assert!(command_applies(
-            Some(&editor),
-            None,
-            None,
-            None,
-            false,
-            &multi_files,
+            &crate::command_registry::TabQuery {
+                tab: Some(&editor),
+                file_targets: &multi_files,
+                ..Default::default()
+            },
             &Command::OpenWith
         ));
         for targets in [
@@ -6502,22 +6314,16 @@ mod file_target_tests {
             &with_missing as &[_],
         ] {
             assert!(!command_applies(
-                Some(&editor),
-                None,
-                None,
-                None,
-                false,
-                targets,
+                &crate::command_registry::TabQuery {
+                    tab: Some(&editor),
+                    file_targets: targets,
+                    ..Default::default()
+                },
                 &Command::OpenWith
             ));
         }
         assert!(!command_applies(
-            Some(&editor),
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(Some(&editor)),
             &Command::OpenWith
         ));
     }
@@ -6573,26 +6379,19 @@ mod browser_nav_tests {
             nav(BrowserCommand::FocusAddressBar),
         ] {
             assert!(command_applies(
-                Some(&browser_tab()),
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(Some(&browser_tab())),
                 &cmd
             ));
             for tab in [&editor, &directory, &image] {
                 assert!(!command_applies(
-                    Some(tab),
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery::tab(Some(tab)),
                     &cmd
                 ));
             }
-            assert!(!command_applies(None, None, None, None, false, &[], &cmd));
+            assert!(!command_applies(
+                &crate::command_registry::TabQuery::tab(None),
+                &cmd
+            ));
             assert_eq!(palette_label(&cmd).is_some(), true);
             assert_eq!(label_context(&cmd), Some(KEY_CTX_BROWSER));
         }

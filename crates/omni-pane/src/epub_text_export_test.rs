@@ -122,24 +122,14 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
     for (command, label) in EXPORT_ROWS {
         assert!(
             crate::command_registry::command_applies(
-                epub_tab,
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(epub_tab),
                 &command
             ),
             "{label} must apply on a book tab"
         );
         assert!(
             !crate::command_registry::command_applies(
-                text_tab,
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(text_tab),
                 &command
             ),
             "{label} must not apply on a paged tab"

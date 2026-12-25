@@ -664,6 +664,30 @@ impl Workspace {
         }
     }
 
+    /// Hand each viewer on screen the facts its context menu needs (#692).
+    pub(super) fn publish_file_facts(&self, cx: &App) {
+        let mut selection = None;
+        for pane in self.state.layout().panes() {
+            let Some(verbs) = self
+                .views
+                .get(&pane.active)
+                .and_then(|view| view.capabilities().viewer())
+            else {
+                continue;
+            };
+            let path_facts = self
+                .command_gate_cache
+                .borrow_mut()
+                .path_facts(self.state.tab(pane.active));
+            *verbs.file_facts(cx).borrow_mut() = crate::offer::FileFacts {
+                selection: selection
+                    .get_or_insert_with(|| self.multi_selection(cx))
+                    .clone(),
+                path_facts: Some(path_facts),
+            };
+        }
+    }
+
     pub(super) fn ensure_visible(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let active: Vec<_> = self
             .state

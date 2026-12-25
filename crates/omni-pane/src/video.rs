@@ -413,6 +413,10 @@ impl TabCapabilities for gpui::Entity<VideoView> {
         None
     }
 
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, cx: &gpui::App) -> Activity {
         // #408: the native player is the transport, so liveness is queried
         // from it directly (rate > 0), audio-viewer parity.
@@ -478,6 +482,10 @@ impl TabCapabilities for gpui::Entity<VideoView> {
 }
 
 impl ViewerVerbs for gpui::Entity<VideoView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         None
     }

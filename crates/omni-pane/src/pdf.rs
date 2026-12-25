@@ -21,6 +21,7 @@ mod form_state;
 pub(crate) mod form_window_tests;
 mod forms;
 mod from;
+mod offer;
 pub(crate) use from::{PdfConvert, job};
 #[cfg(test)]
 mod import_tests;
@@ -332,6 +333,12 @@ fn bind_pdfium_from_candidates(
         }
     }
     Err(ENGINE_NOT_FOUND_REASON.to_owned())
+}
+
+/// Whether tests that need the PDF engine can run here.
+#[cfg(test)]
+pub(crate) fn engine_available_for_test() -> bool {
+    ensure_engine().is_ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3562,6 +3569,30 @@ impl PdfView {
         self.shell.flow.is_saving()
     }
 
+    /// What the view can run right now, as plain data (#692).
+    fn offer_state(&self) -> offer::PdfOffer {
+        offer::PdfOffer {
+            loaded: self.is_loaded(),
+            selection: !self.info.protected
+                && self.selection_page.is_some()
+                && self
+                    .selection_model
+                    .selection()
+                    .is_some_and(|s| s.end > s.start),
+            page_editable: self.page_edit_blocker().is_none(),
+            form_editable: self.form_fill_blocker().is_none(),
+        }
+    }
+
+    /// Everything the context menu is built from.
+    pub(crate) fn menu_state(&self) -> offer::PdfMenu {
+        offer::PdfMenu {
+            path: self.path.clone(),
+            facts: self.shell.facts.clone(),
+            view: self.offer_state(),
+        }
+    }
+
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
@@ -6063,6 +6094,17 @@ impl PdfView {
     }
 
     #[cfg(test)]
+    pub(crate) fn protect_for_test(&mut self, cx: &mut Context<Self>) {
+        self.info.protected = true;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_status_for_test(&self) -> Option<&str> {
+        self.edit_status.as_deref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_selection_for_test(
         &mut self,
         page: u32,
@@ -8034,6 +8076,10 @@ impl TabCapabilities for gpui::Entity<PdfView> {
         Some(self)
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        self.read(cx).offer_state().offers(command)
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -8118,6 +8164,10 @@ impl TabCapabilities for gpui::Entity<PdfView> {
 }
 
 impl ViewerVerbs for gpui::Entity<PdfView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         use crate::viewer_commands::{PdfCommand, ViewerCommand};
         Some(ViewerCommand::Pdf(match gesture {
@@ -8167,128 +8217,11 @@ impl Render for PdfView {
         let run_cb = self.shell.workspace_run.clone();
         // #444: the signature capture panel renders above the page area.
         let signature_panel = self.render_signature_panel(cx);
-        // #350: the context-menu Copy entry appears only while a drag text
-        // selection exists (dynamic-entry precedent from the Files menu).
-        let has_selection = !self.info.protected
-            && self.selection_page.is_some()
-            && self
-                .selection_model
-                .selection()
-                .is_some_and(|s| s.end > s.start);
-        // #438: the destructive page-edit rows drop out of the menu on
-        // permission-restricted documents and failed opens — the toolbar
-        // disables with the same honest reason, and the commands refuse
-        // through `page_edit_blocker` when reached by shortcut or palette.
-        let page_editable = self.page_edit_blocker().is_none();
-        let form_editable = self.form_fill_blocker().is_none();
-        // The context menu is generated once per open (ViewerShell): the
-        // palette's PDF rows in registry order, the zoom verbs that live
-        // only in the key bindings ahead of them, then the shared #326
-        // tail. Copy Selection stays selection-gated through the filter.
+        // The context menu is generated once per open (ViewerShell) from a
+        // snapshot of the view's answer, so it reads no entity.
+        let menu_state = self.menu_state();
         let context_menu = move |menu: PopupMenu, w: &mut Window, _: &mut Context<PopupMenu>| {
-            use crate::viewer_commands::{PdfCommand, ViewerCommand};
-            let pdf = |c| Command::Viewer(ViewerCommand::Pdf(c));
-            let rows = crate::viewer_shell::ViewerMenuBuilder::registry(|c| {
-                if matches!(
-                    c,
-                    Command::Convert | Command::GenerateThumbnail | Command::CreateContactSheet
-                ) {
-                    return true;
-                }
-                if matches!(
-                    c,
-                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::CopySelection,))
-                ) {
-                    return has_selection;
-                }
-                if matches!(
-                    c,
-                    Command::Viewer(ViewerCommand::Pdf(
-                        PdfCommand::HighlightSelection
-                            | PdfCommand::UnderlineSelection
-                            | PdfCommand::StrikeoutSelection
-                            | PdfCommand::RedactSelection
-                    ))
-                ) {
-                    return has_selection && page_editable;
-                }
-                if matches!(
-                    c,
-                    Command::Viewer(ViewerCommand::Pdf(PdfCommand::DetectFormFields))
-                ) {
-                    return form_editable;
-                }
-                if matches!(
-                    c,
-                    Command::Viewer(ViewerCommand::Pdf(
-                        PdfCommand::Undo
-                            | PdfCommand::Redo
-                            | PdfCommand::DeletePages
-                            | PdfCommand::RotatePagesLeft
-                            | PdfCommand::RotatePagesRight
-                            | PdfCommand::Crop
-                            | PdfCommand::CropPage
-                            | PdfCommand::CropPages
-                            | PdfCommand::CancelCrop
-                            | PdfCommand::InsertBlankPage
-                            | PdfCommand::InsertPagesFromFile
-                            | PdfCommand::InsertPagesFromScanner
-                            | PdfCommand::AddWatermark
-                            | PdfCommand::EditPageLabels
-                            | PdfCommand::AddPageNumbers
-                            | PdfCommand::SplitPdf
-                            | PdfCommand::MergePdfs
-                            | PdfCommand::NormalizePageSizes
-                            | PdfCommand::AutoCropMargins
-                            | PdfCommand::DuplicatePages
-                            | PdfCommand::ReversePages
-                            | PdfCommand::RotatePages180
-                            | PdfCommand::InterleavePages
-                            | PdfCommand::ExtractPages
-                            | PdfCommand::SelectAllPages
-                            | PdfCommand::SaveDocument
-                            | PdfCommand::RevertToSaved
-                            | PdfCommand::SaveCopy
-                            | PdfCommand::SaveFlattenedCopy
-                            | PdfCommand::EditMetadata
-                            | PdfCommand::StripMetadata
-                            | PdfCommand::CompressPdf
-                            | PdfCommand::ExportBookmarksToOutlines
-                            | PdfCommand::AddStickyNote
-                            | PdfCommand::DrawRectangle
-                            | PdfCommand::DrawSquare
-                            | PdfCommand::DrawOval
-                            | PdfCommand::DrawCircle
-                            | PdfCommand::DrawLine
-                            | PdfCommand::DrawArrow
-                            | PdfCommand::DrawInk
-                            | PdfCommand::DrawPolygon
-                            | PdfCommand::DrawStar
-                            | PdfCommand::DrawBubble
-                            | PdfCommand::DrawText
-                            | PdfCommand::DrawLoupe
-                            | PdfCommand::CaptureSignature
-                            | PdfCommand::CaptureSignatureFromDevice
-                            | PdfCommand::CaptureSignatureFromCamera
-                            | PdfCommand::RedactRegion
-                            | PdfCommand::SearchAndRedact
-                            | PdfCommand::SignWithCertificate
-                            | PdfCommand::ApplyRedactions
-                            | PdfCommand::SaveRedactedCopy
-                    ))
-                ) {
-                    return page_editable;
-                }
-                // #459: the unified Print row, as in the image menu.
-                matches!(c, Command::Print | Command::Viewer(ViewerCommand::Pdf(_)))
-            })
-            .row("Zoom In", pdf(PdfCommand::ZoomIn))
-            .row("Zoom Out", pdf(PdfCommand::ZoomOut))
-            .row("Fit Width", pdf(PdfCommand::ZoomFit))
-            .row("Actual Size (100%)", pdf(PdfCommand::ZoomActual))
-            .separator()
-            .build();
-            crate::viewer_shell::fill_popup_menu(menu, &rows, &run_cb, w)
+            crate::viewer_shell::fill_popup_menu(menu, &menu_state.entries(), &run_cb, w)
         };
 
         let content: AnyElement = if let Some(reason) = self.error.clone() {

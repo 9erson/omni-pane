@@ -94,12 +94,7 @@ fn the_row_is_honestly_absent_without_importable_clipboard_media() {
     pasteboard_fixture(Vec::new());
     let none: Option<&omni_core::Tab> = None;
     assert!(!command_applies(
-        none,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(none),
         &Command::NewFromClipboard
     ));
     // Text-only clipboards are equally without media.
@@ -108,12 +103,7 @@ fn the_row_is_honestly_absent_without_importable_clipboard_media() {
         b"words".to_vec(),
     )]);
     assert!(!command_applies(
-        none,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(none),
         &Command::NewFromClipboard
     ));
 }
@@ -130,12 +120,7 @@ fn the_row_applies_to_png_tiff_jpeg_and_pdf_clipboards() {
         pasteboard_fixture(vec![entry]);
         assert!(
             command_applies(
-                none,
-                None,
-                None,
-                None,
-                false,
-                &[],
+                &crate::command_registry::TabQuery::tab(none),
                 &Command::NewFromClipboard
             ),
             "the row applies regardless of the active tab"

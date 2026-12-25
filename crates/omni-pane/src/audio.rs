@@ -3484,6 +3484,16 @@ impl TabCapabilities for gpui::Entity<AudioView> {
         Some(self)
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::viewer_commands::ViewerCommand;
+        match command {
+            crate::commands::Command::Viewer(ViewerCommand::Audio(command)) => {
+                self.read(cx).offers(*command)
+            }
+            _ => true,
+        }
+    }
+
     fn activity(&self, cx: &gpui::App) -> Activity {
         if self.read(cx).is_playing() {
             Activity::Playing
@@ -3564,6 +3574,10 @@ impl TabCapabilities for gpui::Entity<AudioView> {
 }
 
 impl ViewerVerbs for gpui::Entity<AudioView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, _: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         None
     }

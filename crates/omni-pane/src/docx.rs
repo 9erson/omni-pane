@@ -4278,6 +4278,13 @@ impl TabCapabilities for gpui::Entity<DocxView> {
         Some(self)
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        let view = self.read(cx);
+        // Document draft verbs only exist in Edit mode (#534).
+        view.row_is_live(command)
+            && (!crate::command_registry::is_export(command) || view.is_loaded())
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -4342,6 +4349,10 @@ impl TabCapabilities for gpui::Entity<DocxView> {
 }
 
 impl ViewerVerbs for gpui::Entity<DocxView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<crate::viewer_commands::ViewerCommand> {
         use crate::viewer_commands::{DocCommand, ViewerCommand};
         Some(ViewerCommand::Doc(match gesture {
