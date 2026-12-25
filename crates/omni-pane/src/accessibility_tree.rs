@@ -220,6 +220,12 @@ impl<'a> Node<'a> {
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
+    /// Whether the focused node is this one or one inside it.
+    pub(crate) fn contains_focus(&self) -> bool {
+        self.tree.focus.as_deref() == Some(self.id)
+            || self.children().iter().any(Node::contains_focus)
+    }
+
     pub(crate) fn children(&self) -> Vec<Node<'a>> {
         self.json["children"]
             .as_array()

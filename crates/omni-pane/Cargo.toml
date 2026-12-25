@@ -9,6 +9,8 @@ omni-core = { path = "../omni-core" }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 gpui-component = { version = "=1.1.0", features = ["tree-sitter-languages"] }
+# Only for marking the app's own disabled controls disabled to assistive technology.
+gpui-base = "=1.1.0"
 gpui-kit-assets = "=1.1.0"
 # Rope/text and LSP types are the public surface of the completion provider
 # trait in gpui-component; versions match the entries already in Cargo.lock.

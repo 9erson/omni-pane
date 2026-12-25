@@ -63,11 +63,46 @@ pub fn tab_title_tooltip(title: &str) -> Option<&str> {
     }
 }
 
+/// A tab's name for assistive technology: its title, then each state the
+/// strip otherwise shows only by icon, slot or styling.
+pub fn accessible_tab_name(
+    title: &str,
+    unsaved: bool,
+    pinned: bool,
+    preview: bool,
+    playing: bool,
+) -> String {
+    let states = [
+        (unsaved, "unsaved"),
+        (pinned, "pinned"),
+        (preview, "preview"),
+        (playing, "playing audio"),
+    ];
+    states
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(title.to_owned(), |name, (_, word)| {
+            format!("{name}, {word}")
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Short names pass through unchanged, for every tab kind.
+    #[test]
+    fn a_tab_name_says_each_state_in_words() {
+        assert_eq!(
+            accessible_tab_name("a.txt", false, false, false, false),
+            "a.txt"
+        );
+        assert_eq!(
+            accessible_tab_name("song.mp3", true, true, true, true),
+            "song.mp3, unsaved, pinned, preview, playing audio"
+        );
+    }
+
     #[test]
     fn short_titles_are_unchanged_across_tab_kinds() {
         for title in [
