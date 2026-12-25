@@ -383,8 +383,7 @@ impl PdfView {
     /// Why the document must not leave the viewer through a path that does
     /// not scrub: pending boxes sit over intact text there.
     pub(super) fn redaction_export_blocker(&self) -> Option<&'static str> {
-        (!self.pending_redactions().is_empty())
-            .then_some("Apply or remove the pending redactions first")
+        (!self.pending_redactions().is_empty()).then_some(super::copy_guard::PENDING_MARKS)
     }
 
     /// What the confirmed save must verify (#594).

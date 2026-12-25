@@ -183,3 +183,81 @@ fn one_undo_removes_the_batch_and_repeats_left_behind_are_flagged(cx: &mut TestA
     h.settle(|view| !view.page_mutation);
     assert!(h.read(|view| !view.is_dirty()));
 }
+
+#[gpui::test]
+fn keeping_one_occurrence_does_not_excuse_a_hidden_copy(cx: &mut TestAppContext) {
+    let original = fixture(Some("note: ann@example.com"));
+    let Some(mut h) = Harness::open(cx, "search-redact-kept", &original) else {
+        return;
+    };
+    assert_eq!(search(&mut h, &[0]).len(), 2);
+    h.update(|view, window, cx| {
+        view.tick_redact_hit(1, false, cx);
+        view.mark_redact_hits(window, cx);
+    });
+    h.settle(|view| !view.page_mutation);
+    let status = save_copy(&mut h);
+    assert!(status.contains("Redaction check failed"), "{status}");
+    assert!(!h.path.with_file_name("form-redacted.pdf").exists());
+}
+
+#[gpui::test]
+fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut TestAppContext) {
+    let original = fixture(None);
+    let Some(mut h) = Harness::open(cx, "search-redact-guard", &original) else {
+        return;
+    };
+    assert_eq!(search(&mut h, &[2]).len(), 1);
+    h.update(|view, window, cx| view.mark_redact_hits(window, cx));
+    h.settle(|view| !view.page_mutation);
+    let (serialize, a) = oneshot::channel();
+    let (print, b) = oneshot::channel();
+    let (flatten, c) = oneshot::channel();
+    let (copy, d) = oneshot::channel();
+    let source = h.path.clone();
+    h.read(|view| {
+        let doc = view.doc.as_ref().unwrap();
+        let doc_id = doc.id;
+        for request in [
+            WorkerReq::Serialize {
+                doc_id,
+                reply: serialize,
+            },
+            WorkerReq::PrintBytes {
+                doc_id,
+                reply: print,
+            },
+            WorkerReq::SaveFlattenedCopy {
+                doc_id,
+                source: source.clone(),
+                mode: omni_core::pdf_flatten::FlattenMode::Display,
+                reply: flatten,
+            },
+            WorkerReq::SaveCopy {
+                doc_id,
+                source: source.clone(),
+                suffix: "copy",
+                redactions: Vec::new(),
+                check: None,
+                reply: copy,
+            },
+        ] {
+            assert!(doc.tx.send(request).is_ok());
+        }
+    });
+    assert!(smol::block_on(a).unwrap().is_err(), "serialize");
+    assert!(smol::block_on(b).unwrap().is_err(), "print");
+    assert!(smol::block_on(c).unwrap().is_err(), "flatten");
+    assert!(smol::block_on(d).unwrap().is_err(), "copy");
+
+    // Removing the marks lifts the refusal.
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    h.settle(|view| !view.page_mutation);
+    let (reply, rx) = oneshot::channel();
+    h.read(|view| {
+        let doc = view.doc.as_ref().unwrap();
+        let doc_id = doc.id;
+        assert!(doc.tx.send(WorkerReq::Serialize { doc_id, reply }).is_ok());
+    });
+    assert!(smol::block_on(rx).unwrap().is_ok());
+}

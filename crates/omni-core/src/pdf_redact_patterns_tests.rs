@@ -163,3 +163,21 @@ fn a_clean_file_passes_and_every_hiding_place_is_caught() {
     });
     assert!(verify_redacted_bytes(&opaque, &[], &["Jane".into()]).is_err());
 }
+
+#[test]
+fn a_card_followed_or_preceded_by_other_digits_is_still_found() {
+    for text in [
+        "4111 1111 1111 1111 12/27",
+        "4111 1111 1111 1111 123",
+        "card 4111-1111-1111-1111 2027",
+        "item 7 4111 1111 1111 1111",
+    ] {
+        let hits = found(Builtin::CreditCard, text);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.replace('-', " ").contains("4111 1111 1111 1111")),
+            "{text}: {hits:?}"
+        );
+    }
+    assert!(found(Builtin::CreditCard, "41111111111111112").is_empty());
+}

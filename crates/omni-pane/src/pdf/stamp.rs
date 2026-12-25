@@ -358,6 +358,9 @@ impl PdfView {
         if self.page_mutation || self.stamp_panel.as_ref().is_none_or(|p| p.exporting) {
             return;
         }
+        if let Some(reason) = self.redaction_export_blocker() {
+            return self.fail_stamp(reason.into(), cx);
+        }
         if let Some(paths) = self.stamp_panel.as_ref().and_then(|p| p.batch.clone()) {
             return self.number_files(paths, w, cx);
         }

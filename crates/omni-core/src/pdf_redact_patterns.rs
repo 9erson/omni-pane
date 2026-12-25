@@ -46,7 +46,8 @@ impl Builtin {
                 r"(?:\+\d{1,3}[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4}|\+\d{1,3}(?:[ .-]?\d{2,4}){2,5}|\b\d{10}\b"
             }
             Self::Ssn => r"\d{3}[- ]\d{2}[- ]\d{4}",
-            Self::CreditCard => r"\d(?:[ -]?\d){12,18}",
+            // A whole run of digit groups; `cards` picks the numbers in it.
+            Self::CreditCard => r"\d+(?:[ -]\d+)*",
             Self::Ipv4 => r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)",
         }
     }
@@ -122,6 +123,10 @@ impl Matcher {
         let text = &layout.text;
         let mut ranges = Vec::new();
         for (builtin, regex) in &self.patterns {
+            if *builtin == Some(Builtin::CreditCard) {
+                cards(regex, text, &mut ranges)?;
+                continue;
+            }
             for found in regex.find_iter(text) {
                 if !found.is_empty() && accepts(*builtin, text, found.start(), found.end()) {
                     ranges.push((found.start(), found.end()));
@@ -186,6 +191,40 @@ fn is_break(text: &str, c: &CharBox) -> bool {
         .is_some_and(|ch| ch == '\r' || ch == '\n')
 }
 
+/// Card numbers: every span of 13 to 19 digits on group boundaries that
+/// passes Luhn. One greedy match would swallow a following expiry or CVV,
+/// fail the checksum and lose the card.
+fn cards(runs: &Regex, text: &str, ranges: &mut Vec<(usize, usize)>) -> Result<(), String> {
+    for run in runs.find_iter(text) {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for (i, b) in run.as_str().bytes().enumerate() {
+            let at = run.start() + i;
+            if b.is_ascii_digit() {
+                match groups.last_mut() {
+                    Some(last) if last.1 == at => last.1 += 1,
+                    _ => groups.push((at, at + 1)),
+                }
+            }
+        }
+        for (first, &(start, _)) in groups.iter().enumerate() {
+            let mut digits = 0;
+            for &(from, end) in &groups[first..] {
+                digits += end - from;
+                if digits > 19 {
+                    break;
+                }
+                if digits >= 13 && luhn(&text[start..end]) {
+                    ranges.push((start, end));
+                }
+            }
+            if ranges.len() > MAX_HITS {
+                return Err(TOO_MANY.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The checks a regular expression cannot express.
 fn accepts(builtin: Option<Builtin>, text: &str, start: usize, end: usize) -> bool {
     let Some(builtin) = builtin else {
@@ -202,7 +241,6 @@ fn accepts(builtin: Option<Builtin>, text: &str, start: usize, end: usize) -> bo
         return false;
     }
     match builtin {
-        Builtin::CreditCard => luhn(&text[start..end]),
         // Not part of a longer dotted number.
         Builtin::Ipv4 => {
             !(prev == Some('.') && digit(before.next()))
@@ -240,6 +278,22 @@ pub struct Hit {
 pub struct Leak {
     pub term: String,
     pub place: &'static str,
+    /// Occurrences in page text or page content; elsewhere not counted.
+    pub count: usize,
+}
+
+const TEXT_LAYER: &str = "the text layer";
+const PAGE_CONTENT: &str = "page content";
+
+impl Leak {
+    /// Whether this is only what the user chose to leave: in the visible
+    /// text, and no more often than they left it. `kept` has one entry per
+    /// occurrence left in place.
+    pub fn left_in_place(&self, kept: &[String]) -> bool {
+        let term = normalize(&self.term);
+        matches!(self.place, TEXT_LAYER | PAGE_CONTENT)
+            && self.count <= kept.iter().filter(|k| normalize(k) == term).count()
+    }
 }
 
 /// Case, spacing and soft hyphens do not hide a survivor.
@@ -257,53 +311,91 @@ struct Terms<'a> {
 }
 
 impl Terms<'_> {
-    fn record(&mut self, index: usize, place: &'static str) {
-        let leak = Leak {
-            term: self.list[index].0.to_owned(),
-            place,
-        };
-        if !self.leaks.contains(&leak) {
-            self.leaks.push(leak);
+    fn record(&mut self, index: usize, place: &'static str, count: usize) {
+        let term = self.list[index].0;
+        match self
+            .leaks
+            .iter_mut()
+            .find(|leak| leak.term == term && leak.place == place)
+        {
+            Some(leak) => leak.count += count,
+            None => self.leaks.push(Leak {
+                term: term.to_owned(),
+                place,
+                count,
+            }),
         }
     }
 
-    fn text(&mut self, text: &str, place: &'static str) {
-        let text = normalize(text);
-        for i in 0..self.list.len() {
-            if text.contains(&self.list[i].1) {
-                self.record(i, place);
-            }
-        }
+    fn occurrences(&self, index: usize, text: &str) -> usize {
+        normalize(text).matches(&self.list[index].1).count()
     }
 
-    /// Short terms would turn up in binary data by chance.
-    fn bytes(&mut self, data: &[u8], place: &'static str) {
-        for i in 0..self.list.len() {
-            let found = self.list[i].2.iter().any(|needle| {
-                needle.len() >= 4
-                    && data
-                        .windows(needle.len())
-                        .any(|w| w.eq_ignore_ascii_case(needle))
-            });
-            if found {
-                self.record(i, place);
-            }
-        }
+    fn byte_occurrences(&self, index: usize, data: &[u8]) -> usize {
+        // Short terms would turn up in binary data by chance.
+        self.list[index]
+            .2
+            .iter()
+            .filter(|needle| needle.len() >= 4)
+            .map(|needle| {
+                data.windows(needle.len())
+                    .filter(|w| w.eq_ignore_ascii_case(needle))
+                    .count()
+            })
+            .sum()
     }
 
-    fn string(&mut self, bytes: &[u8], place: &'static str) {
+    /// Occurrences in a PDF string, whichever encoding shows more.
+    fn string_occurrences(&self, index: usize, bytes: &[u8]) -> usize {
         if let Some(units) = bytes.strip_prefix(&[0xfe, 0xff]) {
             let units: Vec<u16> = units
                 .chunks_exact(2)
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect();
-            self.text(&String::from_utf16_lossy(&units), place);
+            self.occurrences(index, &String::from_utf16_lossy(&units))
         } else {
-            self.text(&String::from_utf8_lossy(bytes), place);
-            self.text(
-                &bytes.iter().map(|&b| char::from(b)).collect::<String>(),
-                place,
-            );
+            let latin1: String = bytes.iter().map(|&b| char::from(b)).collect();
+            self.occurrences(index, &String::from_utf8_lossy(bytes))
+                .max(self.occurrences(index, &latin1))
+        }
+    }
+
+    fn text(&mut self, text: &str, place: &'static str) {
+        for i in 0..self.list.len() {
+            let count = self.occurrences(i, text);
+            if count > 0 {
+                self.record(i, place, count);
+            }
+        }
+    }
+
+    fn bytes(&mut self, data: &[u8], place: &'static str) {
+        for i in 0..self.list.len() {
+            let count = self.byte_occurrences(i, data);
+            if count > 0 {
+                self.record(i, place, count);
+            }
+        }
+    }
+
+    fn string(&mut self, bytes: &[u8], place: &'static str) {
+        for i in 0..self.list.len() {
+            let count = self.string_occurrences(i, bytes);
+            if count > 0 {
+                self.record(i, place, count);
+            }
+        }
+    }
+
+    /// One page or form stream: its strings joined, and its raw bytes.
+    fn content(&mut self, data: &[u8], shown: &[u8]) {
+        for i in 0..self.list.len() {
+            let count = self
+                .string_occurrences(i, shown)
+                .max(self.byte_occurrences(i, data));
+            if count > 0 {
+                self.record(i, PAGE_CONTENT, count);
+            }
         }
     }
 
@@ -378,9 +470,8 @@ pub fn verify_redacted_bytes(
         return Err(UNREADABLE.into());
     }
     for text in page_texts {
-        found.text(text, "the text layer");
+        found.text(text, TEXT_LAYER);
     }
-    found.bytes(bytes, "the raw file");
     // Font programs and character maps hold no document text.
     let fonts = references(
         &doc,
@@ -391,6 +482,9 @@ pub fn verify_redacted_bytes(
         .values()
         .flat_map(|&page| doc.get_page_contents(page))
         .collect();
+    // Uncompressed page content sits in the raw file too; it is counted
+    // once, as page content.
+    let mut raw = bytes.to_vec();
     for (id, object) in &doc.objects {
         found.object(object, 0)?;
         let Object::Stream(stream) = object else {
@@ -407,8 +501,14 @@ pub fn verify_redacted_bytes(
         } else {
             stream.content.clone()
         };
-        found.bytes(&data, "a data stream");
         if content.contains(id) || subtype == Some(b"Form") {
+            let plain = &stream.content;
+            if !stream.dict.has(b"Filter")
+                && !plain.is_empty()
+                && let Some(at) = raw.windows(plain.len()).position(|w| w == plain)
+            {
+                raw[at..at + plain.len()].fill(0);
+            }
             let decoded = Content::decode(&data).map_err(|_| UNREADABLE.to_owned())?;
             // Kerned text is split across strings; read it joined.
             let mut shown = Vec::new();
@@ -425,9 +525,12 @@ pub fn verify_redacted_bytes(
                     }
                 }
             }
-            found.string(&shown, "page content");
+            found.content(&data, &shown);
+        } else {
+            found.bytes(&data, "a data stream");
         }
     }
+    found.bytes(&raw, "the raw file");
     // One cross-reference section means no earlier revision is kept.
     if bytes.windows(9).filter(|w| w == b"startxref").count() > 1 {
         return Err("The file keeps earlier revisions, so the redaction can't be verified".into());

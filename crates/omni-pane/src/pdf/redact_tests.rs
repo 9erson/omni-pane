@@ -47,6 +47,7 @@ fn redact(
             redactions: marks.to_vec(),
             overlays: Vec::new(),
         },
+        marked: true,
         reply: tx,
     };
     send(worker, bake, rx).map(|_| ()).expect("bake");

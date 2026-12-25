@@ -327,3 +327,29 @@ fn rail_actions_edit_undo_save_and_extract(cx: &mut TestAppContext) {
     let path = h.path.clone();
     assert_eq!(pages_of(&mut h, path), 5);
 }
+
+#[gpui::test]
+fn extract_refuses_redactions_marked_while_the_panel_is_open(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "extract-redact", &rotated_pages(&[0; 2])) else {
+        return;
+    };
+    let folder = h.path.parent().unwrap().to_path_buf();
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::ExtractPages, window, cx));
+    h.update(|view, window, cx| {
+        let mark = omni_core::pdf_redact::RedactionMark::new((0.1, 0.1, 0.3, 0.1)).unwrap();
+        view.apply_baked_markup_op(
+            omni_core::pdf_edit::PdfEditOp::AddRedaction {
+                page: 0,
+                marks: vec![mark],
+            },
+            window,
+            cx,
+        );
+    });
+    h.settle(|view| !view.page_mutation);
+    h.update(|view, window, cx| view.submit_extract(window, cx));
+    h.settle(|view| view.export_message.is_some());
+    let message = h.read(|view| view.export_message.clone()).unwrap();
+    assert!(message.contains("redactions"), "{message}");
+    assert!(!folder.join("form-pages.pdf").exists());
+}

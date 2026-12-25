@@ -39,6 +39,7 @@ mod print_source;
 mod repair_window_tests;
 mod thumbs;
 pub(crate) use thumbs::register_thumbnail_pages;
+mod copy_guard;
 mod redact;
 mod repair;
 mod search_redact;
@@ -451,6 +452,9 @@ enum WorkerReq {
     MutatePages {
         doc_id: u64,
         mutation: PageMutation,
+        /// Whether redaction marks are pending once this has applied; the
+        /// worker then refuses unscrubbed copies (`copy_guard`).
+        marked: bool,
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
     },
     Stamp(stamp::Request),
@@ -844,7 +848,12 @@ fn redacted_bytes(
 fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
     let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
+    // Documents whose pages carry redaction boxes over intact content.
+    let mut marked_docs: HashSet<u64> = HashSet::new();
     while let Ok(req) = rx.recv() {
+        let Some(req) = copy_guard::admit(req, &marked_docs) else {
+            continue;
+        };
         match req {
             WorkerReq::OnEngine(body) => body(pdfium),
             WorkerReq::Open {
@@ -854,6 +863,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 reply,
             } => {
                 docs.remove(&doc_id);
+                marked_docs.remove(&doc_id);
                 let outcome =
                     open_document_in_worker(pdfium, &mut docs, doc_id, &path, password.as_deref());
                 let _ = reply.send(outcome);
@@ -963,10 +973,18 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked,
                 reply,
             } => {
                 let result =
                     mutate_document_in_worker(pdfium, &mut docs, &mut history, doc_id, mutation);
+                if result.is_ok() {
+                    if marked {
+                        marked_docs.insert(doc_id);
+                    } else {
+                        marked_docs.remove(&doc_id);
+                    }
+                }
                 let _ = reply.send(result);
             }
             WorkerReq::Stamp(request) => request.run(pdfium, &docs),
@@ -1068,6 +1086,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                         if let Some(scrubbed) = scrubbed {
                             docs.insert(doc_id, scrubbed);
                             history.remove(&doc_id);
+                            marked_docs.remove(&doc_id);
                         }
                         let stamp = Stamp::read(&path);
                         Ok(SaveOutcome {
@@ -3693,11 +3712,13 @@ impl PdfView {
         };
         let doc_id = doc.id;
         let (tx, rx) = oneshot::channel();
+        let marked = !self.pending_redactions().is_empty();
         let sent = doc
             .tx
             .send(WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked,
                 reply: tx,
             })
             .is_ok();
@@ -3900,6 +3921,7 @@ impl PdfView {
                 } else {
                     PageMutation::Undo
                 },
+                marked: !self.pending_redactions().is_empty(),
                 reply: tx,
             })
             .is_ok();
@@ -7301,6 +7323,7 @@ impl PdfView {
                     indices: from.iter().map(|&i| i as u32).collect(),
                     to,
                 },
+                marked: !self.pending_redactions().is_empty(),
                 reply: tx,
             })
             .is_ok();
@@ -10428,6 +10451,7 @@ mod tests {
             .send(WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked: false,
                 reply: tx,
             })
             .unwrap();
@@ -11838,6 +11862,7 @@ mod tests {
             let req = WorkerReq::MutatePages {
                 doc_id,
                 mutation,
+                marked: false,
                 reply: tx,
             };
             send(worker, req, rx).map(|_| ())
@@ -13381,6 +13406,7 @@ mod tests {
                         key: "Missing#9".into(),
                         value: omni_core::pdf_forms::FormFieldValue::Text("x".into()),
                     },
+                    marked: false,
                     reply: tx,
                 })
                 .unwrap();

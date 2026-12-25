@@ -43,7 +43,8 @@ pub(super) fn find_in_worker(doc: &PdfDocument<'_>, matcher: &Matcher) -> Result
 pub(super) struct RedactionCheck {
     /// Strings that must be gone.
     pub terms: Vec<String>,
-    /// Those the user also left somewhere on purpose: reported, not refused.
+    /// One entry per occurrence the user left on purpose: that many in the
+    /// visible text are reported, not refused.
     pub kept: Vec<String>,
     /// Also remove document IDs and other hidden data.
     pub strip: bool,
@@ -99,7 +100,7 @@ impl RedactionCheck {
         let (kept, leaked): (Vec<Leak>, Vec<Leak>) =
             verify_redacted_bytes(bytes, &texts, &self.terms)?
                 .into_iter()
-                .partition(|leak| self.kept.contains(&leak.term));
+                .partition(|leak| leak.left_in_place(&self.kept));
         if !leaked.is_empty() {
             return Err(format!("Redaction check failed: found {}", quoted(&leaked)));
         }
@@ -146,7 +147,8 @@ pub(super) struct SearchPanel {
 /// Where the text of each queued mark is remembered until it is written.
 #[derive(Default)]
 pub(super) struct Queued {
-    marks: Vec<(RedactionMark, String)>,
+    /// One entry per marked hit; a hit across lines has several regions.
+    marks: Vec<(Vec<RedactionMark>, String)>,
     unticked: Vec<String>,
 }
 
@@ -160,20 +162,22 @@ fn same_region(a: RedactionMark, b: RedactionMark) -> bool {
     })
 }
 
+fn still_pending(pending: &[PageRedaction], mark: RedactionMark) -> bool {
+    pending
+        .iter()
+        .any(|page| page.marks.iter().any(|&m| same_region(mark, m)))
+}
+
 impl Queued {
     /// The check for a save of `pending` marks.
     pub(super) fn check(&self, pending: &[PageRedaction], strip: bool) -> RedactionCheck {
-        let is_pending = |mark: RedactionMark| {
-            pending
-                .iter()
-                .any(|page| page.marks.iter().any(|&m| same_region(mark, m)))
-        };
+        let is_pending = |marks: &[RedactionMark]| marks.iter().all(|&m| still_pending(pending, m));
         let mut check = RedactionCheck {
             strip,
             ..Default::default()
         };
-        for (mark, term) in &self.marks {
-            if is_pending(*mark) && !check.terms.contains(term) {
+        for (marks, term) in &self.marks {
+            if marks.iter().any(|&m| still_pending(pending, m)) && !check.terms.contains(term) {
                 check.terms.push(term.clone());
             }
         }
@@ -181,10 +185,9 @@ impl Queued {
         check.kept = self
             .marks
             .iter()
-            .filter(|(mark, _)| !is_pending(*mark))
+            .filter(|(marks, _)| !is_pending(marks))
             .map(|(_, term)| term)
             .chain(&self.unticked)
-            .filter(|term| check.terms.contains(term))
             .cloned()
             .collect();
         check
@@ -426,21 +429,24 @@ impl PdfView {
             self.search_panel = Some(panel);
             return;
         }
-        // Ticking a string now withdraws an earlier choice to keep it.
-        self.redaction_queue.unticked.retain(|text| {
-            !panel
-                .rows
-                .iter()
-                .any(|row| row.ticked && row.hit.text == *text)
+        // This review replaces earlier choices about the same strings, so
+        // nothing left in place is counted twice.
+        let reviewed = |text: &String| panel.rows.iter().any(|row| row.hit.text == *text);
+        let pending = self.pending_redactions();
+        let queue = &mut self.redaction_queue;
+        queue.unticked.retain(|text| !reviewed(text));
+        queue.marks.retain(|(marks, text)| {
+            !reviewed(text) || marks.iter().all(|&m| still_pending(&pending, m))
         });
         for row in panel.rows {
+            let entry = (row.hit.marks, row.hit.text);
             if row.ticked {
-                let text = row.hit.text;
-                self.redaction_queue
-                    .marks
-                    .extend(row.hit.marks.into_iter().map(|m| (m, text.clone())));
-            } else {
-                self.redaction_queue.unticked.push(row.hit.text);
+                if !queue.marks.contains(&entry) {
+                    queue.marks.push(entry);
+                }
+            } else if !entry.0.iter().all(|&m| still_pending(&pending, m)) {
+                // Unticked but already marked is not left in place.
+                queue.unticked.push(entry.1);
             }
         }
         self.rail = Some(Rail::Notes);

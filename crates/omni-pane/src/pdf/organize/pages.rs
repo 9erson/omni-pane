@@ -171,6 +171,12 @@ impl PdfView {
         if self.page_mutation {
             return;
         }
+        // Marks can be added while the panel is open.
+        if let Some(reason) = self.redaction_export_blocker() {
+            self.close_organize(w, cx);
+            self.export_message = Some(reason.into());
+            return cx.notify();
+        }
         let ranges = self
             .selected_or_current()
             .iter()
@@ -200,14 +206,20 @@ impl PdfView {
             let bytes = rx
                 .await
                 .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
-            let _ = weak.update(cx, |this, cx| match bytes {
-                Ok(bytes) => {
-                    let job = omni_core::pdf_split::job_from_bytes(path, bytes, stamp, plan);
-                    crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.submit(job, cx));
-                }
-                Err(reason) => {
-                    this.export_message = Some(reason);
-                    cx.notify();
+            let _ = weak.update(cx, |this, cx| {
+                match bytes.and_then(|bytes| {
+                    this.redaction_export_blocker()
+                        .map_or(Ok(bytes), |reason| Err(reason.to_owned()))
+                }) {
+                    Ok(bytes) => {
+                        let job = omni_core::pdf_split::job_from_bytes(path, bytes, stamp, plan);
+                        crate::jobs::JobManager::global(cx)
+                            .update(cx, |jobs, cx| jobs.submit(job, cx));
+                    }
+                    Err(reason) => {
+                        this.export_message = Some(reason);
+                        cx.notify();
+                    }
                 }
             });
         })
