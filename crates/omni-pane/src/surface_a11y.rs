@@ -65,3 +65,38 @@ pub(crate) fn option_row<E: StatefulInteractiveElement>(
         .aria_position_in_set(index + 1)
         .aria_size_of_set(size)
 }
+
+/// A time in words, so a screen reader does not read `1:05` as a ratio.
+pub(crate) fn spoken_time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let part = |count: u64, unit: &str| {
+        let plural = if count == 1 { "" } else { "s" };
+        (count > 0).then(|| format!("{count} {unit}{plural}"))
+    };
+    let parts: Vec<_> = [
+        part(seconds / 3600, "hour"),
+        part(seconds / 60 % 60, "minute"),
+        part(seconds % 60, "second"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        "0 seconds".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_said_in_words() {
+        assert_eq!(spoken_time(0), "0 seconds");
+        assert_eq!(spoken_time(1_000), "1 second");
+        assert_eq!(spoken_time(65_400), "1 minute 5 seconds");
+        assert_eq!(spoken_time(7_200_000), "2 hours");
+    }
+}

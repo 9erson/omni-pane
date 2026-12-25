@@ -3,6 +3,8 @@ mod paint;
 mod session;
 
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
+use gpui::Role;
+use gpui_component::live_region::LiveRegion;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::{env, path::PathBuf, time::Duration};
 
@@ -560,6 +562,9 @@ impl Render for Terminal {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .id("terminal")
+            .role(Role::Terminal)
+            .aria_label(format!("{}, terminal", self.title()))
             .track_focus(&self.focus)
             .key_context("Terminal")
             .bg(cx.theme().background)
@@ -597,7 +602,7 @@ impl Render for Terminal {
                         .border_t_1()
                         .border_color(cx.theme().border)
                         .text_sm()
-                        .child(exit)
+                        .child(LiveRegion::new("terminal-exit", exit))
                         .child(
                             crate::ui::labeled_button("restart", gpui_component::Size::Small)
                                 .label("Restart")

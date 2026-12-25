@@ -1,10 +1,12 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::text_input::SetText as _;
 use crate::webview::WebView;
+use gpui::Role;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, Task, Window, div,
     prelude::*,
 };
+use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     Sizable,
     input::{Input, InputEvent, InputState},
@@ -489,6 +491,12 @@ impl Render for Browser {
             // bindings can never shadow editors, directory tabs or other
             // viewers.
             .key_context(crate::command_registry::KEY_CTX_BROWSER)
+            .id("browser")
+            .role(Role::Group)
+            .aria_label(match self.nav.persisted_url().as_str() {
+                "" => "Browser".to_owned(),
+                location => format!("{location}, browser"),
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -502,6 +510,7 @@ impl Render for Browser {
                         // #299 formatter (no bound shortcuts, bare labels).
                         crate::ui::labeled_button("back", gpui_component::Size::Small)
                             .label("←")
+                            .accessibility_label("Back")
                             .tooltip(crate::tooltip::format_tooltip("Back", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
@@ -512,6 +521,7 @@ impl Render for Browser {
                     .child(
                         crate::ui::labeled_button("forward", gpui_component::Size::Small)
                             .label("→")
+                            .accessibility_label("Forward")
                             .tooltip(crate::tooltip::format_tooltip("Forward", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
@@ -522,6 +532,7 @@ impl Render for Browser {
                     .child(
                         crate::ui::labeled_button("reload", gpui_component::Size::Small)
                             .label("↻")
+                            .accessibility_label("Reload")
                             .tooltip(crate::tooltip::format_tooltip("Reload", None))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(web) = &this.web {
@@ -529,12 +540,18 @@ impl Render for Browser {
                                 }
                             })),
                     )
-                    .child(div().flex_1().child(Input::new(&self.address).small())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.address).aria_label("Address").small()),
+                    ),
             )
             .when_some(self.download.clone(), |el, status| {
-                el.child(div().child(status))
+                el.child(div().child(LiveRegion::new("browser-download", status)))
             })
-            .when_some(self.error.clone(), |el, err| el.child(div().child(err)))
+            .when_some(self.error.clone(), |el, err| {
+                el.child(div().child(LiveRegion::new("browser-error", err).assertive()))
+            })
             .when_some(self.web.clone(), |el, web| {
                 el.child(div().flex_1().min_h_0().child(web))
             })
