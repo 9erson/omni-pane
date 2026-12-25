@@ -82,6 +82,9 @@ fn corrupt_and_unsupported_assets_report_instead_of_rendering() {
         assert!(load_viewport_mesh(Path::new("x"), format, b"").is_err());
     }
     assert_eq!(detect(Path::new("x.vdb"), None), Some("OpenVDB"));
+    // A shader library without a material has nothing to show.
+    let empty = load_viewport_mesh(Path::new("x"), "MaterialX", b"<materialx/>");
+    assert!(empty.err().unwrap().contains("no surface material"));
 }
 
 #[test]

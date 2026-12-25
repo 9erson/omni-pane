@@ -2883,6 +2883,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Model3d),
     ),
     spec(
+        "3D RealityKit Renderer",
+        model3d(Model3dCommand::RealityKit),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D OpenUSD Storm Renderer",
+        model3d(Model3dCommand::Storm),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
+        "3D Ray Traced Renderer",
+        model3d(Model3dCommand::RayTraced),
+        CommandScope::Viewer(ViewerKind::Model3d),
+    ),
+    spec(
         "Toggle 3D Source Split",
         model3d(Model3dCommand::ToggleSourceSplit),
         CommandScope::Viewer(ViewerKind::Model3d),
@@ -4068,6 +4083,9 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("s", model3d(Model3dCommand::Shaded), KEY_CTX_MODEL3D),
     ("w", model3d(Model3dCommand::Wireframe), KEY_CTX_MODEL3D),
     ("c", model3d(Model3dCommand::Software), KEY_CTX_MODEL3D),
+    ("r", model3d(Model3dCommand::RealityKit), KEY_CTX_MODEL3D),
+    ("o", model3d(Model3dCommand::Storm), KEY_CTX_MODEL3D),
+    ("t", model3d(Model3dCommand::RayTraced), KEY_CTX_MODEL3D),
     ("n", compare(CompareCommand::NextChange), KEY_CTX_COMPARE),
     (
         "p",
@@ -4614,8 +4632,8 @@ pub(crate) fn command_applies_with_facts(
                 Model3dCommand::PreviewOnVisionPro => omni_core::model3d::vision_handoff_available(
                     crate::model3d::macos_major_version(),
                 ),
-                Model3dCommand::ExportSnapshotPng => true,
-                _ => true,
+                // Renderers appear only where this Mac can run them.
+                _ => model_cmd.renderer().is_none_or(|r| r.available()),
             };
         }
         return true;

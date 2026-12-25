@@ -68,24 +68,35 @@ pub struct Settings {
 #[serde(default, deny_unknown_fields)]
 pub struct ModelDefaults {
     pub camera: crate::model3d::CameraPreset,
+    pub renderer: crate::model3d::Renderer,
+    /// Read from settings written before `renderer` existed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wireframe: bool,
-    /// Default to the CPU rasterizer instead of SceneKit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub software: bool,
     pub double_sided: bool,
 }
 
 impl ModelDefaults {
-    pub fn initial_state(self) -> crate::MediaState {
+    pub fn renderer(self) -> crate::model3d::Renderer {
         use crate::model3d::Renderer;
+        match self.renderer {
+            Renderer::Automatic if self.wireframe => Renderer::Wireframe,
+            Renderer::Automatic if self.software => Renderer::Software,
+            renderer => renderer,
+        }
+    }
+
+    pub fn set_renderer(&mut self, renderer: crate::model3d::Renderer) {
+        self.renderer = renderer;
+        self.wireframe = false;
+        self.software = false;
+    }
+
+    pub fn initial_state(self) -> crate::MediaState {
         crate::MediaState::Model3d {
             camera: self.camera,
-            renderer: if self.wireframe {
-                Renderer::Wireframe
-            } else if self.software {
-                Renderer::Software
-            } else {
-                Renderer::Automatic
-            },
+            renderer: self.renderer(),
             double_sided: self.double_sided,
         }
     }
@@ -223,5 +234,18 @@ fn model3d_defaults_apply_only_to_fresh_state() {
     assert_eq!(
         Settings::parse(&toml::to_string(&settings).unwrap()).unwrap(),
         settings
+    );
+
+    // An explicit renderer wins over the older switches and round-trips.
+    let mut settings = Settings::parse("[model3d]\nrenderer='storm'\nwireframe=true").unwrap();
+    assert_eq!(settings.model3d.renderer(), crate::model3d::Renderer::Storm);
+    settings
+        .model3d
+        .set_renderer(crate::model3d::Renderer::Automatic);
+    let text = toml::to_string(&settings).unwrap();
+    assert!(!text.contains("wireframe"));
+    assert_eq!(
+        Settings::parse(&text).unwrap().model3d.renderer(),
+        crate::model3d::Renderer::Automatic
     );
 }

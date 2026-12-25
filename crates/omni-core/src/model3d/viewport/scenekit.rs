@@ -23,7 +23,7 @@ pub use macos::render_scenekit;
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use crate::model3d::viewport::{cross, normalized, scene_bounds, sub};
+    use crate::model3d::viewport::{cross, normalized, scene_bounds, sub, unpremultiply};
     use objc2::encode::{Encode, Encoding, RefEncode};
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
@@ -298,14 +298,7 @@ mod macos {
         let rect = CGRect::new(CGPoint::new(0., 0.), CGSize::new(size as f64, size as f64));
         CGContext::draw_image(Some(&context), rect, Some(image));
         drop(context);
-        for pixel in frame.chunks_exact_mut(4) {
-            let alpha = u32::from(pixel[3]);
-            if alpha > 0 && alpha < 255 {
-                for c in &mut pixel[..3] {
-                    *c = (u32::from(*c) * 255 / alpha).min(255) as u8;
-                }
-            }
-        }
+        unpremultiply(&mut frame);
         Ok(frame)
     }
 

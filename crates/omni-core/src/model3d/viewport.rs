@@ -76,6 +76,15 @@ impl Camera {
         self.set_target(world, center, radius);
         self.offset = [0.; 2];
     }
+    /// View axes (right, up, toward the viewer) in scene space.
+    pub(super) fn axes(self) -> [Point; 3] {
+        let unrotate = self.unrotation();
+        [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(unrotate)
+    }
+    /// Zoom, pan in frame fractions, and whether the lens is perspective.
+    pub(super) fn lens(self) -> (f32, [f32; 2], bool) {
+        (self.scale, self.offset, self.perspective)
+    }
     fn rotation(self) -> impl Fn(Point) -> Point {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -210,7 +219,7 @@ pub struct SceneMesh<'a> {
 
 /// Joint bounding-box center and radius, so overlaid meshes keep their
 /// relative scale.
-fn scene_bounds(meshes: &[SceneMesh<'_>]) -> Result<(Point, f32), &'static str> {
+pub(super) fn scene_bounds(meshes: &[SceneMesh<'_>]) -> Result<(Point, f32), &'static str> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for item in meshes {
@@ -233,6 +242,89 @@ fn scene_bounds(meshes: &[SceneMesh<'_>]) -> Result<(Point, f32), &'static str> 
 pub struct Pin {
     pub point: [f32; 3],
     pub color: [u8; 4],
+}
+
+fn stamp_pin(size: usize, sx: f32, sy: f32, mut plot: impl FnMut(usize)) {
+    let (cx, cy) = (sx.round() as isize, sy.round() as isize);
+    const RADIUS: isize = 3;
+    for dy in -RADIUS..=RADIUS {
+        for dx in -RADIUS..=RADIUS {
+            let (x, y) = (cx.saturating_add(dx), cy.saturating_add(dy));
+            let inside = (0..size as isize).contains(&x) && (0..size as isize).contains(&y);
+            if inside && dx * dx + dy * dy <= RADIUS * RADIUS {
+                plot(y as usize * size + x as usize);
+            }
+        }
+    }
+}
+
+/// Pins over a frame some other renderer drew with this camera. `solid`
+/// hides pins that lie behind the geometry.
+pub(super) fn draw_pins(
+    frame: &mut [u8],
+    meshes: &[SceneMesh<'_>],
+    pins: &[Pin],
+    camera: Camera,
+    solid: bool,
+    size: usize,
+) -> Result<(), &'static str> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let (center, radius) = scene_bounds(meshes)?;
+    let to_view = camera.to_view(center, radius);
+    for pin in pins {
+        let view = to_view(pin.point);
+        let Some([sx, sy, _]) = camera.screen(view, size as f32) else {
+            continue;
+        };
+        // Rays advance one unit of view depth per unit of parameter.
+        let (origin, dir, _) = camera.view_ray(sx, sy, size as f32);
+        let hidden = solid
+            && meshes.iter().flat_map(|m| &m.mesh.triangles).any(|t| {
+                intersect(origin, dir, t.map(|p| to_view(p))).is_some_and(|s| {
+                    let z = origin[2] + s;
+                    z > view[2] + 0.02 && !(camera.perspective && z > NEAR_Z)
+                })
+            });
+        if !hidden {
+            stamp_pin(size, sx, sy, |i| {
+                frame[i * 4..i * 4 + 4].copy_from_slice(&pin.color)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Ray parameter where the ray crosses the triangle, from either side.
+fn intersect(origin: Point, dir: Point, [a, b, c]: [Point; 3]) -> Option<f32> {
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let pv = cross(dir, e2);
+    let det = dot(e1, pv);
+    if det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1. / det;
+    let tv = sub(origin, a);
+    let u = dot(tv, pv) * inv;
+    let qv = cross(tv, e1);
+    let v = dot(dir, qv) * inv;
+    if !(0. ..=1.).contains(&u) || v < 0. || u + v > 1. {
+        return None;
+    }
+    Some(dot(e2, qv) * inv)
+}
+
+/// Premultiplied RGBA to the straight alpha every frame uses.
+pub(super) fn unpremultiply(frame: &mut [u8]) {
+    for pixel in frame.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha > 0 && alpha < 255 {
+            for c in &mut pixel[..3] {
+                *c = (u32::from(*c) * 255 / alpha).min(255) as u8;
+            }
+        }
+    }
 }
 
 /// One frame from a shared camera over several meshes and pins. Bounds are
@@ -333,25 +425,12 @@ pub fn render_scene(
         let Some((sx, sy, depth)) = project(pin.point) else {
             continue;
         };
-        let cx0 = sx.round() as isize;
-        let cy0 = sy.round() as isize;
-        const RADIUS: isize = 3;
-        for dy in -RADIUS..=RADIUS {
-            for dx in -RADIUS..=RADIUS {
-                if dx * dx + dy * dy > RADIUS * RADIUS {
-                    continue;
-                }
-                let (x, y) = (cx0 + dx, cy0 + dy);
-                if x < 0 || y < 0 || x >= size as isize || y >= size as isize {
-                    continue;
-                }
-                let index = y as usize * size + x as usize;
-                if depth + 0.05 >= depths[index] {
-                    depths[index] = depth;
-                    frame[index * 4..index * 4 + 4].copy_from_slice(&pin.color);
-                }
+        stamp_pin(size, sx, sy, |index| {
+            if depth + 0.05 >= depths[index] {
+                depths[index] = depth;
+                frame[index * 4..index * 4 + 4].copy_from_slice(&pin.color);
             }
-        }
+        });
     }
     Ok(frame)
 }
@@ -394,25 +473,9 @@ impl Mesh {
                     (p[i] - self.center[i]) / self.radius - camera.target[i]
                 }))
             });
-            let e1 = sub(view[1], view[0]);
-            let e2 = sub(view[2], view[0]);
-            let pv = cross(dir, e2);
-            let det = dot(e1, pv);
-            if det.abs() < 1e-8 {
+            let Some(s) = intersect(origin, dir, view) else {
                 continue;
-            }
-            let inv = 1. / det;
-            let tv = sub(origin, view[0]);
-            let u = dot(tv, pv) * inv;
-            if !(0. ..=1.).contains(&u) {
-                continue;
-            }
-            let qv = cross(tv, e1);
-            let v = dot(dir, qv) * inv;
-            if v < 0. || u + v > 1. {
-                continue;
-            }
-            let s = dot(e2, qv) * inv;
+            };
             if s > 1e-4 && best.as_ref().is_none_or(|(near, _)| s < *near) {
                 if camera.perspective && origin[2] + s * dir[2] > NEAR_Z {
                     continue;

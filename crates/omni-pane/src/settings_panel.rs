@@ -761,22 +761,26 @@ pub(crate) fn render_overlay_settings(
             )
         })
         .when(
-            "3d renderer scenekit software shaded wireframe".contains(&query),
+            "3d renderer scenekit realitykit openusd storm ray traced software shaded wireframe"
+                .contains(&query),
             |el| {
-                // SceneKit -> Software -> Wireframe.
-                let (label, software, wireframe) = match settings.model3d {
-                    m if m.wireframe => ("Wireframe", false, false),
-                    m if m.software => ("Software", false, true),
-                    _ => ("SceneKit", true, false),
-                };
+                use omni_core::model3d::Renderer;
+                let current = settings.model3d.renderer();
+                // The next renderer this Mac can run, in menu order.
+                let at = Renderer::ALL.iter().position(|r| *r == current);
+                let next = Renderer::ALL
+                    .into_iter()
+                    .cycle()
+                    .skip(at.unwrap_or(0) + 1)
+                    .find(|r| r.available())
+                    .unwrap_or_default();
                 el.child(
                     div()
                         .id("settings-3d-renderer")
-                        .child(format!("3D default renderer · {label}"))
+                        .child(format!("3D default renderer · {}", current.label()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let mut settings = this.settings().clone();
-                            settings.model3d.software = software;
-                            settings.model3d.wireframe = wireframe;
+                            settings.model3d.set_renderer(next);
                             this.update_preferences(settings, cx);
                         })),
                 )

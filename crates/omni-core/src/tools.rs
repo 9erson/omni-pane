@@ -30,6 +30,13 @@ pub enum ToolId {
     FontForge,
     PyFtSubset,
     LibreDwg,
+    /// OpenUSD's Storm renderer, part of macOS. Like [`Self::UsdTree`] and
+    /// [`Self::UsdCat`] it is not in [`Self::ALL`]: there is nothing to
+    /// install.
+    UsdRecord,
+    /// Lists the prims of a USD or MaterialX file.
+    UsdTree,
+    UsdCat,
 }
 
 impl ToolId {
@@ -61,6 +68,8 @@ impl ToolId {
             Self::FontForge => "FontForge",
             Self::PyFtSubset => "fontTools",
             Self::LibreDwg => "LibreDWG",
+            Self::UsdRecord => "OpenUSD Storm",
+            Self::UsdTree | Self::UsdCat => "OpenUSD",
         }
     }
 
@@ -77,6 +86,9 @@ impl ToolId {
             Self::FontForge => "fontforge",
             Self::PyFtSubset => "pyftsubset",
             Self::LibreDwg => "dwg2dxf",
+            Self::UsdRecord => "usdrecord",
+            Self::UsdTree => "usdtree",
+            Self::UsdCat => "usdcat",
         }
     }
 
@@ -94,6 +106,7 @@ impl ToolId {
             Self::FontForge => "Font conversion",
             Self::PyFtSubset => "Font subsetting, WOFF2",
             Self::LibreDwg => "DWG drawings",
+            Self::UsdRecord | Self::UsdTree | Self::UsdCat => "3D scenes",
         }
     }
 
@@ -108,7 +121,7 @@ impl ToolId {
             | Self::Inkscape
             | Self::Calibre
             | Self::LibreDwg => Some(&["--version"]),
-            Self::PyFtSubset => None,
+            Self::PyFtSubset | Self::UsdRecord | Self::UsdTree | Self::UsdCat => None,
         }
     }
 }

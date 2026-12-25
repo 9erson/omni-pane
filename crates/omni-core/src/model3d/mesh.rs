@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 
 pub const MESH_LIMIT: u64 = 16 * 1024 * 1024;
-const MAX_TRIANGLES: usize = 200_000;
+pub(super) const MAX_TRIANGLES: usize = 200_000;
 const MAX_VERTICES: usize = 3 * MAX_TRIANGLES;
 type Point = [f32; 3];
 #[derive(Default)]
@@ -14,6 +14,22 @@ pub struct Mesh {
     pub(super) min: Point,
     pub(super) max: Point,
     pub(super) triangles: Vec<[Point; 3]>,
+    pub(super) look: Look,
+    /// Unique per loaded mesh, so uploaded scenes know when to rebuild.
+    pub(super) id: u64,
+}
+
+/// What the triangles stand for, beyond their shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Look {
+    /// The asset's own surface.
+    #[default]
+    Surface,
+    /// An isosurface of the named fog grid; `volume` when Storm can draw the
+    /// real volume from the file.
+    Fog { grid: String, volume: bool },
+    /// One preview sphere per material of a MaterialX document.
+    Materials(usize),
 }
 
 impl Mesh {
@@ -51,6 +67,24 @@ impl Mesh {
             _ => return Err("This format supports metadata inspection only."),
         }
         .ok_or("Invalid, unsupported or oversized mesh.")?;
+        mesh.finish()
+    }
+
+    /// Triangles built elsewhere, under the same limits.
+    pub(super) fn from_triangles(triangles: Vec<[Point; 3]>) -> Result<Self, &'static str> {
+        let mut mesh = Self::default();
+        mesh.triangles.reserve_exact(triangles.len());
+        for triangle in triangles {
+            mesh.push(triangle)
+                .ok_or("Invalid, unsupported or oversized mesh.")?;
+        }
+        mesh.finish()
+    }
+
+    fn finish(self) -> Result<Self, &'static str> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut mesh = self;
+        mesh.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if mesh.triangles.is_empty() {
             return Err("No triangle geometry.");
         }
@@ -62,15 +96,21 @@ impl Mesh {
                 max[i] = max[i].max(p[i]);
             }
         }
-        mesh.center = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
-        mesh.min = min;
-        mesh.max = max;
-        let [x, y, z] = std::array::from_fn(|i| max[i] - mesh.center[i]);
-        mesh.radius = x.hypot(y).hypot(z);
-        if !mesh.radius.is_normal() {
+        mesh.set_bounds(min, max)?;
+        Ok(mesh)
+    }
+
+    /// The box the camera frames.
+    pub(super) fn set_bounds(&mut self, min: Point, max: Point) -> Result<(), &'static str> {
+        self.center = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
+        self.min = min;
+        self.max = max;
+        let [x, y, z] = std::array::from_fn(|i| max[i] - self.center[i]);
+        self.radius = x.hypot(y).hypot(z);
+        if !self.radius.is_normal() {
             return Err("Invalid geometry bounds.");
         }
-        Ok(mesh)
+        Ok(())
     }
 
     /// Bounding-box center: the pivot the #458 footer reports.

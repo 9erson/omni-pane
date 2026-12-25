@@ -121,6 +121,16 @@ impl ToolCommand {
         }
     }
 
+    /// An engine that is part of macOS, never a same-named one from
+    /// elsewhere.
+    pub(crate) fn system(tool: ToolId) -> Result<Self, ToolError> {
+        let path = Path::new("/usr/bin").join(tool.binary());
+        if !path.is_file() {
+            return Err(ToolError::Unavailable(tool));
+        }
+        Ok(Self::new(tool, &path))
+    }
+
     /// For `--version` style requests, which some engines only recognize
     /// without other flags. Opens no file.
     pub(super) fn information(tool: ToolId, path: &Path) -> Self {
@@ -173,7 +183,10 @@ impl ToolCommand {
             | ToolId::Calibre
             | ToolId::FontForge
             | ToolId::PyFtSubset
-            | ToolId::LibreDwg => &[],
+            | ToolId::LibreDwg
+            | ToolId::UsdRecord
+            | ToolId::UsdTree
+            | ToolId::UsdCat => &[],
         };
         let profile = (self.tool == ToolId::LibreOffice)
             .then(|| url::Url::from_directory_path(scratch.join("profile")).ok())
@@ -200,6 +213,14 @@ impl ToolCommand {
         }
         args.extend(self.args.iter().cloned());
         (program, args)
+    }
+
+    /// Whether macOS can enforce the network ban here.
+    pub fn isolated() -> bool {
+        #[cfg(target_os = "macos")]
+        return Path::new(SANDBOX).is_file();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 
     /// Run to completion on the calling thread. Exceeding a limit or

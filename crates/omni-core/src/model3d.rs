@@ -1,20 +1,24 @@
 //! Local 3D asset classification and bounded, read-only inspection.
 mod annotations;
 mod compare;
+mod engine;
+mod materialx;
 mod mesh;
 mod native;
+mod vdb;
 mod viewport;
 pub use annotations::{
     ANNOTATION_COLORS, ANNOTATION_LIMIT, Annotation, LABEL_MAX, annotations_export_path,
     annotations_json, annotations_sidecar_path, parse_annotations, write_annotations_exclusive,
 };
 pub use compare::{SceneComparison, compare_scenes};
+pub use engine::{Engine, Frame, Shot};
 pub use mesh::{MESH_LIMIT, Mesh};
 pub use native::{load_viewport_mesh, model_io_format};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-pub use viewport::{Camera, GizmoAxis, Hit, Pin, SceneMesh, render_scene, render_scenekit};
+pub use viewport::{Camera, GizmoAxis, Hit, Pin, SceneMesh, render_scene};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -29,18 +33,42 @@ pub enum CameraPreset {
     Bottom,
 }
 
-/// `Automatic` is SceneKit on Metal (software fallback), `Software` is the
-/// CPU rasterizer, `Wireframe` draws edges. RealityKit offscreen rendering is
-/// Swift-only and Storm/Raytracer have no public macOS API; persisted values
-/// naming them deserialize to the default instead of failing a restore.
+/// `Automatic` is SceneKit on Metal (software fallback), and Storm for the
+/// MaterialX and fog volume content only it can show. `Storm` is OpenUSD's
+/// renderer as shipped in macOS, `RayTraced` this app's Metal path tracer,
+/// `Software` the CPU rasterizer. Unknown persisted values restore as the
+/// default instead of failing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Renderer {
     Wireframe,
     Software,
+    #[serde(rename = "reality-kit")]
+    RealityKit,
+    Storm,
+    #[serde(rename = "raytracer")]
+    RayTraced,
     #[default]
     #[serde(other)]
     Automatic,
+}
+
+/// Bytes the viewport may read from `path`: OpenVDB files are far larger
+/// than the geometry they yield.
+pub fn viewport_limit(path: &Path) -> u64 {
+    if detect(path, None) == Some("OpenVDB") {
+        vdb::VDB_LIMIT
+    } else {
+        MESH_LIMIT
+    }
+}
+
+/// The message for a file over [`viewport_limit`].
+pub fn viewport_limit_message(path: &Path) -> String {
+    format!(
+        "Viewport limit is {} MiB.",
+        viewport_limit(path) / (1024 * 1024)
+    )
 }
 
 fn magic(head: &[u8]) -> Option<&'static str> {
@@ -266,11 +294,10 @@ impl Metadata {
                 "Remote references".into(),
                 "HTTP(S) resources blocked".into(),
             ));
-        } else if matches!(
-            self.format,
-            "glTF" | "GLB" | "OBJ" | "USD" | "USDA" | "USDC" | "USDZ" | "MaterialX"
-        ) {
+        } else if matches!(self.format, "glTF" | "GLB" | "OBJ") {
             rows.push(("External resources".into(), "Not loaded".into()));
+        } else if matches!(self.format, "USD" | "USDA" | "USDC" | "USDZ" | "MaterialX") {
+            rows.push(("External resources".into(), "Local files only".into()));
         }
         if self.partial {
             rows.push(("Inspection".into(), "First 512 KiB only".into()));
@@ -686,14 +713,22 @@ mod tests {
     }
 
     #[test]
-    fn legacy_renderer_values_restore_as_the_default_renderer() {
-        for legacy in ["storm", "reality-kit", "raytracer"] {
-            let json = serde_json::json!({"kind":"model3d","renderer":legacy});
+    fn renderer_values_round_trip_and_unknown_ones_restore_the_default() {
+        for (saved, expected) in [
+            ("storm", Renderer::Storm),
+            ("reality-kit", Renderer::RealityKit),
+            ("raytracer", Renderer::RayTraced),
+            ("hydra-next", Renderer::Automatic),
+        ] {
+            let json = serde_json::json!({"kind":"model3d","renderer":saved});
             let state: MediaState = serde_json::from_value(json).unwrap();
             let MediaState::Model3d { renderer, .. } = state else {
                 panic!("expected model3d state");
             };
-            assert_eq!(renderer, Renderer::Automatic);
+            assert_eq!(renderer, expected);
+            if expected != Renderer::Automatic {
+                assert_eq!(serde_json::to_value(expected).unwrap(), saved);
+            }
         }
     }
 

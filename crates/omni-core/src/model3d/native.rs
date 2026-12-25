@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// Formats whose geometry comes from ModelIO rather than the file bytes.
 /// MaterialX (a shader document) and OpenVDB (a volume) are absent: ModelIO
-/// imports neither.
+/// imports neither, so they have their own readers.
 pub fn model_io_format(format: &str) -> bool {
     matches!(format, "USD" | "USDA" | "USDC" | "USDZ" | "Alembic")
 }
@@ -16,6 +16,21 @@ pub fn model_io_format(format: &str) -> bool {
 /// ModelIO reads `path` itself (and picks its importer by extension); it may
 /// follow local USD layer references, and never touches the network.
 pub fn load_viewport_mesh(path: &Path, format: &str, bytes: &[u8]) -> Result<Mesh, String> {
+    match format {
+        "OpenVDB" => {
+            let volume = super::vdb::load(bytes)?;
+            let mut mesh = volume.mesh;
+            if volume.class == super::vdb::GridClass::Fog {
+                mesh.look = super::mesh::Look::Fog {
+                    grid: volume.grid,
+                    volume: volume.version >= 222,
+                };
+            }
+            return Ok(mesh);
+        }
+        "MaterialX" => return super::materialx::load(bytes),
+        _ => {}
+    }
     if !model_io_format(format) {
         return Mesh::load(format, bytes).map_err(str::to_owned);
     }

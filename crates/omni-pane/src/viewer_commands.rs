@@ -1135,6 +1135,11 @@ pub(crate) enum Model3dCommand {
     Wireframe,
     /// The CPU rasterizer instead of SceneKit.
     Software,
+    RealityKit,
+    /// OpenUSD's Storm, as shipped in macOS.
+    Storm,
+    /// This app's Metal path tracer.
+    RayTraced,
     ZoomBy(f64),
     /// #457: open or close the bounded text source view beside the live
     /// render (UTF-8 text 3D formats only; gated per tab in
@@ -1164,6 +1169,22 @@ pub(crate) enum Model3dCommand {
     CompareWithFile,
     /// #458: remove the comparison model from the viewport.
     ClearComparison,
+}
+
+impl Model3dCommand {
+    /// The renderer this command switches to.
+    pub(crate) fn renderer(&self) -> Option<omni_core::model3d::Renderer> {
+        use omni_core::model3d::Renderer;
+        Some(match self {
+            Self::Shaded => Renderer::Automatic,
+            Self::Wireframe => Renderer::Wireframe,
+            Self::Software => Renderer::Software,
+            Self::RealityKit => Renderer::RealityKit,
+            Self::Storm => Renderer::Storm,
+            Self::RayTraced => Renderer::RayTraced,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
