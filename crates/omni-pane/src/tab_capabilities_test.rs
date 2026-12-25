@@ -74,6 +74,7 @@ fn every_kind(
         ("json", "a.json", ViewerKind::Json),
         ("video", "a.mp4", ViewerKind::Video),
         ("epub", "a.epub", ViewerKind::Epub),
+        ("slides", "a.pptx", ViewerKind::Slides),
     ]
     .into_iter()
     .enumerate()
@@ -322,7 +323,7 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
                     "Read-only · 3 B",
                 ),
                 ("editor", "1 line · 0 words", "text · 0 B"),
-                ("directory", "10 items", shown.as_str()),
+                ("directory", "11 items", shown.as_str()),
                 ("terminal", shown.as_str(), "Terminal"),
                 ("error", "Cannot open", "Unavailable"),
             ] {

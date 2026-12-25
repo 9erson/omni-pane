@@ -165,6 +165,12 @@ pub(crate) fn vector_command_offers(format: FormatId, command: Command) -> bool 
                 | FormatId::Odt
                 | FormatId::Fb2
         ),
+        Command::ExportSlidesMarkdown | Command::ExportSlidesText | Command::ExportSlidesMedia => {
+            matches!(format, FormatId::Pptx | FormatId::Ppsx | FormatId::Odp)
+        }
+        Command::ExportSlidesPdf | Command::ExportSlidesImages => {
+            format.category() == FormatCategory::Presentation
+        }
         Command::ExportMesh => {
             format == FormatId::Usdz || omni_core::mesh_convert::SOURCES.contains(&format)
         }
@@ -773,6 +779,11 @@ impl Workspace {
             Command::ExportDrawingSvg => (OperationKind::Convert, FormatId::Svg),
             Command::ExportDrawingPdf => (OperationKind::Convert, FormatId::Pdf),
             Command::ExportDrawingPng => (OperationKind::Convert, FormatId::Png),
+            Command::ExportSlidesMarkdown => (OperationKind::Convert, FormatId::Markdown),
+            Command::ExportSlidesText => (OperationKind::Convert, FormatId::PlainText),
+            Command::ExportSlidesMedia => (OperationKind::Convert, FormatId::Zip),
+            Command::ExportSlidesPdf => (OperationKind::Convert, FormatId::Pdf),
+            Command::ExportSlidesImages => (OperationKind::Convert, FormatId::Png),
             Command::ExportFont => {
                 self.open_convert_sheet(OperationKind::Convert, window, cx);
                 return;
@@ -1745,6 +1756,30 @@ impl Workspace {
                     Some(job) => job,
                     None => return,
                 }
+            }
+            RouteProvider::Slides { target } => {
+                // Slide pictures are drawn by the app's own PDF engine.
+                crate::pdf::register_thumbnail_pages();
+                let engines = crate::engines::current_registry(cx);
+                Job::new(
+                    JobKind::Convert,
+                    ConcurrencyClass::HeavyExclusive,
+                    title,
+                    vec![base_path],
+                    move |ctx, source| {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let files = omni_core::slides::convert(
+                            engines,
+                            source,
+                            target,
+                            &values,
+                            &stage,
+                            &|| ctx.is_cancelled(),
+                        )?;
+                        omni_core::slides::publish(ctx, &files, &wanted, Collision::NumberFrom(1))?;
+                        Ok(())
+                    },
+                )
             }
             RouteProvider::Font { target } => {
                 let engines = crate::engines::current_registry(cx);

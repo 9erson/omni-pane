@@ -211,6 +211,9 @@ mod shortcuts_sheet;
 mod sidebar_keyboard_test;
 #[cfg(test)]
 mod sidebar_open_test;
+mod slides;
+#[cfg(test)]
+mod slides_test;
 mod slideshow;
 mod speech;
 #[cfg(test)]

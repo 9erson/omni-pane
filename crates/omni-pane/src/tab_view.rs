@@ -13,6 +13,7 @@ use crate::{
     markdown::MarkdownView,
     model3d::ModelView,
     pdf::PdfView,
+    slides::SlidesView,
     terminal::Terminal,
     video::VideoView,
     viewer::{ImageView, Stepped},
@@ -215,6 +216,11 @@ impl InspectorPreview {
                 badge: format.clone().into(),
                 subtitle: family.clone(),
             },
+            TabSummary::Slides { format, slides, .. } => Self::Card {
+                icon: IconName::File,
+                badge: format.clone().into(),
+                subtitle: slides.map_or_else(String::new, |n| format!("{n} slides")),
+            },
             TabSummary::Model3d { metadata, .. } => Self::Card {
                 icon: IconName::Frame,
                 badge: metadata.format.into(),
@@ -339,6 +345,7 @@ pub(super) enum TabView {
     JsonTree(Entity<JsonTreeView>),
     Model3d(Entity<ModelView>),
     Font(Entity<FontView>),
+    Slides(Entity<SlidesView>),
     Video(Entity<VideoView>),
     Epub(Entity<EpubView>),
     Editor(Entity<InputState>),
@@ -603,6 +610,12 @@ impl TabView {
             }
             MediaState::Video {} => Self::video(path, tab, w, cx),
             MediaState::Epub {} => Self::epub(path, tab, w, cx),
+            MediaState::Slides {} => {
+                let run = command_callback(cx.weak_entity(), tab);
+                let view = cx.new(|cx| SlidesView::new(path, run, w, cx));
+                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::Slides(view)
+            }
             MediaState::Font {} => {
                 let run = command_callback(cx.weak_entity(), tab);
                 let view = cx.new(|cx| FontView::new(path, run, w, cx));
@@ -628,6 +641,7 @@ impl TabView {
             Self::JsonTree(view) => view,
             Self::Model3d(view) => view,
             Self::Font(view) => view,
+            Self::Slides(view) => view,
             Self::Video(view) => view,
             Self::Epub(view) => view,
             Self::Editor(view) => view,

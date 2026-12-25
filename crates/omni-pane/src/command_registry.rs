@@ -8,7 +8,7 @@ use crate::editor_find::FindVerb;
 use crate::viewer_commands::Model3dCommand;
 use crate::viewer_commands::{
     AudioCommand, DocCommand, EpubCommand, EpubExportScope, ImageViewCommand, PdfCommand,
-    SheetCommand, VideoCommand, ViewerCommand,
+    SheetCommand, SlidesCommand, VideoCommand, ViewerCommand,
 };
 #[cfg(test)]
 use omni_core::MediaState;
@@ -41,6 +41,7 @@ pub(crate) const KEY_CTX_DOC_FIND: &str = "DocFind";
 pub(crate) const KEY_CTX_DOC_FIND_INPUT: &str = "DocFind > Input";
 pub(crate) const KEY_CTX_MODEL3D: &str = "Model3dViewer";
 pub(crate) const KEY_CTX_FONT: &str = "FontViewer";
+pub(crate) const KEY_CTX_SLIDES: &str = "SlidesViewer";
 /// #407: the video viewer surface; its palette rows carry no bindings.
 pub(crate) const KEY_CTX_VIDEO: &str = "VideoViewer";
 /// EPUB viewer surface (#383, #475).
@@ -216,6 +217,9 @@ const fn doc(c: DocCommand) -> Command {
 }
 const fn epub(c: EpubCommand) -> Command {
     Command::Viewer(ViewerCommand::Epub(c))
+}
+const fn slides(c: SlidesCommand) -> Command {
+    Command::Viewer(ViewerCommand::Slides(c))
 }
 const fn find(v: FindVerb) -> Command {
     Command::EditorFind(v)
@@ -1200,6 +1204,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     export("Export Font As…", Command::ExportFont, CommandScope::Always),
     export("Subset Font…", Command::SubsetFont, CommandScope::Always),
     export("Export as EPUB…", Command::ExportEpub, CommandScope::Always),
+    export(
+        "Export Slide Text as Markdown…",
+        Command::ExportSlidesMarkdown,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Slide Text as Plain Text…",
+        Command::ExportSlidesText,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Slide Media as ZIP…",
+        Command::ExportSlidesMedia,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Slides as PDF…",
+        Command::ExportSlidesPdf,
+        CommandScope::Always,
+    ),
+    export(
+        "Export Slides as Images…",
+        Command::ExportSlidesImages,
+        CommandScope::Always,
+    ),
     export(
         "Export SVG as Vector PDF…",
         Command::ExportSvgPdf,
@@ -2657,6 +2686,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Epub),
     ),
     spec(
+        "Next Slide",
+        slides(SlidesCommand::NextSlide),
+        CommandScope::Viewer(ViewerKind::Slides),
+    ),
+    spec(
+        "Previous Slide",
+        slides(SlidesCommand::PreviousSlide),
+        CommandScope::Viewer(ViewerKind::Slides),
+    ),
+    spec(
+        "Toggle Speaker Notes",
+        slides(SlidesCommand::ToggleNotes),
+        CommandScope::Viewer(ViewerKind::Slides),
+    ),
+    spec(
         "Next Character Page",
         Command::Viewer(ViewerCommand::Font(
             crate::viewer_commands::FontCommand::NextCharacters,
@@ -2958,6 +3002,11 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportMesh,
     Command::ExportFont,
     Command::SubsetFont,
+    Command::ExportSlidesMarkdown,
+    Command::ExportSlidesText,
+    Command::ExportSlidesMedia,
+    Command::ExportSlidesPdf,
+    Command::ExportSlidesImages,
     Command::BatchConvert,
     Command::BatchOptimize,
     Command::WatermarkImage,
@@ -3689,6 +3738,16 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ),
     ("s", model3d(Model3dCommand::Shaded), KEY_CTX_MODEL3D),
     ("w", model3d(Model3dCommand::Wireframe), KEY_CTX_MODEL3D),
+    ("left", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
+    ("up", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
+    (
+        "pageup",
+        slides(SlidesCommand::PreviousSlide),
+        KEY_CTX_SLIDES,
+    ),
+    ("right", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
+    ("down", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
+    ("pagedown", slides(SlidesCommand::NextSlide), KEY_CTX_SLIDES),
     // EPUB reading surface (#383): prev/next chapter under the reader's own
     // key context, so ←/→ and PageUp/PageDown never shadow the pager or
     // editor — they only bind while an EPUB reading surface is focused.
@@ -4097,6 +4156,11 @@ pub(crate) fn command_applies_with_facts(
             | Command::ExportMesh
             | Command::ExportFont
             | Command::SubsetFont
+            | Command::ExportSlidesMarkdown
+            | Command::ExportSlidesText
+            | Command::ExportSlidesMedia
+            | Command::ExportSlidesPdf
+            | Command::ExportSlidesImages
     ) {
         let path = match tab.map(|t| &t.resource) {
             Some(Resource::Media { path, .. }) => Some(path.as_path()),

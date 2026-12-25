@@ -1088,6 +1088,14 @@ pub(crate) enum Model3dCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub(crate) enum SlidesCommand {
+    NextSlide,
+    PreviousSlide,
+    /// Show or hide the speaker notes.
+    ToggleNotes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) enum FontCommand {
     /// Page through the character set.
     NextCharacters,
@@ -1111,6 +1119,7 @@ pub(crate) enum ViewerCommand {
     Video(VideoCommand),
     Epub(EpubCommand),
     Font(FontCommand),
+    Slides(SlidesCommand),
 }
 
 impl ViewerCommand {
@@ -1126,6 +1135,7 @@ impl ViewerCommand {
             Self::Video(_) => omni_core::ViewerKind::Video,
             Self::Epub(_) => omni_core::ViewerKind::Epub,
             Self::Font(_) => omni_core::ViewerKind::Font,
+            Self::Slides(_) => omni_core::ViewerKind::Slides,
         }
     }
 
@@ -1144,6 +1154,7 @@ impl ViewerCommand {
             Self::Video(_) => keys::KEY_CTX_VIDEO,
             Self::Epub(_) => keys::KEY_CTX_EPUB,
             Self::Font(_) => keys::KEY_CTX_FONT,
+            Self::Slides(_) => keys::KEY_CTX_SLIDES,
         }
     }
 }

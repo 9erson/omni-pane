@@ -40,6 +40,7 @@ pub enum ViewerKind {
     Model3d,
     Epub,
     Font,
+    Slides,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -420,6 +421,8 @@ pub enum MediaState {
     Epub {},
     /// Read-only font specimen (#636).
     Font {},
+    /// Read-only presentation (#634).
+    Slides {},
     Model3d {
         #[serde(default)]
         camera: crate::model3d::CameraPreset,
@@ -534,6 +537,7 @@ impl MediaState {
             },
             ViewerKind::Epub => Self::Epub {},
             ViewerKind::Font => Self::Font {},
+            ViewerKind::Slides => Self::Slides {},
         }
     }
 
@@ -551,6 +555,7 @@ impl MediaState {
             Self::Model3d { .. } => ViewerKind::Model3d,
             Self::Epub { .. } => ViewerKind::Epub,
             Self::Font { .. } => ViewerKind::Font,
+            Self::Slides { .. } => ViewerKind::Slides,
         }
     }
 
@@ -572,7 +577,8 @@ impl MediaState {
             | Self::Video { .. }
             | Self::Model3d { .. }
             | Self::Epub { .. }
-            | Self::Font { .. } => true,
+            | Self::Font { .. }
+            | Self::Slides { .. } => true,
         }
     }
 }
@@ -1475,6 +1481,14 @@ fn is_doc_mime(mime: &str) -> bool {
     )
 }
 
+fn is_slides_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.oasis.opendocument.presentation"
+    )
+}
+
 fn read_magic_head(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     // Image/PDF magic sits at offset 0, but `infer`'s OOXML rule scans zip local
     // file headers several KiB deep to tell xlsx from docx, so read enough head
@@ -1553,8 +1567,17 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     if extension_is(path, "ai") && head.is_some_and(|b| b.starts_with(b"%PDF")) {
         return Some(ViewerKind::Pdf);
     }
+    // Presentations (#634). `.ppt` and `.key` need matching content: `.key`
+    // is just as often a private key.
+    let slides = crate::slides::is_package_path(path)
+        || (crate::slides::has_extension(path, &["ppt"])
+            && head.is_some_and(|b| b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])))
+        || (crate::slides::has_extension(path, &["key"])
+            && head.is_some_and(|b| b.starts_with(b"PK\x03\x04")));
     let ext_kind = if is_pdf_extension(path) {
         Some(ViewerKind::Pdf)
+    } else if slides {
+        Some(ViewerKind::Slides)
     } else if spreadsheet_format_from_extension(path).is_some() {
         Some(ViewerKind::Sheet)
     } else if audio_format_from_extension(path).is_some() {
@@ -1574,6 +1597,9 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     }
     match infer::get(buf) {
         Some(ty) if ty.mime_type() == "application/pdf" => Some(ViewerKind::Pdf),
+        Some(ty) if is_slides_mime(ty.mime_type()) => Some(ViewerKind::Slides),
+        // Packages `infer` reports generically, and legacy or encrypted OLE2.
+        Some(_) if slides => Some(ViewerKind::Slides),
         Some(ty)
             if is_spreadsheet_mime(ty.mime_type())
                 || ty.mime_type() == "application/vnd.oasis.opendocument.spreadsheet"
@@ -1772,8 +1798,10 @@ pub fn file_route(path: &Path) -> FileRoute {
     if kind == Some(ViewerKind::Model3d) {
         return FileRoute::Viewer(ViewerKind::Model3d);
     }
-    let package = matches!(kind, Some(ViewerKind::Doc | ViewerKind::Sheet))
-        && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
+    let package = matches!(
+        kind,
+        Some(ViewerKind::Doc | ViewerKind::Sheet | ViewerKind::Slides)
+    ) && !matches!(spreadsheet_format_from_extension(path), Some("CSV" | "TSV"));
     if !package
         && head
             .as_deref()

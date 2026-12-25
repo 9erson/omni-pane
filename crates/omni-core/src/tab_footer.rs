@@ -133,6 +133,13 @@ pub enum TabSummary {
         metadata: crate::model3d::Metadata,
         file_size: Option<u64>,
     },
+    /// Presentation tab (#634).
+    Slides {
+        format: String,
+        slides: Option<usize>,
+        current: usize,
+        file_size: u64,
+    },
     /// Font specimen tab (#636).
     Font {
         family: String,
@@ -410,6 +417,18 @@ impl TabFooterInfo {
                 if let Some(size) = file_size {
                     right_parts.push(format_bytes(*size));
                 }
+            }
+            TabSummary::Slides {
+                format,
+                slides,
+                current,
+                file_size,
+            } => {
+                if let Some(count) = slides.filter(|count| *count > 0) {
+                    left_parts.push(format!("Slide {} of {count}", current + 1));
+                }
+                right_parts.push(format.clone());
+                right_parts.push(format_bytes(*file_size));
             }
             TabSummary::Font {
                 family,

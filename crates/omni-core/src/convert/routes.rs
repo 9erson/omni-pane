@@ -1374,10 +1374,86 @@ fn book_routes(routes: &mut Vec<ConversionRoute>) {
     );
 }
 
+/// Built-in text, notes and media exports, and LibreOffice rendering (#634).
+fn slide_routes(routes: &mut Vec<ConversionRoute>) {
+    use FormatId::{Jpeg, Key, Markdown, Odp, Pdf, PlainText, Png, Ppsx, Ppt, Pptx, Zip};
+    const PACKAGES: &[FormatId] = &[Pptx, Ppsx, Odp];
+    const DECKS: &[FormatId] = &[Pptx, Odp, Ppt, Ppsx, Key];
+    let office = EngineTier::OptionalCli(ToolId::LibreOffice);
+    let range = || {
+        OptionSchema::new(vec![OptionField {
+            key: "slides",
+            label: "Slides",
+            description: "Such as 1-3, 5. Empty exports every slide.",
+            kind: OptionKind::PageRange {
+                placeholder: "All slides",
+                default: "",
+            },
+            visible_when: VisibilityCondition::Always,
+            required: false,
+        }])
+    };
+    let mut push = |id, sources, target, engine, schema, summary| {
+        routes.push(ConversionRoute {
+            id,
+            sources,
+            operation: OperationKind::Convert,
+            target,
+            engine,
+            required_encoders: &[],
+            schema,
+            summary,
+            provider: RouteProvider::Slides { target },
+        });
+    };
+    for (id, target, summary) in [
+        ("slides.markdown", Markdown, "Slide text and speaker notes"),
+        ("slides.text", PlainText, "Slide text and speaker notes"),
+        ("slides.media", Zip, "Embedded media as a ZIP"),
+    ] {
+        push(
+            id,
+            PACKAGES,
+            target,
+            EngineTier::BuiltIn,
+            OptionSchema::empty(),
+            summary,
+        );
+    }
+    for (id, target) in [
+        ("slides.office.pdf", Pdf),
+        ("slides.office.png", Png),
+        ("slides.office.jpeg", Jpeg),
+    ] {
+        push(
+            id,
+            DECKS,
+            target,
+            office,
+            range(),
+            "Render slides via LibreOffice",
+        );
+    }
+    for (id, sources, target) in [
+        ("slides.office.odp", &[Pptx][..], Odp),
+        ("slides.office.pptx", &[Odp][..], Pptx),
+    ] {
+        push(
+            id,
+            sources,
+            target,
+            office,
+            OptionSchema::empty(),
+            "Convert the presentation via LibreOffice",
+        );
+    }
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
     cad_routes(&mut routes);
     font_routes(&mut routes);
+    slide_routes(&mut routes);
 
     // --- Image: Tier 1 Built-in Rust (Convert) ---
     for target in [

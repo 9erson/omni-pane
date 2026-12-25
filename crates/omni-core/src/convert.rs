@@ -95,6 +95,12 @@ pub enum FormatId {
     Glb,
     Gltf,
     Usdz,
+    // Presentations (#634)
+    Pptx,
+    Ppsx,
+    Ppt,
+    Odp,
+    Key,
     // Fonts (#636)
     Ttf,
     Otf,
@@ -203,6 +209,11 @@ impl FormatId {
         Self::Glb,
         Self::Gltf,
         Self::Usdz,
+        Self::Pptx,
+        Self::Ppsx,
+        Self::Ppt,
+        Self::Odp,
+        Self::Key,
         Self::Ttf,
         Self::Otf,
         Self::Ttc,
@@ -302,6 +313,9 @@ impl FormatId {
             | Self::Glb
             | Self::Gltf
             | Self::Usdz => FormatCategory::Cad3d,
+            Self::Pptx | Self::Ppsx | Self::Ppt | Self::Odp | Self::Key => {
+                FormatCategory::Presentation
+            }
             Self::Ttf | Self::Otf | Self::Ttc | Self::Woff | Self::Woff2 | Self::Eot => {
                 FormatCategory::Font
             }
@@ -398,6 +412,11 @@ impl FormatId {
             Self::Glb => "GLB",
             Self::Gltf => "glTF",
             Self::Usdz => "USDZ",
+            Self::Pptx => "PPTX",
+            Self::Ppsx => "PPSX",
+            Self::Ppt => "PPT",
+            Self::Odp => "ODP",
+            Self::Key => "Keynote",
             Self::Ttf => "TTF",
             Self::Otf => "OTF",
             Self::Ttc => "TTC",
@@ -505,6 +524,11 @@ impl FormatId {
             Self::Glb => &["glb"],
             Self::Gltf => &["gltf"],
             Self::Usdz => &["usdz"],
+            Self::Pptx => &["pptx"],
+            Self::Ppsx => &["ppsx"],
+            Self::Ppt => &["ppt"],
+            Self::Odp => &["odp"],
+            Self::Key => &["key"],
             Self::Ttf => &["ttf"],
             Self::Otf => &["otf"],
             Self::Ttc => &["ttc"],
@@ -873,6 +897,7 @@ impl SourceInfo {
             FormatId::Json
         } else {
             path.and_then(FormatId::from_path)
+                .filter(|f| f.category() != FormatCategory::Presentation)
                 .unwrap_or(FormatId::PlainText)
         };
         let mut info = Self::new(format).with_json_text(is_json_text);
@@ -887,6 +912,7 @@ impl SourceInfo {
         } else {
             path.and_then(|p| p.extension().and_then(|e| e.to_str()))
                 .and_then(FormatId::from_extension)
+                .filter(|f| f.category() != FormatCategory::Presentation)
                 .unwrap_or(FormatId::PlainText)
         };
         let mut info = Self::new(format).with_json_text(is_json_text);
@@ -986,6 +1012,10 @@ pub enum RouteProvider {
     },
     /// E-book creation, e-book exports and comic exports (#635).
     Book {
+        target: FormatId,
+    },
+    /// Presentation exports: built in, or through LibreOffice (#634).
+    Slides {
         target: FormatId,
     },
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
@@ -1344,6 +1374,28 @@ pub fn fidelity_notes(
 ) -> Vec<FidelityNote> {
     let mut notes = Vec::new();
     let target = route.target;
+
+    if let RouteProvider::Slides { .. } = route.provider {
+        let (title, detail) = match (route.engine, target) {
+            (EngineTier::BuiltIn, FormatId::Zip) => (
+                "Embedded media only",
+                "Original pictures, audio and video are copied; slides are not rendered.",
+            ),
+            (EngineTier::BuiltIn, _) => (
+                "Text and speaker notes only",
+                "Layout, pictures, charts and animations are left out.",
+            ),
+            _ => (
+                "Rendered by LibreOffice",
+                "Fonts, layout and animations may differ from the authoring app.",
+            ),
+        };
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: title.into(),
+            detail: detail.into(),
+        });
+    }
 
     if let RouteProvider::Font { .. } = route.provider {
         if route.operation == OperationKind::Optimize {

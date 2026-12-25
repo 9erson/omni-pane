@@ -122,6 +122,7 @@ pub mod sheet_convert;
 pub mod sheet_edit;
 pub mod sidebar;
 pub mod signature_store;
+pub mod slides;
 pub mod source_info;
 pub mod source_preview;
 pub mod speech;

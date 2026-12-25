@@ -77,7 +77,7 @@ pub fn set_pdf_pages(pages: &'static dyn PdfPages) {
     let _ = PDF_PAGES.set(pages);
 }
 
-fn registered_pdf_pages() -> Option<&'static dyn PdfPages> {
+pub(crate) fn registered_pdf_pages() -> Option<&'static dyn PdfPages> {
     PDF_PAGES.get().copied()
 }
 

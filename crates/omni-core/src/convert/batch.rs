@@ -374,7 +374,8 @@ impl BatchPlan {
                     provider: RouteProvider::Audio { .. }
                         | RouteProvider::Video { .. }
                         | RouteProvider::Ffmpeg { .. }
-                        | RouteProvider::Office { .. },
+                        | RouteProvider::Office { .. }
+                        | RouteProvider::Slides { .. },
                     ..
                 }
             )
@@ -587,6 +588,25 @@ fn stage_outputs(
             })
             .collect();
     }
+    if let RouteProvider::Slides { target } = provider {
+        let pages = JobStage::new_in(&folder).map_err(|e| e.to_string())?;
+        let files = crate::slides::convert(tools, &item.source, target, values, &pages, &|| {
+            ctx.is_cancelled()
+        })?;
+        return files
+            .iter()
+            .map(|file| {
+                let kept = folder.join(name_of(file)?);
+                std::fs::rename(file, &kept).map_err(|e| e.to_string())?;
+                let name = if files.len() == 1 {
+                    name_of(wanted)?
+                } else {
+                    name_of(&kept)?
+                };
+                Ok((kept, name))
+            })
+            .collect();
+    }
     let name = name_of(wanted)?;
     let staged = folder.join(&name);
     produce(ctx, tools, &item.source, target, provider, values, &staged)?;
@@ -635,6 +655,13 @@ fn run_item(
             output = Some(ctx.publish(&staged, &wanted.with_file_name(name), collision)?);
         }
         return output.ok_or_else(|| "Nothing was written".into());
+    }
+    if let RouteProvider::Slides { target } = provider {
+        let tools = crate::tools::registry();
+        let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
+            ctx.is_cancelled()
+        })?;
+        return crate::slides::publish(ctx, &files, wanted, collision);
     }
     let staged = stage.file(&name.to_string_lossy());
     let tools = crate::tools::registry();
@@ -715,6 +742,18 @@ pub(crate) fn produce(
             crate::fonts::convert_file(tools, source, staged, target, values, &|| {
                 ctx.is_cancelled()
             })
+        }
+        RouteProvider::Slides { target } => {
+            // Single-output callers only: [`run_item`] publishes every slide.
+            let parent = staged.parent().unwrap_or_else(|| Path::new("."));
+            let stage = JobStage::new_in(parent).map_err(|e| e.to_string())?;
+            let files = crate::slides::convert(tools, source, target, values, &stage, &|| {
+                ctx.is_cancelled()
+            })?;
+            match files.as_slice() {
+                [only] => std::fs::rename(only, staged).map_err(|e| e.to_string()),
+                _ => Err("A multi-slide result cannot feed a pipeline step".into()),
+            }
         }
         RouteProvider::Archive { target } => {
             crate::archive_convert::repack(ctx, source, target, values, staged).map(drop)

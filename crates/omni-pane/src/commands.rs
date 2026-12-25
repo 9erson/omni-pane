@@ -176,6 +176,12 @@ pub(super) enum Command {
     /// Web-font export and subsetting (#636).
     ExportFont,
     SubsetFont,
+    /// Presentation exports (#634).
+    ExportSlidesMarkdown,
+    ExportSlidesText,
+    ExportSlidesMedia,
+    ExportSlidesPdf,
+    ExportSlidesImages,
     /// Convert or optimize a multi-file selection (#624).
     BatchConvert,
     MergeAudio,
@@ -1663,7 +1669,12 @@ impl Workspace {
             | Command::ExportDrawingPng
             | Command::ExportMesh
             | Command::ExportFont
-            | Command::SubsetFont => {
+            | Command::SubsetFont
+            | Command::ExportSlidesMarkdown
+            | Command::ExportSlidesText
+            | Command::ExportSlidesMedia
+            | Command::ExportSlidesPdf
+            | Command::ExportSlidesImages => {
                 self.open_vector_sheet(cmd, w, cx);
             }
             Command::BatchConvert | Command::BatchOptimize => {
@@ -3840,7 +3851,12 @@ impl CommandGate<'_> {
             | Command::ExportDrawingPng
             | Command::ExportMesh
             | Command::ExportFont
-            | Command::SubsetFont => {
+            | Command::SubsetFont
+            | Command::ExportSlidesMarkdown
+            | Command::ExportSlidesText
+            | Command::ExportSlidesMedia
+            | Command::ExportSlidesPdf
+            | Command::ExportSlidesImages => {
                     self.convert_source.as_ref().is_some_and(|info| {
                         crate::convert_sheet::vector_command_offers(info.format, *command)
                     })
