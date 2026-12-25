@@ -162,6 +162,6 @@ fn compress_opens_the_sheet_and_writes_a_sibling_pdfium_reopens(cx: &mut TestApp
     assert_eq!(fs::read(&h.path).unwrap(), original);
     let pages = h.read(|view| view.session.page_count());
     let mut reopened = Harness::open(cx, "compress-reopen", &written).unwrap();
-    reopened.settle(|view| view.doc.is_some());
+    reopened.settle(|view| view.session.doc().is_some());
     assert_eq!(reopened.read(|view| view.session.page_count()), pages);
 }

@@ -96,7 +96,9 @@ fn signing_saves_an_incremental_update_the_inspector_verifies(cx: &mut TestAppCo
     let once = fs::read(&h.path).unwrap();
     assert!(once.starts_with(&original));
     assert!(!once.windows(PASS.len()).any(|w| w == PASS.as_bytes()));
-    h.settle(|view| view.probed && view.doc.is_some() && !view.security_rows().is_empty());
+    h.settle(|view| {
+        view.probed && view.session.doc().is_some() && !view.security_rows().is_empty()
+    });
     h.settle(|view| view.metadata().iter().any(|(k, _)| k == "Signed by"));
     assert_eq!(inspector(&mut h, "Signed by"), ["Pane Signer"]);
     assert_eq!(inspector(&mut h, "Integrity"), [Integrity::Intact.label()]);
@@ -184,7 +186,7 @@ fn the_sign_panel_learns_the_result_through_a_refresh(cx: &mut TestAppContext) {
             view.sign_pdf(false, cx);
             view.reload(window, cx);
         });
-        h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+        h.settle(|view| !view.is_saving() && view.probed && view.session.doc().is_some());
     };
     open_panel(&mut h);
     sign_and_refresh(&mut h, "wrong");
@@ -333,7 +335,7 @@ fn keychain_identities_sign_the_open_pdf(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx, "sign-keychain", &original).expect("pdfium");
     let mut previous = original;
     for (n, label) in expected.iter().enumerate() {
-        h.settle(|view| view.probed && view.doc.is_some() && !view.page_mutation);
+        h.settle(|view| view.probed && view.session.doc().is_some() && !view.session.is_busy());
         open_panel(&mut h);
         h.update(|view, _, cx| view.list_keychain_identities(cx));
         h.settle(|view| view.sign_panel.as_ref().unwrap().identities.is_some());

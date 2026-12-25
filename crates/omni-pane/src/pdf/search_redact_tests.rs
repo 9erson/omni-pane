@@ -116,7 +116,7 @@ fn reviewed_hits_are_destroyed_and_verified_in_copy_and_in_place(cx: &mut TestAp
         view.tick_redact_hit(3, false, cx);
         view.mark_redact_hits(window, cx);
     });
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     h.read(|view| {
         assert!(view.search_panel.is_none());
         assert_eq!(view.pending_redactions().len(), 2);
@@ -152,7 +152,7 @@ fn a_copy_hidden_elsewhere_refuses_the_write(cx: &mut TestAppContext) {
     };
     assert_eq!(search(&mut h, &[2]).len(), 1);
     h.update(|view, window, cx| view.mark_redact_hits(window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     let status = save_copy(&mut h);
     assert!(status.contains("Redaction check failed"), "{status}");
     assert!(status.contains("nothing was written"));
@@ -174,13 +174,13 @@ fn one_undo_removes_the_batch_and_repeats_left_behind_are_flagged(cx: &mut TestA
         view.tick_redact_hit(1, false, cx);
         view.mark_redact_hits(window, cx);
     });
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     let status = save_copy(&mut h);
     assert!(status.contains("you left in place"), "{status}");
     assert!(status.contains("ann@example.com"));
 
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     assert!(h.read(|view| !view.is_dirty()));
 }
 
@@ -195,7 +195,7 @@ fn keeping_one_occurrence_does_not_excuse_a_hidden_copy(cx: &mut TestAppContext)
         view.tick_redact_hit(1, false, cx);
         view.mark_redact_hits(window, cx);
     });
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     let status = save_copy(&mut h);
     assert!(status.contains("Redaction check failed"), "{status}");
     assert!(!h.path.with_file_name("form-redacted.pdf").exists());
@@ -209,9 +209,9 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
     };
     assert_eq!(search(&mut h, &[2]).len(), 1);
     h.update(|view, window, cx| view.mark_redact_hits(window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     let source = h.path.clone();
-    let doc = h.read(|view| view.doc.clone()).unwrap();
+    let doc = h.read(|view| view.session.doc().cloned()).unwrap();
     let display = omni_core::pdf_flatten::FlattenMode::Display;
     assert!(smol::block_on(doc.serialize()).is_err(), "serialize");
     assert!(smol::block_on(doc.print_bytes()).is_err(), "print");
@@ -222,7 +222,7 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
 
     // Removing the marks lifts the refusal.
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     assert!(smol::block_on(doc.serialize()).is_ok());
 }
 
@@ -235,7 +235,7 @@ fn a_redacted_save_that_cannot_publish_keeps_marks_and_history(cx: &mut TestAppC
     };
     assert_eq!(search(&mut h, &[2]).len(), 1);
     h.update(|view, window, cx| view.mark_redact_hits(window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     fs::write(&h.path, ELSEWHERE).unwrap();
     let save = h.update(|view, _, cx| view.save_edits_redacted(cx));
     h.settle(|view| !view.is_saving());
@@ -250,10 +250,10 @@ fn a_redacted_save_that_cannot_publish_keeps_marks_and_history(cx: &mut TestAppC
 
     // The worker still holds the unredacted document and its history.
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     assert!(h.read(|view| view.pending_redactions().is_empty() && !view.is_dirty()));
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Redo, window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
 
     // With the file back, the confirmation's own button finishes the job.
     fs::write(&h.path, &original).unwrap();

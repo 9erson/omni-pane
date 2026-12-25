@@ -9,7 +9,7 @@ use gpui::TestAppContext;
 use std::path::PathBuf;
 
 fn idle(view: &PdfView) -> bool {
-    !view.page_mutation && !view.is_saving()
+    !view.session.is_busy() && !view.is_saving()
 }
 
 /// Page `page` of the file at `path`, as PDFium extracts its text.
@@ -229,7 +229,7 @@ fn page_labels_reorder_apply_to_the_hud_undo_and_save(cx: &mut TestAppContext) {
     h.update(|view, _, cx| view.save_edits(cx).detach());
     h.settle(|view| idle(view) && !view.is_dirty());
     h.update(|view, window, cx| view.reload(window, cx));
-    h.settle(|view| view.probed && view.doc.is_some() && !view.page_sizes.is_empty());
+    h.settle(|view| view.probed && view.session.doc().is_some() && !view.page_sizes.is_empty());
     assert_eq!(h.read(|view| labels(view)), ["i", "1", "2"]);
 
     // Reopening the dialog starts from the document's ranges.

@@ -272,8 +272,7 @@ impl PdfView {
     pub(super) fn form_busy(&self) -> bool {
         self.form_editor_open()
             || self.shape_text_editing.is_some()
-            || !self.form_queue.is_empty()
-            || self.form_writing
+            || self.session.form_writes_pending()
     }
 
     /// The stored text of whatever the open editor is editing.
@@ -537,19 +536,14 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.form_queue.push_back(op);
+        self.session.queue_form_write(op);
         self.drain_form_queue(window, cx);
     }
 
     /// Start the next queued form write once the worker is free, so quick
     /// input never loses a value to "Page edit in progress".
     pub(super) fn drain_form_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        while !self.page_mutation {
-            let Some(op) = self.form_queue.pop_front() else {
-                self.form_writing = false;
-                return;
-            };
-            self.form_writing = true;
+        while let Some(op) = self.session.next_form_write() {
             match op {
                 PdfEditOp::SetFormField {
                     ref key, ref value, ..
@@ -563,13 +557,6 @@ impl PdfView {
                 op => self.apply_baked_markup_op(op, window, cx),
             }
         }
-    }
-
-    /// A failed write: drop what was queued behind it and show the truth.
-    pub(super) fn abandon_form_writes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.form_queue.clear();
-        self.form_writing = false;
-        self.refresh_form_fields(window, cx);
     }
 
     /// Run `then` once every pending form write has reached the worker.
@@ -592,7 +579,7 @@ impl PdfView {
             }
             while weak
                 .update(cx, |this, _| {
-                    !this.form_queue.is_empty() || this.page_mutation
+                    this.session.form_writes_pending() || this.session.is_busy()
                 })
                 .map_err(gone)?
             {
@@ -791,7 +778,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.form_blanks();
@@ -830,7 +817,7 @@ impl PdfView {
     /// Extract the document's AcroForm widgets; only the newest request's
     /// answer lands, and focus and the open editor follow their field.
     pub(super) fn refresh_form_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.form_fields(self.raster_current());

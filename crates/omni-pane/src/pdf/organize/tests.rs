@@ -195,7 +195,7 @@ fn auto_crop_and_normalize_are_undoable_and_save(cx: &mut TestAppContext) {
     let Some(mut h) = Harness::open(cx, "resize", &inked_pages()) else {
         return;
     };
-    let idle = |view: &super::super::PdfView| !view.page_mutation && !view.is_saving();
+    let idle = |view: &super::super::PdfView| !view.session.is_busy() && !view.is_saving();
     let run = |h: &mut Harness, command| {
         h.update(|view, window, cx| view.apply_pdf_command(command, window, cx));
         h.update(|view, window, cx| {
@@ -253,7 +253,7 @@ fn rail_actions_edit_undo_save_and_extract(cx: &mut TestAppContext) {
     let (backs, bad) = (folder.join("backs.pdf"), folder.join("bad.pdf"));
     std::fs::write(&backs, rotated_pages(&[180, 270])).unwrap();
     std::fs::write(&bad, b"not a pdf").unwrap();
-    let idle = |view: &super::super::PdfView| !view.page_mutation && !view.is_saving();
+    let idle = |view: &super::super::PdfView| !view.session.is_busy() && !view.is_saving();
     let turns = |h: &mut Harness| {
         h.read(|view| {
             view.page_sizes
@@ -327,7 +327,7 @@ fn extract_refuses_redactions_marked_while_the_panel_is_open(cx: &mut TestAppCon
             cx,
         );
     });
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     h.update(|view, window, cx| view.submit_extract(window, cx));
     h.settle(|view| view.export_message.is_some());
     let message = h.read(|view| view.export_message.clone()).unwrap();

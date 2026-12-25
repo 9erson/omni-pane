@@ -398,7 +398,7 @@ impl PdfView {
     /// worker dropped its history and reopened the scrubbed bytes, so the
     /// session restarts too. Nothing can undo back to the removed content.
     pub(super) fn reset_after_redacted_save(&mut self, cx: &mut Context<Self>) {
-        self.session = omni_core::pdf_edit::PdfEditSession::original(self.page_sizes.len());
+        self.session.forget_history();
         self.search_panel = None;
         self.redaction_queue = Default::default();
         self.draw_draft = None;
@@ -430,8 +430,6 @@ impl PdfView {
         self.form_editing = None;
         self.form_overlay_editing = None;
         self.form_choice = None;
-        self.form_queue.clear();
-        self.form_writing = false;
         self.form_draft = false;
         self.form_last_overlay = None;
         self.form_focus.clear();
@@ -446,7 +444,7 @@ impl PdfView {
                 && !label.contains("Created")
                 && !label.contains("Modified")
         });
-        if self.doc.is_some() {
+        if self.session.doc().is_some() {
             let handle = self.window_handle;
             cx.spawn(async move |weak, cx| {
                 let _ = handle.update(cx, |_, window, cx| {
@@ -658,7 +656,7 @@ impl PdfView {
                                     "Redact and Save"
                                 })
                                 .on_press_unless(
-                                    self.is_saving() || self.page_mutation,
+                                    self.is_saving() || self.session.is_busy(),
                                     cx.listener(|this, _, _, cx| {
                                         // Dropping the task would cancel its completion.
                                         this.save_edits_redacted(cx).detach();
@@ -672,7 +670,7 @@ impl PdfView {
                                 )
                                 .label("Save Redacted Copy")
                                 .on_press_unless(
-                                    self.is_saving() || self.page_mutation,
+                                    self.is_saving() || self.session.is_busy(),
                                     cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
                                 ),
                             )

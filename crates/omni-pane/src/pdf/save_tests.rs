@@ -18,10 +18,10 @@ impl Held {
     pub(super) fn new(h: &mut Harness) -> Self {
         let (tx, requests) = mpsc::channel();
         h.update(|view, _, _| {
-            let id = view.doc.as_ref().expect("open document").id;
+            let id = view.session.doc().expect("open document").id;
             let real = view
-                .doc
-                .replace(Arc::new(PdfDocHandle {
+                .session
+                .replace_doc(Arc::new(PdfDocHandle {
                     id,
                     worker: WorkerClient::new(tx),
                 }))
@@ -54,7 +54,7 @@ impl Held {
     /// Hand the document back to the worker.
     fn end(self, h: &mut Harness) {
         let _ = self.write();
-        h.update(|view, _, _| view.doc = Some(self.real));
+        h.update(|view, _, _| view.session.replace_doc(self.real));
     }
 }
 
@@ -73,7 +73,7 @@ pub(super) fn assert_only(h: &Harness, names: &[&str]) {
 fn rotated(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
     let mut h = Harness::open(cx, tag, &build_form_test_pdf())?;
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::RotatePagesRight, window, cx));
-    h.settle(|view| view.is_dirty() && !view.page_mutation);
+    h.settle(|view| view.is_dirty() && !view.session.is_busy());
     Some(h)
 }
 
@@ -119,7 +119,7 @@ fn a_page_save_never_overwrites_an_outside_change(cx: &mut TestAppContext) {
 
     // The edits are still there to undo.
     h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
-    h.settle(|view| !view.page_mutation);
+    h.settle(|view| !view.session.is_busy());
     assert_eq!(turns(&mut h), 0);
 }
 
@@ -177,15 +177,18 @@ fn a_save_whose_tab_moved_does_not_touch_the_new_document(cx: &mut TestAppContex
     let request = held.write().expect("the save");
     let next = other.clone();
     h.update(|view, window, cx| view.set_path(next, window, cx));
-    h.settle(|view| view.probed && view.doc.is_some());
+    h.settle(|view| view.probed && view.session.doc().is_some());
     // An unsaved edit in the new document.
     h.update(|view, _, _| {
-        view.session
-            .apply(&omni_core::pdf_edit::PdfEditOp::RotatePages {
-                indices: vec![0],
-                quarter_turns: 1,
-            })
-            .unwrap();
+        let op = omni_core::pdf_edit::PdfEditOp::RotatePages {
+            indices: vec![0],
+            quarter_turns: 1,
+        };
+        let rotate = PageMutation::Rotate {
+            deltas: vec![(0, 1)],
+        };
+        let edit = view.session.edit(&op, rotate).unwrap().expect("a change");
+        view.session.finish(smol::block_on(edit.answer()));
         assert!(view.session.is_dirty());
     });
 
@@ -214,7 +217,7 @@ fn a_refresh_during_a_page_save_does_not_lose_its_result(cx: &mut TestAppContext
         view.reload(window, cx);
         save
     });
-    h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+    h.settle(|view| !view.is_saving() && view.probed && view.session.doc().is_some());
     assert_eq!(smol::block_on(save), Ok(()));
     let stamp = Stamp::read(&h.path);
     h.read(|view| {
@@ -288,7 +291,7 @@ fn the_permission_dialog_learns_the_result_through_a_refresh(cx: &mut TestAppCon
         view.reload(window, cx);
     });
     drop(held.write().expect("the permission change"));
-    h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
+    h.settle(|view| !view.is_saving() && view.probed && view.session.doc().is_some());
     assert_eq!(
         dialog_error(&mut h).as_deref(),
         Some(client::ENGINE_STOPPED)
@@ -396,14 +399,17 @@ fn the_watcher_reloads_only_when_nothing_would_be_lost(cx: &mut TestAppContext) 
     drop(held.write().expect("the copy"));
     h.settle(|view| !view.is_saving());
     held.end(&mut h);
-    h.update(|view, _, _| {
+    let measure = h.update(|view, _, _| {
         view.permission_dialog = None;
-        view.page_mutation = true;
+        view.session.measure(vec![0], 0.).expect("an idle document")
     });
     touch(&h);
     tick(&mut h);
+    assert_eq!(generation(&mut h), loaded);
+    let measured = smol::block_on(measure.answer());
     h.update(|view, _, _| {
-        view.page_mutation = false;
+        let result = view.session.finish_measure(measured);
+        assert!(result.is_some_and(|boxes| boxes.is_ok()));
         view.form_draft = true;
     });
     touch(&h);

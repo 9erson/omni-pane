@@ -8,7 +8,9 @@ impl PdfView {
         if let Some(reason) = self.page_edit_blocker() {
             self.edit_status = Some(reason.into());
             self.rail = Some(Rail::Thumbnails);
-        } else if !self.page_mutation {
+        } else if let Some(reason) = self.session.busy() {
+            self.edit_status = Some(reason.into());
+        } else {
             self.clear_selection();
             self.close_search(window, cx);
             self.crop = Some(CropSelection::default());

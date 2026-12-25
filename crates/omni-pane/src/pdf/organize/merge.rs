@@ -115,7 +115,7 @@ impl PdfView {
 
     /// Refuse locked, corrupt and empty files before anything is merged.
     fn probe_merge_row(&mut self, key: u64, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(doc) = &self.doc else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.worker.probe(path);
@@ -301,7 +301,7 @@ impl PdfView {
 
     /// Called on every render.
     pub(in super::super) fn sync_organize(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.is_none() && self.error.is_none() {
+        if self.session.doc().is_none() && self.error.is_none() {
             return;
         }
         if let Some(others) = self.pending_merge.take() {

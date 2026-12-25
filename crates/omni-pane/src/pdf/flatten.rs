@@ -58,14 +58,12 @@ impl PdfView {
         // would ship a black box over intact text.
         if self.session.is_dirty() && !self.pending_redactions().is_empty() {
             Some("Apply or remove the pending redactions before saving a flattened copy")
-        } else if self.doc.is_none() {
+        } else if self.session.doc().is_none() {
             Some("Open a readable PDF before saving a copy")
         } else if self.info.protected {
             Some("Locked PDF · saving a copy of a protected document is disabled")
-        } else if self.page_mutation {
-            Some("Page edit in progress")
         } else {
-            None
+            self.session.busy()
         }
     }
 
@@ -103,7 +101,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.save_flattened(self.path.clone(), mode);

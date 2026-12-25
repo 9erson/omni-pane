@@ -48,7 +48,7 @@ fn shape(kind: ShapeKind, slot: usize) -> CanvasShape {
 }
 
 fn idle(view: &PdfView) -> bool {
-    !view.page_mutation && !view.is_saving() && view.form_queue.is_empty()
+    !view.session.is_busy() && !view.is_saving() && !view.session.form_writes_pending()
 }
 
 /// Page objects in the saved file, as pdfium counts them.
@@ -68,7 +68,7 @@ fn save(h: &mut Harness) {
 
 fn reopen(h: &mut Harness) {
     h.update(|view, window, cx| view.reload(window, cx));
-    h.settle(|view| view.probed && !view.page_sizes.is_empty() && view.doc.is_some());
+    h.settle(|view| view.probed && !view.page_sizes.is_empty() && view.session.doc().is_some());
 }
 
 fn shapes(h: &mut Harness) -> Vec<CanvasShape> {

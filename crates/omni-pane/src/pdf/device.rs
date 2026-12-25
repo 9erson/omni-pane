@@ -183,7 +183,7 @@ mod tests {
         }
 
         h.update(|view, window, cx| view.commit_signature_capture(window, cx));
-        h.settle(|view| !view.page_mutation && view.session.pages()[0].signatures.len() == 1);
+        h.settle(|view| !view.session.is_busy() && view.session.pages()[0].signatures.len() == 1);
         let saved = SignatureStore::new(store.path(), key).load().unwrap();
         assert!(matches!(saved[0].content, SignatureContent::Ink { .. }));
 
@@ -218,7 +218,7 @@ mod tests {
         h.update(|view, window, cx| {
             view.apply_pdf_command(PdfCommand::InsertPagesFromScanner, window, cx)
         });
-        h.settle(|view| !view.page_mutation && view.page_sizes.len() == 3);
+        h.settle(|view| !view.session.is_busy() && view.page_sizes.len() == 3);
         assert!(h.read(|view| view.is_dirty() && view.can_undo()));
         assert_eq!(device_requests(), [(DeviceSource::Scanner, false)]);
     }
