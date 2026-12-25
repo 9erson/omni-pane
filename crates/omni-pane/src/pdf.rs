@@ -16,6 +16,7 @@ mod metadata;
 #[cfg(test)]
 mod metadata_window_tests;
 mod ocr;
+mod organize;
 mod permissions;
 mod print_source;
 #[cfg(test)]
@@ -2201,6 +2202,7 @@ pub struct PdfView {
     page_info: PageBitmapLru<PageInfo>,
     permission_dialog: Option<permissions::PermissionDialog>,
     stamp_panel: Option<stamp::StampPanel>,
+    organize: Option<organize::Organize>,
     pending_bates: Option<Vec<PathBuf>>,
     /// Security rows and the Keywords draft (#463).
     inspect: inspect::Inspect,
@@ -2587,6 +2589,7 @@ impl PdfView {
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
             permission_dialog: None,
             stamp_panel: None,
+            organize: None,
             pending_bates: None,
             inspect: Default::default(),
             password_input,
@@ -4498,7 +4501,13 @@ impl PdfView {
         {
             return self.close_stamp(window, cx);
         }
+        if self.organize.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_organize(window, cx);
+        }
         match cmd {
+            PdfCommand::SplitPdf => self.open_split(window, cx),
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
             PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
@@ -5544,6 +5553,7 @@ impl PdfView {
     ) {
         self.permission_dialog = None;
         self.stamp_panel = None;
+        self.organize = None;
         self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
@@ -8210,6 +8220,7 @@ impl Render for PdfView {
                             | PdfCommand::AddWatermark
                             | PdfCommand::EditPageLabels
                             | PdfCommand::AddPageNumbers
+                            | PdfCommand::SplitPdf
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved
@@ -8380,6 +8391,9 @@ impl Render for PdfView {
             })
             .when_some(self.stamp_panel.as_ref(), |el, panel| {
                 el.child(self.render_stamp_panel(panel, cx))
+            })
+            .when_some(self.organize.as_ref(), |el, panel| {
+                el.child(self.render_organize_panel(panel, cx))
             })
             .when(self.redaction_confirm.is_some(), |el| {
                 el.child(self.redaction_confirm_panel(cx))

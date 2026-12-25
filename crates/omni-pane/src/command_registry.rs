@@ -1423,6 +1423,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Split PDF…",
+        pdf(PdfCommand::SplitPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Merge PDF Copies…",
         pdf(PdfCommand::MergePdf),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -5051,6 +5056,7 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::CycleMetricsUnit)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SplitPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportJpeg)),

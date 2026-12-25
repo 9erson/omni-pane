@@ -6,7 +6,7 @@ mod labels;
 mod worker;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub(super) use worker::Request;
 

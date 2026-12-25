@@ -13,7 +13,7 @@ fn idle(view: &PdfView) -> bool {
 }
 
 /// Page `page` of the file at `path`, as PDFium extracts its text.
-pub(super) fn text_of(h: &mut Harness, path: PathBuf, page: u16) -> String {
+pub(in super::super) fn text_of(h: &mut Harness, path: PathBuf, page: u16) -> String {
     let (tx, rx) = std::sync::mpsc::channel();
     h.read(|view| {
         view.doc
@@ -94,7 +94,7 @@ fn a_bad_form_shows_its_reason_and_writes_nothing(cx: &mut TestAppContext) {
 }
 
 /// Blank pages with the given `/Rotate`, each cropped off-origin.
-pub(super) fn rotated_pages(turns: &[i64]) -> Vec<u8> {
+pub(in super::super) fn rotated_pages(turns: &[i64]) -> Vec<u8> {
     use lopdf::{Object, dictionary};
     let mut doc = lopdf::Document::with_version("1.7");
     let tree = doc.new_object_id();
