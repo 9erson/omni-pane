@@ -43,6 +43,7 @@ fn layout(toolbar: &Toolbar) -> Vec<String> {
         .map(|control| match &control.kind {
             ControlKind::Tool(tool) => tool.label.clone(),
             ControlKind::Group(group) => format!("{} ▾", group.label),
+            ControlKind::Style(style) => format!("{} ▾", style.label),
         })
         .collect()
 }

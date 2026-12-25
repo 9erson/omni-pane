@@ -82,6 +82,7 @@ fn stop_of(kind: &ControlKind<Command, IconName>) -> Stop {
     match kind {
         ControlKind::Tool(tool) => Stop::Tool(tool.command),
         ControlKind::Group(group) => Stop::Group(group.id),
+        ControlKind::Style(style) => Stop::Style(style.id),
     }
 }
 
@@ -200,6 +201,45 @@ impl Workspace {
         crate::ui::present_tool_menu(self, menu, trigger, tab, w, cx);
     }
 
+    /// Open the shared Style popover `id` beneath its button.
+    fn open_style_popover(
+        &mut self,
+        tab: Id,
+        id: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let bounds = self
+            .toolbar_nav
+            .borrow()
+            .get(&tab)
+            .and_then(|nav| nav.bounds.borrow().get(id).copied());
+        let Some(toolbar) = self.tab_toolbar(tab, w, cx) else {
+            return;
+        };
+        let (Some(style), Some(bounds)) = (toolbar.style(id).cloned(), bounds) else {
+            return;
+        };
+        if !style.is_available() {
+            return;
+        }
+        let trigger = TriggerRect {
+            x: bounds.origin.x.to_f64(),
+            y: bounds.origin.y.to_f64(),
+            width: bounds.size.width.to_f64(),
+            height: bounds.size.height.to_f64(),
+        };
+        let size = w.viewport_size();
+        self.style_popover = Some(super::style_popover::StylePopover::open(
+            tab,
+            style,
+            trigger,
+            (size.width.to_f64(), size.height.to_f64()),
+        ));
+        self.popover_opened(w, cx);
+    }
+
     /// Do what a click on the highlighted control does.
     fn press_stop(&mut self, tab: Id, stop: Stop, w: &mut Window, cx: &mut Context<Self>) {
         let Some(toolbar) = self.tab_toolbar(tab, w, cx) else {
@@ -207,10 +247,11 @@ impl Workspace {
         };
         match stop {
             Stop::Group(id) => self.open_tool_menu(tab, id, w, cx),
+            Stop::Style(id) => self.open_style_popover(tab, id, w, cx),
             Stop::Tool(command) => {
                 let available = toolbar.controls.iter().any(|control| match &control.kind {
                     ControlKind::Tool(tool) => tool.command == command && tool.is_available(),
-                    ControlKind::Group(_) => false,
+                    ControlKind::Group(_) | ControlKind::Style(_) => false,
                 });
                 if available {
                     self.press_tool(tab, command, w, cx);
@@ -252,7 +293,7 @@ impl Workspace {
             "end" => nav.go_to_end(true),
             "escape" => self.activate(tab, w, cx),
             key @ ("enter" | "space" | "down") => match nav.current.get() {
-                Some(stop @ Stop::Group(_)) => self.press_stop(tab, stop, w, cx),
+                Some(stop @ (Stop::Group(_) | Stop::Style(_))) => self.press_stop(tab, stop, w, cx),
                 Some(stop) if key != "down" => self.press_stop(tab, stop, w, cx),
                 _ => {}
             },
@@ -372,6 +413,61 @@ impl Workspace {
             chevron(IconName::ChevronDown),
         ];
         self.menu_button(bar, group.id, group.label, face, cx)
+    }
+
+    fn style_button(
+        &self,
+        bar: &Bar<'_>,
+        style: &omni_core::tab_toolbar::StyleControl<Command>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = bar.tab;
+        let nav = bar.nav.clone();
+        let id = style.id;
+        let available = style.is_available();
+        let tip = match &style.unavailable {
+            Some(reason) => format!("{} · {reason}", style.label),
+            None => style.label.to_owned(),
+        };
+        let open = self
+            .style_popover
+            .as_ref()
+            .is_some_and(|popover| popover.tab == tab && popover.style.id == id);
+        let el = button(format!("toolbar-style-{id}-{tab}"))
+            .relative()
+            .child(
+                canvas(
+                    move |painted, _, _| {
+                        nav.bounds.borrow_mut().insert(id, painted);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(icon(IconName::Palette))
+            .child(style.label)
+            .child(chevron(IconName::ChevronDown))
+            .map(|el| bar.highlight(el, Stop::Style(id), cx))
+            .aria_label(style.label)
+            .aria_description(tip.clone())
+            .aria_expanded(open)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        if available {
+            let hover = cx.theme().background;
+            crate::ui::pressable(
+                el.cursor_pointer().hover(move |s| s.bg(hover)),
+                cx,
+                move |this, w, cx| this.open_style_popover(tab, id, w, cx),
+            )
+            .a11y_disabled(false)
+            .into_any_element()
+        } else {
+            el.text_color(cx.theme().muted_foreground)
+                .opacity(0.5)
+                .a11y_disabled(true)
+                .into_any_element()
+        }
     }
 
     fn view_segment(
@@ -503,6 +599,7 @@ impl Workspace {
                     element: match &control.kind {
                         ControlKind::Tool(tool) => self.tool_button(&bar, stop, tool, None, w, cx),
                         ControlKind::Group(group) => self.group_button(&bar, group, cx),
+                        ControlKind::Style(style) => self.style_button(&bar, style, cx),
                     },
                 }
             })

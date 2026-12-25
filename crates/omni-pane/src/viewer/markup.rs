@@ -120,11 +120,17 @@ pub(crate) struct CalloutEditor {
     pub(crate) input: gpui::Entity<InputState>,
 }
 
-/// The viewer's markup state (#454): armed tool, palette color, draft,
-/// selection, drag, callout editor, and the signature picker.
+/// The viewer's markup state (#454): armed tool, palette color and style
+/// defaults, draft, selection, drag, callout editor, and the signature picker.
 pub(crate) struct MarkupSession {
     pub(crate) tool: Option<MarkupTool>,
     pub(crate) color: MarkupColor,
+    /// Explicit fill override for newly placed items (`Some(None)` = no fill).
+    pub(crate) fill: Option<Option<MarkupColor>>,
+    /// Explicit stroke/border width override (pt) for newly placed items.
+    pub(crate) width: Option<u8>,
+    /// Explicit text size override (pt) for newly placed callouts.
+    pub(crate) font_size: Option<u8>,
     pub(crate) draft: Option<ShapeDraft>,
     pub(crate) poly_points: Vec<(f64, f64)>,
     pub(crate) selected: Option<usize>,
@@ -138,6 +144,9 @@ impl Default for MarkupSession {
         Self {
             tool: None,
             color: DEFAULT_COLOR,
+            fill: None,
+            width: None,
+            font_size: None,
             draft: None,
             poly_points: Vec::new(),
             selected: None,
@@ -452,7 +461,10 @@ impl ImageView {
                 .and_then(|rect| MarkupItem::text(color, rect, "Text")),
             _ => draft.shape(color).map(MarkupItem::Shape),
         };
-        let Some(item) = item.filter(|item| item.is_valid()) else {
+        let Some(item) = item
+            .map(|item| self.apply_default_style(item))
+            .filter(|item| item.is_valid())
+        else {
             cx.notify();
             return;
         };
@@ -469,7 +481,9 @@ impl ImageView {
     /// filled polygon.
     pub(crate) fn commit_polygon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let points = std::mem::take(&mut self.markup.poly_points);
-        let Some(item) = MarkupItem::polygon(self.markup.color, points) else {
+        let Some(item) = MarkupItem::polygon(self.markup.color, points)
+            .map(|item| self.apply_default_style(item))
+        else {
             cx.notify();
             return;
         };
@@ -557,6 +571,184 @@ impl ImageView {
         if index < self.markup_items().len() {
             self.apply_edit(ImageEditOp::RemoveMarkup(index), window, cx);
         }
+    }
+
+    fn apply_default_style(&self, item: MarkupItem) -> MarkupItem {
+        let MarkupItem::Shape(mut shape) = item else {
+            return item;
+        };
+        let fillable = !matches!(
+            shape.kind,
+            ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Ink | ShapeKind::Loupe
+        );
+        if fillable && let Some(fill) = self.markup.fill {
+            shape.style.fill = fill;
+        }
+        if shape.kind != ShapeKind::Loupe
+            && let Some(width) = self.markup.width
+        {
+            shape.style.width = width;
+        }
+        if shape.kind == ShapeKind::Text
+            && let Some(size) = self.markup.font_size
+        {
+            shape.style.font_size = size;
+        }
+        MarkupItem::Shape(shape)
+    }
+
+    pub(crate) fn set_markup_color(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&color) = omni_core::pdf_markup::PALETTE.get(index) else {
+            return;
+        };
+        self.markup.color = color;
+        if let Some(sel) = self.markup.selected
+            && let Some(item) = self.markup_items().get(sel).cloned()
+        {
+            self.replace_keeping_selection(sel, item.recolored(color), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_markup_fill(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fill = match index {
+            None => None,
+            Some(i) => {
+                let Some(&color) = omni_core::pdf_markup::PALETTE.get(i) else {
+                    return;
+                };
+                Some(color)
+            }
+        };
+        self.markup.fill = Some(fill);
+        if let Some(sel) = self.markup.selected
+            && let Some(MarkupItem::Shape(mut shape)) = self.markup_items().get(sel).cloned()
+            && !matches!(
+                shape.kind,
+                ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Ink | ShapeKind::Loupe
+            )
+        {
+            shape.style.fill = fill;
+            self.replace_keeping_selection(sel, MarkupItem::Shape(shape), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_markup_width(
+        &mut self,
+        width: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.markup.width = Some(width);
+        if let Some(sel) = self.markup.selected
+            && let Some(MarkupItem::Shape(mut shape)) = self.markup_items().get(sel).cloned()
+            && shape.kind != ShapeKind::Loupe
+        {
+            shape.style.width = width;
+            self.replace_keeping_selection(sel, MarkupItem::Shape(shape), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_markup_text_size(
+        &mut self,
+        size: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.markup.font_size = Some(size);
+        if let Some(sel) = self.markup.selected
+            && let Some(MarkupItem::Shape(mut shape)) = self.markup_items().get(sel).cloned()
+            && shape.kind == ShapeKind::Text
+        {
+            shape.style.font_size = size;
+            self.replace_keeping_selection(sel, MarkupItem::Shape(shape), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Build the shared Style popover descriptor (#720).
+    pub(crate) fn style_control(&self) -> omni_core::tab_toolbar::StyleControl<Command> {
+        use omni_core::pdf_markup::{BORDER_WIDTHS, FONT_SIZES, LINE_WIDTHS, SHAPE_STROKE_POINTS};
+        let items = self.markup_items();
+        let selected = self.markup.selected.and_then(|i| items.get(i));
+        let (color, fill, width, font_size, is_text, fill_reason, width_reason, size_reason) =
+            match selected {
+                Some(MarkupItem::Shape(shape)) => {
+                    let fillable = !matches!(
+                        shape.kind,
+                        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Ink | ShapeKind::Loupe
+                    );
+                    let width_ok = shape.kind != ShapeKind::Loupe;
+                    let is_text = shape.kind == ShapeKind::Text;
+                    (
+                        shape.color,
+                        shape.style.fill,
+                        shape.style.width,
+                        shape.style.font_size,
+                        is_text,
+                        (!fillable).then(|| "Not used by this shape".to_owned()),
+                        (!width_ok).then(|| "Not used by this shape".to_owned()),
+                        (!is_text).then(|| "Select a text callout".to_owned()),
+                    )
+                }
+                Some(MarkupItem::Signature { color, .. }) => (
+                    *color,
+                    None,
+                    SHAPE_STROKE_POINTS as u8,
+                    FONT_SIZES[1],
+                    false,
+                    Some("Not used by signatures".to_owned()),
+                    Some("Not used by signatures".to_owned()),
+                    Some("Not used by signatures".to_owned()),
+                ),
+                None => (
+                    self.markup.color,
+                    self.markup.fill.flatten(),
+                    self.markup.width.unwrap_or(SHAPE_STROKE_POINTS as u8),
+                    self.markup.font_size.unwrap_or(FONT_SIZES[1]),
+                    self.markup.tool == Some(MarkupTool::Text),
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        let widths: &[u8] = if is_text {
+            &BORDER_WIDTHS
+        } else {
+            &LINE_WIDTHS
+        };
+        let img = |c| Command::Viewer(ViewerCommand::Image(c));
+        crate::toolbar::style_popover::build_style_control(
+            color,
+            fill,
+            width,
+            widths,
+            font_size,
+            None,
+            fill_reason,
+            width_reason,
+            size_reason,
+            |i| img(ImageViewCommand::SetMarkupColor(i)),
+            |i| img(ImageViewCommand::SetMarkupFill(i)),
+            |w| img(ImageViewCommand::SetMarkupWidth(w)),
+            |s| img(ImageViewCommand::SetMarkupTextSize(s)),
+        )
     }
 
     /// Cycle the selected item's color (one undoable step), or advance

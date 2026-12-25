@@ -465,6 +465,8 @@ struct Workspace {
     /// fallback for the native AppKit popup). Runtime-only, never persisted;
     /// its lifecycle drives [`Self::open_popovers`].
     pane_menu_popover: Option<crate::pane_popover::PaneMenuPopover>,
+    /// Live shared Style popover (#720, #722) for images and PDFs.
+    style_popover: Option<crate::toolbar::style_popover::StylePopover>,
     /// Full-screen Slideshow session (#462). Ephemeral, never persisted.
     slideshow: crate::slideshow::SlideShow,
 }

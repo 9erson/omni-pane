@@ -126,10 +126,41 @@ pub enum Section {
     Convert,
 }
 
+/// One selectable value in the shared Style picker (#720, #722).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleChoice<V, C> {
+    pub value: V,
+    pub label: String,
+    pub command: C,
+    pub active: bool,
+    pub unavailable: Option<String>,
+}
+
+/// The shared Style picker for markup color, fill, line width and text size
+/// (#720, #722), used by images and PDFs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleControl<C> {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub colors: Vec<StyleChoice<crate::pdf_markup::MarkupColor, C>>,
+    pub fills: Vec<StyleChoice<Option<crate::pdf_markup::MarkupColor>, C>>,
+    pub widths: Vec<StyleChoice<u8, C>>,
+    pub font_sizes: Vec<StyleChoice<u8, C>>,
+    /// Why the whole picker is unavailable right now, if it is.
+    pub unavailable: Option<String>,
+}
+
+impl<C> StyleControl<C> {
+    pub fn is_available(&self) -> bool {
+        self.unavailable.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlKind<C, I> {
     Tool(Tool<C, I>),
     Group(ToolGroup<C, I>),
+    Style(StyleControl<C>),
 }
 
 /// One button or dropdown on the left side of the bar.
@@ -146,6 +177,7 @@ impl<C, I> Control<C, I> {
         match &self.kind {
             ControlKind::Tool(tool) => vec![tool],
             ControlKind::Group(group) => group.tools().collect(),
+            ControlKind::Style(_) => Vec::new(),
         }
     }
 }
@@ -204,6 +236,16 @@ impl<C, I> TabToolbar<C, I> {
             })
     }
 
+    /// The shared Style picker called `id`.
+    pub fn style(&self, id: &str) -> Option<&StyleControl<C>> {
+        self.controls
+            .iter()
+            .find_map(|control| match &control.kind {
+                ControlKind::Style(style) if style.id == id => Some(style),
+                _ => None,
+            })
+    }
+
     /// The label of the current view.
     pub fn view(&self) -> Option<&'static str> {
         self.views.iter().find(|v| v.active).map(|v| v.label)
@@ -234,6 +276,69 @@ pub fn overflow_menu<'a, C: Clone + 'a, I: 'a>(
                     .map(|tool| menu_item(tool, shortcut))
                     .collect(),
             }),
+            ControlKind::Style(style) => {
+                let mut items = Vec::new();
+                let push_choice = |items: &mut Vec<MenuItem<C>>,
+                                   prefix: &str,
+                                   label: &str,
+                                   command: &C,
+                                   active: bool,
+                                   unavailable: &Option<String>| {
+                    let reason = style.unavailable.clone().or_else(|| unavailable.clone());
+                    items.push(MenuItem {
+                        enabled: reason.is_none(),
+                        checked: active,
+                        reason,
+                        ..MenuItem::pane(format!("{prefix}: {label}"), None, command.clone())
+                    });
+                };
+                for c in &style.colors {
+                    push_choice(
+                        &mut items,
+                        "Color",
+                        &c.label,
+                        &c.command,
+                        c.active,
+                        &c.unavailable,
+                    );
+                }
+                for c in &style.fills {
+                    push_choice(
+                        &mut items,
+                        "Fill",
+                        &c.label,
+                        &c.command,
+                        c.active,
+                        &c.unavailable,
+                    );
+                }
+                for c in &style.widths {
+                    push_choice(
+                        &mut items,
+                        "Width",
+                        &c.label,
+                        &c.command,
+                        c.active,
+                        &c.unavailable,
+                    );
+                }
+                for c in &style.font_sizes {
+                    push_choice(
+                        &mut items,
+                        "Text Size",
+                        &c.label,
+                        &c.command,
+                        c.active,
+                        &c.unavailable,
+                    );
+                }
+                MenuEntry::Submenu(MenuSubmenu {
+                    label: style.label.to_owned(),
+                    shortcut: None,
+                    enabled: style.is_available(),
+                    items,
+                })
+            }
         });
     }
     MenuDescriptor::new(entries)
@@ -518,5 +623,65 @@ mod tests {
         assert_eq!(labels(&save(None)), ["undo", "save"]);
         let menu = ToolGroup::new("save", "Save", (), [row("save"), row("copy")]);
         assert_eq!(labels(&save(menu)), ["undo", "save", "copy"]);
+    }
+
+    #[test]
+    fn style_control_looks_up_and_overflows_with_state_and_reasons() {
+        let color = crate::pdf_markup::DEFAULT_COLOR;
+        let style = StyleControl {
+            id: "style",
+            label: "Style",
+            colors: vec![StyleChoice {
+                value: color,
+                label: "Yellow".into(),
+                command: 10u8,
+                active: true,
+                unavailable: None,
+            }],
+            fills: vec![StyleChoice {
+                value: None,
+                label: "None".into(),
+                command: 20,
+                active: false,
+                unavailable: Some("Not used".into()),
+            }],
+            widths: vec![StyleChoice {
+                value: 2,
+                label: "2 pt".into(),
+                command: 30,
+                active: true,
+                unavailable: None,
+            }],
+            font_sizes: vec![StyleChoice {
+                value: 14,
+                label: "14 pt".into(),
+                command: 40,
+                active: false,
+                unavailable: None,
+            }],
+            unavailable: None,
+        };
+        let control = Control {
+            section: Section::Groups,
+            priority: 40,
+            kind: ControlKind::Style(style),
+        };
+        let bar: TabToolbar<u8, ()> = TabToolbar {
+            controls: vec![control],
+            save: None,
+            views: Vec::new(),
+        };
+        assert!(bar.style("style").is_some());
+        assert!(bar.tools().is_empty());
+        let menu = overflow_menu(&bar.controls, &mut |_| None);
+        let sub = menu.submenus().next().unwrap();
+        assert_eq!(sub.label, "Style");
+        assert!(sub.enabled);
+        assert_eq!(sub.items.len(), 4);
+        assert!(sub.items[0].checked && sub.items[0].enabled);
+        assert_eq!(sub.items[1].reason.as_deref(), Some("Not used"));
+        assert!(!sub.items[1].enabled);
+        assert_eq!(sub.items[2].label, "Width: 2 pt");
+        assert_eq!(sub.items[3].label, "Text Size: 14 pt");
     }
 }

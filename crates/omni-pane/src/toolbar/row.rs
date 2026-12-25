@@ -19,6 +19,8 @@ pub(super) enum Stop {
     Tool(Command),
     /// A dropdown, by its id. The `»` menu and the Save menu are two.
     Group(&'static str),
+    /// The shared Style popover, by its id.
+    Style(&'static str),
     Save,
     View(usize),
 }
