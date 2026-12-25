@@ -46,6 +46,8 @@ pub struct Settings {
     /// preference for the Explorer sidebar and every directory tab across
     /// all windows. Defaults off; legacy files omitting the key parse as off.
     pub show_hidden_files: bool,
+    /// The toolbar under the tab strip in every window (#717). Defaults on.
+    pub show_toolbar: bool,
     pub model3d: ModelDefaults,
     /// The default annotation author (#442), applied to newly created PDF
     /// highlights and sticky notes. Empty means unattributed.
@@ -115,6 +117,7 @@ impl Default for Settings {
             log_to_file: true,
             log_to_stderr: false,
             show_hidden_files: false,
+            show_toolbar: true,
             model3d: ModelDefaults::default(),
             pdf_author: String::new(),
             pdf_contacts_autofill: false,

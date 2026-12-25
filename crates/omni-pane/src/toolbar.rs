@@ -45,6 +45,8 @@ pub(crate) mod test_support;
 pub(crate) mod text;
 #[cfg(test)]
 mod text_test;
+#[cfg(test)]
+mod toggle_test;
 pub(crate) mod video;
 pub(crate) mod view;
 
@@ -491,9 +493,12 @@ impl Workspace {
             .or_else(|| text::live(self, tab))
     }
 
-    /// Whether `tab` is one with a toolbar at all.
+    /// Whether `tab` shows a toolbar in its pane.
     pub(crate) fn has_toolbar(&self, tab: Id, cx: &App) -> bool {
-        self.toolbar_live(tab, cx).is_some_and(|live| live.shown)
+        let panes = self.state.layout().panes();
+        let pane = panes.iter().find(|pane| pane.tabs.contains(&tab));
+        pane.is_some_and(|pane| !self.toolbar_hidden(pane.tabs.len()))
+            && self.toolbar_live(tab, cx).is_some_and(|live| live.shown)
     }
 
     /// The toolbar of `tab`, or `None` when it has nothing to show. Which

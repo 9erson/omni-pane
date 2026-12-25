@@ -667,9 +667,8 @@ impl Workspace {
                 }),
             );
         let body = self.pane_drop(pane_id, body, cx);
-        // The docked toolbar (#713), hidden for a tab with nothing to show and
-        // for single-tab Zen, matching the strip rule.
-        let toolbar_el = if !self.toolbar_hidden_for_zen(pane.tabs.len()) {
+        // The docked toolbar (#713), absent for a tab with nothing to show.
+        let toolbar_el = if !self.toolbar_hidden(pane.tabs.len()) {
             self.render_tab_toolbar(pane.active, w, cx)
         } else {
             None
@@ -2561,11 +2560,11 @@ impl Render for Workspace {
 }
 
 impl Workspace {
-    /// Whether the toolbar is hidden in Zen mode: only a pane holding
-    /// exactly one tab hides it (same rule as the tab strip), multi-tab
-    /// Zen keeps it.
-    pub(super) fn toolbar_hidden_for_zen(&self, tab_count: usize) -> bool {
-        self.zen.is_on() && tab_count == 1
+    /// Whether a pane of `tab_count` tabs leaves its toolbar out: always when
+    /// Toggle Toolbar hid it, and in Zen mode for a pane holding exactly one
+    /// tab, by the same rule as the tab strip.
+    pub(super) fn toolbar_hidden(&self, tab_count: usize) -> bool {
+        !self.settings.show_toolbar || self.zen.is_on() && tab_count == 1
     }
 
     /// A collapsible Inspector section header: chevron plus label, clicking
