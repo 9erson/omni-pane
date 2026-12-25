@@ -643,3 +643,18 @@ fn a_viewer_says_that_it_is_loading(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+fn an_image_offers_to_select_only_while_a_tool_is_armed(cx: &mut TestAppContext) {
+    let (_dir, window, workspace) = open("a.png", cx);
+    let says = |cx: &mut TestAppContext| {
+        AccessibilityTree::read(window, cx)
+            .text()
+            .contains("Drag to select")
+    };
+    AccessibilityTree::connect(window, cx);
+    assert!(!says(cx));
+    let arm = ViewerCommand::Image(ImageViewCommand::SelectRectangle);
+    run(window, &workspace, arm, cx);
+    assert!(says(cx));
+}
