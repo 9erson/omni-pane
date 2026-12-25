@@ -270,10 +270,22 @@ fn pdf_bytes() -> Vec<u8> {
     pdf.into_bytes()
 }
 
+/// Every PDF test shares one PDFium worker, which may be busy with another's.
+#[track_caller]
+fn wait_until(cx: &mut TestAppContext, done: impl Fn(&mut TestAppContext) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done(cx) {
+        assert!(std::time::Instant::now() < deadline, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 fn pdf_security_rows_and_keyword_save(cx: &mut TestAppContext) {
     let original = pdf_bytes();
     let h = harness(cx, "pdf", "a.pdf", &original);
+    wait_until(cx, |cx| h.value(cx, "PDF Security").is_some());
     assert_eq!(h.value(cx, "PDF Security").as_deref(), Some(""));
     assert_eq!(h.value(cx, "Encryption").as_deref(), Some("None"));
     assert_eq!(h.value(cx, "Printing").as_deref(), Some("Allowed"));
@@ -287,11 +299,13 @@ fn pdf_security_rows_and_keyword_save(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(&h.path).unwrap(), original);
 
     h.run(cx, ViewerCommand::Pdf(PdfCommand::SaveCopy));
+    wait_until(cx, |_| h.sibling("a-keywords.pdf").exists());
     let copy = std::fs::read(h.sibling("a-keywords.pdf")).unwrap();
     assert_eq!(omni_core::pdf_keywords::read_keywords(&copy), ["tax"]);
     assert_eq!(std::fs::read(&h.path).unwrap(), original);
 
     h.run(cx, ViewerCommand::Pdf(PdfCommand::SaveDocument));
+    wait_until(cx, |cx| !h.dirty(cx));
     let saved = std::fs::read(&h.path).unwrap();
     assert_eq!(omni_core::pdf_keywords::read_keywords(&saved), ["tax"]);
     assert!(!h.dirty(cx));
