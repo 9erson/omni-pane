@@ -36,6 +36,10 @@ The explorer and metadata inspector each serve the whole window. Persistent togg
 
 Each window is titled after its active tab, which the Window menu shows. VoiceOver finds a window by that title and can move between its title strip, Explorer, panes, footers and Inspector. Web pages, HTML previews and the video player stay readable.
 
+With VoiceOver you can browse and manage files, open, switch, pin and close tabs, edit and save text, run any command, change settings, answer every prompt, and operate each viewer's controls. Web pages and the video player keep their own accessibility. Commands and results are announced without moving your place.
+
+VoiceOver cannot read what a viewer paints: PDF, Word, ODT and EPUB text, spreadsheet cells other than the selected one, rendered Markdown (the source is readable in Edit), terminal output, engraved scores, waveforms, images and 3D scenes. In a file over 1 MiB it reads only the text around the cursor. VoiceOver cannot set the text selection in the editor; use the keyboard. A folder row's level and expanded state are spoken in its description. A comparison, presentation, font, 3D model, comic, `.mxl` or Illustrator tab says that it is read-only.
+
 Image markup places shapes, arrows, polygons, stars, speech bubbles, text callouts, sketches, loupes and saved signatures over a picture. A selected item can be moved, resized, deleted and restyled: **Cycle Markup Color**, **Cycle Markup Fill**, **Cycle Markup Line Width** and **Cycle Markup Text Size** (callouts), each one undo step. **Edit Markup Text**, or a double-click, reopens a callout's words. Save and Save Copy bake the markup at full resolution.
 
 Directory tabs sort by clicking a column header (Name, Date Modified, Size, Kind); a second click reverses. Folders stay first and ties keep name order. Each tab keeps its own sort while open; listings return to name order on relaunch.
