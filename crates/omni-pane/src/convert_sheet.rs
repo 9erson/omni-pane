@@ -1568,6 +1568,20 @@ impl Workspace {
                     Ok(())
                 },
             ),
+            RouteProvider::PdfStamp => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                    let staged = stage.file(&crate::name(&wanted));
+                    let source = draft_source(&draft, &stage, source)?;
+                    convert::exec::execute_pdf_stamp(&source, &staged, &values)?;
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    Ok(())
+                },
+            ),
             RouteProvider::TextExport { export } => {
                 let Some((ext, text)) = editor_snapshot else {
                     self.report_toast("Missing text snapshot", cx);

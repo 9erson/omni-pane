@@ -27,6 +27,7 @@ mod repair;
 mod shapes;
 mod signatures;
 mod slides;
+mod stamp;
 use super::{Command, name};
 use crate::file_watch::Stamp;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -432,6 +433,7 @@ enum WorkerReq {
         mutation: PageMutation,
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
     },
+    Stamp(stamp::Request),
     SetPermissions {
         doc_id: u64,
         request: permissions::SavePermissions,
@@ -574,6 +576,9 @@ enum PageMutation {
         key: String,
         value: omni_core::pdf_forms::FormFieldValue,
     },
+    /// Watermarks and other byte-level rewrites (#577), staged like
+    /// `SetFormField`.
+    Stamp(Box<omni_core::pdf_stamp::Rewrite>),
     Undo,
     Redo,
 }
@@ -899,6 +904,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                     mutate_document_in_worker(pdfium, &mut docs, &mut history, doc_id, mutation);
                 let _ = reply.send(result);
             }
+            WorkerReq::Stamp(request) => request.run(pdfium, &docs),
             WorkerReq::SetPermissions {
                 doc_id,
                 request,
@@ -1126,6 +1132,16 @@ fn mutate_document_in_worker<'a>(
         let staged = pdfium
             .load_pdf_from_byte_vec(updated, None)
             .map_err(|_| "Cannot apply the form value".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
+    if let PageMutation::Stamp(rewrite) = &mutation {
+        let updated = omni_core::pdf_stamp::apply(&before, rewrite)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot apply the stamp".to_owned())?;
         let outcome = layout_outcome(&staged)?;
         *doc = staged;
         history.entry(doc_id).or_default().record(before);
@@ -1378,6 +1394,9 @@ fn apply_page_mutation(
         } => shapes::apply_shape_mutation(
             doc, *page, *tail, shapes, signatures, contents, redactions, overlays,
         ),
+        PageMutation::Stamp(_) => {
+            return Err("Stamps are applied to the serialized document".to_owned());
+        }
         PageMutation::SetFormField { .. } => {
             unreachable!("form writes are handled before this point")
         }
@@ -2181,6 +2200,7 @@ pub struct PdfView {
     info: DocumentInfo,
     page_info: PageBitmapLru<PageInfo>,
     permission_dialog: Option<permissions::PermissionDialog>,
+    stamp_panel: Option<stamp::StampPanel>,
     /// Security rows and the Keywords draft (#463).
     inspect: inspect::Inspect,
     password_input: Entity<InputState>,
@@ -2565,6 +2585,7 @@ impl PdfView {
             info: DocumentInfo::default(),
             page_info: PageBitmapLru::new(4 * 1024 * 1024),
             permission_dialog: None,
+            stamp_panel: None,
             inspect: Default::default(),
             password_input,
             range_input,
@@ -4470,7 +4491,13 @@ impl PdfView {
             }
             return;
         }
+        if self.stamp_panel.is_some()
+            && matches!(cmd, PdfCommand::CloseFind | PdfCommand::CancelHudEdit)
+        {
+            return self.close_stamp(window, cx);
+        }
         match cmd {
+            PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::ToggleLoupe => self.toggle_loupe(window, cx),
             PdfCommand::Crop => self.begin_crop(window, cx),
             PdfCommand::CropPage | PdfCommand::CropPages => {
@@ -5512,6 +5539,7 @@ impl PdfView {
         cx: &mut Context<Self>,
     ) {
         self.permission_dialog = None;
+        self.stamp_panel = None;
         self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
@@ -6484,6 +6512,7 @@ impl PdfView {
             .get((page_u32, current_key))
             .cloned()
             .or_else(|| self.page_cache.get_fallback(page_u32).cloned());
+        let cached = self.stamp_preview(page_u32).or(cached);
 
         let mut card = div()
             .w(px(dw as f32))
@@ -8105,6 +8134,7 @@ impl Render for PdfView {
             crate::slideshow::viewer_settings(cx).actual_size,
             crate::slideshow::display_metrics(window, cx),
         );
+        self.sync_stamp(window, cx);
         let run_cb = self.shell.workspace_run.clone();
         // #444: the signature capture panel renders above the page area.
         let signature_panel = self.render_signature_panel(cx);
@@ -8173,6 +8203,7 @@ impl Render for PdfView {
                             | PdfCommand::CancelCrop
                             | PdfCommand::InsertBlankPage
                             | PdfCommand::InsertPagesFromFile
+                            | PdfCommand::AddWatermark
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved
@@ -8340,6 +8371,9 @@ impl Render for PdfView {
             .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))
             .when_some(self.permission_dialog.as_ref(), |el, dialog| {
                 el.child(self.permissions_panel(dialog, cx))
+            })
+            .when_some(self.stamp_panel.as_ref(), |el, panel| {
+                el.child(self.render_stamp_panel(panel, cx))
             })
             .when(self.redaction_confirm.is_some(), |el| {
                 el.child(self.redaction_confirm_panel(cx))

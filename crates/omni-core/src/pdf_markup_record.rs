@@ -43,7 +43,11 @@ pub fn may_hold_records(bytes: &[u8]) -> bool {
     bytes.windows(KEY.len()).any(|window| window == KEY)
 }
 
-fn inherited<'a>(document: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
+pub(crate) fn inherited<'a>(
+    document: &'a Document,
+    page: ObjectId,
+    key: &[u8],
+) -> Option<&'a Object> {
     let mut node = document.get_dictionary(page).ok()?;
     for _ in 0..32 {
         if let Ok(value) = node.get(key) {

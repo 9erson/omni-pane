@@ -1,0 +1,349 @@
+//! The stamp panels' fields, and the pure reading of their values into a
+//! [`Rewrite`].
+
+use std::collections::BTreeMap;
+
+use super::super::*;
+use omni_core::convert::parse_color_hex;
+use omni_core::pdf_stamp::{FontChoice, FontFamily, ImageWidth, Layer, Mark, Rewrite, Watermark};
+use omni_core::watermark::{Anchor, Placement};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Kind {
+    Watermark,
+}
+
+impl Kind {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Watermark => "Add Watermark",
+        }
+    }
+}
+
+/// Field key to value.
+pub(super) type Values = BTreeMap<&'static str, String>;
+
+/// Facts about the document that templates and defaults read.
+pub(super) struct Context;
+
+impl Context {
+    pub(super) fn of(_path: &Path) -> Self {
+        Self
+    }
+}
+
+enum Control {
+    Text(Entity<InputState>),
+    /// Value and label per option.
+    Choice(&'static [(&'static str, &'static str)], usize),
+}
+
+struct Field {
+    key: &'static str,
+    label: &'static str,
+    control: Control,
+}
+
+pub(in super::super) struct Form {
+    pub(super) kind: Kind,
+    fields: Vec<Field>,
+}
+
+const POSITIONS: &[(&str, &str)] = &[
+    ("center", "Center"),
+    ("top-left", "↖"),
+    ("top", "↑"),
+    ("top-right", "↗"),
+    ("left", "←"),
+    ("right", "→"),
+    ("bottom-left", "↙"),
+    ("bottom", "↓"),
+    ("bottom-right", "↘"),
+    ("tile", "Tiled Mosaic"),
+];
+const YES_NO: &[(&str, &str)] = &[("no", "Off"), ("yes", "On")];
+pub(super) const FAMILIES: &[(&str, &str)] =
+    &[("sans", "Sans"), ("serif", "Serif"), ("mono", "Mono")];
+
+/// Declares a form's fields as `(key, label, control)`.
+struct Builder<'a, 'b, 'c> {
+    fields: Vec<Field>,
+    window: &'a mut Window,
+    cx: &'b mut gpui::Context<'c, PdfView>,
+}
+
+impl Builder<'_, '_, '_> {
+    fn text(&mut self, key: &'static str, label: &'static str, value: &str) {
+        let value = value.to_owned();
+        let input = self
+            .cx
+            .new(|cx| InputState::new(self.window, cx).default_value(value));
+        self.cx
+            .subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        self.fields.push(Field {
+            key,
+            label,
+            control: Control::Text(input),
+        });
+    }
+
+    fn choice(
+        &mut self,
+        key: &'static str,
+        label: &'static str,
+        options: &'static [(&'static str, &'static str)],
+    ) {
+        self.fields.push(Field {
+            key,
+            label,
+            control: Control::Choice(options, 0),
+        });
+    }
+}
+
+impl Form {
+    pub(super) fn new(
+        kind: Kind,
+        _view: &PdfView,
+        window: &mut Window,
+        cx: &mut gpui::Context<PdfView>,
+    ) -> Self {
+        let mut b = Builder {
+            fields: Vec::new(),
+            window,
+            cx,
+        };
+        match kind {
+            Kind::Watermark => {
+                b.choice("type", "Watermark", &[("text", "Text"), ("image", "Image")]);
+                b.text("text", "Text", "CONFIDENTIAL");
+                b.choice("family", "Font", FAMILIES);
+                b.choice("bold", "Bold", YES_NO);
+                b.choice("italic", "Italic", YES_NO);
+                b.text("size", "Font size (pt)", "64");
+                b.text("color", "Color", "#c00000");
+                b.text("image", "Image file (PNG, JPEG)", "");
+                b.choice(
+                    "unit",
+                    "Image width in",
+                    &[("percent", "% of page"), ("pt", "Points")],
+                );
+                b.text("width", "Image width", "30");
+                b.choice("position", "Position", POSITIONS);
+                b.text("spacing", "Tile spacing (pt)", "80");
+                b.choice(
+                    "preset",
+                    "Angle preset",
+                    &[
+                        ("-45", "-45°"),
+                        ("0", "0°"),
+                        ("45", "45°"),
+                        ("90", "90°"),
+                        ("", "Custom"),
+                    ],
+                );
+                b.text("angle", "Custom angle (° clockwise)", "0");
+                b.text("opacity", "Opacity (5–100%)", "30");
+                b.text("margin", "Margin (pt)", "36");
+                b.choice(
+                    "layer",
+                    "Layer",
+                    &[("over", "Over content"), ("under", "Under content")],
+                );
+                b.text("pages", "Pages (blank = all)", "");
+            }
+        }
+        Self {
+            kind,
+            fields: b.fields,
+        }
+    }
+
+    pub(super) fn values(&self, cx: &App) -> Values {
+        self.fields
+            .iter()
+            .map(|field| {
+                let value = match &field.control {
+                    Control::Text(input) => input.read(cx).value().to_string(),
+                    Control::Choice(options, at) => options[*at].0.to_owned(),
+                };
+                (field.key, value)
+            })
+            .collect()
+    }
+
+    /// Set a field as the user would.
+    #[cfg(test)]
+    pub(super) fn set(
+        &mut self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut gpui::Context<PdfView>,
+    ) {
+        let field = self.fields.iter_mut().find(|f| f.key == key).unwrap();
+        match &mut field.control {
+            Control::Text(input) => input.update(cx, |input, cx| {
+                input.set_value(value.to_owned(), window, cx)
+            }),
+            Control::Choice(options, at) => {
+                *at = options.iter().position(|o| o.0 == value).unwrap()
+            }
+        }
+    }
+
+    pub(super) fn render(&self, cx: &mut gpui::Context<PdfView>) -> AnyElement {
+        let values = self.values(cx);
+        let mut list = div().flex().flex_col().gap_1();
+        for (index, field) in self.fields.iter().enumerate() {
+            if !visible(field.key, &values) {
+                continue;
+            }
+            let control: AnyElement = match &field.control {
+                Control::Text(input) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).small())
+                    .into_any_element(),
+                Control::Choice(options, at) => {
+                    let mut row = div().flex().flex_1().flex_wrap().gap_1();
+                    for (option, (_, label)) in options.iter().enumerate() {
+                        let button = Button::new(("pdf-stamp-choice", index * 32 + option))
+                            .small()
+                            .label(*label)
+                            .when(option == *at, |b| b.primary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(panel) = &mut this.stamp_panel
+                                    && let Some(Field {
+                                        control: Control::Choice(_, at),
+                                        ..
+                                    }) = panel.form.fields.get_mut(index)
+                                {
+                                    *at = option;
+                                    cx.notify();
+                                }
+                            }));
+                        row = row.child(button);
+                    }
+                    row.into_any_element()
+                }
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(170.)).child(field.label))
+                    .child(control),
+            );
+        }
+        list.into_any_element()
+    }
+}
+
+/// Whether a field matters given the other choices.
+fn visible(key: &str, values: &Values) -> bool {
+    let is = |k: &str, v: &str| values.get(k).is_some_and(|x| x == v);
+    match key {
+        "text" | "family" | "bold" | "italic" | "size" | "color" => !is("type", "image"),
+        "image" | "unit" | "width" => is("type", "image"),
+        "spacing" => is("position", "tile"),
+        "margin" if values.contains_key("position") => !is("position", "tile"),
+        "angle" => is("preset", ""),
+        _ => true,
+    }
+}
+
+pub(super) fn get<'a>(values: &'a Values, key: &str) -> &'a str {
+    values.get(key).map_or("", String::as_str).trim()
+}
+
+pub(super) fn number(
+    values: &Values,
+    key: &str,
+    what: &str,
+    range: (f32, f32),
+) -> Result<f32, String> {
+    get(values, key)
+        .parse::<f32>()
+        .ok()
+        .filter(|n| (range.0..=range.1).contains(n))
+        .ok_or_else(|| format!("{what} is a number from {} to {}", range.0, range.1))
+}
+
+pub(super) fn font(values: &Values) -> FontChoice {
+    FontChoice {
+        family: match get(values, "family") {
+            "serif" => FontFamily::Serif,
+            "mono" => FontFamily::Mono,
+            _ => FontFamily::Sans,
+        },
+        bold: get(values, "bold") == "yes",
+        italic: get(values, "italic") == "yes",
+    }
+}
+
+pub(super) fn color(values: &Values) -> Result<[u8; 3], String> {
+    parse_color_hex(get(values, "color")).ok_or_else(|| "Color is written like #c00000".into())
+}
+
+fn watermark(values: &Values) -> Result<Watermark, String> {
+    let mark = if get(values, "type") == "image" {
+        let path = PathBuf::from(get(values, "image"));
+        if !path.is_file() {
+            return Err("Enter the path of a PNG or JPEG image".into());
+        }
+        let width = if get(values, "unit") == "pt" {
+            ImageWidth::Points(number(values, "width", "Image width", (1., 10_000.))?)
+        } else {
+            ImageWidth::Fraction(number(values, "width", "Image width", (1., 100.))? / 100.)
+        };
+        Mark::Image { path, width }
+    } else {
+        Mark::Text {
+            content: get(values, "text").to_owned(),
+            font: font(values),
+            size: number(values, "size", "Font size", (4., 2000.))?,
+            color: color(values)?,
+        }
+    };
+    let position = get(values, "position");
+    let placement = if position == "tile" {
+        Placement::Tile {
+            spacing: number(values, "spacing", "Tile spacing", (0., 5000.))? as u32,
+        }
+    } else {
+        Placement::Anchor(
+            Anchor::ALL
+                .into_iter()
+                .find(|a| a.key() == position)
+                .unwrap_or(Anchor::Center),
+        )
+    };
+    let angle = if get(values, "preset").is_empty() {
+        "angle"
+    } else {
+        "preset"
+    };
+    Ok(Watermark {
+        mark,
+        placement,
+        opacity: number(values, "opacity", "Opacity", (5., 100.))? / 100.,
+        rotation_deg: number(values, angle, "Angle", (-360., 360.))?,
+        margin: number(values, "margin", "Margin", (0., 5000.))?,
+        layer: if get(values, "layer") == "under" {
+            Layer::Under
+        } else {
+            Layer::Over
+        },
+        pages: get(values, "pages").to_owned(),
+    })
+}
+
+pub(super) fn rewrite(kind: Kind, values: &Values, _context: &Context) -> Result<Rewrite, String> {
+    match kind {
+        Kind::Watermark => watermark(values).map(Rewrite::Watermark),
+    }
+}

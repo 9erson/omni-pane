@@ -1832,6 +1832,19 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
+    // --- PDF: Watermark (#583), one stamp per page ---
+    routes.push(ConversionRoute {
+        id: "pdf.watermark",
+        sources: &[FormatId::Pdf],
+        operation: OperationKind::Watermark,
+        target: FormatId::Pdf,
+        engine: EngineTier::BuiltIn,
+        required_encoders: &[],
+        schema: watermark_schema(),
+        summary: "Text or logo stamped on every page of a new copy",
+        provider: RouteProvider::PdfStamp,
+    });
+
     vector_routes(&mut routes);
 
     // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---

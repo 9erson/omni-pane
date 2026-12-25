@@ -535,6 +535,7 @@ pub(crate) enum PdfCommand {
     /// points → inches → centimeters → points.
     CycleMetricsUnit,
     EditPermissions,
+    AddWatermark,
     ExportPdf,
     ExportRotated,
     MergePdf,

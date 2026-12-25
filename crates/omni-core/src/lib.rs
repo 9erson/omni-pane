@@ -104,6 +104,7 @@ pub mod pdf_redact;
 pub mod pdf_repair;
 pub mod pdf_selection;
 pub mod pdf_signature;
+pub mod pdf_stamp;
 pub mod pipeline;
 pub mod presentation;
 pub mod presets;

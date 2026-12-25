@@ -969,6 +969,8 @@ pub struct FidelityNote {
 /// Execution backend binding for a registered route.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RouteProvider {
+    /// A PDF rewrite in process (#577).
+    PdfStamp,
     Image {
         target: FormatId,
     },
@@ -1225,7 +1227,10 @@ pub fn supports_watermark(source: &SourceInfo) -> bool {
     // Video has its own command (#648).
     source.format.category() != FormatCategory::Video
         && registry_routes().iter().any(|route| {
-            route.operation == OperationKind::Watermark && route.supports_source(source)
+            route.operation == OperationKind::Watermark
+            // PDF tabs have their own `Add Watermark…` (#583).
+            && route.provider != RouteProvider::PdfStamp
+            && route.supports_source(source)
         })
 }
 

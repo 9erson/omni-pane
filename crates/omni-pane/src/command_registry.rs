@@ -1516,6 +1516,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Add Watermark…",
+        pdf(PdfCommand::AddWatermark),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Edit Permissions…",
         pdf(PdfCommand::EditPermissions),
         CommandScope::Viewer(ViewerKind::Pdf),

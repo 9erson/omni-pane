@@ -343,6 +343,10 @@ pub enum PdfEditOp {
     },
     /// Delete the flat-form overlay at `index` within `page` (#446).
     DeleteFormOverlay { page: usize, index: usize },
+    /// A byte-level rewrite (#577) drawing on the pages at `indices`, which
+    /// may be empty when no page content changes. Drawn markup on those
+    /// pages becomes part of the content.
+    Stamp { indices: Vec<usize> },
 }
 
 impl PdfEditOp {
@@ -506,6 +510,26 @@ impl PdfEditSession {
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
         let snapshot = self.state.clone();
         let outcome = match op {
+            PdfEditOp::Stamp { indices } => {
+                if self.state.pages.iter().any(|p| !p.redactions.is_empty()) {
+                    return Err("Apply or remove the redactions first".to_owned());
+                }
+                for &index in indices {
+                    let page = self
+                        .state
+                        .pages
+                        .get_mut(index)
+                        .ok_or_else(|| format!("Page {} is out of range", index + 1))?;
+                    page.shapes.clear();
+                    page.signatures.clear();
+                    page.form_overlays.clear();
+                }
+                self.state.markup_epoch += 1;
+                PdfEditOutcome {
+                    changed: true,
+                    affected_at: None,
+                }
+            }
             PdfEditOp::CropPages { indices, bounds } => {
                 let indices = normalized(indices, self.state.pages.len())?;
                 // Cropping re-frames the space marks are measured in.
@@ -2681,4 +2705,23 @@ fn edit_op_map_page_index_tracks_delete_move_and_insert() {
     };
     assert_eq!(imported.map_page_index(0, 5), Some(0));
     assert_eq!(imported.map_page_index(1, 5), Some(3));
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+
+    #[test]
+    fn a_stamp_is_one_undoable_dirtying_edit_and_refuses_pending_redactions() {
+        let mut session = PdfEditSession::original(2);
+        session
+            .apply(&PdfEditOp::Stamp { indices: vec![] })
+            .unwrap();
+        assert!(session.is_dirty() && session.undo() && !session.is_dirty());
+        assert!(
+            session
+                .apply(&PdfEditOp::Stamp { indices: vec![2] })
+                .is_err()
+        );
+    }
 }

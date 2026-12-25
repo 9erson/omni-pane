@@ -62,6 +62,8 @@ ttf-parser = "0.25"
 wuff = "0.2"
 brotli = "9"
 rustybuzz = "0.20"
+# Font subsets for PDF stamps (#577); already linked by `svg2pdf`. MIT/Apache-2.0.
+subsetter = "0.2"
 oxipng = { version = "10.2.1", default-features = false, features = ["parallel"] }
 webp = { version = "0.3.1", default-features = false }
 color_quant = "1.1"

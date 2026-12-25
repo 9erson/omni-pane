@@ -698,6 +698,7 @@ pub(crate) fn produce(
 ) -> Result<(), String> {
     match provider {
         RouteProvider::Image { target } => exec::execute_image(source, staged, target, values),
+        RouteProvider::PdfStamp => exec::execute_pdf_stamp(source, staged, values),
         RouteProvider::TextExport { export } => {
             let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
             let ext = source.extension().unwrap_or_default().to_string_lossy();

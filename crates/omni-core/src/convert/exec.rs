@@ -467,3 +467,17 @@ pub fn execute_audio(
         export_with_options(source, &stage, &options, cancelled).map_err(|e| format!("{e:#}"))?;
     Ok((stage, staged))
 }
+
+/// `Watermark…` over a PDF (#583): the image form's values, in points.
+pub fn execute_pdf_stamp(
+    source: &std::path::Path,
+    staged: &std::path::Path,
+    values: &super::OptionValues,
+) -> Result<(), String> {
+    let spec = crate::watermark::spec_from_values(values).ok_or("Missing watermark settings")?;
+    let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
+    let rewrite =
+        crate::pdf_stamp::Rewrite::Watermark(crate::pdf_stamp::Watermark::from_raster(&spec));
+    let output = crate::pdf_stamp::apply(&bytes, &rewrite)?;
+    std::fs::write(staged, output).map_err(|e| e.to_string())
+}

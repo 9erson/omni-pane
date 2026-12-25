@@ -822,6 +822,7 @@ pub(crate) fn inspector_transforms(
                 spec.command,
                 Command::Viewer(crate::viewer_commands::ViewerCommand::Pdf(
                     crate::viewer_commands::PdfCommand::EditPermissions
+                        | crate::viewer_commands::PdfCommand::AddWatermark
                         | crate::viewer_commands::PdfCommand::EditMetadata
                         | crate::viewer_commands::PdfCommand::StripMetadata
                         | crate::viewer_commands::PdfCommand::CompressPdf
@@ -1114,6 +1115,7 @@ mod tests {
                 "Create Contact Sheet…",
                 "Merge PDF Copies…",
                 "Review PDF OCR…",
+                "Add Watermark…",
                 "Edit Permissions…",
                 "Edit PDF Metadata…",
                 "Strip PDF Metadata Copy",
