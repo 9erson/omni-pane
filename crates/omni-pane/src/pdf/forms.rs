@@ -263,6 +263,22 @@ impl PdfView {
         None
     }
 
+    /// Drop the document's fields and whatever was open over them. An
+    /// extraction still on its way is out of date.
+    pub(super) fn reset_forms(&mut self) {
+        self.form_extraction += 1;
+        self.form_fields.clear();
+        self.form_focus = Default::default();
+        self.form_editing = None;
+        self.form_overlay_editing = None;
+        self.form_choice = None;
+        self.form_draft = false;
+        self.form_last_overlay = None;
+        self.autofill_consent = false;
+        self.autofill_consent_asked = false;
+        self.autofill_suggestions.clear();
+    }
+
     /// Whether an inline editor (widget or flat-form overlay) is open.
     pub(super) fn form_editor_open(&self) -> bool {
         self.form_editing.is_some() || self.form_overlay_editing.is_some()

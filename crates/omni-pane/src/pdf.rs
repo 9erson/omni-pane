@@ -51,6 +51,9 @@ pub(crate) use thumbs::register_thumbnail_pages;
 mod copy_guard;
 mod redact;
 mod repair;
+mod reset;
+#[cfg(test)]
+mod reset_tests;
 #[cfg(test)]
 mod save_tests;
 mod search_redact;
@@ -2582,8 +2585,8 @@ pub struct PdfView {
     /// worker for the Highlights & Notes sidebar; refreshed after open,
     /// after each mutation and on save.
     markup: Vec<omni_core::pdf_markup::AnnotationInfo>,
-    /// True while an `ExtractAnnotations` walk is in flight.
-    markup_in_flight: bool,
+    /// The raster generation an annotation walk is in flight for.
+    markup_request: Option<u64>,
     /// The Highlights & Notes sidebar's filter chip (#442).
     markup_filter: omni_core::pdf_markup::MarkupFilter,
     /// The color newly created markup uses (#442); cycled from the sidebar.
@@ -2909,7 +2912,7 @@ impl PdfView {
             reloaded_status: None,
             edit_status: None,
             markup: Vec::new(),
-            markup_in_flight: false,
+            markup_request: None,
             markup_filter: omni_core::pdf_markup::MarkupFilter::default(),
             markup_color: omni_core::pdf_markup::DEFAULT_COLOR,
             note_editing: None,
@@ -4539,18 +4542,22 @@ impl PdfView {
     /// worker walk. Superseded by the next refresh after every mutation,
     /// so a stale answer never lands.
     fn refresh_markup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.markup_in_flight || self.session.is_busy() {
+        let request = Some(self.raster_generation);
+        if self.markup_request == request || self.session.is_busy() {
             return;
         }
         let Some(doc) = self.session.doc() else {
             return;
         };
         let reply = doc.annotations(self.raster_current());
-        self.markup_in_flight = true;
+        self.markup_request = request;
         cx.spawn_in(window, async move |weak, cx| {
             let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.markup_in_flight = false;
+                if this.markup_request != request {
+                    return;
+                }
+                this.markup_request = None;
                 if let Some(list) = result {
                     this.markup = list;
                     // A just-placed note now has its extraction identity:
@@ -5729,73 +5736,12 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A dialog whose write is running has to stay to show the result.
-        if !self.is_saving() {
-            self.permission_dialog = None;
-            self.sign_panel = None;
-        }
-        self.reloaded_status = None;
-        self.kept_reason = None;
-        self.stamp_panel = None;
-        self.organize = None;
-        self.search_panel = None;
-        self.redaction_queue = Default::default();
-        self.bookmark_editing = None;
         // Replace the masked editor as well as its value to discard undo history.
         if password.is_some() || self.error.as_deref() == Some(ENCRYPTED_REASON) {
             self.password_input = Self::new_password_input(window, cx);
         }
-        self.exporting = None;
-        self.ocr.review = None;
-        self.export_format = None;
-        self.next_batch = None;
-        self.crop = None;
-        self.info = DocumentInfo::default();
-        self.page_info.clear();
-        self.title = None;
-        self.author = None;
-        self.export_message = None;
-        for image in self.thumbnails.clear() {
-            cx.drop_image(image, Some(window));
-        }
-        loupe::invalidate(self, Some(window), cx);
-        self.shell.watch.bump();
+        self.reset_document(window, cx);
         let generation = self.shell.watch.generation();
-        self.probed = false;
-        self.error = None;
-        self.zoom_debounce = None;
-        self.settled_scale_key = None;
-        self.settled_display_scale = None;
-        self.bump_raster_generation();
-        self.session.reset();
-
-        // Clear search highlights on reload per design; if search bar was open, close & reset cleanly.
-        self.searching = false;
-        self.search_generation += 1;
-        self.active_search_gen
-            .store(self.search_generation, Ordering::Relaxed);
-        self.search_matches.clear();
-        self.matches_by_page.clear();
-        self.active_match = None;
-
-        // Clear the drag text selection on reload per design (#349).
-        self.clear_selection();
-
-        if self.search_open {
-            self.search_open = false;
-            self.search_input
-                .update(cx, |input, cx| input.set_text("", window, cx));
-            window.focus(&self.shell.focus, cx);
-        }
-
-        for img in self.page_cache.clear() {
-            cx.drop_image(img, Some(window));
-        }
-        self.text_cache.clear();
-        self.text_in_flight.clear();
-        // Link annotations come from the old document's page dictionaries;
-        // the reload re-extracts them for visible pages (#436).
-        self.link_cache.clear();
 
         let path = self.path.clone();
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
@@ -5831,12 +5777,12 @@ impl PdfView {
                     .as_ref()
                     .map(|opened| opened.info.stamp)
                     .unwrap_or(outcome.stamp);
-                this.shell.watch.observe(observed);
-                this.file_size = outcome.file_size;
-                this.probed = true;
-                this.load_inspector_metadata(cx);
                 match outcome.result {
                     Ok(opened) => {
+                        this.shell.watch.observe(observed);
+                        this.file_size = outcome.file_size;
+                        this.probed = true;
+                        this.load_inspector_metadata(cx);
                         let last_page = (opened.page_sizes.len().saturating_sub(1)) as u32;
                         let clamped_page = this.current_page.min(last_page);
                         let need_scroll = this.pending_scroll_page.take().is_some()
@@ -5850,11 +5796,6 @@ impl PdfView {
                             omni_core::pdf_reading::PageLabels::from_labels(opened.page_labels);
                         this.title = opened.title;
                         this.author = opened.author;
-                        this.error = None;
-                        // A fresh document is a fresh session (#438): the
-                        // disk state is the baseline, no history, nothing
-                        // selected. Covers open, external-change reload and
-                        // Revert to Saved alike.
                         this.session.open(handle, this.page_sizes.len());
                         for (page, markup) in opened.markup {
                             let placements = markup
@@ -5870,34 +5811,7 @@ impl PdfView {
                             this.session
                                 .seed_markup(page as usize, markup.shapes, placements);
                         }
-                        this.rail_selection.clear();
-                        this.rail_drag = None;
-                        this.rail_did_drag = false;
                         this.edit_status = this.reloaded_status.take();
-                        // A fresh document means a fresh annotation list (#442).
-                        this.markup.clear();
-                        this.note_editing = None;
-                        this.pending_note_page = None;
-                        // And a fresh shape model (#443): the old page
-                        // identities are gone with the document.
-                        this.draw_tool = None;
-                        this.draw_draft = None;
-                        this.selected_shape = None;
-                        this.shape_drag = None;
-                        this.poly_points.clear();
-                        this.shape_text_editing = None;
-                        this.shape_text_draft = false;
-                        // Fresh form layer (#446): the old widgets are gone.
-                        this.form_fields.clear();
-                        this.form_editing = None;
-                        this.form_overlay_editing = None;
-                        this.form_choice = None;
-                        this.form_draft = false;
-                        this.form_last_overlay = None;
-                        this.form_focus.clear();
-                        this.autofill_consent = false;
-                        this.autofill_consent_asked = false;
-                        this.autofill_suggestions.clear();
                         this.refresh_markup(window, cx);
                         this.refresh_form_fields(window, cx);
                         if need_scroll {
@@ -5905,21 +5819,15 @@ impl PdfView {
                         }
                     }
                     Err(reason) => {
-                        this.page_sizes.clear();
-                        this.title = None;
-                        this.author = None;
+                        // Anything started while it was opening goes too.
+                        let status = this.reloaded_status.take();
+                        this.reset_document(window, cx);
+                        this.probed = true;
+                        this.shell.watch.observe(observed);
+                        this.file_size = outcome.file_size;
                         this.error = Some(reason);
-                        this.rail_selection.clear();
-                        this.rail_drag = None;
-                        this.rail_did_drag = false;
-                        this.edit_status = this.reloaded_status.take();
-                        this.markup.clear();
-                        this.draw_tool = None;
-                        this.draw_draft = None;
-                        this.selected_shape = None;
-                        this.shape_drag = None;
-                        this.note_editing = None;
-                        this.pending_note_page = None;
+                        this.edit_status = status;
+                        this.load_inspector_metadata(cx);
                     }
                 }
                 cx.notify();
