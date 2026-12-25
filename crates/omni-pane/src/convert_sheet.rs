@@ -25,6 +25,7 @@ use omni_core::convert::{
     OptionValues, OutputPolicy, RouteProvider, SourceInfo, TargetOption, ValidationError,
 };
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
+use omni_core::route_executor::{self, FileJob, Route};
 use omni_core::tools::ToolCapabilities;
 
 pub(crate) mod chain;
@@ -1824,90 +1825,36 @@ impl Workspace {
         });
 
         let job = match opt.provider {
-            RouteProvider::Image { target } => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::CpuBounded,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                    let name = wanted
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| format!("output.{}", target.extension()));
-                    let staged = stage.file(&name);
-                    let source = draft_source(&draft, &stage, source)?;
-                    let source = source.as_path();
-                    convert::exec::execute_image(source, &staged, target, &values)?;
-                    let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    if operation == OperationKind::Optimize {
-                        ctx.completion_message(crate::jobs::size_delta_message(source, &output));
-                    }
-                    Ok(())
-                },
-            ),
-            RouteProvider::PdfStamp => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::CpuBounded,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                    let staged = stage.file(&crate::name(&wanted));
-                    let source = draft_source(&draft, &stage, source)?;
-                    convert::exec::execute_pdf_stamp(&source, &staged, &values)?;
-                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    Ok(())
-                },
-            ),
-            RouteProvider::TextExport { export } => {
-                let Some((ext, text)) = editor_snapshot else {
-                    self.report_toast("Missing text snapshot", cx);
-                    return;
+            RouteProvider::Image { .. }
+            | RouteProvider::PdfStamp
+            | RouteProvider::TextExport { .. }
+            | RouteProvider::Table { .. } => {
+                let draft = if matches!(opt.provider, RouteProvider::TextExport { .. }) {
+                    let Some(snapshot) = editor_snapshot else {
+                        self.report_toast("Missing text snapshot", cx);
+                        return;
+                    };
+                    Some(snapshot)
+                } else {
+                    draft
                 };
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::CpuBounded,
-                    title,
-                    vec![base_path],
-                    move |ctx, _source| {
-                        let bytes = convert::exec::execute_text(export, &ext, &text, &values)?;
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let name = wanted
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| format!("output.{}", opt.target.extension()));
-                        let staged = stage.file(&name);
-                        std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
-                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                        Ok(())
+                route_executor::job(
+                    crate::engines::current_registry(cx),
+                    FileJob {
+                        title,
+                        route: Route {
+                            provider: opt.provider,
+                            target: opt.target,
+                            operation,
+                        },
+                        source: base_path,
+                        format: Some(sheet_format),
+                        draft,
+                        wanted,
+                        values,
                     },
                 )
             }
-            RouteProvider::Table { target } => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::CpuBounded,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                    let input = draft_source(&draft, &stage, source)?;
-                    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
-                    let name = source.file_stem().unwrap_or_default().to_string_lossy();
-                    let out = omni_core::sheet_convert::convert(
-                        &bytes,
-                        sheet_format,
-                        target,
-                        &name,
-                        &values,
-                    )
-                    .map_err(|e| format!("{e:#}"))?;
-                    let staged = stage.file(&crate::name(&wanted));
-                    std::fs::write(&staged, out).map_err(|e| e.to_string())?;
-                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    Ok(())
-                },
-            ),
             RouteProvider::Book { target } => {
                 let engines = crate::engines::current_registry(cx);
                 let class = if matches!(opt.engine, convert::EngineTier::OptionalCli(_)) {
