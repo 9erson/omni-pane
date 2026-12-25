@@ -200,3 +200,18 @@ fn an_open_password_typed_decomposed_still_opens(cx: &mut TestAppContext) {
     });
     h.settle(|view| view.doc.is_some() && view.error.is_none());
 }
+
+#[test]
+fn pipeline_flatten_refuses_owner_restricted_pdfs() {
+    if ensure_engine().is_err() {
+        return;
+    }
+    let restricted =
+        omni_core::pdf_permissions::PermissionPlan::new(String::new(), "owner".into(), [false; 5])
+            .unwrap()
+            .apply(&annotated(), None)
+            .unwrap();
+    let flatten = crate::pdf::pipeline_flattener();
+    let result = flatten(&restricted, omni_core::pdf_flatten::FlattenMode::Display);
+    assert!(result.is_err_and(|e| e.contains("Protected PDF")));
+}

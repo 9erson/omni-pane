@@ -1,17 +1,17 @@
 //! The merge fan-in: one PDF from images and PDFs, in order.
 
+use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::Path;
 
-use lopdf::{Document, Object, ObjectId, Stream, dictionary};
+use lopdf::{Document, ObjectId, Stream, dictionary};
 
 use crate::convert::FormatId;
 use crate::media_transforms::{
     SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, exif_orientation,
     source_format_for, strip_jpeg_metadata_lossless,
 };
-
-/// Page attributes a page may inherit from its parents.
-const INHERITED: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+use crate::pdf_assembly::{Assembly, Source};
 
 fn is_pdf(path: &Path) -> bool {
     FormatId::from_path(path) == Some(FormatId::Pdf)
@@ -47,92 +47,58 @@ fn load(path: &Path) -> Result<Document, String> {
     Ok(doc)
 }
 
+/// What the sources have that the merged document will not.
+pub(super) type Losses = BTreeSet<&'static str>;
+
 pub(super) fn merge(
     inputs: &[&Path],
     staged: &Path,
     check: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    let mut merged = build(inputs, check)?;
+) -> Result<Losses, String> {
+    let (bytes, losses) = merged(inputs, check)?;
     let mut file = std::fs::File::create_new(staged).map_err(|e| e.to_string())?;
-    merged.save_to(&mut file).map_err(|e| e.to_string())
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    Ok(losses)
 }
 
-fn build(inputs: &[&Path], check: &dyn Fn() -> Result<(), String>) -> Result<Document, String> {
-    let mut merged = Document::with_version("1.7");
-    let pages_id = merged.new_object_id();
-    let mut kids: Vec<Object> = Vec::new();
-    for input in inputs {
-        check()?;
-        if is_pdf(input) {
-            append_pdf(&mut merged, load(input)?, pages_id, &mut kids)?;
-        } else {
-            kids.push(image_page(&mut merged, input, pages_id)?.into());
-        }
-    }
-    let count = i64::try_from(kids.len()).map_err(|e| e.to_string())?;
-    merged.objects.insert(
-        pages_id,
-        dictionary! { "Type" => "Pages", "Count" => count, "Kids" => kids }.into(),
-    );
-    let catalog = merged.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
-    merged.trailer.set("Root", catalog);
-    merged.prune_objects();
-    merged.compress();
-    Ok(merged)
-}
-
-/// The merged document in memory, for steps that follow the merge.
+/// The merged document in memory, for steps that follow the merge. Built by
+/// the Merge command's page copier, so outlines and layer visibility survive.
 pub(super) fn merged(
     inputs: &[&Path],
     check: &dyn Fn() -> Result<(), String>,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    build(inputs, check)?
-        .save_to(&mut out)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+) -> Result<(Vec<u8>, Losses), String> {
+    let mut assembly = Assembly::default();
+    let mut losses = Losses::new();
+    for input in inputs {
+        check()?;
+        let bytes = if is_pdf(input) {
+            load(input)?;
+            std::fs::read(input).map_err(|e| format!("Cannot read the PDF: {e}"))?
+        } else {
+            image_document(input)?
+        };
+        let source = Source::load(&bytes)?;
+        losses.extend(source.losses());
+        let pages: Vec<usize> = (0..source.page_count()).collect();
+        assembly.append(&source, &pages, None)?;
+    }
+    Ok((assembly.finish()?, losses))
 }
 
-fn append_pdf(
-    merged: &mut Document,
-    mut doc: Document,
-    pages_id: ObjectId,
-    kids: &mut Vec<Object>,
-) -> Result<(), String> {
-    doc.renumber_objects_with(merged.max_id + 1);
-    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
-    for &page in &pages {
-        let mut inherited = Vec::new();
-        for key in INHERITED {
-            let mut node = page;
-            // Bounded against a cyclic page tree.
-            for _ in 0..64 {
-                let Ok(dict) = doc.get_dictionary(node) else {
-                    break;
-                };
-                if let Ok(value) = dict.get(key) {
-                    inherited.push((key, value.clone()));
-                    break;
-                }
-                match dict.get(b"Parent").and_then(Object::as_reference) {
-                    Ok(parent) => node = parent,
-                    Err(_) => break,
-                }
-            }
-        }
-        let dict = doc
-            .get_object_mut(page)
-            .and_then(Object::as_dict_mut)
-            .map_err(|e| format!("Cannot read a PDF page: {e}"))?;
-        for (key, value) in inherited {
-            dict.set(key, value);
-        }
-        dict.set("Parent", pages_id);
-        kids.push(page.into());
-    }
-    merged.max_id = doc.max_id;
-    merged.objects.extend(doc.objects);
-    Ok(())
+/// A one-page PDF holding the image.
+fn image_document(path: &Path) -> Result<Vec<u8>, String> {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let page = image_page(&mut doc, path, pages_id)?;
+    doc.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()] }.into(),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
 }
 
 /// One page the size of the image. An upright JPEG is embedded as is, minus

@@ -14,7 +14,13 @@ pub(crate) fn pipeline_flattener() -> omni_core::pipeline::PdfFlattener {
                 let flat = pdfium
                     .load_pdf_from_byte_vec(bytes, None)
                     .map_err(format_pdfium_open_error)
-                    .and_then(|doc| flatten::in_worker(pdfium, &doc, mode));
+                    .and_then(|doc| {
+                        // Flattening re-saves decrypted, dropping restrictions.
+                        if !export::unprotected(&doc) {
+                            return Err("Protected PDF · it can't be flattened".into());
+                        }
+                        flatten::in_worker(pdfium, &doc, mode)
+                    });
                 let _ = reply.send(flat);
             })))
             .map_err(|_| "PDF worker unavailable".to_owned())?;

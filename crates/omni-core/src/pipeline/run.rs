@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use super::transforms::{self, PdfAction, StepContext};
 use super::{Action, Corner, FanIn, PdfFlattener, PipelinePlan, PlannedItem, PlannedStep, pdf};
@@ -45,6 +45,7 @@ impl PipelinePlan {
             password,
             flatten,
             bates: OnceLock::new(),
+            losses: Mutex::default(),
         };
         let heavy = self
             .items
@@ -142,15 +143,20 @@ impl PipelinePlan {
         let wanted = self.item_output(source, format);
         let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
         let data = self.run_steps(ctx, run, &stage, item, steps)?;
-        self.finish(ctx, &stage, source, data, steps, &wanted)?;
+        self.finish(ctx, run, &stage, source, data, steps, &wanted)?;
+        if let Some(note) = run.loss_note() {
+            ctx.completion_message(note);
+        }
         Ok(())
     }
 
     /// Publish what a chain produced, returning the single output if there is
     /// one.
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         ctx: &JobContext,
+        run: &Run,
         stage: &JobStage,
         source: &Path,
         data: Data,
@@ -165,7 +171,8 @@ impl PipelinePlan {
         let staged = stage.file(&wanted.file_name().unwrap_or_default().to_string_lossy());
         if let Some(Action::Pdf(PdfAction::Split(mode))) = last {
             let stem = wanted.file_stem().unwrap_or_default().to_string_lossy();
-            let parts = transforms::split(&bytes, mode, &stem, &|| ctx.check())?;
+            let (parts, losses) = transforms::split(&bytes, mode, &stem, &|| ctx.check())?;
+            run.lose(losses);
             // Every part is staged first, so a failure publishes none.
             let mut files = Vec::with_capacity(parts.len());
             for (name, part) in parts {
@@ -360,15 +367,12 @@ impl PipelinePlan {
             FanIn::MergePdf => {
                 let inputs: Vec<&Path> = collected.iter().map(|c| c.1.as_path()).collect();
                 if self.after.is_empty() {
-                    pdf::merge(&inputs, &staged, &|| ctx.check())?;
+                    run.lose(pdf::merge(&inputs, &staged, &|| ctx.check())?);
                     Data::File(staged)
                 } else {
-                    Data::Bytes(self.run_after(
-                        ctx,
-                        run,
-                        pdf::merged(&inputs, &|| ctx.check())?,
-                        &wanted,
-                    )?)
+                    let (bytes, losses) = pdf::merged(&inputs, &|| ctx.check())?;
+                    run.lose(losses);
+                    Data::Bytes(self.run_after(ctx, run, bytes, &wanted)?)
                 }
             }
             FanIn::Zip { encrypt } => {
@@ -382,14 +386,21 @@ impl PipelinePlan {
             }
         };
         let used = collected.len();
-        let Some(output) = self.finish(ctx, &stage, first, data, &self.after, &wanted)? else {
+        let Some(output) = self.finish(ctx, run, &stage, first, data, &self.after, &wanted)? else {
+            if let Some(note) = run.loss_note() {
+                ctx.completion_message(note);
+            }
             return Ok(());
         };
-        ctx.completion_message(format!(
+        let mut message = format!(
             "Created {} from {used} of {} files",
             output.file_name().unwrap_or_default().to_string_lossy(),
             self.items.len()
-        ));
+        );
+        if let Some(note) = run.loss_note() {
+            message = format!("{message} · {note}");
+        }
+        ctx.completion_message(message);
         Ok(())
     }
 
@@ -427,9 +438,24 @@ struct Run {
     password: Option<Secret>,
     flatten: Option<PdfFlattener>,
     bates: OnceLock<Vec<(PathBuf, u32)>>,
+    /// Gathered across a batch, so the last message names them all.
+    losses: Mutex<pdf::Losses>,
 }
 
 impl Run {
+    fn lose(&self, losses: pdf::Losses) {
+        self.losses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(losses);
+    }
+
+    fn loss_note(&self) -> Option<String> {
+        let losses = self.losses.lock().unwrap_or_else(|e| e.into_inner());
+        let names: Vec<_> = losses.iter().copied().collect();
+        (!names.is_empty()).then(|| format!("not carried over: {}", names.join(", ")))
+    }
+
     fn apply(
         &self,
         ctx: &JobContext,

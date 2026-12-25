@@ -304,3 +304,67 @@ fn cancelling_publishes_nothing() {
     }
     assert_eq!(listing(dir.path()), ["a.pdf", "b.pdf"]);
 }
+
+/// `pdf` with a layer hidden by default, a form and page labels.
+fn layered(path: &Path) -> PathBuf {
+    pdf(path, 1);
+    let mut doc = Document::load(path).unwrap();
+    let layer = doc.add_object(dictionary! {
+        "Type" => "OCG", "Name" => Object::string_literal("secret"),
+    });
+    let layers = dictionary! {
+        "OCGs" => vec![layer.into()],
+        "D" => dictionary! { "OFF" => vec![Object::from(layer)] },
+    };
+    let catalog = doc.catalog_mut().unwrap();
+    catalog.set("OCProperties", layers);
+    catalog.set("AcroForm", dictionary! { "Fields" => Vec::<Object>::new() });
+    catalog.set("PageLabels", dictionary! {});
+    doc.save(path).unwrap();
+    path.to_path_buf()
+}
+
+fn finished(job: Job) -> String {
+    let mut queue = JobQueue::default();
+    let id = queue.enqueue(job, 0);
+    for run in queue.start_ready(0) {
+        let report = run.run();
+        queue.finish(id, report, 0);
+    }
+    queue.get(id).unwrap().message().unwrap_or_default().into()
+}
+
+#[test]
+fn merge_keeps_hidden_layers_hidden_and_names_what_it_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = layered(&dir.path().join("a.pdf"));
+    let b = pdf(&dir.path().join("b.pdf"), 1);
+    let planned = plan(vec![PipelineStep::MergePdf], &[a, b]).unwrap();
+    let message = finished(job(planned, None, None));
+    let merged = Document::load(dir.path().join("Deliver.pdf")).unwrap();
+    let layers = merged.catalog().unwrap().get(b"OCProperties").unwrap();
+    let config = layers
+        .as_dict()
+        .unwrap()
+        .get(b"D")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert_eq!(config.get(b"OFF").unwrap().as_array().unwrap().len(), 1);
+    assert!(
+        message.contains("not carried over: form fields, page labels"),
+        "{message}"
+    );
+}
+
+#[test]
+fn split_reports_what_its_parts_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = layered(&dir.path().join("a.pdf"));
+    let planned = plan(vec![split(1)], std::slice::from_ref(&a)).unwrap();
+    let message = finished(job(planned, None, None));
+    assert!(
+        message.contains("not carried over: form fields, page labels"),
+        "{message}"
+    );
+}

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{Corner, NumberAt};
+use super::{Corner, NumberAt, pdf};
 use crate::convert::Secret;
 use crate::pdf_assembly::{Assembly, Source};
 use crate::pdf_compress::{self, Settings};
@@ -149,10 +149,10 @@ pub(super) fn split(
     mode: &SplitMode,
     stem: &str,
     check: &dyn Fn() -> Result<(), String>,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
+) -> Result<(Vec<(String, Vec<u8>)>, pdf::Losses), String> {
     let source = Source::load(bytes)?;
     let (parts, _) = pdf_split::plan_parts(&source, mode, stem, check)?;
-    parts
+    let parts = parts
         .into_iter()
         .map(|part| {
             check()?;
@@ -160,7 +160,8 @@ pub(super) fn split(
             assembly.append(&source, &part.pages, None)?;
             Ok((part.name, assembly.finish()?))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok((parts, source.losses().into_iter().collect()))
 }
 
 pub(super) fn page_count(bytes: &[u8]) -> Option<u32> {
