@@ -426,13 +426,7 @@ impl PdfView {
         self.pending_note_page = None;
         self.shape_text_editing = None;
         self.shape_text_draft = false;
-        self.form_fields.clear();
-        self.form_editing = None;
-        self.form_overlay_editing = None;
-        self.form_choice = None;
-        self.form_draft = false;
-        self.form_last_overlay = None;
-        self.form_focus.clear();
+        self.forms.clear_fields();
         // The saved file has no bookmarks or document properties left.
         self.info.bookmarks.clear();
         self.info.fields.retain(|(label, _)| {

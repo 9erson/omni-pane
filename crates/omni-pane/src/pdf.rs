@@ -16,6 +16,7 @@ mod export;
 #[cfg(test)]
 mod fake_worker;
 mod flatten;
+mod form_state;
 #[cfg(test)]
 pub(crate) mod form_window_tests;
 mod forms;
@@ -2653,42 +2654,10 @@ pub struct PdfView {
     selected_signature: Option<(u32, usize)>,
     /// A live move or resize drag over the selected signature (#444).
     signature_drag: Option<signatures::SignatureDrag>,
-    /// Every AcroForm widget in the document (#446), extracted by the
-    /// worker for the form layer; refreshed after open, after each
-    /// mutation and on undo/redo.
-    form_fields: Vec<omni_core::pdf_forms::FormField>,
-    /// Counts extraction requests and local writes, so only an answer
-    /// newer than both lands.
-    form_extraction: u64,
-    /// The open editor holds text the document does not.
-    form_draft: bool,
-    /// The overlay last edited, which the palette's delete still reaches
-    /// after opening blurred its editor.
-    form_last_overlay: Option<(u32, usize)>,
+    /// What form filling remembers (#446).
+    forms: form_state::FormState,
     /// Lets a save commit the open editor without a window in hand.
     window_handle: gpui::AnyWindowHandle,
-    /// The form-layer focus state (#446): the tab order plus the focused
-    /// field, driven by Tab / Shift-Tab and canvas presses.
-    form_focus: omni_core::pdf_forms::FormFieldFocus,
-    /// The AcroForm field whose inline text editor is open (index into
-    /// `form_fields`).
-    form_editing: Option<usize>,
-    /// The flat-form overlay whose inline text editor is open:
-    /// `(page, index in that page's overlay list)`.
-    form_overlay_editing: Option<(u32, usize)>,
-    /// The choice field whose option menu is open (index into
-    /// `form_fields`).
-    form_choice: Option<usize>,
-    /// The form layer's shared inline text editor, hosted inside the
-    /// page card while `form_editing` or `form_overlay_editing` is set.
-    form_input: Entity<InputState>,
-    /// The per-session AutoFill consent (#446): granted, declined, or not
-    /// yet asked. The Settings toggle gates whether it is ever asked.
-    autofill_consent: bool,
-    autofill_consent_asked: bool,
-    /// The mapped contact suggestions; in-memory only, never persisted
-    /// and never logged.
-    autofill_suggestions: Vec<omni_core::pdf_forms::AutofillSuggestion>,
     /// The owning tab's id, for the automatic preview-tab promotion on the
     /// first edit (#438).
     tab_id: Id,
@@ -2944,19 +2913,8 @@ impl PdfView {
             signature_capture_drawing: false,
             selected_signature: None,
             signature_drag: None,
-            form_fields: Vec::new(),
-            form_extraction: 0,
-            form_draft: false,
-            form_last_overlay: None,
+            forms: form_state::FormState::new(form_input),
             window_handle: window.window_handle(),
-            form_focus: omni_core::pdf_forms::FormFieldFocus::default(),
-            form_editing: None,
-            form_overlay_editing: None,
-            form_choice: None,
-            form_input,
-            autofill_consent: false,
-            autofill_consent_asked: false,
-            autofill_suggestions: Vec::new(),
             tab_id,
         };
         cx.on_release(|this, cx| {
@@ -3607,7 +3565,10 @@ impl PdfView {
     /// The unsaved-edit flag the tab strip, the close prompts and the
     /// window-close sweep all read through [`TabView::is_dirty`].
     pub fn is_dirty(&self) -> bool {
-        self.session.is_dirty() || self.keywords_dirty() || self.form_draft || self.shape_text_draft
+        self.session.is_dirty()
+            || self.keywords_dirty()
+            || self.forms.has_draft()
+            || self.shape_text_draft
     }
 
     /// Whether page history exists to undo (the global ⌘Z mapping gates on
@@ -3855,11 +3816,7 @@ impl PdfView {
         // The form layer re-extracts too (#446); focus and an open editor
         // follow their field, and queued writes go next.
         if structural {
-            self.form_editing = None;
-            self.form_overlay_editing = None;
-            self.form_choice = None;
-            self.form_draft = false;
-            self.form_last_overlay = None;
+            self.forms.close();
         }
         self.refresh_form_fields(window, cx);
         self.edit_status = if self.session.form_writes_pending() {
@@ -8435,7 +8392,7 @@ impl Render for PdfView {
                 "pdf-viewer-surface",
                 // #446: a focused (not being typed in) form field owns the
                 // editing keys.
-                if self.form_focus.cursor.is_some() && !self.form_editor_open() {
+                if self.forms.focused().is_some() && !self.form_editor_open() {
                     crate::command_registry::KEY_CTX_PDF_FORM_SURFACE
                 } else {
                     crate::command_registry::KEY_CTX_PDF
@@ -12206,9 +12163,9 @@ mod tests {
                 assert_eq!(this.shell.watch.generation(), gen_before);
                 assert!(this.keywords_dirty());
 
-                // Revert keywords, then verify form_draft and shape_text_draft block too.
+                // Revert keywords, then verify an open form draft and shape_text_draft block too.
                 this.inspect.keywords.draft.revert();
-                this.form_draft = true;
+                this.forms.set_draft(true);
                 this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
                 assert!(this.permission_dialog.is_none());
                 assert!(
@@ -12216,7 +12173,7 @@ mod tests {
                         .as_deref()
                         .is_some_and(|m| m.contains("form or text"))
                 );
-                this.form_draft = false;
+                this.forms.set_draft(false);
 
                 this.shape_text_draft = true;
                 this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
@@ -12812,82 +12769,66 @@ mod tests {
 
     #[gpui::test]
     fn form_tab_focus_moves_through_tab_order_in_a_window(cx: &mut gpui::TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("omni-pdf-formui-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let pdf_path = dir.join("formui.pdf");
-        fs::write(&pdf_path, tests::form_tests::build_form_test_pdf()).unwrap();
-        let on_command: Arc<dyn Fn(Command, &mut Window, &mut App)> = Arc::new(|_, _, _| {});
-        cx.update(|cx| gpui_component::init(cx));
-        let window = cx.add_window(|window, cx| {
-            PdfView::new(
-                pdf_path.clone(),
-                ZoomState::default(),
-                0,
-                omni_core::Id::default(),
-                Arc::new(|_, _, _| {}),
-                on_command,
-                window,
-                cx,
-            )
-        });
-
         use crate::viewer_commands::PdfCommand;
+        // One text field and one checkbox on the same page.
+        let fields = vec![
+            omni_core::pdf_forms::FormField {
+                key: "Name#0".into(),
+                name: "Name".into(),
+                kind: omni_core::pdf_forms::FormFieldKind::Text,
+                page: 0,
+                rect: (0.1, 0.1, 0.3, 0.02),
+                value: None,
+                is_checked: false,
+                options: Vec::new(),
+                read_only: false,
+            },
+            omni_core::pdf_forms::FormField {
+                key: "Agree#0".into(),
+                name: "Agree".into(),
+                kind: omni_core::pdf_forms::FormFieldKind::CheckBox,
+                page: 0,
+                rect: (0.6, 0.1, 0.02, 0.02),
+                value: None,
+                is_checked: false,
+                options: Vec::new(),
+                read_only: false,
+            },
+        ];
+        let (_, window, _, worker) = edit_test_view(cx, "form-tab");
+        let read = worker.next_form_fields().expect("a form read");
+        read.answer(Some(fields));
+        cx.run_until_parked();
         window
             .update(cx, |this, window, cx| {
-                // A deterministic field list: one text field, one
-                // checkbox on the same page (no worker round trips).
-                this.probed = true;
-                this.form_fields = vec![
-                    omni_core::pdf_forms::FormField {
-                        key: "Name#0".into(),
-                        name: "Name".into(),
-                        kind: omni_core::pdf_forms::FormFieldKind::Text,
-                        page: 0,
-                        rect: (0.1, 0.1, 0.3, 0.02),
-                        value: None,
-                        is_checked: false,
-                        options: Vec::new(),
-                        read_only: false,
-                    },
-                    omni_core::pdf_forms::FormField {
-                        key: "Agree#0".into(),
-                        name: "Agree".into(),
-                        kind: omni_core::pdf_forms::FormFieldKind::CheckBox,
-                        page: 0,
-                        rect: (0.6, 0.1, 0.02, 0.02),
-                        value: None,
-                        is_checked: false,
-                        options: Vec::new(),
-                        read_only: false,
-                    },
-                ];
-                this.form_focus =
-                    omni_core::pdf_forms::FormFieldFocus::beginning(&this.form_fields);
-
                 // First Tab: nothing focused, so the first field takes it
                 // and the text editor opens over it.
                 this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
-                assert_eq!(this.form_focus.cursor, Some(0));
-                assert_eq!(this.form_editing, Some(0));
+                assert_eq!(this.forms.focused(), Some(0));
+                assert_eq!(this.forms.editing_field(), Some(0));
 
                 // Second Tab commits (a no-op write without a worker) and
                 // reaches the checkbox.
                 this.apply_pdf_command(PdfCommand::NextFormField, window, cx);
-                assert_eq!(this.form_focus.cursor, Some(1));
-                assert_eq!(this.form_editing, None, "the checkbox is not a text editor");
+                assert_eq!(this.forms.focused(), Some(1));
+                assert_eq!(
+                    this.forms.editing_field(),
+                    None,
+                    "the checkbox is not a text editor"
+                );
 
                 // Shift-Tab walks back; wrapping off the front end.
                 this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
-                assert_eq!(this.form_focus.cursor, Some(0));
+                assert_eq!(this.forms.focused(), Some(0));
                 this.apply_pdf_command(PdfCommand::PreviousFormField, window, cx);
-                assert_eq!(this.form_focus.cursor, Some(1), "Shift-Tab wraps");
+                assert_eq!(this.forms.focused(), Some(1), "Shift-Tab wraps");
 
                 // Escape cancels any open editor and clears the choice
                 // menu without touching focus.
-                this.form_choice = Some(1);
+                this.forms.open_choice(1);
                 this.apply_pdf_command(PdfCommand::CancelFormField, window, cx);
-                assert_eq!(this.form_choice, None);
-                assert_eq!(this.form_focus.cursor, Some(1));
+                assert_eq!(this.forms.choice(), None);
+                assert_eq!(this.forms.focused(), Some(1));
             })
             .unwrap();
     }

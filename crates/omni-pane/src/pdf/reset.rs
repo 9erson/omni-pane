@@ -85,7 +85,7 @@ impl PdfView {
         self.shape_text_draft = false;
         self.selected_signature = None;
         self.signature_drag = None;
-        self.reset_forms();
+        self.forms.reset();
     }
 
     /// Clear the matches and close the find bar.

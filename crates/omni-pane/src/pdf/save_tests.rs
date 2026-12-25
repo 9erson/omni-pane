@@ -410,13 +410,16 @@ fn the_watcher_reloads_only_when_nothing_would_be_lost(cx: &mut TestAppContext) 
     h.update(|view, _, _| {
         let result = view.session.finish_measure(measured);
         assert!(result.is_some_and(|boxes| boxes.is_ok()));
-        view.form_draft = true;
     });
+    h.settle(|view| !view.forms.fields().is_empty());
+    h.update(|view, window, cx| view.begin_form_edit(0, window, cx));
+    h.type_text("typed");
+    assert!(h.read(|view| view.forms.has_draft()));
     touch(&h);
     tick(&mut h);
     assert_eq!(generation(&mut h), loaded);
 
-    h.update(|view, _, _| view.form_draft = false);
+    h.update(|view, window, cx| view.cancel_form(window, cx));
     touch(&h);
     tick(&mut h);
     assert_eq!(generation(&mut h), loaded + 1, "an idle view reloads");

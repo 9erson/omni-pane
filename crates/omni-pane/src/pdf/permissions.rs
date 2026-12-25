@@ -116,7 +116,7 @@ pub(super) struct PermissionDialog {
 
 impl PdfView {
     fn permissions_edit_blocker(&self) -> Option<&'static str> {
-        if self.form_busy() || self.form_draft || self.shape_text_draft {
+        if self.form_busy() || self.forms.has_draft() || self.shape_text_draft {
             return Some("Finish or save pending form or text edits before changing permissions");
         }
         if self.keywords_dirty() {
