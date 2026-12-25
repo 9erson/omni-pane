@@ -6,7 +6,7 @@ use super::fake_worker::FakeWorker;
 use super::session::*;
 use super::*;
 use omni_core::pdf_edit::{PdfEditOp, PdfPageEntry};
-use omni_core::pdf_forms::FormFieldValue;
+use omni_core::pdf_forms::{FormFieldOverlay, FormFieldValue};
 
 fn open(pages: usize) -> (DocumentSession, FakeWorker) {
     let worker = FakeWorker::new();
@@ -321,15 +321,107 @@ fn a_failed_form_write_drops_what_was_queued_behind_it() {
     assert!(!session.form_writes_pending() && !session.is_dirty());
 }
 
+fn blank(at: f64) -> FormFieldOverlay {
+    FormFieldOverlay::new((0.1, at, 0.3, 0.05)).unwrap()
+}
+
+fn detected(page: usize, overlays: Vec<FormFieldOverlay>) -> PdfEditOp {
+    PdfEditOp::AddFormOverlays { page, overlays }
+}
+
+fn overlay_text(page: usize, text: &str) -> PdfEditOp {
+    PdfEditOp::SetFormOverlayText {
+        page,
+        index: 0,
+        text: text.into(),
+    }
+}
+
+/// Three pages with one blank each.
+fn open_flat_form() -> (DocumentSession, FakeWorker) {
+    let (mut session, worker) = open(3);
+    for page in 0..3 {
+        // The fake does not look at what an overlay write bakes.
+        apply(
+            &mut session,
+            &worker,
+            (detected(page, vec![blank(0.1)]), rotate().1),
+        );
+    }
+    (session, worker)
+}
+
+/// Fail the running edit, then list the writes left and how many went.
+fn refuse(
+    session: &mut DocumentSession,
+    worker: &FakeWorker,
+    running: RunningEdit,
+) -> (Vec<PdfEditOp>, usize) {
+    worker.next_edit().expect("the edit").refuse("No room");
+    let EditEnd::RolledBack { discarded, .. } = settle(session, running) else {
+        panic!("a refused edit");
+    };
+    let left = std::iter::from_fn(|| session.next_form_write()).collect();
+    (left, discarded)
+}
+
+#[test]
+fn overlay_writes_follow_their_page_back_when_a_page_edit_fails() {
+    // The page shown second during each edit, and where it really is.
+    for (edit, home) in [(delete(), 2), (move_first_to_end(3), 2), (rotate(), 1)] {
+        let (mut session, worker) = open_flat_form();
+        let running = begin(&mut session, edit);
+        session.queue_form_write(overlay_text(1, "Ada"));
+        session.queue_form_write(PdfEditOp::DeleteFormOverlay { page: 1, index: 0 });
+        let left = refuse(&mut session, &worker, running);
+        let removal = PdfEditOp::DeleteFormOverlay {
+            page: home,
+            index: 0,
+        };
+        assert_eq!(left, (vec![overlay_text(home, "Ada"), removal], 0));
+    }
+}
+
+#[test]
+fn writes_without_a_certain_page_are_dropped_and_counted() {
+    let (mut session, worker) = open_flat_form();
+    let running = begin(&mut session, insert());
+    // Page 1 is the blank page that never came to be.
+    session.queue_form_write(overlay_text(1, "lost"));
+    session.queue_form_write(detected(2, vec![blank(0.5)]));
+    session.queue_form_write(detected(0, vec![blank(0.5)]));
+    session.queue_form_write(fill("kept").0);
+    let left = refuse(&mut session, &worker, running);
+    assert_eq!(
+        left,
+        (vec![detected(0, vec![blank(0.5)]), fill("kept").0], 2)
+    );
+
+    let (mut session, worker) = open_flat_form();
+    apply(&mut session, &worker, delete());
+    let undo = session.step(false).unwrap().expect("a step");
+    session.queue_form_write(overlay_text(1, "lost"));
+    session.queue_form_write(fill("kept").0);
+    let left = refuse(&mut session, &worker, undo);
+    assert_eq!(left, (vec![fill("kept").0], 1));
+}
+
 #[test]
 fn the_workers_page_count_wins_over_the_model() {
     let (mut session, worker) = open(3);
     let running = begin(&mut session, delete());
+    session.queue_form_write(fill("a").0);
     worker.next_edit().unwrap().apply(9);
-    let EditEnd::Applied { layout, diverged } = settle(&mut session, running) else {
+    let EditEnd::Applied {
+        layout,
+        diverged,
+        discarded,
+    } = settle(&mut session, running)
+    else {
         panic!("applied");
     };
     assert!(diverged && layout.page_sizes.len() == 9);
+    assert_eq!(discarded, 1, "the waiting write is counted");
     assert_eq!(session.page_count(), 9);
     assert!(!session.can_undo() && !session.is_dirty());
 }
