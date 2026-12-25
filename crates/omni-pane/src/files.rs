@@ -550,6 +550,8 @@ pub struct Files {
     watcher: Option<notify::RecommendedWatcher>,
     watched: HashSet<PathBuf>,
     scan: Option<Task<()>>,
+    /// Whether the latest listing has yet to arrive.
+    listing: bool,
     /// #276: monotonic scan generations with a pending navigation scroll
     /// reset; superseded completions are discarded without touching rows.
     scan_coord: omni_core::scan_generation::ScanCoordinator,
@@ -814,6 +816,7 @@ impl Files {
             watcher,
             watched: HashSet::new(),
             scan: None,
+            listing: false,
             scan_coord: omni_core::scan_generation::ScanCoordinator::new(),
             width: px(0.),
             git_badges: HashMap::new(),
@@ -1587,6 +1590,7 @@ impl Files {
             (list, git_watch, sidebar.volumes, ejected, loaded_volumes)
         });
         let generation = self.scan_coord.begin(intent);
+        self.listing = true;
         self.scan = Some(cx.spawn(async move |weak, cx| {
             let (list, git_watch, volumes, ejected, loaded_volumes) = load.await;
             let _ = weak.update(cx, |this, cx| {
@@ -1596,6 +1600,7 @@ impl Files {
                     ScanDecision::Discard => return,
                     ScanDecision::Apply(applied) => applied,
                 };
+                this.listing = false;
                 if let Some(w) = &mut this.watcher {
                     for p in this.watched.difference(&list.watched) {
                         let _ = w.unwatch(p);

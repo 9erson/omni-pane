@@ -168,6 +168,59 @@ pub fn resolve_row_style(
     }
 }
 
+/// A row's name for assistive technology: its label, its kind where no
+/// column says it, then each state the row otherwise shows only by icon,
+/// colour or dimming.
+pub fn accessible_row_name(label: &str, kind: Option<&str>, states: &[(bool, &str)]) -> String {
+    kind.filter(|kind| !kind.is_empty())
+        .into_iter()
+        .chain(states.iter().filter(|(on, _)| *on).map(|(_, word)| *word))
+        .fold(label.to_owned(), |name, part| format!("{name}, {part}"))
+}
+
+/// Where row `index` sits among its siblings, counted from 1, and how many
+/// there are. `levels` is the whole listing's nesting depth in row order, so
+/// rows scrolled out of view are counted.
+pub fn position_in_set(levels: &[usize], index: usize) -> (usize, usize) {
+    let level = levels[index];
+    let siblings = |rows: &mut dyn Iterator<Item = &usize>| {
+        rows.take_while(|&&other| other >= level)
+            .filter(|&&other| other == level)
+            .count()
+    };
+    let before = siblings(&mut levels[..index].iter().rev());
+    let after = siblings(&mut levels[index + 1..].iter());
+    (before + 1, before + 1 + after)
+}
+
+#[cfg(test)]
+mod accessibility_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_name_says_its_kind_and_states() {
+        assert_eq!(
+            accessible_row_name(
+                "src",
+                Some("Folder"),
+                &[(true, "favorite"), (false, "modified")]
+            ),
+            "src, Folder, favorite"
+        );
+        assert_eq!(accessible_row_name("a.txt", None, &[]), "a.txt");
+    }
+
+    #[test]
+    fn position_counts_siblings_across_their_open_children() {
+        // header, a/ (with x, y), b, header
+        let levels = [1, 2, 3, 3, 2, 1];
+        assert_eq!(position_in_set(&levels, 1), (1, 2));
+        assert_eq!(position_in_set(&levels, 4), (2, 2));
+        assert_eq!(position_in_set(&levels, 3), (2, 2));
+        assert_eq!(position_in_set(&levels, 5), (2, 2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

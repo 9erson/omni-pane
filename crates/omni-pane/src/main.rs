@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod accessibility_explorer_test;
+#[cfg(test)]
 mod accessibility_tabs_test;
 #[cfg(test)]
 mod accessibility_test;
