@@ -143,3 +143,122 @@ fn merge_panel_refuses_bad_inputs_then_merges_in_the_chosen_order(cx: &mut TestA
     h.settle(|_| merged.exists());
     assert_eq!(pages_of(&mut h, merged), 4);
 }
+
+/// `(width, height, visible width, visible height)` of each page of `path`.
+fn boxes_of(h: &mut Harness, path: PathBuf) -> Vec<[f32; 4]> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.read(|view| {
+        view.doc
+            .as_ref()
+            .expect("open document")
+            .tx
+            .send(super::super::WorkerReq::OnEngine(Box::new(move |pdfium| {
+                let doc = pdfium.load_pdf_from_file(&path, None).expect("PDF");
+                let boxes = doc
+                    .pages()
+                    .iter()
+                    .map(|page| {
+                        let b = page.boundaries();
+                        let media = b.media().expect("media").bounds;
+                        let shown = b.crop().map_or(media, |c| c.bounds);
+                        [
+                            media.width().value,
+                            media.height().value,
+                            shown.width().value,
+                            shown.height().value,
+                        ]
+                    })
+                    .collect();
+                let _ = tx.send(boxes);
+            })))
+            .ok()
+            .expect("worker");
+    });
+    rx.recv().expect("boxes")
+}
+
+/// A Letter page and a square page, each with one 100 pt black square.
+fn inked_pages() -> Vec<u8> {
+    use lopdf::{Object, Stream, dictionary};
+    let mut doc = lopdf::Document::with_version("1.7");
+    let tree = doc.new_object_id();
+    let kids: Vec<Object> = [(612, 792), (300, 300)]
+        .into_iter()
+        .map(|(w, h)| {
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                b"0 0 0 rg 100 100 100 100 re f".to_vec(),
+            ));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => tree,
+                "MediaBox" => vec![0.into(), 0.into(), w.into(), h.into()],
+                "Contents" => content,
+            })
+            .into()
+        })
+        .collect();
+    doc.objects.insert(
+        tree,
+        Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[gpui::test]
+fn auto_crop_and_normalize_are_undoable_and_save(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "resize", &inked_pages()) else {
+        return;
+    };
+    let idle = |view: &super::super::PdfView| !view.page_mutation && !view.saving_pdf;
+    let run = |h: &mut Harness, command| {
+        h.update(|view, window, cx| view.apply_pdf_command(command, window, cx));
+        h.update(|view, window, cx| {
+            let Some(Organize::Resize(panel)) = &mut view.organize else {
+                panic!("panel");
+            };
+            panel.selected_only = false;
+            view.submit_resize(window, cx);
+        });
+    };
+
+    run(&mut h, PdfCommand::AutoCropMargins);
+    h.settle(|view| idle(view) && view.is_dirty());
+    h.update(|view, _, cx| view.save_edits(cx).detach());
+    h.settle(|view| idle(view) && !view.is_dirty());
+    let path = h.path.clone();
+    let boxes = boxes_of(&mut h, path.clone());
+    for (page, media) in boxes.iter().zip([(612., 792.), (300., 300.)]) {
+        assert_eq!((page[0], page[1]), media, "MediaBox is untouched");
+        // 100 pt of ink, 6 pt padding, and about a pixel of slack.
+        assert!((112.0..115.0).contains(&page[2]), "{page:?}");
+        assert!((112.0..115.0).contains(&page[3]), "{page:?}");
+    }
+
+    run(&mut h, PdfCommand::NormalizePageSizes);
+    h.settle(|view| idle(view) && view.is_dirty());
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Undo, window, cx));
+    h.settle(|view| idle(view) && !view.is_dirty());
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::Redo, window, cx));
+    h.settle(|view| idle(view) && view.is_dirty());
+    h.update(|view, _, cx| view.save_edits(cx).detach());
+    h.settle(|view| idle(view) && !view.is_dirty());
+    let normalized = boxes_of(&mut h, path);
+    // Match First: both pages take the first page's shown size.
+    assert!(
+        (normalized[0][2] - normalized[1][2]).abs() < 0.1,
+        "{normalized:?}"
+    );
+    assert!(
+        (normalized[0][3] - normalized[1][3]).abs() < 0.1,
+        "{normalized:?}"
+    );
+    assert!(
+        (normalized[0][2] - boxes[0][2]).abs() < 0.1,
+        "{normalized:?}"
+    );
+}

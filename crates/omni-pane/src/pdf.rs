@@ -435,6 +435,13 @@ enum WorkerReq {
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
     },
     Stamp(stamp::Request),
+    /// Ink bounds for Auto-Crop (#597), from the live document.
+    MeasureInk {
+        doc_id: u64,
+        indices: Vec<usize>,
+        padding: f64,
+        reply: oneshot::Sender<Result<Vec<(usize, CropBox)>, String>>,
+    },
     SetPermissions {
         doc_id: u64,
         request: permissions::SavePermissions,
@@ -530,6 +537,15 @@ enum PageMutation {
     Crop {
         indices: Vec<usize>,
         bounds: CropBox,
+    },
+    /// One crop box per page (#597).
+    AutoCrop {
+        boxes: Vec<(usize, CropBox)>,
+    },
+    /// Resize pages to one paper size (#597).
+    Normalize {
+        indices: Vec<usize>,
+        size: omni_core::pdf_normalize::PageSize,
     },
     Delete {
         indices: Vec<u32>,
@@ -906,6 +922,18 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 let _ = reply.send(result);
             }
             WorkerReq::Stamp(request) => request.run(pdfium, &docs),
+            WorkerReq::MeasureInk {
+                doc_id,
+                indices,
+                padding,
+                reply,
+            } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_string())
+                    .and_then(|doc| organize::resize::measure(doc, &indices, padding));
+                let _ = reply.send(result);
+            }
             WorkerReq::SetPermissions {
                 doc_id,
                 request,
@@ -1148,6 +1176,16 @@ fn mutate_document_in_worker<'a>(
         history.entry(doc_id).or_default().record(before);
         return Ok(outcome);
     }
+    if let PageMutation::Normalize { indices, size } = &mutation {
+        let updated = omni_core::pdf_normalize::normalize_bytes(&before, indices, *size)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot resize the pages".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     // Stage a batch crop on an independent copy. A malformed or disjoint
     // page must never leave earlier pages cropped after a failed edit.
     // Markup annotations (#442) stage the same way: the annotation list is
@@ -1155,7 +1193,10 @@ fn mutate_document_in_worker<'a>(
     // must never shift the live document.
     if matches!(
         mutation,
-        PageMutation::Crop { .. } | PageMutation::Annotate(_) | PageMutation::Shapes { .. }
+        PageMutation::Crop { .. }
+            | PageMutation::AutoCrop { .. }
+            | PageMutation::Annotate(_)
+            | PageMutation::Shapes { .. }
     ) {
         let mut staged = pdfium
             .load_pdf_from_byte_vec(before.clone(), None)
@@ -1246,6 +1287,30 @@ fn record_markup<'a>(
         .map_err(|_| "Cannot record the markup".to_owned())
 }
 
+/// Set one page's `/CropBox` to `bounds`, clipped to its `/MediaBox`.
+fn crop_page(doc: &mut PdfDocument<'_>, index: usize, bounds: CropBox) -> Result<(), String> {
+    let mut page = doc
+        .pages()
+        .get(u16::try_from(index).map_err(|_| "Invalid crop page")?)
+        .map_err(|_| "Cannot open crop page")?;
+    let media = page
+        .boundaries()
+        .media()
+        .ok()
+        .and_then(|m| CropBox::new(box_points(&m.bounds)))
+        .ok_or_else(|| format!("Invalid Media Box on page {}", index + 1))?;
+    let (l, b, r, t) = bounds
+        .clipped(media)
+        .ok_or_else(|| format!("Crop misses page {}", index + 1))?
+        .points();
+    page.boundaries_mut()
+        .set_crop(PdfRect::new_from_values(
+            b as f32, l as f32, t as f32, r as f32,
+        ))
+        .map_err(|_| format!("Cannot crop page {}", index + 1))?;
+    Ok(())
+}
+
 /// The structural half of a mutation: pdfium calls only, in the order the
 /// page-tree edits demand. Deletions go through pdfium-render's indexed
 /// delete (the only public path to `FPDFPage_Delete`) so its page-index
@@ -1261,27 +1326,18 @@ fn apply_page_mutation(
     match mutation {
         PageMutation::Crop { indices, bounds } => {
             for &index in indices {
-                let mut page = doc
-                    .pages()
-                    .get(u16::try_from(index).map_err(|_| "Invalid crop page")?)
-                    .map_err(|_| "Cannot open crop page")?;
-                let media = page
-                    .boundaries()
-                    .media()
-                    .ok()
-                    .and_then(|m| CropBox::new(box_points(&m.bounds)))
-                    .ok_or_else(|| format!("Invalid Media Box on page {}", index + 1))?;
-                let (l, b, r, t) = bounds
-                    .clipped(media)
-                    .ok_or_else(|| format!("Crop misses page {}", index + 1))?
-                    .points();
-                page.boundaries_mut()
-                    .set_crop(PdfRect::new_from_values(
-                        b as f32, l as f32, t as f32, r as f32,
-                    ))
-                    .map_err(|_| format!("Cannot crop page {}", index + 1))?;
+                crop_page(doc, index, *bounds)?;
             }
             Ok(())
+        }
+        PageMutation::AutoCrop { boxes } => {
+            for &(index, bounds) in boxes {
+                crop_page(doc, index, bounds)?;
+            }
+            Ok(())
+        }
+        PageMutation::Normalize { .. } => {
+            Err("Page sizes are applied to the serialized document".to_owned())
         }
         PageMutation::Delete { indices } => {
             // Descending order so earlier deletions never shift later ones.
@@ -4511,6 +4567,8 @@ impl PdfView {
         match cmd {
             PdfCommand::SplitPdf => self.open_split(window, cx),
             PdfCommand::MergePdfs => self.open_merge(Vec::new(), window, cx),
+            PdfCommand::NormalizePageSizes => self.open_resize(false, window, cx),
+            PdfCommand::AutoCropMargins => self.open_resize(true, window, cx),
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
             PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
@@ -8226,6 +8284,8 @@ impl Render for PdfView {
                             | PdfCommand::AddPageNumbers
                             | PdfCommand::SplitPdf
                             | PdfCommand::MergePdfs
+                            | PdfCommand::NormalizePageSizes
+                            | PdfCommand::AutoCropMargins
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved

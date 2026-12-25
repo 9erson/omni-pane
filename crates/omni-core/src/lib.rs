@@ -90,6 +90,7 @@ pub mod pager;
 pub mod pane_menu;
 pub mod path_bar;
 pub mod pdf_assembly;
+pub mod pdf_autocrop;
 pub mod pdf_compress;
 pub mod pdf_edit;
 pub mod pdf_export;

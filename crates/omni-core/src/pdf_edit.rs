@@ -58,6 +58,14 @@ impl Default for CropSelection {
 }
 
 impl CropSelection {
+    /// A selection with these normalized `(left, top)` and `(right, bottom)`.
+    pub fn from_corners(corners: [(f64, f64); 2]) -> Self {
+        Self {
+            corners,
+            anchor: None,
+        }
+    }
+
     pub fn corners(self) -> [(f64, f64); 2] {
         self.corners
     }
@@ -227,6 +235,11 @@ pub enum PdfEditOp {
         indices: Vec<usize>,
         bounds: CropBox,
     },
+    /// Tighten each page to its own crop box (#597).
+    AutoCropMargins { boxes: Vec<(usize, CropBox)> },
+    /// Resize the pages to one paper size (#597). Their content is rewritten,
+    /// so drawn markup becomes part of it and earlier crops are consumed.
+    NormalizePageSizes { indices: Vec<usize> },
     /// Remove the given pages. Deleting every page is refused: a PDF must
     /// keep at least one page.
     DeletePages { indices: Vec<usize> },
@@ -505,55 +518,82 @@ impl PdfEditSession {
         !self.redo_stack.is_empty()
     }
 
+    /// Bake what is drawn on pages whose content is about to be rewritten.
+    fn rewrite_pages(&mut self, indices: &[usize]) -> Result<(), String> {
+        if self.state.pages.iter().any(|p| !p.redactions.is_empty()) {
+            return Err("Apply or remove the redactions first".to_owned());
+        }
+        for &index in indices {
+            let page = self
+                .state
+                .pages
+                .get_mut(index)
+                .ok_or_else(|| format!("Page {} is out of range", index + 1))?;
+            page.shapes.clear();
+            page.signatures.clear();
+            page.form_overlays.clear();
+        }
+        self.state.markup_epoch += 1;
+        Ok(())
+    }
+
+    fn crop_pages(
+        &mut self,
+        boxes: &[(usize, CropBox)],
+        before: &[PdfPageEntry],
+    ) -> Result<PdfEditOutcome, String> {
+        let asked: Vec<usize> = boxes.iter().map(|&(i, _)| i).collect();
+        let indices = normalized(&asked, self.state.pages.len())?;
+        // Cropping re-frames the space marks are measured in.
+        if indices
+            .iter()
+            .any(|&i| !self.state.pages[i].redactions.is_empty())
+        {
+            return Err("Apply or remove the redactions before cropping".to_owned());
+        }
+        if indices
+            .iter()
+            .any(|&i| !self.state.pages[i].form_overlays.is_empty())
+        {
+            return Err("Save the placed form fields before cropping".to_owned());
+        }
+        for &(i, bounds) in boxes {
+            self.state.pages[i].crop = Some(bounds);
+        }
+        let changed = self.state.pages != before;
+        Ok(PdfEditOutcome {
+            changed,
+            affected_at: changed.then_some(indices),
+        })
+    }
+
     /// Validate and apply `op`, recording an undo entry. Returns the
     /// outcome; a no-op leaves history and the dirty flag untouched.
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
         let snapshot = self.state.clone();
         let outcome = match op {
             PdfEditOp::Stamp { indices } => {
-                if self.state.pages.iter().any(|p| !p.redactions.is_empty()) {
-                    return Err("Apply or remove the redactions first".to_owned());
-                }
-                for &index in indices {
-                    let page = self
-                        .state
-                        .pages
-                        .get_mut(index)
-                        .ok_or_else(|| format!("Page {} is out of range", index + 1))?;
-                    page.shapes.clear();
-                    page.signatures.clear();
-                    page.form_overlays.clear();
-                }
-                self.state.markup_epoch += 1;
+                self.rewrite_pages(indices)?;
                 PdfEditOutcome {
                     changed: true,
                     affected_at: None,
                 }
             }
-            PdfEditOp::CropPages { indices, bounds } => {
-                let indices = normalized(indices, self.state.pages.len())?;
-                // Cropping re-frames the space marks are measured in.
-                if indices
-                    .iter()
-                    .any(|&i| !self.state.pages[i].redactions.is_empty())
-                {
-                    return Err("Apply or remove the redactions before cropping".to_owned());
+            PdfEditOp::NormalizePageSizes { indices } => {
+                self.rewrite_pages(indices)?;
+                for &index in indices {
+                    self.state.pages[index].crop = None;
                 }
-                if indices
-                    .iter()
-                    .any(|&i| !self.state.pages[i].form_overlays.is_empty())
-                {
-                    return Err("Save the placed form fields before cropping".to_owned());
-                }
-                for &i in &indices {
-                    self.state.pages[i].crop = Some(*bounds);
-                }
-                let changed = self.state.pages != snapshot.pages;
                 PdfEditOutcome {
-                    changed,
-                    affected_at: changed.then_some(indices),
+                    changed: !indices.is_empty(),
+                    affected_at: None,
                 }
             }
+            PdfEditOp::CropPages { indices, bounds } => {
+                let boxes: Vec<_> = indices.iter().map(|&i| (i, *bounds)).collect();
+                self.crop_pages(&boxes, &snapshot.pages)?
+            }
+            PdfEditOp::AutoCropMargins { boxes } => self.crop_pages(boxes, &snapshot.pages)?,
             PdfEditOp::DeletePages { indices } => {
                 let indices = normalized(indices, self.state.pages.len())?;
                 if indices.len() == self.state.pages.len() {
@@ -2724,4 +2764,25 @@ mod stamp_tests {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn auto_crop_and_normalize_are_single_undoable_steps() {
+    let mut s = PdfEditSession::original(3);
+    let a = CropBox::new((1., 1., 5., 5.)).unwrap();
+    let b = CropBox::new((2., 2., 6., 6.)).unwrap();
+    s.apply(&PdfEditOp::AutoCropMargins {
+        boxes: vec![(0, a), (2, b)],
+    })
+    .unwrap();
+    let crops: Vec<_> = s.pages().iter().map(|p| p.crop).collect();
+    assert_eq!(crops, [Some(a), None, Some(b)]);
+    s.apply(&PdfEditOp::NormalizePageSizes {
+        indices: vec![0, 1, 2],
+    })
+    .unwrap();
+    assert!(s.pages().iter().all(|p| p.crop.is_none()) && s.is_dirty());
+    assert!(s.undo() && s.pages()[2].crop == Some(b));
+    assert!(s.undo() && !s.is_dirty());
+    assert!(s.redo() && s.redo() && s.pages()[0].crop.is_none());
 }

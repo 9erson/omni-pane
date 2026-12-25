@@ -544,6 +544,10 @@ pub(crate) enum PdfCommand {
     SplitPdf,
     /// Merge several PDFs (#592).
     MergePdfs,
+    /// Resize pages to one paper size (#597).
+    NormalizePageSizes,
+    /// Tighten crop boxes to the ink (#597).
+    AutoCropMargins,
     MergePdf,
     ExportPng,
     ExportJpeg,

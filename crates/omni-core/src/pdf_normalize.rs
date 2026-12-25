@@ -216,6 +216,16 @@ pub fn normalize(doc: &mut Document, indices: &[usize], size: PageSize) -> Resul
     Ok(())
 }
 
+/// [`normalize`] over a serialized document.
+pub fn normalize_bytes(bytes: &[u8], indices: &[usize], size: PageSize) -> Result<Vec<u8>, String> {
+    let mut doc = Document::load_mem(bytes).map_err(|_| "Cannot safely resize this PDF")?;
+    normalize(&mut doc, indices, size)?;
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|_| "Cannot resize the pages")?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

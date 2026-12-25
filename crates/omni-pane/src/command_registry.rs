@@ -1433,6 +1433,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Normalize Page Sizes…",
+        pdf(PdfCommand::NormalizePageSizes),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Auto-Crop Whitespace Margins…",
+        pdf(PdfCommand::AutoCropMargins),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Merge PDFs…",
         pdf(PdfCommand::MergePdfs),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -5068,6 +5078,8 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::SplitPdf)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::NormalizePageSizes)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::AutoCropMargins)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdfs)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),

@@ -2,6 +2,7 @@
 //! or one undoable edit; the arithmetic lives in `omni-core`.
 
 mod merge;
+pub(super) mod resize;
 mod split;
 
 #[cfg(test)]
@@ -13,6 +14,7 @@ use gpui_component::input::Escape;
 pub(super) enum Organize {
     Split(split::SplitPanel),
     Merge(merge::MergePanel),
+    Resize(resize::ResizePanel),
 }
 
 impl PdfView {
@@ -67,6 +69,7 @@ impl PdfView {
         let body = match panel {
             Organize::Split(panel) => self.split_body(panel, cx),
             Organize::Merge(panel) => self.merge_body(panel, cx),
+            Organize::Resize(panel) => self.resize_body(panel, cx),
         };
         div()
             .id("pdf-organize")

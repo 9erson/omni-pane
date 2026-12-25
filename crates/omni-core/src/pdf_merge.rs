@@ -95,19 +95,13 @@ pub fn merge(
     let count = assembly.page_count();
     let bytes = assembly.finish()?;
     let bytes = match plan.size {
-        Some(size) => resize(&bytes, size)?,
+        Some(size) => {
+            let all: Vec<_> = (0..count).collect();
+            crate::pdf_normalize::normalize_bytes(&bytes, &all, size)?
+        }
         None => bytes,
     };
     Ok((bytes, count))
-}
-
-fn resize(bytes: &[u8], size: PageSize) -> Result<Vec<u8>, String> {
-    let mut doc = lopdf::Document::load_mem(bytes).map_err(|_| "Cannot reopen the merged PDF")?;
-    let all: Vec<_> = (0..doc.get_pages().len()).collect();
-    crate::pdf_normalize::normalize(&mut doc, &all, size)?;
-    let mut out = Vec::new();
-    doc.save_to(&mut out).map_err(|_| "Cannot write the PDF")?;
-    Ok(out)
 }
 
 fn run(ctx: &JobContext, plan: &MergePlan) -> Result<(), String> {
