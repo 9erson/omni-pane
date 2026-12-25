@@ -62,6 +62,8 @@ pub(crate) enum ImageViewCommand {
     SelectRectangle,
     SelectEllipse,
     SelectLasso,
+    /// A lasso whose outline snaps to the image's edges on release (#449).
+    SelectSmartLasso,
     /// Click-based contiguous color-similarity selection (#449): the click
     /// seeds a bounded-tolerance flood over the shown pixels.
     SelectInstantAlpha,
@@ -262,6 +264,9 @@ impl ImageViewCommand {
                     | Self::SelectRectangle
                     | Self::SelectEllipse
                     | Self::SelectLasso
+                    | Self::SelectSmartLasso
+            | Self::SelectSmartLasso
+                    | Self::SelectSmartLasso
                     | Self::SelectInstantAlpha
                     | Self::InvertSelection
                     | Self::CopySelection
@@ -416,6 +421,7 @@ impl ImageViewCommand {
             | Self::SelectRectangle
             | Self::SelectEllipse
             | Self::SelectLasso
+            | Self::SelectSmartLasso
             | Self::SelectInstantAlpha
             | Self::InvertSelection
             | Self::CopySelection

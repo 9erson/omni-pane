@@ -1,5 +1,5 @@
-//! In-canvas selection (#449): rectangle, ellipse and lasso drags plus
-//! click-based Instant Alpha over the canvas, with the selection acting as
+//! In-canvas selection (#449): rectangle, ellipse, lasso and Smart Lasso
+//! drags plus press-and-drag Instant Alpha over the canvas, with the selection acting as
 //! an operating state — invert, copy/cut pixels, delete to transparency,
 //! crop to selection through the #448 crop seam, zoom to selection, and
 //! Esc to deselect. Geometry lives in displayed image pixels — the same
@@ -12,9 +12,20 @@
 use super::{ImageView, px_f64};
 use crate::commands::Command;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
-use gpui::{AnyElement, App, Context, Pixels, Window, canvas, div, point, prelude::*, px};
+use gpui::{
+    AnyElement, App, Context, Pixels, RenderImage, Window, canvas, div, img, point, prelude::*, px,
+};
 use gpui_component::{ActiveTheme, Sizable as _};
-use omni_core::image_selection::{DEFAULT_INSTANT_ALPHA_TOLERANCE, ImageSelection};
+use image::RgbaImage;
+use omni_core::image_selection::{
+    DEFAULT_INSTANT_ALPHA_TOLERANCE, ImageSelection, SelectionMask, drag_tolerance,
+};
+use std::sync::Arc;
+
+/// How far, in screen pixels, Smart Lasso looks for an edge.
+const SNAP_REACH: f64 = 10.0;
+/// The longest side of the Instant Alpha tint raster.
+const TINT_SIDE: u32 = 1024;
 
 /// The selection tool currently armed on the canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +33,7 @@ pub(crate) enum SelectionTool {
     Rectangle,
     Ellipse,
     Lasso,
+    SmartLasso,
     InstantAlpha,
 }
 
@@ -32,6 +44,7 @@ impl SelectionTool {
             Self::Rectangle => "Rect Select",
             Self::Ellipse => "Oval Select",
             Self::Lasso => "Lasso",
+            Self::SmartLasso => "Smart Lasso",
             Self::InstantAlpha => "Instant Alpha",
         }
     }
@@ -41,6 +54,7 @@ impl SelectionTool {
             Self::Rectangle => ImageViewCommand::SelectRectangle,
             Self::Ellipse => ImageViewCommand::SelectEllipse,
             Self::Lasso => ImageViewCommand::SelectLasso,
+            Self::SmartLasso => ImageViewCommand::SelectSmartLasso,
             Self::InstantAlpha => ImageViewCommand::SelectInstantAlpha,
         }
     }
@@ -53,6 +67,28 @@ pub(crate) enum SelectionDrag {
     Box { anchor: (f64, f64), to: (f64, f64) },
     /// A freehand lasso path so far.
     Freehand { points: Vec<(f64, f64)> },
+    /// An Instant Alpha press: dragging away from it sets the tolerance.
+    Alpha(AlphaDrag),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AlphaDrag {
+    seed: (u32, u32),
+    origin: gpui::Point<Pixels>,
+    tolerance: u8,
+    released: bool,
+    /// The edited pixels, decoded once per press.
+    pixels: Option<Arc<RgbaImage>>,
+    flooding: bool,
+    /// The newest flood and the tolerance it ran at.
+    preview: Option<(u8, Flood)>,
+}
+
+/// An Instant Alpha result and the tint that shows its pixels.
+#[derive(Clone, Debug)]
+pub(crate) struct Flood {
+    selection: ImageSelection,
+    tint: Arc<RenderImage>,
 }
 
 /// The viewer's selection state: the armed tool, the committed selection,
@@ -61,8 +97,15 @@ pub(crate) struct SelectionSession {
     pub(crate) tool: Option<SelectionTool>,
     pub(crate) committed: Option<ImageSelection>,
     pub(crate) drag: Option<SelectionDrag>,
-    /// An Instant Alpha flood is decoding pixels in the background.
-    computing: bool,
+    /// The tint over the committed Instant Alpha pixels.
+    pub(crate) tint: Option<Arc<RenderImage>>,
+    /// Every tint that may still hold a texture, for `sweep_tints`.
+    made: Vec<Arc<RenderImage>>,
+    /// A Smart Lasso outline is snapping in the background.
+    snapping: bool,
+    /// Moves whenever a gesture starts or is abandoned, so late background
+    /// results are dropped.
+    generation: u64,
 }
 
 impl Default for SelectionSession {
@@ -71,7 +114,10 @@ impl Default for SelectionSession {
             tool: None,
             committed: None,
             drag: None,
-            computing: false,
+            tint: None,
+            made: Vec::new(),
+            snapping: false,
+            generation: 0,
         }
     }
 }
@@ -93,6 +139,20 @@ impl SelectionSession {
         }
     }
 
+    /// Abandon the drag and any background work it started.
+    pub(super) fn cancel_gesture(&mut self) {
+        self.drag = None;
+        self.snapping = false;
+        self.generation += 1;
+    }
+
+    fn alpha(&self) -> Option<&AlphaDrag> {
+        match &self.drag {
+            Some(SelectionDrag::Alpha(alpha)) => Some(alpha),
+            _ => None,
+        }
+    }
+
     /// The live lasso path, when drawing one.
     fn live_points(&self) -> Option<&[(f64, f64)]> {
         match &self.drag {
@@ -109,6 +169,22 @@ impl ImageView {
     /// in.
     pub(super) fn can_select(&self) -> bool {
         self.can_edit_pixels() && !self.is_large && !self.is_native_decoded
+    }
+
+    /// Release the textures of tints no longer on the canvas.
+    pub(super) fn sweep_tints(&mut self, cx: &mut App) {
+        let preview = self.selection.alpha().and_then(|a| a.preview.as_ref());
+        let shown = [
+            self.selection.tint.clone(),
+            preview.map(|p| p.1.tint.clone()),
+        ];
+        self.selection.made.retain(|tint| {
+            let keep = shown.iter().flatten().any(|shown| Arc::ptr_eq(shown, tint));
+            if !keep {
+                cx.drop_image(tint.clone(), None);
+            }
+            keep
+        });
     }
 
     /// Whether a selection is committed on the canvas.
@@ -132,12 +208,8 @@ impl ImageView {
         // Markup (#454) yields the canvas to the selection tool like every
         // other tool.
         self.cancel_markup_tool(cx);
-        self.selection = SelectionSession {
-            tool: Some(tool),
-            committed: self.selection.committed.take(),
-            drag: None,
-            computing: false,
-        };
+        self.selection.cancel_gesture();
+        self.selection.tool = Some(tool);
         self.editing = true;
         self.edit_notice = None;
         self.drag_last = None;
@@ -145,17 +217,22 @@ impl ImageView {
         cx.notify();
     }
 
-    /// Esc semantics: a committed selection drops first; with none, the
+    /// Esc semantics: a gesture in progress is abandoned first; then a
+    /// committed selection drops; with none, the
     /// armed tool disarms. `false` when nothing is active, so Esc keeps
     /// falling through to other owners.
     pub(super) fn deselect(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.selection.committed.take().is_some() {
+        if self.selection.drag.is_some() || self.selection.snapping {
+            self.selection.cancel_gesture();
             cx.notify();
             return true;
         }
-        if self.selection.tool.take().is_some() || self.selection.computing {
-            self.selection.computing = false;
-            self.selection.drag = None;
+        if self.selection.committed.take().is_some() {
+            self.selection.tint = None;
+            cx.notify();
+            return true;
+        }
+        if self.selection.tool.take().is_some() {
             cx.notify();
             return true;
         }
@@ -260,6 +337,14 @@ impl ImageView {
     }
 
     #[cfg(test)]
+    pub(crate) fn instant_alpha_tolerance(&self) -> Option<u8> {
+        match self.selection.committed.as_ref()?.mask() {
+            SelectionMask::Color { tolerance, .. } => Some(*tolerance),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn selection_is_inverted(&self) -> bool {
         self.selection
             .committed
@@ -283,12 +368,12 @@ impl ImageView {
             return;
         };
         match self.selection.tool {
-            Some(SelectionTool::InstantAlpha) => self.commit_instant_alpha(at, cx),
+            Some(SelectionTool::InstantAlpha) => self.press_instant_alpha(point, at, cx),
             Some(SelectionTool::Rectangle | SelectionTool::Ellipse) => {
                 self.selection.drag = Some(SelectionDrag::Box { anchor: at, to: at });
                 cx.notify();
             }
-            Some(SelectionTool::Lasso) => {
+            Some(SelectionTool::Lasso | SelectionTool::SmartLasso) => {
                 self.selection.drag = Some(SelectionDrag::Freehand { points: vec![at] });
                 cx.notify();
             }
@@ -301,6 +386,15 @@ impl ImageView {
         point: gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(SelectionDrag::Alpha(alpha)) = &mut self.selection.drag {
+            if !alpha.released {
+                let moved = point - alpha.origin;
+                alpha.tolerance = drag_tolerance(px_f64(moved.x), px_f64(moved.y));
+                self.flood_alpha(cx);
+                cx.notify();
+            }
+            return;
+        }
         let Some(at) = self.image_point(point) else {
             return;
         };
@@ -321,7 +415,7 @@ impl ImageView {
                     ));
                 }
             }
-            None => {}
+            Some(SelectionDrag::Alpha(_)) | None => {}
         }
         cx.notify();
     }
@@ -329,6 +423,12 @@ impl ImageView {
     /// Commit the drag: the live geometry becomes the selection, replacing
     /// whatever was there. Degenerate drags keep the previous selection.
     pub(super) fn selection_drag_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(SelectionDrag::Alpha(alpha)) = &mut self.selection.drag {
+            // Commits now, or when the flood at this tolerance lands.
+            alpha.released = true;
+            self.finish_alpha(cx);
+            return;
+        }
         let tool = self.selection.tool;
         let drag = self.selection.drag.take();
         if let (Some(tool), Some(drag)) = (tool, drag) {
@@ -347,46 +447,176 @@ impl ImageView {
                         _ => None,
                     }
                 }
+                SelectionDrag::Freehand { points } if tool == SelectionTool::SmartLasso => {
+                    self.snap_lasso(points, cx);
+                    None
+                }
                 SelectionDrag::Freehand { points } => ImageSelection::polygon(points),
+                SelectionDrag::Alpha(_) => None,
             };
             if let Some(selection) = committed {
                 self.selection.committed = Some(selection);
+                self.selection.tint = None;
             }
         }
         cx.notify();
     }
 
-    /// Instant Alpha commits on the press: flood the shown pixels from the
-    /// seed's color off the main thread; the resolved selection lands when
-    /// the decode returns.
-    fn commit_instant_alpha(&mut self, at: (f64, f64), cx: &mut Context<Self>) {
-        if self.selection.computing {
+    /// Snap a finished Smart Lasso path to the shown pixels' edges off the
+    /// main thread. A path too short to select anything is ignored.
+    fn snap_lasso(&mut self, points: Vec<(f64, f64)>, cx: &mut Context<Self>) {
+        if points.len() < 3 {
             return;
         }
-        let Some(job) = self.pixel_job() else {
+        let (Some(job), Some(dims)) = (self.pixel_job(), self.display_dimensions()) else {
             return;
         };
-        let seed = (at.0.round().max(0.0) as u32, at.1.round().max(0.0) as u32);
-        let tolerance = DEFAULT_INSTANT_ALPHA_TOLERANCE;
+        let (iw, ih, vw, vh) = self.image_and_view_size();
+        let (_, _, dw, _) = self.zoom.displayed_rect(iw, ih, vw, vh);
+        let radius = (SNAP_REACH * f64::from(dims.0) / dw.max(1.0))
+            .round()
+            .clamp(3.0, 32.0) as u32;
         let edits = self.edits.clone();
-        self.selection.computing = true;
-        cx.notify();
+        self.selection.cancel_gesture();
+        self.selection.snapping = true;
+        let generation = self.selection.generation;
         let work = cx.background_executor().spawn(async move {
-            let pixels = (job.decode)()?;
-            let pixels = edits.apply_to_pixels(pixels, 1.0);
-            Ok::<_, String>(ImageSelection::instant_alpha(seed, tolerance, &pixels))
+            let pixels = edits.apply_to_pixels((job.decode)()?, 1.0);
+            let outline = omni_core::smart_lasso::snap(&pixels, &points, radius);
+            Ok::<_, String>(ImageSelection::polygon(outline))
         });
         cx.spawn(async move |this, cx| {
-            let flooded = work.await;
+            let snapped = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.selection.computing = false;
-                if let Ok(Some(selection)) = flooded {
+                if this.selection.generation != generation {
+                    return;
+                }
+                this.selection.snapping = false;
+                if let Ok(Some(selection)) = snapped {
                     this.selection.committed = Some(selection);
+                    this.selection.tint = None;
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Instant Alpha starts on the press: decode the shown pixels once, then
+    /// flood from the seed as the drag moves the tolerance.
+    fn press_instant_alpha(
+        &mut self,
+        origin: gpui::Point<Pixels>,
+        at: (f64, f64),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.pixel_job() else {
+            return;
+        };
+        self.selection.cancel_gesture();
+        self.selection.committed = None;
+        self.selection.tint = None;
+        self.sweep_tints(cx);
+        self.selection.drag = Some(SelectionDrag::Alpha(AlphaDrag {
+            seed: (at.0.round().max(0.0) as u32, at.1.round().max(0.0) as u32),
+            origin,
+            tolerance: DEFAULT_INSTANT_ALPHA_TOLERANCE,
+            released: false,
+            pixels: None,
+            flooding: false,
+            preview: None,
+        }));
+        cx.notify();
+        let generation = self.selection.generation;
+        let edits = self.edits.clone();
+        let work = cx.background_executor().spawn(async move {
+            Ok::<_, String>(Arc::new(edits.apply_to_pixels((job.decode)()?, 1.0)))
+        });
+        cx.spawn(async move |this, cx| {
+            let decoded = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selection.generation != generation {
+                    return;
+                }
+                match (decoded, &mut this.selection.drag) {
+                    (Ok(pixels), Some(SelectionDrag::Alpha(alpha))) => {
+                        alpha.pixels = Some(pixels);
+                        this.flood_alpha(cx);
+                    }
+                    _ => this.selection.drag = None,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Flood at the drag's current tolerance. One flood runs at a time;
+    /// moves made meanwhile are picked up when it lands.
+    fn flood_alpha(&mut self, cx: &mut Context<Self>) {
+        let generation = self.selection.generation;
+        let Some(SelectionDrag::Alpha(alpha)) = &mut self.selection.drag else {
+            return;
+        };
+        let tolerance = alpha.tolerance;
+        let current = alpha.preview.as_ref().is_some_and(|p| p.0 == tolerance);
+        let Some(pixels) = alpha.pixels.clone() else {
+            return;
+        };
+        if alpha.flooding || current {
+            return;
+        }
+        alpha.flooding = true;
+        let seed = alpha.seed;
+        let work = cx.background_executor().spawn(async move {
+            ImageSelection::instant_alpha(seed, tolerance, &pixels).map(|selection| Flood {
+                tint: tint(&selection, &pixels),
+                selection,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let flood = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selection.generation != generation {
+                    return;
+                }
+                match (flood, &mut this.selection.drag) {
+                    (Some(flood), Some(SelectionDrag::Alpha(alpha))) => {
+                        alpha.flooding = false;
+                        this.selection.made.push(flood.tint.clone());
+                        alpha.preview = Some((tolerance, flood));
+                        this.flood_alpha(cx);
+                        this.finish_alpha(cx);
+                        this.sweep_tints(cx);
+                    }
+                    // The seed was off the image.
+                    _ => this.selection.drag = None,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Commit a released Instant Alpha drag once its flood is current.
+    fn finish_alpha(&mut self, cx: &mut Context<Self>) {
+        let ready = self.selection.alpha().is_some_and(|alpha| {
+            alpha.released
+                && alpha
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.0 == alpha.tolerance)
+        });
+        if !ready {
+            return;
+        }
+        if let Some(SelectionDrag::Alpha(alpha)) = self.selection.drag.take()
+            && let Some((_, flood)) = alpha.preview
+        {
+            self.selection.committed = Some(flood.selection);
+            self.selection.tint = Some(flood.tint);
+            cx.notify();
+        }
     }
 
     /// The selection outline, the live size readout and the Deselect
@@ -401,7 +631,25 @@ impl ImageView {
         let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
         let (sx, sy) = (dw / f64::from(dims.0), dh / f64::from(dims.1));
         let to_window = |at: (f64, f64)| (px((x + at.0 * sx) as f32), px((y + at.1 * sy) as f32));
-        let committed = self.selection.committed.as_ref();
+        let alpha = self.selection.alpha();
+        let preview = alpha.and_then(|a| a.preview.as_ref()).map(|p| &p.1);
+        let committed = preview
+            .map(|flood| &flood.selection)
+            .or(self.selection.committed.as_ref());
+        let tint = preview
+            .map(|flood| flood.tint.clone())
+            .or_else(|| self.selection.tint.clone())
+            .zip(committed.filter(|s| !s.is_inverted()))
+            .map(|(tint, selection)| {
+                let bounds = selection.bounds(dims);
+                let (left, top) = to_window((f64::from(bounds.x), f64::from(bounds.y)));
+                img(tint)
+                    .absolute()
+                    .left(left)
+                    .top(top)
+                    .w(px((f64::from(bounds.width) * sx) as f32))
+                    .h(px((f64::from(bounds.height) * sy) as f32))
+            });
         let live_rect = self.selection.live_rect();
         let bounds = live_rect.or_else(|| committed.map(|s| s.bounds(dims)));
         let outline = bounds.map(|bounds| {
@@ -464,13 +712,15 @@ impl ImageView {
             .absolute()
             .inset_0()
         });
-        let readout = if self.selection.computing {
-            "Sampling color…".to_owned()
+        let readout = if let Some(alpha) = alpha {
+            format!("Tolerance {}", alpha.tolerance)
+        } else if self.selection.snapping {
+            "Snapping to edges…".to_owned()
         } else {
             bounds.map_or_else(
                 || match self.selection.tool {
                     Some(SelectionTool::InstantAlpha) => {
-                        "Click a color to select similar pixels".to_owned()
+                        "Click a color; drag to adjust tolerance".to_owned()
                     }
                     _ => "Drag to select".to_owned(),
                 },
@@ -512,6 +762,7 @@ impl ImageView {
                 .absolute()
                 .inset_0()
                 .cursor_crosshair()
+                .children(tint)
                 .children(outline)
                 .children(path)
                 .child(
@@ -529,4 +780,19 @@ impl ImageView {
     }
 }
 
-use omni_core::image_edit::ImageEditOp as _;
+/// An accent wash over exactly the selected pixels, sized down for huge
+/// regions.
+fn tint(selection: &ImageSelection, pixels: &RgbaImage) -> Arc<RenderImage> {
+    let region = selection.region(pixels);
+    let bounds = region.bounds;
+    let step = bounds.width.max(bounds.height).div_ceil(TINT_SIDE).max(1);
+    let wash = RgbaImage::from_fn(
+        bounds.width.div_ceil(step),
+        bounds.height.div_ceil(step),
+        |x, y| {
+            let inside = region.contains(bounds.x + x * step, bounds.y + y * step);
+            image::Rgba([255, 45, 85, if inside { 110 } else { 0 }])
+        },
+    );
+    super::rgba_to_render_image(wash)
+}

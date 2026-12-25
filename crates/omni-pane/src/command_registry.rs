@@ -1151,6 +1151,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Image),
     ),
     spec(
+        "Smart Lasso Selection",
+        img(ImageViewCommand::SelectSmartLasso),
+        CommandScope::Viewer(ViewerKind::Image),
+    ),
+    spec(
         "Instant Alpha",
         img(ImageViewCommand::SelectInstantAlpha),
         CommandScope::Viewer(ViewerKind::Image),

@@ -1456,6 +1456,9 @@ impl ImageView {
         cx.on_release(|this, cx| {
             this.rail.clear(cx);
             this.drop_frames(None, cx);
+            this.selection.cancel_gesture();
+            this.selection.tint = None;
+            this.sweep_tints(cx);
             if let Some(image) = this.large_image.take() {
                 cx.drop_image(image, None);
             }
@@ -1561,6 +1564,7 @@ impl ImageView {
             ImageViewCommand::SelectRectangle
             | ImageViewCommand::SelectEllipse
             | ImageViewCommand::SelectLasso
+            | ImageViewCommand::SelectSmartLasso
             | ImageViewCommand::SelectInstantAlpha => self.can_select(),
             ImageViewCommand::InvertSelection
             | ImageViewCommand::CopySelection
@@ -2580,6 +2584,9 @@ impl ImageView {
             ImageViewCommand::SelectLasso => {
                 self.start_selection(selection::SelectionTool::Lasso, window, cx)
             }
+            ImageViewCommand::SelectSmartLasso => {
+                self.start_selection(selection::SelectionTool::SmartLasso, window, cx)
+            }
             ImageViewCommand::SelectInstantAlpha => {
                 self.start_selection(selection::SelectionTool::InstantAlpha, window, cx)
             }
@@ -3199,6 +3206,12 @@ impl ImageView {
                 "image-sel-lasso",
                 "Lasso",
                 ImageViewCommand::SelectLasso,
+                cx,
+            ))
+            .child(button(
+                "image-sel-smart-lasso",
+                "Smart Lasso",
+                ImageViewCommand::SelectSmartLasso,
                 cx,
             ))
             .child(button(

@@ -21,6 +21,18 @@ pub const MAX_INSTANT_ALPHA_TOLERANCE: u8 = 128;
 /// The tolerance a fresh Instant Alpha selection starts with.
 pub const DEFAULT_INSTANT_ALPHA_TOLERANCE: u8 = 32;
 
+/// Screen pixels of drag per step of tolerance.
+const DRAG_PER_TOLERANCE: f64 = 2.0;
+
+/// Instant Alpha's tolerance for a drag of `(dx, dy)` screen pixels from the
+/// press: right or down widens it, left or up narrows it.
+pub fn drag_tolerance(dx: f64, dy: f64) -> u8 {
+    let steps = (dx + dy) / DRAG_PER_TOLERANCE;
+    (f64::from(DEFAULT_INSTANT_ALPHA_TOLERANCE) + steps)
+        .round()
+        .clamp(0.0, f64::from(MAX_INSTANT_ALPHA_TOLERANCE)) as u8
+}
+
 /// The shape a selection covers, in displayed image pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectionMask {
@@ -71,9 +83,8 @@ impl SelectionMask {
         }
     }
 
-    /// Shape membership at `(x, y)`, ignoring the invert flag and treating
-    /// a Color shape as empty (its membership needs the pixels; [`super`]
-    /// callers precompute the flood instead).
+    /// Rectangle and ellipse membership at `(x, y)`, ignoring the invert
+    /// flag. Polygons fill by scanline and a Color shape needs the pixels.
     fn contains(&self, x: u32, y: u32) -> bool {
         match self {
             Self::Rectangle { rect } => {
@@ -91,33 +102,29 @@ impl SelectionMask {
                 let dy = (f64::from(y) + 0.5 - cy) / ry;
                 dx * dx + dy * dy <= 1.0
             }
-            Self::Polygon { points } => point_in_polygon(x, y, points),
-            Self::Color { .. } => false,
+            Self::Polygon { .. } | Self::Color { .. } => false,
         }
     }
 }
 
-/// Even-odd ray casting: cast left from the point, count edge crossings.
-fn point_in_polygon(x: u32, y: u32, points: &[(u32, u32)]) -> bool {
+/// Where the edges of a closed path cross the horizontal line `py`, sorted.
+/// A point is inside (even-odd) when an odd number lie to its right.
+fn crossings(py: f64, points: &[(u32, u32)]) -> Vec<f64> {
     if points.len() < 3 {
-        return false;
+        return Vec::new();
     }
-    let (px, py) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
-    let mut inside = false;
+    let mut at = Vec::new();
     let mut previous = points[points.len() - 1];
     for &point in points {
         let (ax, ay) = (f64::from(previous.0), f64::from(previous.1));
         let (bx, by) = (f64::from(point.0), f64::from(point.1));
-        let crosses = (ay > py) != (by > py);
-        if crosses {
-            let at_x = ax + (py - ay) * (bx - ax) / (by - ay);
-            if px < at_x {
-                inside = !inside;
-            }
+        if (ay > py) != (by > py) {
+            at.push(ax + (py - ay) * (bx - ax) / (by - ay));
         }
         previous = point;
     }
-    inside
+    at.sort_by(f64::total_cmp);
+    at
 }
 
 /// The pixels a flood from a seed color reached: membership over the
@@ -379,10 +386,30 @@ impl ImageSelection {
         let count = (bounds.width as usize) * (bounds.height as usize);
         let mut bits = Vec::with_capacity(count);
         for ly in 0..bounds.height {
+            // One scanline per row keeps many-vertex outlines cheap.
+            let row = match &self.mask {
+                SelectionMask::Polygon { points } => {
+                    crossings(f64::from(bounds.y + ly) + 0.5, points)
+                }
+                _ => Vec::new(),
+            };
+            let mut passed = 0;
             for lx in 0..bounds.width {
                 let (x, y) = (bounds.x + lx, bounds.y + ly);
+                while passed < row.len() && row[passed] <= f64::from(x) + 0.5 {
+                    passed += 1;
+                }
                 let inside = match &flood {
-                    Some(flood) => flood.contains(x, y),
+                    Some(flood) => {
+                        // An inverted region spans pixels outside the flood.
+                        let b = flood.bounds();
+                        (b.x..b.x + b.width).contains(&x)
+                            && (b.y..b.y + b.height).contains(&y)
+                            && flood.contains(x, y)
+                    }
+                    None if matches!(self.mask, SelectionMask::Polygon { .. }) => {
+                        (row.len() - passed) % 2 == 1
+                    }
                     None => self.mask.contains(x, y),
                 };
                 bits.push(inside != self.inverted);
@@ -406,7 +433,7 @@ impl ImageSelection {
     /// resolution onto a downscaled display raster, or back): geometry
     /// shrinks with the pixels, tolerance is scale-free.
     pub fn scaled(&self, scale: f64) -> Self {
-        let shrink = |v: u32| ((f64::from(v) * scale).round() as u32);
+        let shrink = |v: u32| (f64::from(v) * scale).round() as u32;
         let mask = match &self.mask {
             SelectionMask::Rectangle { rect } => SelectionMask::Rectangle {
                 rect: CropRect {
@@ -668,6 +695,15 @@ mod tests {
             !region.contains(0, 0),
             "opaque pixels with other colors stay out"
         );
+    }
+
+    #[test]
+    fn dragging_widens_and_narrows_the_tolerance_within_bounds() {
+        assert_eq!(drag_tolerance(0.0, 0.0), DEFAULT_INSTANT_ALPHA_TOLERANCE);
+        assert_eq!(drag_tolerance(40.0, 0.0), 52);
+        assert_eq!(drag_tolerance(0.0, -20.0), 22);
+        assert_eq!(drag_tolerance(9000.0, 9000.0), MAX_INSTANT_ALPHA_TOLERANCE);
+        assert_eq!(drag_tolerance(-9000.0, 0.0), 0);
     }
 
     // --- scaling (replay on downscaled rasters) ---

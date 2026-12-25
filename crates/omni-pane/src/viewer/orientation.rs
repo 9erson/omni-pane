@@ -173,6 +173,7 @@ impl ImageView {
         }
         // The selection is transient: its pixels changed under it (#449).
         self.selection.committed = None;
+        self.selection.cancel_gesture();
         // Markup selection and in-flight gestures are transient too: the
         // indices and the pixels they were drawn against just moved
         // (#454). The armed tool and palette color stay.

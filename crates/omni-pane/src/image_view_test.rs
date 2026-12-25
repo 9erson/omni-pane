@@ -1604,6 +1604,7 @@ fn selection_tools_arm_deselect_and_offer_in_the_palette(cx: &mut TestAppContext
         "Rectangular Selection",
         "Elliptical Selection",
         "Lasso Selection",
+        "Smart Lasso Selection",
         "Instant Alpha",
     ] {
         assert!(labels.iter().any(|l| l == row), "{row}");
@@ -2375,4 +2376,87 @@ fn multipage_tiff_save_copy_exports_the_view_and_save_still_refuses(cx: &mut Tes
     assert_eq!(std::fs::read(h.dir.join("scan.tiff")).unwrap(), original);
     let notice = cx.update(|cx| view.read(cx).edit_notice_text().unwrap());
     assert!(notice.contains("Save Image Copy"), "{}", notice);
+}
+
+#[gpui::test]
+fn smart_lasso_snaps_a_rough_outline_to_the_object(cx: &mut TestAppContext) {
+    let h = harness(cx, "sel-smart", "a.png", |dir| {
+        image::RgbaImage::from_fn(200, 160, |x, y| {
+            if (50..150).contains(&x) && (40..120).contains(&y) {
+                image::Rgba([0, 0, 255, 255])
+            } else {
+                image::Rgba([255, 0, 0, 255])
+            }
+        })
+        .save(dir.join("a.png"))
+        .unwrap();
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectSmartLasso);
+    assert_eq!(
+        cx.update(|cx| view.read(cx).armed_selection_tool()),
+        Some("Smart Lasso")
+    );
+    h.multi_drag(
+        cx,
+        &[
+            (47.0, 37.0),
+            (153.0, 37.0),
+            (153.0, 123.0),
+            (47.0, 123.0),
+            (47.0, 40.0),
+        ],
+    );
+    assert_eq!(
+        cx.update(|cx| view.read(cx).selection_bounds()),
+        Some(omni_core::media_transforms::CropRect {
+            x: 50,
+            y: 40,
+            width: 100,
+            height: 80
+        })
+    );
+    assert!(!cx.update(|cx| view.read(cx).is_dirty()));
+}
+
+#[gpui::test]
+fn dragging_instant_alpha_adjusts_the_tolerance(cx: &mut TestAppContext) {
+    // Three bands: the middle one is 20 from the seed, the last 40.
+    let h = harness(cx, "sel-alpha-drag", "a.png", |dir| {
+        image::RgbaImage::from_fn(30, 20, |x, _| {
+            image::Rgba([[200, 220, 240][(x / 10) as usize], 30, 30, 255])
+        })
+        .save(dir.join("a.png"))
+        .unwrap();
+    });
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::SelectInstantAlpha);
+    let start = cx.update(|cx| view.read(cx).window_point((4.0, 4.0)));
+    let drag = |cx: &mut TestAppContext, dx: f32| {
+        let end = start + gpui::point(gpui::px(dx), gpui::px(0.0));
+        let mut window = gpui::VisualTestContext::from_window(h.window.into(), cx);
+        window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+        window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let view = view.read(cx);
+            (
+                view.instant_alpha_tolerance(),
+                view.selection_bounds().map(|b| b.width),
+            )
+        })
+    };
+    assert_eq!(drag(cx, 0.0), (Some(32), Some(20)));
+    assert_eq!(drag(cx, 40.0), (Some(52), Some(30)), "right widens");
+    assert_eq!(drag(cx, -40.0), (Some(12), Some(10)), "left narrows");
+
+    // Escape abandons a drag in progress.
+    let mut window = gpui::VisualTestContext::from_window(h.window.into(), cx);
+    window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    h.keys(cx, "escape");
+    window.simulate_mouse_up(start, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
 }

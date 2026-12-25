@@ -113,7 +113,8 @@ impl ImageView {
         match &self.selection.drag {
             Some(SelectionDrag::Box { anchor, to }) => bounds(&[*anchor, *to]),
             Some(SelectionDrag::Freehand { points }) => bounds(points),
-            None => self
+            // An Instant Alpha drag shows its own preview.
+            Some(SelectionDrag::Alpha(_)) | None => self
                 .selection
                 .committed
                 .as_ref()
