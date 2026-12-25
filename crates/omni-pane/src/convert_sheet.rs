@@ -1828,7 +1828,10 @@ impl Workspace {
             RouteProvider::Image { .. }
             | RouteProvider::PdfStamp
             | RouteProvider::TextExport { .. }
-            | RouteProvider::Table { .. } => {
+            | RouteProvider::Table { .. }
+            | RouteProvider::PdfCompress
+            | RouteProvider::Archive { .. }
+            | RouteProvider::Font { .. } => {
                 let draft = if matches!(opt.provider, RouteProvider::TextExport { .. }) {
                     let Some(snapshot) = editor_snapshot else {
                         self.report_toast("Missing text snapshot", cx);
@@ -2042,69 +2045,7 @@ impl Workspace {
                     },
                 )
             }
-            RouteProvider::Font { target } => {
-                let engines = crate::engines::current_registry(cx);
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::CpuBounded,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let staged = stage.file(&crate::name(&wanted));
-                        omni_core::fonts::convert_file(
-                            engines,
-                            source,
-                            &staged,
-                            target,
-                            &values,
-                            &|| ctx.is_cancelled(),
-                        )?;
-                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                        Ok(())
-                    },
-                )
-            }
             RouteProvider::PdfExport(kind) => crate::pdf::job(title, base_path, kind, values),
-            RouteProvider::PdfCompress => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::CpuBounded,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let settings = omni_core::pdf_compress::Settings::from_values(&values);
-                    let input = omni_core::pdf_compress::load_file(source)?;
-                    ctx.step("Compressing");
-                    let done =
-                        omni_core::pdf_compress::compress(&input, &settings, &mut |fraction| {
-                            ctx.check()?;
-                            ctx.fraction(fraction);
-                            Ok(())
-                        })?;
-                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                    let staged = stage.file(&crate::name(&wanted));
-                    std::fs::write(&staged, &done.bytes).map_err(|e| e.to_string())?;
-                    ctx.check()?;
-                    let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    let mut message = crate::jobs::size_delta_message(source, &output);
-                    if !done.reduced {
-                        message.push_str(" · already optimized, no further reduction");
-                    }
-                    ctx.completion_message(message);
-                    Ok(())
-                },
-            ),
-            RouteProvider::Archive { target } => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::CpuBounded,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    omni_core::archive_convert::publish_repack(
-                        ctx, source, target, &values, &wanted,
-                    )
-                },
-            ),
             RouteProvider::Viewer { .. }
             | RouteProvider::WebPdf
             | RouteProvider::Capture

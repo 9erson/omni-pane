@@ -27,6 +27,23 @@ fn fixture(dir: &Path, name: &str) -> PathBuf {
         "png" => png(&path),
         "json" => std::fs::write(&path, "{\"a\":1}").unwrap(),
         "csv" => std::fs::write(&path, "a,b\n1,2\n").unwrap(),
+        "ttf" => std::fs::write(&path, crate::fonts::fixtures::minimal_ttf("Sample")).unwrap(),
+        "zip" => {
+            let member = dir.join("member.txt");
+            std::fs::write(&member, "hello").unwrap();
+            let entries =
+                [crate::archive_create::Entry::file(&member, "member.txt".into()).unwrap()];
+            let packed = dir.join("packed.zip");
+            let source = member.clone();
+            finish(Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                "Zip",
+                vec![source],
+                move |ctx, _| crate::archive_create::pack_zip(ctx, &entries, &packed, None),
+            ));
+            std::fs::rename(dir.join("packed.zip"), &path).unwrap();
+        }
         "pdf" => {
             let image = dir.join("page.png");
             png(&image);
@@ -130,6 +147,30 @@ const CASES: &[Case] = &[
         set: &[],
         wanted: "picked.tsv",
         starts_with: b"a\tb",
+    },
+    Case {
+        source: "a.zip",
+        operation: OperationKind::Convert,
+        target: FormatId::Tar,
+        set: &[],
+        wanted: "picked.tar",
+        starts_with: b"member.txt",
+    },
+    Case {
+        source: "a.ttf",
+        operation: OperationKind::Convert,
+        target: FormatId::Woff,
+        set: &[],
+        wanted: "picked.woff",
+        starts_with: b"wOFF",
+    },
+    Case {
+        source: "a.pdf",
+        operation: OperationKind::Optimize,
+        target: FormatId::Pdf,
+        set: &[],
+        wanted: "picked.pdf",
+        starts_with: b"%PDF",
     },
     Case {
         source: "a.pdf",
@@ -289,4 +330,67 @@ fn a_route_that_needs_the_app_is_refused() {
             "Export one file at a time",
         ]
     );
+}
+
+/// A machine with no engine installed.
+struct NoTools;
+
+impl crate::tools::ToolProbe for NoTools {
+    fn locate(&self, _: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn query(&self, _: crate::tools::ToolId, _: &Path, _: &[&str]) -> Option<String> {
+        None
+    }
+}
+
+fn no_tools() -> &'static ToolRegistry {
+    Box::leak(Box::new(ToolRegistry::new(NoTools)))
+}
+
+#[test]
+fn compressing_a_small_pdf_says_it_was_already_optimized() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture(dir.path(), "a.pdf");
+    let (route, values) = route(&source, OperationKind::Optimize, FormatId::Pdf);
+    let wanted = dir.path().join("small.pdf");
+    // Compress once so that the second pass has nothing left to do.
+    finish(job(
+        tools(),
+        file_job(&source, route, values.clone(), &wanted),
+    ));
+
+    let again = dir.path().join("again.pdf");
+    let record = finish(job(tools(), file_job(&wanted, route, values, &again)));
+
+    let message = record.message.unwrap();
+    assert!(message.starts_with("Wrote again.pdf ("), "{message}");
+    assert!(
+        message.ends_with(" · already optimized, no further reduction"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_missing_tool_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture(dir.path(), "a.ttf");
+    let (route, mut values) = route(&source, OperationKind::Convert, FormatId::Woff);
+    values.insert(
+        "unicodes".to_owned(),
+        OptionValue::Text("U+0041".to_owned()),
+    );
+    values.insert(
+        "subset".to_owned(),
+        OptionValue::Choice("custom".to_owned()),
+    );
+    let wanted = dir.path().join("a.woff");
+
+    let record = finish(job(no_tools(), file_job(&source, route, values, &wanted)));
+
+    assert_eq!(record.state, JobState::Failed);
+    let outcomes = format!("{:?}", record.outcomes);
+    assert!(outcomes.contains("fontTools"), "{outcomes}");
+    assert!(!wanted.exists());
 }

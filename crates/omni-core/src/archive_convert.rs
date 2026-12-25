@@ -165,29 +165,5 @@ pub(crate) fn repack(
     Ok(skipped)
 }
 
-/// [`repack`] one archive and publish it as `wanted`, numbered around
-/// whatever is already there, naming what was left out.
-pub fn publish_repack(
-    ctx: &JobContext,
-    source: &Path,
-    target: FormatId,
-    values: &OptionValues,
-    wanted: &Path,
-) -> Result<(), String> {
-    let stage = JobStage::beside(wanted).map_err(|e| e.to_string())?;
-    let name = wanted.file_name().ok_or("Missing file name")?;
-    let staged = stage.file(&name.to_string_lossy());
-    let skipped = repack(ctx, source, target, values, &staged)?;
-    let output = ctx.publish(&staged, wanted, Collision::NumberFrom(1))?;
-    if let Some(first) = skipped.first() {
-        ctx.completion_message(format!(
-            "Created {} · {} skipped ({first})",
-            output.file_name().unwrap_or_default().to_string_lossy(),
-            skipped.len()
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

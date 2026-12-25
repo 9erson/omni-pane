@@ -73,22 +73,53 @@ pub struct Converted {
 #[derive(Debug)]
 enum Note {
     None,
-    /// Optimizing: the size of what was read.
+    /// Optimizing or compressing: the size of what was read.
     Sized {
         before: u64,
+        /// Compression could not make the file smaller.
+        already_optimized: bool,
     },
+    /// Archive members left out of a repack, with why.
+    Skipped(Vec<String>),
 }
 
 impl Converted {
+    /// Compression found nothing left to take out.
+    pub fn already_optimized(&self) -> bool {
+        matches!(
+            self.note,
+            Note::Sized {
+                already_optimized: true,
+                ..
+            }
+        )
+    }
+
     /// The completion note, once the first output is published as `output`.
     pub fn message(&self, output: &Path) -> Option<String> {
-        match self.note {
+        match &self.note {
             Note::None => None,
-            Note::Sized { before } => Some(format!(
-                "Wrote {} ({})",
-                name_of(output),
-                size_delta_summary(before, len(output))
-            )),
+            Note::Sized {
+                before,
+                already_optimized,
+            } => {
+                let mut message = format!(
+                    "Wrote {} ({})",
+                    name_of(output),
+                    size_delta_summary(*before, len(output))
+                );
+                if *already_optimized {
+                    message.push_str(" · already optimized, no further reduction");
+                }
+                Some(message)
+            }
+            Note::Skipped(skipped) => skipped.first().map(|first| {
+                format!(
+                    "Created {} · {} skipped ({first})",
+                    name_of(output),
+                    skipped.len()
+                )
+            }),
         }
     }
 }
@@ -146,6 +177,7 @@ pub fn execute(
             if route.operation == OperationKind::Optimize {
                 note = Note::Sized {
                     before: len(&input),
+                    already_optimized: false,
                 };
             }
             staged
@@ -200,6 +232,40 @@ pub fn execute(
             write(&staged, out)?;
             staged
         }
+        RouteProvider::PdfCompress => {
+            let settings = crate::pdf_compress::Settings::from_values(values);
+            let input = crate::pdf_compress::load_file(source.path)?;
+            let done = crate::pdf_compress::compress(&input, &settings, &mut |fraction| {
+                ctx.check()?;
+                ctx.fraction(fraction);
+                Ok(())
+            })?;
+            let staged = stage.file(&name);
+            write(&staged, &done.bytes)?;
+            note = Note::Sized {
+                before: len(source.path),
+                already_optimized: !done.reduced,
+            };
+            staged
+        }
+        RouteProvider::Archive { target } => {
+            let staged = stage.file(&name);
+            note = Note::Skipped(crate::archive_convert::repack(
+                ctx,
+                source.path,
+                target,
+                values,
+                &staged,
+            )?);
+            staged
+        }
+        RouteProvider::Font { target } => {
+            let staged = stage.file(&name);
+            crate::fonts::convert_file(tools, source.path, &staged, target, values, &|| {
+                ctx.is_cancelled()
+            })?;
+            staged
+        }
         RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
         RouteProvider::Capture | RouteProvider::Website => {
             return Err("Capture one page at a time".into());
@@ -211,19 +277,27 @@ pub fn execute(
         RouteProvider::PlannedOnly => {
             return Err(format!("{} output is not available yet", target.label()));
         }
-        // Not moved yet: batches and the sheet run these themselves.
+        // Not moved yet: run by the batch's own arms.
         RouteProvider::Office { .. }
         | RouteProvider::Audio { .. }
         | RouteProvider::Video { .. }
         | RouteProvider::Ffmpeg { .. }
         | RouteProvider::Vector { .. }
-        | RouteProvider::Font { .. }
         | RouteProvider::Slides { .. }
-        | RouteProvider::Archive { .. }
-        | RouteProvider::Book { .. }
-        | RouteProvider::PdfCompress => return Err("Not moved to the route executor".into()),
+        | RouteProvider::Book { .. } => {
+            let staged = stage.file(&name);
+            crate::convert::batch::produce(
+                ctx,
+                tools,
+                source.path,
+                target,
+                route.provider,
+                values,
+                &staged,
+            )?;
+            staged
+        }
     };
-    let _ = tools;
     Ok(Converted {
         outputs: vec![Output { path: staged, name }],
         note,
@@ -293,6 +367,9 @@ pub fn job(tools: &'static ToolRegistry, file: FileJob) -> Job {
         title,
         vec![source],
         move |ctx, path| {
+            if route.provider == RouteProvider::PdfCompress {
+                ctx.step("Compressing");
+            }
             let source = Source {
                 path,
                 format,
