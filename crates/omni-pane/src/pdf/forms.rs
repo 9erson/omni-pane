@@ -1164,7 +1164,7 @@ impl PdfView {
                             .border_color(gpui::rgba(0x3b82f688))
                             .cursor_pointer()
                             .child(SharedString::from(value.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_press(cx.listener(move |this, _, window, cx| {
                                 this.apply_autofill_suggestion(value.clone(), window, cx);
                             })),
                     );
@@ -1215,7 +1215,7 @@ impl PdfView {
                         .when(chosen, |el| el.bg(gpui::rgba(0x3b82f633)))
                         .hover(|el| el.bg(gpui::rgba(0x94a3b833)))
                         .child(SharedString::from(label))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_press(cx.listener(move |this, _, window, cx| {
                             if let Some(index) = this.form_choice.take() {
                                 let value = FormFieldValue::Selection(option.clone());
                                 this.set_form_value(index, value, window, cx);

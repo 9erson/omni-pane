@@ -4,6 +4,8 @@
 //! through a managed job that either swaps each file for a checked private copy
 //! (`Save`) or publishes a new sibling (`Save Copy`).
 
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::text_input::SetText as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,7 +16,7 @@ use gpui::{
     ParentElement, Styled, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable,
+    ActiveTheme,
     button::ButtonVariants,
     input::{Input, InputState},
 };
@@ -598,7 +600,7 @@ pub(crate) fn render_overlay_metadata(
                         )
                         .label("Clear all")
                         .when(cleared, |button| button.primary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if let Some(sheet) = this.metadata_sheet() {
                                 if !sheet.cleared.remove(&field) {
                                     sheet.cleared.insert(field);
@@ -625,7 +627,7 @@ pub(crate) fn render_overlay_metadata(
             crate::ui::labeled_button(("metadata-strip", index), gpui_component::Size::XSmall)
                 .label(strip_label(scope))
                 .when(chosen, |button| button.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     if let Some(sheet) = this.metadata_sheet() {
                         sheet.strip = (sheet.strip != Some(scope)).then_some(scope);
                         cx.notify();
@@ -715,20 +717,24 @@ pub(crate) fn render_overlay_metadata(
                 .child(
                     crate::ui::labeled_button("metadata-cancel", gpui_component::Size::Small)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.close_metadata_sheet(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.close_metadata_sheet(w, cx))),
                 )
                 .child(
                     crate::ui::labeled_button("metadata-copy", gpui_component::Size::Small)
                         .label("Save Copy")
-                        .disabled(blocked)
-                        .on_click(cx.listener(|this, _, w, cx| this.save_metadata(true, w, cx))),
+                        .on_press_unless(
+                            blocked,
+                            cx.listener(|this, _, w, cx| this.save_metadata(true, w, cx)),
+                        ),
                 )
                 .child(
                     crate::ui::labeled_button("metadata-save", gpui_component::Size::Small)
                         .primary()
                         .label("Save")
-                        .disabled(blocked)
-                        .on_click(cx.listener(|this, _, w, cx| this.save_metadata(false, w, cx))),
+                        .on_press_unless(
+                            blocked,
+                            cx.listener(|this, _, w, cx| this.save_metadata(false, w, cx)),
+                        ),
                 ),
         )
         .into_any_element()

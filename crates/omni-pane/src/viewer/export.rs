@@ -7,6 +7,8 @@
 use super::ImageView;
 use crate::commands::Command;
 use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::OnTick as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
@@ -14,7 +16,7 @@ use gpui::{
     Subscription, Task, Window, actions, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable as _, Selectable as _, Sizable,
+    ActiveTheme, Selectable as _, Sizable,
     button::ButtonVariants as _,
     checkbox::Checkbox,
     input::{Escape, Input, InputEvent, InputState},
@@ -442,10 +444,12 @@ impl ImageView {
                             format!("All {count} {noun}"),
                             settings.all_frames,
                         )
-                        .disabled(!format.holds_all(dialog.source))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.change_export(|s| s.all_frames = true, cx)
-                        })),
+                        .on_press_unless(
+                            !format.holds_all(dialog.source),
+                            cx.listener(|this, _, _, cx| {
+                                this.change_export(|s| s.all_frames = true, cx)
+                            }),
+                        ),
                     ),
             );
         }
@@ -465,7 +469,7 @@ impl ImageView {
                 Checkbox::new("image-export-alpha")
                     .label("Keep transparency")
                     .checked(settings.keep_alpha)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    .on_tick(cx.listener(|this, checked: &bool, _, cx| {
                         let checked = *checked;
                         this.change_export(|s| s.keep_alpha = checked, cx)
                     })),

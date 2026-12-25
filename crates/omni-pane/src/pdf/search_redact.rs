@@ -3,6 +3,7 @@
 //! that the written file no longer holds them. Matched text stays in viewer
 //! memory: it is never logged or stored.
 use super::*;
+use crate::surface_a11y::OnTick as _;
 use gpui_component::{checkbox::Checkbox, input::Escape};
 use omni_core::pdf_edit::{PdfEditOp, PdfPageEntry};
 use omni_core::pdf_redact::RedactionMark;
@@ -465,7 +466,7 @@ impl PdfView {
                 Checkbox::new(("pdf-redact-pattern", i))
                     .label(builtin.label())
                     .checked(panel.builtins[i])
-                    .on_click(
+                    .on_tick(
                         cx.listener(move |this, _: &bool, _, cx| this.toggle_redact_pattern(i, cx)),
                     ),
             );
@@ -494,7 +495,7 @@ impl PdfView {
                                 Checkbox::new(("pdf-redact-hit", i))
                                     .label(label)
                                     .checked(row.ticked)
-                                    .on_click(cx.listener(move |this, ticked: &bool, _, cx| {
+                                    .on_tick(cx.listener(move |this, ticked: &bool, _, cx| {
                                         this.tick_redact_hit(i, *ticked, cx)
                                     })),
                             ),
@@ -534,7 +535,7 @@ impl PdfView {
                         Checkbox::new("pdf-redact-regex")
                             .label("Regular expression")
                             .checked(panel.regex)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            .on_tick(cx.listener(|this, checked: &bool, _, cx| {
                                 if let Some(panel) = &mut this.search_panel {
                                     panel.regex = *checked;
                                     cx.notify();
@@ -543,13 +544,15 @@ impl PdfView {
                     )
                     .child(
                         crate::ui::labeled_button("pdf-redact-find", gpui_component::Size::Small)
-                            .disabled(panel.searching)
                             .label(if panel.searching {
                                 "Searching…"
                             } else {
                                 "Find"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.search_for_redactions(cx))),
+                            .on_press_unless(
+                                panel.searching,
+                                cx.listener(|this, _, _, cx| this.search_for_redactions(cx)),
+                            ),
                     ),
             )
             .when_some(panel.message.clone(), |el, message| {
@@ -564,30 +567,32 @@ impl PdfView {
                     .child(
                         crate::ui::labeled_button("pdf-redact-mark", gpui_component::Size::Small)
                             .primary()
-                            .disabled(ticked == 0 || self.page_mutation)
                             .label(format!("Mark {ticked} for Redaction"))
-                            .on_click(cx.listener(|this, _, w, cx| this.mark_redact_hits(w, cx))),
+                            .on_press_unless(
+                                ticked == 0 || self.page_mutation,
+                                cx.listener(|this, _, w, cx| this.mark_redact_hits(w, cx)),
+                            ),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-redact-all", gpui_component::Size::Small)
-                            .disabled(ticked == rows)
                             .label("Select All")
-                            .on_click(
+                            .on_press_unless(
+                                ticked == rows,
                                 cx.listener(|this, _, _, cx| this.tick_all_redact_hits(true, cx)),
                             ),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-redact-none", gpui_component::Size::Small)
-                            .disabled(ticked == 0)
                             .label("Select None")
-                            .on_click(
+                            .on_press_unless(
+                                ticked == 0,
                                 cx.listener(|this, _, _, cx| this.tick_all_redact_hits(false, cx)),
                             ),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-redact-close", gpui_component::Size::Small)
                             .label("Close")
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, w, cx| this.close_search_redact(w, cx)),
                             ),
                     ),

@@ -1069,7 +1069,7 @@ impl PdfView {
                     })
                     .accessibility_label("Draw")
                     .toggled(mode == CaptureMode::Draw)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.set_capture_mode(CaptureMode::Draw, cx);
                     })),
             )
@@ -1082,7 +1082,7 @@ impl PdfView {
                     })
                     .accessibility_label("Type")
                     .toggled(mode == CaptureMode::Type)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.set_capture_mode(CaptureMode::Type, cx);
                     })),
             )
@@ -1090,7 +1090,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("sig-close", gpui_component::Size::Small)
                     .label("Close")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_signature_capture(cx))),
+                    .on_press(cx.listener(|this, _, _, cx| this.close_signature_capture(cx))),
             );
         card = card.child(tabs);
 
@@ -1145,12 +1145,12 @@ impl PdfView {
                     .child(
                         crate::ui::labeled_button("sig-clear", gpui_component::Size::Small)
                             .label("Clear")
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_capture(cx))),
+                            .on_press(cx.listener(|this, _, _, cx| this.clear_capture(cx))),
                     )
                     .child(
                         crate::ui::labeled_button("sig-device", gpui_component::Size::Small)
                             .label("From iPhone or iPad…")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.capture_signature_from_device(
                                     omni_core::device_import::DeviceSource::Device,
                                     window,
@@ -1161,7 +1161,7 @@ impl PdfView {
                     .child(
                         crate::ui::labeled_button("sig-camera", gpui_component::Size::Small)
                             .label("From Camera…")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.capture_signature_from_device(
                                     omni_core::device_import::DeviceSource::Camera,
                                     window,
@@ -1185,7 +1185,7 @@ impl PdfView {
                 .child(
                     crate::ui::labeled_button("sig-font", gpui_component::Size::Small)
                         .label(format!("Font: {font_label}"))
-                        .on_click(cx.listener(|this, _, _, cx| this.cycle_capture_font(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.cycle_capture_font(cx))),
                 );
         }
 
@@ -1199,7 +1199,7 @@ impl PdfView {
             .child(
                 crate::ui::labeled_button("sig-save", gpui_component::Size::Small)
                     .label("Save & Place")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                    .on_press(cx.listener(|this, _, window, cx| {
                         this.commit_signature_capture(window, cx);
                     })),
             );
@@ -1238,7 +1238,7 @@ impl PdfView {
                         )
                         .label("Place")
                         .accessibility_label(format!("Place {name}"))
-                        .on_click(cx.listener(
+                        .on_press(cx.listener(
                             move |this, _, window, cx| {
                                 this.place_saved_signature(index, window, cx);
                             },
@@ -1251,7 +1251,7 @@ impl PdfView {
                         )
                         .label("Delete")
                         .accessibility_label(format!("Delete {name}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.delete_saved_signature(index, cx);
                         })),
                     ),

@@ -220,14 +220,14 @@ impl PdfView {
                         .small(),
                 ),
             )
-            .child(button("pdf-merge-up", "↑", "Move up").on_click(
+            .child(button("pdf-merge-up", "↑", "Move up").on_press(
                 cx.listener(move |this, _, _, cx| this.edit_merge(|p| p.shift(i, false), cx)),
             ))
-            .child(button("pdf-merge-down", "↓", "Move down").on_click(
+            .child(button("pdf-merge-down", "↓", "Move down").on_press(
                 cx.listener(move |this, _, _, cx| this.edit_merge(|p| p.shift(i, true), cx)),
             ))
             .child(
-                button("pdf-merge-remove", "Remove", "Remove").on_click(cx.listener(
+                button("pdf-merge-remove", "Remove", "Remove").on_press(cx.listener(
                     move |this, _, _, cx| {
                         this.edit_merge(
                             |p| {
@@ -281,18 +281,18 @@ impl PdfView {
                     .child(
                         crate::ui::labeled_button("pdf-merge-add", gpui_component::Size::Small)
                             .label("Add PDFs…")
-                            .on_click(cx.listener(|this, _, w, cx| this.pick_merge_files(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.pick_merge_files(w, cx))),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-merge-run", gpui_component::Size::Small)
                             .primary()
                             .label("Merge")
-                            .on_click(cx.listener(|this, _, w, cx| this.submit_merge(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.submit_merge(w, cx))),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-merge-cancel", gpui_component::Size::Small)
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
                     ),
             )
             .into_any_element()

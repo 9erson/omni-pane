@@ -6,6 +6,8 @@
 
 use super::{ImageView, encode_image_bytes};
 use crate::commands::Command;
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::OnTick as _;
 use crate::text_input::SetText as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
@@ -412,7 +414,7 @@ impl ImageView {
                             gpui_component::Size::XSmall,
                         )
                         .label(dialog.sheet.unit().label())
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.cycle_sheet_unit(window, cx)),
                         ),
                     ),
@@ -423,7 +425,7 @@ impl ImageView {
                 Checkbox::new("image-resize-lock")
                     .label("Keep aspect ratio")
                     .checked(dialog.sheet.locked())
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    .on_tick(cx.listener(|this, checked: &bool, _, cx| {
                         if let Some(dialog) = &mut this.resize_dialog {
                             dialog.sheet.set_locked(*checked);
                             cx.notify();
@@ -434,7 +436,7 @@ impl ImageView {
                 Checkbox::new("image-resize-resample")
                     .label("Resample image")
                     .checked(dialog.sheet.resample())
-                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                    .on_tick(cx.listener(|this, checked: &bool, window, cx| {
                         this.set_sheet_resample(*checked, window, cx)
                     })),
             )
@@ -458,7 +460,7 @@ impl ImageView {
                         )
                         .primary()
                         .label("Resize")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.apply_resize_dialog(window, cx)),
                         ),
                     )
@@ -468,7 +470,7 @@ impl ImageView {
                             gpui_component::Size::Small,
                         )
                         .label("Cancel")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.close_resize_dialog(window, cx)),
                         ),
                     ),

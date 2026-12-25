@@ -20,6 +20,7 @@
 //! leaked — pdfium detaches them and the document frees them on close.
 
 use super::*;
+use crate::surface_a11y::OnTick as _;
 use omni_core::pdf_edit::PdfEditOp;
 use omni_core::pdf_markup::{ShapeDraft, ShapeGeometry, ShapeKind};
 use omni_core::pdf_redact::{DecodedImage, PageScrub, RedactionMark};
@@ -632,7 +633,7 @@ impl PdfView {
                         gpui_component::checkbox::Checkbox::new("pdf-redaction-strip")
                             .label("Also remove document IDs and other hidden data")
                             .checked(confirm.strip)
-                            .on_click(cx.listener(|this, strip: &bool, _, cx| {
+                            .on_tick(cx.listener(|this, strip: &bool, _, cx| {
                                 if let Some(confirm) = &mut this.redaction_confirm {
                                     confirm.strip = *strip;
                                     cx.notify();
@@ -650,26 +651,26 @@ impl PdfView {
                                     gpui_component::Size::Small,
                                 )
                                 .primary()
-                                .disabled(self.saving_pdf || self.page_mutation)
                                 .label(if self.saving_pdf {
                                     "Saving…"
                                 } else {
                                     "Redact and Save"
                                 })
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                .on_press_unless(
+                                    self.saving_pdf || self.page_mutation,
+                                    cx.listener(|this, _, _, cx| {
                                         let _ = this.save_edits_redacted(cx);
-                                    },
-                                )),
+                                    }),
+                                ),
                             )
                             .child(
                                 crate::ui::labeled_button(
                                     "pdf-redaction-copy",
                                     gpui_component::Size::Small,
                                 )
-                                .disabled(self.saving_pdf || self.page_mutation)
                                 .label("Save Redacted Copy")
-                                .on_click(
+                                .on_press_unless(
+                                    self.saving_pdf || self.page_mutation,
                                     cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
                                 ),
                             )
@@ -678,11 +679,13 @@ impl PdfView {
                                     "pdf-redaction-cancel",
                                     gpui_component::Size::Small,
                                 )
-                                .disabled(self.saving_pdf)
                                 .label("Cancel")
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| this.cancel_redaction_confirmation(cx),
-                                )),
+                                .on_press_unless(
+                                    self.saving_pdf,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_redaction_confirmation(cx)
+                                    }),
+                                ),
                             ),
                     ),
             )

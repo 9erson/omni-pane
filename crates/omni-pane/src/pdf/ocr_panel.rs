@@ -142,7 +142,7 @@ impl PdfView {
                     mode.label().into(),
                     self.ocr.options.mode == mode,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.ocr.options.mode = mode;
                     cx.notify();
                 })),
@@ -162,7 +162,7 @@ impl PdfView {
                     "Auto-Detect".into(),
                     chosen.is_empty(),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.ocr.options.languages.clear();
                     this.ocr.pick_languages = false;
                     cx.notify();
@@ -178,7 +178,7 @@ impl PdfView {
                     },
                     !chosen.is_empty(),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_press(cx.listener(|this, _, _, cx| {
                     this.ocr.pick_languages = !this.ocr.pick_languages;
                     cx.notify();
                 })),
@@ -204,7 +204,7 @@ impl PdfView {
                         let tag = tag.clone();
                         all = all.child(
                             choice(("pdf-ocr-language", i).into(), label, place.is_some())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_press(cx.listener(move |this, _, _, cx| {
                                     let chosen = &mut this.ocr.options.languages;
                                     match chosen.iter().position(|t| *t == tag) {
                                         Some(at) => {
@@ -235,7 +235,7 @@ impl PdfView {
                     label.into(),
                     self.ocr.then == then,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     this.ocr.then = then;
                     cx.notify();
                 })),
@@ -286,7 +286,7 @@ impl PdfView {
         .map(|(id, label, format)| {
             crate::ui::labeled_button(id, gpui_component::Size::Small)
                 .label(label)
-                .on_click(cx.listener(move |this, _, w, cx| {
+                .on_press(cx.listener(move |this, _, w, cx| {
                     if let Some(review) = &this.ocr.review {
                         let pages = review.pages.clone();
                         this.start_export(format, pages, None, w, cx);
@@ -297,7 +297,7 @@ impl PdfView {
         buttons.push(
             crate::ui::labeled_button("pdf-ocr-apply", gpui_component::Size::Small)
                 .label("Apply to Document")
-                .on_click(cx.listener(|this, _, w, cx| this.apply_ocr(w, cx))),
+                .on_press(cx.listener(|this, _, w, cx| this.apply_ocr(w, cx))),
         );
         buttons
     }

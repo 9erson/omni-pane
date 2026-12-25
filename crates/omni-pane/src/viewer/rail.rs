@@ -3,6 +3,7 @@
 //! visible range keep thumbnail textures or pending decode tasks. Frame rows
 //! paint straight from the decoded animation, so they hold nothing extra.
 use super::*;
+use crate::surface_a11y::OnPress as _;
 use crate::viewer_commands::ViewerCommand;
 use gpui::Role;
 use gpui::StatefulInteractiveElement as _;
@@ -172,7 +173,7 @@ impl ImageView {
                 .hover(|s| s.bg(cx.theme().muted))
                 .child(thumbnail)
                 .child(format!("{} · {delay} ms", index + 1))
-                .on_click(move |_, window, cx| {
+                .on_press(move |_, window, cx| {
                     if let Some(run) = &run {
                         run(
                             Command::Viewer(ViewerCommand::Image(ImageViewCommand::SelectFrame(
@@ -285,7 +286,7 @@ impl ImageView {
             .hover(|s| s.bg(cx.theme().muted))
             .child(slot)
             .child((index + 1).to_string())
-            .on_click(move |_, window, cx| {
+            .on_press(move |_, window, cx| {
                 if let Some(run) = &run {
                     run(
                         Command::Viewer(ViewerCommand::Image(

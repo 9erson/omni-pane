@@ -2,6 +2,8 @@
 //! sheet picks the output format (and, for a merge, the track order and join),
 //! then a managed job writes new sibling files. Sources are only read.
 
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -340,7 +342,7 @@ fn choices<T: Clone + PartialEq + 'static>(
                 .aria_selected(chosen)
                 .label(label)
                 .when(chosen, |b| b.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_press(cx.listener(move |this, _, _, cx| {
                     let value = value.clone();
                     this.edit_audio_sheet(|sheet| apply(sheet, value), cx);
                 }))
@@ -409,14 +411,14 @@ fn track_rows(sheet: &AudioJoinSheet, cx: &mut Context<Workspace>) -> AnyElement
                     .child(
                         step("audio-join-up", "↑", -1)
                             .accessibility_label(format!("Move {} up", crate::name(track)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.edit_audio_sheet(|s| s.move_track(i, -1), cx);
                             })),
                     )
                     .child(
                         step("audio-join-down", "↓", 1)
                             .accessibility_label(format!("Move {} down", crate::name(track)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_press(cx.listener(move |this, _, _, cx| {
                                 this.edit_audio_sheet(|s| s.move_track(i, 1), cx);
                             })),
                     )
@@ -427,7 +429,7 @@ fn track_rows(sheet: &AudioJoinSheet, cx: &mut Context<Workspace>) -> AnyElement
                         )
                         .label("Remove")
                         .accessibility_label(format!("Remove {}", crate::name(track)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.edit_audio_sheet(|s| s.remove_track(i), cx);
                         })),
                     )
@@ -583,7 +585,7 @@ pub(crate) fn render_overlay_audio_join(
                 div().flex().child(
                     crate::ui::labeled_button("audio-join-add", gpui_component::Size::XSmall)
                         .label("Add Files…")
-                        .on_click(cx.listener(|this, _, w, cx| this.add_merge_tracks(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.add_merge_tracks(w, cx))),
                 ),
             )
         })
@@ -605,14 +607,16 @@ pub(crate) fn render_overlay_audio_join(
                 .child(
                     crate::ui::labeled_button("audio-join-cancel", gpui_component::Size::Small)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.close_audio_sheet(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.close_audio_sheet(w, cx))),
                 )
                 .child(
                     crate::ui::labeled_button("audio-join-run", gpui_component::Size::Small)
                         .primary()
-                        .disabled(blocker.is_some())
                         .label(if merging { "Merge" } else { "Split" })
-                        .on_click(cx.listener(|this, _, w, cx| this.run_audio_sheet(w, cx))),
+                        .on_press_unless(
+                            blocker.is_some(),
+                            cx.listener(|this, _, w, cx| this.run_audio_sheet(w, cx)),
+                        ),
                 ),
         )
         .into_any_element()

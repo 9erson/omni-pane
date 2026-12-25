@@ -137,7 +137,7 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                         index + 1,
                         style_label(row.style)
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         if let Some(row) = this.label_rows().and_then(|rows| rows.get_mut(index)) {
                             let at = LabelStyle::ALL
                                 .iter()
@@ -154,8 +154,8 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                     crate::ui::labeled_button(("pdf-label-up", index), gpui_component::Size::Small)
                         .label("↑")
                         .accessibility_label(format!("Move range {} up", index + 1))
-                        .disabled(index == 0)
-                        .on_click(
+                        .on_press_unless(
+                            index == 0,
                             cx.listener(move |this, _, _, cx| {
                                 this.move_label_row(index, false, cx)
                             }),
@@ -168,8 +168,8 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                     )
                     .label("↓")
                     .accessibility_label(format!("Move range {} down", index + 1))
-                    .disabled(index + 1 == rows.len())
-                    .on_click(
+                    .on_press_unless(
+                        index + 1 == rows.len(),
                         cx.listener(move |this, _, _, cx| this.move_label_row(index, true, cx)),
                     ),
                 )
@@ -180,7 +180,7 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
                     )
                     .label("Remove")
                     .accessibility_label(format!("Remove range {}", index + 1))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_label_row(index, cx))),
+                    .on_press(cx.listener(move |this, _, _, cx| this.remove_label_row(index, cx))),
                 ),
         );
     }
@@ -188,7 +188,7 @@ pub(super) fn render(rows: &[Row], cx: &mut Context<PdfView>) -> AnyElement {
         div().flex().child(
             crate::ui::labeled_button("pdf-label-add", gpui_component::Size::Small)
                 .label("Add Range")
-                .on_click(cx.listener(|this, _, w, cx| this.add_label_row(w, cx))),
+                .on_press(cx.listener(|this, _, w, cx| this.add_label_row(w, cx))),
         ),
     )
     .into_any_element()

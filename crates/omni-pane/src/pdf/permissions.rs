@@ -1,6 +1,7 @@
 //! One-shot permission writes. The worker owns the only copy of the plan
 //! outside the masked fields and never stores credentials in document state.
 use super::*;
+use crate::surface_a11y::OnTick as _;
 use gpui_component::{checkbox::Checkbox, input::Escape};
 
 pub(super) struct SavePermissions {
@@ -387,20 +388,22 @@ impl PdfView {
                 Checkbox::new(("pdf-allow", i))
                     .label(label)
                     .checked(dialog.allowed[i])
-                    .disabled(self.saving_pdf)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        if let Some(dialog) = &mut this.permission_dialog {
-                            dialog.allowed[i] = *checked;
-                            if i == 2 && *checked {
-                                dialog.allowed[4] = true;
+                    .when(self.saving_pdf, |tick| tick.disabled(true))
+                    .when(!self.saving_pdf, |tick| {
+                        tick.on_tick(cx.listener(move |this, checked: &bool, _, cx| {
+                            if let Some(dialog) = &mut this.permission_dialog {
+                                dialog.allowed[i] = *checked;
+                                if i == 2 && *checked {
+                                    dialog.allowed[4] = true;
+                                }
+                                if i == 4 && !*checked {
+                                    dialog.allowed[2] = false;
+                                }
+                                dialog.error = None;
+                                cx.notify();
                             }
-                            if i == 4 && !*checked {
-                                dialog.allowed[2] = false;
-                            }
-                            dialog.error = None;
-                            cx.notify();
-                        }
-                    })),
+                        }))
+                    }),
             );
         }
         let busy = self.saving_pdf;
@@ -432,12 +435,12 @@ impl PdfView {
                             gpui_component::Size::Small,
                         )
                         .primary()
-                        .disabled(disabled || dialog.read_only)
                         .when(dialog.read_only, |b| {
                             b.tooltip("Read-only PDF · export a copy instead")
                         })
                         .label(if busy { "Saving…" } else { "Save PDF" })
-                        .on_click(
+                        .on_press_unless(
+                            disabled || dialog.read_only,
                             cx.listener(|this, _, w, cx| this.write_permissions(false, w, cx)),
                         ),
                     )
@@ -446,9 +449,9 @@ impl PdfView {
                             "pdf-permissions-copy",
                             gpui_component::Size::Small,
                         )
-                        .disabled(disabled)
                         .label("Export Copy")
-                        .on_click(
+                        .on_press_unless(
+                            disabled,
                             cx.listener(|this, _, w, cx| this.write_permissions(true, w, cx)),
                         ),
                     )
@@ -457,9 +460,11 @@ impl PdfView {
                             "pdf-permissions-cancel",
                             gpui_component::Size::Small,
                         )
-                        .disabled(busy)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.close_permissions(w, cx))),
+                        .on_press_unless(
+                            busy,
+                            cx.listener(|this, _, w, cx| this.close_permissions(w, cx)),
+                        ),
                     ),
             )
             .into_any_element()

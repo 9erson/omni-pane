@@ -237,7 +237,7 @@ impl PdfView {
         let body = div().flex().flex_col().gap_2();
         let cancel = crate::ui::labeled_button("pdf-pages-cancel", gpui_component::Size::Small)
             .label("Cancel")
-            .on_click(cx.listener(|this, _, w, cx| this.close_organize(w, cx)));
+            .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx)));
         match panel {
             PagesPanel::Interleave { reverse, error } => body
                 .child(heading("Interleave / Collate Pages"))
@@ -265,7 +265,7 @@ impl PdfView {
                             )
                             .primary()
                             .label("Choose PDF…")
-                            .on_click(
+                            .on_press(
                                 cx.listener(|this, _, w, cx| this.pick_interleave_file(w, cx)),
                             ),
                         )
@@ -323,7 +323,7 @@ impl PdfView {
                             )
                             .primary()
                             .label("Extract")
-                            .on_click(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
                         )
                         .child(cancel),
                 )

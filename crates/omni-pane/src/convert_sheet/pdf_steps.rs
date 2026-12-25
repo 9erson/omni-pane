@@ -1,6 +1,7 @@
 //! The PDF side of the step-chain builder (#605): the PDF step buttons and the
 //! saved pipelines, which load back into the builder to run, edit or delete.
 
+use crate::surface_a11y::OnPress as _;
 use gpui::{AnyElement, Context, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -131,14 +132,14 @@ pub(super) fn render(chain: &ChainState, cx: &mut Context<Workspace>) -> AnyElem
                     crate::ui::labeled_button(("chain-load", index), gpui_component::Size::XSmall)
                         .when(current, |b| b.primary())
                         .label(recipe.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| this.chain_load(&load, cx))),
+                        .on_press(cx.listener(move |this, _, _, cx| this.chain_load(&load, cx))),
                 )
                 .child(
                     Button::new(("chain-delete", index))
                         .xsmall()
                         .ghost()
                         .label("✕")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.preset_delete(&delete, builtin, cx)
                         })),
                 )

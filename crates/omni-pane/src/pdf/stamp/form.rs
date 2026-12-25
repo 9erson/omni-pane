@@ -313,7 +313,7 @@ impl Form {
                         .accessibility_label(format!("{}: {label}", field.label))
                         .toggled(option == *at)
                         .when(option == *at, |b| b.primary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if let Some(panel) = &mut this.stamp_panel
                                 && let Some(Field {
                                     control: Control::Choice(_, at),

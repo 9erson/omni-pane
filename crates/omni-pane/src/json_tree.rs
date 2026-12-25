@@ -502,7 +502,7 @@ impl crate::Workspace {
                     .cursor_pointer()
                     .text_color(cx.theme().link)
                     .child("Copy pointer")
-                    .on_click(move |_, _, cx| {
+                    .on_press(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(pointer.pointer(selected)))
                     }),
             );
@@ -516,7 +516,7 @@ impl crate::Workspace {
                         .cursor_pointer()
                         .text_color(cx.theme().link)
                         .child("Copy value")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             if let Some(Resource::Editor(doc)) =
                                 this.state.tab(tab).map(|t| &t.resource)
                                 && let Some(b) =
@@ -538,7 +538,7 @@ impl crate::Workspace {
                     .text_color(cx.theme().link)
                     .cursor_pointer()
                     .child(if preview.records { "Tree" } else { "Records" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         if let Some(p) = this.previews.get_mut(&tab) {
                             p.records = !p.records;
                             cx.notify();
@@ -587,7 +587,7 @@ impl crate::Workspace {
                             .cursor_pointer()
                             .when(i == selected, |d| d.bg(cx.theme().secondary))
                             .child(r.value.clone())
-                            .on_click(cx.listener(move |this, _, w, cx| {
+                            .on_press(cx.listener(move |this, _, w, cx| {
                                 this.jump_to_source(tab, revision, byte, false, w, cx)
                             }))
                             .into_any_element()
@@ -690,7 +690,7 @@ impl crate::Workspace {
                                     }),
                             )
                             .child(div().min_w_0().truncate().child(row.label.clone()))
-                            .on_click(move |_, w, cx| {
+                            .on_press(move |_, w, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.jump_to_source(tab, revision, byte, false, w, cx)
                                 });

@@ -2,6 +2,7 @@
 //! preset fills the sheet and submits it, so presets share every check and job
 //! the sheet already has.
 
+use crate::surface_a11y::OnPress as _;
 use gpui::{AnyElement, App, Context, Focusable as _, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme, Sizable,
@@ -319,7 +320,7 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                     )
                     .tab_index(700 + index as isize)
                     .label(name)
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         this.convert_load_preset(&id, w, cx);
                     }))
                 }))
@@ -333,7 +334,7 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                         } else {
                             "Save as Preset…"
                         })
-                        .on_click(cx.listener(|this, _, w, cx| this.convert_start_save(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.convert_start_save(w, cx))),
                 )
                 .child(
                     Button::new("convert-manage-presets")
@@ -341,7 +342,7 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                         .ghost()
                         .tab_index(881)
                         .label("Manage Presets…")
-                        .on_click(cx.listener(|this, _, w, cx| {
+                        .on_press(cx.listener(|this, _, w, cx| {
                             this.convert_sheet_cancel(w, cx);
                             this.run(Command::Settings, w, cx);
                         })),
@@ -364,7 +365,7 @@ pub(super) fn render_row(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> A
                         )
                         .primary()
                         .label("Save")
-                        .on_click(cx.listener(|this, _, _, cx| this.convert_save_preset(cx))),
+                        .on_press(cx.listener(|this, _, _, cx| this.convert_save_preset(cx))),
                     ),
             )
         })

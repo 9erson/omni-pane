@@ -1,5 +1,6 @@
 mod autofill;
 mod compare;
+use crate::surface_a11y::PressUnless as _;
 use crate::surface_a11y::announce;
 use crate::surface_a11y::{OnPress as _, option_row};
 pub(crate) use compare::CompareView;
@@ -5605,7 +5606,7 @@ impl PdfView {
                         } else {
                             "Export"
                         })
-                        .on_click(cx.listener(|this, _, w, cx| this.confirm_export(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.confirm_export(w, cx))),
                 );
             // Quartz filter selector (#441): plain PDF copies only, and only
             // when the machine has local filters. Off macOS this stays hidden.
@@ -5623,7 +5624,7 @@ impl PdfView {
                             .label("None")
                             .when(self.selected_quartz.is_none(), |b| b.primary())
                             .toggled(self.selected_quartz.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_press(cx.listener(|this, _, _, cx| {
                                 this.selected_quartz = None;
                                 cx.notify();
                             })),
@@ -5640,7 +5641,7 @@ impl PdfView {
                         .label(filter.name.clone())
                         .when(selected, |b| b.primary())
                         .toggled(selected)
-                        .on_click(cx.listener({
+                        .on_press(cx.listener({
                             let name = filter.name.clone();
                             move |this, _, _, cx| {
                                 this.selected_quartz = Some(name.clone());
@@ -5669,7 +5670,7 @@ impl PdfView {
                         "Pages {}…",
                         batch_range(first, self.page_sizes.len())
                     ))
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, w, cx| this.edit_export(format, first, w, cx)),
                     ),
             );
@@ -5685,7 +5686,7 @@ impl PdfView {
                                 "Dismiss"
                             },
                         )
-                        .on_click(cx.listener(|this, _, w, cx| this.dismiss_export(w, cx))),
+                        .on_press(cx.listener(|this, _, w, cx| this.dismiss_export(w, cx))),
                 ),
             )
             .into_any_element()
@@ -6958,7 +6959,7 @@ impl PdfView {
                         .tooltip(move |w, cx| {
                             gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                         })
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             this.activate_link(&target, w, cx);
                         })),
                 );
@@ -7147,7 +7148,7 @@ impl PdfView {
                     cx.listener(move |this, event, w, cx| this.rail_press(index, event, w, cx)),
                 )
             })
-            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
+            .on_press(cx.listener(move |this, event: &gpui::ClickEvent, w, cx| {
                 if rail == Rail::Marks && this.bookmark_editing.is_some() {
                     return;
                 }
@@ -7207,7 +7208,7 @@ impl PdfView {
                     .label("✎")
                     .accessibility_label("Rename Bookmark")
                     .tooltip("Rename Bookmark")
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
                         this.begin_bookmark_rename(page, w, cx);
                     })),
@@ -7217,7 +7218,7 @@ impl PdfView {
                         .xsmall()
                         .icon(IconName::Delete)
                         .tooltip("Remove Bookmark")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.bookmarks.remove(page);
                             if this.bookmark_editing == Some(page) {
@@ -7452,10 +7453,9 @@ impl PdfView {
                 Some(icon) => b.icon(Icon::new(icon)),
                 None => b.label(label),
             };
-            b.disabled(disabled)
-                .accessibility_label(action)
+            b.accessibility_label(action)
                 .tooltip(tip(action, command))
-                .on_click(run(command))
+                .on_press_unless(disabled, run(command))
         };
         div()
             .flex()
@@ -7600,7 +7600,7 @@ impl PdfView {
             )
             .label(filter.label())
             .toggled(active)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_press(cx.listener(move |this, _, _, cx| {
                 this.markup_filter = filter;
                 cx.notify();
             }));
@@ -7622,7 +7622,7 @@ impl PdfView {
                         color.r, color.g, color.b
                     ))
                     .toggled(self.markup_color == *color)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_press(cx.listener(move |this, _, _, cx| {
                         this.markup_color = *color;
                         cx.notify();
                     }));
@@ -7636,7 +7636,7 @@ impl PdfView {
                 .xsmall()
                 .icon(IconName::Plus)
                 .tooltip("Add Sticky Note · click the page first to place it")
-                .on_click(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
+                .on_press(cx.listener(|this, _, w, cx| this.add_sticky_note(w, cx))),
         );
 
         // The canvas drawing tools (#443): one toggle button per shape
@@ -7692,7 +7692,7 @@ impl PdfView {
             .accessibility_label(tip)
             .toggled(active)
             .tooltip(tip)
-            .on_click(move |_, w, cx| {
+            .on_press(move |_, w, cx| {
                 if let Some(run) = &run {
                     run(command, w, cx);
                 }
@@ -7786,7 +7786,7 @@ impl PdfView {
                                 )))
                                 .role(Role::Button)
                                 .aria_label(format!("Signature on page {}", page + 1))
-                                .on_click(cx.listener(move |this, _, w, cx| {
+                                .on_press(cx.listener(move |this, _, w, cx| {
                                     this.jump(page_u32, ScrollStrategy::Top);
                                     this.reveal_hud(w, cx);
                                     cx.notify();
@@ -7807,7 +7807,7 @@ impl PdfView {
                         .xsmall()
                         .icon(IconName::Delete)
                         .tooltip("Delete signature")
-                        .on_click(move |_, w, cx| {
+                        .on_press(move |_, w, cx| {
                             if let Some(run) = &delete_run {
                                 run(delete, w, cx);
                             }
@@ -7843,7 +7843,7 @@ impl PdfView {
                                 )))
                                 .role(Role::Button)
                                 .aria_label(format!("Redaction on page {}", page + 1))
-                                .on_click(cx.listener(move |this, _, w, cx| {
+                                .on_press(cx.listener(move |this, _, w, cx| {
                                     this.jump(page_u32, ScrollStrategy::Top);
                                     this.reveal_hud(w, cx);
                                     cx.notify();
@@ -7861,7 +7861,7 @@ impl PdfView {
                         .xsmall()
                         .icon(IconName::Delete)
                         .tooltip("Remove redaction mark")
-                        .on_click(move |_, w, cx| {
+                        .on_press(move |_, w, cx| {
                             if let Some(run) = &delete_run {
                                 run(delete, w, cx);
                             }
@@ -7901,7 +7901,7 @@ impl PdfView {
                             .id(SharedString::from(format!("pdf-shape-row-{page}-{index}")))
                             .role(Role::Button)
                             .aria_label(format!("{kind_label} on page {page_label}"))
-                            .on_click(cx.listener(move |this, _, w, cx| {
+                            .on_press(cx.listener(move |this, _, w, cx| {
                                 this.jump(page_u32, ScrollStrategy::Top);
                                 this.reveal_hud(w, cx);
                                 cx.notify();
@@ -7922,7 +7922,7 @@ impl PdfView {
                 .xsmall()
                 .icon(IconName::Palette)
                 .tooltip("Change color")
-                .on_click(move |_, w, cx| {
+                .on_press(move |_, w, cx| {
                     if let Some(run) = &run {
                         run(recolor, w, cx);
                     }
@@ -7937,7 +7937,7 @@ impl PdfView {
                     .xsmall()
                     .icon(IconName::Delete)
                     .tooltip("Delete shape")
-                    .on_click(move |_, w, cx| {
+                    .on_press(move |_, w, cx| {
                         if let Some(run) = &delete_run {
                             run(delete, w, cx);
                         }
@@ -7997,7 +7997,7 @@ impl PdfView {
                         .id(SharedString::from(format!("pdf-markup-row-{page}-{index}")))
                         .role(Role::Button)
                         .aria_label(format!("{kind_label} on page {page_label}: {preview}"))
-                        .on_click(cx.listener(move |this, _, w, cx| {
+                        .on_press(cx.listener(move |this, _, w, cx| {
                             // Click-to-jump: the row's annotation lives on
                             // this page.
                             this.jump(page, ScrollStrategy::Top);
@@ -8016,7 +8016,7 @@ impl PdfView {
                     )
                     .label("Edit")
                     .tooltip("Edit note text")
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, w, cx| this.begin_note_edit(page, index, w, cx)),
                     ),
                 );
@@ -8029,7 +8029,7 @@ impl PdfView {
                     .xsmall()
                     .icon(IconName::Palette)
                     .tooltip("Change color")
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .on_press(cx.listener(move |this, _, w, cx| {
                         let next = this
                             .markup
                             .iter()
@@ -8046,7 +8046,7 @@ impl PdfView {
                     .xsmall()
                     .icon(IconName::Delete)
                     .tooltip("Delete annotation")
-                    .on_click(
+                    .on_press(
                         cx.listener(move |this, _, w, cx| this.delete_markup(page, index, w, cx)),
                     ),
                 );
@@ -8130,7 +8130,7 @@ impl PdfView {
                             .label("×")
                             .accessibility_label("Close Sidebar")
                             .tooltip("Close Sidebar")
-                            .on_click(
+                            .on_press(
                                 cx.listener(move |this, _, w, cx| this.toggle_rail(rail, w, cx)),
                             ),
                     ),
@@ -8232,9 +8232,8 @@ impl PdfView {
                 crate::ui::labeled_button("pdf-prev-page", gpui_component::Size::XSmall)
                     .label("‹")
                     .accessibility_label("Previous Page")
-                    .disabled(at_first)
                     .tooltip(prev_page_tip)
-                    .on_click(run(cmd(PdfCommand::PreviousPage))),
+                    .on_press_unless(at_first, run(cmd(PdfCommand::PreviousPage))),
             )
             .child(if page_editing {
                 div()
@@ -8254,7 +8253,7 @@ impl PdfView {
                     .cursor_pointer()
                     .min_w(px(64.))
                     .text_color(cx.theme().foreground)
-                    .on_click(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
+                    .on_press(cx.listener(|this, _, w, cx| this.begin_page_edit(w, cx)))
                     .child(page_indicator(
                         self.labels(),
                         self.current_page,
@@ -8266,16 +8265,15 @@ impl PdfView {
                 crate::ui::labeled_button("pdf-next-page", gpui_component::Size::XSmall)
                     .label("›")
                     .accessibility_label("Next Page")
-                    .disabled(at_last)
                     .tooltip(next_page_tip)
-                    .on_click(run(cmd(PdfCommand::NextPage))),
+                    .on_press_unless(at_last, run(cmd(PdfCommand::NextPage))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
                 crate::ui::labeled_button("pdf-zoom-out", gpui_component::Size::XSmall)
                     .label("-")
                     .accessibility_label("Zoom Out")
-                    .on_click(run(cmd(PdfCommand::ZoomOut))),
+                    .on_press(run(cmd(PdfCommand::ZoomOut))),
             )
             .child(if zoom_editing {
                 div()
@@ -8291,7 +8289,7 @@ impl PdfView {
                     .cursor_pointer()
                     .min_w(px(64.))
                     .text_color(cx.theme().foreground)
-                    .on_click(cx.listener(|this, _, w, cx| this.begin_zoom_edit(w, cx)))
+                    .on_press(cx.listener(|this, _, w, cx| this.begin_zoom_edit(w, cx)))
                     .child(zoom_label)
                     .into_any_element()
             })
@@ -8299,24 +8297,24 @@ impl PdfView {
                 crate::ui::labeled_button("pdf-zoom-in", gpui_component::Size::XSmall)
                     .label("+")
                     .accessibility_label("Zoom In")
-                    .on_click(run(cmd(PdfCommand::ZoomIn))),
+                    .on_press(run(cmd(PdfCommand::ZoomIn))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
                 crate::ui::labeled_button("pdf-fit-width", gpui_component::Size::XSmall)
                     .label("Fit Width")
-                    .on_click(run(cmd(PdfCommand::ZoomFit))),
+                    .on_press(run(cmd(PdfCommand::ZoomFit))),
             )
             .child(
                 crate::ui::labeled_button("pdf-fit-page", gpui_component::Size::XSmall)
                     .label("Fit Page")
-                    .on_click(run(cmd(PdfCommand::ZoomFitPage))),
+                    .on_press(run(cmd(PdfCommand::ZoomFitPage))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
             .child(
                 crate::ui::labeled_button("pdf-open-preview", gpui_component::Size::XSmall)
                     .label("Open in Preview")
-                    .on_click(run(cmd(PdfCommand::OpenInPreview))),
+                    .on_press(run(cmd(PdfCommand::OpenInPreview))),
             );
 
         if self.search_open {
@@ -8360,9 +8358,8 @@ impl PdfView {
                     crate::ui::labeled_button("pdf-match-prev", gpui_component::Size::XSmall)
                         .label("‹")
                         .accessibility_label("Previous Match")
-                        .disabled(!has_matches)
                         .tooltip(match_prev_tip)
-                        .on_click(move |_, w, cx| {
+                        .on_press_unless(!has_matches, move |_, w, cx| {
                             if let Some(run) = &run_find_prev {
                                 run(
                                     crate::commands::Command::Viewer(
@@ -8380,9 +8377,8 @@ impl PdfView {
                     crate::ui::labeled_button("pdf-match-next", gpui_component::Size::XSmall)
                         .label("›")
                         .accessibility_label("Next Match")
-                        .disabled(!has_matches)
                         .tooltip(match_next_tip)
-                        .on_click(move |_, w, cx| {
+                        .on_press_unless(!has_matches, move |_, w, cx| {
                             if let Some(run) = &run_find_next {
                                 run(
                                     crate::commands::Command::Viewer(
@@ -8401,7 +8397,7 @@ impl PdfView {
                         .label("×")
                         .accessibility_label("Close Find")
                         .tooltip(find_close_tip)
-                        .on_click(move |_, w, cx| {
+                        .on_press(move |_, w, cx| {
                             if let Some(run) = &run_close {
                                 run(
                                     crate::commands::Command::Viewer(
@@ -8711,7 +8707,7 @@ impl Render for PdfView {
                     .child(
                         crate::ui::labeled_button("pdf-unlock", gpui_component::Size::Small)
                             .label("Unlock for Viewing")
-                            .on_click(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
+                            .on_press(cx.listener(|this, _, w, cx| this.unlock(w, cx))),
                     )
                     .into_any_element()
             });
@@ -8723,7 +8719,7 @@ impl Render for PdfView {
                         crate::ui::labeled_button("pdf-repair", gpui_component::Size::Small)
                             .debug_selector(|| "pdf-repair".into())
                             .label("Attempt Repair Copy…")
-                            .on_click(cx.listener(|this, _, w, cx| {
+                            .on_press(cx.listener(|this, _, w, cx| {
                                 this.apply_pdf_command(
                                     crate::viewer_commands::PdfCommand::RepairPdf,
                                     w,

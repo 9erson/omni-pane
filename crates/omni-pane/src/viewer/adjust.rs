@@ -8,12 +8,14 @@
 
 use super::ImageView;
 use crate::commands::Command;
+use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, Subscription, Task, Window, div, prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme, Disableable as _,
+    ActiveTheme,
     button::ButtonVariants as _,
     slider::{Slider, SliderEvent, SliderState, SliderValue},
 };
@@ -516,7 +518,7 @@ impl ImageView {
                             gpui_component::Size::XSmall,
                         )
                         .label("Auto Levels")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.adjust_auto_levels(window, cx)),
                         ),
                     )
@@ -526,7 +528,7 @@ impl ImageView {
                             gpui_component::Size::XSmall,
                         )
                         .label("Reset All")
-                        .on_click(cx.listener(|this, _, window, cx| this.adjust_reset(window, cx))),
+                        .on_press(cx.listener(|this, _, window, cx| this.adjust_reset(window, cx))),
                     ),
             )
             .child(
@@ -540,8 +542,10 @@ impl ImageView {
                         )
                         .primary()
                         .label("Apply")
-                        .disabled(panel.draft.is_neutral())
-                        .on_click(cx.listener(|this, _, window, cx| this.adjust_apply(window, cx))),
+                        .on_press_unless(
+                            panel.draft.is_neutral(),
+                            cx.listener(|this, _, window, cx| this.adjust_apply(window, cx)),
+                        ),
                     )
                     .child(
                         crate::ui::labeled_button(
@@ -549,7 +553,7 @@ impl ImageView {
                             gpui_component::Size::Small,
                         )
                         .label("Cancel")
-                        .on_click(
+                        .on_press(
                             cx.listener(|this, _, window, cx| this.close_adjust_panel(window, cx)),
                         ),
                     ),

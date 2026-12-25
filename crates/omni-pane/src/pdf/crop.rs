@@ -102,12 +102,14 @@ impl PdfView {
             bar = bar.child(
                 crate::ui::labeled_button(id, gpui_component::Size::Small)
                     .label(label)
-                    .disabled(command != PdfCommand::CancelCrop && bounds.is_none())
-                    .on_click(move |_, w, cx| {
-                        if let Some(run) = &run {
-                            run(Command::Viewer(ViewerCommand::Pdf(command)), w, cx);
-                        }
-                    }),
+                    .on_press_unless(
+                        command != PdfCommand::CancelCrop && bounds.is_none(),
+                        move |_, w, cx| {
+                            if let Some(run) = &run {
+                                run(Command::Viewer(ViewerCommand::Pdf(command)), w, cx);
+                            }
+                        },
+                    ),
             );
         }
         bar.into_any_element()

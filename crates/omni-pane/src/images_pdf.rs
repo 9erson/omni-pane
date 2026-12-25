@@ -3,13 +3,14 @@
 //! managed job writes new files beside the sources. Sources are only read.
 
 use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::PressUnless as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::*, px,
 };
-use gpui_component::{ActiveTheme, Disableable, button::ButtonVariants};
+use gpui_component::{ActiveTheme, button::ButtonVariants};
 use omni_core::convert::{OptionKind, OptionSchema, OptionValue, OptionValues};
 use omni_core::images_to_pdf::{self, Layout};
 use omni_core::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
@@ -202,12 +203,14 @@ fn rows(sheet: &ImagesPdfSheet, cx: &mut Context<Workspace>) -> AnyElement {
                         "Move {label} {}",
                         if text == "↑" { "up" } else { "down" }
                     ))
-                    .disabled(to.is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(to) = to {
-                            this.edit_images_pdf(|s| s.move_to(i, to), cx);
-                        }
-                    }))
+                    .on_press_unless(
+                        to.is_none(),
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(to) = to {
+                                this.edit_images_pdf(|s| s.move_to(i, to), cx);
+                            }
+                        }),
+                    )
             };
             let up = step("images-pdf-up", "↑", i.checked_sub(1));
             let down = step("images-pdf-down", "↓", (i + 1 < count).then_some(i + 1));
@@ -332,9 +335,11 @@ pub(crate) fn render_overlay_images_pdf(
                 .child(
                     crate::ui::labeled_button("images-pdf-run", gpui_component::Size::Small)
                         .primary()
-                        .disabled(empty)
                         .label("Create PDF")
-                        .on_click(cx.listener(|this, _, w, cx| this.run_images_pdf_sheet(w, cx))),
+                        .on_press_unless(
+                            empty,
+                            cx.listener(|this, _, w, cx| this.run_images_pdf_sheet(w, cx)),
+                        ),
                 ),
         )
         .into_any_element()
