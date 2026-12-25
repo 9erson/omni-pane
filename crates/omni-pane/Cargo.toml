@@ -16,6 +16,8 @@ wry = { package = "lb-wry", version = "0.53.3" }
 alacritty_terminal = "0.26"
 anyhow.workspace = true
 calamine = { version = "0.29", features = ["dates"] }
+# Reads the OLE container of .xls for its hidden rows; already in the lockfile.
+cfb = "0.14"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 image.workspace = true
 kamadak-exif.workspace = true

@@ -6000,6 +6000,7 @@ dependencies = [
  "anyhow",
  "block2",
  "calamine",
+ "cfb",
  "chrono",
  "flate2",
  "futures",

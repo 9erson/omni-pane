@@ -144,9 +144,10 @@ fn body(blocks: &[Block], images: &[RgbaImage]) -> Result<String, String> {
     Ok(out)
 }
 
-/// `blocks` without the runs Word hides, and without the paragraphs that
-/// held nothing else.
-fn shown(blocks: &[Block], vanished: &HashSet<usize>) -> Vec<Block> {
+/// `blocks` without the runs the document hides, without the paragraphs that
+/// held nothing else, and without the hidden pictures (counted in order).
+fn shown(blocks: &[Block], vanished: &HashSet<usize>, pictures: &HashSet<usize>) -> Vec<Block> {
+    let mut picture = 0;
     let paragraph = |p: &Paragraph| {
         let mut kept = p.clone();
         kept.runs
@@ -171,7 +172,10 @@ fn shown(blocks: &[Block], vanished: &HashSet<usize>) -> Vec<Block> {
                     .collect(),
                 source: *source,
             }),
-            Block::Image { image } => Some(Block::Image { image: *image }),
+            Block::Image { image } => {
+                picture += 1;
+                (!pictures.contains(&(picture - 1))).then_some(Block::Image { image: *image })
+            }
         })
         .collect()
 }
@@ -277,10 +281,17 @@ impl DocxView {
                         .map(|p| format!("<p>{}</p>", escape(p)))
                         .collect(),
                     Some(Ok(draft)) => body(
-                        &shown(&draft_blocks(&doc, draft, &doc.pictures), &doc.vanished),
+                        &shown(
+                            &draft_blocks(&doc, draft, &doc.pictures),
+                            &doc.vanished,
+                            &doc.vanished_pictures,
+                        ),
                         &images,
                     )?,
-                    None => body(&shown(&doc.blocks, &doc.vanished), &images)?,
+                    None => body(
+                        &shown(&doc.blocks, &doc.vanished, &doc.vanished_pictures),
+                        &images,
+                    )?,
                 };
                 Ok(crate::web_pdf::Document {
                     html: printable_document(&document_title, &html, CSS).into_bytes(),
@@ -327,7 +338,10 @@ pub(crate) fn print_document(path: &std::path::Path) -> Result<String, String> {
     let (doc, _) = super::load_doc(path)?;
     Ok(printable_document(
         "doc",
-        &body(&shown(&doc.blocks, &doc.vanished), &doc.images)?,
+        &body(
+            &shown(&doc.blocks, &doc.vanished, &doc.vanished_pictures),
+            &doc.images,
+        )?,
         CSS,
     ))
 }
@@ -368,6 +382,32 @@ mod tests {
             assert!(html.contains(shown), "{html}");
         }
         assert!(!html.contains("secret"), "{html}");
+    }
+
+    #[test]
+    fn hidden_odt_text_and_pictures_never_print() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo.odt");
+        let content = r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink"><office:automatic-styles><style:style style:name="T1" style:family="text"><style:text-properties text:display="none"/></style:style></office:automatic-styles><office:body><office:text><text:p>shown <text:span text:style-name="T1">spansecret</text:span></text:p><text:p><text:hidden-paragraph text:is-hidden="true"/>paragraphsecret<draw:frame><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p><text:p><draw:frame><draw:image xlink:href="Pictures/a.png"/></draw:frame>after</text:p></office:text></office:body></office:document-content>"#;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(RgbaImage::new(2, 2))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, data) in [
+            ("mimetype", omni_core::odt::ODT_MIMETYPE.as_bytes()),
+            ("content.xml", content.as_bytes()),
+            ("Pictures/a.png", png.get_ref()),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+        }
+        zip.finish().unwrap();
+        let html = print_document(&path).unwrap();
+        assert!(html.contains("shown ") && html.contains("after"), "{html}");
+        assert!(!html.contains("secret"), "{html}");
+        assert_eq!(html.matches("<img ").count(), 1, "{html}");
     }
 
     #[test]

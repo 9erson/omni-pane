@@ -158,8 +158,12 @@ pub(crate) struct DocxDocument {
     /// The paragraph style this document uses for each heading level.
     pub(crate) heading_styles: docx_patch::HeadingStyles,
     review: Review,
-    /// Ordinals of the `w:r` elements Word hides; print output omits them.
+    /// Run sources the document hides (ordinals of `w:r` elements for Word);
+    /// print output omits them.
     pub(crate) vanished: HashSet<usize>,
+    /// Hidden pictures, by their order among the image blocks (ODT; Word
+    /// hidden pictures never become blocks).
+    pub(crate) vanished_pictures: HashSet<usize>,
     /// Index into the images by package path (ODT), kept so a saved
     /// document finds the images decoded when it was opened.
     pictures: Pictures,
@@ -998,6 +1002,7 @@ impl Parser {
                 heading_styles: Default::default(),
                 review: Review::default(),
                 vanished: Default::default(),
+                vanished_pictures: Default::default(),
                 pictures: Default::default(),
                 images: Vec::new(),
                 title: None,
@@ -1767,6 +1772,21 @@ fn odt_pictures(bytes: &[u8], model: &SharedDocument) -> (Vec<image::RgbaImage>,
 /// Maps an ODT document into the viewer, with its save verdict.
 fn doc_document_from_odt(odt: omni_core::odt::OdtDocument, pictures: &Pictures) -> DocxDocument {
     let mut doc = doc_document_from_model(DocFormat::Odt, &odt.model, pictures);
+    doc.vanished_pictures = odt
+        .model
+        .blocks
+        .iter()
+        .filter(|block| matches!(block, document_text::Block::Frame { .. }))
+        .enumerate()
+        .filter(|(_, block)| {
+            block
+                .source()
+                .index()
+                .is_some_and(|i| odt.hidden.contains(&i))
+        })
+        .map(|(order, _)| order)
+        .collect();
+    doc.vanished = odt.hidden.clone();
     (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
         omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
         omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
@@ -1875,6 +1895,7 @@ fn doc_document_from_model(
         heading_styles: Default::default(),
         review: Review::default(),
         vanished: Default::default(),
+        vanished_pictures: Default::default(),
         pictures: pictures.clone(),
         images: Vec::new(),
         title: None,

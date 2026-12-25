@@ -45,6 +45,9 @@ use crate::document_text::MAX_LIST_DEPTH;
 pub struct OdtDocument {
     pub model: Document,
     pub omissions: Vec<String>,
+    /// Source indices of the runs and pictures the document hides. They stay
+    /// in the model, so a save keeps them; print output leaves them out.
+    pub hidden: std::collections::HashSet<usize>,
 }
 
 /// Classifies whether a save would honestly preserve the document. Any
@@ -69,7 +72,11 @@ pub fn read_odt(bytes: &[u8]) -> Result<OdtDocument> {
     let content = std::str::from_utf8(&content)
         .map_err(|_| anyhow::anyhow!("content.xml is not valid UTF-8"))?
         .to_owned();
-    parse_content(&content)
+    // Named styles live here; without it only automatic styles can hide text.
+    let common = read_member(&mut archive, STYLES_XML)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    Ok(parse_package(&content, common.as_deref())?.0)
 }
 
 /// Inline formatting one automatic style sets; `None` leaves the enclosing
@@ -149,8 +156,50 @@ pub(crate) fn styles_of(xml: &str) -> Result<Styles> {
     Ok(read_styles(roxmltree::Document::parse(xml)?.root_element()))
 }
 
-fn parse_content(xml: &str) -> Result<OdtDocument> {
-    Ok(parse_with_frames(xml)?.0)
+/// `(is paragraph family, style name)` to whether the style hides its text,
+/// if it says, and its parent style.
+type Visibility = std::collections::HashMap<(bool, String), (Option<bool>, Option<String>)>;
+
+fn read_visibility(root: roxmltree::Node, container: &str, out: &mut Visibility) {
+    for styles in root
+        .children()
+        .filter(|n| n.has_tag_name((NS_OFFICE, container)))
+    {
+        for style in styles
+            .children()
+            .filter(|n| n.has_tag_name((NS_STYLE, "style")))
+        {
+            let (Some(name), Some(family @ ("text" | "paragraph"))) = (
+                style.attribute((NS_STYLE, "name")),
+                style.attribute((NS_STYLE, "family")),
+            ) else {
+                continue;
+            };
+            let hidden = style
+                .children()
+                .filter(|n| n.has_tag_name((NS_STYLE, "text-properties")))
+                .find_map(|n| n.attribute((NS_TEXT, "display")))
+                .map(|display| display == "none");
+            let parent = style
+                .attribute((NS_STYLE, "parent-style-name"))
+                .map(str::to_owned);
+            out.insert((family == "paragraph", name.to_owned()), (hidden, parent));
+        }
+    }
+}
+
+/// The first style along the parent chain that says, if any.
+fn hides(styles: &Visibility, paragraph: bool, name: Option<&str>) -> Option<bool> {
+    let mut name = name?.to_owned();
+    // Bounded, so a cyclic chain ends.
+    for _ in 0..32 {
+        let (hidden, parent) = styles.get(&(paragraph, name))?;
+        if hidden.is_some() {
+            return *hidden;
+        }
+        name = parent.clone()?;
+    }
+    None
 }
 
 /// Byte offset of every inline frame in its paragraph's text, by the
@@ -158,6 +207,11 @@ fn parse_content(xml: &str) -> Result<OdtDocument> {
 pub(crate) type FrameOffsets = std::collections::HashMap<usize, usize>;
 
 pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)> {
+    parse_package(xml, None)
+}
+
+/// [`parse_with_frames`] with the package's `styles.xml`.
+fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameOffsets)> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|err| anyhow::anyhow!("content.xml is malformed: {err}"))?;
     let root = doc.root_element();
@@ -166,6 +220,11 @@ pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)
         "content.xml has no OpenDocument content root"
     );
     let styles = read_styles(root);
+    let mut visibility = Visibility::new();
+    if let Some(common) = common.and_then(|xml| roxmltree::Document::parse(xml).ok()) {
+        read_visibility(common.root_element(), "styles", &mut visibility);
+    }
+    read_visibility(root, "automatic-styles", &mut visibility);
     let body = root
         .children()
         .find(|node| node.is_element() && node.has_tag_name((NS_OFFICE, "body")))
@@ -182,6 +241,9 @@ pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)
         frames: Vec::new(),
         frame_offsets: FrameOffsets::new(),
         truncated: false,
+        visibility,
+        hiding: false,
+        hidden: Default::default(),
     };
     parser.walk_body(&text);
     Ok((
@@ -190,6 +252,7 @@ pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)
                 blocks: parser.blocks,
             },
             omissions: parser.omissions,
+            hidden: parser.hidden,
         },
         parser.frame_offsets,
     ))
@@ -340,6 +403,10 @@ struct BodyParser<'a> {
     frames: Vec<Block>,
     frame_offsets: FrameOffsets,
     truncated: bool,
+    visibility: Visibility,
+    /// Whether the inline content being read is hidden.
+    hiding: bool,
+    hidden: std::collections::HashSet<usize>,
 }
 
 impl<'a> BodyParser<'a> {
@@ -603,6 +670,12 @@ impl<'a> BodyParser<'a> {
         {
             style.text.apply(&mut base);
         }
+        let forced = node.children().any(|child| {
+            child.has_tag_name((NS_TEXT, "hidden-paragraph"))
+                && child.attribute((NS_TEXT, "is-hidden")) == Some("true")
+        });
+        let style_name = node.attribute((NS_TEXT, "style-name"));
+        self.hiding = forced || hides(&self.visibility, true, style_name) == Some(true);
         let mut runs = Vec::new();
         // Leading white space collapses away like any other run of it.
         let mut space = true;
@@ -622,6 +695,11 @@ impl<'a> BodyParser<'a> {
             source: self.source(node),
             ..style.clone()
         };
+        if self.hiding
+            && let Some(index) = style.source.index()
+        {
+            self.hidden.insert(index);
+        }
         for child in node.children() {
             if child.is_text() {
                 push_text(
@@ -655,6 +733,9 @@ impl<'a> BodyParser<'a> {
                 if let Some(frame) = self.frame_of(&child) {
                     let offset = runs.iter().map(|run| run.as_text().len()).sum();
                     if let Some(index) = frame.source().index() {
+                        if self.hiding {
+                            self.hidden.insert(index);
+                        }
                         self.frame_offsets.insert(index, offset);
                     }
                     self.frames.push(frame);
@@ -671,7 +752,11 @@ impl<'a> BodyParser<'a> {
                 {
                     auto.text.apply(&mut inner);
                 }
+                let outer = self.hiding;
+                let name = child.attribute((NS_TEXT, "style-name"));
+                self.hiding = hides(&self.visibility, false, name).unwrap_or(outer);
                 self.inline_into(&child, &inner, runs, space);
+                self.hiding = outer;
             } else if child.has_tag_name((NS_TEXT, "a")) {
                 let mut inner = style.clone();
                 match child.attribute((NS_XLINK, "href")) {
@@ -838,7 +923,7 @@ pub fn save_odt_guarded(
     let original_xml = raw
         .get(CONTENT_XML)
         .context("content.xml is not valid UTF-8")?;
-    let original = parse_content(original_xml)?;
+    let original = parse_with_frames(original_xml)?.0;
     if let SaveVerdict::CopyOnly { reason } = save_verdict(&original) {
         anyhow::bail!("{reason}");
     }
@@ -1010,6 +1095,7 @@ mod tests {
         assert_eq!(
             doc,
             OdtDocument {
+                hidden: Default::default(),
                 model: Document {
                     blocks: vec![
                         Block::Heading {
@@ -1759,5 +1845,47 @@ mod tests {
         let repeated = r#"<table:table><table:table-row><table:table-cell table:number-columns-repeated="2"><text:p>x</text:p></table:table-cell></table:table-row></table:table>"#;
         let doc = read_odt(&fixture(repeated, &[])).unwrap();
         assert_eq!(doc.omissions, ["repeated table cells"]);
+    }
+
+    #[test]
+    fn hidden_text_is_recorded_by_source_and_kept_in_the_model() {
+        let common = r#"<?xml version="1.0"?><office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:styles><style:style style:name="Secret" style:family="text"><style:text-properties text:display="none"/></style:style><style:style style:name="Private" style:family="paragraph"><style:text-properties text:display="none"/></style:style></office:styles></office:document-styles>"#;
+        let automatic = r#"
+            <style:style style:name="T1" style:family="text"><style:text-properties text:display="none"/></style:style>
+            <style:style style:name="T2" style:family="text" style:parent-style-name="Secret"/>
+            <style:style style:name="T3" style:family="text"><style:text-properties text:display="true"/></style:style>
+            <style:style style:name="P1" style:family="paragraph" style:parent-style-name="Private"/>
+        "#;
+        let body = r#"
+            <text:p>keep <text:span text:style-name="T1">direct</text:span><text:span text:style-name="T2">inherited</text:span><text:span text:style-name="Secret">common</text:span></text:p>
+            <text:p text:style-name="P1">whole <text:span text:style-name="T3">shown</text:span></text:p>
+            <text:p><text:hidden-paragraph text:is-hidden="true" text:condition="ooow:1"/>field</text:p>
+            <text:p text:style-name="P1"><draw:frame><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p>
+        "#;
+        let doc = read_odt(&fixture_with_styles(
+            body,
+            automatic,
+            &[("styles.xml", common.as_bytes())],
+        ))
+        .unwrap();
+        let mut hidden = Vec::new();
+        let mut shown = Vec::new();
+        let mut frames = 0;
+        for block in &doc.model.blocks {
+            if let Block::Frame { source, .. } = block {
+                frames += usize::from(doc.hidden.contains(&source.index().unwrap()));
+            }
+            for run in block.runs().unwrap_or_default() {
+                let secret = run
+                    .style()
+                    .source
+                    .index()
+                    .is_some_and(|i| doc.hidden.contains(&i));
+                (if secret { &mut hidden } else { &mut shown }).push(run.as_text());
+            }
+        }
+        assert_eq!(shown, ["keep ", "shown"]);
+        assert_eq!(hidden, ["direct", "inherited", "common", "whole ", "field"]);
+        assert_eq!(frames, 1, "a picture in a hidden paragraph is hidden");
     }
 }
