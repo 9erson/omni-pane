@@ -147,7 +147,7 @@ fn job_converts_valid_members_isolates_failures_and_retries_only_them() {
     assert_eq!(previews, ["good-1.jpg", "broken.jpg", "locked.jpg"]);
 
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
-    let id = run(&mut queue, plan.into_job());
+    let id = run(&mut queue, plan.into_job(crate::tools::registry()));
     let record = queue.get(id).unwrap();
     assert_eq!(record.state(), JobState::CompletedWithErrors);
     let summary = record.summary();
@@ -184,7 +184,8 @@ fn a_chosen_folder_receives_every_output() {
     ];
     let mut optimize = request(OperationKind::Optimize, None);
     optimize.output = OutputPolicy::Folder(out.clone());
-    let job = plan_batch(&sources, &optimize, &ToolCapabilities::default()).into_job();
+    let job = plan_batch(&sources, &optimize, &ToolCapabilities::default())
+        .into_job(crate::tools::registry());
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
     let id = run(&mut queue, job);
     assert_eq!(queue.get(id).unwrap().state(), JobState::Succeeded);
@@ -230,7 +231,7 @@ fn compressing_pdfs_isolates_failures_and_reports_the_savings() {
         &request(OperationKind::Optimize, None),
         &ToolCapabilities::default(),
     )
-    .into_job();
+    .into_job(crate::tools::registry());
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
     let id = run(&mut queue, job);
     let record = queue.get(id).unwrap();
@@ -264,7 +265,7 @@ fn cancelling_a_pdf_batch_publishes_no_partial_output() {
         &request(OperationKind::Optimize, None),
         &ToolCapabilities::default(),
     )
-    .into_job();
+    .into_job(crate::tools::registry());
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(1));
     let id = queue.enqueue(job, 0);
     let running = queue.start_ready(0).remove(0);
@@ -322,7 +323,7 @@ fn a_compression_batch_counts_the_files_that_were_already_optimized() {
     );
 
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
-    let id = run(&mut queue, plan.into_job());
+    let id = run(&mut queue, plan.into_job(crate::tools::registry()));
 
     let message = queue.get(id).unwrap().message().unwrap();
     assert!(message.starts_with("Optimized 2 of 2 files ("), "{message}");

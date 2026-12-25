@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::convert::{ConversionRoute, FormatId, OperationKind, OptionValues, RouteProvider, exec};
+use crate::convert::{
+    ConversionRoute, EngineTier, FormatId, OperationKind, OptionValues, RouteProvider, exec,
+};
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobContext, JobKind, JobStage};
 use crate::media_transforms::size_delta_summary;
 use crate::tools::ToolRegistry;
@@ -18,6 +20,7 @@ pub struct Route {
     pub provider: RouteProvider,
     pub target: FormatId,
     pub operation: OperationKind,
+    pub engine: EngineTier,
 }
 
 impl From<&ConversionRoute> for Route {
@@ -26,7 +29,56 @@ impl From<&ConversionRoute> for Route {
             provider: route.provider,
             target: route.target,
             operation: route.operation,
+            engine: route.engine,
         }
+    }
+}
+
+impl Route {
+    /// How the job queue must schedule this route.
+    pub fn class(&self) -> ConcurrencyClass {
+        concurrency_class(self.provider, self.engine)
+    }
+
+    /// What Activity calls a job over this route.
+    pub fn kind(&self) -> JobKind {
+        match self.provider {
+            RouteProvider::Audio { .. } => JobKind::AudioExport,
+            _ => JobKind::Convert,
+        }
+    }
+}
+
+/// The one scheduling rule: heavy routes run one at a time.
+pub fn concurrency_class(provider: RouteProvider, engine: EngineTier) -> ConcurrencyClass {
+    use ConcurrencyClass::{CpuBounded, HeavyExclusive};
+    match provider {
+        RouteProvider::Audio { .. }
+        | RouteProvider::Video { .. }
+        | RouteProvider::Ffmpeg { .. }
+        | RouteProvider::Office { .. }
+        | RouteProvider::Slides { .. } => HeavyExclusive,
+        // The built-in e-book writers are light; Calibre is not.
+        RouteProvider::Book { .. } if matches!(engine, EngineTier::OptionalCli(_)) => {
+            HeavyExclusive
+        }
+        RouteProvider::Book { .. }
+        | RouteProvider::Image { .. }
+        | RouteProvider::PdfStamp
+        | RouteProvider::ImagesToPdf
+        | RouteProvider::TextExport { .. }
+        | RouteProvider::Table { .. }
+        | RouteProvider::PdfCompress
+        | RouteProvider::Archive { .. }
+        | RouteProvider::Font { .. }
+        | RouteProvider::Vector { .. }
+        | RouteProvider::WebPdf
+        | RouteProvider::Capture
+        | RouteProvider::Website
+        | RouteProvider::Still { .. }
+        | RouteProvider::Viewer { .. }
+        | RouteProvider::PdfExport(_)
+        | RouteProvider::PlannedOnly => CpuBounded,
     }
 }
 
@@ -266,6 +318,49 @@ pub fn execute(
             })?;
             staged
         }
+        RouteProvider::Office { engine, target } => {
+            let input = staged_input(&source, stage)?;
+            let staged = stage.file(&name);
+            crate::office_convert::execute(tools, engine, &input, target, &staged, &|| {
+                ctx.is_cancelled()
+            })?;
+            staged
+        }
+        RouteProvider::Audio { target } => {
+            let (_audio_stage, made) =
+                exec::execute_audio(tools, source.path, stage.path(), target, values, &|| {
+                    ctx.is_cancelled()
+                })?;
+            // Move it out before the audio stage removes itself.
+            let staged = stage.file(&name);
+            std::fs::rename(made, &staged).map_err(|e| e.to_string())?;
+            staged
+        }
+        RouteProvider::Video { target } => {
+            let staged = stage.file(&name);
+            crate::video_convert::execute(
+                source.path,
+                &staged,
+                target,
+                values,
+                &|| ctx.is_cancelled(),
+                &|fraction| ctx.fraction(fraction),
+            )?;
+            staged
+        }
+        RouteProvider::Ffmpeg { target } => {
+            let staged = stage.file(&name);
+            crate::video_convert::ffmpeg::execute(
+                tools,
+                source.path,
+                &staged,
+                target,
+                values,
+                &|| ctx.is_cancelled(),
+                &|fraction| ctx.fraction(fraction),
+            )?;
+            staged
+        }
         RouteProvider::WebPdf => return Err("Export to PDF one file at a time".into()),
         RouteProvider::Capture | RouteProvider::Website => {
             return Err("Capture one page at a time".into());
@@ -278,11 +373,7 @@ pub fn execute(
             return Err(format!("{} output is not available yet", target.label()));
         }
         // Not moved yet: run by the batch's own arms.
-        RouteProvider::Office { .. }
-        | RouteProvider::Audio { .. }
-        | RouteProvider::Video { .. }
-        | RouteProvider::Ffmpeg { .. }
-        | RouteProvider::Vector { .. }
+        RouteProvider::Vector { .. }
         | RouteProvider::Slides { .. }
         | RouteProvider::Book { .. } => {
             let staged = stage.file(&name);
@@ -362,8 +453,8 @@ pub fn job(tools: &'static ToolRegistry, file: FileJob) -> Job {
         values,
     } = file;
     Job::new(
-        JobKind::Convert,
-        ConcurrencyClass::CpuBounded,
+        route.kind(),
+        route.class(),
         title,
         vec![source],
         move |ctx, path| {

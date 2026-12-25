@@ -1745,10 +1745,11 @@ impl Workspace {
             return;
         }
         if let Some(batch) = &sheet.batch {
+            let tools = crate::engines::current_registry(cx);
             let job = if batch.pack {
-                batch.plan.clone().into_packed_job()
+                batch.plan.clone().into_packed_job(tools)
             } else {
-                Ok(batch.plan.clone().into_job())
+                Ok(batch.plan.clone().into_job(tools))
             };
             match job {
                 Ok(job) => self.submit_convert_job(job, window, cx),
@@ -1831,7 +1832,11 @@ impl Workspace {
             | RouteProvider::Table { .. }
             | RouteProvider::PdfCompress
             | RouteProvider::Archive { .. }
-            | RouteProvider::Font { .. } => {
+            | RouteProvider::Font { .. }
+            | RouteProvider::Office { .. }
+            | RouteProvider::Audio { .. }
+            | RouteProvider::Video { .. }
+            | RouteProvider::Ffmpeg { .. } => {
                 let draft = if matches!(opt.provider, RouteProvider::TextExport { .. }) {
                     let Some(snapshot) = editor_snapshot else {
                         self.report_toast("Missing text snapshot", cx);
@@ -1849,6 +1854,7 @@ impl Workspace {
                             provider: opt.provider,
                             target: opt.target,
                             operation,
+                            engine: opt.engine,
                         },
                         source: base_path,
                         format: Some(sheet_format),
@@ -1886,89 +1892,6 @@ impl Workspace {
                             let wanted = wanted.with_file_name(name);
                             ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
                         }
-                        Ok(())
-                    },
-                )
-            }
-            RouteProvider::Office { engine, target } => {
-                let engines = crate::engines::current_registry(cx);
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::HeavyExclusive,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let input = draft_source(&draft, &stage, source)?;
-                        let staged = stage.file(&crate::name(&wanted));
-                        omni_core::office_convert::execute(
-                            engines,
-                            engine,
-                            &input,
-                            target,
-                            &staged,
-                            &|| ctx.is_cancelled(),
-                        )?;
-                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                        Ok(())
-                    },
-                )
-            }
-            RouteProvider::Audio { target } => Job::new(
-                JobKind::AudioExport,
-                ConcurrencyClass::HeavyExclusive,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let parent = wanted.parent().unwrap_or_else(|| Path::new("."));
-                    let (_stage, staged) =
-                        convert::exec::execute_audio(source, parent, target, &values, &|| {
-                            ctx.is_cancelled()
-                        })?;
-                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    Ok(())
-                },
-            ),
-            RouteProvider::Video { target } => Job::new(
-                JobKind::Convert,
-                ConcurrencyClass::HeavyExclusive,
-                title,
-                vec![base_path],
-                move |ctx, source| {
-                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                    let staged = stage.file(&crate::name(&wanted));
-                    omni_core::video_convert::execute(
-                        source,
-                        &staged,
-                        target,
-                        &values,
-                        &|| ctx.is_cancelled(),
-                        &|fraction| ctx.fraction(fraction),
-                    )?;
-                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-                    Ok(())
-                },
-            ),
-            RouteProvider::Ffmpeg { target } => {
-                let engines = crate::engines::current_registry(cx);
-                Job::new(
-                    JobKind::Convert,
-                    ConcurrencyClass::HeavyExclusive,
-                    title,
-                    vec![base_path],
-                    move |ctx, source| {
-                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-                        let staged = stage.file(&crate::name(&wanted));
-                        omni_core::video_convert::ffmpeg::execute(
-                            engines,
-                            source,
-                            &staged,
-                            target,
-                            &values,
-                            &|| ctx.is_cancelled(),
-                            &|fraction| ctx.fraction(fraction),
-                        )?;
-                        ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
                         Ok(())
                     },
                 )

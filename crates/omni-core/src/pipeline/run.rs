@@ -13,6 +13,7 @@ use crate::jobs::{
     ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage, publish_no_clobber,
 };
 use crate::media_transforms::strip_metadata_image;
+use crate::route_executor;
 use crate::tools::ToolRegistry;
 use crate::watermark::{self, Anchor, Mark, Placement, WatermarkSpec};
 
@@ -54,12 +55,9 @@ impl PipelinePlan {
             .any(|step| {
                 matches!(
                     step.action,
-                    Action::Route {
-                        provider: RouteProvider::Audio { .. }
-                            | RouteProvider::Video { .. }
-                            | RouteProvider::Ffmpeg { .. },
-                        ..
-                    }
+                    Action::Route { provider, engine, .. }
+                        if route_executor::concurrency_class(provider, engine)
+                            == ConcurrencyClass::HeavyExclusive
                 )
             });
         let class = if heavy {
@@ -262,6 +260,7 @@ impl PipelinePlan {
                     target,
                     provider,
                     values,
+                    ..
                 } => batch::produce(ctx, run.tools, &input, *target, *provider, values, &output)?,
                 Action::Watermark {
                     text,

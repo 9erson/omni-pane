@@ -39,7 +39,7 @@ fn convert_job(sources: &[PathBuf], target: FormatId, values: &[(&'static str, &
         },
         &ToolCapabilities::default(),
     )
-    .into_job()
+    .into_job(crate::tools::registry())
 }
 
 fn run(job: Job) -> Vec<JobItemOutcome> {

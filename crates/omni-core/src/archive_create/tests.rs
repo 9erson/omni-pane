@@ -382,7 +382,10 @@ fn a_packed_batch_writes_one_zip_and_nothing_else() {
         &crate::tools::ToolCapabilities::default(),
     );
     let mut queue = JobQueue::new(SchedulerPolicy::for_cores(2));
-    let id = finish(&mut queue, plan.into_packed_job().unwrap());
+    let id = finish(
+        &mut queue,
+        plan.into_packed_job(crate::tools::registry()).unwrap(),
+    );
     let record = queue.get(id).unwrap();
     assert_eq!(record.state(), JobState::CompletedWithErrors);
     assert_eq!(

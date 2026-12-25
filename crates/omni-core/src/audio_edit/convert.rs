@@ -3,7 +3,7 @@
 //! and publish by hard link so existing files can never be replaced.
 use super::options::AudioExportOptions;
 use crate::jobs::{Collision, JobStage, publish_no_clobber};
-use crate::tools::{self, ToolCommand, ToolError, ToolId, ToolLimits, ToolOutput};
+use crate::tools::{self, ToolCommand, ToolError, ToolId, ToolLimits, ToolOutput, ToolRegistry};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsString,
@@ -104,7 +104,11 @@ pub fn available() -> bool {
 /// The local FFmpeg's audio encoders, from the shared discovery cache. Empty
 /// without FFmpeg.
 pub fn probe_encoders() -> Encoders {
-    tools::registry()
+    encoders_in(tools::registry())
+}
+
+fn encoders_in(tools: &ToolRegistry) -> Encoders {
+    tools
         .tool(ToolId::Ffmpeg)
         .map(|ffmpeg| ffmpeg.audio_encoders)
         .unwrap_or_default()
@@ -217,7 +221,11 @@ pub fn classify_edit(
 }
 
 pub(super) fn tool(id: ToolId) -> Result<ToolCommand> {
-    let command = tools::registry().command(id).map_err(|_| {
+    tool_in(tools::registry(), id)
+}
+
+fn tool_in(tools: &ToolRegistry, id: ToolId) -> Result<ToolCommand> {
+    let command = tools.command(id).map_err(|_| {
         anyhow::anyhow!(
             "{} unavailable. Install FFmpeg for this format.",
             id.binary()
@@ -251,7 +259,15 @@ pub(super) fn run_within(
 }
 
 pub fn probe(source: &Path, cancelled: &dyn Fn() -> bool) -> Result<serde_json::Value> {
-    let command = tool(ToolId::Ffprobe)?
+    probe_in(tools::registry(), source, cancelled)
+}
+
+fn probe_in(
+    tools: &ToolRegistry,
+    source: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<serde_json::Value> {
+    let command = tool_in(tools, ToolId::Ffprobe)?
         .args(["-format_whitelist", INPUT_FORMATS])
         .args(["-show_format", "-show_streams", "-show_chapters"])
         .args(["-of", "json", "-i"])
@@ -270,10 +286,21 @@ pub fn export_with_options(
     options: &AudioExportOptions,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf> {
-    let ffmpeg = tool(ToolId::Ffmpeg)?;
+    export_with_tools(tools::registry(), source, stage, options, cancelled)
+}
+
+/// [`export_with_options`] through the engines of `tools`.
+pub fn export_with_tools(
+    tools: &ToolRegistry,
+    source: &Path,
+    stage: &Stage,
+    options: &AudioExportOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
+    let ffmpeg = tool_in(tools, ToolId::Ffmpeg)?;
     // `loudnorm` upsamples, so an "Original" rate has to be read back.
     let source_rate = if options.loudness_lufs.is_some() && options.sample_rate.is_none() {
-        probe(source, cancelled)?["streams"]
+        probe_in(tools, source, cancelled)?["streams"]
             .as_array()
             .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
             .and_then(|s| s["sample_rate"].as_str()?.parse().ok())
@@ -281,7 +308,7 @@ pub fn export_with_options(
         None
     };
     let args = options
-        .ffmpeg_args(&probe_encoders(), source_rate)
+        .ffmpeg_args(&encoders_in(tools), source_rate)
         .map_err(anyhow::Error::msg)?;
     let output = stage
         .0

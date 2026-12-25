@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::convert::{
-    BatchSource, FidelityNote, FidelitySeverity, FormatCategory, FormatId, OperationKind,
-    OptionValue, OptionValues, RouteProvider, SourceInfo, fidelity_notes, registry_routes,
-    resolve_route_for_options, validate_options_for,
+    BatchSource, EngineTier, FidelityNote, FidelitySeverity, FormatCategory, FormatId,
+    OperationKind, OptionValue, OptionValues, RouteProvider, SourceInfo, fidelity_notes,
+    registry_routes, resolve_route_for_options, validate_options_for,
 };
 use crate::jobs::Collision;
 use crate::media_transforms::{SourceImageFormat, source_format_for};
@@ -306,6 +306,7 @@ enum Action {
     Route {
         target: FormatId,
         provider: RouteProvider,
+        engine: EngineTier,
         values: OptionValues,
     },
     Watermark {
@@ -786,6 +787,7 @@ fn plan_step(
                 Action::Route {
                     target: format,
                     provider: RouteProvider::Image { target: format },
+                    engine: EngineTier::BuiltIn,
                     values,
                 },
                 format,
@@ -1031,6 +1033,7 @@ fn routed(
         Action::Route {
             target,
             provider: route.provider,
+            engine: route.engine,
             values,
         },
         target,
