@@ -226,6 +226,68 @@ fn a_refresh_during_a_page_save_does_not_lose_its_result(cx: &mut TestAppContext
     });
 }
 
+/// Make the next reload wait in its open. The returned call lets it finish.
+fn held_open(h: &mut Harness) -> impl FnOnce(&mut Harness) + use<> {
+    let (tx, requests) = mpsc::channel();
+    let held = WorkerClient::new(tx);
+    h.update(|view, _, _| view.connect = Arc::new(move || Ok(held.clone())));
+    let real = ensure_engine().expect("the PDF worker");
+    move |h| {
+        assert!(!h.read(|view| view.probed), "the reload is still waiting");
+        let open = requests.try_recv().expect("the reload's open");
+        assert!(matches!(open, WorkerReq::Open { .. }));
+        assert!(real.send(open), "the worker is running");
+        h.settle(|view| view.probed);
+        // Back to the engine, with what queued up behind the open.
+        for request in requests.try_iter() {
+            assert!(real.send(request), "the worker is running");
+        }
+        h.update(|view, _, _| {
+            let id = view.session.doc().expect("open document").id;
+            let handle = PdfDocHandle { id, worker: real };
+            view.session.replace_doc(Arc::new(handle));
+        });
+    }
+}
+
+#[gpui::test]
+fn a_reload_finishing_after_a_save_keeps_what_the_save_said(cx: &mut TestAppContext) {
+    let Some(mut h) = rotated(cx, "save-before-reload") else {
+        return;
+    };
+    let finish_reload = held_open(&mut h);
+    let save = h.update(|view, window, cx| {
+        let save = view.save_edits(cx);
+        view.reload(window, cx);
+        save
+    });
+    h.settle(|view| !view.is_saving());
+    assert_eq!(smol::block_on(save), Ok(()));
+    finish_reload(&mut h);
+    assert_eq!(
+        h.read(|view| view.edit_status.clone()).as_deref(),
+        Some("Saved PDF")
+    );
+
+    // The same when the tab moved on to another document.
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::RotatePagesRight, window, cx));
+    h.settle(|view| view.is_dirty() && !view.session.is_busy());
+    let other = h.path.with_file_name("other.pdf");
+    fs::write(&other, build_form_test_pdf()).unwrap();
+    let held = Held::new(&mut h);
+    let save = h.update(|view, _, cx| view.save_edits(cx));
+    let request = held.write().expect("the save");
+    let finish_reload = held_open(&mut h);
+    h.update(|view, window, cx| view.set_path(other, window, cx));
+    held.release(request);
+    h.settle(|view| !view.is_saving());
+    assert!(smol::block_on(save).is_err());
+    let said = h.read(|view| view.edit_status.clone()).expect("a status");
+    assert!(said.contains("The PDF tab moved while saving"), "{said}");
+    finish_reload(&mut h);
+    assert_eq!(h.read(|view| view.edit_status.clone()), Some(said));
+}
+
 /// Protect PDF…, with an owner password typed.
 fn protecting(h: &mut Harness) {
     h.update(|view, window, cx| {
