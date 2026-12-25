@@ -3938,6 +3938,16 @@ impl Workspace {
     }
 }
 
+/// The command gate's answer about one command (#719).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Offered,
+    /// It is for this file but cannot run now, and why.
+    Unavailable(String),
+    /// It is never for this file.
+    Never,
+}
+
 /// Precomputed command applicability gate for the active tab, shared by the
 /// command palette and the native menu bar (#655) so both surfaces cannot
 /// drift. Evaluable while the palette overlay is closed; expensive path facts
@@ -3972,8 +3982,28 @@ pub(crate) struct CommandGate<'a> {
 impl CommandGate<'_> {
     /// Whether `command` applies to the gate's tab right now.
     pub(crate) fn allows(&self, command: &Command) -> bool {
-        let view_offers = self
-            .workspace
+        self.view_offers(command) && self.judge(command, true)
+    }
+
+    /// The gate's whole answer. Menus and ⌘K need only [`Self::allows`]; the
+    /// toolbar keeps an unavailable command in place and says why.
+    pub(crate) fn answer(&self, command: &Command) -> Answer {
+        let reason = if self.view_offers(command) {
+            None
+        } else {
+            match self.view_reason(command) {
+                Some(reason) => Some(reason),
+                None => return Answer::Never,
+            }
+        };
+        if !self.judge(command, true) {
+            return Answer::Never;
+        }
+        reason.map_or(Answer::Offered, Answer::Unavailable)
+    }
+
+    fn view_offers(&self, command: &Command) -> bool {
+        self.workspace
             .views
             .get(&self.current)
             .is_none_or(|view| view.capabilities().offers(command, self.cx))
@@ -3981,8 +4011,12 @@ impl CommandGate<'_> {
             && self
                 .workspace
                 .score_view(self.current)
-                .is_none_or(|score| score.read(self.cx).offers_command(command));
-        self.judge(command, view_offers)
+                .is_none_or(|score| score.read(self.cx).offers_command(command))
+    }
+
+    fn view_reason(&self, command: &Command) -> Option<String> {
+        let view = self.workspace.views.get(&self.current)?;
+        view.capabilities().unavailable(command, self.cx)
     }
 
     /// The gate's verdict given the view's own answer.

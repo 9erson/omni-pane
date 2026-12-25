@@ -28,6 +28,14 @@ pub(crate) trait TabCapabilities {
     /// so a view answers `true` for anything it has no say in.
     fn offers(&self, command: &crate::commands::Command, cx: &App) -> bool;
 
+    /// Why a command [`Self::offers`] refuses cannot run right now, for one
+    /// that could once the tab's state changes: text gets selected, a
+    /// document is unlocked. `None` when it is never for this file. Only the
+    /// toolbar shows these; menus and ⌘K list what can run.
+    fn unavailable(&self, _: &crate::commands::Command, _: &App) -> Option<String> {
+        None
+    }
+
     /// What the view is doing right now.
     fn activity(&self, cx: &App) -> Activity;
 

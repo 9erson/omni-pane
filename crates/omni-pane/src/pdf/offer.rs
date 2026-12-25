@@ -8,33 +8,45 @@ use crate::offer::SharedFacts;
 use crate::viewer_commands::{PdfCommand, ViewerCommand};
 use crate::viewer_shell::ViewerMenuEntry;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PdfOffer {
     pub(super) loaded: bool,
     /// A drag text selection in a readable document.
     pub(super) selection: bool,
-    pub(super) page_editable: bool,
-    pub(super) form_editable: bool,
+    pub(super) dirty: bool,
+    /// Why pages cannot be edited right now.
+    pub(super) page_blocker: Option<&'static str>,
+    pub(super) form_blocker: Option<String>,
 }
+
+const NO_SELECTION: &str = "Select text first";
+const LOADING: &str = "The PDF is still loading";
 
 impl PdfOffer {
     /// Edits refused here still explain themselves when a shortcut reaches
     /// them; this only decides what is offered.
-    pub(super) fn offers(self, command: &Command) -> bool {
+    pub(super) fn offers(&self, command: &Command) -> bool {
+        (self.loaded || !crate::command_registry::is_export(command))
+            && self.reason(command).is_none()
+    }
+
+    /// Why `command` cannot run right now.
+    pub(super) fn reason(&self, command: &Command) -> Option<String> {
         use PdfCommand as P;
-        if !self.loaded && crate::command_registry::is_export(command) {
-            return false;
-        }
         let Command::Viewer(ViewerCommand::Pdf(command)) = command else {
-            return true;
+            return None;
         };
-        match command {
-            P::CopySelection => self.selection,
+        let selection = (!self.selection).then_some(NO_SELECTION);
+        let reason = match command {
+            P::CopySelection => selection,
             P::HighlightSelection
             | P::UnderlineSelection
             | P::StrikeoutSelection
-            | P::RedactSelection => self.selection && self.page_editable,
-            P::DetectFormFields => self.form_editable,
+            | P::RedactSelection => self.page_blocker.or(selection),
+            P::DetectFormFields => return self.form_blocker.clone(),
+            P::RevertToSaved => self
+                .page_blocker
+                .or((!self.dirty).then_some("No unsaved changes")),
             P::Undo
             | P::Redo
             | P::DeletePages
@@ -61,7 +73,6 @@ impl PdfOffer {
             | P::ExtractPages
             | P::SelectAllPages
             | P::SaveDocument
-            | P::RevertToSaved
             | P::SaveCopy
             | P::SaveFlattenedCopy
             | P::EditMetadata
@@ -88,9 +99,10 @@ impl PdfOffer {
             | P::SearchAndRedact
             | P::SignWithCertificate
             | P::ApplyRedactions
-            | P::SaveRedactedCopy => self.page_editable,
-            _ => true,
-        }
+            | P::SaveRedactedCopy => self.page_blocker,
+            _ => None,
+        }?;
+        Some(if self.loaded { reason } else { LOADING }.to_owned())
     }
 }
 

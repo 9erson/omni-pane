@@ -224,7 +224,7 @@ const MARKUP: [PdfCommand; 4] = [
 ];
 
 /// A workspace on a PDF the worker has read, or `None` without PDFium.
-fn loaded_pdf(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
+pub(crate) fn loaded_pdf(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
     if !crate::pdf::engine_available_for_test() {
         eprintln!("skipped: no PDFium library");
         return None;
