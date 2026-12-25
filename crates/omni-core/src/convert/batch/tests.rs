@@ -243,6 +243,12 @@ fn compressing_pdfs_isolates_failures_and_reports_the_savings() {
         message.starts_with("Optimized 2 of 4 files (") && message.contains("% smaller"),
         "{message}"
     );
+    // The total survives the failures that sit beside it.
+    let headline = record.headline();
+    assert!(
+        headline.contains("· saved ") && headline.contains("2 failed"),
+        "{headline}"
+    );
     assert!(dir.path().join("a-compressed.pdf").exists());
     assert!(dir.path().join("b-compressed.pdf").exists());
     assert_eq!(std::fs::read(dir.path().join("a.pdf")).unwrap(), original);

@@ -130,3 +130,37 @@ fn reordering_keeps_bookmarks_on_their_pages() {
     assert_eq!(Source::load(&out).unwrap().outline()[0].page, Some(2));
     assert!(reorder(&out, &[0, 0, 1]).is_err());
 }
+
+#[test]
+fn hidden_layers_stay_hidden_and_other_losses_are_named() {
+    let mut doc = Document::load_mem(&document(2, 0, &[])).unwrap();
+    let mut layer = Dictionary::new();
+    layer.set("Type", Object::Name(b"OCG".to_vec()));
+    layer.set("Name", Object::string_literal("secret layer"));
+    let layer = doc.add_object(layer);
+    let mut off = Dictionary::new();
+    off.set("BaseState", Object::Name(b"OFF".to_vec()));
+    let mut layers = Dictionary::new();
+    layers.set("OCGs", vec![layer.into()]);
+    layers.set("D", off);
+    let root = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog = doc.get_dictionary_mut(root).unwrap();
+    catalog.set("OCProperties", layers);
+    catalog.set("AcroForm", Dictionary::new());
+    catalog.set("PageLabels", Dictionary::new());
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+
+    let source = Source::load(&bytes).unwrap();
+    assert_eq!(source.losses(), ["form fields", "page labels"]);
+    let mut assembly = Assembly::default();
+    assembly.append(&source, &[0], None).unwrap();
+    assembly.append(&source, &[1], None).unwrap();
+    let out = Document::load_mem(&assembly.finish().unwrap()).unwrap();
+    let layers = out.catalog().unwrap().get(b"OCProperties").unwrap();
+    let layers = layers.as_dict().unwrap();
+    let all = layers.get(b"OCGs").unwrap().as_array().unwrap();
+    let hidden = layers.get(b"D").unwrap().as_dict().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(hidden.get(b"OFF").unwrap().as_array().unwrap(), all);
+}

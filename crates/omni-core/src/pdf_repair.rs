@@ -231,12 +231,36 @@ fn encrypted(bytes: &[u8], objects: &BTreeMap<u32, RawObject>) -> bool {
         memmem::find_iter(part, b"/Encrypt")
             .any(|at| part.get(at + 8).is_none_or(|b| !b.is_ascii_alphabetic()))
     };
-    memmem::find_iter(bytes, b"trailer").any(|at| {
-        let tail = &bytes[at..];
-        named(&tail[..memmem::find(tail, b"startxref").unwrap_or(tail.len().min(2048))])
-    }) || objects
-        .values()
-        .any(|o| memmem::find(o.body, b"/XRef").is_some() && named(o.body))
+    security_dictionary(bytes)
+        || memmem::find_iter(bytes, b"trailer").any(|at| {
+            let tail = &bytes[at..];
+            named(&tail[..memmem::find(tail, b"startxref").unwrap_or(tail.len().min(2048))])
+        })
+        || objects
+            .values()
+            .any(|o| memmem::find(o.body, b"/XRef").is_some() && named(o.body))
+}
+
+/// A standard security dictionary anywhere in the file, so a file cut off
+/// before its trailer is still known to be encrypted.
+fn security_dictionary(bytes: &[u8]) -> bool {
+    memmem::find_iter(bytes, b"/Standard").any(|at| {
+        let before = bytes[..at].trim_ascii_end();
+        if !before.ends_with(b"/Filter") {
+            return false;
+        }
+        let from = memmem::rfind(before, b" obj").unwrap_or(0);
+        let rest = &bytes[from..];
+        let object = &rest[..memmem::find(rest, b"endobj").unwrap_or(rest.len())];
+        let has = |key: &[u8]| {
+            memmem::find_iter(object, key).any(|at| {
+                object
+                    .get(at + key.len())
+                    .is_some_and(|b| !b.is_ascii_alphanumeric())
+            })
+        };
+        has(b"/O") && has(b"/U")
+    })
 }
 
 /// The last `/Key N G R` in the file, from trailers and xref streams.

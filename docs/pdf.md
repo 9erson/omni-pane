@@ -95,7 +95,7 @@ New settings replace the entire security configuration. Enter any passwords you 
 
 ## Digital signatures
 
-The Inspector's **Signatures** section lists each signature in a signed PDF: signer, signing time (the signer's own clock), integrity, and the certificate's validity dates and issuer. Integrity reads as valid, valid for its revision and followed by a later signing, modified after signing, or altered. Verification is local. Certificate trust and revocation are **not** checked, so a valid signature shows the document is unchanged, not who to believe.
+The Inspector's **Signatures** section lists each signature in a signed PDF: signer, signing time (the signer's own clock), integrity, and the certificate's validity dates and issuer. Integrity reads as valid, valid for its revision and followed by a later signing (only when what was appended is nothing but signature fields; otherwise it says content changed and was then signed again), modified after signing, or altered. Verification is local. Certificate trust and revocation are **not** checked, so a valid signature shows the document is unchanged, not who to believe.
 
 **Sign PDF with Certificate…** takes a `.p12`/`.pfx` file and its passphrase, or a Keychain signing identity (RSA 2048 bits or more, P-256 or P-384). Reason and location are optional. Enter a page number for a visible box in one of four corners, or leave it blank for an invisible signature. **Sign and Save** or **Sign a Copy** (`name-signed.pdf`) appends a new revision, so earlier signatures stay intact. Save or revert edits and remove password protection first. Editing and saving a signed PDF afterwards rewrites it and breaks its signatures.
 

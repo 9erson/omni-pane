@@ -821,15 +821,17 @@ pub fn compress_image(source: &Path, output: &Path) -> Result<(), String> {
     })
 }
 
+/// A byte count in the largest unit that reads well.
+pub fn short_size(bytes: u64) -> String {
+    match bytes {
+        0..1_000 => format!("{bytes} B"),
+        1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
 /// "before → after, N% smaller", for the completion message.
 pub fn size_delta_summary(before: u64, after: u64) -> String {
-    fn size(bytes: u64) -> String {
-        match bytes {
-            0..1_000 => format!("{bytes} B"),
-            1_000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
-            _ => format!("{:.1} MB", bytes as f64 / 1e6),
-        }
-    }
     let change = if after == before {
         "same size".to_owned()
     } else {
@@ -837,7 +839,7 @@ pub fn size_delta_summary(before: u64, after: u64) -> String {
         let word = if after < before { "smaller" } else { "larger" };
         format!("{percent}% {word}")
     };
-    format!("{} → {}, {change}", size(before), size(after))
+    format!("{} → {}, {change}", short_size(before), short_size(after))
 }
 
 /// Execute an image-transform preset into `output`, which must not exist,

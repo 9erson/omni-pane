@@ -92,6 +92,18 @@ impl JobRecord {
         self.report.message.as_deref()
     }
 
+    /// The one line that sums the job up. A batch's running totals stay
+    /// beside the counts when some of its files failed.
+    pub fn headline(&self) -> String {
+        match self.message() {
+            Some(message) if self.state == JobState::Succeeded => message.to_owned(),
+            Some(message) if self.kind() == JobKind::BatchConvert => {
+                format!("{message} · {}", self.summary())
+            }
+            _ => self.summary().to_string(),
+        }
+    }
+
     /// Files the job wrote, in order.
     pub fn outputs(&self) -> impl Iterator<Item = &Path> {
         self.report.outcomes.iter().filter_map(|o| match o {

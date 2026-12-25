@@ -71,6 +71,15 @@ pub fn merge(
     plan: &MergePlan,
     progress: &dyn Fn(usize) -> Result<(), String>,
 ) -> Result<(Vec<u8>, usize), String> {
+    merge_noting(plan, progress, &mut Vec::new())
+}
+
+/// [`merge`], also listing what the inputs had that the result does not.
+fn merge_noting(
+    plan: &MergePlan,
+    progress: &dyn Fn(usize) -> Result<(), String>,
+    losses: &mut Vec<&'static str>,
+) -> Result<(Vec<u8>, usize), String> {
     if plan.inputs.len() < 2 {
         return Err("Choose at least two PDFs".into());
     }
@@ -82,6 +91,11 @@ pub fn merge(
         let source = Source::load(&crate::pdf_compress::load_file(&input.path).map_err(named)?)
             .map_err(named)?;
         let pages = input.pages(source.page_count()).map_err(named)?;
+        for loss in source.losses() {
+            if !losses.contains(&loss) {
+                losses.push(loss);
+            }
+        }
         let title = input
             .path
             .file_stem()
@@ -107,14 +121,16 @@ pub fn merge(
 fn run(ctx: &JobContext, plan: &MergePlan) -> Result<(), String> {
     let first = &plan.inputs.first().ok_or("Choose at least two PDFs")?.path;
     let total = plan.inputs.len();
-    let (bytes, pages) = merge(plan, &|i| {
+    let mut losses = Vec::new();
+    let progress = |i: usize| {
         ctx.check()?;
         ctx.fraction(i as f32 / (total + 1) as f32);
         if let Some(input) = plan.inputs.get(i) {
             ctx.step(file_name(&input.path));
         }
         Ok(())
-    })?;
+    };
+    let (bytes, pages) = merge_noting(plan, &progress, &mut losses)?;
     let stem = first
         .file_stem()
         .and_then(|s| s.to_str())
@@ -125,7 +141,11 @@ fn run(ctx: &JobContext, plan: &MergePlan) -> Result<(), String> {
     std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
     plan.inputs.iter().try_for_each(unchanged)?;
     let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-    ctx.completion_message(format!("Saved {} · {pages} pages", file_name(&output)));
+    let mut message = format!("Saved {} · {pages} pages", file_name(&output));
+    if !losses.is_empty() {
+        message = format!("{message} · not carried over: {}", losses.join(", "));
+    }
+    ctx.completion_message(message);
     Ok(())
 }
 

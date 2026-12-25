@@ -168,6 +168,7 @@ pub fn plan_parts(
                 return Err(NO_BOOKMARKS.into());
             }
             entries.sort_by_key(|(page, _)| *page);
+            entries.dedup_by_key(|(page, _)| *page);
             let mut parts = Vec::new();
             if entries[0].0 > 0 {
                 parts.push(part("front".into(), (0..entries[0].0).collect()));
@@ -306,6 +307,10 @@ pub fn run(
     let mut message = format!("Split into {} PDFs", staged.len());
     if let Some(notice) = notice {
         message = format!("{message} · {notice}");
+    }
+    let losses = source.losses();
+    if !losses.is_empty() {
+        message = format!("{message} · not carried over: {}", losses.join(", "));
     }
     ctx.completion_message(message);
     Ok(())

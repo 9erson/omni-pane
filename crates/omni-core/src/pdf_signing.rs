@@ -6,6 +6,7 @@
 
 mod cms;
 mod document;
+mod revision;
 
 use p12_keystore::KeyStore;
 use ring::{rand::SystemRandom, signature};
@@ -120,6 +121,8 @@ pub enum Integrity {
     Intact,
     /// Checks out, and later valid signatures cover what was added since.
     SignedAgainSince,
+    /// Checks out for its revision; content changed before a later signing.
+    ChangedThenSigned,
     /// Checks out for its revision, but the file was added to afterwards.
     ChangedSince,
     /// The signed bytes or the signature were altered.
@@ -133,6 +136,9 @@ impl Integrity {
         match self {
             Self::Intact => "Valid · document unchanged since signing".into(),
             Self::SignedAgainSince => "Valid for its revision · changed by a later signing".into(),
+            Self::ChangedThenSigned => {
+                "Valid for its revision · content changed afterwards, then signed again".into()
+            }
             Self::ChangedSince => "Modified · content was added after signing".into(),
             Self::Tampered => "Invalid · the document was altered".into(),
             Self::Unreadable(reason) => format!("Cannot verify · {reason}"),

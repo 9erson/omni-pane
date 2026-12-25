@@ -120,4 +120,7 @@ fn garbage_and_encrypted_files_are_refused() {
     // Still refused when its table is damaged.
     let damaged = replace(&locked, "%%EOF", "");
     assert_eq!(repair(&damaged), Err(RepairError::Encrypted));
+    // And when it is cut off before anything names the security dictionary.
+    let trailer = locked.windows(7).rposition(|w| w == b"trailer").unwrap();
+    assert_eq!(repair(&locked[..trailer]), Err(RepairError::Encrypted));
 }

@@ -585,10 +585,12 @@ pub fn verify(input: &[u8], now: SystemTime) -> Vec<SignatureReport> {
         if let Some(end) = end
             && !whole(*end)
         {
-            report.integrity = if last_whole {
+            report.integrity = if !last_whole {
+                Integrity::ChangedSince
+            } else if super::revision::only_signing(&input[..*end], input) {
                 Integrity::SignedAgainSince
             } else {
-                Integrity::ChangedSince
+                Integrity::ChangedThenSigned
             };
         }
     }

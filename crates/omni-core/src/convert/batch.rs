@@ -15,7 +15,7 @@ use crate::archive_create::Entry;
 use crate::jobs::{
     Collision, ConcurrencyClass, Job, JobContext, JobItemOutcome, JobKind, JobStage,
 };
-use crate::media_transforms::size_delta_summary;
+use crate::media_transforms::{short_size, size_delta_summary};
 use crate::tools::ToolCapabilities;
 
 /// One selected path, inspected once. `problem` is set when it can never be
@@ -448,11 +448,16 @@ impl BatchPlan {
                         totals.0 += 1;
                         totals.1 += len(source);
                         totals.2 += len(&output);
-                        ctx.completion_message(format!(
+                        let mut message = format!(
                             "Optimized {} of {count} files ({})",
                             totals.0,
                             size_delta_summary(totals.1, totals.2)
-                        ));
+                        );
+                        if totals.1 > totals.2 {
+                            let saved = short_size(totals.1 - totals.2);
+                            message.push_str(&format!(" · saved {saved}"));
+                        }
+                        ctx.completion_message(message);
                     }
                     Ok(())
                 }

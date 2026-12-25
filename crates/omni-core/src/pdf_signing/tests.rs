@@ -391,3 +391,23 @@ fn an_openssl_made_rsa_identity_signs() {
     assert_eq!(report.integrity, Integrity::Intact);
     openssl_agrees(&signed);
 }
+
+#[test]
+fn a_page_altered_before_a_later_signature_is_not_called_signing() {
+    let once = sign(&fixture(0), &identity("First"), &options(), None).unwrap();
+    let previous = Document::load_mem(&once).unwrap();
+    let page = previous.get_pages()[&1];
+    let content = previous.get_page_contents(page)[0];
+    let mut update = lopdf::IncrementalDocument::create_from(once.clone(), previous);
+    update.new_document.objects.insert(
+        content,
+        Stream::new(Default::default(), b"0 0 0 rg 0 0 300 200 re f".to_vec()).into(),
+    );
+    let mut altered = Vec::new();
+    update.save_to(&mut altered).unwrap();
+    let again = sign(&altered, &identity("Second"), &options(), None).unwrap();
+    assert_eq!(
+        states(&again),
+        [Integrity::ChangedThenSigned, Integrity::Intact]
+    );
+}

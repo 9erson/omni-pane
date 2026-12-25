@@ -181,13 +181,8 @@ fn snapshot_job(record: &JobRecord, now: u64, expanded: bool) -> JobSnapshot {
                 parts.join(" · ")
             }
         }
-    } else if record.state() == JobState::Succeeded {
-        record
-            .message()
-            .map(str::to_owned)
-            .unwrap_or_else(|| record.summary().to_string())
     } else {
-        record.summary().to_string()
+        record.headline()
     };
 
     let outcomes = record

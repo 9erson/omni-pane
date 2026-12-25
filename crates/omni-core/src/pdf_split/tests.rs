@@ -75,6 +75,11 @@ fn bookmarks_name_safe_files_and_explain_their_absence() {
         ["doc-front.pdf", "Intro_One.pdf", "Intro_One.pdf"]
     );
     assert_eq!(pages(&parts), [vec![0], vec![1, 2], vec![3, 4]]);
+    // Two chapters starting on one page make one file, not two copies.
+    let shared = document(3, 0, &[("A", 0), ("B", 1), ("C", 1)]);
+    let (parts, _) = plan(&shared, SplitMode::Bookmarks);
+    assert_eq!(names(&parts), ["A.pdf", "B.pdf"]);
+    assert_eq!(pages(&parts), [vec![0], vec![1, 2]]);
     let none = Source::load(&document(2, 0, &[])).unwrap();
     let error = plan_parts(&none, &SplitMode::Bookmarks, "doc", &|| Ok(())).unwrap_err();
     assert_eq!(error, NO_BOOKMARKS);

@@ -1,8 +1,10 @@
 //! Building new PDFs out of pages of existing ones (#576) with `lopdf`: the
 //! one page copier behind Split and Merge. Only objects a copied page
 //! actually uses are carried over, so a part of a large document stays small.
-//! Outlines survive and are retargeted; forms and tags do not.
+//! Outlines survive and are retargeted, and layers keep their visibility;
+//! forms and tags do not.
 
+mod layers;
 mod outline;
 
 pub use outline::Bookmark;
@@ -48,6 +50,31 @@ impl Source {
         self.pages.len()
     }
 
+    /// What this document has that a copy of its pages will not.
+    pub fn losses(&self) -> Vec<&'static str> {
+        let Ok(catalog) = self.doc.catalog() else {
+            return Vec::new();
+        };
+        let form = catalog
+            .get(b"AcroForm")
+            .ok()
+            .and_then(|f| resolve(&self.doc, f))
+            .and_then(|f| f.as_dict().ok());
+        let signed = form.is_some_and(|f| {
+            f.get(b"SigFlags")
+                .and_then(Object::as_i64)
+                .is_ok_and(|n| n & 1 == 1)
+        });
+        [
+            ("form fields", form.is_some()),
+            ("signatures", signed),
+            ("page labels", catalog.has(b"PageLabels")),
+        ]
+        .into_iter()
+        .filter_map(|(name, lost)| lost.then_some(name))
+        .collect()
+    }
+
     /// The document outline, with zero-based page targets.
     pub fn outline(&self) -> Vec<Bookmark> {
         outline::read(&self.doc, &self.pages)
@@ -60,6 +87,7 @@ pub struct Assembly {
     root: ObjectId,
     pages: Vec<ObjectId>,
     outline: Vec<Bookmark>,
+    layers: layers::Layers,
 }
 
 impl Default for Assembly {
@@ -71,6 +99,7 @@ impl Default for Assembly {
             root,
             pages: Vec::new(),
             outline: Vec::new(),
+            layers: Default::default(),
         }
     }
 }
@@ -117,6 +146,7 @@ impl Assembly {
             copied.set("Parent", self.root);
             copier.out.objects.insert(new, Object::Dictionary(copied));
         }
+        self.layers.append(&source.doc, &mut copier);
         copier.drain();
         let entries = outline::retarget(source.outline(), &moved);
         match wrap {
@@ -145,6 +175,9 @@ impl Assembly {
         catalog.set("Pages", self.root);
         if let Some(outlines) = outline::write(&mut self.out, &self.pages, &self.outline) {
             catalog.set("Outlines", outlines);
+        }
+        if let Some(layers) = self.layers.finish() {
+            catalog.set("OCProperties", layers);
         }
         let catalog = self.out.add_object(catalog);
         self.out.trailer.set("Root", catalog);
