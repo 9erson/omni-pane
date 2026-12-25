@@ -3907,7 +3907,9 @@ impl CommandGate<'_> {
                 Command::GenerateThumbnail
                     | Command::CreateContactSheet
                     | Command::ExportSelectionMetadata(_)
-            ) || command_applies_with_facts(
+            ) || (*command == Command::EditMetadata
+                && self.workspace.batch_metadata_offered(self.cx))
+                || command_applies_with_facts(
                 self.active,
                 Some(self.sniffed_json_language.as_str()),
                 Some(self.pathed_json_language.as_str()),

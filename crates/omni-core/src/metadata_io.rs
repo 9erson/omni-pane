@@ -11,20 +11,29 @@ use serde::Serialize;
 use crate::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
 use crate::tools::{ToolId, ToolRegistry};
 
+mod batch;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
+mod exiftool;
 mod package;
 mod raster;
 mod readers;
+mod tags;
 #[cfg(test)]
 mod tests;
+mod video;
+#[cfg(test)]
+mod video_tests;
 
+pub use batch::{BatchField, Shared, merge, patch_for};
 pub use edit::{
-    EditField, EditTarget, FieldEdit, MetadataPatch, StripScope, read_editable, stage_edited,
+    EditField, EditTarget, Engine, Engines, FieldEdit, MetadataPatch, StripScope, read_editable,
+    read_editable_with, stage_edited, stage_edited_with,
 };
 pub use package::PackageKind;
 pub use raster::{ImageKind, ImageMetadataWriter, ImageWrite, native_image_writer};
+pub use video::VideoKind;
 
 pub const SCHEMA: &str = "omni-pane.metadata/1";
 
@@ -292,12 +301,18 @@ pub fn job(sources: Vec<PathBuf>, shape: ExportShape, wanted: PathBuf) -> Job {
         move |ctx, source| {
             let engines = crate::tools::registry();
             let cancelled = || ctx.is_cancelled();
-            // Only look for FFprobe when a video is being read.
+            // Only look for an engine a source could use.
             let engines = sources
                 .iter()
-                .any(|p| readers::is_video(p))
-                .then_some(engines)
-                .filter(|registry| registry.command(ToolId::Ffprobe).is_ok());
+                .any(|p| {
+                    let needs = match EditTarget::of(p) {
+                        Some(EditTarget::External { .. }) => ToolId::ExifTool,
+                        _ if readers::is_video(p) => ToolId::Ffprobe,
+                        _ => return false,
+                    };
+                    engines.command(needs).is_ok()
+                })
+                .then_some(engines);
             let (bytes, failed) = match shape {
                 ExportShape::Document => (read(source, engines, &cancelled)?.to_json()?, 0),
                 ExportShape::Manifest(format) => {

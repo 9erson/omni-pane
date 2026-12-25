@@ -469,8 +469,8 @@ pub fn build_explorer_menu(
         target.exists,
         None,
     );
-    // #650: one file at a time.
-    if single && !target.folder && target.exists && flags.metadata_edit_available {
+    // #650: one file, or (#651) a selection of supported files.
+    if !target.folder && target.exists && flags.metadata_edit_available {
         item(&mut entries, ExplorerMenuAction::EditMetadata, true, None);
     }
     // #644: a report for one file, a manifest for a selection.

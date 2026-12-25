@@ -5,9 +5,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::exiftool;
 use super::package::{self, PackageKind};
 use super::raster::{self, ImageKind, ImageMetadataWriter};
+use super::tags;
+use super::video::{self, VideoKind};
 use crate::jobs::JobStage;
+use crate::tools::{ToolCapabilities, ToolId, ToolRegistry};
 
 /// An editable descriptive field. Which ones a file offers depends on its
 /// format: see [`EditTarget::fields`].
@@ -27,6 +31,9 @@ pub enum EditField {
     Creator,
     /// The library that wrote the file (PDF only).
     Producer,
+    Album,
+    Year,
+    Comment,
 }
 
 /// Fields not named in a patch keep their value.
@@ -73,6 +80,33 @@ pub enum EditTarget {
     Image(ImageKind),
     Package(PackageKind),
     Pdf,
+    /// Tags written by the built-in audio writer (#632).
+    Audio,
+    /// Container tags rewritten by an FFmpeg stream copy (#651).
+    Video(VideoKind),
+    /// A format only a local ExifTool can write (#651). `raw` is a camera
+    /// original, whose metadata is never stripped wholesale.
+    External {
+        raw: bool,
+    },
+}
+
+/// What performs a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    BuiltIn,
+    Ffmpeg,
+    ExifTool,
+}
+
+impl Engine {
+    pub fn attribution(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "Built-in writer",
+            Self::Ffmpeg => "Local FFmpeg stream copy",
+            Self::ExifTool => "Local ExifTool",
+        }
+    }
 }
 
 impl EditTarget {
@@ -84,6 +118,25 @@ impl EditTarget {
         ImageKind::of(&extension)
             .map(Self::Image)
             .or_else(|| PackageKind::of(&extension).map(Self::Package))
+            .or_else(|| VideoKind::of(&extension).map(Self::Video))
+            .or_else(|| crate::audio_tags::is_taggable(path).then_some(Self::Audio))
+            .or_else(|| exiftool::raw(&extension).map(|raw| Self::External { raw }))
+    }
+
+    /// The engine that writes this format on a Mac with `tools`, or why
+    /// nothing here can.
+    pub fn route(self, tools: &ToolCapabilities) -> Result<Engine, String> {
+        match self {
+            Self::Video(_) if tools.has(ToolId::Ffmpeg) && tools.has(ToolId::Ffprobe) => {
+                Ok(Engine::Ffmpeg)
+            }
+            Self::Video(_) => Err("Editing video metadata needs FFmpeg and FFprobe".into()),
+            Self::External { .. } if tools.has(ToolId::ExifTool) => Ok(Engine::ExifTool),
+            Self::External { .. } => {
+                Err("Editing this format's metadata needs ExifTool, which isn't installed".into())
+            }
+            _ => Ok(Engine::BuiltIn),
+        }
     }
 
     pub fn fields(self) -> &'static [EditField] {
@@ -91,13 +144,20 @@ impl EditTarget {
             Self::Image(kind) => kind.fields(),
             Self::Package(kind) => kind.fields(),
             Self::Pdf => &crate::pdf_metadata::FIELDS,
+            Self::Audio => &tags::FIELDS,
+            Self::Video(_) => &video::FIELDS,
+            Self::External { .. } => &exiftool::FIELDS,
         }
     }
 
     pub fn strips(self) -> &'static [StripScope] {
         match self {
             Self::Image(_) => &[StripScope::GpsOnly, StripScope::AllPersonal],
-            Self::Package(_) | Self::Pdf => &[StripScope::AllPersonal],
+            Self::Package(_) | Self::Pdf | Self::Video(_) => &[StripScope::AllPersonal],
+            // Audio tags hold private frames a tag edit cannot promise to find.
+            Self::Audio => &[],
+            Self::External { raw: true } => &[StripScope::GpsOnly],
+            Self::External { raw: false } => &[StripScope::GpsOnly, StripScope::AllPersonal],
         }
     }
 
@@ -120,6 +180,9 @@ impl EditTarget {
             (_, EditField::DateTaken) => "Date taken",
             (_, EditField::Creator) => "Creator",
             (_, EditField::Producer) => "Producer",
+            (_, EditField::Album) => "Album",
+            (_, EditField::Year) => "Year",
+            (_, EditField::Comment) => "Comment",
         }
     }
 
@@ -129,6 +192,9 @@ impl EditTarget {
             Self::Image(_) => "Lossless · pixels are not re-encoded",
             Self::Package(_) => "Lossless · document content and media are untouched",
             Self::Pdf => "Page content is untouched · earlier revisions are dropped",
+            Self::Audio => "Lossless · audio is not re-encoded",
+            Self::Video(_) => "Lossless · video and audio streams are copied, not re-encoded",
+            Self::External { .. } => "Lossless · only metadata is rewritten",
         }
     }
 
@@ -149,10 +215,29 @@ impl EditTarget {
             match self {
                 Self::Image(kind) => kind.validate(*field, edit)?,
                 Self::Package(kind) => kind.validate(*field, edit)?,
-                Self::Pdf => {}
+                Self::Audio => tags::validate(*field, edit)?,
+                Self::Video(_) => video::validate(*field, edit)?,
+                Self::Pdf | Self::External { .. } => {}
             }
         }
         Ok(())
+    }
+}
+
+/// The engines a read or write may use.
+pub struct Engines<'a> {
+    pub images: &'a dyn ImageMetadataWriter,
+    pub tools: &'a ToolRegistry,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Engines<'a> {
+    pub fn system(images: &'a dyn ImageMetadataWriter, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            images,
+            tools: crate::tools::registry(),
+            cancelled,
+        }
     }
 }
 
@@ -161,18 +246,28 @@ pub fn read_editable(
     path: &Path,
     images: &dyn ImageMetadataWriter,
 ) -> Result<BTreeMap<EditField, String>, String> {
+    read_editable_with(path, &Engines::system(images, &|| false))
+}
+
+pub fn read_editable_with(
+    path: &Path,
+    engines: &Engines,
+) -> Result<BTreeMap<EditField, String>, String> {
     match EditTarget::of(path).ok_or(UNSUPPORTED)? {
         EditTarget::Image(kind) => {
-            let mut values = images.read(path)?;
+            let mut values = engines.images.read(path)?;
             values.retain(|field, _| kind.fields().contains(field));
             Ok(values)
         }
         EditTarget::Package(kind) => package::read(path, kind),
         EditTarget::Pdf => crate::pdf_metadata::read(&crate::pdf_metadata::load_file(path)?),
+        EditTarget::Audio => tags::read(path),
+        EditTarget::Video(_) => video::read(path, engines),
+        EditTarget::External { .. } => exiftool::read(path, engines),
     }
 }
 
-const UNSUPPORTED: &str = "Edit Metadata supports JPEG, PNG, TIFF, HEIC, WebP, DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB and PDF";
+const UNSUPPORTED: &str = "Edit Metadata supports images, audio, video (MP4, MOV, M4V, MKV), DOCX, XLSX, PPTX, ODT, ODS, ODP, EPUB and PDF";
 
 /// Write the patched copy of `source` inside `stage` and check it. The result
 /// keeps the source's permissions and extended attributes. Blocking.
@@ -182,21 +277,39 @@ pub fn stage_edited(
     images: &dyn ImageMetadataWriter,
     stage: &JobStage,
 ) -> Result<PathBuf, String> {
+    stage_edited_with(source, patch, &Engines::system(images, &|| false), stage)
+}
+
+pub fn stage_edited_with(
+    source: &Path,
+    patch: &MetadataPatch,
+    engines: &Engines,
+    stage: &JobStage,
+) -> Result<PathBuf, String> {
     let target = EditTarget::of(source).ok_or(UNSUPPORTED)?;
     target.validate(patch)?;
+    if target == EditTarget::Audio {
+        return tags::stage(source, patch, stage);
+    }
     let name = source.file_name().ok_or("Missing file name")?;
     let staged = stage.file(&name.to_string_lossy());
-    std::fs::copy(source, &staged).map_err(|e| format!("Unable to stage the file: {e}"))?;
-    match target {
-        EditTarget::Image(kind) => {
-            raster::patch_image(source, &staged, kind, patch, images, stage)?
-        }
-        EditTarget::Package(kind) => package::patch_package(source, &staged, kind, patch)?,
-        EditTarget::Pdf => {
-            let bytes = crate::pdf_metadata::load_file(source)?;
-            let edited = crate::pdf_metadata::edit(&bytes, patch)?;
-            std::fs::write(&staged, edited)
-                .map_err(|e| format!("Unable to write the file: {e}"))?;
+    if let EditTarget::Video(kind) = target {
+        video::stage(source, &staged, kind, patch, engines, stage)?;
+    } else {
+        std::fs::copy(source, &staged).map_err(|e| format!("Unable to stage the file: {e}"))?;
+        match target {
+            EditTarget::Image(kind) => {
+                raster::patch_image(source, &staged, kind, patch, engines.images, stage)?
+            }
+            EditTarget::Package(kind) => package::patch_package(source, &staged, kind, patch)?,
+            EditTarget::Pdf => {
+                let bytes = crate::pdf_metadata::load_file(source)?;
+                let edited = crate::pdf_metadata::edit(&bytes, patch)?;
+                std::fs::write(&staged, edited)
+                    .map_err(|e| format!("Unable to write the file: {e}"))?;
+            }
+            EditTarget::External { .. } => exiftool::write(&staged, patch, engines)?,
+            EditTarget::Audio | EditTarget::Video(_) => unreachable!("handled above"),
         }
     }
     std::fs::File::open(&staged)

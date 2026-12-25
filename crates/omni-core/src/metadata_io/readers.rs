@@ -54,6 +54,25 @@ pub(super) fn read_into(
     engines: Option<&ToolRegistry>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    let outcome = read_native(doc, path, engines, cancelled);
+    // Formats only ExifTool writes are read deeply with it too (#651).
+    if matches!(
+        super::EditTarget::of(path),
+        Some(super::EditTarget::External { .. })
+    ) && let Some(registry) = engines
+        && let Err(reason) = super::exiftool::describe(doc, path, registry, cancelled)
+    {
+        doc.warnings.push(reason);
+    }
+    outcome
+}
+
+fn read_native(
+    doc: &mut MetadataDocument,
+    path: &Path,
+    engines: Option<&ToolRegistry>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let extension = doc.file.extension.clone();
     match extension.as_str() {
         "docx" | "xlsx" | "pptx" => office(doc, path),

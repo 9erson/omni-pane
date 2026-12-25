@@ -65,7 +65,7 @@ fn edit_saves_in_place_and_pdfium_reads_it_back_live(cx: &mut TestAppContext) {
             let sheet = ws.metadata_sheet().expect("sheet");
             assert!(sheet.loaded(), "{:?}", sheet.status);
             for (field, text) in typed {
-                let index = sheet.target.fields().iter().position(|f| *f == field);
+                let index = sheet.fields.iter().position(|f| f.field == field);
                 let input = sheet.inputs[index.unwrap()].clone();
                 input.update(cx, |input, cx| input.set_value(text, window, cx));
             }

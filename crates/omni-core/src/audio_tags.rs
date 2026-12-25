@@ -59,10 +59,11 @@ pub enum Field {
     Genre,
     Composer,
     Comment,
+    Copyright,
 }
 
 impl Field {
-    pub const ALL: [Field; 10] = [
+    pub const ALL: [Field; 11] = [
         Field::Title,
         Field::Artist,
         Field::Album,
@@ -73,6 +74,7 @@ impl Field {
         Field::Genre,
         Field::Composer,
         Field::Comment,
+        Field::Copyright,
     ];
 
     pub fn label(self) -> &'static str {
@@ -87,6 +89,7 @@ impl Field {
             Field::Genre => "Genre",
             Field::Composer => "Composer",
             Field::Comment => "Comment",
+            Field::Copyright => "Copyright",
         }
     }
 
@@ -103,6 +106,7 @@ impl Field {
             Field::Genre => ItemKey::Genre,
             Field::Composer => ItemKey::Composer,
             Field::Comment => ItemKey::Comment,
+            Field::Copyright => ItemKey::CopyrightMessage,
         }
     }
 

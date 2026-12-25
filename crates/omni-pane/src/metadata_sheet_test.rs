@@ -12,7 +12,7 @@ use omni_core::Store;
 use omni_core::explorer_menu::{
     ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
 };
-use omni_core::metadata_io::{EditField, StripScope, native_image_writer, read_editable};
+use omni_core::metadata_io::{EditField, Shared, StripScope, native_image_writer, read_editable};
 
 use crate::commands::{Command, RunExplicit};
 use crate::{Database, Preferences, Workspace};
@@ -85,18 +85,30 @@ impl Harness {
                 self.workspace.update(cx, |ws, cx| {
                     let sheet = ws.metadata_sheet().expect("sheet");
                     assert!(sheet.loaded(), "{:?}", sheet.status);
-                    let index = sheet
-                        .target
-                        .fields()
-                        .iter()
-                        .position(|f| *f == field)
-                        .unwrap();
+                    let index = sheet.fields.iter().position(|f| f.field == field);
+                    let index = index.unwrap();
                     let input = sheet.inputs[index].clone();
                     let text = text.to_owned();
                     input.update(cx, |input, cx| input.set_value(text, window, cx));
                 })
             })
             .unwrap();
+    }
+
+    fn edit_selection(&self, cx: &mut TestAppContext, names: &[&str]) {
+        let targets = names.iter().map(|n| self.root.join(n)).collect();
+        self.window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(
+                    Box::new(RunExplicit {
+                        command: Command::EditMetadata,
+                        targets,
+                    }),
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
     }
 
     fn save(&self, cx: &mut TestAppContext, copy: bool) {
@@ -193,8 +205,65 @@ fn unsupported_files_get_an_explanation_instead_of_a_sheet(cx: &mut TestAppConte
     assert!(!h.open_sheet(cx));
 }
 
+/// A second document with its own title, and the same author.
+fn second(h: &Harness) {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(h.root.join("c.docx")).unwrap());
+    zip.start_file(
+        "docProps/core.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(CORE.replace("Old", "Other").as_bytes())
+        .unwrap();
+    zip.finish().unwrap();
+}
+
+#[gpui::test]
+fn a_selection_shows_mixed_values_and_writes_only_what_changed(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    second(&h);
+    h.edit_selection(cx, &["a.pptx", "c.docx", "b.txt"]);
+    h.workspace.update(cx, |ws, cx| {
+        let sheet = ws.metadata_sheet().expect("sheet");
+        let row = |field| sheet.fields.iter().find(|r| r.field == field).unwrap();
+        assert_eq!(row(EditField::Title).value, Shared::Mixed);
+        assert_eq!(row(EditField::Author).value, Shared::Same("Ann".into()));
+        assert!(sheet.patch(cx).is_empty());
+    });
+    h.type_into(cx, EditField::Author, "Bea");
+    h.save(cx, false);
+
+    assert!(!h.open_sheet(cx), "{:?}", h.status(cx));
+    for (name, title) in [("a.pptx", "Old"), ("c.docx", "Other")] {
+        assert_eq!(h.value(name, EditField::Author).as_deref(), Some("Bea"));
+        assert_eq!(h.value(name, EditField::Title).as_deref(), Some(title));
+    }
+}
+
+#[gpui::test]
+fn a_mixed_value_can_be_cleared_everywhere(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    second(&h);
+    h.edit_selection(cx, &["a.pptx", "c.docx"]);
+    h.workspace.update(cx, |ws, _| {
+        ws.metadata_sheet()
+            .unwrap()
+            .cleared
+            .insert(EditField::Title);
+    });
+    h.save(cx, true);
+
+    assert!(!h.open_sheet(cx), "{:?}", h.status(cx));
+    assert_eq!(h.value("a-copy.pptx", EditField::Title), None);
+    assert_eq!(h.value("c-copy.docx", EditField::Title), None);
+    assert_eq!(
+        h.value("c.docx", EditField::Title).as_deref(),
+        Some("Other")
+    );
+}
+
 #[test]
-fn menus_offer_editing_by_format_for_one_file() {
+fn menus_offer_editing_by_format() {
     let offered = |count: usize, available: bool| {
         let target = ExplorerTarget {
             folder: false,
@@ -223,7 +292,8 @@ fn menus_offer_editing_by_format_for_one_file() {
     };
     assert!(offered(1, true));
     assert!(!offered(1, false));
-    assert!(!offered(2, true));
+    assert!(offered(2, true));
+    assert!(!offered(2, false));
 
     let labelled = crate::command_registry::PALETTE_COMMANDS
         .iter()

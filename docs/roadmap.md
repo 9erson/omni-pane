@@ -83,6 +83,11 @@ Media editing varies by format. HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG
 - [ ] Open a terminal from a folder, check the working directory, run an interactive program, resize and interrupt it. Confirm closing releases the PTY.
 - [ ] Open a URL in Wry, switch tabs and resize splits. Verify page scripts cannot invoke app commands or the shell.
 
+## Batch and video metadata (#651)
+
+- [x] `(Mixed)` multi-file editing, video stream-copy tagging and the ExifTool adapter. Core tests remux real MP4, M4V, MOV and MKV clips with the local FFmpeg and compare packet hashes; windowed GPUI tests cover multi-selection editing.
+- [ ] Run the ExifTool adapter against a real ExifTool (tests use a stand-in script), and check edited videos in QuickTime Player and Finder.
+
 ## Packaging and performance
 
 - [x] Local source check passed with `scripts/package-macos.sh check` on 2026-12-19. Plist lint and ICNS round trip only.
