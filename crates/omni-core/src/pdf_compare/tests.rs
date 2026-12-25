@@ -101,14 +101,97 @@ fn reports_list_changes_by_page() {
     let a = [page("alpha *beta* gamma delta")];
     let b = [page("alpha *zeta* gamma delta")];
     let found = compare_text(&a, &b);
-    let markdown = report("a.pdf", "b_v2.pdf", &found, ReportFormat::Markdown);
+    let markdown = report("a.pdf", "b_v2.pdf", &found, None, ReportFormat::Markdown);
     assert!(markdown.starts_with("# Comparison report\n\n- A: a.pdf\n- B: b\\_v2.pdf\n"));
     assert!(markdown.contains("- 0 added, 0 removed, 1 changed"));
     assert!(markdown.contains("### A page 1 / B page 1\n\n- Changed: \\*beta\\* → \\*zeta\\*\n"));
-    let plain = report("a.pdf", "b.pdf", &found, ReportFormat::Text);
+    let plain = report("a.pdf", "b.pdf", &found, None, ReportFormat::Text);
     assert!(!plain.contains('#') && plain.contains("- Changed: *beta* → *zeta*"));
     assert!(
-        report("a", "b", &TextComparison::default(), ReportFormat::Text)
-            .contains("No text differences.")
+        report(
+            "a",
+            "b",
+            &TextComparison::default(),
+            None,
+            ReportFormat::Text
+        )
+        .contains("No text differences.")
     );
+}
+
+/// A white page with a black square at `at`.
+fn raster(width: u32, at: Option<(u32, u32)>) -> RgbaImage {
+    RgbaImage::from_fn(width, 40, |x, y| {
+        let inked =
+            at.is_some_and(|(sx, sy)| (sx..sx + 10).contains(&x) && (sy..sy + 10).contains(&y));
+        let v = if inked { 0 } else { 255 };
+        Rgba([v, v, v, 255])
+    })
+}
+
+#[test]
+fn identical_pages_and_antialiasing_noise_report_no_difference() {
+    let a = raster(40, Some((5, 5)));
+    let mut b = a.clone();
+    assert_eq!(overlay(&a, &b, OverlayStyle::default()).changed, 0.);
+    for pixel in b.pixels_mut() {
+        pixel.0[0] = pixel.0[0].saturating_sub(20).max(10);
+    }
+    assert_eq!(overlay(&a, &b, OverlayStyle::default()).changed, 0.);
+}
+
+#[test]
+fn a_two_pixel_shift_shows_both_sides_in_their_own_colour() {
+    let a = raster(40, Some((5, 5)));
+    let b = raster(40, Some((7, 5)));
+    let drawn = overlay(&a, &b, OverlayStyle::default());
+    assert!((drawn.changed - 40. / 1600.).abs() < 1e-6);
+    assert_eq!(drawn.image.get_pixel(5, 8).0, [0, 255, 255, 255]);
+    assert_eq!(drawn.image.get_pixel(16, 8).0, [255, 0, 0, 255]);
+    let shared = drawn.image.get_pixel(10, 8).0;
+    assert_eq!((shared[0], shared[1]), (shared[1], shared[2]));
+    let faded = overlay(
+        &a,
+        &b,
+        OverlayStyle {
+            diffs_only: true,
+            ..Default::default()
+        },
+    );
+    assert!(faded.image.get_pixel(10, 8).0[0] > shared[0]);
+    let only_a = overlay(
+        &a,
+        &b,
+        OverlayStyle {
+            blend: 0.,
+            ..Default::default()
+        },
+    );
+    assert_eq!(only_a.image.get_pixel(16, 8).0, [255, 255, 255, 255]);
+}
+
+#[test]
+fn mismatched_sizes_compare_against_blank_paper() {
+    let a = raster(40, None);
+    let b = raster(60, Some((45, 5)));
+    let drawn = overlay(&a, &b, OverlayStyle::default());
+    assert_eq!(drawn.image.dimensions(), (60, 40));
+    assert!((drawn.changed - 100. / 2400.).abs() < 1e-6);
+}
+
+#[test]
+fn reports_summarise_visual_differences_by_page() {
+    let same = compare_text(&[page(INTRO), page("")], &[page(INTRO), page("")]);
+    let text = report("a", "b", &same, Some(&[0., 0.0312]), ReportFormat::Markdown);
+    assert!(text.contains("No text differences."));
+    assert!(
+        text.contains("## Visual differences\n\n- A page 2 / B page 2: 3.12% of pixels differ\n"),
+        "{text}"
+    );
+    assert!(!text.contains("A page 1"));
+    assert!(
+        report("a", "b", &same, Some(&[0., 0.]), ReportFormat::Text)
+            .contains("No visual differences.")
+    );
+    assert_eq!(percent(0.000001), "<0.01%");
 }

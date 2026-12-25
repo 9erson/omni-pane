@@ -1,17 +1,23 @@
-//! The read-only Compare PDF tab (#599): document A against document B, one
-//! aligned page pair per row, so both sides scroll together. Pages, text and
+//! The read-only Compare PDF tab (#599, #601): document A against document B,
+//! one page pair per row, so both sides scroll together. Pages, text and
 //! rasters come from the shared PDFium worker, one request per page, so
-//! closing the tab stops the work between pages.
+//! closing the tab stops the work between pages. The overlay mode lives in
+//! `visual`.
+
+mod visual;
 
 use super::*;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{CompareCommand, ViewerCommand};
 use crate::viewer_shell::{ViewerMenuBuilder, ViewerMenuEntry, ViewerShell, fill_popup_menu};
-use gpui::ScrollHandle;
+use gpui::{ScrollHandle, Subscription};
 use gpui_component::menu::ContextMenuExt;
+use gpui_component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use omni_core::Resource;
 use omni_core::jobs::{Collision, JobStage, publish_no_clobber};
-use omni_core::pdf_compare::{self, Change, ChangeKind, MAX_PAGES, ReportFormat, TextComparison};
+use omni_core::pdf_compare::{
+    self, Change, ChangeKind, MAX_PAGES, OverlayStyle, PagePair, ReportFormat, TextComparison,
+};
 use omni_core::pdf_selection::{PageTextLayout, SelectionRect};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use std::collections::HashSet;
@@ -44,6 +50,13 @@ struct Side {
     pending: HashSet<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Text,
+    Overlay,
+    Side,
+}
+
 pub(crate) struct CompareView {
     shell: ViewerShell,
     sides: [Side; 2],
@@ -53,9 +66,20 @@ pub(crate) struct CompareView {
     zoom: f32,
     rail: bool,
     scroll: ScrollHandle,
-    /// The viewport width the last layout used.
-    laid_out: f32,
     status: Option<String>,
+    mode: Mode,
+    style: OverlayStyle,
+    blend: Entity<SliderState>,
+    /// Composites of the overlay rows on screen.
+    overlays: HashMap<usize, visual::OverlayPage>,
+    /// Side by side: page `i` of A sits beside page `i + offset` of B.
+    offset: isize,
+    /// Side by side: each document scrolls and zooms on its own.
+    unlocked: bool,
+    scroll_b: ScrollHandle,
+    zoom_b: f32,
+    exporting: Option<Task<()>>,
+    _blend_changed: Subscription,
 }
 
 /// What a pair of pages is laid out as, in screen pixels.
@@ -63,6 +87,14 @@ struct Row {
     top: f32,
     height: f32,
     sizes: [Option<(f32, f32)>; 2],
+}
+
+/// The sheet an overlay row draws: large enough for both pages.
+fn sheet(row: &Row) -> (f32, f32) {
+    row.sizes
+        .iter()
+        .flatten()
+        .fold((0., 0.), |(w, h), s| (w.max(s.0), h.max(s.1)))
 }
 
 fn side_name(side: usize) -> &'static str {
@@ -110,7 +142,36 @@ impl CompareView {
             })
             .detach();
         }
+        cx.on_release(|this, cx| this.clear_overlays(None, cx))
+            .detach();
+        let blend = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.05)
+                .default_value(0.5)
+        });
+        let blend_changed = cx.subscribe(&blend, |this, _, event, cx| {
+            let SliderEvent::Change(value) = event;
+            this.set_blend(
+                match *value {
+                    SliderValue::Single(value) => value,
+                    SliderValue::Range(_, end) => end,
+                },
+                cx,
+            );
+        });
         let mut this = Self {
+            mode: Mode::Text,
+            style: OverlayStyle::default(),
+            blend,
+            overlays: HashMap::new(),
+            offset: 0,
+            unlocked: false,
+            scroll_b: ScrollHandle::new(),
+            zoom_b: 1.,
+            exporting: None,
+            _blend_changed: blend_changed,
             shell,
             sides,
             result: None,
@@ -119,7 +180,6 @@ impl CompareView {
             zoom: 1.,
             rail: true,
             scroll: ScrollHandle::new(),
-            laid_out: 0.,
             status: None,
         };
         this.load(0, None, cx);
@@ -133,6 +193,8 @@ impl CompareView {
         self.sides[side].state = SideState::Loading;
         self.result = None;
         self.current = None;
+        self.exporting = None;
+        self.clear_overlays(None, cx);
         self.sides[side].task = Some(cx.spawn(async move |this, cx| {
             let state = match read(path, password).await {
                 Ok(loaded) => SideState::Ready(loaded),
@@ -192,23 +254,55 @@ impl CompareView {
         }));
     }
 
-    fn rows(&self, width: f32) -> Vec<Row> {
+    /// The page pairs the current mode lays out.
+    fn pairs(&self) -> Vec<PagePair> {
         let Some(result) = &self.result else {
             return Vec::new();
         };
+        if self.mode != Mode::Side {
+            return result.pairs.clone();
+        }
+        let [a, b] = [0, 1].map(|side| {
+            self.loaded(side)
+                .map_or(0, |loaded| loaded.sizes.len() as isize)
+        });
+        let offset = self.offset;
+        (0.min(-offset)..a.max(b - offset))
+            .filter_map(|i| {
+                let pair = PagePair {
+                    a: (0..a).contains(&i).then_some(i as usize),
+                    b: (0..b)
+                        .contains(&(i + offset))
+                        .then_some((i + offset) as usize),
+                };
+                (pair.a.is_some() || pair.b.is_some()).then_some(pair)
+            })
+            .collect()
+    }
+
+    /// Rows for `pairs` showing `columns` (sides) across `width`. An overlay
+    /// stacks both pages in one column.
+    fn rows(&self, pairs: &[PagePair], columns: &[usize], width: f32, zoom: f32) -> Vec<Row> {
         let sizes = [0, 1].map(|side| self.loaded(side).map(|l| l.sizes.as_slice()));
-        let widest = sizes
+        let widest = columns
             .iter()
-            .flatten()
+            .filter_map(|&side| sizes[side])
             .flat_map(|s| s.iter().map(|&(w, _)| w))
             .fold(1.0_f64, f64::max) as f32;
-        let scale = ((width - 3. * GAP) / 2. / widest).max(0.05) * self.zoom;
+        let across = if self.mode == Mode::Overlay {
+            1
+        } else {
+            columns.len()
+        } as f32;
+        let scale = ((width - (across + 1.) * GAP) / across / widest).max(0.05) * zoom;
         let mut top = GAP;
-        result
-            .pairs
+        pairs
             .iter()
             .map(|pair| {
                 let sizes = [(0, pair.a), (1, pair.b)].map(|(side, page)| {
+                    if !columns.contains(&side) {
+                        return None;
+                    }
                     let &(w, h) = sizes[side]?.get(page?)?;
                     Some((w as f32 * scale, h as f32 * scale))
                 });
@@ -220,14 +314,53 @@ impl CompareView {
             .collect()
     }
 
-    fn viewport(&self) -> (f32, f32) {
-        let size = self.scroll.bounds().size;
-        let width = f32::from(size.width);
-        let height = f32::from(size.height);
-        (
-            if width > 0. { width } else { 800. },
-            if height > 0. { height } else { 600. },
-        )
+    /// The scroll panes on screen: handle, sides shown and zoom.
+    fn panes(&self) -> Vec<Pane> {
+        if self.mode == Mode::Side && self.unlocked {
+            vec![
+                (self.scroll.clone(), vec![0], self.zoom),
+                (self.scroll_b.clone(), vec![1], self.zoom_b),
+            ]
+        } else {
+            vec![(self.scroll.clone(), vec![0, 1], self.zoom)]
+        }
+    }
+
+    fn layout(&self, pane: &Pane) -> Vec<Row> {
+        self.rows(&self.pairs(), &pane.1, viewport(&pane.0).0, pane.2)
+    }
+
+    fn scroll_to(handle: &ScrollHandle, y: f32) {
+        handle.set_offset(point(handle.offset().x, px(-y.max(0.))));
+    }
+
+    /// Move every pane one page pair forward or back.
+    fn step_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        for pane in self.panes() {
+            let rows = self.layout(&pane);
+            let top = -f32::from(pane.0.offset().y);
+            let current = rows
+                .iter()
+                .position(|r| r.top + r.height > top + GAP + 1.)
+                .unwrap_or_default();
+            let target = if forward {
+                (current + 1).min(rows.len().saturating_sub(1))
+            } else {
+                current.saturating_sub(1)
+            };
+            if let Some(row) = rows.get(target) {
+                Self::scroll_to(&pane.0, row.top - GAP);
+            }
+        }
+        cx.notify();
+    }
+
+    fn show(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        if mode != Mode::Overlay {
+            self.clear_overlays(None, cx);
+        }
+        cx.notify();
     }
 
     /// Select change `index` and bring it into view on both sides.
@@ -235,22 +368,30 @@ impl CompareView {
         let Some(change) = self.result.as_ref().and_then(|r| r.changes.get(index)) else {
             return;
         };
-        let (width, height) = self.viewport();
-        let rows = self.rows(width);
-        let Some(row) = rows.get(change.pair) else {
-            return;
-        };
-        let (side, rect) = match (change.rects_b.first(), change.rects_a.first()) {
-            (Some(rect), _) => (1, Some(*rect)),
-            (None, rect) => (0, rect.copied()),
-        };
-        let within = rect
-            .zip(row.sizes[side])
-            .map_or(0., |(rect, size)| rect.y * size.1);
-        let y = (row.top + within - height / 3.).max(0.);
+        let pairs = self.pairs();
+        for pane in self.panes() {
+            let rows = self.layout(&pane);
+            // The change's page on a side this pane shows.
+            let found = [
+                (1, change.page_b, &change.rects_b),
+                (0, change.page_a, &change.rects_a),
+            ]
+            .into_iter()
+            .filter(|(side, ..)| pane.1.contains(side))
+            .find_map(|(side, page, rects)| {
+                page?;
+                let row = pairs.iter().position(|p| [p.a, p.b][side] == page)?;
+                Some((side, rows.get(row)?, rects.first().copied()))
+            });
+            let Some((side, row, rect)) = found else {
+                continue;
+            };
+            let within = rect
+                .zip(row.sizes[side])
+                .map_or(0., |(rect, size)| rect.y * size.1);
+            Self::scroll_to(&pane.0, row.top + within - viewport(&pane.0).1 / 3.);
+        }
         self.current = Some(index);
-        self.scroll
-            .set_offset(point(self.scroll.offset().x, px(-y)));
         cx.notify();
     }
 
@@ -268,38 +409,67 @@ impl CompareView {
         self.jump(next, cx);
     }
 
-    fn report(&self, format: ReportFormat) -> Option<String> {
+    fn report(&self, visual: &[f32], format: ReportFormat) -> Option<String> {
         let result = self.result.as_ref()?;
         Some(pdf_compare::report(
             &name(&self.sides[0].path),
             &name(&self.sides[1].path),
             result,
+            Some(visual),
             format,
         ))
     }
 
-    /// Write the report to `wanted`; an existing file is never replaced.
+    /// Render every pair for its visual summary, then write the report to
+    /// `wanted`; an existing file is never replaced.
     pub(crate) fn export_to(&mut self, wanted: PathBuf, cx: &mut Context<Self>) {
-        let Some(report) = self.report(ReportFormat::from_path(&wanted)) else {
+        let Some(result) = self.result.clone() else {
             return;
         };
-        let write = cx.background_executor().spawn(async move {
-            let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file("report");
-            std::fs::write(&staged, report).map_err(|e| e.to_string())?;
-            publish_no_clobber(&staged, &wanted, Collision::Refuse).map_err(|e| e.to_string())
-        });
-        cx.spawn(async move |this, cx| {
-            let result = write.await;
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let written = async {
+                let gone = || "The comparison changed".to_owned();
+                let total = result.pairs.len();
+                let mut ratios = Vec::with_capacity(total);
+                for (i, &pair) in result.pairs.iter().enumerate() {
+                    let pages = this
+                        .update(cx, |this, cx| {
+                            this.status = Some(format!("Comparing page {} of {total}…", i + 1));
+                            cx.notify();
+                            this.pair_rasters(pair)
+                        })
+                        .map_err(|_| gone())?;
+                    let (a, b) = pages.await?;
+                    let drawn = cx.background_executor().spawn(async move {
+                        pdf_compare::overlay(&a, &b, OverlayStyle::default()).changed
+                    });
+                    ratios.push(drawn.await);
+                }
+                let report = this
+                    .update(cx, |this, _| {
+                        this.report(&ratios, ReportFormat::from_path(&wanted))
+                    })
+                    .map_err(|_| gone())?
+                    .ok_or_else(gone)?;
+                cx.background_executor()
+                    .spawn(async move {
+                        let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                        let staged = stage.file("report");
+                        std::fs::write(&staged, report).map_err(|e| e.to_string())?;
+                        publish_no_clobber(&staged, &wanted, Collision::Refuse)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+            }
+            .await;
             let _ = this.update(cx, |this, cx| {
-                this.status = Some(match result {
+                this.status = Some(match written {
                     Ok(path) => format!("Saved report · {}", name(&path)),
                     Err(reason) => format!("Report not saved · {reason}"),
                 });
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn export_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -338,11 +508,50 @@ impl CompareView {
             CompareCommand::PreviousChange => self.step(false, cx),
             CompareCommand::ToggleChanges => self.rail = !self.rail,
             CompareCommand::ExportReport => self.export_report(window, cx),
-            CompareCommand::ZoomIn => self.zoom = (self.zoom * 1.25).min(4.),
-            CompareCommand::ZoomOut => self.zoom = (self.zoom / 1.25).max(0.25),
-            CompareCommand::ZoomFit => self.zoom = 1.,
+            CompareCommand::ZoomIn => {
+                self.zoom = (self.zoom * 1.25).min(4.);
+                self.zoom_b = (self.zoom_b * 1.25).min(4.);
+            }
+            CompareCommand::ZoomOut => {
+                self.zoom = (self.zoom / 1.25).max(0.25);
+                self.zoom_b = (self.zoom_b / 1.25).max(0.25);
+            }
+            CompareCommand::ZoomFit => {
+                self.zoom = 1.;
+                self.zoom_b = 1.;
+            }
             CompareCommand::Reload => self.reload(cx),
+            CompareCommand::ShowTextDiff => self.show(Mode::Text, cx),
+            CompareCommand::ShowOverlay => self.show(Mode::Overlay, cx),
+            CompareCommand::ShowSideBySide => self.show(Mode::Side, cx),
+            CompareCommand::ToggleDiffsOnly => self.style.diffs_only = !self.style.diffs_only,
+            CompareCommand::NextPage => self.step_page(true, cx),
+            CompareCommand::PreviousPage => self.step_page(false, cx),
+            CompareCommand::ToggleScrollLock => {
+                self.unlocked = !self.unlocked;
+                // B starts where the locked view was.
+                if self.unlocked {
+                    self.scroll_b.set_offset(self.scroll.offset());
+                    self.zoom_b = self.zoom;
+                }
+            }
+            CompareCommand::OffsetEarlier => self.shift(-1),
+            CompareCommand::OffsetLater => self.shift(1),
         }
+        cx.notify();
+    }
+
+    /// Change which page of B sits beside each page of A.
+    fn shift(&mut self, by: isize) {
+        let longest = [0, 1]
+            .map(|side| self.loaded(side).map_or(0, |l| l.sizes.len() as isize))
+            .into_iter()
+            .fold(1, isize::max);
+        self.offset = (self.offset + by).clamp(1 - longest, longest - 1);
+    }
+
+    fn set_blend(&mut self, blend: f32, cx: &mut Context<Self>) {
+        self.style.blend = blend.clamp(0., 1.);
         cx.notify();
     }
 
@@ -362,24 +571,14 @@ impl CompareView {
         {
             return;
         }
-        let Some(loaded) = self.loaded(side) else {
-            return;
-        };
-        let Some(&(w, h)) = loaded.sizes.get(page) else {
+        let Some(&(w, h)) = self.loaded(side).and_then(|l| l.sizes.get(page)) else {
             return;
         };
         let height = (f64::from(width) * h / w.max(1.)).round().max(1.) as u32;
-        let (reply, answer) = oneshot::channel();
-        let request = WorkerReq::Raster {
-            doc_id: loaded.handle.id,
-            page_index: page as u32,
-            pixel_w: width,
-            pixel_h: height,
-            expected_gen: 0,
-            active_gen: Arc::new(AtomicU64::new(0)),
-            reply,
+        let Some(answer) = self.request_raster(side, page, width, height) else {
+            return;
         };
-        if loaded.handle.tx.send(request).is_err() || !self.sides[side].pending.insert(page) {
+        if !self.sides[side].pending.insert(page) {
             return;
         }
         cx.spawn(async move |this, cx| {
@@ -396,6 +595,31 @@ impl CompareView {
             });
         })
         .detach();
+    }
+
+    fn request_raster(
+        &self,
+        side: usize,
+        page: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<oneshot::Receiver<Result<RasterBitmap, String>>> {
+        let loaded = self.loaded(side)?;
+        let (reply, answer) = oneshot::channel();
+        loaded
+            .handle
+            .tx
+            .send(WorkerReq::Raster {
+                doc_id: loaded.handle.id,
+                page_index: page as u32,
+                pixel_w: width,
+                pixel_h: height,
+                expected_gen: 0,
+                active_gen: Arc::new(AtomicU64::new(0)),
+                reply,
+            })
+            .ok()?;
+        Some(answer)
     }
 
     /// Why a side cannot be shown, with the way to fix it.
@@ -442,7 +666,7 @@ impl CompareView {
         side: usize,
         page: Option<usize>,
         size: Option<(f32, f32)>,
-        pair: usize,
+        aligned: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (Some(page), Some((w, h))) = (page, size) else {
@@ -464,7 +688,7 @@ impl CompareView {
             .iter()
             .flat_map(|r| r.changes.iter().enumerate());
         let marks: Vec<(SelectionRect, ChangeKind, bool)> = changes
-            .filter(|(_, c)| c.pair == pair && !c.whole_page)
+            .filter(|(_, c)| Some(c.pair) == aligned && !c.whole_page)
             .flat_map(|(index, c)| {
                 let rects = if side == 0 { &c.rects_a } else { &c.rects_b };
                 let current = self.current == Some(index);
@@ -475,7 +699,7 @@ impl CompareView {
             .result
             .iter()
             .flat_map(|r| r.changes.iter())
-            .any(|c| c.pair == pair && c.whole_page);
+            .any(|c| Some(c.pair) == aligned && c.whole_page);
         let border = if whole {
             tint(if side == 0 {
                 ChangeKind::Removed
@@ -519,30 +743,86 @@ impl CompareView {
         if !notices.is_empty() {
             return div().flex_1().flex().children(notices).into_any_element();
         }
-        let Some(result) = self.result.clone() else {
+        if self.result.is_none() {
             return div().flex_1().p_4().child("Comparing…").into_any_element();
-        };
-        let (width, height) = self.viewport();
-        self.laid_out = width;
-        let rows = self.rows(width);
-        let total = rows.last().map_or(0., |r| r.top + r.height + GAP);
-        let top = (-f32::from(self.scroll.offset().y)).max(0.);
-        // A screen of slack either way keeps scrolling from showing blanks.
-        let visible: Vec<usize> = (0..rows.len())
-            .filter(|&i| {
+        }
+        let pairs = self.pairs();
+        let mut shown: [HashSet<usize>; 2] = Default::default();
+        let mut rows_shown = HashSet::new();
+        let mut elements = Vec::new();
+        for (index, pane) in self.panes().into_iter().enumerate() {
+            let (scroll, columns, zoom) = pane;
+            let (width, height) = viewport(&scroll);
+            let rows = self.rows(&pairs, &columns, width, zoom);
+            let total = rows.last().map_or(0., |r| r.top + r.height + GAP);
+            let top = (-f32::from(scroll.offset().y)).max(0.);
+            let backing = window.scale_factor();
+            // A screen of slack either way keeps scrolling from showing blanks.
+            let visible = (0..rows.len()).filter(|&i| {
                 rows[i].top + rows[i].height >= top - height && rows[i].top <= top + 2. * height
-            })
-            .collect();
-        let backing = window.scale_factor();
+            });
+            let mut cards = Vec::new();
+            for i in visible {
+                let (pair, row) = (pairs[i], &rows[i]);
+                let children = if self.mode == Mode::Overlay {
+                    rows_shown.insert(i);
+                    self.want_overlay(i, pair, cx);
+                    vec![self.overlay_card(i, sheet(row), cx)]
+                } else {
+                    let aligned = (self.mode == Mode::Text).then_some(i);
+                    columns
+                        .iter()
+                        .map(|&side| {
+                            let page = [pair.a, pair.b][side];
+                            if let (Some(page), Some((w, _))) = (page, row.sizes[side]) {
+                                shown[side].insert(page);
+                                if !self.sides[side].pending.contains(&page) {
+                                    let pixels = ((w * backing).round() as u32).clamp(16, 4096);
+                                    self.want_raster(side, page, pixels, cx);
+                                }
+                            }
+                            self.page_card(side, page, row.sizes[side], aligned, cx)
+                        })
+                        .collect()
+                };
+                cards.push(
+                    div()
+                        .absolute()
+                        .top(px(row.top))
+                        .left_0()
+                        .w_full()
+                        .h(px(row.height))
+                        .px(px(GAP))
+                        .flex()
+                        .gap(px(GAP))
+                        .children(children),
+                );
+            }
+            // The first frame has no measured viewport yet.
+            let handle = scroll.clone();
+            cx.on_next_frame(window, move |_, _, cx| {
+                if (viewport(&handle).0 - width).abs() > 1. {
+                    cx.notify();
+                }
+            });
+            elements.push(
+                div()
+                    .id(("compare-pane", index))
+                    .debug_selector(move || format!("compare-pane-{index}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_scroll()
+                    .track_scroll(&scroll)
+                    .child(div().relative().w_full().h(px(total)).children(cards)),
+            );
+        }
+        // Pages that scrolled away give their textures back.
         for side in 0..2 {
-            let shown: HashSet<usize> = visible
-                .iter()
-                .filter_map(|&i| [result.pairs[i].a, result.pairs[i].b][side])
-                .collect();
             let stale: Vec<usize> = self.sides[side]
                 .rasters
                 .keys()
-                .filter(|p| !shown.contains(p))
+                .filter(|p| !shown[side].contains(p))
                 .copied()
                 .collect();
             for page in stale {
@@ -551,51 +831,16 @@ impl CompareView {
                 }
             }
         }
-        for &i in &visible {
-            for (side, page) in [(0, result.pairs[i].a), (1, result.pairs[i].b)] {
-                if let (Some(page), Some((w, _))) = (page, rows[i].sizes[side])
-                    && !self.sides[side].pending.contains(&page)
-                {
-                    let pixels = ((w * backing).round() as u32).clamp(16, 4096);
-                    self.want_raster(side, page, pixels, cx);
-                }
-            }
+        if self.mode == Mode::Overlay {
+            self.clear_overlays(Some((&rows_shown, window)), cx);
         }
-        let cards: Vec<AnyElement> = visible
-            .iter()
-            .map(|&i| {
-                let pair = result.pairs[i];
-                let row = &rows[i];
-                div()
-                    .absolute()
-                    .top(px(row.top))
-                    .left_0()
-                    .w_full()
-                    .h(px(row.height))
-                    .px(px(GAP))
-                    .flex()
-                    .gap(px(GAP))
-                    .child(self.page_card(0, pair.a, row.sizes[0], i, cx))
-                    .child(self.page_card(1, pair.b, row.sizes[1], i, cx))
-                    .into_any_element()
-            })
-            .collect();
-        // The first frame has no measured viewport yet.
-        let measured = self.laid_out;
-        cx.on_next_frame(window, move |this, _, cx| {
-            if (this.viewport().0 - measured).abs() > 1. {
-                cx.notify();
-            }
-        });
         div()
-            .id("compare-pages")
             .debug_selector(|| "compare-pages".into())
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_scroll()
-            .track_scroll(&self.scroll)
-            .child(div().relative().w_full().h(px(total)).children(cards))
+            .flex()
+            .children(elements)
             .into_any_element()
     }
 
@@ -664,9 +909,76 @@ impl CompareView {
             .into_any_element()
     }
 
+    fn mode_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        mode: Mode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Button::new(id)
+            .xsmall()
+            .label(label)
+            .when(self.mode == mode, |b| b.primary())
+            .on_click(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
+            .into_any_element()
+    }
+
+    /// The controls only one mode has.
+    fn mode_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let button = |id: &'static str, label: String, command: CompareCommand| {
+            Button::new(id)
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.apply(command, window, cx)))
+                .into_any_element()
+        };
+        let text = |label: String| div().child(label).into_any_element();
+        match self.mode {
+            Mode::Text => Vec::new(),
+            Mode::Overlay => vec![
+                text("A".into()),
+                div()
+                    .w(px(140.))
+                    .child(Slider::new(&self.blend))
+                    .into_any_element(),
+                text("B".into()),
+                button(
+                    "compare-diffs-only",
+                    if self.style.diffs_only {
+                        "✓ Highlight diffs only".into()
+                    } else {
+                        "Highlight diffs only".into()
+                    },
+                    CompareCommand::ToggleDiffsOnly,
+                ),
+            ],
+            Mode::Side => vec![
+                button(
+                    "compare-lock",
+                    if self.unlocked {
+                        "Lock Scrolling".into()
+                    } else {
+                        "Unlock Scrolling".into()
+                    },
+                    CompareCommand::ToggleScrollLock,
+                ),
+                button("compare-earlier", "−".into(), CompareCommand::OffsetEarlier),
+                text(format!("B offset {:+}", self.offset)),
+                button("compare-later", "+".into(), CompareCommand::OffsetLater),
+            ],
+        }
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
+        let modes = [
+            self.mode_button("compare-mode-text", "Text Diff", Mode::Text, cx),
+            self.mode_button("compare-mode-overlay", "Visual Overlay", Mode::Overlay, cx),
+            self.mode_button("compare-mode-side", "Side-by-Side", Mode::Side, cx),
+        ];
+        let controls = self.mode_controls(cx);
         let button = |id: &'static str, label: &'static str, command: CompareCommand| {
             Button::new(id)
                 .xsmall()
@@ -698,6 +1010,8 @@ impl CompareView {
                     .map(|s| div().text_color(muted).child(s)),
             )
             .child(div().text_color(muted).child(position))
+            .children(modes)
+            .children(controls)
             .child(button(
                 "compare-previous",
                 "Previous",
@@ -727,6 +1041,39 @@ impl CompareView {
         (self.current, -f32::from(self.scroll.offset().y))
     }
 
+    #[cfg(test)]
+    pub(crate) fn pairs_for_test(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        self.pairs().into_iter().map(|p| (p.a, p.b)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_b_for_test(&mut self, y: f32) {
+        Self::scroll_to(&self.scroll_b, y);
+    }
+
+    /// Scroll offsets of the two panes.
+    #[cfg(test)]
+    pub(crate) fn offsets_for_test(&self) -> (f32, f32) {
+        (
+            -f32::from(self.scroll.offset().y),
+            -f32::from(self.scroll_b.offset().y),
+        )
+    }
+
+    /// Each composited row's changed ratio.
+    #[cfg(test)]
+    pub(crate) fn overlays_for_test(&self) -> std::collections::BTreeMap<usize, f32> {
+        self.overlays
+            .iter()
+            .filter_map(|(&i, page)| Some((i, page.ratio()?)))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_blend_for_test(&mut self, blend: f32, cx: &mut Context<Self>) {
+        self.set_blend(blend, cx);
+    }
+
     /// Each side's failure, `locked` or `ready`.
     #[cfg(test)]
     pub(crate) fn sides_for_test(&self) -> [String; 2] {
@@ -753,6 +1100,19 @@ impl CompareView {
         self.unlock(side, window, cx);
     }
 }
+
+/// A pane's size, with a stand-in before its first paint.
+fn viewport(handle: &ScrollHandle) -> (f32, f32) {
+    let size = handle.bounds().size;
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
+    (
+        if width > 0. { width } else { 800. },
+        if height > 0. { height } else { 600. },
+    )
+}
+
+/// A scroll pane: its handle, the sides it shows and its zoom.
+type Pane = (ScrollHandle, Vec<usize>, f32);
 
 /// Open `path` on the worker and read every page's text.
 async fn read(path: PathBuf, password: Option<String>) -> Result<Loaded, String> {

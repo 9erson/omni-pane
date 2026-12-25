@@ -550,6 +550,51 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Compare),
     ),
     spec(
+        "Compare: Text Diff",
+        compare(CompareCommand::ShowTextDiff),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Compare: Visual Overlay",
+        compare(CompareCommand::ShowOverlay),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Compare: Side-by-Side",
+        compare(CompareCommand::ShowSideBySide),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Highlight Differences Only",
+        compare(CompareCommand::ToggleDiffsOnly),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Lock or Unlock Comparison Scrolling",
+        compare(CompareCommand::ToggleScrollLock),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Shift Document B Earlier",
+        compare(CompareCommand::OffsetEarlier),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Shift Document B Later",
+        compare(CompareCommand::OffsetLater),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Next Page Pair",
+        compare(CompareCommand::NextPage),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
+        "Previous Page Pair",
+        compare(CompareCommand::PreviousPage),
+        CommandScope::Viewer(ViewerKind::Compare),
+    ),
+    spec(
         "Compare Selected PDFs",
         Command::ComparePdfs,
         CommandScope::Always,
@@ -3980,6 +4025,12 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     ("cmd-=", compare(CompareCommand::ZoomIn), KEY_CTX_COMPARE),
     ("cmd--", compare(CompareCommand::ZoomOut), KEY_CTX_COMPARE),
     ("cmd-0", compare(CompareCommand::ZoomFit), KEY_CTX_COMPARE),
+    ("right", compare(CompareCommand::NextPage), KEY_CTX_COMPARE),
+    (
+        "left",
+        compare(CompareCommand::PreviousPage),
+        KEY_CTX_COMPARE,
+    ),
     ("left", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
     ("up", slides(SlidesCommand::PreviousSlide), KEY_CTX_SLIDES),
     (

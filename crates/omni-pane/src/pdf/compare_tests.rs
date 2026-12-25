@@ -178,3 +178,84 @@ fn compare_verbs_are_offered_where_they_apply(cx: &mut TestAppContext) {
     assert!(menu.iter().any(|s| s.label == "Compare with Another PDF…"
         && s.command == Command::Viewer(ViewerCommand::Pdf(PdfCommand::CompareWithPdf))));
 }
+
+#[gpui::test]
+fn overlay_reports_each_pairs_changed_pixels(cx: &mut TestAppContext) {
+    let a = text_pdf(&[FIRST, SECOND]);
+    let b = text_pdf(&[
+        FIRST,
+        "The price is nine thousand dollars payable on delivery",
+    ]);
+    let Some((h, view)) = open(cx, &a, &b) else {
+        return;
+    };
+    wait(cx, |cx| {
+        view.read_with(cx, |v, _| v.result_for_test().is_some())
+    });
+    run(&h, cx, CompareCommand::ShowOverlay);
+    let ratios = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.overlays_for_test());
+    // Only rows near the viewport are composited, so go to the change.
+    h.drawn(cx, "compare-pane-0");
+    run(&h, cx, CompareCommand::NextChange);
+    wait(cx, |cx| {
+        h.drawn(cx, "compare-pane-0");
+        ratios(cx).len() == 2
+    });
+    let found = ratios(cx);
+    assert_eq!(found[&0], 0.);
+    assert!(found[&1] > 0. && found[&1] < 0.05, "{found:?}");
+    // The slider and the diff-only switch redraw without changing the measure.
+    view.update(cx, |v, cx| v.set_blend_for_test(0., cx));
+    run(&h, cx, CompareCommand::ToggleDiffsOnly);
+    h.drawn(cx, "compare-pane-0");
+    cx.run_until_parked();
+    assert_eq!(ratios(cx), found);
+
+    let report = h.file("visual.txt");
+    view.update(cx, |v, cx| v.export_to(report.clone(), cx));
+    wait(cx, |_| report.exists());
+    let written = fs::read_to_string(&report).unwrap();
+    assert!(written.contains("Visual differences"), "{written}");
+    assert!(written.contains("- A page 2 / B page 2: "), "{written}");
+    assert!(!written.contains("- A page 1 / B page 1"), "{written}");
+}
+
+#[gpui::test]
+fn side_by_side_stays_locked_until_unlocked_and_takes_an_offset(cx: &mut TestAppContext) {
+    let a = text_pdf(&[FIRST, SECOND, FIRST]);
+    let b = text_pdf(&[EXTRA, FIRST, SECOND, FIRST]);
+    let Some((h, view)) = open(cx, &a, &b) else {
+        return;
+    };
+    wait(cx, |cx| {
+        view.read_with(cx, |v, _| v.result_for_test().is_some())
+    });
+    run(&h, cx, CompareCommand::ShowSideBySide);
+    let pairs = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.pairs_for_test());
+    assert_eq!(pairs(cx)[0], (Some(0), Some(0)));
+    assert_eq!(pairs(cx)[3], (None, Some(3)));
+    run(&h, cx, CompareCommand::OffsetLater);
+    assert_eq!(pairs(cx)[0], (None, Some(0)));
+    assert_eq!(pairs(cx)[1], (Some(0), Some(1)));
+
+    h.drawn(cx, "compare-pane-0");
+    let offsets = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.offsets_for_test());
+    run(&h, cx, CompareCommand::NextPage);
+    let (locked, _) = offsets(cx);
+    assert!(locked > 0.);
+    assert!(!h.drawn(cx, "compare-pane-1"));
+
+    run(&h, cx, CompareCommand::ToggleScrollLock);
+    assert!(h.drawn(cx, "compare-pane-1"));
+    let (a_before, b_before) = offsets(cx);
+    assert_eq!(a_before, b_before);
+    // Scrolling one side alone leaves the other where it was.
+    view.update(cx, |v, _| v.scroll_b_for_test(0.));
+    assert_eq!(offsets(cx), (a_before, 0.));
+    // Locked again, a page step moves the shared view only.
+    run(&h, cx, CompareCommand::ToggleScrollLock);
+    run(&h, cx, CompareCommand::NextPage);
+    let (a_after, b_after) = offsets(cx);
+    assert!(a_after > a_before);
+    assert_eq!(b_after, 0.);
+}

@@ -1155,6 +1155,15 @@ pub(crate) enum CompareCommand {
     ZoomOut,
     ZoomFit,
     Reload,
+    ShowTextDiff,
+    ShowOverlay,
+    ShowSideBySide,
+    ToggleDiffsOnly,
+    ToggleScrollLock,
+    OffsetEarlier,
+    OffsetLater,
+    NextPage,
+    PreviousPage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]

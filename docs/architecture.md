@@ -166,7 +166,7 @@ Bindings are re-installed whenever the published shortcut overrides change: defa
 
 Duplicate Tab builds the clone's resource in the shell and `Session::duplicate_tab` inserts it beside the source. Editor clones are new documents seeded from the source buffer and view.
 
-Compare PDF (#599) is a `MediaState::Compare { other }` tab, so a session restores it from the two paths. `omni_core::pdf_compare` aligns pages by word overlap, diffs words and writes the report; `pdf/compare.rs` reads text and rasters from the shared PDFium worker one page per request.
+Compare PDF (#599) is a `MediaState::Compare { other }` tab, so a session restores it from the two paths. `omni_core::pdf_compare` aligns pages by word overlap, diffs words and writes the report; `pdf/compare.rs` reads text and rasters from the shared PDFium worker one page per request. The pixel comparator is pure; `pdf/compare/visual.rs` composites only the rows on screen, at a fixed raster width so on-screen and reported percentages agree (#601).
 
 ## Inspector metadata and outlines
 

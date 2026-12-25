@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
+use image::{Rgba, RgbaImage};
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
 use crate::pdf_selection::{PageTextLayout, Selection, SelectionRect, selection_rects};
@@ -280,6 +281,87 @@ pub fn compare_text(a: &[PageTextLayout], b: &[PageTextLayout]) -> TextCompariso
     TextComparison { pairs, changes }
 }
 
+/// Channel differences up to this are antialiasing, not edits.
+pub const PIXEL_TOLERANCE: u8 = 40;
+
+/// How [`overlay`] draws a page pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayStyle {
+    /// 0 shows only A, 0.5 both in full, 1 only B.
+    pub blend: f32,
+    /// Fade what did not change nearly away.
+    pub diffs_only: bool,
+    pub tolerance: u8,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            blend: 0.5,
+            diffs_only: false,
+            tolerance: PIXEL_TOLERANCE,
+        }
+    }
+}
+
+pub struct Overlay {
+    pub image: RgbaImage,
+    /// Changed pixels over all pixels of the larger canvas.
+    pub changed: f32,
+}
+
+/// The pixel as seen on white paper.
+fn on_white(page: &RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let Some(Rgba([r, g, b, a])) = page.get_pixel_checked(x, y).copied() else {
+        return [255; 3];
+    };
+    [r, g, b].map(|c| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8)
+}
+
+fn ink([r, g, b]: [u8; 3]) -> f32 {
+    255. - (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b))
+}
+
+/// Composite two rasters of one page rendered at the same scale, anchored top
+/// left; where one is smaller it counts as blank paper. Ink only in A turns
+/// cyan, ink only in B red, unchanged ink a faded grey.
+pub fn overlay(a: &RgbaImage, b: &RgbaImage, style: OverlayStyle) -> Overlay {
+    let (width, height) = (a.width().max(b.width()), a.height().max(b.height()));
+    let weight_a = (2. * (1. - style.blend)).clamp(0., 1.);
+    let weight_b = (2. * style.blend).clamp(0., 1.);
+    let kept = if style.diffs_only { 0.08 } else { 0.4 };
+    let mut changed = 0u64;
+    let image = RgbaImage::from_fn(width, height, |x, y| {
+        let (pa, pb) = (on_white(a, x, y), on_white(b, x, y));
+        let differs = pa
+            .iter()
+            .zip(pb)
+            .any(|(&ca, cb)| ca.abs_diff(cb) > style.tolerance);
+        let shade = |ink: f32| (255. - ink).clamp(0., 255.) as u8;
+        if !differs {
+            let v = shade(ink(pa) * kept);
+            return Rgba([v, v, v, 255]);
+        }
+        changed += 1;
+        let (ia, ib) = (ink(pa), ink(pb));
+        if (ia - ib).abs() <= f32::from(style.tolerance) {
+            // Same weight of ink in another colour.
+            return Rgba([200, 0, 200, 255]);
+        }
+        let (ia, ib) = (ia * weight_a, ib * weight_b);
+        Rgba([shade(ia), shade(ib), shade(ib), 255])
+    });
+    let total = u64::from(width) * u64::from(height);
+    Overlay {
+        image,
+        changed: if total == 0 {
+            0.
+        } else {
+            changed as f32 / total as f32
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportFormat {
     Markdown,
@@ -308,11 +390,22 @@ fn escape(text: &str) -> String {
         .collect()
 }
 
-/// Every change, grouped by aligned page.
+fn page_title(pair: PagePair) -> Option<String> {
+    Some(match (pair.a, pair.b) {
+        (Some(a), Some(b)) => format!("A page {} / B page {}", a + 1, b + 1),
+        (Some(a), None) => format!("A page {} (removed page)", a + 1),
+        (None, Some(b)) => format!("B page {} (inserted page)", b + 1),
+        (None, None) => return None,
+    })
+}
+
+/// Every change, grouped by aligned page. `visual` is the changed-pixel ratio
+/// of each of `comparison.pairs`, when the pages were rendered.
 pub fn report(
     name_a: &str,
     name_b: &str,
     comparison: &TextComparison,
+    visual: Option<&[f32]>,
     format: ReportFormat,
 ) -> String {
     let markdown = format == ReportFormat::Markdown;
@@ -334,7 +427,6 @@ pub fn report(
     out.push_str(&heading("##", "Text changes"));
     if comparison.changes.is_empty() {
         out.push_str("No text differences.\n");
-        return out;
     }
     let mut current = None;
     for change in &comparison.changes {
@@ -343,11 +435,11 @@ pub fn report(
                 out.push('\n');
             }
             current = Some(change.pair);
-            let title = match (change.page_a, change.page_b) {
-                (Some(a), Some(b)) => format!("A page {} / B page {}", a + 1, b + 1),
-                (Some(a), None) => format!("A page {} (removed page)", a + 1),
-                (None, Some(b)) => format!("B page {} (inserted page)", b + 1),
-                (None, None) => continue,
+            let Some(title) = page_title(PagePair {
+                a: change.page_a,
+                b: change.page_b,
+            }) else {
+                continue;
             };
             out.push_str(&heading("###", &title));
         }
@@ -362,7 +454,34 @@ pub fn report(
         };
         let _ = writeln!(out, "- {line}");
     }
+    let Some(visual) = visual else {
+        return out;
+    };
+    out.push('\n');
+    out.push_str(&heading("##", "Visual differences"));
+    let mut differing = false;
+    for (&pair, &ratio) in comparison.pairs.iter().zip(visual) {
+        // Inserted and removed pages differ even when they are blank.
+        if ratio <= 0. && pair.a.is_some() && pair.b.is_some() {
+            continue;
+        }
+        if let Some(title) = page_title(pair) {
+            differing = true;
+            let _ = writeln!(out, "- {title}: {} of pixels differ", percent(ratio));
+        }
+    }
+    if !differing {
+        out.push_str("No visual differences.\n");
+    }
     out
+}
+
+/// A changed-pixel ratio; a real but tiny difference never reads as zero.
+pub fn percent(ratio: f32) -> String {
+    match ratio * 100. {
+        p if p > 0. && p < 0.01 => "<0.01%".into(),
+        p => format!("{p:.2}%"),
+    }
 }
 
 #[cfg(test)]
