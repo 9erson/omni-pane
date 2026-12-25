@@ -114,14 +114,19 @@ fn every_exif_orientation_lands_the_stored_corner_where_it_shows() {
 }
 
 #[test]
-fn a_jpeg_is_embedded_byte_for_byte_and_turned_by_its_matrix() {
+fn a_jpeg_keeps_its_scan_loses_its_metadata_and_is_turned_by_its_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let path = jpeg(dir.path(), "turned.jpg", Some(6));
     let pdf = write(&[&path], &Layout::default(), &|| false).unwrap();
     let pages = pages(&pdf);
     let (size, content, image) = &pages[0];
     assert_eq!(*size, (20.0, 40.0));
-    assert_eq!(image.content, std::fs::read(&path).unwrap());
+    let original = std::fs::read(&path).unwrap();
+    let (clean, removed) =
+        crate::media_transforms::strip_jpeg_metadata_lossless(&original).unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(image.content, clean);
+    assert!(!image.content.windows(4).any(|w| w == b"Exif"));
     assert_eq!(
         image.dict.get(b"Filter").unwrap().as_name().unwrap(),
         b"DCTDecode"
@@ -194,4 +199,17 @@ fn over_cap_images_and_cancellation_refuse() {
     let photo = jpeg(dir.path(), "photo.jpg", None);
     let error = write(&[&photo], &Layout::default(), &|| true).unwrap_err();
     assert_eq!(error, "Cancelled");
+}
+
+/// Phones append further pictures, with their own location, after the image.
+#[test]
+fn nothing_after_the_end_of_a_jpeg_travels_into_the_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = jpeg(dir.path(), "phone.jpg", None);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend(b"\xff\xd8\xff\xe1\x00\x10Exif-GPS-secret\xff\xd9");
+    std::fs::write(&path, bytes).unwrap();
+    let pdf = write(&[&path], &Layout::default(), &|| false).unwrap();
+    assert!(!pdf.windows(10).any(|w| w == b"GPS-secret"));
+    assert!(pages(&pdf)[0].2.content.ends_with(&[0xff, 0xd9]));
 }

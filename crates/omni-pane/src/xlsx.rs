@@ -1,4 +1,5 @@
 use super::{Command, name};
+mod hidden;
 mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -118,6 +119,8 @@ struct Delimited {
 struct Inventory {
     formulas: BTreeMap<CellRef, String>,
     hidden: Vec<String>,
+    /// Hidden rows and columns; `None` when the format cannot say.
+    concealed: Option<hidden::Hidden>,
     names: Vec<String>,
     merges: Option<Vec<calamine::Dimensions>>,
     macros: String,
@@ -211,6 +214,28 @@ impl LoadedSheet {
                 Some(((r0 + to.row as u32, c0 + to.col as u32), formula))
             })
             .collect();
+        if let Some(concealed) = &mut sheet.inventory.concealed {
+            let rows = matches!(op, Op::InsertRows { .. } | Op::DeleteRows { .. });
+            let shift = |set: &mut std::collections::BTreeSet<u32>, start: u32, row: bool| {
+                *set = std::mem::take(set)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let at = (i - start) as usize;
+                        let to = op.map(if row {
+                            CellCoord { row: at, col: 0 }
+                        } else {
+                            CellCoord { row: 0, col: at }
+                        })?;
+                        Some(start + if row { to.row } else { to.col } as u32)
+                    })
+                    .collect();
+            };
+            if rows {
+                shift(&mut concealed.rows, r0, true);
+            } else {
+                shift(&mut concealed.cols, c0, false);
+            }
+        }
         if let Some(data) = &mut sheet.delimited {
             data.shape.apply(op);
         }
@@ -506,6 +531,12 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
         .filter(|s| s.visible != calamine::SheetVisible::Visible)
         .map(|s| s.name.clone())
         .collect();
+    inventory.concealed = hidden::read(
+        path,
+        &active,
+        start.0..start.0 + rows as u32,
+        start.1..start.1 + cols as u32,
+    );
     inventory.names = workbook
         .defined_names()
         .iter()
@@ -4709,6 +4740,17 @@ mod tests {
         sheet.grid = grid_from(&[&["a", "b"], &["c", "d"], &["e", "f"]]);
         (sheet.rows, sheet.cols) = (3, 2);
         sheet.inventory.formulas.insert((5, 2), "=X".into());
+
+        // Hidden rows move with their cells.
+        let mut concealed = sheet.clone();
+        let first = concealed.start.0;
+        concealed.inventory.concealed = Some(hidden::Hidden {
+            rows: [first + 1].into(),
+            ..Default::default()
+        });
+        let moved = concealed.restructured(Op::InsertRows { at: 1, count: 2 });
+        let rows = moved.inventory.concealed.unwrap().rows;
+        assert_eq!(rows, [first + 3].into());
 
         let out = sheet.restructured(Op::InsertRows { at: 1, count: 2 });
         assert_eq!((out.rows, out.cols, out.used_cells), (5, 2, 6));

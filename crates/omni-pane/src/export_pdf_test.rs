@@ -152,7 +152,16 @@ fn the_spreadsheet_panel_writes_its_scope_to_pdf(cx: &mut TestAppContext) {
         sheet.set_name(name).unwrap();
         sheet.write_string(0, 0, format!("{name}head")).unwrap();
         sheet.write_string(1, 0, format!("{name}cell")).unwrap();
+        // Hidden content must not reach the PDF.
+        sheet.write_string(2, 0, "rowsecret").unwrap();
+        sheet.set_row_hidden(2).unwrap();
+        sheet.write_string(1, 1, "colsecret").unwrap();
+        sheet.set_column_hidden(1).unwrap();
     }
+    let salaries = workbook.add_worksheet();
+    salaries.set_name("Salaries").unwrap();
+    salaries.write_string(0, 0, "sheetsecret").unwrap();
+    salaries.set_hidden(true);
     workbook.save(&book).unwrap();
     let (window, workspace) = setup(cx);
     let export = |cx: &mut TestAppContext, scope: Scope| {
@@ -194,6 +203,10 @@ fn the_spreadsheet_panel_writes_its_scope_to_pdf(cx: &mut TestAppContext) {
     wait_for(cx, &root.join("book.pdf"));
     let html = requested("Alphacell");
     assert!(html.contains("<h2>Beta</h2>") && html.contains("Betacell"));
+    assert!(
+        !html.contains("secret") && !html.contains("Salaries"),
+        "{html}"
+    );
     assert_eq!(
         std::fs::read_to_string(&csv).unwrap(),
         "csvhead,n\nfirstrow,1\nsecondrow,2\n"

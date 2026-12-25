@@ -1070,9 +1070,15 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), St
                     return Err("Invalid JPEG SOS length".into());
                 }
                 saw_sos = true;
+                // The data runs to the next marker other than a stuffed byte
+                // or restart. What follows EOI (appended pictures and their
+                // metadata) is never copied.
+                let end = (pos + seg_len..bytes.len().saturating_sub(1))
+                    .find(|&i| bytes[i] == 0xFF && !matches!(bytes[i + 1], 0x00 | 0xD0..=0xD7))
+                    .unwrap_or(bytes.len());
                 out.extend_from_slice(&[0xFF, 0xDA]);
-                out.extend_from_slice(&bytes[pos..]);
-                break;
+                out.extend_from_slice(&bytes[pos..end]);
+                pos = end;
             }
             _ => {
                 if pos + 2 > bytes.len() {

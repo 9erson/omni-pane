@@ -1,6 +1,7 @@
 //! `Export Document as PDF…` (#602): the loaded body, or the active draft, as
 //! an offline print document for the WebKit seam.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -143,6 +144,38 @@ fn body(blocks: &[Block], images: &[RgbaImage]) -> Result<String, String> {
     Ok(out)
 }
 
+/// `blocks` without the runs Word hides, and without the paragraphs that
+/// held nothing else.
+fn shown(blocks: &[Block], vanished: &HashSet<usize>) -> Vec<Block> {
+    let paragraph = |p: &Paragraph| {
+        let mut kept = p.clone();
+        kept.runs
+            .retain(|r| r.source.index().is_none_or(|i| !vanished.contains(&i)));
+        (p.runs.is_empty() || !kept.runs.is_empty()).then_some(kept)
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Paragraph(p) => paragraph(p).map(Block::Paragraph),
+            Block::Table { rows, source } => Some(Block::Table {
+                rows: rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| super::Cell {
+                                paragraphs: cell.paragraphs.iter().filter_map(paragraph).collect(),
+                                colspan: cell.colspan,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                source: *source,
+            }),
+            Block::Image { image } => Some(Block::Image { image: *image }),
+        })
+        .collect()
+}
+
 /// The draft's blocks with the loaded pictures. Word and RTF drafts carry no
 /// image blocks, so each goes back after as many text blocks as preceded it.
 fn draft_blocks(doc: &DocxDocument, draft: &DocumentDraft, pictures: &Pictures) -> Vec<Block> {
@@ -200,13 +233,21 @@ impl DocxView {
                 Err(_) => Err(editor.value().to_string()),
             }
         });
+        // Plain text cannot tell hidden words from the rest.
+        if matches!(draft, Some(Err(_))) && !doc.vanished.is_empty() {
+            self.status(
+                "Save before exporting: this draft cannot leave out hidden text.",
+                cx,
+            );
+            return;
+        }
         let source = match &draft {
             None => "The loaded body is exported.",
             Some(Ok(_)) => "The current draft is exported.",
             Some(Err(_)) => "The current draft is exported as plain text, without formatting.",
         };
         let warning = format!(
-            "{source} Page layout, headers, footers, footnotes, comments and revision history are excluded. {} The original and draft stay unchanged.",
+            "{source} Page layout, headers, footers, footnotes, comments, hidden text and revision history are excluded. {} The original and draft stay unchanged.",
             doc.notice()
         );
         let wanted = wanted.unwrap_or_else(|| self.path.with_extension("pdf"));
@@ -235,8 +276,11 @@ impl DocxView {
                         .split("\n\n")
                         .map(|p| format!("<p>{}</p>", escape(p)))
                         .collect(),
-                    Some(Ok(draft)) => body(&draft_blocks(&doc, draft, &doc.pictures), &images)?,
-                    None => body(&doc.blocks, &images)?,
+                    Some(Ok(draft)) => body(
+                        &shown(&draft_blocks(&doc, draft, &doc.pictures), &doc.vanished),
+                        &images,
+                    )?,
+                    None => body(&shown(&doc.blocks, &doc.vanished), &images)?,
                 };
                 Ok(crate::web_pdf::Document {
                     html: printable_document(&document_title, &html, CSS).into_bytes(),
@@ -283,7 +327,7 @@ pub(crate) fn print_document(path: &std::path::Path) -> Result<String, String> {
     let (doc, _) = super::load_doc(path)?;
     Ok(printable_document(
         "doc",
-        &body(&doc.blocks, &doc.images)?,
+        &body(&shown(&doc.blocks, &doc.vanished), &doc.images)?,
         CSS,
     ))
 }
@@ -291,6 +335,40 @@ pub(crate) fn print_document(path: &std::path::Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_word_text_never_prints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memo.docx");
+        let ns = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
+        let run = |props: &str, text: &str| {
+            format!("<w:r><w:rPr>{props}</w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>")
+        };
+        let document = format!(
+            "<w:document {ns}><w:body><w:p>{}{}{}{}</w:p><w:p><w:pPr><w:pStyle w:val=\"Secret\"/></w:pPr>{}{}</w:p></w:body></w:document>",
+            run("", "shown "),
+            run("<w:vanish/>", "directsecret"),
+            run("<w:rStyle w:val=\"Child\"/>", "stylesecret"),
+            run("<w:vanish w:val=\"0\"/>", "alsoshown"),
+            run("", "paragraphsecret"),
+            run("<w:vanish w:val=\"false\"/>", "overridden"),
+        );
+        let styles = format!(
+            "<w:styles {ns}><w:style w:styleId=\"Secret\"><w:rPr><w:vanish/></w:rPr></w:style><w:style w:styleId=\"Child\"><w:basedOn w:val=\"Secret\"/></w:style></w:styles>"
+        );
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, data) in [("word/document.xml", document), ("word/styles.xml", styles)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let html = print_document(&path).unwrap();
+        for shown in ["shown ", "alsoshown", "overridden"] {
+            assert!(html.contains(shown), "{html}");
+        }
+        assert!(!html.contains("secret"), "{html}");
+    }
 
     #[test]
     fn a_draft_keeps_the_loaded_pictures_in_place() {

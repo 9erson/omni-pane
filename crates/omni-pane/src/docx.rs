@@ -33,7 +33,7 @@ use quick_xml::{
 };
 use std::io::Write as _;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Read as _,
     path::{Path, PathBuf},
@@ -158,6 +158,8 @@ pub(crate) struct DocxDocument {
     /// The paragraph style this document uses for each heading level.
     pub(crate) heading_styles: docx_patch::HeadingStyles,
     review: Review,
+    /// Ordinals of the `w:r` elements Word hides; print output omits them.
+    pub(crate) vanished: HashSet<usize>,
     /// Index into the images by package path (ODT), kept so a saved
     /// document finds the images decoded when it was opened.
     pictures: Pictures,
@@ -317,6 +319,21 @@ impl Numbering {
 struct StyleDef {
     name: Option<String>,
     outline: Option<u8>,
+    vanish: Option<bool>,
+    based_on: Option<String>,
+}
+
+/// Whether `style`, or the style it is based on, hides its text.
+fn style_vanish(style: Option<&str>, styles: &HashMap<String, StyleDef>) -> Option<bool> {
+    let mut style = styles.get(style?)?;
+    // Bounded against a cycle.
+    for _ in 0..16 {
+        if style.vanish.is_some() {
+            return style.vanish;
+        }
+        style = styles.get(style.based_on.as_deref()?)?;
+    }
+    None
 }
 
 fn resolve_heading(style_id: &str, styles: &HashMap<String, StyleDef>) -> Option<Heading> {
@@ -429,6 +446,7 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
     let mut current: Option<String> = None;
     let mut name: Option<String> = None;
     let mut outline: Option<u8> = None;
+    let (mut vanish, mut based_on) = (None, None);
     while let Ok(event) = reader.read_event() {
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => match local_name(start).as_ref() {
@@ -436,7 +454,10 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                     current = attr(decoder, start, b"styleId");
                     name = None;
                     outline = None;
+                    (vanish, based_on) = (None, None);
                 }
+                b"vanish" => vanish = Some(is_on(attr(decoder, start, b"val").as_deref())),
+                b"basedOn" => based_on = attr(decoder, start, b"val"),
                 b"name" => {
                     name = attr(decoder, start, b"val");
                 }
@@ -454,6 +475,8 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                         StyleDef {
                             name: name.take(),
                             outline: outline.take(),
+                            vanish: vanish.take(),
+                            based_on: based_on.take(),
                         },
                     );
                 }
@@ -941,6 +964,8 @@ struct Parser {
     frames: Vec<Frame>,
     para: Option<ParaDraft>,
     run: Option<Run>,
+    /// The current run's own `w:vanish`, and its character style.
+    run_vanish: (Option<bool>, Option<String>),
     seen: Seen,
     table_source: Source,
     /// External http(s) target for runs inside the current w:hyperlink.
@@ -972,6 +997,7 @@ impl Parser {
                 raw: Default::default(),
                 heading_styles: Default::default(),
                 review: Review::default(),
+                vanished: Default::default(),
                 pictures: Default::default(),
                 images: Vec::new(),
                 title: None,
@@ -989,6 +1015,7 @@ impl Parser {
             frames: vec![Frame::Body],
             para: None,
             run: None,
+            run_vanish: (None, None),
             seen: Seen::default(),
             table_source: Source::default(),
             pending_hyperlink: None,
@@ -1016,12 +1043,27 @@ impl Parser {
         self.doc.blocks.push(block);
     }
 
+    fn run_hidden(&self) -> bool {
+        if self.run.is_none() {
+            return false;
+        }
+        let (own, style) = &self.run_vanish;
+        let paragraph = self.para.as_ref().and_then(|p| p.style.as_deref());
+        own.or_else(|| style_vanish(style.as_deref(), &self.styles))
+            .or_else(|| style_vanish(paragraph, &self.styles))
+            .unwrap_or(false)
+    }
+
     fn finish_run(&mut self) {
+        let hidden = self.run_hidden();
         let Some(run) = self.run.take() else {
             return;
         };
         if run.text.is_empty() {
             return;
+        }
+        if hidden && let Some(index) = run.source.index() {
+            self.doc.vanished.insert(index);
         }
         if let Some(para) = self.para.as_mut() {
             para.runs.push(run);
@@ -1144,7 +1186,14 @@ impl Parser {
                     Source::at(self.seen.paragraphs - 1),
                 ));
             }
+            b"vanish" if self.run.is_some() => {
+                self.run_vanish.0 = Some(is_on(attr(decoder, start, b"val").as_deref()));
+            }
+            b"rStyle" if self.run.is_some() => {
+                self.run_vanish.1 = attr(decoder, start, b"val");
+            }
             b"r" if !empty => {
+                self.run_vanish = (None, None);
                 self.run = Some(Run {
                     text: String::new(),
                     bold: false,
@@ -1283,7 +1332,9 @@ impl Parser {
             }
             b"drawing" => self.in_drawing = !empty,
             b"blip" => {
-                if self.in_drawing
+                if self.run_hidden() {
+                    // A picture in hidden text is hidden with it.
+                } else if self.in_drawing
                     && !self.in_cell()
                     && let Some(embed) = attr(decoder, start, b"embed")
                 {
@@ -1823,6 +1874,7 @@ fn doc_document_from_model(
         raw: Default::default(),
         heading_styles: Default::default(),
         review: Review::default(),
+        vanished: Default::default(),
         pictures: pictures.clone(),
         images: Vec::new(),
         title: None,

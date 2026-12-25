@@ -1,7 +1,9 @@
 //! PDF from the Spreadsheet Export panel (#602): the panel's scope as one
 //! print document for the WebKit seam. Reads only; edits stay unsaved.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use gpui::Context;
 use omni_core::table_pdf::{self, Table};
@@ -10,11 +12,20 @@ use omni_core::web_pdf::PageSetup;
 use super::{ExportData, Format, Scope, SheetView, load_workbook_sheet};
 
 impl ExportData<'_> {
+    /// Hidden rows and columns are left out.
     fn table(&self) -> Table {
+        let start = self.sheet.start;
+        let concealed = self.sheet.inventory.concealed.as_ref();
+        let shown_row =
+            |r: usize| concealed.is_none_or(|h| !h.rows.contains(&(start.0 + r as u32)));
+        let cols: Vec<usize> = self
+            .cols
+            .clone()
+            .filter(|&c| concealed.is_none_or(|h| !h.cols.contains(&(start.1 + c as u32))))
+            .collect();
         let row = |r: usize| {
-            self.cols
-                .clone()
-                .map(|c| self.value(r, c).to_owned())
+            cols.iter()
+                .map(|&c| self.value(r, c).to_owned())
                 .collect::<Vec<_>>()
         };
         Table {
@@ -25,11 +36,11 @@ impl ExportData<'_> {
                 .cloned()
                 .unwrap_or_default(),
             // Row 0 heads every page, whether or not the scope includes it.
-            header: self.header.then(|| row(0)),
+            header: (self.header && shown_row(0)).then(|| row(0)),
             rows: self
                 .rows
                 .iter()
-                .filter(|&&r| !self.header || r != 0)
+                .filter(|&&r| (!self.header || r != 0) && shown_row(r))
                 .map(|&r| row(r))
                 .collect(),
         }
@@ -86,6 +97,9 @@ impl SheetView {
         });
         let title = crate::name(&path);
         let (document_title, source) = (title.clone(), path.clone());
+        // What the finished export has to say about hidden content.
+        let notes = Arc::new(Mutex::new(BTreeSet::new()));
+        let noted = notes.clone();
         let input = crate::web_pdf::Input::Document(Box::new(move || {
             let indices = if workbook {
                 0..loaded.sheet_names.len() as u32
@@ -93,6 +107,9 @@ impl SheetView {
                 active..active + 1
             };
             let mut tables = Vec::new();
+            let note = |text: &'static str| {
+                noted.lock().unwrap_or_else(|e| e.into_inner()).insert(text);
+            };
             for index in indices {
                 let sheet = if index == active {
                     loaded.clone()
@@ -107,6 +124,23 @@ impl SheetView {
                     }
                     other
                 };
+                let hidden_tab = sheet
+                    .sheet_names
+                    .get(index as usize)
+                    .is_some_and(|name| sheet.inventory.hidden.contains(name));
+                if hidden_tab {
+                    note("Hidden sheets, rows and columns were left out");
+                    continue;
+                }
+                match &sheet.inventory.concealed {
+                    Some(h) if !h.rows.is_empty() || !h.cols.is_empty() => {
+                        note("Hidden sheets, rows and columns were left out");
+                    }
+                    None if sheet.delimited.is_none() => {
+                        note("Hidden rows and columns cannot be detected in this format");
+                    }
+                    _ => {}
+                }
                 let all;
                 let (indices, cols) = match options.scope {
                     Scope::Visible | Scope::Selection => (&order[rows.clone()], cols.clone()),
@@ -119,17 +153,20 @@ impl SheetView {
                 if indices.is_empty() || cols.is_empty() {
                     continue;
                 }
-                tables.push(
-                    ExportData {
-                        sheet: &sheet,
-                        edits: &edits,
-                        index,
-                        rows: indices,
-                        cols,
-                        header,
-                    }
-                    .table(),
-                );
+                let table = ExportData {
+                    sheet: &sheet,
+                    edits: &edits,
+                    index,
+                    rows: indices,
+                    cols,
+                    header,
+                }
+                .table();
+                // Every column, or every row, of this scope may be hidden.
+                let width = table.header.iter().chain(&table.rows).map(Vec::len).max();
+                if width.is_some_and(|w| w > 0) {
+                    tables.push(table);
+                }
             }
             if tables.is_empty() {
                 return Err("Empty sheet or range".into());
@@ -169,7 +206,16 @@ impl SheetView {
                 this.shell.load.exporting = None;
                 if this.shell.watch.fresh(generation) {
                     this.save_status = match outcome.state {
-                        omni_core::jobs::JobState::Succeeded => outcome.message,
+                        omni_core::jobs::JobState::Succeeded => {
+                            let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                            outcome.message.map(|message| {
+                                [message.as_str()]
+                                    .into_iter()
+                                    .chain(notes.iter().copied())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            })
+                        }
                         omni_core::jobs::JobState::Cancelled => Some("Export cancelled".into()),
                         _ => outcome.first_error,
                     };
