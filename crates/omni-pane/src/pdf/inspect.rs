@@ -52,11 +52,20 @@ pub(super) fn inspector_media(
 }
 
 impl PdfView {
-    /// Read the security dictionary and keywords off the main thread.
-    pub(super) fn load_inspector_metadata(&mut self, cx: &mut Context<Self>) {
+    /// Forget what the file said about itself. An unsaved keyword draft is
+    /// the person's and survives a re-read.
+    pub(super) fn reset_inspector(&mut self) {
         self.inspect.security.clear();
         self.inspect.signatures.clear();
         self.inspect.editable = false;
+        let draft = &mut self.inspect.keywords.draft;
+        if !draft.is_dirty() {
+            draft.load(Vec::new());
+        }
+    }
+
+    /// Read the security dictionary and keywords off the main thread.
+    pub(super) fn load_inspector_metadata(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
         let generation = self.shell.watch.generation();
         let work = cx.background_executor().spawn(async move {

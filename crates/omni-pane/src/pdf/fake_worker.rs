@@ -104,6 +104,33 @@ impl FakeWorker {
         })
     }
 
+    pub(super) fn next_annotations(
+        &self,
+    ) -> Option<HeldRead<Option<Vec<omni_core::pdf_markup::AnnotationInfo>>>> {
+        self.take(|request| match request {
+            WorkerReq::ExtractAnnotations { reply, .. } => Ok(HeldRead(reply)),
+            other => Err(other),
+        })
+    }
+
+    pub(super) fn next_form_fields(
+        &self,
+    ) -> Option<HeldRead<Option<Vec<omni_core::pdf_forms::FormField>>>> {
+        self.take(|request| match request {
+            WorkerReq::ExtractFormFields { reply, .. } => Ok(HeldRead(reply)),
+            other => Err(other),
+        })
+    }
+
+    /// Whether the document with `doc_id` was closed on the worker.
+    pub(super) fn closed(&self, doc_id: u64) -> bool {
+        self.take(|request| match request {
+            WorkerReq::Close { doc_id: id } if id == doc_id => Ok(()),
+            other => Err(other),
+        })
+        .is_some()
+    }
+
     pub(super) fn next_open(&self) -> Option<HeldOpen> {
         self.take(|request| match request {
             WorkerReq::Open { reply, .. } => Ok(HeldOpen(reply)),
@@ -126,6 +153,13 @@ impl HeldEdit {
 }
 
 impl HeldOpen {
+    pub(super) fn refuse(self, reason: &str) {
+        let _ = self.0.send(OpenOutcome {
+            stamp: Stamp::synthetic(None, 42),
+            ..OpenOutcome::failed(reason.to_owned())
+        });
+    }
+
     pub(super) fn open(self, pages: usize) {
         let layout = letter_pages(pages);
         let stamp = Stamp::synthetic(None, 42);
