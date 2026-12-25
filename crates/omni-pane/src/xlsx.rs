@@ -3411,17 +3411,13 @@ impl TabCapabilities for gpui::Entity<SheetView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar_state(
-        &self,
-        cx: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        use omni_core::tab_toolbar::ToolbarViewKind;
-        let view = self.read(cx);
-        Some((
-            ToolbarViewKind::Spreadsheet,
-            view.is_editing(),
-            view.is_dirty(),
-        ))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let editing = self.read(cx).is_editing();
+        Some(crate::toolbar::ToolbarLive {
+            editing,
+            view: editing.into(),
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::sheet::DECL)
+        })
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {

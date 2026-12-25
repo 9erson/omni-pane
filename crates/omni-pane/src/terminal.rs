@@ -535,10 +535,7 @@ impl TabCapabilities for gpui::Entity<Terminal> {
 
     fn set_path(&self, _: std::path::PathBuf, _: &mut gpui::Window, _: &mut gpui::App) {}
 
-    fn toolbar_state(
-        &self,
-        _: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
         None
     }
 

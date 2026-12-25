@@ -11,7 +11,6 @@ use crate::viewer_commands::ViewerCommand;
 use gpui::{AnyElement, App, FocusHandle, Task, Window};
 use omni_core::Resource;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
-use omni_core::tab_toolbar::ToolbarViewKind;
 use std::path::{Path, PathBuf};
 
 /// What every tab view answers about itself.
@@ -83,11 +82,11 @@ pub(crate) trait TabCapabilities {
     /// Follow a rename of the file or folder behind the view.
     fn set_path(&self, path: PathBuf, window: &mut Window, cx: &mut App);
 
-    /// Contextual tab-toolbar inputs for a multi-view tab (#254):
-    /// `(kind, edit_mode, dirty)`. `None` renders no view toolbar. Markdown
-    /// source mode is an Editor tab, classified by the pane layer that owns
-    /// the tab path.
-    fn toolbar_state(&self, cx: &App) -> Option<(ToolbarViewKind, bool, bool)>;
+    /// The view's live state for its toolbar, naming the declaration in
+    /// [`crate::toolbar`] that places its commands. `None` means the kind
+    /// has no toolbar; text documents answer through the workspace, which
+    /// owns their buffers.
+    fn toolbar(&self, cx: &App) -> Option<crate::toolbar::ToolbarLive>;
 
     /// Where keyboard focus lands when the tab takes it.
     fn focus_target(&self, cx: &App) -> Option<FocusHandle>;

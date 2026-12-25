@@ -2053,9 +2053,7 @@ impl Workspace {
                             .is_some_and(omni_core::buffers::json_content_sniffs)
                     })
             });
-        if sniffs
-            || (self.state.docs()[&doc].path.is_none() && self.json_split(self.state.current()))
-        {
+        if sniffs || (self.state.docs()[&doc].path.is_none() && self.json_split_of(doc)) {
             ("json".to_owned(), pathed)
         } else {
             (pathed.clone(), pathed)

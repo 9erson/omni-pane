@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted (2026-12-22)
+Accepted (2026-12-22). [ADR-0002](0002-transformations-live-in-the-toolbar.md)
+moves the Inspector's Transforms section, mentioned below, to the toolbar.
 
 ## Context
 

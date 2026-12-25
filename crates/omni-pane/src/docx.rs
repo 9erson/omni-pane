@@ -4365,13 +4365,13 @@ impl TabCapabilities for gpui::Entity<DocxView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar_state(
-        &self,
-        cx: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        use omni_core::tab_toolbar::ToolbarViewKind;
-        let view = self.read(cx);
-        Some((ToolbarViewKind::Word, view.is_editing(), view.is_dirty(cx)))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        let editing = self.read(cx).is_editing();
+        Some(crate::toolbar::ToolbarLive {
+            editing,
+            view: editing.into(),
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::doc::DECL)
+        })
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {

@@ -2899,6 +2899,18 @@ impl Workspace {
                     return;
                 }
                 let current = self.state.current();
+                // An unsaved import has no file of its own to write in
+                // place; the shared save asks where it goes.
+                if self.is_import(current)
+                    && matches!(
+                        viewer_command,
+                        ViewerCommand::Pdf(crate::viewer_commands::PdfCommand::SaveDocument)
+                            | ViewerCommand::Doc(crate::viewer_commands::DocCommand::SaveEdits)
+                            | ViewerCommand::Sheet(crate::viewer_commands::SheetCommand::SaveEdits)
+                    )
+                {
+                    return self.save(current, false, false, w, cx);
+                }
                 if viewer_command
                     == crate::viewer_commands::ViewerCommand::Audio(
                         crate::viewer_commands::AudioCommand::ConvertWithOptions,
@@ -3823,7 +3835,7 @@ impl Workspace {
     }
 
     /// What the Inspector offers as actions for the active tab: its rows
-    /// that the gate allows.
+    /// that the gate allows and the tab's toolbar does not hold.
     pub(crate) fn inspector_actions(
         &self,
         rows: Vec<(&'static str, Command)>,
@@ -3831,7 +3843,13 @@ impl Workspace {
         cx: &App,
     ) -> Vec<(&'static str, Command)> {
         let gate = self.command_gate(w, cx);
+        let toolbar = self.toolbar_live(self.state.current(), cx);
         rows.into_iter()
+            .filter(|(_, command)| {
+                !toolbar
+                    .as_ref()
+                    .is_some_and(|live| live.decl.places_command(command))
+            })
             .filter(|(_, command)| gate.allows(command))
             .collect()
     }
@@ -3927,7 +3945,7 @@ pub(crate) struct CommandGate<'a> {
     file_targets: OnceCell<Vec<crate::file_target::FileTarget>>,
     selection_files: Option<gpui::Entity<crate::files::Files>>,
     selection_gate: OnceCell<crate::files::SelectionGate>,
-    md_toolbar: omni_core::tab_toolbar::MarkdownToolbarState,
+    md_toolbar: crate::live_preview::MarkdownToolbarState,
     convert_source: Option<omni_core::convert::SourceInfo>,
     slideshow_available: bool,
     slideshow_active: bool,
@@ -3979,6 +3997,8 @@ impl CommandGate<'_> {
             }
             && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
             && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
+            && (*command != Command::ToggleHtmlOutline
+                || self.workspace.html_outline_state(self.current).0)
             && (!crate::files::SelectionGate::covers(command)
                 || self.selection_files.as_ref().is_none_or(|files| {
                     self.selection_gate

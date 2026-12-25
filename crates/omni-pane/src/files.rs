@@ -202,11 +202,10 @@ impl TabCapabilities for gpui::Entity<Files> {
         self.update(cx, |files, cx| files.navigate(path, cx));
     }
 
-    fn toolbar_state(
-        &self,
-        _: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        None
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(crate::toolbar::ToolbarLive::new(
+            &crate::toolbar::directory::DECL,
+        ))
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {

@@ -323,10 +323,7 @@ impl TabCapabilities for gpui::Entity<JsonTreeView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar_state(
-        &self,
-        _: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
         None
     }
 

@@ -1,0 +1,445 @@
+//! The toolbar docked under a tab strip (#713): one component for every file
+//! type, built from registered commands and one answer about each of them.
+//!
+//! Every kind of tab declares where its commands sit in its own file here, as
+//! a [`ToolbarDecl`]: the direct tools, the dropdown groups, the ways to save
+//! and the view switch. These tables are the registry's record of a command's
+//! toolbar place; labels, scopes and export marks stay in
+//! [`crate::command_registry::PALETTE_COMMANDS`], and a test holds the two
+//! together. A view supplies only live state, as a [`ToolbarLive`].
+//!
+//! [`Workspace::tab_toolbar`] turns both into the GPUI-free descriptor of
+//! `omni_core::tab_toolbar`, asking the shared [`CommandGate`] about every
+//! command, and [`view`] renders it. The Inspector leaves out every command
+//! its tab's declaration places, so moving a file type is one edit here.
+
+use gpui::{App, Window};
+use gpui_kit_assets::IconName;
+use omni_core::Id;
+use omni_core::tab_toolbar::{
+    Control, ControlKind, GroupRow, SaveControl, Section, TabToolbar, Tool, ToolGroup, ViewOption,
+};
+
+use crate::Workspace;
+use crate::commands::{Command, CommandGate};
+
+pub(crate) mod audio;
+pub(crate) mod directory;
+pub(crate) mod doc;
+pub(crate) mod image;
+#[cfg(test)]
+mod inspector_test;
+pub(crate) mod model3d;
+pub(crate) mod pdf;
+pub(crate) mod reader;
+pub(crate) mod score;
+pub(crate) mod sheet;
+#[cfg(test)]
+pub(crate) mod test_support;
+pub(crate) mod text;
+#[cfg(test)]
+mod text_test;
+pub(crate) mod video;
+pub(crate) mod view;
+
+pub(crate) type Toolbar = TabToolbar<Command, IconName>;
+
+/// Where one command sits, and how it behaves there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    command: Command,
+    icon: Option<IconName>,
+    toggle: bool,
+    off: Option<Command>,
+    edit_only: bool,
+}
+
+impl Place {
+    const fn new(command: Command, icon: Option<IconName>) -> Self {
+        Self {
+            command,
+            icon,
+            toggle: false,
+            off: None,
+            edit_only: false,
+        }
+    }
+
+    /// Shown only while the tab edits, for tabs with a view switch.
+    pub(crate) const fn edit_only(mut self) -> Self {
+        self.edit_only = true;
+        self
+    }
+
+    /// A tool that stays on; the view lists it in [`ToolbarLive::active`]
+    /// while it is.
+    pub(crate) const fn toggle(mut self) -> Self {
+        self.toggle = true;
+        self
+    }
+
+    /// The command that turns a toggle off, when it is not the same one.
+    pub(crate) const fn off_with(mut self, command: Command) -> Self {
+        self.off = Some(command);
+        self.toggle()
+    }
+}
+
+/// A direct tool: an icon button named by the command's registry label.
+pub(crate) const fn tool(command: Command, icon: IconName) -> Place {
+    Place::new(command, Some(icon))
+}
+
+/// A row of a dropdown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Row {
+    Command(Place),
+    Separator,
+}
+
+pub(crate) const fn row(command: Command) -> Row {
+    Row::Command(Place::new(command, None))
+}
+
+/// A dropdown row that shows a check mark while it is on.
+#[allow(dead_code, reason = "for the kinds that move in #720-#728")]
+pub(crate) const fn toggle_row(command: Command) -> Row {
+    Row::Command(Place::new(command, None).toggle())
+}
+
+/// A named dropdown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Group {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) icon: IconName,
+    /// Hidden outside Edit, for tabs with a view switch.
+    pub(crate) edit_only: bool,
+    pub(crate) rows: &'static [Row],
+}
+
+/// One way to keep the work. The first of a declaration is the Save button.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SaveRow {
+    command: Command,
+    needs_changes: bool,
+}
+
+/// Grayed out while there is nothing unsaved.
+pub(crate) const fn save_changes(command: Command) -> SaveRow {
+    SaveRow {
+        command,
+        needs_changes: true,
+    }
+}
+
+/// Available with or without unsaved changes, as a copy is.
+pub(crate) const fn save_copy(command: Command) -> SaveRow {
+    SaveRow {
+        command,
+        needs_changes: false,
+    }
+}
+
+/// One segment of the view switch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewPlace {
+    pub(crate) label: &'static str,
+    pub(crate) icon: IconName,
+    pub(crate) command: Command,
+}
+
+/// Where a kind of tab puts its commands.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToolbarDecl {
+    /// Undo and Redo.
+    pub(crate) history: Option<[Command; 2]>,
+    pub(crate) tools: &'static [Place],
+    pub(crate) groups: &'static [Group],
+    pub(crate) save: &'static [SaveRow],
+    pub(crate) views: &'static [ViewPlace],
+}
+
+impl ToolbarDecl {
+    /// Nothing placed: no toolbar, and the Inspector keeps its rows.
+    pub(crate) const NONE: Self = Self {
+        history: None,
+        tools: &[],
+        groups: &[],
+        save: &[],
+        views: &[],
+    };
+
+    fn places(&self) -> impl Iterator<Item = Place> {
+        self.tools
+            .iter()
+            .copied()
+            .chain(self.groups.iter().flat_map(|group| {
+                group.rows.iter().filter_map(|row| match row {
+                    Row::Command(place) => Some(*place),
+                    Row::Separator => None,
+                })
+            }))
+    }
+
+    /// Every command declared here, except the view switch's.
+    pub(crate) fn commands(&self) -> Vec<Command> {
+        self.history
+            .into_iter()
+            .flatten()
+            .chain(
+                self.places()
+                    .flat_map(|place| [Some(place.command), place.off])
+                    .flatten(),
+            )
+            .chain(self.save.iter().map(|row| row.command))
+            .collect()
+    }
+
+    /// Whether the toolbar is where this kind of tab keeps `command`.
+    pub(crate) fn places_command(&self, command: &Command) -> bool {
+        self.commands().contains(command)
+    }
+}
+
+/// A row only the live tab knows, such as one part of a score.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveRow {
+    pub(crate) label: String,
+    pub(crate) command: Command,
+    /// `Some` for a choice that is on or off.
+    pub(crate) active: Option<bool>,
+}
+
+/// What a tab says about itself for its toolbar. Whether a command applies
+/// is the gate's answer, never part of this.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolbarLive {
+    pub(crate) decl: &'static ToolbarDecl,
+    /// `false` hides the bar, for a file that could not be opened.
+    pub(crate) shown: bool,
+    /// The tab is in Edit, or has no modes.
+    pub(crate) editing: bool,
+    pub(crate) can_undo: bool,
+    pub(crate) can_redo: bool,
+    /// The current segment of the view switch.
+    pub(crate) view: usize,
+    /// The toggles that are on.
+    pub(crate) active: Vec<Command>,
+    /// Labels that depend on the tab's state, in place of the registry's.
+    pub(crate) labels: Vec<(Command, String)>,
+    /// Rows added at the end of the group with that id.
+    pub(crate) rows: Vec<(&'static str, Vec<LiveRow>)>,
+}
+
+impl ToolbarLive {
+    /// A tab without modes, history or toggles.
+    pub(crate) fn new(decl: &'static ToolbarDecl) -> Self {
+        Self {
+            decl,
+            shown: true,
+            editing: true,
+            can_undo: false,
+            can_redo: false,
+            view: 0,
+            active: Vec::new(),
+            labels: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+struct Builder<'a> {
+    live: &'a ToolbarLive,
+    gate: &'a CommandGate<'a>,
+    dirty: bool,
+}
+
+impl Builder<'_> {
+    fn label(&self, command: &Command) -> String {
+        self.live
+            .labels
+            .iter()
+            .find(|(labelled, _)| labelled == command)
+            .map(|(_, label)| label.clone())
+            .or_else(|| crate::command_registry::palette_label(command).map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// The tool as the gate answers for it: `None` when it is not for this
+    /// file.
+    fn command(&self, command: Command, icon: Option<IconName>) -> Option<Tool<Command, IconName>> {
+        self.gate.allows(&command).then(|| Tool {
+            label: self.label(&command),
+            command,
+            icon,
+            active: None,
+            unavailable: None,
+        })
+    }
+
+    fn place(&self, place: Place) -> Option<Tool<Command, IconName>> {
+        if place.edit_only && !self.live.editing {
+            return None;
+        }
+        let mut tool = self.command(place.command, place.icon)?;
+        if place.toggle {
+            let on = self.live.active.contains(&place.command);
+            tool.active = Some(on);
+            if let Some(off) = place.off.filter(|_| on) {
+                tool.command = off;
+            }
+        }
+        Some(tool)
+    }
+
+    fn history(&self) -> impl Iterator<Item = Tool<Command, IconName>> {
+        let [undo, redo] = self.live.decl.history.map_or([None, None], |c| c.map(Some));
+        [
+            (undo, IconName::Undo2, self.live.can_undo, "Nothing to undo"),
+            (redo, IconName::Redo2, self.live.can_redo, "Nothing to redo"),
+        ]
+        .into_iter()
+        .filter_map(|(command, icon, can, reason)| {
+            let mut tool = self.command(command?, Some(icon))?;
+            if !can {
+                tool.unavailable.get_or_insert_with(|| reason.into());
+            }
+            Some(tool)
+        })
+    }
+
+    fn group(&self, group: &Group) -> Option<ToolGroup<Command, IconName>> {
+        if group.edit_only && !self.live.editing {
+            return None;
+        }
+        let declared = group.rows.iter().filter_map(|row| match row {
+            Row::Command(place) => self.place(*place).map(GroupRow::Tool),
+            Row::Separator => Some(GroupRow::Separator),
+        });
+        let live = self
+            .live
+            .rows
+            .iter()
+            .filter(|(id, _)| *id == group.id)
+            .flat_map(|(_, rows)| rows);
+        let live = live.map(|row| {
+            GroupRow::Tool(Tool {
+                command: row.command,
+                label: row.label.clone(),
+                icon: None,
+                active: row.active,
+                unavailable: None,
+            })
+        });
+        ToolGroup::new(
+            group.id,
+            group.label,
+            group.icon,
+            declared.chain([GroupRow::Separator]).chain(live),
+        )
+    }
+
+    fn save(&self) -> Option<SaveControl<Command, IconName>> {
+        let tools: Vec<_> = self
+            .live
+            .decl
+            .save
+            .iter()
+            .filter_map(|row| {
+                let mut tool = self.command(row.command, None)?;
+                if row.needs_changes && !self.dirty {
+                    tool.unavailable
+                        .get_or_insert_with(|| "No unsaved changes".into());
+                }
+                Some(tool)
+            })
+            .collect();
+        let save = Tool {
+            icon: Some(IconName::Save),
+            ..tools.first()?.clone()
+        };
+        let menu = (tools.len() > 1)
+            .then(|| {
+                let rows = tools.into_iter().map(GroupRow::Tool);
+                ToolGroup::new("save", "Save", IconName::Save, rows)
+            })
+            .flatten();
+        Some(SaveControl { save, menu })
+    }
+
+    fn build(&self) -> Toolbar {
+        let decl = self.live.decl;
+        // Undo and Save stay in reach of a draft that is being previewed.
+        let keeps_work = self.live.editing || self.dirty;
+        let history = keeps_work.then(|| self.history()).into_iter().flatten();
+        let tool = |section| {
+            move |tool| Control {
+                section,
+                kind: ControlKind::Tool(tool),
+            }
+        };
+        let controls = history
+            .map(tool(Section::History))
+            .chain(
+                decl.tools
+                    .iter()
+                    .filter_map(|place| self.place(*place))
+                    .map(tool(Section::Tools)),
+            )
+            .chain(
+                decl.groups
+                    .iter()
+                    .filter_map(|group| self.group(group))
+                    .map(|group| Control {
+                        section: Section::Groups,
+                        kind: ControlKind::Group(group),
+                    }),
+            )
+            .collect();
+        Toolbar {
+            controls,
+            save: keeps_work.then(|| self.save()).flatten(),
+            views: decl
+                .views
+                .iter()
+                .enumerate()
+                .map(|(index, view)| ViewOption {
+                    label: view.label,
+                    icon: view.icon,
+                    command: view.command,
+                    active: index == self.live.view,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Workspace {
+    /// What `tab` says about itself for its toolbar: its view's answer, or
+    /// the workspace's for a text document.
+    pub(crate) fn toolbar_live(&self, tab: Id, cx: &App) -> Option<ToolbarLive> {
+        let view = self.views.get(&tab)?;
+        if view.is_large() || view.is_error() {
+            return None;
+        }
+        view.capabilities()
+            .toolbar(cx)
+            .or_else(|| text::live(self, tab))
+    }
+
+    /// The toolbar of `tab`, or `None` when it has nothing to show. Which
+    /// commands it holds is the declaration's part, which of those apply the
+    /// gate's.
+    pub(crate) fn tab_toolbar(&self, tab: Id, w: &Window, cx: &App) -> Option<Toolbar> {
+        let live = self.toolbar_live(tab, cx).filter(|live| live.shown)?;
+        let gate = self.command_gate_for(tab, w, cx);
+        let toolbar = Builder {
+            live: &live,
+            gate: &gate,
+            dirty: self.dirty(tab, cx),
+        }
+        .build();
+        (!toolbar.is_empty()).then_some(toolbar)
+    }
+}

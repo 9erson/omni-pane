@@ -114,6 +114,8 @@ pub(crate) enum CommandScope {
     Editor,
     /// Editor documents that are neither HTML nor Markdown.
     PlainEditor,
+    /// Editor documents, and audio, which has no save row of its own.
+    SaveShared,
     /// Browser tabs and HTML and Markdown documents: what has a page to shoot.
     Capturable,
     /// JSON rewrite/validate verbs: accept JSON-sniffing scratchpads.
@@ -849,7 +851,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec("Open Folder", Command::OpenFolder, CommandScope::Always),
-    spec("Save", Command::Save, CommandScope::Editor),
+    spec("Save", Command::Save, CommandScope::SaveShared),
     spec(
         "Increase Editor Font Size",
         Command::IncreaseEditorFontSize,
@@ -4454,6 +4456,7 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
             && matches!(
                 s.scope,
                 CommandScope::Editor
+                    | CommandScope::SaveShared
                     | CommandScope::JsonEditor
                     | CommandScope::PythonEditor
                     | CommandScope::MarkdownSource
@@ -4521,6 +4524,9 @@ pub(crate) fn scope_applies(
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
         CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
         CommandScope::Editor => is_editor,
+        CommandScope::SaveShared => {
+            is_editor || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Audio)
+        }
         CommandScope::Capturable => {
             matches!(tab.map(|t| &t.resource), Some(Resource::Browser(_)))
                 || is_editor

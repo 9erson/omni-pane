@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::commands::Command;
 use crate::docx::DocxView;
 use crate::tab_view::TabView;
+use crate::toolbar::test_support::ToolbarExt as _;
 use crate::viewer_commands::{DocCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
@@ -68,6 +69,16 @@ pub(crate) fn write_document(path: &Path, paragraphs: &[&str]) {
 }
 
 impl Fixture {
+    fn toolbar(&self, cx: &mut TestAppContext) -> crate::toolbar::Toolbar {
+        self.window
+            .update(cx, |_, window, cx| {
+                let workspace = self.workspace.read(cx);
+                workspace.tab_toolbar(workspace.state.current(), window, cx)
+            })
+            .unwrap()
+            .expect("a toolbar")
+    }
+
     fn open(cx: &mut TestAppContext, name: &str, write: impl FnOnce(&Path)) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -453,17 +464,12 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
         })
         .collect();
     assert!(verbs.contains(&doc(DocCommand::Bold)));
-    let toolbar = |cx: &mut TestAppContext| -> Vec<(Command, &'static str)> {
-        cx.update(|cx| {
-            let workspace = f.workspace.read(cx);
-            workspace
-                .tab_toolbar_descriptor(workspace.state.current(), cx)
-                .unwrap()
-                .left_buttons()
-                .iter()
-                .map(|button| (TabView::toolbar_command(button.action), button.tooltip))
-                .collect()
-        })
+    let toolbar = |cx: &mut TestAppContext| -> Vec<(Command, String)> {
+        f.toolbar(cx)
+            .tools()
+            .iter()
+            .map(|tool| (tool.command, tool.label.clone()))
+            .collect()
     };
     let live = |cx: &mut TestAppContext| -> Vec<Command> {
         let view = f.view(cx);
@@ -498,10 +504,11 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
         .collect();
     assert!(expected.iter().all(|verb| rows.contains(verb)));
     let buttons = toolbar(cx);
-    assert_eq!(buttons[0].0, Command::Save);
-    for (command, tooltip) in &buttons[1..] {
+    let (save, tools) = buttons.split_last().unwrap();
+    assert_eq!(save.0, doc(DocCommand::SaveEdits));
+    for (command, label) in tools {
         assert!(verbs.contains(command));
-        assert_eq!(palette_label(command), Some(*tooltip));
+        assert_eq!(palette_label(command), Some(label.as_str()));
     }
     assert!(buttons.len() >= 8, "formatting and find are on the toolbar");
 }
@@ -647,11 +654,7 @@ fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) 
     let _ = DocFormat::from_path(&f.path);
 
     // The Preview | Edit toolbar shows like the other formats.
-    let toolbar = cx.update(|cx| {
-        let workspace = f.workspace.read(cx);
-        workspace.tab_toolbar_descriptor(workspace.state.current(), cx)
-    });
-    assert!(toolbar.is_some());
+    assert_eq!(f.toolbar(cx).view(), Some("Preview"));
 
     // Edit: type and commit formatting through the shared commands.
     f.run(cx, DocCommand::ToggleEdit);
@@ -985,12 +988,7 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
     let bytes = std::fs::read(&f.path).unwrap();
     f.run(cx, DocCommand::ToggleEdit);
     let rows = f.palette(cx);
-    let toolbar = cx.update(|cx| {
-        let workspace = f.workspace.read(cx);
-        workspace
-            .tab_toolbar_descriptor(workspace.state.current(), cx)
-            .unwrap()
-    });
+    let toolbar = f.toolbar(cx);
     // #405: formatting rows are gated like the structural ones — a
     // copy-only save would drop them, so the palette and toolbar hide them.
     for verb in [
@@ -1008,21 +1006,11 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
         DocCommand::RemoveParagraph,
     ] {
         assert!(!rows.contains(&doc(verb)));
-        assert!(
-            toolbar
-                .left_buttons()
-                .iter()
-                .all(|button| TabView::toolbar_command(button.action) != doc(verb))
-        );
+        assert!(!toolbar.commands().contains(&doc(verb)));
     }
     for verb in [DocCommand::AddParagraph, DocCommand::RemoveParagraph] {
         assert!(!rows.contains(&doc(verb)));
-        assert!(
-            toolbar
-                .left_buttons()
-                .iter()
-                .all(|button| TabView::toolbar_command(button.action) != doc(verb))
-        );
+        assert!(!toolbar.commands().contains(&doc(verb)));
         f.run(cx, verb);
         assert!(f.status(cx).contains("Saving would drop links"));
         assert_eq!(f.text(cx), "text");
@@ -1117,12 +1105,7 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
         // The cell verbs show up everywhere at once.
         let rows = f.palette(cx);
         let view = f.view(cx);
-        let toolbar = cx.update(|cx| {
-            let workspace = f.workspace.read(cx);
-            workspace
-                .tab_toolbar_descriptor(workspace.state.current(), cx)
-                .unwrap()
-        });
+        let toolbar = f.toolbar(cx);
         for verb in [
             DocCommand::NextCell,
             DocCommand::PreviousCell,
@@ -1130,15 +1113,7 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
         ] {
             assert!(rows.contains(&doc(verb)));
             assert!(cx.update(|cx| view.read(cx).row_is_live(&doc(verb))));
-            let button = toolbar
-                .left_buttons()
-                .iter()
-                .find(|button| TabView::toolbar_command(button.action) == doc(verb))
-                .expect("a toolbar button");
-            assert_eq!(
-                crate::command_registry::palette_label(&doc(verb)),
-                Some(button.tooltip)
-            );
+            assert!(toolbar.available().contains(&doc(verb)));
         }
 
         // Step to a cell and type over it.

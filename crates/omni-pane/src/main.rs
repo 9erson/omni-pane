@@ -294,6 +294,7 @@ mod terminal;
 mod text_input;
 #[cfg(test)]
 mod title_strip_test;
+mod toolbar;
 mod tooltip;
 mod ui;
 mod video;
@@ -578,8 +579,8 @@ pub(crate) fn allow_foreign_threads(cx: &App) {
 }
 
 /// Application asset source: the embedded gpui-component assets plus this
-/// workspace's own icons. The component asset pack does not ship a Lucide
-/// `pin`, so the tab pin button (#253) resolves it here.
+/// workspace's own icons. The whole Lucide set is embedded (about 750 KB), so
+/// a toolbar declaration can name any icon.
 struct AppAssets;
 
 impl gpui::AssetSource for AppAssets {
@@ -589,11 +590,11 @@ impl gpui::AssetSource for AppAssets {
                 include_bytes!("../../../assets/icons/pin.svg").as_slice(),
             )));
         }
-        gpui_kit_assets::Assets.load(path)
+        gpui_kit_assets::AllAssets.load(path)
     }
 
     fn list(&self, path: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
-        gpui_kit_assets::Assets.list(path)
+        gpui_kit_assets::AllAssets.list(path)
     }
 }
 

@@ -81,11 +81,12 @@ impl Harness {
 
     /// The label of the active Views segment.
     fn segment(&self, cx: &mut TestAppContext) -> Option<&'static str> {
-        cx.update(|cx| {
-            let ws = self.workspace.read(cx);
-            let toolbar = ws.tab_toolbar_descriptor(ws.state.current(), cx)?;
-            toolbar.views()?.iter().find(|v| v.active).map(|v| v.label)
-        })
+        self.window
+            .update(cx, |_, window, cx| {
+                let ws = self.workspace.read(cx);
+                ws.tab_toolbar(ws.state.current(), window, cx)?.view()
+            })
+            .unwrap()
     }
 
     /// The editor's zero-based cursor line, vertical scroll, and whether it

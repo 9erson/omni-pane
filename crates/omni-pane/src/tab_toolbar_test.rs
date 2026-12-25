@@ -1,13 +1,15 @@
-//! Windowed tests for the contextual tab toolbar (issue #254): the four
-//! multi-view formats produce a descriptor, toggles run through the unified
-//! runner preserving tab identity, Save dispatches the tab's unified save
-//! command, and Zen Mode hides the toolbar only on single-tab panes.
+//! Windowed tests for the tab toolbar (#254, #713): the view switch runs
+//! through the unified runner preserving tab identity, Save dispatches the
+//! tab's own save, and Zen Mode hides the bar only on single-tab panes. What
+//! text files hold is in `toolbar/text_test.rs`.
 
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Store;
 use std::path::PathBuf;
 
 use crate::commands::Command;
+use crate::toolbar::Toolbar;
+use crate::toolbar::test_support::ToolbarExt as _;
 use crate::viewer_commands::{AudioCommand, DocCommand, SheetCommand, ViewerCommand};
 use crate::{Database, Preferences, Workspace};
 
@@ -114,59 +116,30 @@ pub(crate) fn write_minimal_docx(path: &std::path::Path) {
 }
 
 fn descriptor_of(
+    window: &gpui::WindowHandle<gpui_component::Root>,
     workspace: &Entity<Workspace>,
     cx: &mut TestAppContext,
-) -> Option<omni_core::tab_toolbar::TabToolbar> {
-    cx.update(|cx| {
-        let ws = workspace.read(cx);
-        let id = ws.state.current();
-        ws.tab_toolbar_descriptor(id, cx)
-    })
+) -> Option<Toolbar> {
+    window
+        .update(cx, |_, window, cx| {
+            let ws = workspace.read(cx);
+            ws.tab_toolbar(ws.state.current(), window, cx)
+        })
+        .unwrap()
 }
 
-#[gpui::test]
-fn descriptor_hides_for_plain_tabs_but_python_editors_derive_run(cx: &mut TestAppContext) {
-    // Amended for issue #340: this seam's no-toolbar rule now reads "no
-    // toolbar except Python script editors", so the plain editor case is
-    // asserted against a non-Python path and the Python sibling lives in
-    // `python_editor_tab_derives_run_toolbar`.
-    let (_window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
-        std::fs::write(p, "plain text").unwrap();
-    });
-    assert!(
-        descriptor_of(&workspace, cx).is_none(),
-        "no toolbar on plain editor"
-    );
+/// The view switch as `(label, active)`.
+fn views(toolbar: &Toolbar) -> Vec<(&'static str, bool)> {
+    toolbar.views.iter().map(|v| (v.label, v.active)).collect()
 }
 
-#[gpui::test]
-fn python_editor_tab_derives_run_toolbar(cx: &mut TestAppContext) {
-    let (_window, path, workspace) = workspace_window(cx, "script.py", |p| {
-        std::fs::write(p, "print('hi')").unwrap();
-    });
-    let toolbar = descriptor_of(&workspace, cx).expect("run toolbar");
-    assert!(toolbar.views().is_none(), "editor tabs have no Views group");
-    let left = toolbar.left_buttons();
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0].label, "Run");
-    assert_eq!(
-        left[0].action,
-        omni_core::tab_toolbar::ToolbarAction::RunPython
-    );
-    assert!(left[0].enabled);
-    assert_eq!(path.extension().unwrap(), "py");
-}
-
-#[gpui::test]
-fn python_stub_and_scratchpad_get_no_run_toolbar(cx: &mut TestAppContext) {
-    // `.pyi` maps to the Python language but stays edit-only.
-    let (_window, _path, workspace) = workspace_window(cx, "types.pyi", |p| {
-        std::fs::write(p, "def f() -> int: ...").unwrap();
-    });
-    assert!(
-        descriptor_of(&workspace, cx).is_none(),
-        "no Run item on .pyi stub"
-    );
+fn save_is_available(toolbar: &Toolbar) -> bool {
+    toolbar
+        .save
+        .as_ref()
+        .expect("a Save button")
+        .save
+        .is_available()
 }
 
 #[gpui::test]
@@ -190,7 +163,7 @@ fn save_as_to_py_name_gains_run_toolbar_without_reopening(cx: &mut TestAppContex
     let scratch_has_no_path = cx.update(|cx| workspace.read(cx).path(scratch_id).is_none());
     assert!(scratch_is_editor && scratch_has_no_path, "untitled scratch");
     assert!(
-        descriptor_of(&workspace, cx).is_none(),
+        descriptor_of(&window, &workspace, cx).is_none(),
         "untitled scratchpad has no Run item"
     );
 
@@ -215,11 +188,8 @@ fn save_as_to_py_name_gains_run_toolbar_without_reopening(cx: &mut TestAppContex
     });
     let same_tab = cx.update(|cx| workspace.read(cx).state.current() == scratch_id);
     assert!(same_tab, "Save As keeps the tab open");
-    let toolbar = descriptor_of(&workspace, cx).expect("run toolbar after Save As");
-    assert_eq!(
-        toolbar.left_buttons()[0].action,
-        omni_core::tab_toolbar::ToolbarAction::RunPython
-    );
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("run toolbar after Save As");
+    assert!(toolbar.available().contains(&Command::RunPythonScript));
 }
 
 #[gpui::test]
@@ -228,11 +198,12 @@ fn markdown_tabs_show_views_group_and_toggle_in_place(cx: &mut TestAppContext) {
         std::fs::write(p, "# Hello\n\nbody").unwrap();
     });
     // Preview tab: Views group with Preview active, no Save button.
-    let toolbar = descriptor_of(&workspace, cx).expect("markdown toolbar");
-    let views = toolbar.views().expect("views group");
-    assert_eq!(views.len(), 3);
-    assert!(views[0].active);
-    assert!(toolbar.left_buttons().is_empty());
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("markdown toolbar");
+    assert_eq!(
+        views(&toolbar),
+        [("Preview", true), ("Edit", false), ("Split", false)]
+    );
+    assert!(toolbar.save.is_none(), "nothing to edit or save");
 
     // Toggle to source through the unified runner: same tab id, now an
     // Editor with the markdown path, Edit segment active, Save enabled.
@@ -250,11 +221,12 @@ fn markdown_tabs_show_views_group_and_toggle_in_place(cx: &mut TestAppContext) {
         )
     });
     assert!(same_path && is_editor, "markdown must convert in place");
-    let toolbar = descriptor_of(&workspace, cx).expect("edit-mode toolbar");
-    assert!(toolbar.views().expect("views")[1].active);
-    let save = toolbar.left_buttons();
-    assert_eq!(save.len(), 1);
-    assert!(!save[0].enabled, "unmodified buffer keeps Save disabled");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("edit-mode toolbar");
+    assert_eq!(toolbar.view(), Some("Edit"));
+    assert!(
+        !save_is_available(&toolbar),
+        "unmodified buffer keeps Save disabled"
+    );
 
     // Toggling back preserves the same tab id.
     let id_before = cx.update(|cx| workspace.read(cx).state.current());
@@ -266,8 +238,8 @@ fn markdown_tabs_show_views_group_and_toggle_in_place(cx: &mut TestAppContext) {
 #[gpui::test]
 fn word_toggle_and_save_dispatch_through_registry_commands(cx: &mut TestAppContext) {
     let (window, path, workspace) = workspace_window(cx, "doc.docx", write_minimal_docx);
-    let toolbar = descriptor_of(&workspace, cx).expect("word toolbar");
-    assert!(toolbar.views().expect("views")[0].active, "Preview active");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("word toolbar");
+    assert_eq!(toolbar.view(), Some("Preview"));
 
     run(
         cx,
@@ -275,10 +247,10 @@ fn word_toggle_and_save_dispatch_through_registry_commands(cx: &mut TestAppConte
         &workspace,
         Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit)),
     );
-    let toolbar = descriptor_of(&workspace, cx).expect("word edit toolbar");
-    assert!(toolbar.views().expect("views")[1].active, "Edit active");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("word edit toolbar");
+    assert_eq!(toolbar.view(), Some("Edit"));
     // Unchanged buffer: Save present but disabled.
-    assert!(!toolbar.left_buttons()[0].enabled);
+    assert!(!save_is_available(&toolbar));
 
     // The unified save command persists the tab.
     run(cx, &window, &workspace, Command::Save);
@@ -297,14 +269,8 @@ fn word_toggle_and_save_dispatch_through_registry_commands(cx: &mut TestAppConte
         &workspace,
         Command::Viewer(ViewerCommand::Doc(DocCommand::ToggleEdit)),
     );
-    assert!(
-        descriptor_of(&workspace, cx)
-            .expect("word toolbar")
-            .views()
-            .expect("views")[0]
-            .active,
-        "back in Preview"
-    );
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("word toolbar");
+    assert_eq!(toolbar.view(), Some("Preview"));
 }
 
 #[gpui::test]
@@ -316,8 +282,8 @@ fn spreadsheet_toggle_edit_and_save(cx: &mut TestAppContext) {
         sheet.write(1, 0, 42).unwrap();
         book.save(p).unwrap();
     });
-    let toolbar = descriptor_of(&workspace, cx).expect("sheet toolbar");
-    assert_eq!(toolbar.views().expect("views")[0].label, "View");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("sheet toolbar");
+    assert_eq!(views(&toolbar), [("View", true), ("Edit", false)]);
 
     run(
         cx,
@@ -325,8 +291,8 @@ fn spreadsheet_toggle_edit_and_save(cx: &mut TestAppContext) {
         &workspace,
         Command::Viewer(ViewerCommand::Sheet(SheetCommand::ToggleEdit)),
     );
-    let toolbar = descriptor_of(&workspace, cx).expect("sheet edit toolbar");
-    assert!(toolbar.views().expect("views")[1].active);
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("sheet edit toolbar");
+    assert_eq!(toolbar.view(), Some("Edit"));
 
     run(cx, &window, &workspace, Command::Save);
     assert!(path.exists());
@@ -335,8 +301,8 @@ fn spreadsheet_toggle_edit_and_save(cx: &mut TestAppContext) {
 #[gpui::test]
 fn audio_toggle_edit(cx: &mut TestAppContext) {
     let (window, _path, workspace) = workspace_window(cx, "tone.wav", write_wav);
-    let toolbar = descriptor_of(&workspace, cx).expect("audio toolbar");
-    assert_eq!(toolbar.views().expect("views")[0].label, "Play");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("audio toolbar");
+    assert_eq!(views(&toolbar), [("Play", true), ("Edit", false)]);
 
     run(
         cx,
@@ -344,9 +310,9 @@ fn audio_toggle_edit(cx: &mut TestAppContext) {
         &workspace,
         Command::Viewer(ViewerCommand::Audio(AudioCommand::ToggleEdit)),
     );
-    let toolbar = descriptor_of(&workspace, cx).expect("audio edit toolbar");
-    assert!(toolbar.views().expect("views")[1].active);
-    assert!(!toolbar.left_buttons()[0].enabled, "no edits yet");
+    let toolbar = descriptor_of(&window, &workspace, cx).expect("audio edit toolbar");
+    assert_eq!(toolbar.view(), Some("Edit"));
+    assert!(!save_is_available(&toolbar), "no edits yet");
 }
 
 #[gpui::test]
@@ -369,86 +335,6 @@ fn zen_mode_hides_toolbar_only_on_single_tab_panes(cx: &mut TestAppContext) {
         ws.toolbar_hidden_for_zen(ws.state.active_pane().tabs.len())
     });
     assert!(!hidden_multi, "multi-tab Zen keeps the toolbar");
-}
-
-#[gpui::test]
-fn json_editor_tab_derives_json_tools_toolbar(cx: &mut TestAppContext) {
-    let (_window, path, workspace) = workspace_window(cx, "config.json", |p| {
-        std::fs::write(p, "{\"a\": 1}").unwrap();
-    });
-    assert_eq!(path.extension().unwrap(), "json");
-    let toolbar = descriptor_of(&workspace, cx).expect("json toolbar");
-    assert!(
-        toolbar.views().is_none(),
-        "JSON is single-view: no Views group"
-    );
-    let actions: Vec<_> = toolbar.left_buttons().iter().map(|b| b.action).collect();
-    assert_eq!(
-        actions,
-        [
-            omni_core::tab_toolbar::ToolbarAction::FormatJson,
-            omni_core::tab_toolbar::ToolbarAction::MinifyJson,
-            omni_core::tab_toolbar::ToolbarAction::ValidateJson,
-            omni_core::tab_toolbar::ToolbarAction::OpenJsonTree,
-        ],
-        "file-backed .json gets Tree"
-    );
-    for button in toolbar.left_buttons() {
-        assert!(button.enabled);
-    }
-}
-
-#[gpui::test]
-fn json_scratchpad_sniffs_and_includes_tree(cx: &mut TestAppContext) {
-    // A file-backed non-JSON path never qualifies even with JSON content…
-    let (_window, _path, workspace) = workspace_window(cx, "looks.json.txt", |p| {
-        std::fs::write(p, "[1, 2]").unwrap();
-    });
-    assert!(
-        descriptor_of(&workspace, cx).is_none(),
-        "extension is truth for file-backed tabs"
-    );
-
-    // …while an untitled scratchpad whose buffer sniffs as JSON gets the
-    // JSON tools including Tree.
-    let (window, _seed, workspace) = workspace_window(cx, "seed2.txt", |p| {
-        std::fs::write(p, "seed").unwrap();
-    });
-    run(cx, &window, &workspace, Command::NewTab);
-    let scratch_id = cx.update(|cx| workspace.read(cx).state.current());
-    cx.update(|cx| {
-        workspace.update(cx, |ws, _cx| {
-            let doc = match ws.state.tab(scratch_id).unwrap().resource {
-                omni_core::Resource::Editor(doc) => doc,
-                _ => panic!("scratch is an editor"),
-            };
-            ws.buffers.apply_edit(doc, "  {\"b\": [2]}".to_owned());
-        });
-    });
-    let toolbar = descriptor_of(&workspace, cx).expect("sniffed scratchpad toolbar");
-    let actions: Vec<_> = toolbar.left_buttons().iter().map(|b| b.action).collect();
-    assert_eq!(
-        actions,
-        [
-            omni_core::tab_toolbar::ToolbarAction::FormatJson,
-            omni_core::tab_toolbar::ToolbarAction::MinifyJson,
-            omni_core::tab_toolbar::ToolbarAction::ValidateJson,
-            omni_core::tab_toolbar::ToolbarAction::OpenJsonTree,
-        ],
-        "sniffed scratchpad includes Tree"
-    );
-
-    // Non-sniffing scratchpad content keeps the tab chrome-free.
-    cx.update(|cx| {
-        workspace.update(cx, |ws, _cx| {
-            let doc = match ws.state.tab(scratch_id).unwrap().resource {
-                omni_core::Resource::Editor(doc) => doc,
-                _ => panic!("scratch is an editor"),
-            };
-            ws.buffers.apply_edit(doc, "plain prose".to_owned());
-        });
-    });
-    assert!(descriptor_of(&workspace, cx).is_none());
 }
 
 #[gpui::test]
@@ -535,8 +421,9 @@ fn dirty_markdown_remains_an_editor_in_preview_and_split(cx: &mut TestAppContext
                 ws.buffers.get(doc).unwrap().recovery().unwrap().0,
                 "# Draft"
             );
-            assert!(ws.tab_toolbar_descriptor(tab, cx).unwrap().views().unwrap()[segment].active);
         });
+        let toolbar = descriptor_of(&window, &workspace, cx).unwrap();
+        assert!(toolbar.views[segment].active);
     }
     window
         .update(cx, |_, w, cx| {
@@ -717,14 +604,13 @@ fn html_opens_as_an_editor_document_in_preview_with_views(cx: &mut TestAppContex
             let ws = workspace.read(cx);
             assert_eq!(ws.state.current(), tab);
             assert_eq!(ws.views[&tab].as_editor().unwrap().entity_id(), input);
-            let toolbar = ws.tab_toolbar_descriptor(tab, cx).unwrap();
-            let views = toolbar.views().unwrap();
-            assert_eq!(
-                views.iter().map(|v| v.label).collect::<Vec<_>>(),
-                ["Preview", "Edit", "Split"]
-            );
-            assert!(views[segment].active, "{command:?}");
         });
+        let toolbar = descriptor_of(&window, &workspace, cx).unwrap();
+        assert_eq!(
+            views(&toolbar).iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["Preview", "Edit", "Split"]
+        );
+        assert!(toolbar.views[segment].active, "{command:?}");
     }
     run(cx, &window, &workspace, Command::Save);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "<h1>Draft</h1>");
@@ -737,7 +623,7 @@ fn html_opens_as_an_editor_document_in_preview_with_views(cx: &mut TestAppContex
 
 #[gpui::test]
 fn html_commands_follow_the_path_derived_language(cx: &mut TestAppContext) {
-    let (_window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
+    let (window, _path, workspace) = workspace_window(cx, "plain.txt", |p| {
         std::fs::write(p, "<h1>x</h1>").unwrap()
     });
     cx.update(|cx| {
@@ -755,8 +641,9 @@ fn html_commands_follow_the_path_derived_language(cx: &mut TestAppContext) {
         };
         assert!(applies("a.html") && applies("a.HTM") && applies("a.xhtml"));
         assert!(!applies("plain.txt") && !applies("a.md"));
-        assert!(ws.tab_toolbar_descriptor(ws.state.current(), cx).is_none());
     });
+    let toolbar = descriptor_of(&window, &workspace, cx).unwrap();
+    assert!(toolbar.views.is_empty(), "no HTML views on a text file");
 }
 
 fn advance(cx: &mut TestAppContext, ms: u64) {
@@ -875,16 +762,12 @@ fn format_html_is_one_undo_step_and_free_when_unchanged(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn html_outline_jumps_the_cursor_and_entity_commands_transform(cx: &mut TestAppContext) {
-    use omni_core::tab_toolbar::ToolbarAction;
     let (window, _path, workspace) = workspace_window(cx, "outline.html", |p| {
         std::fs::write(p, "<h1>A</h1>\n<p>x</p>\n  <h2>B &amp; C</h2>\n").unwrap()
     });
     let has_toggle = |cx: &mut TestAppContext| {
-        descriptor_of(&workspace, cx).is_some_and(|t| {
-            t.left_buttons()
-                .iter()
-                .any(|b| b.action == ToolbarAction::HtmlToggleOutline)
-        })
+        descriptor_of(&window, &workspace, cx)
+            .is_some_and(|t| t.commands().contains(&Command::ToggleHtmlOutline))
     };
     advance(cx, 200);
     assert!(has_toggle(cx));

@@ -57,6 +57,8 @@ pub fn build_creation_menu() -> MenuDescriptor<CreationAction> {
                     // The `+` menu is a sidebar control: it never carries
                     // tab-activation semantics.
                     activates_target: false,
+                    checked: false,
+                    reason: None,
                 })
             })
             .into_iter()

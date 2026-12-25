@@ -1376,11 +1376,10 @@ impl TabCapabilities for gpui::Entity<EpubView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar_state(
-        &self,
-        _: &gpui::App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        None
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(crate::toolbar::ToolbarLive::new(
+            &crate::toolbar::reader::DECL,
+        ))
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {

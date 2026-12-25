@@ -114,6 +114,12 @@ pub fn parse_shortcut_hint(hint: &str) -> Option<(NSEventModifierFlags, String)>
     Some((flags, key.to_string()))
 }
 
+fn set_checked(item: &NSMenuItem, checked: bool) {
+    if checked {
+        item.setState(objc2_app_kit::NSControlStateValueOn);
+    }
+}
+
 /// Present `descriptor` as a native AppKit popup anchored at `origin`:
 /// either beneath a trigger's bounds or exactly at the pointer position
 /// (top-left-origin window coordinates). AppKit presents the popup above
@@ -176,7 +182,8 @@ pub fn show_native_menu_at<T>(
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
             }
             MenuEntry::Item(item) => {
-                let menu_item = make_item(&item.label, item.shortcut.as_deref(), item.enabled);
+                let menu_item = make_item(&item.title(), item.shortcut.as_deref(), item.enabled);
+                set_checked(&menu_item, item.checked);
                 menu_item.setTag(item_ix as isize);
                 item_ix += 1;
                 menu.addItem(&menu_item);
@@ -187,7 +194,9 @@ pub fn show_native_menu_at<T>(
                 let menu_item = make_item(&sub.label, sub.shortcut.as_deref(), sub.enabled);
                 let nested = NSMenu::new(mtm);
                 for (child, item) in sub.items.iter().enumerate() {
-                    let child_item = make_item(&item.label, item.shortcut.as_deref(), item.enabled);
+                    let child_item =
+                        make_item(&item.title(), item.shortcut.as_deref(), item.enabled);
+                    set_checked(&child_item, item.checked);
                     child_item.setTag(child_tag(parent, child));
                     nested.addItem(&child_item);
                 }

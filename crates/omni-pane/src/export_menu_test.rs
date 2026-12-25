@@ -568,7 +568,6 @@ fn editor_rows_follow_the_language_and_leave_the_inspector(cx: &mut TestAppConte
                 .all(|(label, _)| !label.starts_with("Export")),
             "{name}: {inspector:?}"
         );
-        assert!(inspector.iter().any(|(label, _)| *label == "Sort Lines"));
     }
 
     // The paged view has no buffer to export from.

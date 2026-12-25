@@ -4,7 +4,7 @@
 //! registry's applicability guards, so palette, ⌘K and the Inspector agree
 //! on what a tab can do. No GPUI, window or workspace state involved.
 
-use crate::command_registry::{CommandScope, PALETTE_COMMANDS, command_applies, is_export};
+use crate::command_registry::{PALETTE_COMMANDS, command_applies, is_export};
 use crate::commands::Command;
 use omni_core::Tab;
 #[cfg(test)]
@@ -738,6 +738,61 @@ pub(crate) fn inspector_rows(
     rows
 }
 
+impl crate::Workspace {
+    /// Every row the Inspector's Transforms section shows right now: the
+    /// active tab's, or a multi-selection's batch verbs, then the presets
+    /// and pipelines that accept the same subject.
+    pub(crate) fn inspector_transform_rows(
+        &self,
+        w: &gpui::Window,
+        cx: &gpui::App,
+    ) -> Vec<(String, Command)> {
+        // While Get Info binds the card to another file only metadata shows.
+        if self.inspected.current().is_some() {
+            return Vec::new();
+        }
+        let current = self.state.current();
+        let view = self.views.get(&current);
+        let batch = self.multi_selection(cx).len() >= 2;
+        let mut rows: Vec<(&'static str, Command)> = if batch {
+            self.batch_transforms(cx)
+        } else {
+            let tab = self
+                .state
+                .tab(current)
+                .filter(|_| !view.is_some_and(|v| v.is_large()));
+            let (sniffed, pathed) = match tab.map(|t| &t.resource) {
+                Some(omni_core::Resource::Editor(doc)) => self.json_gate_languages(*doc),
+                _ => Default::default(),
+            };
+            let image = match view {
+                Some(crate::tab_view::TabView::Image(view)) => Some(view.read(cx)),
+                _ => None,
+            };
+            let rows = inspector_rows(
+                tab,
+                Some(sniffed.as_str()),
+                Some(pathed.as_str()),
+                self.path(current).map(|path| path.as_path()),
+                image,
+            );
+            self.inspector_actions(rows, w, cx)
+        };
+        // #641: a row picked in a directory tab.
+        if !batch
+            && view
+                .and_then(|v| v.as_directory())
+                .is_some_and(|files| !files.read(cx).selected_paths().is_empty())
+        {
+            rows.push(("Create Archive…", Command::CreateArchive));
+        }
+        rows.into_iter()
+            .map(|(label, command)| (label.to_owned(), command))
+            .chain(self.preset_rows(cx))
+            .collect()
+    }
+}
+
 /// A PDF, spreadsheet, Word or EPUB tab.
 fn converts_from_viewer(tab: &Tab) -> bool {
     matches!(
@@ -761,8 +816,7 @@ fn is_taggable_audio(tab: &Tab) -> bool {
 }
 
 /// The applicable Inspector transform rows for the active tab, in registry
-/// order: the text transforms on any editor tab, the JSON and HTML verbs on
-/// those editors, the image transform presets on Image tabs
+/// order: the image transform presets on Image tabs
 /// (`convert_preset_applies` per source format, Compress on JPEG, WebP and PNG), the
 /// PDF merge, permissions and recognition actions, and the WAV edit copy and
 /// technical details on Audio tabs. Marked exports are left to File > Export.
@@ -786,26 +840,6 @@ pub(crate) fn inspector_transforms(
         .iter()
         .filter(|spec| {
             matches!(
-                spec.scope,
-                CommandScope::Editor | CommandScope::JsonEditor | CommandScope::HtmlEditor
-            ) && matches!(
-                spec.command,
-                Command::SortLines
-                    | Command::DeduplicateLines
-                    | Command::TrimTrailingWhitespace
-                    | Command::Base64Encode
-                    | Command::Base64Decode
-                    | Command::UrlEncode
-                    | Command::UrlDecode
-                    | Command::ConvertTimestamp
-                    | Command::FormatHtml
-                    | Command::HtmlEntityEncode
-                    | Command::HtmlEntityDecode
-                    | Command::FormatJson
-                    | Command::MinifyJson
-                    | Command::CheckSchema
-                    | Command::ValidateJson
-            ) || matches!(
                 spec.command,
                 Command::OptimizeSvg
                     | Command::TraceImage
@@ -899,79 +933,21 @@ mod tests {
         }
     }
 
-    const TEXT_TRANSFORMS: [&str; 8] = [
-        "Sort Lines",
-        "Deduplicate Lines",
-        "Trim Trailing Whitespace",
-        "Base64 Encode",
-        "Base64 Decode",
-        "URL Encode",
-        "URL Decode",
-        "Convert Timestamp",
-    ];
-
     #[test]
-    fn text_editor_tab_lists_exactly_the_text_transforms() {
-        let rows = inspector_transforms(Some(&editor()), Some("text"), Some("text"), None);
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(labels, TEXT_TRANSFORMS);
-    }
-
-    #[test]
-    fn html_editor_adds_format_and_entity_verbs_after_the_text_transforms() {
-        let rows = inspector_transforms(
-            Some(&editor()),
-            Some("text"),
-            Some("html"),
-            Some(Path::new("/tmp/page.HTM")),
-        );
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(
-            labels,
-            [
-                &TEXT_TRANSFORMS[..],
-                &[
-                    "Format HTML",
-                    "Encode HTML Entities",
-                    "Decode HTML Entities"
-                ],
-            ]
-            .concat()
-        );
-    }
-
-    #[test]
-    fn json_sniffed_editor_adds_the_json_verbs_after_the_text_transforms() {
-        let rows = inspector_transforms(Some(&editor()), Some("json"), Some("text"), None);
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(
-            labels,
-            [
-                &TEXT_TRANSFORMS[..],
-                &[
-                    "Validate Against Local JSON Schema…",
-                    "Format JSON",
-                    "Minify JSON",
-                    "Validate JSON"
-                ]
-            ]
-            .concat()
-        );
-    }
-
-    #[test]
-    fn path_backed_json_editor_gains_json_verbs_even_when_content_does_not_sniff_json() {
-        let rows = inspector_transforms(
-            Some(&editor()),
-            Some("text"),
-            Some("json"),
-            Some(Path::new("/tmp/data.json")),
-        );
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert!(labels.contains(&"Format JSON"));
-        assert!(labels.contains(&"Minify JSON"));
-        assert!(labels.contains(&"Validate JSON"));
-        assert_eq!(labels.len(), TEXT_TRANSFORMS.len() + 4);
+    fn text_transforms_are_the_toolbars() {
+        for (sniffed, pathed, path) in [
+            ("text", "text", None),
+            ("json", "json", Some("/tmp/data.json")),
+            ("html", "html", Some("/tmp/page.HTM")),
+        ] {
+            let rows = inspector_transforms(
+                Some(&editor()),
+                Some(sniffed),
+                Some(pathed),
+                path.map(Path::new),
+            );
+            assert!(rows.is_empty(), "{pathed}: {rows:?}");
+        }
     }
 
     #[test]
@@ -1276,15 +1252,6 @@ mod tests {
             let got: Vec<Command> = rows.iter().map(|(_, c)| *c).collect();
             assert_eq!(got, expected, "{source:?}");
         }
-    }
-
-    #[test]
-    fn plain_text_editor_with_json_language_context_never_lists_json_verbs() {
-        // A non-JSON editor must not inherit JSON verbs even when the
-        // sniffing context is present for some other tab.
-        let rows = inspector_transforms(Some(&editor()), None, None, None);
-        let labels: Vec<_> = rows.iter().map(|(l, _)| *l).collect();
-        assert_eq!(labels, TEXT_TRANSFORMS);
     }
 
     /// #309: GPUI-free target resolution — the ephemeral Get Info override

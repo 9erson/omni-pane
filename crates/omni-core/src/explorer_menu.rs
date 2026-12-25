@@ -304,6 +304,8 @@ pub fn build_explorer_menu(
                 enabled,
                 command: action,
                 activates_target: false,
+                checked: false,
+                reason: None,
             }));
         };
         // The background target is the folder itself; writes land in it.
@@ -358,6 +360,8 @@ pub fn build_explorer_menu(
             enabled,
             command: action,
             activates_target: false,
+            checked: false,
+            reason: None,
         }));
     };
 
@@ -378,6 +382,8 @@ pub fn build_explorer_menu(
             enabled: true,
             command: ExplorerMenuAction::OpenWithApp(ix),
             activates_target: false,
+            checked: false,
+            reason: None,
         })
         .chain(std::iter::once(MenuItem {
             label: OPEN_WITH_OTHER_LABEL.to_string(),
@@ -385,6 +391,8 @@ pub fn build_explorer_menu(
             enabled: true,
             command: ExplorerMenuAction::OpenWithOther,
             activates_target: false,
+            checked: false,
+            reason: None,
         }))
         .collect();
     entries.push(MenuEntry::Submenu(MenuSubmenu {

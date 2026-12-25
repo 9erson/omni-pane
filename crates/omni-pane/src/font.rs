@@ -458,11 +458,10 @@ impl TabCapabilities for Entity<FontView> {
             }
         });
     }
-    fn toolbar_state(
-        &self,
-        _: &App,
-    ) -> Option<(omni_core::tab_toolbar::ToolbarViewKind, bool, bool)> {
-        None
+    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(crate::toolbar::ToolbarLive::new(
+            &crate::toolbar::reader::DECL,
+        ))
     }
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.read(cx).focus_handle(cx))
