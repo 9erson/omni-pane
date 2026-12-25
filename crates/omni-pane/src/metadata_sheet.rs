@@ -55,6 +55,10 @@ pub(crate) struct MetadataSheet {
     pub(crate) engines: String,
     /// Selected files that were left out, and why.
     pub(crate) left_out: Vec<String>,
+    /// Names of those files.
+    left_out_names: Vec<String>,
+    /// JPEGs whose appended pictures Strip All deletes.
+    extra_images: Vec<String>,
     focus: FocusHandle,
 }
 
@@ -65,6 +69,51 @@ impl MetadataSheet {
 
     fn batch(&self) -> bool {
         self.files.len() > 1
+    }
+
+    /// Files the chosen strip will leave as they are.
+    fn unstripped(&self) -> Vec<String> {
+        let patch = MetadataPatch {
+            strip: self.strip,
+            ..Default::default()
+        };
+        if patch.strip.is_none() {
+            return Vec::new();
+        }
+        self.files
+            .iter()
+            .filter(|f| metadata_io::strip_skipped(f.1, &patch))
+            .map(|f| crate::name(&f.0))
+            .chain(self.left_out_names.iter().cloned())
+            .collect()
+    }
+
+    /// What to know before saving with the chosen strip.
+    pub(crate) fn strip_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let unstripped = self.unstripped();
+        if !unstripped.is_empty() {
+            warnings.push(format!("Will not be stripped: {}", unstripped.join(", ")));
+        }
+        if self.strip != Some(StripScope::AllPersonal) {
+            return warnings;
+        }
+        if !self.extra_images.is_empty() {
+            warnings.push(format!(
+                "Strip All deletes the HDR gain map or other extra pictures in {} · Save Copy keeps the original",
+                self.extra_images.join(", ")
+            ));
+        }
+        if self
+            .files
+            .iter()
+            .any(|f| matches!(f.1, EditTarget::Video(_)))
+        {
+            warnings.push(
+                "Videos keep only picture and sound: subtitles, data tracks, attachments and chapters are removed".into(),
+            );
+        }
+        warnings
     }
 
     fn label(&self, field: EditField) -> &'static str {
@@ -123,6 +172,8 @@ struct Loaded {
     revision: Revision,
     values: BTreeMap<EditField, String>,
     signed: bool,
+    /// Strip All would delete pictures appended to this JPEG.
+    extra_images: bool,
 }
 
 fn load(path: PathBuf) -> Result<Loaded, String> {
@@ -145,7 +196,9 @@ fn load(path: PathBuf) -> Result<Loaded, String> {
     let signed = target == EditTarget::Pdf
         && omni_core::pdf_metadata::load_file(&path)
             .is_ok_and(|bytes| omni_core::pdf_keywords::is_signed(&bytes));
+    let extra_images = metadata_io::strip_drops_images(&path);
     Ok(Loaded {
+        extra_images,
         path,
         target,
         engine,
@@ -245,11 +298,14 @@ impl Workspace {
     /// The files `Edit Metadata…` acts on: the menu's targets, else the
     /// Explorer multi-selection, else the active tab's file.
     fn metadata_targets(&self, explicit: Option<Vec<PathBuf>>, cx: &App) -> Vec<PathBuf> {
+        // Unsupported files stay while any other can be edited, so the sheet
+        // can name them.
         let supported = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
-            paths
-                .into_iter()
-                .filter(|p| EditTarget::of(p).is_some() && p.is_file())
-                .collect()
+            let files: Vec<_> = paths.into_iter().filter(|p| p.is_file()).collect();
+            match files.iter().any(|p| EditTarget::of(p).is_some()) {
+                true => files,
+                false => Vec::new(),
+            }
         };
         if let Some(paths) = explicit {
             return supported(paths);
@@ -288,8 +344,8 @@ impl Workspace {
         }
         let paths = self.metadata_targets(explicit, cx);
         let Some((path, target)) = paths
-            .first()
-            .and_then(|p| Some((p.clone(), EditTarget::of(p)?)))
+            .iter()
+            .find_map(|p| Some((p.clone(), EditTarget::of(p)?)))
         else {
             self.report_toast(
                 "Select a saved image, audio, video, document, e-book or PDF first",
@@ -315,6 +371,8 @@ impl Workspace {
             signed: false,
             engines: String::new(),
             left_out: Vec::new(),
+            left_out_names: Vec::new(),
+            extra_images: Vec::new(),
             focus,
         }));
         self.ensure_visible(window, cx);
@@ -375,12 +433,19 @@ impl Workspace {
                             .iter()
                             .map(|(name, reason)| format!("Left out {name}: {reason}"))
                             .collect();
+                        sheet.left_out_names =
+                            left_out.iter().map(|(name, _)| name.clone()).collect();
                         None
                     }
                     None => left_out.first().map(|(_, reason)| reason.clone()),
                 };
                 sheet.signed = files.iter().any(|f| f.signed);
                 sheet.engines = attribution(&files);
+                sheet.extra_images = files
+                    .iter()
+                    .filter(|f| f.extra_images)
+                    .map(|f| crate::name(&f.path))
+                    .collect();
                 sheet.fields = fields;
                 sheet.inputs = inputs;
                 sheet.shown = shown;
@@ -444,6 +509,7 @@ impl Workspace {
             sheet.status = Some(reason);
             return;
         }
+        let unstripped = sheet.unstripped();
         sheet.saving = true;
         sheet.status = Some("Saving…".into());
         let batch = files.len() > 1;
@@ -463,7 +529,7 @@ impl Workspace {
                     if open {
                         this.close_metadata_sheet(window, cx);
                     }
-                    let message = match (batch, copy) {
+                    let mut message = match (batch, copy) {
                         (false, true) => "Created a copy with the new metadata".to_owned(),
                         (false, false) => "Saved metadata".to_owned(),
                         (true, _) => [result.message, result.first_error]
@@ -472,6 +538,9 @@ impl Workspace {
                             .collect::<Vec<_>>()
                             .join(" · "),
                     };
+                    if !unstripped.is_empty() {
+                        message = format!("{message} · Not stripped: {}", unstripped.join(", "));
+                    }
                     this.report_toast(message, cx);
                     return;
                 }
@@ -596,6 +665,12 @@ pub(crate) fn render_overlay_metadata(
         .children(rows)
         .child(div().flex().gap_2().children(strips))
         .when_some(note, |el, note| el.child(note))
+        .children(
+            sheet
+                .strip_warnings()
+                .into_iter()
+                .map(|warning| div().text_color(cx.theme().warning).child(warning)),
+        )
         .child(div().text_color(cx.theme().muted_foreground).child(format!(
             "{}. Save replaces the file; Save Copy keeps it.",
             fidelity

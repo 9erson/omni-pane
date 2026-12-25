@@ -42,6 +42,32 @@ fn tag(field: EditField) -> Option<&'static str> {
     })
 }
 
+/// Where QuickTime, 3GP and IPTC keep a location outside the GPS group.
+const LOCATION_DELETES: [&str; 7] = [
+    "-UserData:GPSCoordinates=",
+    "-ItemList:GPSCoordinates=",
+    "-Keys:GPSCoordinates=",
+    "-UserData:LocationInformation=",
+    "-Keys:Location*=",
+    "-XMP-iptcExt:LocationShown=",
+    "-XMP-iptcExt:LocationCreated=",
+];
+
+/// Fail while ExifTool still reports any position or place, embedded streams
+/// included.
+fn verify_no_location(staged: &Path, engines: &Engines) -> Result<(), String> {
+    let tags = ["-a", "-ee", "-*gps*", "-*location*"].map(str::to_owned);
+    let report = json(staged, &tags, engines.tools, engines.cancelled)?;
+    let survived = report.keys().any(|key| {
+        let name = key.rsplit(':').next().unwrap_or(key).to_ascii_lowercase();
+        name.contains("gps") || name.contains("location")
+    });
+    match survived {
+        true => Err("Location data survived; nothing was saved".into()),
+        false => Ok(()),
+    }
+}
+
 fn keywords(text: &str) -> impl Iterator<Item = &str> {
     text.split([',', ';'])
         .map(str::trim)
@@ -53,19 +79,16 @@ pub(super) fn write_args(patch: &MetadataPatch) -> Vec<OsString> {
     let mut args = vec!["-overwrite_original_in_place".to_owned()];
     match patch.strip {
         Some(StripScope::GpsOnly) => {
-            args.extend(["-gps:all=", "-xmp-exif:gps*="].map(str::to_owned))
+            args.extend(["-gps:all=", "-xmp-exif:gps*="].map(str::to_owned));
+            args.extend(LOCATION_DELETES.map(str::to_owned));
         }
         // The colour profile and orientation keep the picture looking the same.
-        Some(StripScope::AllPersonal) => args.extend(
-            [
-                "-all=",
-                "-tagsfromfile",
-                "@",
-                "-icc_profile",
-                "-orientation",
-            ]
-            .map(str::to_owned),
-        ),
+        Some(StripScope::AllPersonal) => {
+            args.push("-all=".to_owned());
+            // `-all=` leaves some QuickTime atoms behind.
+            args.extend(LOCATION_DELETES.map(str::to_owned));
+            args.extend(["-tagsfromfile", "@", "-icc_profile", "-orientation"].map(str::to_owned));
+        }
         None => {}
     }
     for (field, edit) in &patch.fields {
@@ -146,6 +169,9 @@ pub(super) fn write(staged: &Path, patch: &MetadataPatch, engines: &Engines) -> 
         .arg(&staged)
         .run(&limits, engines.cancelled)
         .map_err(|e| e.to_string())?;
+    if patch.strip.is_some() {
+        verify_no_location(&staged, engines)?;
+    }
     if patch.fields.is_empty() {
         return Ok(());
     }

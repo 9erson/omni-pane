@@ -3,7 +3,7 @@
 //! only the named elements within it; every other member is copied still
 //! compressed and compared afterwards.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -397,6 +397,48 @@ fn patched_app(xml: &str) -> Result<String, String> {
     Ok(tree.serialize())
 }
 
+/// OOXML custom properties hold client, author and matter names.
+fn emptied(xml: &str) -> Result<String, String> {
+    let mut tree = parse(xml)?;
+    let root = tree.root();
+    let doomed: Vec<_> = tree.elements(root).collect();
+    for node in doomed {
+        tree.detach(node);
+    }
+    Ok(tree.serialize())
+}
+
+/// A preview picture of the first page, which a strip removes whole.
+fn is_thumbnail(kind: PackageKind, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    match kind {
+        PackageKind::Ooxml => name.starts_with("docprops/thumbnail."),
+        PackageKind::OpenDocument => name.starts_with("thumbnails/"),
+        PackageKind::Epub => false,
+    }
+}
+
+/// `xml` without the root's entries naming a thumbnail in `attribute`.
+fn unlisted(xml: &str, kind: PackageKind, attribute: &str) -> Result<String, String> {
+    let mut tree = parse(xml)?;
+    let root = tree.root();
+    let doomed: Vec<_> = tree
+        .elements(root)
+        .filter(|node| {
+            tree.attr_names(*node).iter().any(|name| {
+                name.rsplit(':').next() == Some(attribute)
+                    && tree
+                        .attr(*node, name)
+                        .is_some_and(|v| is_thumbnail(kind, v.trim_start_matches('/')))
+            })
+        })
+        .collect();
+    for node in doomed {
+        tree.detach(node);
+    }
+    Ok(tree.serialize())
+}
+
 /// Overwrite `staged` with `source`'s package, its metadata parts patched.
 pub(super) fn patch_package(
     source: &Path,
@@ -417,12 +459,37 @@ pub(super) fn patch_package(
     let mut parts = BTreeMap::new();
     let xml = part(&mut archive, &name)?;
     parts.insert(name.clone(), patched_part(&xml, kind, patch)?);
-    if kind == PackageKind::Ooxml
-        && patch.strip.is_some()
-        && archive.index_for_name("docProps/app.xml").is_some()
-    {
-        let xml = part(&mut archive, "docProps/app.xml")?;
-        parts.insert("docProps/app.xml".into(), patched_app(&xml)?);
+    let mut removed = BTreeSet::new();
+    if patch.strip.is_some() {
+        removed = archive
+            .file_names()
+            .filter(|name| is_thumbnail(kind, name))
+            .map(str::to_owned)
+            .collect();
+        type Rewrite = fn(&str, PackageKind) -> Result<String, String>;
+        let rewrites: &[(&str, Rewrite)] = match kind {
+            PackageKind::Ooxml => &[
+                ("docProps/app.xml", |xml, _| patched_app(xml)),
+                ("docProps/custom.xml", |xml, _| emptied(xml)),
+                ("_rels/.rels", |xml, kind| unlisted(xml, kind, "Target")),
+                ("[Content_Types].xml", |xml, kind| {
+                    unlisted(xml, kind, "PartName")
+                }),
+            ],
+            PackageKind::OpenDocument => &[("META-INF/manifest.xml", |xml, kind| {
+                unlisted(xml, kind, "full-path")
+            })],
+            PackageKind::Epub => &[],
+        };
+        for (name, rewrite) in rewrites {
+            // The package lists change only when a thumbnail goes.
+            let listing = !name.starts_with("docProps/");
+            if (listing && removed.is_empty()) || archive.index_for_name(name).is_none() {
+                continue;
+            }
+            let xml = part(&mut archive, name)?;
+            parts.insert((*name).to_owned(), rewrite(&xml, kind)?);
+        }
     }
 
     let failed = |e: &dyn std::fmt::Display| format!("Unable to write the package: {e}");
@@ -431,6 +498,9 @@ pub(super) fn patch_package(
     writer.set_raw_comment(archive.comment().into());
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index).map_err(|e| failed(&e))?;
+        if removed.contains(entry.name()) {
+            continue;
+        }
         match parts.get(entry.name()) {
             Some(xml) => {
                 let mut options =
@@ -447,7 +517,7 @@ pub(super) fn patch_package(
         }
     }
     writer.finish().map_err(|e| failed(&e))?;
-    verify(&mut archive, staged, &parts)
+    verify(&mut archive, staged, &parts, &removed)
 }
 
 /// Every member in order: patched parts hold what was written, the rest the
@@ -456,18 +526,25 @@ fn verify(
     source: &mut ZipArchive<File>,
     staged: &Path,
     parts: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
 ) -> Result<(), String> {
     const BROKEN: &str = "The written package did not match the source; nothing was saved";
     let mut written = open(staged)?;
-    if written.len() != source.len() {
+    if written.len() + removed.len() != source.len() {
         return Err(BROKEN.into());
     }
+    let mut at = 0;
     for index in 0..source.len() {
         let name = source
             .by_index_raw(index)
             .map_err(|e| e.to_string())?
             .name()
             .to_owned();
+        if removed.contains(&name) {
+            continue;
+        }
+        let written_at = at;
+        at += 1;
         if let Some(xml) = parts.get(&name) {
             if part(&mut written, &name)? != *xml {
                 return Err(BROKEN.into());
@@ -475,7 +552,9 @@ fn verify(
             continue;
         }
         let mut before = source.by_index_raw(index).map_err(|e| e.to_string())?;
-        let mut after = written.by_index_raw(index).map_err(|e| e.to_string())?;
+        let mut after = written
+            .by_index_raw(written_at)
+            .map_err(|e| e.to_string())?;
         if before.name() != after.name()
             || before.crc32() != after.crc32()
             || !same_bytes(&mut before, &mut after)?

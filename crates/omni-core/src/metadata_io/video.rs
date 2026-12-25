@@ -99,18 +99,14 @@ pub(super) fn remux_args(
     custom_keys: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-i".into(), source.into()];
-    args.extend(
-        [
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-copy_unknown",
-            "-map_chapters",
-            "0",
-        ]
-        .map(OsString::from),
-    );
+    // A strip keeps only picture and sound: subtitle, data and attachment
+    // tracks, cover art and chapters can all carry who and where.
+    let streams: &[&str] = match patch.strip {
+        Some(_) => &["-map", "0:V?", "-map", "0:a?", "-map_chapters", "-1"],
+        None => &["-map", "0", "-map_chapters", "0"],
+    };
+    args.extend(streams.iter().map(OsString::from));
+    args.extend(["-c", "copy", "-copy_unknown"].map(OsString::from));
     let metadata: &[&str] = match patch.strip {
         // Everything goes, stream languages included in the copy back.
         Some(_) => &["-map_metadata", "-1", "-fflags", "+bitexact"],
@@ -143,6 +139,7 @@ pub(super) fn remux_args(
 struct Probe {
     /// `type/codec` of every stream, in order.
     streams: Vec<String>,
+    chapters: usize,
     /// Container tags, keys lowercased.
     tags: BTreeMap<String, String>,
 }
@@ -160,7 +157,13 @@ fn limits(max_output_bytes: u64) -> ToolLimits {
 
 fn probe(path: &Path, engines: &Engines) -> Result<Probe, String> {
     let output = command(engines, ToolId::Ffprobe)?
-        .args(["-print_format", "json", "-show_format", "-show_streams"])
+        .args([
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "-show_chapters",
+        ])
         .arg("-i")
         .arg(path)
         .run(&limits(8 * 1024 * 1024), engines.cancelled)
@@ -172,15 +175,26 @@ fn probe(path: &Path, engines: &Engines) -> Result<Probe, String> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|s| format!("{}/{}", text(&s["codec_type"]), text(&s["codec_name"])))
+        .map(|s| {
+            let kind = match s["disposition"]["attached_pic"].as_i64() {
+                Some(1) => "cover".to_owned(),
+                _ => text(&s["codec_type"]),
+            };
+            format!("{kind}/{}", text(&s["codec_name"]))
+        })
         .collect();
+    let chapters = root["chapters"].as_array().map_or(0, Vec::len);
     let tags = root["format"]["tags"]
         .as_object()
         .into_iter()
         .flatten()
         .map(|(key, value)| (key.to_ascii_lowercase(), text(value)))
         .collect();
-    Ok(Probe { streams, tags })
+    Ok(Probe {
+        streams,
+        chapters,
+        tags,
+    })
 }
 
 /// One hash per video and audio stream over its packets as stored.
@@ -259,8 +273,12 @@ pub(super) fn stage(
         streams.retain(|s| s.starts_with("video/") || s.starts_with("audio/"));
         streams
     };
+    let complete = match patch.strip {
+        Some(_) => after.streams.len() == media(&after).len() && after.chapters == 0,
+        None => after.streams.len() >= before.streams.len(),
+    };
     if media(&before) != media(&after)
-        || after.streams.len() < before.streams.len()
+        || !complete
         || packet_hashes(&source, engines, stage)? != packet_hashes(&staged, engines, stage)?
     {
         return Err("The copy does not hold the same streams · nothing was changed".into());

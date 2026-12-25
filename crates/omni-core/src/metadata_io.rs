@@ -26,13 +26,15 @@ mod video;
 #[cfg(test)]
 mod video_tests;
 
-pub use batch::{BatchField, Shared, merge, patch_for};
+pub use batch::{BatchField, Shared, merge, patch_for, strip_skipped};
 pub use edit::{
     EditField, EditTarget, Engine, Engines, FieldEdit, MetadataPatch, StripScope, read_editable,
     read_editable_with, stage_edited, stage_edited_with,
 };
 pub use package::PackageKind;
-pub use raster::{ImageKind, ImageMetadataWriter, ImageWrite, native_image_writer};
+pub use raster::{
+    ImageKind, ImageMetadataWriter, ImageWrite, native_image_writer, strip_drops_images,
+};
 pub use video::VideoKind;
 
 pub const SCHEMA: &str = "omni-pane.metadata/1";

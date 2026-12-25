@@ -347,6 +347,23 @@ fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Whether Strip All would delete pictures appended after the first one in a
+/// JPEG, such as an HDR gain map or a depth map. Blocking.
+pub fn strip_drops_images(path: &Path) -> bool {
+    let jpeg = matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(|e| ImageKind::of(&e.to_ascii_lowercase())),
+        Some(ImageKind::Jpeg)
+    );
+    jpeg && std::fs::metadata(path).is_ok_and(|m| m.len() <= IMAGE_BYTES)
+        && std::fs::read(path).is_ok_and(|bytes| {
+            jpeg_image(&bytes, 0).is_ok_and(|(_, end)| {
+                memchr::memmem::find(&bytes[end..], &[0xFF, 0xD8, 0xFF]).is_some()
+            })
+        })
+}
+
 /// Overwrite `staged`, a copy of `source`, with the patched image.
 pub(super) fn patch_image(
     source: &Path,

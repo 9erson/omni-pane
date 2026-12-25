@@ -241,6 +241,27 @@ fn a_selection_shows_mixed_values_and_writes_only_what_changed(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_batch_strip_names_the_files_it_will_leave_alone(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    std::fs::write(
+        h.root.join("song.mp3"),
+        [0xFFu8, 0xFB, 0x90, 0x64].repeat(8),
+    )
+    .unwrap();
+    h.edit_selection(cx, &["a.pptx", "song.mp3", "b.txt"]);
+    h.workspace.update(cx, |ws, _| {
+        let sheet = ws.metadata_sheet().unwrap();
+        assert!(sheet.strip_warnings().is_empty());
+        sheet.strip = Some(StripScope::AllPersonal);
+        let warnings = sheet.strip_warnings().join("\n");
+        assert!(
+            warnings.contains("song.mp3") && warnings.contains("b.txt"),
+            "{warnings}"
+        );
+    });
+}
+
+#[gpui::test]
 fn a_mixed_value_can_be_cleared_everywhere(cx: &mut TestAppContext) {
     let h = harness(cx);
     second(&h);

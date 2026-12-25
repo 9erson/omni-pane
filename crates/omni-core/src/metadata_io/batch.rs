@@ -83,3 +83,10 @@ pub fn patch_for(target: EditTarget, patch: &MetadataPatch) -> MetadataPatch {
     own.strip = own.strip.filter(|scope| target.strips().contains(scope));
     own
 }
+
+/// Whether `patch` asks for a strip that a `target` file cannot do.
+pub fn strip_skipped(target: EditTarget, patch: &MetadataPatch) -> bool {
+    patch
+        .strip
+        .is_some_and(|scope| !target.strips().contains(&scope))
+}

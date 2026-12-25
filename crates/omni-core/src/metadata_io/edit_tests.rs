@@ -216,6 +216,73 @@ fn stripping_packages_keeps_only_what_the_format_requires() {
 }
 
 #[test]
+fn stripping_empties_custom_properties_and_drops_thumbnails() {
+    let dir = tempfile::tempdir().unwrap();
+    let docx = dir.path().join("a.docx");
+    package(
+        &docx,
+        &[
+            (
+                "[Content_Types].xml",
+                r#"<Types><Override PartName="/docProps/thumbnail.jpeg" ContentType="image/jpeg"/><Override PartName="/docProps/core.xml" ContentType="x"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<Relationships><Relationship Id="t" Target="docProps/thumbnail.jpeg"/><Relationship Id="c" Target="docProps/core.xml"/></Relationships>"#,
+            ),
+            ("docProps/core.xml", CORE),
+            (
+                "docProps/custom.xml",
+                r#"<Properties><property name="Client"><v>SecretClient</v></property></Properties>"#,
+            ),
+            ("docProps/thumbnail.jpeg", "first page"),
+            ("word/document.xml", "<d/>"),
+        ],
+    );
+    let (_stage, out) = staged(&docx, &strip(StripScope::AllPersonal)).unwrap();
+    let names: Vec<_> = members(&out).into_iter().map(|m| m.0).collect();
+    assert!(!names.iter().any(|n| n.contains("thumbnail")), "{names:?}");
+    assert!(!text(&out, "docProps/custom.xml").contains("SecretClient"));
+    for part in ["_rels/.rels", "[Content_Types].xml"] {
+        let xml = text(&out, part);
+        assert!(
+            !xml.contains("thumbnail") && xml.contains("core.xml"),
+            "{xml}"
+        );
+    }
+
+    let odt = dir.path().join("a.odt");
+    package(
+        &odt,
+        &[
+            ("mimetype", "application/vnd.oasis.opendocument.text"),
+            ("meta.xml", META),
+            ("Thumbnails/thumbnail.png", "first page"),
+            (
+                "META-INF/manifest.xml",
+                r#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="Thumbnails/thumbnail.png"/><manifest:file-entry manifest:full-path="meta.xml"/></manifest:manifest>"#,
+            ),
+        ],
+    );
+    let (_stage, out) = staged(&odt, &strip(StripScope::AllPersonal)).unwrap();
+    assert!(!members(&out).iter().any(|m| m.0.starts_with("Thumbnails/")));
+    let manifest = text(&out, "META-INF/manifest.xml");
+    assert!(!manifest.contains("Thumbnails") && manifest.contains("meta.xml"));
+}
+
+#[test]
+fn a_jpeg_with_appended_pictures_is_reported_before_a_strip() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = [0xFF, 0xD8, 0xFF, 0xD9];
+    let plain = dir.path().join("plain.jpg");
+    std::fs::write(&plain, one).unwrap();
+    assert!(!strip_drops_images(&plain));
+    let gain = dir.path().join("hdr.jpg");
+    std::fs::write(&gain, [&one[..], &[0xFF, 0xD8, 0xFF, 0xD9]].concat()).unwrap();
+    assert!(strip_drops_images(&gain));
+}
+
+#[test]
 fn epub_authors_reuse_elements_and_drop_orphaned_refinements() {
     let dir = tempfile::tempdir().unwrap();
     let book = epub(dir.path());

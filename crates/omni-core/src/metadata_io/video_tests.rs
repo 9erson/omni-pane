@@ -46,6 +46,14 @@ fn a_selection_shows_what_its_files_share() {
 
 #[test]
 fn each_file_is_given_only_what_its_format_holds() {
+    let strip_all = MetadataPatch {
+        strip: Some(StripScope::AllPersonal),
+        ..Default::default()
+    };
+    for (name, skipped) in [("a.mp3", true), ("a.cr2", true), ("a.jpg", false)] {
+        let target = EditTarget::of(Path::new(name)).unwrap();
+        assert_eq!(strip_skipped(target, &strip_all), skipped, "{name}");
+    }
     let docx = EditTarget::of(Path::new("b.docx")).unwrap();
     let mut change = patch(&[(EditField::Copyright, "me"), (EditField::Author, "Ann")]);
     change.strip = Some(StripScope::GpsOnly);
@@ -189,6 +197,110 @@ fn every_container_is_retagged_without_touching_its_streams() {
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(read(&bare), BTreeMap::new(), "{name}");
         assert_eq!(hashes(&source), hashes(&bare), "{name}");
+    }
+}
+
+#[test]
+fn a_strip_drops_subtitle_tracks_and_chapters() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let subtitles = dir.path().join("s.srt");
+    std::fs::write(
+        &subtitles,
+        "1\n00:00:00,000 --> 00:00:01,000\nGPS 10.0,-61.0\n",
+    )
+    .unwrap();
+    let chapters = dir.path().join("c.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Home\n",
+    )
+    .unwrap();
+    let source = dir.path().join("drone.mkv");
+    let status = Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=64x64:d=1:r=10",
+        ])
+        .arg("-i")
+        .arg(&subtitles)
+        .arg("-i")
+        .arg(&chapters)
+        .args([
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map_chapters",
+            "2",
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "srt",
+        ])
+        .args(["-attach"])
+        .arg(&subtitles)
+        .args(["-metadata:s:t", "mimetype=text/plain"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let strip = MetadataPatch {
+        strip: Some(StripScope::AllPersonal),
+        ..Default::default()
+    };
+    let (_stage, out) = staged(&source, &strip).unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    for gone in ["GPS 10.0", "Home"] {
+        assert!(
+            memchr::memmem::find(&bytes, gone.as_bytes()).is_none(),
+            "{gone}"
+        );
+    }
+}
+
+#[test]
+fn a_location_exiftool_still_reports_refuses_the_strip() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("exiftool");
+    let log = dir.path().join("log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a; do case $a in -json) echo '[{{\"UserData:LocationInformation\":\"home\"}}]'; exit 0;; esac; done\n\
+             printf '%s\\n' \"$@\" >> '{}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tools = ToolRegistry::new(FakeExifTool(script));
+    let engines = Engines {
+        images: native_image_writer(),
+        tools: &tools,
+        cancelled: &|| false,
+    };
+    let source = dir.path().join("a.3gp");
+    std::fs::write(&source, "video").unwrap();
+    let change = MetadataPatch {
+        strip: Some(StripScope::GpsOnly),
+        ..Default::default()
+    };
+    let stage = JobStage::beside(&source).unwrap();
+    let error = stage_edited_with(&source, &change, &engines, &stage).unwrap_err();
+    assert!(error.contains("Location"), "{error}");
+    let args = std::fs::read_to_string(log).unwrap();
+    for tag in [
+        "-UserData:GPSCoordinates=",
+        "-Keys:GPSCoordinates=",
+        "-UserData:LocationInformation=",
+    ] {
+        assert!(args.lines().any(|a| a == tag), "{tag}");
     }
 }
 
