@@ -527,7 +527,7 @@ fn optimize_schema(target: FormatId) -> OptionSchema {
     schema
 }
 
-fn watermark_schema() -> OptionSchema {
+pub(crate) fn watermark_schema() -> OptionSchema {
     const TYPES: &[(&str, &str)] = &[("text", "Text"), ("image", "Logo image")];
     const POSITIONS: &[(&str, &str)] = &[
         ("bottom-right", "Bottom right"),

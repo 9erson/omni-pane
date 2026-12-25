@@ -186,7 +186,7 @@ fn composite(canvas: &mut RgbaImage, mark: &RgbaImage, left: i64, top: i64) {
 }
 
 /// `content` as a tight stamp over a one-step shadow, fitted to the width.
-fn text_mark(
+pub(crate) fn text_mark(
     content: &str,
     font_size: Option<u32>,
     color: [u8; 3],

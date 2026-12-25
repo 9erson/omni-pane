@@ -2330,6 +2330,21 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Video),
     ),
     spec(
+        "Export Video as GIF / WebP…",
+        video(VideoCommand::ExportGif),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Add Subtitles to Video…",
+        video(VideoCommand::AddSubtitles),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
+        "Watermark Video…",
+        video(VideoCommand::Watermark),
+        CommandScope::Viewer(ViewerKind::Video),
+    ),
+    spec(
         "Seek Audio Backward",
         audio(AudioCommand::SeekBackward),
         CommandScope::Viewer(ViewerKind::Audio),
@@ -2867,6 +2882,9 @@ pub(crate) const UNBOUND_CHEATSHEET_COMMANDS: &[Command] = &[
     video(VideoCommand::ExtractAudio),
     video(VideoCommand::CaptureFrame),
     video(VideoCommand::ConvertToMp4),
+    video(VideoCommand::ExportGif),
+    video(VideoCommand::AddSubtitles),
+    video(VideoCommand::Watermark),
     epub(EpubCommand::ToggleFocusedReading),
     // #396: per-book reader preferences ride the cheatsheet unbound too.
     epub(EpubCommand::IncreaseFontSize),
@@ -5531,7 +5549,10 @@ mod palette_parity_tests {
                 | VideoCommand::Trim
                 | VideoCommand::ExtractAudio
                 | VideoCommand::CaptureFrame
-                | VideoCommand::ConvertToMp4 => assert!(bindings.is_empty()),
+                | VideoCommand::ConvertToMp4
+                | VideoCommand::ExportGif
+                | VideoCommand::AddSubtitles
+                | VideoCommand::Watermark => assert!(bindings.is_empty()),
             }
         }
     }

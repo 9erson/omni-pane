@@ -4,9 +4,11 @@
 //! and an honest refusal elsewhere. Sources are only ever read; callers pass a
 //! staged output path.
 
+pub mod animate;
 #[cfg(target_os = "macos")]
 mod avfoundation;
 pub mod ffmpeg;
+pub mod overlay;
 pub mod probe;
 
 use std::path::Path;

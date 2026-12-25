@@ -36,6 +36,7 @@ const LIMITS: ToolLimits = ToolLimits {
     max_output_bytes: 64 * 1024 * 1024 * 1024,
 };
 const MAX_EDGE: i64 = 8192;
+const EVEN: &str = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
 
 type Choices = &'static [(&'static str, &'static str)];
 
@@ -451,7 +452,7 @@ fn filters(values: &OptionValues) -> Result<Option<String>, String> {
     Ok((!chain.is_empty()).then(|| chain.join(",")))
 }
 
-fn seconds(ms: u64) -> String {
+pub(super) fn seconds(ms: u64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
@@ -461,6 +462,27 @@ fn seconds(ms: u64) -> String {
 pub struct Plan {
     pub args: Vec<OsString>,
     pub duration_ms: Option<u64>,
+}
+
+/// A second input muxed or composited over the source (#648).
+#[derive(Clone, Debug, Default)]
+pub struct Extra {
+    /// Input options and `-i` for the second file.
+    pub input: Vec<OsString>,
+    /// `overlay` position; the second input is drawn over the frames.
+    pub overlay: Option<&'static str>,
+    /// Codec of the soft subtitle track taken from the second input.
+    pub subtitle: Option<&'static str>,
+}
+
+/// The soft subtitle codec `target` can hold.
+pub fn soft_subtitle_codec(target: FormatId) -> Option<&'static str> {
+    match target {
+        FormatId::Mp4 | FormatId::M4v | FormatId::Mov => Some("mov_text"),
+        FormatId::Mkv => Some("copy"),
+        FormatId::Webm => Some("webvtt"),
+        _ => None,
+    }
 }
 
 /// Build the argument list. `progress` receives FFmpeg's `-progress` lines.
@@ -473,6 +495,31 @@ pub fn plan(
     info: &MediaInfo,
     video_encoders: &Encoders,
     audio_encoders: &Encoders,
+) -> Result<Plan, String> {
+    plan_with(
+        source,
+        output,
+        progress,
+        target,
+        values,
+        info,
+        video_encoders,
+        audio_encoders,
+        &Extra::default(),
+    )
+}
+
+/// [`plan`] with a subtitle or overlay input.
+pub fn plan_with(
+    source: &Path,
+    output: &Path,
+    progress: &Path,
+    target: FormatId,
+    values: &OptionValues,
+    info: &MediaInfo,
+    video_encoders: &Encoders,
+    audio_encoders: &Encoders,
+    extra: &Extra,
 ) -> Result<Plan, String> {
     if [source, output, progress].iter().any(|p| !p.is_absolute()) {
         return Err("FFmpeg paths must be absolute".into());
@@ -499,6 +546,7 @@ pub fn plan(
     }
     text(&mut args, &["-protocol_whitelist", "file", "-i"]);
     args.push(source.into());
+    args.extend(extra.input.iter().cloned());
 
     let bitrate = format!("{}k", options.choice("audio_bitrate", "192"));
     if target == FormatId::M4a {
@@ -525,15 +573,22 @@ pub fn plan(
             ));
         }
         if codec == "auto" {
-            codec = if filters.is_none() && auto_copies_video(target, &c, &video.codec) {
+            codec = if filters.is_none()
+                && extra.overlay.is_none()
+                && auto_copies_video(target, &c, &video.codec)
+            {
                 "copy"
             } else {
                 c.default_video
             };
         }
-        text(&mut args, &["-map", &format!("0:{}", video.index)]);
+        let picture = match extra.overlay {
+            Some(_) => "[v]".to_owned(),
+            None => format!("0:{}", video.index),
+        };
+        text(&mut args, &["-map", &picture]);
         if codec == "copy" {
-            if filters.is_some() {
+            if filters.is_some() || extra.overlay.is_some() {
                 return Err("Stream copy cannot resize or change the frame rate".into());
             }
             if !c.video.contains(&video.codec.as_str()) {
@@ -573,13 +628,19 @@ pub fn plan(
             }
             // 4:2:0 encoders need even frame sizes.
             if options.int("width", 0) == 0 && options.int("height", 0) == 0 {
-                let even = "crop=trunc(iw/2)*2:trunc(ih/2)*2";
                 filters = Some(match filters {
-                    Some(chain) => format!("{even},{chain}"),
-                    None => even.into(),
+                    Some(chain) => format!("{EVEN},{chain}"),
+                    None => EVEN.into(),
                 });
             }
-            if let Some(filters) = filters {
+            if let Some(position) = extra.overlay {
+                let graph = format!(
+                    "[0:{}]{}[base];[base][1:v]overlay={position}[v]",
+                    video.index,
+                    filters.as_deref().unwrap_or("null")
+                );
+                text(&mut args, &["-filter_complex", &graph]);
+            } else if let Some(filters) = filters {
                 text(&mut args, &["-vf", &filters]);
             }
         }
@@ -639,7 +700,22 @@ pub fn plan(
                 }
             }
         }
-        text(&mut args, &["-sn", "-dn"]);
+        if let Some(codec) = extra.subtitle {
+            // Matroska keeps every track; the others only take text ones.
+            if target == FormatId::Mkv {
+                text(&mut args, &["-map", "0:s?"]);
+            } else {
+                let text_codecs = ["subrip", "mov_text", "webvtt", "ass", "ssa", "text"];
+                for track in info.of_kind(StreamKind::Subtitle) {
+                    if text_codecs.contains(&track.codec.as_str()) {
+                        text(&mut args, &["-map", &format!("0:{}", track.index)]);
+                    }
+                }
+            }
+            text(&mut args, &["-map", "1:0", "-c:s", codec, "-dn"]);
+        } else {
+            text(&mut args, &["-sn", "-dn"]);
+        }
         if apple(target) {
             text(&mut args, &["-movflags", "+faststart"]);
         }
@@ -687,7 +763,63 @@ fn tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// One job's FFmpeg runs, sharing cancellation and progress.
+pub(super) struct Run<'a> {
+    pub registry: &'a ToolRegistry,
+    pub log: std::path::PathBuf,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub progress: &'a dyn Fn(f32),
+}
+
+impl Run<'_> {
+    /// Run `args` writing `output`, reporting progress across `span`.
+    pub(super) fn ffmpeg(
+        &self,
+        args: &[OsString],
+        output: &Path,
+        duration_ms: Option<u64>,
+        (from, to): (f32, f32),
+    ) -> Result<(), String> {
+        let logged = args.iter().any(|a| a == "-progress");
+        let mut all: Vec<OsString> = Vec::new();
+        if !logged {
+            all.extend(["-progress".into(), self.log.clone().into()]);
+        }
+        all.extend_from_slice(args);
+        let read_at = Cell::new(Instant::now());
+        // The runner polls this while FFmpeg works, so it doubles as the reader.
+        let watch = || {
+            if read_at.get().elapsed() >= Duration::from_millis(200) {
+                read_at.set(Instant::now());
+                if let Some(fraction) =
+                    tail(&self.log).and_then(|text| parse_progress(&text, duration_ms))
+                {
+                    (self.progress)(from + fraction * (to - from));
+                }
+            }
+            (self.cancelled)()
+        };
+        let result = self
+            .registry
+            .command(ToolId::Ffmpeg)
+            .map_err(|e| e.to_string())?
+            .args(&all)
+            .output(output)
+            .run(&LIMITS, &watch);
+        let _ = std::fs::remove_file(&self.log);
+        if let Err(error) = result {
+            if output.is_file() {
+                let _ = std::fs::remove_file(output);
+            }
+            return Err(error.to_string());
+        }
+        (self.progress)(to);
+        Ok(())
+    }
+}
+
 /// Probe `source`, then run FFmpeg into the not-yet-existing `staged` path.
+/// Helper files are written beside `staged`, which must be in a private stage.
 /// Blocking: call off the main thread.
 pub fn execute(
     registry: &ToolRegistry,
@@ -703,50 +835,172 @@ pub fn execute(
         .ok_or("Requires FFmpeg (not installed)")?;
     let source = std::path::absolute(source).map_err(|e| e.to_string())?;
     let staged = std::path::absolute(staged).map_err(|e| e.to_string())?;
+    // Fail on a bad subtitle file before any process starts.
+    let subtitles = values
+        .get("subtitle_file")
+        .and_then(OptionValue::as_text)
+        .map(|path| super::overlay::load_subtitles(Path::new(path.trim())))
+        .transpose()?;
     let info = super::probe::probe(registry, &source, cancelled)?;
-    let log = staged.with_extension("progress");
-    let plan = plan(
+    let run = Run {
+        registry,
+        log: staged.with_extension("progress"),
+        cancelled,
+        progress,
+    };
+    if matches!(target, FormatId::Gif | FormatId::WebP) {
+        super::animate::execute(&run, &source, &staged, target, values, &info)?;
+        progress(1.0);
+        return Ok(());
+    }
+    let mut values = values.clone();
+    let extra = extra_input(
+        &run,
         &source,
         &staged,
-        &log,
         target,
-        values,
+        &mut values,
+        &info,
+        subtitles,
+    )?;
+    let plan = plan_with(
+        &source,
+        &staged,
+        &run.log,
+        target,
+        &values,
         &info,
         &tool.video_encoders,
         &tool.audio_encoders,
+        &extra,
     )?;
-    let read_at = Cell::new(Instant::now());
-    // The runner polls this while FFmpeg works, so it doubles as the reader.
-    let watch = || {
-        if read_at.get().elapsed() >= Duration::from_millis(200) {
-            read_at.set(Instant::now());
-            if let Some(fraction) =
-                tail(&log).and_then(|text| parse_progress(&text, plan.duration_ms))
-            {
-                progress(fraction);
-            }
-        }
-        cancelled()
-    };
-    let result = registry
-        .command(ToolId::Ffmpeg)
-        .map_err(|e| e.to_string())?
-        .args(&plan.args)
-        .output(&staged)
-        .run(&LIMITS, &watch);
-    let _ = std::fs::remove_file(&log);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&staged);
-        return Err(error.to_string());
-    }
+    run.ffmpeg(&plan.args, &staged, plan.duration_ms, (0.0, 1.0))?;
     progress(1.0);
     Ok(())
+}
+
+/// Stage the watermark or subtitle input the form asks for.
+fn extra_input(
+    run: &Run,
+    source: &Path,
+    staged: &Path,
+    target: FormatId,
+    values: &mut OptionValues,
+    info: &MediaInfo,
+    subtitles: Option<crate::subtitles::SubtitleDocument>,
+) -> Result<Extra, String> {
+    let mark = crate::watermark::spec_from_values(values);
+    if mark.is_none() && subtitles.is_none() {
+        return Ok(Extra::default());
+    }
+    let range = match values.get("trim") {
+        Some(OptionValue::TimeRange { start_ms, end_ms }) => {
+            validate_trim(*start_ms, *end_ms, info.duration_ms)?
+        }
+        _ => None,
+    };
+    let (start, end) = match range {
+        Some((start, end)) => (start, Some(end)),
+        None => (0, info.duration_ms),
+    };
+    let folder = staged.parent().ok_or("Invalid staging path")?;
+    let input = |format: &[&str], path: &Path| {
+        let mut args: Vec<OsString> = ["-protocol_whitelist", "file"]
+            .iter()
+            .chain(format)
+            .chain(&["-i"])
+            .map(OsString::from)
+            .collect();
+        args.push(path.into());
+        args
+    };
+    let soft = subtitles.is_some()
+        && values.get("subtitle_mode").and_then(OptionValue::as_choice) != Some("burn");
+    if let (true, Some(doc)) = (soft, &subtitles) {
+        let codec = soft_subtitle_codec(target).ok_or_else(|| {
+            format!(
+                "{} cannot hold a subtitle track; choose burn-in",
+                target.label()
+            )
+        })?;
+        let cues = super::overlay::cues(doc, start, end);
+        if cues.is_empty() {
+            return Err("No subtitle cue falls inside the video".into());
+        }
+        let srt = folder.join("track.srt");
+        std::fs::write(&srt, super::overlay::to_srt(&cues)).map_err(|e| e.to_string())?;
+        // A copied trim starts on a keyframe, which would shift the cues.
+        if range.is_some()
+            && let Some(c) = container(target)
+        {
+            values.insert(
+                "codec".into(),
+                OptionValue::Choice(c.default_video.to_owned()),
+            );
+        }
+        return Ok(Extra {
+            input: input(&[], &srt),
+            overlay: None,
+            subtitle: Some(codec),
+        });
+    }
+    // The decoded frame size, after rotation and the even-size crop.
+    let video = info.video().ok_or("This file has no video stream")?;
+    let still = folder.join("frame.png");
+    let mut args: Vec<OsString> = ["-n", "-nostats", "-ss", &seconds(start), "-i"]
+        .map(OsString::from)
+        .into();
+    args.push(source.into());
+    args.extend(
+        [
+            "-map",
+            &format!("0:{}", video.index),
+            "-vf",
+            EVEN,
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+        ]
+        .map(OsString::from),
+    );
+    args.push(still.clone().into());
+    run.ffmpeg(&args, &still, None, (0.0, 0.0))?;
+    let frame = image::image_dimensions(&still).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&still);
+    if let Some(spec) = mark {
+        let png = folder.join("watermark.png");
+        super::overlay::watermark_png(&spec, frame, &png)?;
+        return Ok(Extra {
+            input: input(&[], &png),
+            overlay: Some("0:0"),
+            subtitle: None,
+        });
+    }
+    let doc = subtitles.ok_or("No subtitle file")?;
+    let cues = super::overlay::cues(&doc, start, end);
+    let list = super::overlay::burn_track(&cues, frame, folder, run.cancelled)?;
+    Ok(Extra {
+        // The list names only files written above; `option` needs -safe 0.
+        input: input(&["-f", "concat", "-safe", "0"], &list),
+        overlay: Some("0:H-h"),
+        subtitle: None,
+    })
 }
 
 /// Form-level checks the schema cannot express.
 pub(super) fn bounds_errors(schema: &OptionSchema, values: &OptionValues) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     let has = |key: &str| schema.fields.iter().any(|f| f.key == key);
+    if has("subtitle_file")
+        && let Some(path) = values.get("subtitle_file").and_then(OptionValue::as_text)
+        && let Err(message) = super::overlay::load_subtitles(Path::new(path.trim()))
+    {
+        errors.push(ValidationError {
+            key: "subtitle_file",
+            message,
+        });
+    }
     if !has("codec") || !has("fit") {
         return errors;
     }
@@ -980,6 +1234,105 @@ fn schema(operation: OperationKind, target: FormatId) -> OptionSchema {
     ])
 }
 
+fn crf_field(visible_when: VisibilityCondition) -> OptionField {
+    number(
+        "crf",
+        "Quality (CRF)",
+        "Lower is better; -1 uses the codec's default.",
+        (-1, 51, -1),
+        "",
+        visible_when,
+    )
+}
+
+fn animation_schema(target: FormatId) -> OptionSchema {
+    use super::animate::{DEFAULT_FPS, DEFAULT_WIDTH, MAX_EDGE, MAX_FPS};
+    use VisibilityCondition::Always;
+    let mut fields = vec![
+        TRIM_FIELD,
+        number(
+            "fps",
+            "Frame Rate",
+            "Frames sampled per second.",
+            (1, MAX_FPS, DEFAULT_FPS),
+            " fps",
+            Always,
+        ),
+        number(
+            "max_width",
+            "Max Width",
+            "Narrower videos keep their size.",
+            (16, MAX_EDGE, DEFAULT_WIDTH),
+            " px",
+            Always,
+        ),
+        number(
+            "loops",
+            "Loop Count",
+            "Total plays; 0 repeats forever.",
+            (0, 1000, 0),
+            "",
+            Always,
+        ),
+    ];
+    if target == FormatId::WebP {
+        fields.push(field(
+            "lossless",
+            "Lossless",
+            "",
+            OptionKind::Bool { default: false },
+            Always,
+        ));
+        fields.push(number(
+            "quality",
+            "Quality",
+            "Lossy quality.",
+            (1, 100, 80),
+            "",
+            Always,
+        ));
+    }
+    OptionSchema::new(fields)
+}
+
+fn watermark_schema() -> OptionSchema {
+    let mut schema = crate::convert::routes::watermark_schema();
+    schema.fields.push(TRIM_FIELD);
+    schema.fields.push(crf_field(VisibilityCondition::Always));
+    schema
+}
+
+fn subtitle_schema(target: FormatId) -> OptionSchema {
+    use VisibilityCondition::{Always, Equals};
+    let (choices, default): (Choices, _) = if soft_subtitle_codec(target).is_some() {
+        (
+            &[("soft", "Separate track"), ("burn", "Burned into frames")],
+            "soft",
+        )
+    } else {
+        (&[("burn", "Burned into frames")], "burn")
+    };
+    OptionSchema::new(vec![
+        field(
+            "subtitle_file",
+            "Subtitle File",
+            "Path of an .srt or .vtt file.",
+            OptionKind::Text {
+                placeholder: "/path/to/subtitles.srt",
+                default: "",
+                max_len: 4096,
+            },
+            Always,
+        ),
+        choice("subtitle_mode", "Mode", choices, default, Always),
+        TRIM_FIELD,
+        crf_field(Equals {
+            key: "subtitle_mode",
+            value: "burn",
+        }),
+    ])
+}
+
 pub(super) fn routes() -> Vec<ConversionRoute> {
     let route = |id, sources, operation, target, encoders, summary| ConversionRoute {
         id,
@@ -1025,6 +1378,41 @@ pub(super) fn routes() -> Vec<ConversionRoute> {
             &[],
             "Cut the chosen range with local FFmpeg",
         ));
+        routes.push(ConversionRoute {
+            schema: watermark_schema(),
+            ..route(
+                "video.ffmpeg.watermark",
+                only,
+                OperationKind::Watermark,
+                target,
+                needed,
+                "Text or logo burned into a new copy with local FFmpeg",
+            )
+        });
+        routes.push(ConversionRoute {
+            schema: subtitle_schema(target),
+            ..route(
+                "video.ffmpeg.subtitles",
+                only,
+                OperationKind::Subtitles,
+                target,
+                needed,
+                "Attach or burn in SRT/VTT subtitles with local FFmpeg",
+            )
+        });
+    }
+    for target in [FormatId::Gif, FormatId::WebP] {
+        routes.push(ConversionRoute {
+            schema: animation_schema(target),
+            ..route(
+                "video.ffmpeg.animation",
+                CONTAINERS,
+                OperationKind::Convert,
+                target,
+                &[],
+                "Animate a clip with local FFmpeg",
+            )
+        });
     }
     routes.push(route(
         "video.ffmpeg.audio",

@@ -187,7 +187,7 @@ fn image_chunks(still: &[u8]) -> Result<Vec<u8>, String> {
 
 /// The container is assembled here because the `webp` crate's animation
 /// encoder cannot set the last frame's duration.
-fn encode_animated_webp(
+pub(crate) fn encode_animated_webp(
     frames: &Frames,
     plays: u32,
     options: AnimationOptions,

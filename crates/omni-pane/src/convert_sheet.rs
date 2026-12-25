@@ -833,7 +833,14 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose Image".into()),
+            prompt: Some(
+                if key == "subtitle_file" {
+                    "Choose Subtitles"
+                } else {
+                    "Choose Image"
+                }
+                .into(),
+            ),
         });
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(Ok(Some(mut paths))) = chosen.await
@@ -2379,7 +2386,7 @@ fn render_option_field(
                                     .xsmall(),
                             ),
                         )
-                        .when(matches!(key, "wm_logo" | "cover"), |el| {
+                        .when(matches!(key, "wm_logo" | "cover" | "subtitle_file"), |el| {
                             el.child(
                                 Button::new("convert-choose-logo")
                                     .label("Choose…")

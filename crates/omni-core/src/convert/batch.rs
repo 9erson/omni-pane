@@ -58,6 +58,12 @@ pub fn batch_applicable(paths: &[PathBuf], operation: OperationKind) -> bool {
     paths.iter().any(|path| {
         !path.is_dir()
             && SourceInfo::from_path_hint(path).is_some_and(|info| {
+                // `Watermark Image…` is for images; video has its own command.
+                if operation == OperationKind::Watermark
+                    && info.format.category() == FormatCategory::Video
+                {
+                    return false;
+                }
                 routes.iter().any(|route| {
                     route.operation == operation
                         && route.provider.is_batchable()

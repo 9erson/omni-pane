@@ -400,7 +400,10 @@ impl VideoView {
             | VideoCommand::Trim
             | VideoCommand::ExtractAudio
             | VideoCommand::CaptureFrame
-            | VideoCommand::ConvertToMp4 => {}
+            | VideoCommand::ConvertToMp4
+            | VideoCommand::ExportGif
+            | VideoCommand::AddSubtitles
+            | VideoCommand::Watermark => {}
         }
         cx.notify();
     }

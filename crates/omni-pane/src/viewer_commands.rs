@@ -987,6 +987,10 @@ pub(crate) enum VideoCommand {
     CaptureFrame,
     /// `ConvertSheet` pre-selected to MP4, remuxing when possible (#638).
     ConvertToMp4,
+    /// Animated GIF or WebP, subtitles and watermark sheets (#648).
+    ExportGif,
+    AddSubtitles,
+    Watermark,
 }
 
 impl VideoCommand {
@@ -1008,6 +1012,9 @@ impl VideoCommand {
                 | Self::Trim
                 | Self::ExtractAudio
                 | Self::CaptureFrame
+                | Self::ExportGif
+                | Self::AddSubtitles
+                | Self::Watermark
                 | Self::ConvertToMp4
         )
     }

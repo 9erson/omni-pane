@@ -36,7 +36,7 @@ fn video_palette_shortcuts_and_space_follow_focus(cx: &mut TestAppContext) {
                 .iter()
                 .filter(|row| matches!(row.command, Command::Viewer(ViewerCommand::Video(_))))
                 .collect();
-            assert_eq!(rows.len(), 11);
+            assert_eq!(rows.len(), 14);
             for row in rows {
                 assert_eq!(row.scope, CommandScope::Viewer(ViewerKind::Video));
                 assert_eq!(
@@ -191,6 +191,9 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
         VideoCommand::ExtractAudio,
         VideoCommand::CaptureFrame,
         VideoCommand::ConvertToMp4,
+        VideoCommand::ExportGif,
+        VideoCommand::AddSubtitles,
+        VideoCommand::Watermark,
     ]
     .map(|verb| Command::Viewer(ViewerCommand::Video(verb)));
     let menu = super::menu_rows();
@@ -263,6 +266,69 @@ fn video_edit_verbs_prefill_the_sheet_and_run_as_jobs(cx: &mut TestAppContext) {
             workspace.update(cx, |ws, cx| ws.convert_sheet_cancel(w, cx))
         })
         .unwrap();
+
+    // #648: each verb opens its own sheet, on this file.
+    for (verb, operation, target) in [
+        (
+            VideoCommand::ExportGif,
+            OperationKind::Convert,
+            FormatId::Gif,
+        ),
+        (
+            VideoCommand::AddSubtitles,
+            OperationKind::Subtitles,
+            FormatId::Mp4,
+        ),
+        (
+            VideoCommand::Watermark,
+            OperationKind::Watermark,
+            FormatId::Mp4,
+        ),
+    ] {
+        run(cx, verb);
+        let (opened, selected, ..) = overlay(cx).unwrap();
+        assert_eq!((opened, selected), (operation, Some(target)), "{verb:?}");
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| ws.convert_sheet_cancel(w, cx))
+            })
+            .unwrap();
+    }
+
+    // The animation runs as a job when this machine has FFmpeg.
+    let engines = omni_core::tools::registry();
+    cx.update(|cx| cx.set_global(crate::engines::LocalEngines::new(engines)));
+    run(cx, VideoCommand::ExportGif);
+    if engines.tool(omni_core::tools::ToolId::Ffmpeg).is_some() {
+        for _ in 0..200 {
+            if overlay(cx).is_some_and(|sheet| sheet.3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| ws.convert_sheet_run(w, cx))
+            })
+            .unwrap();
+        let gif = dir.path().join("clip.gif");
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if gif.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(std::fs::read(&gif).unwrap().starts_with(b"GIF89a"));
+    } else {
+        eprintln!("skipped: no FFmpeg");
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| ws.convert_sheet_cancel(w, cx))
+            })
+            .unwrap();
+    }
 
     run(cx, VideoCommand::SetTrimStart);
     let view = cx.update(|cx| {

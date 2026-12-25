@@ -56,6 +56,16 @@ impl Workspace {
             VideoCommand::CaptureFrame => {
                 self.open_convert_sheet(OperationKind::Thumbnail, window, cx);
             }
+            VideoCommand::ExportGif => {
+                self.open_convert_sheet(OperationKind::Convert, window, cx);
+                self.convert_select_target(FormatId::Gif, window, cx);
+            }
+            VideoCommand::AddSubtitles => {
+                self.open_convert_sheet(OperationKind::Subtitles, window, cx);
+            }
+            VideoCommand::Watermark => {
+                self.open_convert_sheet(OperationKind::Watermark, window, cx);
+            }
             VideoCommand::PlayPause
             | VideoCommand::SeekBackward
             | VideoCommand::SeekForward

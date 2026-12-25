@@ -7,7 +7,7 @@ pub(crate) mod batch;
 pub mod exec;
 #[cfg(test)]
 mod raster_tests;
-mod routes;
+pub(crate) mod routes;
 pub mod schema;
 
 pub use batch::{
@@ -715,6 +715,7 @@ pub enum OperationKind {
     MetadataRead,
     MetadataWrite,
     Trim,
+    Subtitles,
 }
 
 impl OperationKind {
@@ -733,6 +734,7 @@ impl OperationKind {
             Self::MetadataRead => "Read Metadata",
             Self::MetadataWrite => "Write Metadata",
             Self::Trim => "Trim",
+            Self::Subtitles => "Subtitles",
         }
     }
 }
@@ -1201,9 +1203,11 @@ pub fn supports_optimize(source: &SourceInfo) -> bool {
 
 /// Whether `Watermark Image…` can write `source`'s format.
 pub fn supports_watermark(source: &SourceInfo) -> bool {
-    registry_routes()
-        .iter()
-        .any(|route| route.operation == OperationKind::Watermark && route.supports_source(source))
+    // Video has its own command (#648).
+    source.format.category() != FormatCategory::Video
+        && registry_routes().iter().any(|route| {
+            route.operation == OperationKind::Watermark && route.supports_source(source)
+        })
 }
 
 /// Return all target formats compatible with `source` for `operation`, deduplicated
