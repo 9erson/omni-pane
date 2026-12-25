@@ -299,3 +299,55 @@ fn raster_and_embedded_images_round_trip_through_pdfium() {
     );
     assert_eq!(fs::read(&source).unwrap(), bytes);
 }
+
+#[test]
+fn text_exports_keep_only_what_the_page_shows_and_invisible_ocr_text() {
+    if !engine() {
+        return;
+    }
+    let text = |x: i32, y: i32, mode: u8, text: &str| {
+        format!("BT /F1 12 Tf {mode} Tr {x} {y} Td ({text}) Tj ET\n")
+    };
+    let content = [
+        text(72, 700, 0, "Visible words"),
+        text(72, 660, 3, "Searchable scan layer"),
+        text(72, 100, 0, "Cropped secret"),
+        text(900, 700, 0, "Offpage secret"),
+        format!("/OC /MC0 BDC {}EMC\n", text(72, 620, 0, "Layer secret")),
+        "/Fm0 Do\n".into(),
+    ]
+    .concat();
+    let form = Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form",
+        "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()] },
+        format!("/OC /MC0 BDC {}EMC", text(72, 580, 0, "Form secret")).into_bytes(),
+    );
+    let mut doc = Document::load_mem(&fixture(&[&content], vec![("Fm0", form)])).unwrap();
+    let layer = doc.add_object(dictionary! {
+        "Type" => "OCG", "Name" => Object::string_literal("off"),
+    });
+    let page = *doc.get_pages().get(&1).unwrap();
+    let dict = doc.get_dictionary_mut(page).unwrap();
+    dict.set(
+        "CropBox",
+        vec![0.into(), 300.into(), 612.into(), 792.into()],
+    );
+    let resources = dict.get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+    resources.set("Properties", dictionary! { "MC0" => layer });
+    doc.catalog_mut().unwrap().set(
+        "OCProperties",
+        dictionary! {
+            "OCGs" => vec![layer.into()],
+            "D" => dictionary! { "OFF" => vec![Object::from(layer)] },
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("layers.pdf");
+    doc.save(&source).unwrap();
+    let (files, error) = export(&source, PdfExportKind::Markdown, OptionValues::new());
+    assert_eq!(files.len(), 1, "{error:?}");
+    let out = fs::read_to_string(&files[0]).unwrap();
+    assert!(out.contains("Visible words"), "{out}");
+    assert!(out.contains("Searchable scan layer"), "{out}");
+    assert!(!out.contains("secret"), "{out}");
+}

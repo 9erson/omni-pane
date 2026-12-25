@@ -98,3 +98,40 @@ fn colorsync_accepts_the_generated_profile() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success() && !text.contains("Error"), "{text}");
 }
+
+#[test]
+fn hidden_annotations_are_removed_not_revealed() {
+    if system_font("Helvetica").is_none() {
+        eprintln!("skipped: no system Arial");
+        return;
+    }
+    let mut doc = Document::load_mem(&fixture("Helvetica", TEXT)).unwrap();
+    let page = *doc.get_pages().get(&1).unwrap();
+    let appearance = doc.add_object(Stream::new(
+        dictionary! { "Type" => "XObject", "Subtype" => "Form",
+        "BBox" => vec![0.into(), 0.into(), 9.into(), 9.into()] },
+        Vec::new(),
+    ));
+    let annots: Vec<Object> = [2i64, 32 | 4, 4]
+        .into_iter()
+        .map(|flags| {
+            doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Stamp", "F" => flags,
+                "Rect" => vec![0.into(), 0.into(), 9.into(), 9.into()],
+                "AP" => dictionary! { "N" => appearance },
+            })
+            .into()
+        })
+        .collect();
+    doc.get_dictionary_mut(page).unwrap().set("Annots", annots);
+    let mut input = Vec::new();
+    doc.save_to(&mut input).unwrap();
+
+    let (out, report) = convert(&input, &system_font, &|| Ok(())).unwrap();
+    assert_eq!(report.hidden, 2, "{report:?}");
+    assert!(report.message().contains("Removed 2 hidden annotations"));
+    let out = Document::load_mem(&out).unwrap();
+    let page = *out.get_pages().get(&1).unwrap();
+    let kept = out.get_dictionary(page).unwrap().get(b"Annots").unwrap();
+    assert_eq!(kept.as_array().unwrap().len(), 1);
+}

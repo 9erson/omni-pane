@@ -47,13 +47,19 @@ fn page(doc: &PdfDocument<'_>, index: u32) -> Result<PageGeometry, String> {
             (n.y + n.h) * height,
         )
     };
+    // Cropped-off and off-page content is not part of the document, and
+    // `place` would clamp it onto the page edge.
+    let visible = bounds_of(&page);
     let mut geometry = PageGeometry {
         width,
         height,
         ..PageGeometry::default()
     };
-    geometry.spans = spans(&page.text().map_err(|_| unreadable())?, &place)?;
+    geometry.spans = spans(&page.text().map_err(|_| unreadable())?, &place, visible)?;
     for object in page.objects().iter() {
+        if !object.bounds().is_ok_and(|b| on_page(visible, b.to_rect())) {
+            continue;
+        }
         if let Some(path) = object.as_path_object() {
             let Ok(bounds) = object.bounds() else {
                 continue;
@@ -80,6 +86,7 @@ fn page(doc: &PdfDocument<'_>, index: u32) -> Result<PageGeometry, String> {
     for link in page.links().iter() {
         if let Some(PdfAction::Uri(action)) = link.action()
             && let (Ok(uri), Ok(rect)) = (action.uri(), link.rect())
+            && on_page(visible, rect)
         {
             geometry.links.push((place(rect), uri));
         }
@@ -87,7 +94,26 @@ fn page(doc: &PdfDocument<'_>, index: u32) -> Result<PageGeometry, String> {
     Ok(geometry)
 }
 
-fn spans(text: &PdfPageText<'_>, place: &dyn Fn(PdfRect) -> Rect) -> Result<Vec<TextSpan>, String> {
+/// The part of the page a viewer shows: the media box within the crop box.
+pub(super) fn bounds_of(page: &PdfPage<'_>) -> Option<PdfRect> {
+    page.boundaries().bounding().ok().map(|b| b.bounds)
+}
+
+/// Whether the centre of `rect` is on the visible page.
+pub(super) fn on_page(visible: Option<PdfRect>, rect: PdfRect) -> bool {
+    let x = (rect.left().value + rect.right().value) / 2.0;
+    let y = (rect.bottom().value + rect.top().value) / 2.0;
+    visible.is_none_or(|v| {
+        (v.left().value..=v.right().value).contains(&x)
+            && (v.bottom().value..=v.top().value).contains(&y)
+    })
+}
+
+fn spans(
+    text: &PdfPageText<'_>,
+    place: &dyn Fn(PdfRect) -> Rect,
+    visible: Option<PdfRect>,
+) -> Result<Vec<TextSpan>, String> {
     let chars = text.chars();
     if chars.len() > MAX_CHARS {
         return Err("A page has too much text to reconstruct".into());
@@ -109,6 +135,9 @@ fn spans(text: &PdfPageText<'_>, place: &dyn Fn(PdfRect) -> Rect) -> Result<Vec<
         let Ok(bounds) = c.loose_bounds() else {
             continue;
         };
+        if !on_page(visible, bounds) {
+            continue;
+        }
         let rect = place(bounds);
         let size = c.scaled_font_size().value;
         let name = c.font_name().to_ascii_lowercase();

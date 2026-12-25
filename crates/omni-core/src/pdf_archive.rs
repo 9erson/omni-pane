@@ -22,6 +22,7 @@ pub type FontResolver<'a> = dyn Fn(&str) -> Option<(String, Vec<u8>)> + 'a;
 pub struct Report {
     pub actions: usize,
     pub annotations: usize,
+    pub hidden: usize,
     pub attachments: usize,
     pub fonts: Vec<String>,
     pub signed: bool,
@@ -33,6 +34,7 @@ impl Report {
         for (count, what) in [
             (self.actions, "JavaScript or dynamic actions"),
             (self.annotations, "multimedia or file annotations"),
+            (self.hidden, "hidden annotations"),
             (self.attachments, "attached files"),
         ] {
             if count > 0 {
@@ -234,9 +236,14 @@ fn strip(doc: &mut Document, report: &mut Report) -> Result<(), String> {
                 report.annotations += 1;
                 continue;
             }
+            // Archives forbid hidden flags; clearing them would reveal it.
+            let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+            if name_of(&dict, b"Subtype") != Some(b"Popup") && flags & (2 | 32) != 0 {
+                report.hidden += 1;
+                continue;
+            }
             if name_of(&dict, b"Subtype") != Some(b"Popup") {
                 // Printable and never hidden.
-                let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
                 dict.set("F", (flags | 4) & !(1 | 2 | 32 | 256));
                 match &entry {
                     Object::Reference(id) => {

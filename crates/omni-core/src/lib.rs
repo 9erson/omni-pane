@@ -100,6 +100,7 @@ pub mod pdf_extract;
 pub mod pdf_flatten;
 pub mod pdf_form_write;
 pub mod pdf_forms;
+pub mod pdf_hidden_layers;
 pub mod pdf_keywords;
 pub mod pdf_layout;
 pub mod pdf_links;

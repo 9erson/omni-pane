@@ -187,11 +187,19 @@ fn structure(
         .get("page_range")
         .and_then(omni_core::convert::OptionValue::as_text)
         .unwrap_or_default();
-    let bytes = Arc::new(omni_core::pdf_compress::load_file(source)?);
-    let total = EnginePages(bytes.clone()).page_sizes()?.len();
+    let (bytes, total) = shown_bytes(source)?;
     let pages = pdf_raster::selected_pages(range, total)?;
     let geometry = geometry::read(ctx, &bytes, &pages)?;
     Ok((pdf_layout::analyze(&geometry)?, geometry))
+}
+
+/// The file as a viewer shows it, without hidden layers, and its page count.
+fn shown_bytes(source: &Path) -> Result<(Arc<Vec<u8>>, usize), String> {
+    let bytes = Arc::new(omni_core::pdf_compress::load_file(source)?);
+    // Refuses protected files before anything rewrites them.
+    let total = EnginePages(bytes.clone()).page_sizes()?.len();
+    let shown = omni_core::pdf_hidden_layers::remove_hidden(&bytes)?;
+    Ok((Arc::new(shown), total))
 }
 
 /// `<stem><suffix>` beside `source`, never replacing a file.

@@ -27,10 +27,16 @@ fn picture(bytes: &Arc<Vec<u8>>, page: u32, index: usize, size: (f32, f32)) -> O
         let doc = super::open(pdfium, &bytes)?;
         let failed = || "Cannot read an image".to_owned();
         let page = doc.pages().get(page as u16).map_err(|_| failed())?;
+        // The same filter as `geometry`, so indices agree.
+        let visible = geometry::bounds_of(&page);
         let object = page
             .objects()
             .iter()
-            .filter(|o| o.as_image_object().is_some())
+            .filter(|o| {
+                o.as_image_object().is_some()
+                    && o.bounds()
+                        .is_ok_and(|b| geometry::on_page(visible, b.to_rect()))
+            })
             .nth(index)
             .ok_or_else(failed)?;
         let image = object
@@ -57,8 +63,7 @@ pub(super) fn docx(ctx: &JobContext, source: &Path, values: &OptionValues) -> Re
         .get("page_range")
         .and_then(OptionValue::as_text)
         .unwrap_or_default();
-    let bytes = Arc::new(omni_core::pdf_compress::load_file(source)?);
-    let total = EnginePages(bytes.clone()).page_sizes()?.len();
+    let (bytes, total) = shown_bytes(source)?;
     let pages = pdf_raster::selected_pages(range, total)?;
     let images = flag(values, "images", true);
     let mut placed = 0;
