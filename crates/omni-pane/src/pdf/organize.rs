@@ -1,6 +1,7 @@
 //! Page-organization panels (#576). Each submits its work as a background job
 //! or one undoable edit; the arithmetic lives in `omni-core`.
 
+mod merge;
 mod split;
 
 #[cfg(test)]
@@ -11,6 +12,7 @@ use gpui_component::input::Escape;
 
 pub(super) enum Organize {
     Split(split::SplitPanel),
+    Merge(merge::MergePanel),
 }
 
 impl PdfView {
@@ -64,6 +66,7 @@ impl PdfView {
     ) -> AnyElement {
         let body = match panel {
             Organize::Split(panel) => self.split_body(panel, cx),
+            Organize::Merge(panel) => self.merge_body(panel, cx),
         };
         div()
             .id("pdf-organize")

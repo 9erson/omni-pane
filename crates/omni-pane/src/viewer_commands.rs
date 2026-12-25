@@ -542,6 +542,8 @@ pub(crate) enum PdfCommand {
     ExportRotated,
     /// Split into several PDFs (#586).
     SplitPdf,
+    /// Merge several PDFs (#592).
+    MergePdfs,
     MergePdf,
     ExportPng,
     ExportJpeg,

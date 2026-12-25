@@ -2203,6 +2203,7 @@ pub struct PdfView {
     permission_dialog: Option<permissions::PermissionDialog>,
     stamp_panel: Option<stamp::StampPanel>,
     organize: Option<organize::Organize>,
+    pending_merge: Option<Vec<PathBuf>>,
     pending_bates: Option<Vec<PathBuf>>,
     /// Security rows and the Keywords draft (#463).
     inspect: inspect::Inspect,
@@ -2590,6 +2591,7 @@ impl PdfView {
             permission_dialog: None,
             stamp_panel: None,
             organize: None,
+            pending_merge: None,
             pending_bates: None,
             inspect: Default::default(),
             password_input,
@@ -4508,6 +4510,7 @@ impl PdfView {
         }
         match cmd {
             PdfCommand::SplitPdf => self.open_split(window, cx),
+            PdfCommand::MergePdfs => self.open_merge(Vec::new(), window, cx),
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
             PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
@@ -8149,6 +8152,7 @@ impl Render for PdfView {
             crate::slideshow::display_metrics(window, cx),
         );
         self.sync_stamp(window, cx);
+        self.sync_organize(window, cx);
         let run_cb = self.shell.workspace_run.clone();
         // #444: the signature capture panel renders above the page area.
         let signature_panel = self.render_signature_panel(cx);
@@ -8221,6 +8225,7 @@ impl Render for PdfView {
                             | PdfCommand::EditPageLabels
                             | PdfCommand::AddPageNumbers
                             | PdfCommand::SplitPdf
+                            | PdfCommand::MergePdfs
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved

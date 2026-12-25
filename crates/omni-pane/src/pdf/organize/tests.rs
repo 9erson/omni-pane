@@ -104,3 +104,42 @@ fn split_panel_writes_pdfium_readable_parts_for_each_mode(cx: &mut TestAppContex
     let path = h.path.clone();
     assert!(text_of(&mut h, path, 0).is_empty());
 }
+
+#[gpui::test]
+fn merge_panel_refuses_bad_inputs_then_merges_in_the_chosen_order(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "merge", &rotated_pages(&[0; 2])) else {
+        return;
+    };
+    let folder = h.path.parent().unwrap().to_path_buf();
+    let (two, bad) = (folder.join("two.pdf"), folder.join("bad.pdf"));
+    std::fs::write(&two, rotated_pages(&[0; 3])).unwrap();
+    std::fs::write(&bad, b"not a pdf").unwrap();
+    h.update(|view, _, cx| view.merge_batch(vec![two.clone(), bad.clone()], cx));
+    h.settle(|view| {
+        matches!(&view.organize, Some(Organize::Merge(p))
+            if p.rows.len() == 3 && p.rows.iter().all(|r| r.pages.is_some()))
+    });
+    h.update(|view, window, cx| {
+        view.submit_merge(window, cx);
+        let Some(Organize::Merge(panel)) = &mut view.organize else {
+            panic!("panel stays");
+        };
+        assert!(
+            panel
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("Remove bad.pdf")
+        );
+        panel.rows.pop();
+        panel.shift(1, false);
+        panel.rows[0]
+            .range
+            .update(cx, |input, cx| input.set_value("2-3", window, cx));
+        view.submit_merge(window, cx);
+        assert!(view.organize.is_none());
+    });
+    let merged = folder.join("two-merged.pdf");
+    h.settle(|_| merged.exists());
+    assert_eq!(pages_of(&mut h, merged), 4);
+}

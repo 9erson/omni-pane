@@ -332,3 +332,17 @@ fn compress_selected_pdfs_needs_two_pdfs_and_opens_the_batch_sheet(cx: &mut Test
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn merge_selected_pdfs_is_offered_only_for_several_pdfs(cx: &mut TestAppContext) {
+    const LABEL: &str = "Merge Selected PDFs…";
+    let h = harness(cx);
+    for (names, offered) in [
+        (&["notes.pdf"][..], false),
+        (&["notes.pdf", "good.png"], false),
+        (&["notes.pdf", "more.pdf"], true),
+    ] {
+        h.select(cx, names);
+        assert_eq!(h.offers(cx, LABEL), offered, "{names:?}");
+    }
+}

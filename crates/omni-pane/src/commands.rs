@@ -198,6 +198,7 @@ pub(super) enum Command {
     MergeSheets,
     BatesNumberPdfs,
     CombineImagesToPdf,
+    MergeSelectedPdfs,
     /// Text or logo watermark on the Image tab or the file selection (#639).
     WatermarkImage,
     /// A thumbnail per file of the tab or selection (#643).
@@ -1718,6 +1719,10 @@ impl Workspace {
             Command::BatesNumberPdfs => {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
                 self.number_pdfs(paths, w, cx);
+            }
+            Command::MergeSelectedPdfs => {
+                let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
+                self.merge_pdfs(paths, w, cx);
             }
             Command::MergeSheets => {
                 let paths = explicit.unwrap_or_else(|| self.multi_selection(cx));
@@ -3899,7 +3904,8 @@ impl CommandGate<'_> {
                 | Command::CompressSelectedPdfs
                 | Command::MergeSheets
                 | Command::BatesNumberPdfs
-                | Command::CombineImagesToPdf => self
+                | Command::CombineImagesToPdf
+                | Command::MergeSelectedPdfs => self
                     .workspace
                     .batch_transforms(self.cx)
                     .iter()

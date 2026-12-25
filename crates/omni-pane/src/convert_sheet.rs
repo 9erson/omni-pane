@@ -1421,6 +1421,10 @@ impl Workspace {
         )))
         .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
         .chain(
+            omni_core::pdf_merge::selection_applicable(&paths)
+                .then_some(("Merge Selected PDFs…", Command::MergeSelectedPdfs)),
+        )
+        .chain(
             omni_core::pdf_stamp::numberable(&paths)
                 .then_some(("Bates Number Selected PDFs…", Command::BatesNumberPdfs)),
         )

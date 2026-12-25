@@ -505,6 +505,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Always,
     ),
     spec(
+        "Merge Selected PDFs…",
+        Command::MergeSelectedPdfs,
+        CommandScope::Always,
+    ),
+    spec(
         "Bates Number Selected PDFs…",
         Command::BatesNumberPdfs,
         CommandScope::Always,
@@ -1425,6 +1430,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Split PDF…",
         pdf(PdfCommand::SplitPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Merge PDFs…",
+        pdf(PdfCommand::MergePdfs),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
@@ -3089,6 +3099,7 @@ pub(crate) const UNBOUND_SHORTCUTS: &[Command] = &[
     Command::ExportSelectionMetadata(false),
     Command::ExportSelectionMetadata(true),
     Command::MergeSheets,
+    Command::MergeSelectedPdfs,
     Command::BatesNumberPdfs,
     Command::CombineImagesToPdf,
 ];
@@ -5057,6 +5068,7 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::SplitPdf)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdfs)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportJpeg)),
