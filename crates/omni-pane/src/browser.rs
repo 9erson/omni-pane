@@ -113,9 +113,11 @@ impl Browser {
                 });
             }
         });
-        let profile = std::env::var_os("HOME").map(|home| {
-            std::path::PathBuf::from(home).join("Library/Application Support/Omni Pane/WebView")
-        });
+        let profile = std::env::var_os("HOME")
+            .filter(|_| !cfg!(test))
+            .map(|home| {
+                std::path::PathBuf::from(home).join("Library/Application Support/Omni Pane/WebView")
+            });
         if let Some(path) = &profile {
             let _ = std::fs::create_dir_all(path);
         }
@@ -171,10 +173,17 @@ impl Browser {
                 }
                 NewWindowResponse::Deny
             });
-        let built = builder.build_as_child(window);
+        // A GPUI test window has no native handle to host a page.
+        let built = if cfg!(test) {
+            Err("no native web view in tests".into())
+        } else {
+            builder
+                .build_as_child(window)
+                .map_err(|err| err.to_string())
+        };
         let (web, error) = match built {
             Ok(web) => (Some(cx.new(|cx| WebView::new(web, cx))), None),
-            Err(err) => (None, Some(err.to_string())),
+            Err(err) => (None, Some(err)),
         };
         let mut this = Self {
             address,
@@ -379,9 +388,9 @@ impl Browser {
             BrowserCommand::FocusAddressBar => {
                 self.address.update(cx, |input, cx| input.focus(window, cx));
                 // Select the whole URL so typing replaces it, browser-style.
-                if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
-                    window.dispatch_keystroke(select_all, cx);
-                }
+                // An action runs after this update. A replayed keystroke runs
+                // inside it and redraws the workspace that is being updated.
+                window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
             }
         }
         cx.notify();
@@ -538,6 +547,94 @@ impl Render for Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Database, Preferences, Workspace, commands::Command, tab_view::TabView};
+    use gpui::{AppContext as _, EntityInputHandler as _, TestAppContext, VisualTestContext};
+
+    const URL: &str = "https://example.com/a";
+
+    /// A window showing one Browser tab whose address bar holds `URL`.
+    fn browser_tab(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, Entity<Browser>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(Preferences(Default::default()));
+            let db = omni_core::Store::open(std::path::Path::new(":memory:")).unwrap();
+            cx.set_global(Database(db));
+            crate::commands::install(cx);
+        });
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let slot_for_window = slot.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx
+                .new(|cx| Workspace::new(1, omni_core::Session::default(), Vec::new(), window, cx));
+            *slot_for_window.borrow_mut() = Some(workspace.clone());
+            gpui_component::Root::new(workspace, window, cx)
+        });
+        let workspace = slot.borrow().clone().expect("workspace captured");
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add(omni_core::Resource::Browser(URL.into()), false, window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let browser = cx.read(|cx| {
+            let ws = workspace.read(cx);
+            match ws.views.get(&ws.state.current()) {
+                Some(TabView::Browser(browser)) => browser.clone(),
+                _ => panic!("the new tab is a browser"),
+            }
+        });
+        cx.update(|window, cx| {
+            let address = browser.read(cx).address.clone();
+            address.update(cx, |input, cx| input.set_value(URL, window, cx));
+        });
+        cx.run_until_parked();
+        (workspace, browser, cx)
+    }
+
+    #[track_caller]
+    fn assert_address_selected(browser: &Entity<Browser>, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let address = browser.read(cx).address.clone();
+            assert!(address.read(cx).focus_handle(cx).is_focused(window));
+            let selected = address.update(cx, |input, cx| {
+                input.selected_text_range(true, window, cx).unwrap().range
+            });
+            assert_eq!(selected, 0..URL.len());
+        });
+    }
+
+    #[gpui::test]
+    fn cmd_l_in_the_address_bar_selects_the_url(cx: &mut TestAppContext) {
+        let (_, browser, cx) = browser_tab(cx);
+        cx.update(|window, cx| browser.focus_handle(cx).focus(window));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("cmd-l");
+
+        assert_address_selected(&browser, cx);
+    }
+
+    #[gpui::test]
+    fn focus_address_bar_from_elsewhere_selects_the_url(cx: &mut TestAppContext) {
+        let (workspace, browser, cx) = browser_tab(cx);
+        cx.update(|window, _| window.blur());
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(
+                    Command::BrowserNav(BrowserCommand::FocusAddressBar),
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        assert_address_selected(&browser, cx);
+    }
 
     #[test]
     fn sanitizes_download_names() {
