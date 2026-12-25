@@ -186,6 +186,8 @@ One component draws the toolbar of every file type (#713, [ADR-0002](adr/0002-tr
 
 The Convert menu is the last group of every type that has it (#716). `ToolbarDecl::convert` turns it on: the shared rows of `toolbar::convert` come first, then the type's own, then the user's presets and pipelines. The gate leaves out what does not apply, and exports stay in File > Export. A toolbar acts on its own tab, so `Workspace::toolbar_scope` is set while one is built or runs a command, and `multi_selection_for` then ignores the Explorer sidebar's selection and Get Info's files, which ⌘K and the Inspector follow.
 
+The command gate has three answers (#719). `CommandGate::answer` returns `Offered`, `Unavailable` with a reason, or `Never`. `TabCapabilities::offers` still says whether a view can run a command now; `TabCapabilities::unavailable` says why it refuses one that could run once the tab's state changes, such as Highlight without selected text or a page edit on a protected PDF. The toolbar shows the first two and grays out the second, so it does not move when the state changes. ⌘K, the right-click menus, File > Export and the Inspector use `allows`, which is true only for the first.
+
 Undo, Redo and Save are grayed out with a reason when there is nothing to do. They stay visible in Preview while a draft is unsaved. Each viewer's Save is its own registered row; on an unsaved import the runner sends it to the shared save, which asks where the file goes. The Inspector leaves out every row that its tab's declaration places. `toolbar/testdata/inspector_before.txt` records what the Inspector offered before the move, and `toolbar/inspector_test.rs` opens each file type to check that nothing was lost.
 
 ## Inspector metadata and outlines

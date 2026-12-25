@@ -10,7 +10,12 @@
 //!
 //! [`Workspace::tab_toolbar`] turns both into the GPUI-free descriptor of
 //! `omni_core::tab_toolbar`, asking the shared [`CommandGate`] about every
-//! command, and [`view`] renders it. The Inspector leaves out every command
+//! command, and [`view`] renders it. To give a kind its tools: fill in its
+//! `DECL`, return the live state from its view's `TabCapabilities::toolbar`,
+//! and answer `TabCapabilities::unavailable` for tools that should stay in
+//! place, grayed out, when they cannot run.
+//!
+//! The Inspector leaves out every command
 //! its tab's declaration places, so moving a file type is one edit here.
 
 use gpui::{App, Window};
@@ -21,7 +26,7 @@ use omni_core::tab_toolbar::{
 };
 
 use crate::Workspace;
-use crate::commands::{Command, CommandGate};
+use crate::commands::{Answer, Command, CommandGate};
 
 pub(crate) mod audio;
 mod convert;
@@ -36,6 +41,8 @@ mod inspector_test;
 mod keyboard_test;
 pub(crate) mod model3d;
 pub(crate) mod pdf;
+#[cfg(test)]
+mod pdf_test;
 pub(crate) mod reader;
 pub(crate) mod row;
 pub(crate) mod score;
@@ -308,12 +315,17 @@ impl Builder<'_> {
     /// The tool as the gate answers for it: `None` when it is not for this
     /// file.
     fn command(&self, command: Command, icon: Option<IconName>) -> Option<Tool<Command, IconName>> {
-        self.gate.allows(&command).then(|| Tool {
+        let unavailable = match self.gate.answer(&command) {
+            Answer::Offered => None,
+            Answer::Unavailable(reason) => Some(reason),
+            Answer::Never => return None,
+        };
+        Some(Tool {
             label: self.label(&command),
             command,
             icon,
             active: None,
-            unavailable: None,
+            unavailable,
         })
     }
 

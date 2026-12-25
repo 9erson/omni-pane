@@ -306,9 +306,6 @@ impl PdfView {
         self.selected_signature = None;
         self.signature_drag = None;
         self.redact_tool = true;
-        if self.rail != Some(Rail::Notes) {
-            self.rail = Some(Rail::Notes);
-        }
         self.reveal_hud(window, cx);
         cx.notify();
     }

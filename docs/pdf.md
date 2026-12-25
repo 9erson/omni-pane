@@ -62,6 +62,10 @@ Choose **Current Page** to trim the displayed page or **Entire Document** to use
 
 Cropping changes the visible area only. The original Media Box and hidden content remain in the file. Use a redaction tool to remove sensitive information.
 
+## Toolbar
+
+The toolbar under the tab strip holds Undo, Redo, Highlight, Note, Draw and Redact, and a Save menu with Save, Save Copy and Revert. They work with the sidebars closed; a new note opens Highlights & Notes, where it is typed. A PDF has no Edit mode. A tool that can't run right now is grayed out and its tooltip says why: Highlight waits for selected text, and a protected PDF blocks edits until it is unlocked.
+
 ## Draw shapes and sketches
 
 Pick a tool — Rectangle, Square, Oval, Circle, Line, Arrow, Ink Sketch, Polygon, Star, Speech Bubble, Text Box or Loupe Callout — from the command palette or the Highlights & Notes sidebar toolbar, then drag on the page. Square and Circle keep their sides equal. The tool stays active so you can draw several in a row; pick it again, or choose **Cancel Draw Tool**, to stop.

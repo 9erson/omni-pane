@@ -72,9 +72,6 @@ impl PdfView {
         self.poly_points.clear();
         self.selected_shape = None;
         self.shape_drag = None;
-        if self.rail != Some(Rail::Notes) {
-            self.rail = Some(Rail::Notes);
-        }
         self.reveal_hud(window, cx);
         cx.notify();
     }

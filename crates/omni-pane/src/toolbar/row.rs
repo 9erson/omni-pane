@@ -133,7 +133,7 @@ impl Element for ToolbarRow {
         cx: &mut App,
     ) -> Vec<AnyElement> {
         let natural = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-        let mut measure = |element: &mut AnyElement, window: &mut Window, cx: &mut App| {
+        let measure = |element: &mut AnyElement, window: &mut Window, cx: &mut App| {
             element.layout_as_root(natural, window, cx)
         };
         let mut sizes = Vec::with_capacity(self.controls.len());

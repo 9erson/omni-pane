@@ -3579,8 +3579,30 @@ impl PdfView {
                     .selection_model
                     .selection()
                     .is_some_and(|s| s.end > s.start),
-            page_editable: self.page_edit_blocker().is_none(),
-            form_editable: self.form_fill_blocker().is_none(),
+            dirty: self.is_dirty(),
+            page_blocker: self.page_edit_blocker(),
+            form_blocker: self.form_fill_blocker(),
+        }
+    }
+
+    /// The toolbar's part of the view's state (#719).
+    fn toolbar_live(&self) -> crate::toolbar::ToolbarLive {
+        use crate::viewer_commands::{PdfCommand, ViewerCommand};
+        let ink = self.draw_tool == Some(omni_core::pdf_markup::ShapeKind::Ink);
+        let tools = [
+            (ink, PdfCommand::DrawInk),
+            (self.redact_tool, PdfCommand::RedactRegion),
+        ];
+        crate::toolbar::ToolbarLive {
+            shown: self.error.is_none(),
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+            active: tools
+                .into_iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, command)| Command::Viewer(ViewerCommand::Pdf(command)))
+                .collect(),
+            ..crate::toolbar::ToolbarLive::new(&crate::toolbar::pdf::DECL)
         }
     }
 
@@ -4584,6 +4606,8 @@ impl PdfView {
                             let (page, index) = (info.page, info.index);
                             let contents = info.contents.clone();
                             this.note_editing = Some((page, index));
+                            // The sidebar is where a note is typed.
+                            this.rail = Some(Rail::Notes);
                             this.note_input.update(cx, |input, cx| {
                                 input.set_text(contents, window, cx);
                             });
@@ -6125,6 +6149,18 @@ impl PdfView {
     pub(crate) fn protect_for_test(&mut self, cx: &mut Context<Self>) {
         self.info.protected = true;
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlock_for_test(&mut self, cx: &mut Context<Self>) {
+        self.info.protected = false;
+        cx.notify();
+    }
+
+    /// Whether any sidebar is open.
+    #[cfg(test)]
+    pub(crate) fn has_sidebar_for_test(&self) -> bool {
+        self.rail.is_some()
     }
 
     #[cfg(test)]
@@ -8108,6 +8144,10 @@ impl TabCapabilities for gpui::Entity<PdfView> {
         self.read(cx).offer_state().offers(command)
     }
 
+    fn unavailable(&self, command: &crate::commands::Command, cx: &gpui::App) -> Option<String> {
+        self.read(cx).offer_state().reason(command)
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -8174,8 +8214,8 @@ impl TabCapabilities for gpui::Entity<PdfView> {
         self.update(cx, |view, cx| view.set_path(path, window, cx));
     }
 
-    fn toolbar(&self, _: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
-        Some(crate::toolbar::ToolbarLive::new(&crate::toolbar::pdf::DECL))
+    fn toolbar(&self, cx: &gpui::App) -> Option<crate::toolbar::ToolbarLive> {
+        Some(self.read(cx).toolbar_live())
     }
 
     fn focus_target(&self, cx: &gpui::App) -> Option<gpui::FocusHandle> {
