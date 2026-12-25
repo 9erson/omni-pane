@@ -211,7 +211,10 @@ fn menu_targets_open_optimize_into_a_chosen_folder(cx: &mut TestAppContext) {
                 assert_eq!(sheet.operation, OperationKind::Optimize);
                 assert_eq!(
                     sheet.batch.as_ref().unwrap().previews,
-                    ["good.png → good-compressed.png"]
+                    [
+                        "good.png → good-compressed.png",
+                        "notes.pdf → notes-compressed.pdf"
+                    ]
                 );
                 ws.convert_sheet_run(window, cx);
             });

@@ -103,6 +103,21 @@ impl PdfView {
         cx.notify();
     }
 
+    /// #582: compression reads the file on disk, so it is refused while that
+    /// differs from what is on screen.
+    pub(super) fn compress_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.info.protected || self.doc.is_none() {
+            return self.refuse_metadata("Locked PDF · it can't be compressed", cx);
+        }
+        if self.is_dirty() || self.page_mutation || self.saving_pdf {
+            return self.refuse_metadata("Save or revert your edits first", cx);
+        }
+        // Deferred: the sheet reads this view as it opens.
+        if let Some(run) = self.shell.workspace_run.clone() {
+            window.defer(cx, move |window, cx| run(Command::Optimize, window, cx));
+        }
+    }
+
     pub(super) fn strip_metadata_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reason) = self.metadata_blocker() {
             return self.refuse_metadata(reason, cx);

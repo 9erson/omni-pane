@@ -4487,6 +4487,7 @@ impl PdfView {
                 }
             }
             PdfCommand::StripMetadata => self.strip_metadata_copy(window, cx),
+            PdfCommand::CompressPdf => self.compress_pdf(window, cx),
             PdfCommand::ExportBookmarksToOutlines => self.write_bookmarks_to_outlines(window, cx),
             // Text markup & sidebar verbs (#442): one command path for the
             // palette, the shortcuts, the context menu and the sidebar.
@@ -8171,6 +8172,7 @@ impl Render for PdfView {
                             | PdfCommand::SaveFlattenedCopy
                             | PdfCommand::EditMetadata
                             | PdfCommand::StripMetadata
+                            | PdfCommand::CompressPdf
                             | PdfCommand::ExportBookmarksToOutlines
                             | PdfCommand::AddStickyNote
                             | PdfCommand::DrawRectangle

@@ -781,6 +781,16 @@ pub(crate) fn produce(
         }
         RouteProvider::Still { .. } => return Err("Not a conversion step".into()),
         RouteProvider::Viewer { .. } => return Err("Export one file at a time".into()),
+        RouteProvider::PdfCompress => {
+            let settings = crate::pdf_compress::Settings::from_values(values);
+            let input = crate::pdf_compress::load_file(source)?;
+            let done = crate::pdf_compress::compress(&input, &settings, &mut |fraction| {
+                ctx.check()?;
+                ctx.fraction(fraction);
+                Ok(())
+            })?;
+            std::fs::write(staged, done.bytes).map_err(|e| e.to_string())
+        }
         RouteProvider::PlannedOnly => {
             Err(format!("{} output is not available yet", target.label()))
         }

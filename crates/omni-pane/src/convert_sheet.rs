@@ -1820,6 +1820,34 @@ impl Workspace {
                     },
                 )
             }
+            RouteProvider::PdfCompress => Job::new(
+                JobKind::Convert,
+                ConcurrencyClass::CpuBounded,
+                title,
+                vec![base_path],
+                move |ctx, source| {
+                    let settings = omni_core::pdf_compress::Settings::from_values(&values);
+                    let input = omni_core::pdf_compress::load_file(source)?;
+                    ctx.step("Compressing");
+                    let done =
+                        omni_core::pdf_compress::compress(&input, &settings, &mut |fraction| {
+                            ctx.check()?;
+                            ctx.fraction(fraction);
+                            Ok(())
+                        })?;
+                    let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
+                    let staged = stage.file(&crate::name(&wanted));
+                    std::fs::write(&staged, &done.bytes).map_err(|e| e.to_string())?;
+                    ctx.check()?;
+                    let output = ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
+                    let mut message = crate::jobs::size_delta_message(source, &output);
+                    if !done.reduced {
+                        message.push_str(" · already optimized, no further reduction");
+                    }
+                    ctx.completion_message(message);
+                    Ok(())
+                },
+            ),
             RouteProvider::Archive { target } => Job::new(
                 JobKind::Convert,
                 ConcurrencyClass::CpuBounded,

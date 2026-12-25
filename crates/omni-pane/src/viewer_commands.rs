@@ -628,6 +628,8 @@ pub(crate) enum PdfCommand {
     EditMetadata,
     StripMetadata,
     ExportBookmarksToOutlines,
+    /// #582: the Compress PDF form of the conversion sheet.
+    CompressPdf,
     // Canvas drawing tools (#443). Each verb toggles its tool; drawing
     // happens by dragging directly on the page. The shape joins the shared
     // PDF edit session as an undoable `AddShape` op.

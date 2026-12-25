@@ -1449,11 +1449,72 @@ fn slide_routes(routes: &mut Vec<ConversionRoute>) {
     }
 }
 
+/// Compress PDF (#582): every PDF gets the same preset form.
+fn pdf_compress_route() -> ConversionRoute {
+    const PRESETS: &[(&str, &str)] = &[
+        ("recommended", "Recommended"),
+        ("extreme", "Extreme"),
+        ("less", "Less"),
+        ("custom", "Custom"),
+    ];
+    const CUSTOM: VisibilityCondition = VisibilityCondition::Equals {
+        key: "preset",
+        value: "custom",
+    };
+    let custom_toggle = |key, label, description| OptionField {
+        visible_when: CUSTOM,
+        ..toggle(key, label, description, false)
+    };
+    ConversionRoute {
+        id: "pdf.compress",
+        sources: &[FormatId::Pdf],
+        operation: OperationKind::Optimize,
+        target: FormatId::Pdf,
+        engine: EngineTier::BuiltIn,
+        required_encoders: &[],
+        schema: OptionSchema::new(vec![
+            choice(
+                "preset",
+                "Compression",
+                "Extreme is smallest; Less keeps the most detail.",
+                PRESETS,
+            ),
+            int_field(
+                "dpi",
+                "Image DPI",
+                "Images above this resolution are downsampled.",
+                (36, 600, 150),
+                CUSTOM,
+            ),
+            int_field(
+                "jpeg_quality",
+                "JPEG Quality",
+                "Lower is smaller.",
+                (20, 95, 75),
+                CUSTOM,
+            ),
+            custom_toggle(
+                "grayscale",
+                "Grayscale Images",
+                "Text and drawings keep their color.",
+            ),
+            custom_toggle(
+                "strip_metadata",
+                "Strip Metadata",
+                "Remove title, author and XMP.",
+            ),
+        ]),
+        summary: "Shrink images and clean up the file; text stays text",
+        provider: RouteProvider::PdfCompress,
+    }
+}
+
 pub(super) fn all_routes() -> Vec<ConversionRoute> {
     let mut routes = Vec::new();
     cad_routes(&mut routes);
     font_routes(&mut routes);
     slide_routes(&mut routes);
+    routes.push(pdf_compress_route());
 
     // --- Image: Tier 1 Built-in Rust (Convert) ---
     for target in [

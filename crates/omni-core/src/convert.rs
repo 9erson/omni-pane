@@ -1034,6 +1034,8 @@ pub enum RouteProvider {
     Viewer {
         target: FormatId,
     },
+    /// Cross-platform PDF compression (#582).
+    PdfCompress,
     /// Declared in the registry for honest capability discovery; execution lands in a companion spec.
     PlannedOnly,
 }
@@ -1415,6 +1417,14 @@ pub fn fidelity_notes(
             severity: FidelitySeverity::Info,
             title: title.into(),
             detail: detail.into(),
+        });
+    }
+
+    if route.provider == RouteProvider::PdfCompress {
+        notes.push(FidelityNote {
+            severity: FidelitySeverity::Info,
+            title: "Digital signatures".into(),
+            detail: "Signatures in a signed PDF are no longer valid in the compressed copy.".into(),
         });
     }
 

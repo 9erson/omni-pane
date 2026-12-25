@@ -126,3 +126,41 @@ fn bookmarks_become_the_table_of_contents(cx: &mut TestAppContext) {
     // Read back by pdfium, through the live reload.
     h.settle(|view| view.info.bookmarks == [("Page 1".to_owned(), 0)]);
 }
+
+/// #582: the PDF command opens the conversion sheet, its job writes a sibling
+/// that pdfium reopens, and the original is left alone.
+#[gpui::test]
+fn compress_opens_the_sheet_and_writes_a_sibling_pdfium_reopens(cx: &mut TestAppContext) {
+    let original = build_form_test_pdf();
+    let Some(mut h) = Harness::open(cx, "compress", &original) else {
+        return;
+    };
+    h.apply(PdfCommand::CompressPdf);
+    let workspace = h.workspace();
+    h.cx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let Some(crate::commands::Overlay::Convert(sheet)) = ws.overlay() else {
+                panic!("sheet did not open");
+            };
+            assert_eq!(sheet.operation, omni_core::convert::OperationKind::Optimize);
+            assert!(sheet.values.contains_key("preset"));
+            ws.convert_sheet_run(window, cx);
+        })
+    });
+    let stem = h.path.file_stem().unwrap().to_string_lossy().into_owned();
+    let output = h.path.with_file_name(format!("{stem}-compressed.pdf"));
+    for _ in 0..500 {
+        h.cx.run_until_parked();
+        if output.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let written = fs::read(&output).expect("compressed sibling");
+    assert!(written.len() <= original.len());
+    assert_eq!(fs::read(&h.path).unwrap(), original);
+    let pages = h.read(|view| view.session.page_count());
+    let mut reopened = Harness::open(cx, "compress-reopen", &written).unwrap();
+    reopened.settle(|view| view.doc.is_some());
+    assert_eq!(reopened.read(|view| view.session.page_count()), pages);
+}
