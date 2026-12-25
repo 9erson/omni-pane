@@ -2491,10 +2491,10 @@ impl Workspace {
             Command::NewFromClipboard => self.new_from_clipboard(w, cx),
             Command::TakeScreenshot(target) => self.take_screenshot(target, w, cx),
             Command::ImportFromScanner => {
-                self.present_device_import(crate::workspace::ImportSource::Scanner, w, cx)
+                self.import_from_device(omni_core::device_import::DeviceSource::Scanner, w, cx)
             }
             Command::ImportFromDevice => {
-                self.present_device_import(crate::workspace::ImportSource::Device, w, cx)
+                self.import_from_device(omni_core::device_import::DeviceSource::Device, w, cx)
             }
             // #464: local speech and the native Share Sheet. Every arm
             // gates the same way its registry scope does — the speakable

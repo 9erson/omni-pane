@@ -1,6 +1,7 @@
 //! Screenshot, scanner and Continuity Camera import (#461): the GPUI-free
 //! half of capturing the screen and importing camera/scanner files into
-//! new untitled, saveable tabs. Everything here is pure model and file
+//! new untitled, saveable tabs, plus the device-delivery vocabulary shared by
+//! every consumer of a scanner or iPhone/iPad. Everything here is pure model and file
 //! work over the staging machinery #460 built; the macOS bridges (the
 //! `screencapture` process, the TCC permission calls, the open panels)
 //! live behind the pane's seam.
@@ -208,6 +209,78 @@ pub fn import_file(path: &Path) -> std::io::Result<StagedImport> {
     clipboard_import::stage(flavor, &bytes)
 }
 
+/// Which hardware an import asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceSource {
+    /// An ImageCaptureCore scanner.
+    Scanner,
+    /// An iPhone or iPad through Continuity Camera.
+    Device,
+}
+
+impl DeviceSource {
+    /// The pill raised when the system offers no such hardware.
+    pub fn unavailable_notice(self) -> &'static str {
+        match self {
+            Self::Scanner => {
+                "No scanner found — connect one, or add it in System Settings › Printers & Scanners"
+            }
+            Self::Device => {
+                "No iPhone or iPad available — Continuity Camera needs a nearby device on the same Apple Account with Wi-Fi and Bluetooth on"
+            }
+        }
+    }
+}
+
+/// What a device import came back with. Delivered files are temporary
+/// copies the consumer owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceOutcome {
+    Files(Vec<std::path::PathBuf>),
+    Unavailable(&'static str),
+    Failed(String),
+    Cancelled,
+}
+
+/// A fresh temporary folder for one delivery, so concurrent imports never
+/// share file names.
+pub fn new_delivery_dir() -> std::io::Result<std::path::PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default();
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir()
+        .join("omni-device-import")
+        .join(format!("{}-{nanos}-{next}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Turn delivered scans and photos into one PDF whose pages can be inserted
+/// elsewhere, in delivery order. A single delivered PDF passes through.
+pub fn delivery_as_pdf(files: &[std::path::PathBuf]) -> Result<std::path::PathBuf, String> {
+    let is_pdf = |path: &std::path::PathBuf| flavor_for_file(path) == Some(MediaFlavor::Pdf);
+    if let [only] = files
+        && is_pdf(only)
+    {
+        return Ok(only.clone());
+    }
+    // A scanner set to PDF output writes one document; mixing it with loose
+    // images would silently drop pages, so refuse.
+    if files.iter().any(is_pdf) {
+        return Err("Choose either PDF or image output for one scan".to_owned());
+    }
+    let layout = crate::images_to_pdf::Layout::from_values(&Default::default());
+    let bytes = crate::images_to_pdf::write(files, &layout, &|| false)?;
+    let path = new_delivery_dir()
+        .map_err(|error| error.to_string())?
+        .join("Scanned Pages.pdf");
+    std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +466,30 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn delivered_images_become_one_pdf_page_each() {
+        let dir = new_delivery_dir().unwrap();
+        let pages: Vec<_> = ["a.png", "b.png"]
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                image::RgbaImage::from_pixel(10, 20, image::Rgba([0, 0, 0, 255]))
+                    .save(&path)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let pdf = delivery_as_pdf(&pages).unwrap();
+        let document = lopdf::Document::load(&pdf).unwrap();
+        assert_eq!(document.get_pages().len(), 2);
+    }
+
+    #[test]
+    fn a_single_delivered_pdf_passes_through_and_mixtures_refuse() {
+        let pdf = std::path::PathBuf::from("scan.pdf");
+        assert_eq!(delivery_as_pdf(std::slice::from_ref(&pdf)).unwrap(), pdf);
+        assert!(delivery_as_pdf(&[pdf, "a.png".into()]).is_err());
     }
 }

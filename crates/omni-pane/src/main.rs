@@ -30,6 +30,8 @@ mod copy_target;
 #[cfg(test)]
 mod device_dispatch_test;
 mod device_import;
+#[cfg(not(test))]
+mod device_native;
 #[cfg(test)]
 mod doc_edit_test;
 mod docx;

@@ -256,3 +256,5 @@ Multi-page TIFFs (#432) use the ImageIO frame probe in document order, outside t
 ## Headless command line (#647)
 
 `omni-convert` is a binary target of `omni-core` (`src/bin/omni-convert`), so it links no GPUI. It plans with `plan_batch` and `check_pipeline`, the planners behind the app's sheet, and runs the resulting `Job` on a `JobQueue` with no log sink. The CLI adds argument parsing, typing of `--opt` values against route schemas, refuse-on-collision (`refuse_collisions`, plus a check before anything is staged) and signal handling that sets the job's cancel token. The SVG rasterizer and SVG-to-PDF writer live in `omni_core::svg_render` so both front ends convert SVG identically.
+
+Device import (#461) has one door, `omni-pane::device_import::request`, which returns temporary files or an unavailable, failed or cancelled outcome to any consumer. `device_native` is the thin macOS half: `ICDeviceBrowser` with `IKScannerDeviceView` for scanners, and an invisible services requestor behind AppKit's Import from iPhone or iPad menu item. It is presented deferred, with no GPUI borrow held, and is not compiled into tests.

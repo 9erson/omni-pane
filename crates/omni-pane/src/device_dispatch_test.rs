@@ -4,10 +4,9 @@
 //! picked files in staged, dirty, saveable tabs — or raises the honest
 //! pill (denied Screen Recording permission, failed capture, junk file)
 //! and never a stray tab. The `screencapture` process, the TCC preflight
-//! and request are always the fixture stubs
+//! request and device hardware are always fixture stubs
 //! (`crate::device_import::{capture_fixture, permission_fixture}`); the
-//! native open panels cannot open in an automated run and are exercised
-//! manually, while the file ingestion behind them is tested directly.
+//! scan sheet and Continuity menu are never presented here.
 
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::Resource;
@@ -17,7 +16,8 @@ use std::path::{Path, PathBuf};
 use crate::command_registry::{CommandScope, PALETTE_COMMANDS, UNBOUND_SHORTCUTS, command_applies};
 use crate::commands::Command;
 use crate::device_import::{
-    CaptureFixture, capture_fixture, capture_runs, last_capture_arguments, permission_fixture,
+    CaptureFixture, capture_fixture, capture_runs, device_fixture, device_requests,
+    last_capture_arguments, permission_fixture,
 };
 use crate::{Database, Preferences, Workspace};
 
@@ -402,6 +402,50 @@ fn picked_scanner_files_open_as_staged_dirty_tabs(cx: &mut TestAppContext) {
     });
     assert_eq!(staged_paths(&harness.workspace, cx).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn each_import_command_opens_delivered_pages_as_tabs(cx: &mut TestAppContext) {
+    use omni_core::device_import::{DeviceOutcome, DeviceSource, new_delivery_dir};
+    let harness = image_harness(cx);
+    for (command, source) in [
+        (Command::ImportFromScanner, DeviceSource::Scanner),
+        (Command::ImportFromDevice, DeviceSource::Device),
+    ] {
+        let delivered = new_delivery_dir().unwrap().join("Scan.png");
+        std::fs::write(&delivered, PNG_BYTES).unwrap();
+        device_fixture(DeviceOutcome::Files(vec![delivered.clone()]));
+        let before = harness
+            .workspace
+            .read_with(cx, |ws, _| ws.state.tabs().len());
+
+        dispatch(&harness, cx, command);
+
+        harness.workspace.read_with(cx, |ws, cx| {
+            assert_eq!(ws.state.tabs().len(), before + 1);
+            assert!(ws.dirty(ws.state.current(), cx));
+        });
+        assert_eq!(device_requests().last(), Some(&(source, true)));
+        assert!(!delivered.exists(), "the temporary delivery is removed");
+    }
+}
+
+#[gpui::test]
+fn absent_hardware_raises_the_notice_and_opens_nothing(cx: &mut TestAppContext) {
+    use omni_core::device_import::{DeviceOutcome, DeviceSource};
+    let notice = DeviceSource::Scanner.unavailable_notice();
+    device_fixture(DeviceOutcome::Unavailable(notice));
+    let harness = image_harness(cx);
+    let before = harness
+        .workspace
+        .read_with(cx, |ws, _| ws.state.tabs().len());
+
+    dispatch(&harness, cx, Command::ImportFromScanner);
+
+    harness.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.state.tabs().len(), before);
+        assert!(ws.toasts.toasts().iter().any(|toast| toast.text == notice));
+    });
 }
 
 #[gpui::test]

@@ -142,6 +142,8 @@ Toggle Loupe (backtick, also in the palette and context menus) opens a floating 
 
 Zoom All In, Zoom All Out, Zoom All to Fit and Actual Size on All apply one zoom verb to every open media tab in the window at once — images, PDFs, spreadsheets and documents, tabs behind splits and not-yet-open tabs included. Fit lands on 100% for the viewers without a fit mode.
 
+Import from Scanner… looks for a scanner for a few seconds and opens Apple's scan view in a sheet; Done opens every scanned page. Import from iPhone or iPad… shows the system's Continuity Camera menu for taking a photo or scanning documents. When the system offers no scanner or device, a notice says so and nothing opens.
+
 New from Clipboard, the screenshot commands and device imports open their result as an untitled, unsaved tab. It stays unsaved across a quit and relaunch until you save or discard it. Saving asks for a name and writes the image or PDF with your edits; a save that fails or is cancelled leaves the tab as it was. Until then the tab has no file to share or reveal, and Save Copy asks where the copy should go.
 
 Print (⌘P) prints an image, PDF or browser tab as it looks now, unsaved edits included. The print sheet adds Scale to Fit or Fill Entire Paper, Auto Rotate, Copies per Page for images, and Show Notes and a page range for PDFs. If printing cannot start, for example because the PDF's owner forbids it, a pill says why.

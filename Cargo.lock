@@ -5731,6 +5731,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-image-capture-core"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b153f2757b48c47daa739a4c8f27ec2912ddbfe5cb6fd28738ec5d6e1a0e83a"
+dependencies = [
+ "block2",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "objc2-image-io"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5777,6 +5791,18 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-quartz"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c3dcee16c893660641fdeef982f2fb6ff519a8ba09f6410f4838d25aeb79be"
+dependencies = [
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-image-capture-core",
 ]
 
 [[package]]
@@ -5991,7 +6017,9 @@ dependencies = [
  "objc2-app-kit",
  "objc2-contacts",
  "objc2-foundation",
+ "objc2-image-capture-core",
  "objc2-pdf-kit",
+ "objc2-quartz",
  "objc2-uniform-type-identifiers",
  "objc2-web-kit",
  "omni-core",

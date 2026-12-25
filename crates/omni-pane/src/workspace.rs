@@ -11,15 +11,6 @@ use gpui::{App, AppContext as _, Context, Entity, Focusable as _, PromptLevel, T
 use gpui_component::input::InputState;
 use omni_core::{Direction, Id, MediaState, Resource, Session, Tab};
 
-/// Which system surface a device import panel stands in for (#461): the
-/// scanner flow or the iPhone/iPad/camera import. The panel is the same
-/// either way; only its prompt names the source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ImportSource {
-    Scanner,
-    Device,
-}
-
 /// Focus policy for a path open (#228): what happens to keyboard focus
 /// once the opened tab becomes active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2516,43 +2507,42 @@ impl Workspace {
         crate::share::share_files(files, w, cx);
     }
 
-    /// Which system surface a device import panel stands in for (#461).
-    /// The panel itself is the honest minimum: a native open panel seeded
-    /// at the system's Pictures folder (where scanner output and phone
-    /// imports land), without ImageCaptureCore device discovery.
-    pub(super) fn present_device_import(
+    /// Import from Scanner / iPhone or iPad (#461): each delivered page or
+    /// photo opens in its own saveable tab; missing hardware raises a pill.
+    pub(super) fn import_from_device(
         &mut self,
-        source: ImportSource,
+        source: omni_core::device_import::DeviceSource,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The system's default landing folder for scanner output and
-        // camera/phone imports is Pictures; fall back to home when it is
-        // absent. Nothing about the choice persists.
-        let home = home();
-        let pictures = home.join("Pictures");
-        let directory = if pictures.is_dir() { pictures } else { home };
-        let prompt = match source {
-            ImportSource::Scanner => Some("Choose scanned documents".to_owned()),
-            ImportSource::Device => Some("Choose photos from iPhone, iPad, or camera".to_owned()),
-        };
-        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: prompt.map(Into::into),
-        });
+        use omni_core::device_import::{DeviceOutcome, DeviceSource};
+        if source == DeviceSource::Scanner {
+            self.report_toast("Looking for scanners…", cx);
+        }
+        let outcome = crate::device_import::request(source, true, w, cx);
         cx.spawn_in(w, async move |weak, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await {
-                let _ = weak.update_in(cx, |this, w, cx| {
-                    this.import_device_files(paths, w, cx);
-                });
-            }
+            let Ok(outcome) = outcome.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, w, cx| match outcome {
+                DeviceOutcome::Files(files) => {
+                    this.import_device_files(files.clone(), w, cx);
+                    // The tabs hold their own staged copies.
+                    for file in files {
+                        let _ = std::fs::remove_file(file);
+                    }
+                }
+                DeviceOutcome::Unavailable(notice) => this.report_toast(notice, cx),
+                DeviceOutcome::Failed(reason) => {
+                    this.report_toast(format!("Import failed: {reason}"), cx)
+                }
+                DeviceOutcome::Cancelled => {}
+            });
         })
         .detach();
     }
 
-    /// Ingest picked scanner / camera files: each importable file stages
+    /// Ingest delivered scanner / camera files: each importable file stages
     /// and opens as its own saveable tab; a file that refuses (unknown
     /// suffix, junk bytes) raises a pill and the rest still import.
     pub(super) fn import_device_files(

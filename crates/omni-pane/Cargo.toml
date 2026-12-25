@@ -39,6 +39,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSPasteboard", "objc2-uniform-type-identifiers"] }
 # The WebKit print-to-PDF seam (#595); already in the tree through wry.
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKPDFConfiguration", "WKPreferences", "WKContentWorld", "WKFrameInfo", "WKSnapshotConfiguration", "WKURLSchemeHandler", "WKURLSchemeTask", "WKWebView", "WKWebViewConfiguration", "WKWebpagePreferences", "WKWebsiteDataStore"] }
+# Scanner discovery and Apple's scan view, and the iPhone/iPad import
+# (#461). Zlib/Apache-2.0/MIT, same icrate pipeline.
+objc2-image-capture-core = "0.3"
+objc2-quartz = { version = "0.3", default-features = false, features = ["std", "objc2-image-capture-core", "ImageKit", "IKScannerDeviceView"] }
 # PDF document loading and page drawing for native printing (#459).
 objc2-pdf-kit = "0.3"
 # Opt-in local Contacts AutoFill (#446): reads the local Contacts store

@@ -7,11 +7,90 @@
 //! stub out.
 //!
 //! Under `cfg(test)` the process and the permission calls are never
-//! touched: automated runs install the [`capture_fixture`] and
+//! [`request`] is the one door to scanner and iPhone/iPad hardware for every
+//! consumer (new tabs, PDF page insert, signature capture); the native half
+//! is [`crate::device_native`].
+//!
+//! Under `cfg(test)` no hardware is ever touched, and install the [`capture_fixture`] and
 //! [`permission_fixture`] stubs, so dispatch tests are deterministic and
 //! no test ever prompts or captures.
 
-use omni_core::device_import::{CaptureResult, CaptureTarget, ScreenCapturePermission};
+use futures::channel::oneshot;
+use omni_core::device_import::{
+    CaptureResult, CaptureTarget, DeviceOutcome, DeviceSource, ScreenCapturePermission,
+};
+
+/// How long scanner discovery runs before reporting that none was found.
+#[cfg(not(test))]
+const DISCOVERY: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(test)]
+thread_local! {
+    static DEVICE: std::cell::RefCell<Vec<DeviceOutcome>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static REQUESTS: std::cell::RefCell<Vec<(DeviceSource, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Stub the next device import's answer.
+#[cfg(test)]
+pub(crate) fn device_fixture(outcome: DeviceOutcome) {
+    DEVICE.with_borrow_mut(|queue| queue.push(outcome));
+}
+
+/// The requests made so far, as `(source, accepts_pdf)`.
+#[cfg(test)]
+pub(crate) fn device_requests() -> Vec<(DeviceSource, bool)> {
+    REQUESTS.with_borrow(Clone::clone)
+}
+
+/// Ask `source` for scans or photos. The native UI is presented deferred,
+/// with no GPUI borrow held; the outcome arrives on the returned channel. A
+/// dropped channel means the request was abandoned. `accepts_pdf` also
+/// offers document scans from an iPhone or iPad.
+pub(crate) fn request<E: 'static>(
+    source: DeviceSource,
+    accepts_pdf: bool,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<E>,
+) -> oneshot::Receiver<DeviceOutcome> {
+    let (reply, outcome) = oneshot::channel();
+    #[cfg(test)]
+    {
+        let _ = (window, cx);
+        REQUESTS.with_borrow_mut(|requests| requests.push((source, accepts_pdf)));
+        let next = DEVICE.with_borrow_mut(|queue| (!queue.is_empty()).then(|| queue.remove(0)));
+        let _ = reply.send(next.unwrap_or(DeviceOutcome::Cancelled));
+    }
+    #[cfg(not(test))]
+    {
+        use objc2::Message as _;
+        let Some(host) = crate::ui::native_window_view(window).map(|view| view.retain()) else {
+            let _ = reply.send(DeviceOutcome::Failed("No window to import into".to_owned()));
+            return outcome;
+        };
+        cx.spawn(async move |_, _| {
+            // Yield so the presenting update's borrow is released before any
+            // AppKit tracking loop or sheet (#274/#337 hygiene).
+            gpui::Timer::after(std::time::Duration::from_millis(1)).await;
+            match source {
+                DeviceSource::Scanner => {
+                    let Some(window) = host.window() else {
+                        return;
+                    };
+                    crate::device_native::start_scan(&window, reply);
+                    gpui::Timer::after(DISCOVERY).await;
+                    crate::device_native::end_discovery();
+                }
+                DeviceSource::Device => {
+                    crate::device_native::start_device_import(&host, accepts_pdf, reply);
+                }
+            }
+        })
+        .detach();
+    }
+    outcome
+}
 
 /// What a stubbed capture run reports: the outcome `screencapture`
 /// would have produced.
