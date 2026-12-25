@@ -157,6 +157,45 @@ impl Assembly {
     }
 }
 
+/// `bytes` with its pages in a new `order` (old index per new position).
+/// Page objects keep their identity, so bookmarks and links still land.
+pub fn reorder(bytes: &[u8], order: &[usize]) -> Result<Vec<u8>, String> {
+    let mut source = Source::load(bytes)?;
+    let mut seen = vec![false; source.pages.len()];
+    if order.len() != seen.len()
+        || order
+            .iter()
+            .any(|&i| seen.get_mut(i).is_none_or(|s| std::mem::replace(s, true)))
+    {
+        return Err("The new page order does not match the document".into());
+    }
+    let doc = &mut source.doc;
+    let root = doc
+        .catalog()
+        .and_then(|c| c.get(b"Pages"))
+        .and_then(Object::as_reference)
+        .map_err(|_| UNREADABLE)?;
+    let mut flat = Vec::with_capacity(order.len());
+    for &index in order {
+        let id = source.pages[index];
+        let mut page = flat_page(doc, id)?;
+        page.set("Parent", root);
+        flat.push((id, page));
+    }
+    let kids: Vec<Object> = flat.iter().map(|(id, _)| (*id).into()).collect();
+    for (id, page) in flat {
+        doc.objects.insert(id, Object::Dictionary(page));
+    }
+    let tree = doc.get_dictionary_mut(root).map_err(|_| UNREADABLE)?;
+    tree.set("Count", kids.len() as i64);
+    tree.set("Kids", kids);
+    doc.prune_objects();
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|_| "Cannot write the reordered PDF")?;
+    Ok(out)
+}
+
 /// Page and page-tree objects of a source; references to the ones not being
 /// copied become null instead of dragging them along.
 fn tree_objects(doc: &Document, pages: &[ObjectId]) -> HashSet<ObjectId> {

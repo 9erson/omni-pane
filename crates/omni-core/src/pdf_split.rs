@@ -351,5 +351,17 @@ pub fn job(path: PathBuf, stamp: FileStamp, plan: SplitPlan) -> Job {
     )
 }
 
+/// [`job`] over bytes already in memory, such as a document with unsaved
+/// edits; `path` still names the outputs.
+pub fn job_from_bytes(path: PathBuf, bytes: Vec<u8>, stamp: FileStamp, plan: SplitPlan) -> Job {
+    Job::new(
+        JobKind::PdfExport,
+        ConcurrencyClass::CpuBounded,
+        "Extract PDF Pages",
+        vec![path],
+        move |ctx, source| run(ctx, source, &bytes, stamp, &plan),
+    )
+}
+
 #[cfg(test)]
 mod tests;

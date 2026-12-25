@@ -112,6 +112,39 @@ impl CropSelection {
     }
 }
 
+/// Old index at every new position after reversing `indices` in place; fewer
+/// than two indices reverse all `len` pages.
+pub fn reversed_order(indices: &[usize], len: usize) -> Result<Vec<usize>, String> {
+    let chosen = match indices.is_empty() {
+        true => Vec::new(),
+        false => normalized(indices, len)?,
+    };
+    let chosen = match chosen.len() {
+        0 | 1 => (0..len).collect(),
+        _ => chosen,
+    };
+    let mut order: Vec<usize> = (0..len).collect();
+    for (&at, &from) in chosen.iter().zip(chosen.iter().rev()) {
+        order[at] = from;
+    }
+    Ok(order)
+}
+
+/// `fronts` pages followed by `backs` pages, woven front, back, front, back.
+/// Indices `fronts..` name the second stack; leftovers keep their order.
+pub fn interleave_order(fronts: usize, backs: usize, reverse: bool) -> Vec<usize> {
+    let mut order = Vec::with_capacity(fronts + backs);
+    for i in 0..fronts.max(backs) {
+        if i < fronts {
+            order.push(i);
+        }
+        if i < backs {
+            order.push(fronts + if reverse { backs - 1 - i } else { i });
+        }
+    }
+    order
+}
+
 /// Undo/redo entries are full page-list snapshots; evict the oldest past
 /// this bound, mirroring [`crate::audio_edit::MAX_HISTORY`].
 pub const MAX_HISTORY: usize = 64;
@@ -234,6 +267,18 @@ pub enum PdfEditOp {
     CropPages {
         indices: Vec<usize>,
         bounds: CropBox,
+    },
+    /// Copy the pages and put the copies right after the last of them (#600).
+    DuplicatePages { indices: Vec<usize> },
+    /// Reverse the order of the given pages within their positions; fewer
+    /// than two means the whole document (#600).
+    ReversePages { indices: Vec<usize> },
+    /// Collate the current pages (the fronts) with `count` pages of another
+    /// PDF (the backs), optionally scanned in reverse (#600).
+    InterleaveFromFile {
+        path: PathBuf,
+        count: usize,
+        reverse: bool,
     },
     /// Tighten each page to its own crop box (#597).
     AutoCropMargins { boxes: Vec<(usize, CropBox)> },
@@ -397,6 +442,27 @@ impl PdfEditOp {
                     Some(rest_idx + indices.len())
                 }
             }
+            PdfEditOp::DuplicatePages { indices } => {
+                let Ok(indices) = normalized(indices, page_count) else {
+                    return Some(page);
+                };
+                let added = indices
+                    .last()
+                    .map_or(0, |&last| if page > last { indices.len() } else { 0 });
+                Some(page + added)
+            }
+            PdfEditOp::ReversePages { indices } => Some(
+                reversed_order(indices, page_count)
+                    .ok()
+                    .and_then(|order| order.iter().position(|&old| old == page))
+                    .unwrap_or(page),
+            ),
+            PdfEditOp::InterleaveFromFile { count, reverse, .. } => Some(
+                interleave_order(page_count, *count, *reverse)
+                    .iter()
+                    .position(|&old| old == page)
+                    .unwrap_or(page),
+            ),
             PdfEditOp::InsertBlankPage { at } => {
                 if *at <= page_count && page >= *at {
                     Some(page + 1)
@@ -586,6 +652,53 @@ impl PdfEditSession {
                 }
                 PdfEditOutcome {
                     changed: !indices.is_empty(),
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::DuplicatePages { indices } => {
+                let indices = normalized(indices, self.state.pages.len())?;
+                let copies: Vec<_> = indices
+                    .iter()
+                    .map(|&i| self.state.pages[i].clone())
+                    .collect();
+                if copies.iter().any(|p| !p.redactions.is_empty()) {
+                    return Err("Apply or remove the redactions first".to_owned());
+                }
+                let at = indices.last().map_or(0, |last| last + 1);
+                let changed = !copies.is_empty();
+                self.state.pages.splice(at..at, copies);
+                PdfEditOutcome {
+                    changed,
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::ReversePages { indices } => {
+                let order = reversed_order(indices, self.state.pages.len())?;
+                self.state.pages = order.iter().map(|&i| self.state.pages[i].clone()).collect();
+                PdfEditOutcome {
+                    changed: order.iter().enumerate().any(|(at, &old)| at != old),
+                    affected_at: None,
+                }
+            }
+            PdfEditOp::InterleaveFromFile {
+                path,
+                count,
+                reverse,
+            } => {
+                let mut all = self.state.pages.clone();
+                all.extend((0..*count).map(|_| PdfPageEntry {
+                    source: PdfPageSource::Imported { path: path.clone() },
+                    rotation: Rotation::default(),
+                    crop: None,
+                    shapes: Vec::new(),
+                    signatures: Vec::new(),
+                    redactions: Vec::new(),
+                    form_overlays: Vec::new(),
+                }));
+                let order = interleave_order(self.state.pages.len(), *count, *reverse);
+                self.state.pages = order.iter().map(|&i| all[i].clone()).collect();
+                PdfEditOutcome {
+                    changed: *count > 0,
                     affected_at: None,
                 }
             }
@@ -2785,4 +2898,50 @@ fn auto_crop_and_normalize_are_single_undoable_steps() {
     assert!(s.undo() && s.pages()[2].crop == Some(b));
     assert!(s.undo() && !s.is_dirty());
     assert!(s.redo() && s.redo() && s.pages()[0].crop.is_none());
+}
+
+#[test]
+fn duplicate_reverse_and_interleave_are_undoable() {
+    let ids = |s: &PdfEditSession| -> Vec<Option<u32>> {
+        s.pages()
+            .iter()
+            .map(|p| match p.source {
+                PdfPageSource::Original(i) => Some(i),
+                _ => None,
+            })
+            .collect()
+    };
+    let o = |v: &[u32]| v.iter().map(|&i| Some(i)).collect::<Vec<_>>();
+    let mut s = PdfEditSession::original(4);
+    let duplicate = PdfEditOp::DuplicatePages {
+        indices: vec![2, 0],
+    };
+    s.apply(&duplicate).unwrap();
+    assert_eq!(ids(&s), o(&[0, 1, 2, 0, 2, 3]));
+    assert_eq!(duplicate.map_page_index(3, 4), Some(5));
+    assert!(s.undo() && !s.is_dirty());
+
+    s.apply(&PdfEditOp::ReversePages {
+        indices: vec![0, 3],
+    })
+    .unwrap();
+    assert_eq!(ids(&s), o(&[3, 1, 2, 0]));
+    assert!(s.undo());
+    let all = PdfEditOp::ReversePages { indices: vec![1] };
+    s.apply(&all).unwrap();
+    assert_eq!(ids(&s), o(&[3, 2, 1, 0]));
+    assert_eq!(all.map_page_index(0, 4), Some(3));
+    assert!(s.undo());
+    assert_eq!(reversed_order(&[], 3), Ok(vec![2, 1, 0]));
+
+    assert_eq!(interleave_order(3, 2, false), [0, 3, 1, 4, 2]);
+    assert_eq!(interleave_order(2, 3, true), [0, 4, 1, 3, 2]);
+    s.apply(&PdfEditOp::InterleaveFromFile {
+        path: "backs.pdf".into(),
+        count: 2,
+        reverse: false,
+    })
+    .unwrap();
+    assert_eq!(ids(&s), [Some(0), None, Some(1), None, Some(2), Some(3)]);
+    assert!(s.undo() && !s.is_dirty() && s.redo() && s.page_count() == 6);
 }

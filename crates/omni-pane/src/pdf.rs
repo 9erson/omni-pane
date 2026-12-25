@@ -435,6 +435,11 @@ enum WorkerReq {
         reply: oneshot::Sender<Result<MutationOutcome, String>>,
     },
     Stamp(stamp::Request),
+    /// The live document's bytes, unsaved edits included (#600).
+    Serialize {
+        doc_id: u64,
+        reply: oneshot::Sender<Result<Vec<u8>, String>>,
+    },
     /// Ink bounds for Auto-Crop (#597), from the live document.
     MeasureInk {
         doc_id: u64,
@@ -537,6 +542,16 @@ enum PageMutation {
     Crop {
         indices: Vec<usize>,
         bounds: CropBox,
+    },
+    /// Insert copies of the pages at `at` (#600).
+    Duplicate {
+        indices: Vec<usize>,
+        at: usize,
+    },
+    /// Put the pages, plus any imported after them, in `order` (#600).
+    Arrange {
+        order: Vec<usize>,
+        import: Option<PathBuf>,
     },
     /// One crop box per page (#597).
     AutoCrop {
@@ -922,6 +937,16 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
                 let _ = reply.send(result);
             }
             WorkerReq::Stamp(request) => request.run(pdfium, &docs),
+            WorkerReq::Serialize { doc_id, reply } => {
+                let result = docs
+                    .get(&doc_id)
+                    .ok_or_else(|| "PDF document closed".to_string())
+                    .and_then(|doc| {
+                        doc.save_to_bytes()
+                            .map_err(|_| "Cannot read the PDF".to_string())
+                    });
+                let _ = reply.send(result);
+            }
             WorkerReq::MeasureInk {
                 doc_id,
                 indices,
@@ -1186,6 +1211,33 @@ fn mutate_document_in_worker<'a>(
         history.entry(doc_id).or_default().record(before);
         return Ok(outcome);
     }
+    if let PageMutation::Arrange { order, import } = &mutation {
+        let mut scratch = pdfium
+            .load_pdf_from_byte_vec(before.clone(), None)
+            .map_err(|_| "Cannot prepare the PDF edit".to_owned())?;
+        let bytes = match import {
+            Some(path) => {
+                let end = usize::from(scratch.pages().len());
+                let mutation = PageMutation::InsertFromFile {
+                    at: end,
+                    path: path.clone(),
+                };
+                apply_page_mutation(pdfium, &mut scratch, &mutation)?;
+                scratch
+                    .save_to_bytes()
+                    .map_err(|_| "Cannot read the second PDF")?
+            }
+            None => before.clone(),
+        };
+        let updated = omni_core::pdf_assembly::reorder(&bytes, order)?;
+        let staged = pdfium
+            .load_pdf_from_byte_vec(updated, None)
+            .map_err(|_| "Cannot reorder pages".to_owned())?;
+        let outcome = layout_outcome(&staged)?;
+        *doc = staged;
+        history.entry(doc_id).or_default().record(before);
+        return Ok(outcome);
+    }
     // Stage a batch crop on an independent copy. A malformed or disjoint
     // page must never leave earlier pages cropped after a failed edit.
     // Markup annotations (#442) stage the same way: the annotation list is
@@ -1387,6 +1439,28 @@ fn apply_page_mutation(
             doc.pages_mut()
                 .copy_page_range_from_document(&scratch, 0..=(k - 1), insert_at)
                 .map_err(|_| "Cannot reorder pages".to_owned())
+        }
+        PageMutation::Duplicate { indices, at } => {
+            let failed = || "Cannot duplicate pages".to_owned();
+            let mut scratch = pdfium.create_new_pdf().map_err(|_| failed())?;
+            for (out, &index) in indices.iter().enumerate() {
+                let index = u16::try_from(index).map_err(|_| failed())?;
+                scratch
+                    .pages_mut()
+                    .copy_page_from_document(doc, index, out as u16)
+                    .map_err(|_| failed())?;
+            }
+            let last = scratch.pages().len().checked_sub(1).ok_or_else(failed)?;
+            doc.pages_mut()
+                .copy_page_range_from_document(
+                    &scratch,
+                    0..=last,
+                    u16::try_from(*at).map_err(|_| failed())?,
+                )
+                .map_err(|_| failed())
+        }
+        PageMutation::Arrange { .. } => {
+            Err("Page order is applied to the serialized document".to_owned())
         }
         PageMutation::Rotate { deltas } => {
             for (index, delta) in deltas {
@@ -4569,6 +4643,11 @@ impl PdfView {
             PdfCommand::MergePdfs => self.open_merge(Vec::new(), window, cx),
             PdfCommand::NormalizePageSizes => self.open_resize(false, window, cx),
             PdfCommand::AutoCropMargins => self.open_resize(true, window, cx),
+            PdfCommand::DuplicatePages => self.duplicate_pages(window, cx),
+            PdfCommand::ReversePages => self.reverse_pages(window, cx),
+            PdfCommand::RotatePages180 => self.rotate_selected_pages(2, window, cx),
+            PdfCommand::InterleavePages => self.open_interleave(window, cx),
+            PdfCommand::ExtractPages => self.open_extract(window, cx),
             PdfCommand::AddWatermark => self.open_stamp(stamp::Kind::Watermark, window, cx),
             PdfCommand::EditPageLabels => self.open_stamp(stamp::Kind::Labels, window, cx),
             PdfCommand::AddPageNumbers => self.open_stamp(stamp::Kind::Numbers, window, cx),
@@ -7178,6 +7257,38 @@ impl PdfView {
             .px_1()
             .pb_0p5()
             .child(button(
+                "pdf-rail-duplicate",
+                "⧉",
+                None,
+                "Duplicate Pages",
+                cmd(PdfCommand::DuplicatePages),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-reverse",
+                "⇅",
+                None,
+                "Reverse Page Order",
+                cmd(PdfCommand::ReversePages),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-rotate-180",
+                "180°",
+                None,
+                "Rotate 180°",
+                cmd(PdfCommand::RotatePages180),
+                !editable,
+            ))
+            .child(button(
+                "pdf-rail-extract",
+                "Extract",
+                None,
+                "Extract Selected Pages",
+                cmd(PdfCommand::ExtractPages),
+                !editable,
+            ))
+            .child(button(
                 "pdf-rail-undo",
                 "",
                 Some(IconName::Undo2),
@@ -8286,6 +8397,11 @@ impl Render for PdfView {
                             | PdfCommand::MergePdfs
                             | PdfCommand::NormalizePageSizes
                             | PdfCommand::AutoCropMargins
+                            | PdfCommand::DuplicatePages
+                            | PdfCommand::ReversePages
+                            | PdfCommand::RotatePages180
+                            | PdfCommand::InterleavePages
+                            | PdfCommand::ExtractPages
                             | PdfCommand::SelectAllPages
                             | PdfCommand::SaveDocument
                             | PdfCommand::RevertToSaved

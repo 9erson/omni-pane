@@ -1433,6 +1433,31 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Duplicate Selected Pages",
+        pdf(PdfCommand::DuplicatePages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Reverse Page Order",
+        pdf(PdfCommand::ReversePages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Rotate Pages 180°",
+        pdf(PdfCommand::RotatePages180),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Interleave / Collate Pages…",
+        pdf(PdfCommand::InterleavePages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Extract Selected Pages…",
+        pdf(PdfCommand::ExtractPages),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Normalize Page Sizes…",
         pdf(PdfCommand::NormalizePageSizes),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -5078,6 +5103,11 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::SplitPdf)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::DuplicatePages)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ReversePages)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::RotatePages180)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::InterleavePages)),
+            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExtractPages)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::NormalizePageSizes)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::AutoCropMargins)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdfs)),

@@ -262,3 +262,68 @@ fn auto_crop_and_normalize_are_undoable_and_save(cx: &mut TestAppContext) {
         "{normalized:?}"
     );
 }
+
+#[gpui::test]
+fn rail_actions_edit_undo_save_and_extract(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "rail", &rotated_pages(&[0, 90, 0])) else {
+        return;
+    };
+    let folder = h.path.parent().unwrap().to_path_buf();
+    let (backs, bad) = (folder.join("backs.pdf"), folder.join("bad.pdf"));
+    std::fs::write(&backs, rotated_pages(&[180, 270])).unwrap();
+    std::fs::write(&bad, b"not a pdf").unwrap();
+    let idle = |view: &super::super::PdfView| !view.page_mutation && !view.saving_pdf;
+    let turns = |h: &mut Harness| {
+        h.read(|view| {
+            view.page_sizes
+                .iter()
+                .map(|&(w, height)| w > height)
+                .collect::<Vec<_>>()
+        })
+    };
+    let command = |h: &mut Harness, command| {
+        h.update(|view, window, cx| view.apply_pdf_command(command, window, cx));
+    };
+
+    command(&mut h, PdfCommand::DuplicatePages);
+    h.settle(|view| idle(view) && view.page_sizes.len() == 4);
+    command(&mut h, PdfCommand::Undo);
+    h.settle(|view| idle(view) && view.page_sizes.len() == 3 && !view.is_dirty());
+
+    command(&mut h, PdfCommand::ReversePages);
+    h.settle(|view| idle(view) && view.is_dirty());
+    assert_eq!(turns(&mut h), [false, true, false]);
+    command(&mut h, PdfCommand::RotatePages180);
+    h.settle(idle);
+
+    // A corrupt second stack is refused and changes nothing.
+    command(&mut h, PdfCommand::InterleavePages);
+    h.update(|view, window, cx| view.interleave_with(bad.clone(), window, cx));
+    h.settle(|view| {
+        matches!(
+            &view.organize,
+            Some(Organize::Pages(super::pages::PagesPanel::Interleave {
+                error: Some(_),
+                ..
+            }))
+        )
+    });
+    assert_eq!(h.read(|view| view.page_sizes.len()), 3);
+    h.update(|view, window, cx| view.interleave_with(backs.clone(), window, cx));
+    h.settle(|view| idle(view) && view.page_sizes.len() == 5);
+    assert_eq!(turns(&mut h), [false, false, true, true, false]);
+
+    // Extract takes the unsaved state.
+    command(&mut h, PdfCommand::ToggleThumbnails);
+    command(&mut h, PdfCommand::SelectAllPages);
+    command(&mut h, PdfCommand::ExtractPages);
+    h.update(|view, window, cx| view.submit_extract(window, cx));
+    let extracted = folder.join("form-pages.pdf");
+    h.settle(|_| extracted.exists());
+    assert_eq!(pages_of(&mut h, extracted), 5);
+
+    h.update(|view, _, cx| view.save_edits(cx).detach());
+    h.settle(|view| idle(view) && !view.is_dirty());
+    let path = h.path.clone();
+    assert_eq!(pages_of(&mut h, path), 5);
+}

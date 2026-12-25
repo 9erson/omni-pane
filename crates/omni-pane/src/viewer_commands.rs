@@ -548,6 +548,13 @@ pub(crate) enum PdfCommand {
     NormalizePageSizes,
     /// Tighten crop boxes to the ink (#597).
     AutoCropMargins,
+    DuplicatePages,
+    ReversePages,
+    RotatePages180,
+    /// Collate with a second PDF's pages (#600).
+    InterleavePages,
+    /// The thumbnail selection into new PDFs (#600).
+    ExtractPages,
     MergePdf,
     ExportPng,
     ExportJpeg,

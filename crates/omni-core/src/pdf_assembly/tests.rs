@@ -122,3 +122,11 @@ fn refuses_protected_corrupt_and_empty_selections() {
     assert_eq!(Source::load(b"nope").err().unwrap(), UNREADABLE);
     assert!(Assembly::default().finish().is_err());
 }
+
+#[test]
+fn reordering_keeps_bookmarks_on_their_pages() {
+    let out = reorder(&document(3, 0, &[("One", 0)]), &[2, 1, 0]).unwrap();
+    assert_eq!(markers(&out), ["P3", "P2", "P1"]);
+    assert_eq!(Source::load(&out).unwrap().outline()[0].page, Some(2));
+    assert!(reorder(&out, &[0, 0, 1]).is_err());
+}

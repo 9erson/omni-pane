@@ -2,6 +2,7 @@
 //! or one undoable edit; the arithmetic lives in `omni-core`.
 
 mod merge;
+mod pages;
 pub(super) mod resize;
 mod split;
 
@@ -15,6 +16,7 @@ pub(super) enum Organize {
     Split(split::SplitPanel),
     Merge(merge::MergePanel),
     Resize(resize::ResizePanel),
+    Pages(pages::PagesPanel),
 }
 
 impl PdfView {
@@ -70,6 +72,7 @@ impl PdfView {
             Organize::Split(panel) => self.split_body(panel, cx),
             Organize::Merge(panel) => self.merge_body(panel, cx),
             Organize::Resize(panel) => self.resize_body(panel, cx),
+            Organize::Pages(panel) => self.pages_body(panel, cx),
         };
         div()
             .id("pdf-organize")
