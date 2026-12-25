@@ -94,6 +94,7 @@ pub mod pdf_autocrop;
 pub mod pdf_compress;
 pub mod pdf_edit;
 pub mod pdf_export;
+pub mod pdf_flatten;
 pub mod pdf_form_write;
 pub mod pdf_forms;
 pub mod pdf_keywords;

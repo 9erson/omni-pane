@@ -19,12 +19,9 @@ impl PermissionPlan {
     /// The five switches are printing, copying, annotations, assembly and forms.
     pub fn new(open: String, owner: String, allowed: [bool; 5]) -> Result<Self, &'static str> {
         let [print, copy, annotate, assemble, fill] = allowed;
-        if [&open, &owner]
-            .iter()
-            .any(|s| s.len() > 127 || s.bytes().any(|b| !(32..=126).contains(&b)))
-        {
-            return Err("Use up to 127 printable ASCII characters per new password");
-        }
+        // ISO 32000-2 AES-256 passwords are SASLprep-normalized UTF-8.
+        let open = normalize_password(&open)?;
+        let owner = normalize_password(&owner)?;
         if owner.is_empty() && allowed != [true; 5] {
             return Err("Set an owner password to restrict permissions");
         }
@@ -49,6 +46,20 @@ impl PermissionPlan {
             owner,
             permissions,
         })
+    }
+
+    /// Remove all protection: no new passwords, everything allowed.
+    pub fn unlock() -> Self {
+        Self {
+            open: String::new(),
+            owner: String::new(),
+            permissions: Permissions::all(),
+        }
+    }
+
+    /// Whether applying this plan leaves the document protected.
+    pub fn protects(&self) -> bool {
+        !self.open.is_empty() || !self.owner.is_empty()
     }
 
     pub fn open_password(&self) -> Option<&str> {
@@ -124,6 +135,18 @@ impl PermissionPlan {
         doc.save_to(&mut bytes).map_err(|_| WRITE)?;
         Ok(bytes)
     }
+}
+
+const PASSWORD_RULE: &str = "Use passwords of up to 127 bytes without control characters";
+
+/// SASLprep (RFC 4013), the form PDF 2.0 hashes. Readers must open with the
+/// same bytes, so the normalized form is what gets stored.
+pub fn normalize_password(password: &str) -> Result<String, &'static str> {
+    let normalized = stringprep::saslprep(password).map_err(|_| PASSWORD_RULE)?;
+    if normalized.len() > 127 || normalized.chars().any(char::is_control) {
+        return Err(PASSWORD_RULE);
+    }
+    Ok(normalized.into_owned())
 }
 
 /// The Inspector's encryption and permission rows. The security dictionary
@@ -258,6 +281,25 @@ mod tests {
     }
 
     #[test]
+    fn utf8_passwords_round_trip_normalized() {
+        // "é" typed decomposed, a no-break space and non-Latin script.
+        let typed = "Cafe\u{301}\u{a0}пароль";
+        let plan = PermissionPlan::new(typed.into(), "所有者".into(), [true; 5]).unwrap();
+        assert_eq!(plan.open_password(), Some("Café пароль"));
+        let bytes = plan.apply(&fixture(), None).unwrap();
+        let doc = Document::load_mem(&bytes).unwrap();
+        doc.authenticate_password(typed).unwrap();
+        doc.authenticate_owner_password("所有者").unwrap();
+        assert!(doc.authenticate_password("Cafe пароль").is_err());
+        let plain = PermissionPlan::unlock()
+            .apply(&bytes, Some("所有者"))
+            .unwrap();
+        let doc = Document::load_mem(&plain).unwrap();
+        assert!(!doc.is_encrypted() && !doc.was_encrypted());
+        assert!(doc.get_page_content((3, 0)).starts_with(b"(secret)"));
+    }
+
+    #[test]
     fn pdf_permissions_reject_ambiguous_or_ineffective_settings() {
         for (open, owner, allowed) in [
             ("reader", "", [false; 5]),
@@ -268,6 +310,8 @@ mod tests {
             assert!(PermissionPlan::new(open.into(), owner.into(), allowed).is_err());
         }
         assert!(PermissionPlan::new("x".repeat(128), String::new(), [true; 5]).is_err());
+        assert!(PermissionPlan::new("é".repeat(64), String::new(), [true; 5]).is_err());
+        assert!(PermissionPlan::new("é".repeat(63), String::new(), [true; 5]).is_ok());
     }
 
     #[test]

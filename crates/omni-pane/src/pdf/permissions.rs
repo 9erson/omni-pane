@@ -83,10 +83,19 @@ impl SavePermissions {
     }
 }
 
+/// Which verb opened the dialog (#590).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SecurityVerb {
+    Edit,
+    Protect,
+    Unlock,
+}
+
 pub(super) struct PermissionDialog {
-    current: Option<Entity<InputState>>,
-    open: Entity<InputState>,
-    owner: Entity<InputState>,
+    pub(super) verb: SecurityVerb,
+    pub(super) current: Option<Entity<InputState>>,
+    pub(super) open: Entity<InputState>,
+    pub(super) owner: Entity<InputState>,
     allowed: [bool; 5],
     pub(super) read_only: bool,
     error: Option<String>,
@@ -103,7 +112,12 @@ impl PdfView {
         None
     }
 
-    pub(super) fn edit_permissions(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_permissions(
+        &mut self,
+        verb: SecurityVerb,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.permission_dialog.is_some() || self.saving_pdf || self.exporting.is_some() {
             return;
         }
@@ -118,6 +132,11 @@ impl PdfView {
         if self.doc.is_none() || self.page_mutation {
             self.export_message =
                 Some("Wait for an unlocked PDF to finish loading or editing".into());
+            cx.notify();
+            return;
+        }
+        if verb == SecurityVerb::Unlock && !self.info.protected {
+            self.export_message = Some("This PDF has no password protection".into());
             cx.notify();
             return;
         }
@@ -136,10 +155,12 @@ impl PdfView {
         }
         current
             .as_ref()
+            .filter(|_| verb != SecurityVerb::Protect)
             .unwrap_or(&open)
             .update(cx, |input, cx| input.focus(w, cx));
         let read_only = is_read_only_path(&self.path);
         self.permission_dialog = Some(PermissionDialog {
+            verb,
             current,
             open,
             owner,
@@ -205,15 +226,26 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let plan =
-            match PermissionPlan::new(value(&dialog.open), value(&dialog.owner), dialog.allowed) {
-                Ok(plan) => plan,
-                Err(reason) => {
-                    dialog.error = Some(reason.into());
-                    cx.notify();
-                    return;
-                }
-            };
+        let plan = if dialog.verb == SecurityVerb::Unlock {
+            Ok(PermissionPlan::unlock())
+        } else {
+            PermissionPlan::new(value(&dialog.open), value(&dialog.owner), dialog.allowed).and_then(
+                |plan| match dialog.verb {
+                    SecurityVerb::Protect if !plan.protects() => {
+                        Err("Set an open or owner password to protect this PDF")
+                    }
+                    _ => Ok(plan),
+                },
+            )
+        };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(reason) => {
+                dialog.error = Some(reason.into());
+                cx.notify();
+                return;
+            }
+        };
         let request = SavePermissions {
             path: self.path.clone(),
             expected: self.info.stamp,
@@ -294,7 +326,21 @@ impl PdfView {
                         .child(Input::new(field).small().disabled(self.saving_pdf)),
                 )
         };
-        let explanation = "New settings replace existing protection. To remove protection, leave both new passwords blank and allow everything.";
+        let unlock = dialog.verb == SecurityVerb::Unlock;
+        let (title, explanation) = match dialog.verb {
+            SecurityVerb::Edit => (
+                "Edit Permissions",
+                "New settings replace existing protection. To remove protection, leave both new passwords blank and allow everything.",
+            ),
+            SecurityVerb::Protect => (
+                "Protect PDF",
+                "Set a password to open the file, an owner password to control what readers may do, or both.",
+            ),
+            SecurityVerb::Unlock => (
+                "Unlock PDF",
+                "Enter the owner password to remove all password protection.",
+            ),
+        };
         let panel = div()
             .id("pdf-permissions")
             .max_h(gpui::relative(0.8))
@@ -306,18 +352,16 @@ impl PdfView {
             .bg(cx.theme().popover)
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &Escape, w, cx| this.close_permissions(w, cx)))
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Edit Permissions"),
-            )
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .child(explanation)
             .when_some(dialog.current.as_ref(), |el, field| {
                 el.child(row("Current owner password", field))
             })
-            .child(row("New open password", &dialog.open))
-            .child(row("New owner password", &dialog.owner))
-            .child("Allow readers to");
+            .when(!unlock, |el| {
+                el.child(row("New open password", &dialog.open))
+                    .child(row("New owner password", &dialog.owner))
+                    .child("Allow readers to")
+            });
         let mut switches = div().flex().flex_wrap().gap_2();
         for (i, label) in [
             "Print",
@@ -357,8 +401,10 @@ impl PdfView {
                 .is_some_and(|f| f.read(cx).value().is_empty());
         let hint = "Restrictions require an owner password and a compatible reader. Annotations include form filling.";
         panel
-            .child(switches)
-            .child(div().text_color(cx.theme().muted_foreground).child(hint))
+            .when(!unlock, |el| {
+                el.child(switches)
+                    .child(div().text_color(cx.theme().muted_foreground).child(hint))
+            })
             .when_some(dialog.error.clone(), |el, reason| el.child(reason))
             .child(
                 div()

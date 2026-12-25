@@ -34,7 +34,7 @@ Read-only fields are outlined but refuse writes honestly. Permission-restricted 
 
 **Contacts AutoFill** is local and opt-in. Turn on *PDF form AutoFill from local Contacts* in Settings (default off). The first time you then open a text field named like a name, email, phone, address, city, state, ZIP or organization, Omni Pane asks before reading anything; macOS shows its own permission dialog too. Only your own card (the one Contacts marks as yours) is read. Suggestions appear under the field and fill it only when clicked. Nothing leaves the Mac, is logged or is saved apart from the values you accept.
 
-**Save Flattened Copy** bakes every filled value into page content in a sibling copy with no editable widgets.
+**Flatten PDF Copy…** bakes every filled value into page content in a sibling copy with no editable widgets.
 
 ## Redact PDF
 
@@ -69,7 +69,7 @@ Pick a tool — Rectangle, Square, Oval, Circle, Line, Arrow, Ink Sketch, Polygo
 
 Click a shape to select it, drag to move it and drag its handles to resize (lines and arrows by their endpoints). With a shape selected, **Change Markup Color**, **Cycle Shape Fill**, **Cycle Shape Line Width** and **Cycle Text Box Size** restyle it, and Delete or Backspace removes it (not the page). The sidebar lists every shape with **Change color** and **Delete** under the `Shapes` filter. Each change is one undo step in the same history as page edits and highlights.
 
-Shapes are drawn into the page when you save (⌘S) or export a copy, so they print and open everywhere. Omni Pane also stores a small description of them in the page, so shapes and signatures stay selectable and editable after reopening. If another program changes that page's content, they remain visible but are no longer editable. **Save Flattened Copy** and redacted saves leave the description out.
+Shapes are drawn into the page when you save (⌘S) or export a copy, so they print and open everywhere. Omni Pane also stores a small description of them in the page, so shapes and signatures stay selectable and editable after reopening. If another program changes that page's content, they remain visible but are no longer editable. **Flatten PDF Copy…** and redacted saves leave the description out.
 
 ## Signatures
 
@@ -77,15 +77,21 @@ Choose **Capture Signature** from the palette to open the signature panel. Draw 
 
 Saved signatures persist locally in one encrypted container under `Library/Application Support/Omni Pane/signatures/` — AES-256 with every write authenticated (encrypt-then-MAC), the master key held in the macOS Keychain (this device only, never synced). No plain-text signature data is ever written to disk, nothing leaves the machine, and a flipped byte or a foreign key fails honestly instead of decrypting garbage. The panel doubles as the manager: it lists saved signatures with **Place** (centered on the page being viewed) and **Delete** (permanent removal from the encrypted store; the key can stay for future captures).
 
-A placed signature behaves like any other markup object: click to select, drag to move, drag a corner handle to resize, delete from the Highlights & Notes sidebar under the `Shapes` filter. Every place, move, resize and delete is one undo step in the shared history. Ink signatures bake into the page as a black vector stroke; typed signatures bake as a text object sized to the placement — both survive ⌘S and **Save Flattened Copy** as page content, and already-placed signatures keep saving even after their library entry is deleted.
+A placed signature behaves like any other markup object: click to select, drag to move, drag a corner handle to resize, delete from the Highlights & Notes sidebar under the `Shapes` filter. Every place, move, resize and delete is one undo step in the shared history. Ink signatures bake into the page as a black vector stroke; typed signatures bake as a text object sized to the placement — both survive ⌘S and **Flatten PDF Copy…** as page content, and already-placed signatures keep saving even after their library entry is deleted.
 
 ## Edit Permissions
 
 Choose **Edit Permissions…** from the PDF context menu, palette, or Inspector. Set an open password to require it on every reopen. Set a separate owner password to restrict printing, copying text and graphics, adding annotations, inserting or deleting pages, or filling forms. Allowing annotations also permits form filling. Readers enforce these restrictions, so use an open password for confidentiality. An owner password alone lets anyone read the document.
 
-New settings replace the entire security configuration. Enter any passwords you want to keep again. Use up to 127 printable ASCII characters per new password. If you set only an open password, it also authorizes later security changes. To remove protection, enter the current owner password, leave both new fields empty, and allow every action.
+New settings replace the entire security configuration. Enter any passwords you want to keep again. Passwords may use any language: they are SASLprep-normalized UTF-8 of up to 127 bytes, without control characters. If you set only an open password, it also authorizes later security changes. To remove protection, enter the current owner password, leave both new fields empty, and allow every action.
 
 **Save PDF** updates the original and reloads it, prompting for the new open password if set. **Export Copy** writes all pages to a new sibling and keeps unsaved page edits in the current tab. Both include pending page edits. Cancel discards the dialog. Rewriting a signed document can invalidate its signature.
+
+**Protect PDF…** opens the same settings ready for new passwords and needs at least one. **Unlock PDF…** asks only for the current owner password and removes all protection with **Save PDF** or **Export Copy**. A file with an open password has to be opened first.
+
+## Flatten a copy
+
+**Flatten PDF Copy…** writes `name-flattened.pdf` with annotations and form fields baked into fixed page content, using PDFium's page flatten. **Display** keeps what is shown on screen; **Print** keeps only what is marked for printing. Links, the form and pop-up note windows are removed. Unsaved edits are included, existing files are never overwritten and the original is untouched. Locked PDFs and pending redactions are refused.
 
 ## Export a copy
 

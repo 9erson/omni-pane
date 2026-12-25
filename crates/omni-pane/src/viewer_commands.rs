@@ -535,6 +535,9 @@ pub(crate) enum PdfCommand {
     /// points → inches → centimeters → points.
     CycleMetricsUnit,
     EditPermissions,
+    /// #590: direct password protection and removal.
+    ProtectPdf,
+    UnlockPdf,
     AddWatermark,
     EditPageLabels,
     AddPageNumbers,

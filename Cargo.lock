@@ -5810,6 +5810,7 @@ dependencies = [
  "sevenz-rust2",
  "sha2 0.10.9",
  "similar",
+ "stringprep",
  "subsetter",
  "svg2pdf",
  "tar",

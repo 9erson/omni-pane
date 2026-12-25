@@ -1591,6 +1591,16 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
+        "Protect PDF…",
+        pdf(PdfCommand::ProtectPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
+        "Unlock PDF…",
+        pdf(PdfCommand::UnlockPdf),
+        CommandScope::Viewer(ViewerKind::Pdf),
+    ),
+    spec(
         "Edit Permissions…",
         pdf(PdfCommand::EditPermissions),
         CommandScope::Viewer(ViewerKind::Pdf),
@@ -1667,7 +1677,7 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
         CommandScope::Viewer(ViewerKind::Pdf),
     ),
     spec(
-        "Save Flattened PDF Copy",
+        "Flatten PDF Copy…",
         pdf(PdfCommand::SaveFlattenedCopy),
         CommandScope::Viewer(ViewerKind::Pdf),
     ),

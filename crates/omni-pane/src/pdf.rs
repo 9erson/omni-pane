@@ -2,6 +2,7 @@ mod autofill;
 mod crop;
 mod draw;
 mod export;
+mod flatten;
 #[cfg(test)]
 pub(crate) mod form_window_tests;
 mod forms;
@@ -507,6 +508,7 @@ enum WorkerReq {
     SaveFlattenedCopy {
         doc_id: u64,
         source: PathBuf,
+        mode: omni_core::pdf_flatten::FlattenMode,
         reply: oneshot::Sender<Result<PathBuf, String>>,
     },
     /// Extract every AcroForm widget (#446) for the form layer; the
@@ -1080,12 +1082,13 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
             WorkerReq::SaveFlattenedCopy {
                 doc_id,
                 source,
+                mode,
                 reply,
             } => {
                 let result = docs
                     .get(&doc_id)
                     .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| markup::flatten_in_worker(pdfium, doc))
+                    .and_then(|doc| flatten::in_worker(pdfium, doc, mode))
                     .and_then(|bytes| {
                         let stem = source
                             .file_stem()
@@ -1677,6 +1680,21 @@ fn save_pdf_atomic(path: &Path, bytes: &[u8], expected: Option<Stamp>) -> Result
     result
 }
 
+/// PDF 2.0 passwords are hashed in their SASLprep form (#590); older files
+/// take the bytes as typed, so those are tried first.
+fn load_with_password<'a>(
+    pdfium: &'a Pdfium,
+    bytes: Vec<u8>,
+    password: &str,
+) -> Result<PdfDocument<'a>, PdfiumError> {
+    match omni_core::pdf_permissions::normalize_password(password) {
+        Ok(normalized) if normalized != password => pdfium
+            .load_pdf_from_byte_vec(bytes.clone(), Some(password))
+            .or_else(|_| pdfium.load_pdf_from_byte_vec(bytes, Some(&normalized))),
+        _ => pdfium.load_pdf_from_byte_vec(bytes, Some(password)),
+    }
+}
+
 fn open_document_in_worker<'a>(
     pdfium: &'a Pdfium,
     docs: &mut HashMap<u64, PdfDocument<'a>>,
@@ -1730,7 +1748,7 @@ fn open_document_in_worker<'a>(
         }
         let mut bytes = Vec::new();
         match fs::File::open(path).and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes)) {
-            Ok(n) if n as u64 == file_size => pdfium.load_pdf_from_byte_vec(bytes, Some(password)),
+            Ok(n) if n as u64 == file_size => load_with_password(pdfium, bytes, password),
             _ => {
                 return OpenOutcome {
                     stamp,
@@ -4542,71 +4560,6 @@ impl PdfView {
         cx.notify();
     }
 
-    /// Save Flattened Copy (#442): bake every markup annotation into page
-    /// content in a never-overwrite sibling PDF. The live document and the
-    /// original file are never touched. Pending redaction marks (#445)
-    /// refuse honestly: a flattened delivery must keep the redaction
-    /// guarantee, and the flatten path would otherwise ship a black box
-    /// over intact text. Apply (or remove) the marks first.
-    fn save_flattened_copy(&mut self, cx: &mut Context<Self>) {
-        if self.session.is_dirty() && !self.pending_redactions().is_empty() {
-            self.edit_status = Some(
-                "Apply or remove the pending redactions before saving a flattened copy".to_owned(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(doc) = self.doc.as_ref() else {
-            self.edit_status = Some("Open a readable PDF before saving a copy".to_owned());
-            cx.notify();
-            return;
-        };
-        if self.info.protected {
-            self.edit_status =
-                Some("Locked PDF · saving a copy of a protected document is disabled".to_owned());
-            cx.notify();
-            return;
-        }
-        if self.page_mutation {
-            self.edit_status = Some("Page edit in progress".to_owned());
-            cx.notify();
-            return;
-        }
-        let doc_id = doc.id;
-        let source = self.path.clone();
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .tx
-            .send(WorkerReq::SaveFlattenedCopy {
-                doc_id,
-                source: source.clone(),
-                reply: tx,
-            })
-            .is_ok();
-        self.edit_status = Some("Saving flattened copy…".to_owned());
-        let generation = self.shell.watch.generation();
-        cx.spawn(async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
-            let result = crate::import_copy::place_copy(result, cx).await;
-            let _ = weak.update(cx, |this, cx| {
-                if !this.shell.watch.fresh(generation) {
-                    return;
-                }
-                this.edit_status = Some(match result {
-                    Ok(path) => format!("Saved flattened copy · {}", name(&path)),
-                    Err(reason) => format!("Flattened copy failed · {reason}"),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// The sidebar's annotations under the active filter, in page order.
     fn filtered_markup(&self) -> Vec<&omni_core::pdf_markup::AnnotationInfo> {
         self.markup
@@ -4683,7 +4636,15 @@ impl PdfView {
                 cx.notify();
             }
             PdfCommand::CancelCrop => {}
-            PdfCommand::EditPermissions => self.edit_permissions(window, cx),
+            PdfCommand::EditPermissions => {
+                self.edit_permissions(permissions::SecurityVerb::Edit, window, cx)
+            }
+            PdfCommand::ProtectPdf => {
+                self.edit_permissions(permissions::SecurityVerb::Protect, window, cx)
+            }
+            PdfCommand::UnlockPdf => {
+                self.edit_permissions(permissions::SecurityVerb::Unlock, window, cx)
+            }
             PdfCommand::EditMetadata => {
                 // Deferred: the sheet reads this view as it opens.
                 if let Some(run) = self.shell.workspace_run.clone() {
@@ -4741,7 +4702,7 @@ impl PdfView {
                 }
             }
             PdfCommand::CycleMarkupFilter => self.cycle_markup_filter(cx),
-            PdfCommand::SaveFlattenedCopy => self.save_flattened_copy(cx),
+            PdfCommand::SaveFlattenedCopy => self.flatten_copy(window, cx),
             // Canvas drawing tools (#443): one command path for the
             // palette, the sidebar toolbar and the shortcuts.
             PdfCommand::DrawRectangle => {
@@ -11143,7 +11104,7 @@ mod tests {
             "the edit survived the save"
         );
 
-        // Save Flattened Copy: a never-overwrite sibling with the markup
+        // Flatten PDF Copy: a never-overwrite sibling with the markup
         // baked into page content and no annotations left.
         let (tx, rx) = oneshot::channel();
         worker
@@ -11151,6 +11112,7 @@ mod tests {
             .send(WorkerReq::SaveFlattenedCopy {
                 doc_id: 4421,
                 source: source.clone(),
+                mode: omni_core::pdf_flatten::FlattenMode::Display,
                 reply: tx,
             })
             .unwrap();
@@ -11391,7 +11353,9 @@ mod tests {
         // A flattened copy keeps the shapes (they are page content, not
         // annotations).
         let doc = docs.get(&4430).expect("document open");
-        let flat_bytes = markup::flatten_in_worker(&pdfium, doc).expect("flatten succeeds");
+        let flat_bytes =
+            flatten::in_worker(&pdfium, doc, omni_core::pdf_flatten::FlattenMode::Display)
+                .expect("flatten succeeds");
         let flat = dir.join("shapes-flattened.pdf");
         fs::write(&flat, flat_bytes).unwrap();
         assert_eq!(
@@ -11522,7 +11486,9 @@ mod tests {
 
         // A flattened copy keeps the signatures: they are page content.
         let doc = docs.get(&4440).expect("document open");
-        let flat_bytes = markup::flatten_in_worker(&pdfium, doc).expect("flatten succeeds");
+        let flat_bytes =
+            flatten::in_worker(&pdfium, doc, omni_core::pdf_flatten::FlattenMode::Display)
+                .expect("flatten succeeds");
         let flat = dir.join("sig-flattened.pdf");
         fs::write(&flat, flat_bytes).unwrap();
         assert_eq!(
@@ -12383,7 +12349,7 @@ mod tests {
             .update(cx, |this, w, cx| {
                 // Dirty keywords block edit_permissions.
                 this.inspect.keywords.draft.add("confidential").unwrap();
-                this.edit_permissions(w, cx);
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
                 assert!(this.permission_dialog.is_none());
                 assert!(
                     this.export_message
@@ -12403,7 +12369,7 @@ mod tests {
                 // Revert keywords, then verify form_draft and shape_text_draft block too.
                 this.inspect.keywords.draft.revert();
                 this.form_draft = true;
-                this.edit_permissions(w, cx);
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
                 assert!(this.permission_dialog.is_none());
                 assert!(
                     this.export_message
@@ -12413,7 +12379,7 @@ mod tests {
                 this.form_draft = false;
 
                 this.shape_text_draft = true;
-                this.edit_permissions(w, cx);
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
                 assert!(this.permission_dialog.is_none());
                 this.shape_text_draft = false;
 
@@ -12421,7 +12387,7 @@ mod tests {
                 // Save PDF while keeping Export Copy available.
                 let original_path = this.path.clone();
                 this.path = original_path.with_extension("ai");
-                this.edit_permissions(w, cx);
+                this.edit_permissions(permissions::SecurityVerb::Edit, w, cx);
                 assert!(
                     this.permission_dialog
                         .as_ref()
@@ -13279,7 +13245,7 @@ mod tests {
             assert!(fields[by_key("Pick#1")].is_checked);
             assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
 
-            // Save Flattened Copy bakes every value into page content.
+            // Flatten PDF Copy bakes every value into page content.
             let rects: Vec<_> = ["FullName#0", "Agree#0", "Pick#1", "Size#0"]
                 .map(|key| fields[by_key(key)].rect)
                 .into();
@@ -13289,6 +13255,7 @@ mod tests {
                 .send(WorkerReq::SaveFlattenedCopy {
                     doc_id: 4461,
                     source: source.clone(),
+                    mode: omni_core::pdf_flatten::FlattenMode::Display,
                     reply: tx,
                 })
                 .unwrap();

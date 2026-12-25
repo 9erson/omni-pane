@@ -10,7 +10,7 @@
 //! module only feeds the models pointer points and routes the results
 //! through the shared page-edit session, so placed signatures are
 //! first-class undoable markup objects that survive ⌘S and bake into
-//! Save Flattened Copy as page content.
+//! Flatten PDF Copy as page content.
 
 use super::*;
 use omni_core::pdf_edit::PdfEditOp;
