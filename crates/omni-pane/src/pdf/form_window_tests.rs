@@ -183,6 +183,15 @@ impl Harness {
         out
     }
 
+    /// Run `body` on the PDFium thread.
+    pub(super) fn on_engine<T: Send + 'static>(
+        &mut self,
+        body: impl FnOnce(&pdfium_render::prelude::Pdfium) -> T + Send + 'static,
+    ) -> T {
+        let doc = self.read(|view| view.doc.clone()).expect("open document");
+        smol::block_on(doc.worker.on_engine(|pdfium| Ok(body(pdfium)))).expect("the PDF worker")
+    }
+
     /// Wait for the real worker thread until `done` holds.
     pub(super) fn settle(&mut self, done: impl Fn(&PdfView) -> bool) {
         for _ in 0..500 {

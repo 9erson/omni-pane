@@ -64,7 +64,8 @@ use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::SetText as _;
-use client::{PdfDocHandle, WorkerClient};
+pub(crate) use client::Reply;
+use client::{Current, PdfDocHandle, WorkerClient};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -387,6 +388,16 @@ struct OpenOutcome {
     stamp: Stamp,
     file_size: u64,
     result: Result<OpenedPdf, String>,
+}
+
+impl OpenOutcome {
+    fn failed(reason: String) -> Self {
+        Self {
+            stamp: Stamp::default(),
+            file_size: 0,
+            result: Err(reason),
+        }
+    }
 }
 
 pub(crate) struct RasterBitmap {
@@ -739,31 +750,43 @@ fn ensure_engine() -> Result<WorkerClient, String> {
     let mut guard = ENGINE
         .lock()
         .map_err(|_| "PDF engine lock poisoned".to_owned())?;
-    if let Some(worker) = guard.as_ref() {
+    running_or_new(&mut guard, start_engine)
+}
+
+/// The connected worker, or a new one if there is none or it stopped, so a
+/// reload is a real retry.
+fn running_or_new(
+    current: &mut Option<WorkerClient>,
+    start: impl FnOnce() -> Result<WorkerClient, String>,
+) -> Result<WorkerClient, String> {
+    if let Some(worker) = current.as_ref().filter(|worker| worker.is_running()) {
         return Ok(worker.clone());
     }
+    *current = None;
+    let worker = start()?;
+    *current = Some(worker.clone());
+    Ok(worker)
+}
+
+fn start_engine() -> Result<WorkerClient, String> {
     let env_override = std::env::var_os("OMNI_PDFIUM_PATH").map(PathBuf::from);
     let exe_path = std::env::current_exe().ok();
     let cwd = std::env::current_dir().ok();
     let candidates =
         candidate_pdfium_paths(env_override.as_deref(), exe_path.as_deref(), cwd.as_deref());
-    let worker = match spawn_worker_from_candidates(candidates.clone()) {
-        Ok(worker) => worker,
-        Err(reason) => {
-            omni_core::observability::error(
-                "omni_pane::pdf",
-                "pdfium_bind_failed",
-                format!("Cannot load the PDF engine: {reason}"),
-                Some(serde_json::json!({
-                    "candidates_tried": candidates.len(),
-                    "reason": reason,
-                })),
-            );
-            return Err(reason);
-        }
-    };
-    *guard = Some(worker.clone());
-    Ok(worker)
+    let worker = spawn_worker_from_candidates(candidates.clone());
+    if let Err(reason) = &worker {
+        omni_core::observability::error(
+            "omni_pane::pdf",
+            "pdfium_bind_failed",
+            format!("Cannot load the PDF engine: {reason}"),
+            Some(serde_json::json!({
+                "candidates_tried": candidates.len(),
+                "reason": reason,
+            })),
+        );
+    }
+    worker
 }
 
 fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<WorkerClient, String> {
@@ -775,7 +798,10 @@ fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<WorkerClient
             Ok(bindings) => {
                 let pdfium = Pdfium::new(bindings);
                 let _ = init_tx.send(Ok(()));
-                run_pdfium_worker(&pdfium, rx);
+                // `rx` outlives `pdfium`: a stopped worker still takes
+                // requests until the library is closed, so a replacement
+                // never starts beside it.
+                run_pdfium_worker(&pdfium, &rx);
             }
             Err(reason) => {
                 let _ = init_tx.send(Err(reason));
@@ -843,7 +869,7 @@ fn redacted_bytes(
     omni_core::pdf_redact::finish_redaction(&scrubbed, &pages)
 }
 
-fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: mpsc::Receiver<WorkerReq>) {
+fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
     let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
     // Documents whose pages carry redaction boxes over intact content.
@@ -2455,7 +2481,6 @@ pub struct PdfView {
     /// turns one page and resets.
     wheel_page_travel: f64,
     doc: Option<Arc<PdfDocHandle>>,
-    worker: Option<WorkerClient>,
     /// Reaches the PDF worker: the shared engine, or a test's fake.
     connect: Arc<dyn Fn() -> Result<WorkerClient, String> + Send + Sync>,
     page_sizes: Vec<(f64, f64)>,
@@ -2828,7 +2853,6 @@ impl PdfView {
             bookmark_editing: None,
             wheel_page_travel: 0.0,
             doc: None,
-            worker: None,
             connect: Arc::new(ensure_engine),
             page_sizes: Vec::new(),
             max_page_width: 612.0,
@@ -3100,30 +3124,16 @@ impl PdfView {
         &self,
         page: u32,
         display_scale: f64,
-    ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, (f64, f64))> {
+    ) -> Option<(Reply<Result<RasterBitmap, String>>, (f64, f64))> {
         let doc = self.doc.as_ref()?;
-        let worker = self.worker.as_ref()?;
         let &(w, h) = self.page_sizes.get(page as usize)?;
-        let (pixel_w, pixel_h) = target_raster_dimensions(w, h, display_scale, self.backing_scale);
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: doc.id,
-                page_index: page,
-                pixel_w,
-                pixel_h,
-                expected_gen: 0,
-                active_gen: Arc::new(AtomicU64::new(0)),
-                reply: tx,
-            })
-            .ok()?;
-        Some((rx, (w, h)))
+        let size = target_raster_dimensions(w, h, display_scale, self.backing_scale);
+        Some((doc.raster(page, size, Current::always()), (w, h)))
     }
 
     pub(crate) fn spawn_inspector_thumbnail(
         &self,
-    ) -> Option<(oneshot::Receiver<Result<RasterBitmap, String>>, String)> {
+    ) -> Option<(Reply<Result<RasterBitmap, String>>, String)> {
         let &(w, h) = self.page_sizes.first()?;
         if w <= 0.0 || h <= 0.0 {
             return None;
@@ -3133,26 +3143,16 @@ impl PdfView {
         let scale = (max_w / w).min(max_h / h).max(0.05);
         let pixel_w = (w * scale).round().clamp(16.0, max_w) as u32;
         let pixel_h = (h * scale).round().clamp(16.0, max_h) as u32;
-        let (tx, rx) = oneshot::channel();
-        self.worker
+        let reply = self
+            .doc
             .as_ref()?
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: self.doc.as_ref()?.id,
-                page_index: 0,
-                pixel_w,
-                pixel_h,
-                expected_gen: 0,
-                active_gen: Arc::new(AtomicU64::new(0)),
-                reply: tx,
-            })
-            .ok()?;
+            .raster(0, (pixel_w, pixel_h), Current::always());
         let subtitle = format!(
             "{} page{}",
             self.page_sizes.len(),
             if self.page_sizes.len() == 1 { "" } else { "s" }
         );
-        Some((rx, subtitle))
+        Some((reply, subtitle))
     }
 
     pub(crate) fn bitmap_to_render_image(bitmap: RasterBitmap) -> Option<Arc<RenderImage>> {
@@ -3334,6 +3334,23 @@ impl PdfView {
             .store(self.raster_generation, Ordering::Relaxed);
         self.in_flight.clear();
         self.raster_generation
+    }
+
+    /// A background read came back empty: say so if the engine stopped.
+    fn note_stopped_engine(&mut self, cx: &mut Context<Self>) {
+        let stopped = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| !doc.worker.is_running());
+        if stopped && self.export_message.as_deref() != Some(client::ENGINE_STOPPED) {
+            self.export_message = Some(client::ENGINE_STOPPED.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Page reads lapse when the raster generation moves on.
+    fn raster_current(&self) -> Current {
+        Current::new(self.raster_generation, &self.active_raster_gen)
     }
 
     fn schedule_zoom_reraster(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3976,23 +3993,10 @@ impl PdfView {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::ProbeFile {
-                path: path.clone(),
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.worker.probe(path.clone());
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -4151,27 +4155,19 @@ impl PdfView {
             let reason = "Open a readable PDF before saving".to_owned();
             return Task::ready(Err(reason));
         };
-        let worker = doc.worker.tx.clone();
+        let doc = doc.clone();
         let scrubbed = !redactions.is_empty();
-        let (reply, rx) = oneshot::channel();
-        let request = WorkerReq::SaveDocument {
-            doc_id: doc.id,
-            path: self.path.clone(),
-            expected: self.info.stamp,
-            redactions,
-            check: check.clone(),
-            reply,
-        };
+        let (path, expected) = (self.path.clone(), self.info.stamp);
+        let verify = check.clone();
         let generation = self.shell.watch.generation();
         self.shell.run_save_reply(
             cx,
             |this| &mut this.shell,
             Self::save_plan(),
             move |_| {
-                // A request nobody takes drops its reply channel.
-                let _ = worker.send(request);
+                let reply = doc.save(path, expected, redactions, verify);
                 async move {
-                    crate::save_flow::worker_reply(rx, "PDF worker unavailable")
+                    reply
                         .await
                         .map(|outcome| (outcome.file_size, outcome.stamp))
                 }
@@ -4292,30 +4288,11 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let doc_id = doc.id;
-        let source = self.path.clone();
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::SaveCopy {
-                doc_id,
-                source: source.clone(),
-                suffix,
-                redactions,
-                check: check.clone(),
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.save_copy(self.path.clone(), suffix, redactions, check.clone());
         self.edit_status = Some(busy_status.to_owned());
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {
@@ -4613,23 +4590,10 @@ impl PdfView {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let doc_id = doc.id;
-        let expected_gen = self.active_raster_gen.load(Ordering::Relaxed);
-        let active_gen = self.active_raster_gen.clone();
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::ExtractAnnotations {
-                doc_id,
-                expected_gen,
-                active_gen,
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.annotations(self.raster_current());
         self.markup_in_flight = true;
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent { rx.await.unwrap_or(None) } else { None };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.markup_in_flight = false;
                 if let Some(list) = result {
@@ -5389,8 +5353,6 @@ impl PdfView {
         } else {
             format!("Export PDF ({range})")
         };
-        let sender = Arc::new(Mutex::new(doc.worker.tx.clone()));
-        let keep_doc = Arc::new(Mutex::new(doc));
         let review_slot: Arc<Mutex<Option<Arc<ocr::Review>>>> = Default::default();
         let review_writer = review_slot.clone();
         let range_label = range.clone();
@@ -5401,7 +5363,6 @@ impl PdfView {
             vec![source],
             move |ctx, src| {
                 ctx.check()?;
-                let _hold_doc = keep_doc.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let written = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
                 let export = Export {
                     review: review.clone(),
@@ -5418,30 +5379,15 @@ impl PdfView {
                 let result = if format == Format::Recognize {
                     // Cold-starting Vision may take seconds. Keep the PDFium thread
                     // available to render, search, or close documents during OCR.
-                    let worker_tx = sender.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let progress = |page: usize, total: usize| {
                         ctx.step(format!("Recognizing page {page} of {total}…"));
                         ctx.fraction((page - 1) as f32 / total as f32);
                         let _ = page_tx.unbounded_send((page, total));
                     };
-                    smol::block_on(export.recognize(doc_id, worker_tx, &options, &progress))
+                    smol::block_on(export.recognize(&doc, &options, &progress))
                 } else {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    let sent = sender.lock().unwrap_or_else(|e| e.into_inner()).send(
-                        WorkerReq::ExportPages {
-                            doc_id,
-                            export,
-                            reply: reply_tx,
-                        },
-                    );
-                    if sent.is_err() {
-                        Err("PDF engine unavailable".into())
-                    } else {
-                        smol::block_on(reply_rx)
-                            .unwrap_or_else(|_| Err("PDF engine unavailable".into()))
-                    }
+                    smol::block_on(doc.export(export))
                 };
-                drop(_hold_doc);
                 match result {
                     Ok(export::Output::Review(recognized)) => {
                         *review_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(recognized);
@@ -5732,7 +5678,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+        let Some(doc) = self.doc.clone() else {
             self.searching = false;
             cx.notify();
             return;
@@ -5742,28 +5688,10 @@ impl PdfView {
         cx.notify();
 
         let generation = self.shell.watch.generation();
-        let doc_id = doc.id;
-        let active_gen = self.active_search_gen.clone();
-        let work = cx.background_executor().spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            if worker
-                .tx
-                .send(WorkerReq::Search {
-                    doc_id,
-                    query,
-                    expected_gen: search_gen,
-                    active_gen,
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return None;
-            }
-            rx.await.ok().flatten()
-        });
+        let reply = doc.search(query, Current::new(search_gen, &self.active_search_gen));
 
         cx.spawn_in(window, async move |weak, cx| {
-            let outcome = work.await;
+            let outcome = reply.await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation)
                     || this.search_generation != search_gen
@@ -5797,6 +5725,8 @@ impl PdfView {
                         let target_page = this.search_matches[idx].page;
                         this.jump(target_page, ScrollStrategy::Center);
                     }
+                } else {
+                    this.note_stopped_engine(cx);
                 }
                 cx.notify();
             });
@@ -5916,61 +5846,26 @@ impl PdfView {
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
         let connect = self.connect.clone();
         let work = cx.background_executor().spawn(async move {
-            let worker = match connect() {
-                Ok(worker) => worker,
-                Err(reason) => {
-                    let meta = fs::metadata(&path).ok();
-                    let file_size = meta.as_ref().map_or(0, fs::Metadata::len);
-                    let stamp = meta.as_ref().map(Stamp::from_metadata).unwrap_or_default();
-                    return (
-                        None,
-                        OpenOutcome {
-                            stamp,
-                            file_size,
-                            result: Err(reason),
-                        },
-                    );
+            let (handle, mut outcome) = match connect() {
+                Ok(worker) => {
+                    let handle = Arc::new(PdfDocHandle { id: doc_id, worker });
+                    let opened = handle.worker.open(doc_id, path.clone(), password);
+                    (Some(handle), opened.await)
                 }
+                Err(reason) => (None, OpenOutcome::failed(reason)),
             };
-            let handle = Arc::new(PdfDocHandle {
-                id: doc_id,
-                worker: worker.clone(),
-            });
-            let (tx, rx) = oneshot::channel();
-            if worker
-                .tx
-                .send(WorkerReq::Open {
-                    doc_id,
-                    path,
-                    password,
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    None,
-                    OpenOutcome {
-                        stamp: Stamp::default(),
-                        file_size: 0,
-                        result: Err("PDF worker unavailable".to_owned()),
-                    },
-                );
+            // Without the worker's own look at the file, take one here: the
+            // watch then waits for a change instead of retrying at once.
+            if outcome.result.is_err() && outcome.stamp == Stamp::default() {
+                let meta = fs::metadata(&path).ok();
+                outcome.file_size = meta.as_ref().map_or(0, fs::Metadata::len);
+                outcome.stamp = meta.as_ref().map(Stamp::from_metadata).unwrap_or_default();
             }
-            match rx.await {
-                Ok(outcome) => (Some((worker, handle)), outcome),
-                Err(_) => (
-                    None,
-                    OpenOutcome {
-                        stamp: Stamp::default(),
-                        file_size: 0,
-                        result: Err("PDF worker disconnected".to_owned()),
-                    },
-                ),
-            }
+            (handle, outcome)
         });
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (handles, outcome) = work.await;
+            let (handle, outcome) = work.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -5987,10 +5882,7 @@ impl PdfView {
                 this.load_inspector_metadata(cx);
                 match outcome.result {
                     Ok(opened) => {
-                        if let Some((worker, doc)) = handles {
-                            this.worker = Some(worker);
-                            this.doc = Some(doc);
-                        }
+                        this.doc = handle;
                         let last_page = (opened.page_sizes.len().saturating_sub(1)) as u32;
                         let clamped_page = this.current_page.min(last_page);
                         let need_scroll = this.pending_scroll_page.take().is_some()
@@ -6224,7 +6116,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+        let Some(doc) = self.doc.clone() else {
             return;
         };
         let Some(&(page_w, page_h)) = self.page_sizes.get(page_index as usize) else {
@@ -6244,27 +6136,14 @@ impl PdfView {
 
         let generation = self.shell.watch.generation();
         let raster_gen = self.raster_generation;
-        let active_gen = self.active_raster_gen.clone();
-        let doc_id = doc.id;
+        let current = self.raster_current();
         // Dark appearance (#437) transforms bitmaps at raster time so the
         // toggle is live without touching the file on disk.
         let dark = self.dark_appearance;
 
+        let reply = doc.raster(page_index, (pixel_w, pixel_h), current);
         let work = cx.background_executor().spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::Raster {
-                    doc_id,
-                    page_index,
-                    pixel_w,
-                    pixel_h,
-                    expected_gen: raster_gen,
-                    active_gen,
-                    reply: tx,
-                })
-                .ok()?;
-            let bitmap = rx.await.ok()?.ok()?;
+            let bitmap = reply.await.ok()?;
             let mut bgra = bitmap.bgra;
             if dark {
                 omni_core::pdf_reading::dark_appearance_bgra(&mut bgra);
@@ -6295,6 +6174,8 @@ impl PdfView {
                         cx.drop_image(old, Some(window));
                     }
                     cx.notify();
+                } else {
+                    this.note_stopped_engine(cx);
                 }
             });
         })
@@ -6310,33 +6191,17 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(doc), Some(worker)) = (self.doc.clone(), self.worker.clone()) else {
+        let Some(doc) = self.doc.clone() else {
             return;
         };
         self.text_in_flight.insert(page_index);
 
         let generation = self.shell.watch.generation();
         let raster_gen = self.raster_generation;
-        let active_gen = self.active_raster_gen.clone();
-        let doc_id = doc.id;
-
-        let work = cx.background_executor().spawn(async move {
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::ExtractText {
-                    doc_id,
-                    page_index,
-                    expected_gen: raster_gen,
-                    active_gen,
-                    reply: tx,
-                })
-                .ok()?;
-            rx.await.ok().flatten()
-        });
+        let reply = doc.text(page_index, self.raster_current());
 
         cx.spawn_in(window, async move |weak, cx| {
-            let outcome = work.await;
+            let outcome = reply.await;
             let _ = weak.update_in(cx, |this, _window, cx| {
                 this.text_in_flight.remove(&page_index);
                 let fresh =
@@ -9067,16 +8932,12 @@ mod tests {
         )
         .unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9001,
-                password: None,
-                path: valid_path,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9001,
+            password: None,
+            path: valid_path,
+            reply,
+        });
         let outcome = smol::block_on(rx).unwrap();
         let opened = outcome.result.expect("valid PDF should open");
         assert_eq!(opened.page_sizes.len(), 3);
@@ -9086,35 +8947,27 @@ mod tests {
 
         // Raster page 0 on demand.
         let active_gen = Arc::new(AtomicU64::new(1));
-        let (rtx, rrx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: 9001,
-                page_index: 0,
-                pixel_w: 306,
-                pixel_h: 396,
-                expected_gen: 1,
-                active_gen: active_gen.clone(),
-                reply: rtx,
-            })
-            .unwrap();
+        let rrx = worker.request(|reply| WorkerReq::Raster {
+            doc_id: 9001,
+            page_index: 0,
+            pixel_w: 306,
+            pixel_h: 396,
+            expected_gen: 1,
+            active_gen: active_gen.clone(),
+            reply,
+        });
         let bitmap = smol::block_on(rrx).unwrap().expect("page 0 should raster");
         assert_eq!((bitmap.width, bitmap.height), (306, 396));
         assert_eq!(bitmap.bgra.len(), 306 * 396 * 4);
 
         // Search across all 3 pages and verify match pages and normalized highlight rects.
-        let (stx, srx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Search {
-                doc_id: 9001,
-                query: "gamma".into(),
-                expected_gen: 1,
-                active_gen,
-                reply: stx,
-            })
-            .unwrap();
+        let srx = worker.request(|reply| WorkerReq::Search {
+            doc_id: 9001,
+            query: "gamma".into(),
+            expected_gen: 1,
+            active_gen,
+            reply,
+        });
         let matches = smol::block_on(srx)
             .unwrap()
             .expect("search should complete");
@@ -9129,21 +8982,17 @@ mod tests {
             }
         }
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9001 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9001 }));
 
         // Corrupt PDF returns a clean error string.
         let corrupt_path = dir.join("corrupt.pdf");
         fs::write(&corrupt_path, b"%PDF-1.4\nnot a valid xref").unwrap();
-        let (ctx_tx, ctx_rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9002,
-                password: None,
-                path: corrupt_path,
-                reply: ctx_tx,
-            })
-            .unwrap();
+        let ctx_rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9002,
+            password: None,
+            path: corrupt_path,
+            reply,
+        });
         let corrupt_outcome = smol::block_on(ctx_rx).unwrap();
         assert!(corrupt_outcome.result.is_err());
 
@@ -9167,16 +9016,12 @@ mod tests {
             .as_bytes(),
         );
         fs::write(&encrypted_path, enc_pdf).unwrap();
-        let (etx, erx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9003,
-                password: None,
-                path: encrypted_path,
-                reply: etx,
-            })
-            .unwrap();
+        let erx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9003,
+            password: None,
+            path: encrypted_path,
+            reply,
+        });
         let enc_outcome = smol::block_on(erx).unwrap();
         assert_eq!(enc_outcome.result.err().as_deref(), Some(ENCRYPTED_REASON));
 
@@ -9198,30 +9043,22 @@ mod tests {
         )
         .unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9300,
-                password: None,
-                path: pdf_path,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9300,
+            password: None,
+            path: pdf_path,
+            reply,
+        });
         smol::block_on(rx).unwrap().result.expect("PDF opens");
 
         let active_gen = Arc::new(AtomicU64::new(1));
-        let (ttx, trx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ExtractText {
-                doc_id: 9300,
-                page_index: 0,
-                expected_gen: 1,
-                active_gen,
-                reply: ttx,
-            })
-            .unwrap();
+        let trx = worker.request(|reply| WorkerReq::ExtractText {
+            doc_id: 9300,
+            page_index: 0,
+            expected_gen: 1,
+            active_gen,
+            reply,
+        });
         let ExtractedPage {
             info,
             layout,
@@ -9265,7 +9102,7 @@ mod tests {
         assert_eq!(rects.len(), 1);
         assert_eq!(rects[0].line, 0);
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9300 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9300 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9335,16 +9172,12 @@ mod tests {
         let pdf_path = dir.join("labels.pdf");
         fs::write(&pdf_path, build_labeled_test_pdf()).unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9600,
-                password: None,
-                path: pdf_path,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9600,
+            password: None,
+            path: pdf_path,
+            reply,
+        });
         let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
         // Labels follow the /PageLabels Nums tree: the "Cover" prefix range
         // extends through page 1 (until the next range starts), then roman
@@ -9363,23 +9196,19 @@ mod tests {
         assert_eq!(labels.label_for(2), "i");
 
         let active_gen = Arc::new(AtomicU64::new(1));
-        let (ttx, trx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ExtractText {
-                doc_id: 9600,
-                page_index: 0,
-                expected_gen: 1,
-                active_gen,
-                reply: ttx,
-            })
-            .unwrap();
+        let trx = worker.request(|reply| WorkerReq::ExtractText {
+            doc_id: 9600,
+            page_index: 0,
+            expected_gen: 1,
+            active_gen,
+            reply,
+        });
         let ExtractedPage { info, .. } = smol::block_on(trx).unwrap().expect("page 0 extracts");
         // Page boxes in PDF points for the metrics inspector.
         assert_eq!(info.media_box, Some((0.0, 0.0, 612.0, 792.0)));
         assert_eq!(info.crop_box, Some((18.0, 18.0, 594.0, 774.0)));
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9600 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9600 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9445,31 +9274,23 @@ mod tests {
         let pdf_path = dir.join("linked.pdf");
         fs::write(&pdf_path, build_linked_test_pdf()).unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9400,
-                password: None,
-                path: pdf_path,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9400,
+            password: None,
+            path: pdf_path,
+            reply,
+        });
         smol::block_on(rx).unwrap().result.expect("PDF opens");
 
         let active_gen = Arc::new(AtomicU64::new(1));
         for page_index in 0..2u32 {
-            let (ttx, trx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::ExtractText {
-                    doc_id: 9400,
-                    page_index,
-                    expected_gen: 1,
-                    active_gen: active_gen.clone(),
-                    reply: ttx,
-                })
-                .unwrap();
+            let trx = worker.request(|reply| WorkerReq::ExtractText {
+                doc_id: 9400,
+                page_index,
+                expected_gen: 1,
+                active_gen: active_gen.clone(),
+                reply,
+            });
             let ExtractedPage { links, .. } =
                 smol::block_on(trx).unwrap().expect("page extraction");
             if page_index == 0 {
@@ -9497,7 +9318,7 @@ mod tests {
             }
         }
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9400 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9400 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10005,22 +9826,17 @@ mod tests {
         let pdf_bytes = build_searchable_test_pdf(&["one", "two", "three"]);
         fs::write(&pdf_path, &pdf_bytes).unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9100,
-                password: None,
-                path: pdf_path.clone(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9100,
+            password: None,
+            path: pdf_path.clone(),
+            reply,
+        });
         let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
         assert_eq!(opened.page_sizes.len(), 3);
         assert_eq!(opened.page_sizes[0], (612.0, 792.0));
 
         let run = |format, pages, cancelled| {
-            let (tx, rx) = oneshot::channel();
             let export = Export {
                 review: None,
                 source: pdf_path.clone(),
@@ -10033,14 +9849,11 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(cancelled)),
                 written: Default::default(),
             };
-            worker
-                .tx
-                .send(WorkerReq::ExportPages {
-                    doc_id: 9100,
-                    export,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::ExportPages {
+                doc_id: 9100,
+                export,
+                reply,
+            });
             smol::block_on(rx).unwrap()
         };
         run(Format::Png, vec![0, 2], false).unwrap();
@@ -10054,16 +9867,12 @@ mod tests {
             fs::read_to_string(dir.join("export-text.txt")).unwrap(),
             "three\n\x0c\none"
         );
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::PrepareScan {
-                doc_id: 9100,
-                index: 0,
-                mode: Default::default(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::PrepareScan {
+            doc_id: 9100,
+            index: 0,
+            mode: Default::default(),
+            reply,
+        });
         // A digital page is left alone by the default page mode.
         assert!(matches!(
             smol::block_on(rx).unwrap(),
@@ -10078,35 +9887,27 @@ mod tests {
             (Format::Merge, "merged", 5),
         ] {
             run(format, vec![2, 0], false).unwrap();
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::Open {
-                    doc_id: 9101,
-                    path: dir.join(format!("export-{stem}.pdf")),
-                    password: None,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::Open {
+                doc_id: 9101,
+                path: dir.join(format!("export-{stem}.pdf")),
+                password: None,
+                reply,
+            });
             let copy = smol::block_on(rx).unwrap().result.unwrap();
             assert_eq!(copy.page_sizes.len(), total);
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::Search {
-                    doc_id: 9101,
-                    query: "three".into(),
-                    expected_gen: 1,
-                    active_gen: Arc::new(AtomicU64::new(1)),
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::Search {
+                doc_id: 9101,
+                query: "three".into(),
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply,
+            });
             let matches = smol::block_on(rx).unwrap().unwrap();
             assert_eq!(matches.first().map(|m| m.page), Some(0));
             if format == Format::Rotate {
                 assert_eq!(copy.page_sizes[0], (792., 612.));
             }
-            worker.tx.send(WorkerReq::Close { doc_id: 9101 }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id: 9101 }));
         }
         // Each PNG is at 2x page scale: 1224x1584 for a 612x792 page.
         for page in [1u32, 3] {
@@ -10128,7 +9929,7 @@ mod tests {
                 .unwrap()
                 .contains("changed on disk")
         );
-        worker.tx.send(WorkerReq::Close { doc_id: 9100 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9100 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10150,22 +9951,17 @@ mod tests {
             .replace("612 792", "015 020");
         fs::write(&pdf_path, tiny).unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9200,
-                password: None,
-                path: pdf_path.clone(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9200,
+            password: None,
+            path: pdf_path.clone(),
+            reply,
+        });
         let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
         assert_eq!(opened.page_sizes.len(), page_count);
 
         let plan = omni_core::media_transforms::pdf_export_plan(page_count, None);
         assert!(plan.truncated);
-        let (tx, rx) = oneshot::channel();
         let export = Export {
             review: None,
             source: pdf_path,
@@ -10178,14 +9974,11 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             written: Default::default(),
         };
-        worker
-            .tx
-            .send(WorkerReq::ExportPages {
-                doc_id: 9200,
-                export,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::ExportPages {
+            doc_id: 9200,
+            export,
+            reply,
+        });
         smol::block_on(rx).unwrap().expect("export succeeds");
         for page in 1..=omni_core::media_transforms::PDF_EXPORT_PAGE_CAP as u32 {
             assert!(dir.join(format!("capped-page-{page}.png")).exists());
@@ -10198,7 +9991,7 @@ mod tests {
             .exists()
         );
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9200 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9200 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10222,20 +10015,15 @@ mod tests {
         let pdf_bytes = build_searchable_test_pdf(&["alpha", "beta"]);
         fs::write(&pdf_path, &pdf_bytes).unwrap();
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9500,
-                password: None,
-                path: pdf_path.clone(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9500,
+            password: None,
+            path: pdf_path.clone(),
+            reply,
+        });
         let opened = smol::block_on(rx).unwrap().result.expect("PDF opens");
 
         let run = |pages: Vec<u32>, filter, cancelled| {
-            let (tx, rx) = oneshot::channel();
             let export = Export {
                 review: None,
                 source: pdf_path.clone(),
@@ -10248,14 +10036,11 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(cancelled)),
                 written: Default::default(),
             };
-            worker
-                .tx
-                .send(WorkerReq::ExportPages {
-                    doc_id: 9500,
-                    export,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::ExportPages {
+                doc_id: 9500,
+                export,
+                reply,
+            });
             smol::block_on(rx).unwrap()
         };
 
@@ -10264,19 +10049,15 @@ mod tests {
         assert!(copy_path.exists(), "sibling copy published");
 
         // The copy reopens in the PDF worker with the selected page order.
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 9501,
-                password: None,
-                path: copy_path.clone(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 9501,
+            password: None,
+            path: copy_path.clone(),
+            reply,
+        });
         let copy = smol::block_on(rx).unwrap().result.expect("copy reopens");
         assert_eq!(copy.page_sizes.len(), 2);
-        worker.tx.send(WorkerReq::Close { doc_id: 9501 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9501 }));
 
         // The source bytes are untouched.
         assert_eq!(fs::read(&pdf_path).unwrap(), pdf_bytes);
@@ -10286,7 +10067,7 @@ mod tests {
         assert!(run(vec![0], Some(gray_tone), true).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), files_before);
 
-        worker.tx.send(WorkerReq::Close { doc_id: 9500 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 9500 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10516,32 +10297,24 @@ mod tests {
     /// Which page holds `needle`, via the same worker search the viewer
     /// uses. `None` when no page matches.
     fn page_of_needle(worker: &WorkerClient, doc_id: u64, needle: &str) -> Option<u32> {
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Search {
-                doc_id,
-                query: needle.to_owned(),
-                expected_gen: 1,
-                active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Search {
+            doc_id,
+            query: needle.to_owned(),
+            expected_gen: 1,
+            active_gen: Arc::new(AtomicU64::new(1)),
+            reply,
+        });
         let matches = smol::block_on(rx).unwrap()?;
         matches.first().map(|m| m.page)
     }
 
     fn mutate(worker: &WorkerClient, doc_id: u64, mutation: PageMutation) -> LayoutSnapshot {
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::MutatePages {
-                doc_id,
-                mutation,
-                marked: false,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::MutatePages {
+            doc_id,
+            mutation,
+            marked: false,
+            reply,
+        });
         smol::block_on(rx)
             .unwrap()
             .expect("mutation should succeed")
@@ -10549,16 +10322,12 @@ mod tests {
     }
 
     fn open_for_edit(worker: &WorkerClient, doc_id: u64, path: PathBuf) -> (Stamp, usize) {
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id,
-                password: None,
-                path,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id,
+            password: None,
+            path,
+            reply,
+        });
         let outcome = smol::block_on(rx).unwrap();
         let opened = outcome.result.expect("fixture should open");
         (opened.info.stamp, opened.page_sizes.len())
@@ -10575,21 +10344,17 @@ mod tests {
         let (stamp, _) = open_for_edit(&worker, 4480, path.clone());
         mutate(&worker, 4480, PageMutation::Delete { indices: vec![0] });
         let write = |doc_id, path: &Path, expected, copy, owner: &str, plan| {
-            let (reply, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::SetPermissions {
-                    doc_id,
-                    request: permissions::SavePermissions {
-                        path: path.to_owned(),
-                        expected,
-                        copy,
-                        current_owner: owner.into(),
-                        plan,
-                    },
-                    reply,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::SetPermissions {
+                doc_id,
+                request: permissions::SavePermissions {
+                    path: path.to_owned(),
+                    expected,
+                    copy,
+                    current_owner: owner.into(),
+                    plan,
+                },
+                reply,
+            });
             smol::block_on(rx).unwrap()
         };
         let plan = PermissionPlan::new(
@@ -10601,16 +10366,12 @@ mod tests {
         let (copy, _) = write(4480, &path, stamp, true, "", plan).unwrap();
         assert_eq!(fs::read(&path).unwrap(), source);
         let open = |password: Option<&str>| {
-            let (reply, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::Open {
-                    doc_id: 4481,
-                    path: copy.clone(),
-                    password: password.map(str::to_owned),
-                    reply,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::Open {
+                doc_id: 4481,
+                path: copy.clone(),
+                password: password.map(str::to_owned),
+                reply,
+            });
             smol::block_on(rx).unwrap().result
         };
         assert!(open(None).is_err());
@@ -10631,7 +10392,7 @@ mod tests {
         assert!(matches!(stale, Err(SaveFailure::Conflict(_))));
         assert_eq!(fs::read(&copy).unwrap(), source);
         for doc_id in [4480, 4481] {
-            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id }));
         }
         let _ = fs::remove_dir_all(dir);
     }
@@ -10651,29 +10412,21 @@ mod tests {
             [false, false, false, true, true],
         )
         .unwrap();
-        let (reply, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SetPermissions {
-                doc_id: 4490,
-                request: permissions::SavePermissions {
-                    path: path.clone(),
-                    expected: stamp,
-                    copy: true,
-                    current_owner: String::new(),
-                    plan,
-                },
-                reply,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SetPermissions {
+            doc_id: 4490,
+            request: permissions::SavePermissions {
+                path: path.clone(),
+                expected: stamp,
+                copy: true,
+                current_owner: String::new(),
+                plan,
+            },
+            reply,
+        });
         let (copy, _) = smol::block_on(rx).unwrap().unwrap();
         let (opened_stamp, _) = open_for_edit(&worker, 4491, copy.clone());
         assert!(opened_stamp.exists);
-        let (reply, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::InspectPermissions { path: copy, reply })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::InspectPermissions { path: copy, reply });
         let (rev, bits) = smol::block_on(rx).unwrap().unwrap();
         // AES-256 (PDF 2.0) uses security handler revision 6. pdfium-render
         // 0.8.37 only maps R2..=R4 in its enum wrappers, so read PDFium's raw
@@ -10687,8 +10440,8 @@ mod tests {
         assert_ne!(bits & (1 << 9), 0, "accessibility bit should be set");
         assert_ne!(bits & (1 << 10), 0, "assemble bit should be set");
         assert_eq!(bits & (1 << 11), 0, "high-quality print should be cleared");
-        worker.tx.send(WorkerReq::Close { doc_id: 4490 }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4491 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 4490 }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4491 }));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -10723,37 +10476,29 @@ mod tests {
             },
         );
         assert_eq!(cropped.page_sizes[0], (396., 306.));
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id: 4395,
-                path: source.clone(),
-                expected: stamp,
-                redactions: Vec::new(),
-                check: None,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id: 4395,
+            path: source.clone(),
+            expected: stamp,
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         smol::block_on(rx).unwrap().unwrap();
         open_for_edit(&worker, 4396, source);
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ExtractText {
-                doc_id: 4396,
-                page_index: 0,
-                expected_gen: 1,
-                active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::ExtractText {
+            doc_id: 4396,
+            page_index: 0,
+            expected_gen: 1,
+            active_gen: Arc::new(AtomicU64::new(1)),
+            reply,
+        });
         let info = smol::block_on(rx).unwrap().unwrap().info;
         assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
         assert_eq!(info.crop_box, Some(bounds.points()));
         assert_eq!(info.rotation, 1);
-        worker.tx.send(WorkerReq::Close { doc_id: 4395 }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4396 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 4395 }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4396 }));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -10781,48 +10526,36 @@ mod tests {
                 before.page_sizes
             );
             let path = if all {
-                let (tx, rx) = oneshot::channel();
-                worker
-                    .tx
-                    .send(WorkerReq::SaveDocument {
-                        doc_id: 4390,
-                        path: source.clone(),
-                        expected: stamp,
-                        redactions: Vec::new(),
-                        check: None,
-                        reply: tx,
-                    })
-                    .unwrap();
+                let rx = worker.request(|reply| WorkerReq::SaveDocument {
+                    doc_id: 4390,
+                    path: source.clone(),
+                    expected: stamp,
+                    redactions: Vec::new(),
+                    check: None,
+                    reply,
+                });
                 smol::block_on(rx).unwrap().unwrap();
                 source.clone()
             } else {
-                let (tx, rx) = oneshot::channel();
-                worker
-                    .tx
-                    .send(WorkerReq::SaveCopy {
-                        doc_id: 4390,
-                        source: source.clone(),
-                        suffix: "copy",
-                        redactions: Vec::new(),
-                        check: None,
-                        reply: tx,
-                    })
-                    .unwrap();
+                let rx = worker.request(|reply| WorkerReq::SaveCopy {
+                    doc_id: 4390,
+                    source: source.clone(),
+                    suffix: "copy",
+                    redactions: Vec::new(),
+                    check: None,
+                    reply,
+                });
                 smol::block_on(rx).unwrap().unwrap()
             };
             open_for_edit(&worker, doc_id, path);
             for page_index in 0..2 {
-                let (tx, rx) = oneshot::channel();
-                worker
-                    .tx
-                    .send(WorkerReq::ExtractText {
-                        doc_id,
-                        page_index,
-                        expected_gen: 1,
-                        active_gen: Arc::new(AtomicU64::new(1)),
-                        reply: tx,
-                    })
-                    .unwrap();
+                let rx = worker.request(|reply| WorkerReq::ExtractText {
+                    doc_id,
+                    page_index,
+                    expected_gen: 1,
+                    active_gen: Arc::new(AtomicU64::new(1)),
+                    reply,
+                });
                 let info = smol::block_on(rx).unwrap().unwrap().info;
                 assert_eq!(info.media_box, Some((0., 0., 612., 792.)));
                 if page_index == 0 || all {
@@ -10831,9 +10564,9 @@ mod tests {
                     assert_eq!(info.crop_box, None);
                 }
             }
-            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id }));
         }
-        worker.tx.send(WorkerReq::Close { doc_id: 4390 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 4390 }));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -11234,16 +10967,12 @@ mod tests {
         worker: &WorkerClient,
         doc_id: u64,
     ) -> Vec<omni_core::pdf_markup::AnnotationInfo> {
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ExtractAnnotations {
-                doc_id,
-                expected_gen: 1,
-                active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::ExtractAnnotations {
+            doc_id,
+            expected_gen: 1,
+            active_gen: Arc::new(AtomicU64::new(1)),
+            reply,
+        });
         smol::block_on(rx)
             .unwrap()
             .expect("annotation extraction should complete")
@@ -11365,18 +11094,14 @@ mod tests {
         );
 
         // ⌘S: the saved file reopens with every annotation intact.
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id: 4420,
-                path: source.clone(),
-                expected: stamp,
-                redactions: Vec::new(),
-                check: None,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id: 4420,
+            path: source.clone(),
+            expected: stamp,
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         smol::block_on(rx).unwrap().expect("save succeeds");
         open_for_edit(&worker, 4421, source.clone());
         let saved = extract_markup(&worker, 4421);
@@ -11392,16 +11117,12 @@ mod tests {
 
         // Flatten PDF Copy: a never-overwrite sibling with the markup
         // baked into page content and no annotations left.
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveFlattenedCopy {
-                doc_id: 4421,
-                source: source.clone(),
-                mode: omni_core::pdf_flatten::FlattenMode::Display,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveFlattenedCopy {
+            doc_id: 4421,
+            source: source.clone(),
+            mode: omni_core::pdf_flatten::FlattenMode::Display,
+            reply,
+        });
         let flat = smol::block_on(rx).unwrap().expect("flatten succeeds");
         assert_eq!(
             flat.file_name().and_then(|n| n.to_str()),
@@ -11417,24 +11138,20 @@ mod tests {
         // The baked highlight survives as page content: page 2's raster
         // changed vs the unflattened original is hard to assert cheaply,
         // but the page object count grew when the highlight baked in.
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: 4422,
-                page_index: 1,
-                pixel_w: 61,
-                pixel_h: 79,
-                expected_gen: 1,
-                active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Raster {
+            doc_id: 4422,
+            page_index: 1,
+            pixel_w: 61,
+            pixel_h: 79,
+            expected_gen: 1,
+            active_gen: Arc::new(AtomicU64::new(1)),
+            reply,
+        });
         let _ = smol::block_on(rx).unwrap().expect("flattened page rasters");
 
-        worker.tx.send(WorkerReq::Close { doc_id: 4420 }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4421 }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4422 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id: 4420 }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4421 }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4422 }));
         let _ = note_index;
     }
 
@@ -11446,16 +11163,12 @@ mod tests {
         let Ok(worker) = ensure_engine() else {
             return;
         };
-        let (tx, rx) = mpsc::channel();
-        worker
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || body(pdfium),
-                )));
-            })))
-            .expect("PDF worker is running");
-        if let Err(panic) = rx.recv().expect("PDF worker answered") {
+        let run = worker.on_engine(move |pdfium| {
+            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || body(pdfium),
+            )))
+        });
+        if let Err(panic) = smol::block_on(run).expect("PDF worker answered") {
             std::panic::resume_unwind(panic);
         }
     }
@@ -11921,56 +11634,55 @@ mod tests {
             assert!(pdf_bytes_contain(&original, secret), "fixture: {secret}");
         }
 
-        fn send<T>(worker: &WorkerClient, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
-            worker.tx.send(req).expect("worker alive");
-            smol::block_on(rx).expect("reply")
+        fn ask<T>(
+            worker: &WorkerClient,
+            request: impl FnOnce(oneshot::Sender<T>) -> WorkerReq,
+        ) -> T {
+            smol::block_on(worker.request(request)).expect("reply")
         }
         fn open(worker: &WorkerClient, doc_id: u64, path: &Path) {
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::Open {
+            ask(worker, |reply| WorkerReq::Open {
                 doc_id,
                 path: path.to_path_buf(),
                 password: None,
-                reply: tx,
-            };
-            send(worker, req, rx).result.expect("open");
+                reply,
+            })
+            .result
+            .expect("open");
         }
         fn text(worker: &WorkerClient, doc_id: u64) -> String {
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::ExtractText {
+            let page = ask(worker, |reply| WorkerReq::ExtractText {
                 doc_id,
                 page_index: 0,
                 expected_gen: 1,
                 active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            };
-            let page = send(worker, req, rx).expect("page extraction");
+                reply,
+            })
+            .expect("page extraction");
             page.layout.map(|l| l.text).unwrap_or_default()
         }
         fn hits(worker: &WorkerClient, doc_id: u64, query: &str) -> usize {
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::Search {
+            ask(worker, |reply| WorkerReq::Search {
                 doc_id,
                 query: query.to_owned(),
                 expected_gen: 1,
                 active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            };
-            send(worker, req, rx).map_or(0, |m| m.len())
+                reply,
+            })
+            .map_or(0, |m| m.len())
         }
         fn mutate(
             worker: &WorkerClient,
             doc_id: u64,
             mutation: PageMutation,
         ) -> Result<(), String> {
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::MutatePages {
+            ask(worker, |reply| WorkerReq::MutatePages {
                 doc_id,
                 mutation,
                 marked: false,
-                reply: tx,
-            };
-            send(worker, req, rx).map(|_| ())
+                reply,
+            })
+            .map(|_| ())
         }
         let bake = |tail: usize, redactions: Vec<omni_core::pdf_redact::RedactionMark>| {
             PageMutation::Shapes {
@@ -11997,19 +11709,15 @@ mod tests {
             expected: Stamp,
             redactions: Vec<PageRedaction>,
         ) -> Result<SaveOutcome, String> {
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::SaveDocument {
+            ask(worker, |reply| WorkerReq::SaveDocument {
                 doc_id,
                 path: path.to_path_buf(),
                 expected,
                 redactions,
                 check: None,
-                reply: tx,
-            };
-            worker.tx.send(req).unwrap();
-            smol::block_on(rx)
-                .unwrap()
-                .map_err(|failure| failure.message())
+                reply,
+            })
+            .map_err(|failure| failure.message())
         }
 
         open(&worker, base, &source);
@@ -12024,16 +11732,15 @@ mod tests {
         mutate(&worker, base, bake(0, vec![test_redaction_mark()])).unwrap();
 
         // Save Redacted Copy scrubs the copy only.
-        let (tx, rx) = oneshot::channel();
-        let req = WorkerReq::SaveCopy {
+        let copy = ask(&worker, |reply| WorkerReq::SaveCopy {
             doc_id: base,
             source: source.clone(),
             suffix: "redacted",
             redactions: edits(),
             check: None,
-            reply: tx,
-        };
-        let copy = send(&worker, req, rx).expect("redacted copy");
+            reply,
+        })
+        .expect("redacted copy");
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(
             text(&worker, base).contains("secret alpha"),
@@ -12057,17 +11764,16 @@ mod tests {
             assert!(!text(&worker, doc_id).contains("secret"));
             assert_eq!(hits(&worker, doc_id, "secret"), 0);
             assert!(text(&worker, doc_id).contains("public beta"));
-            let (tx, rx) = oneshot::channel();
-            let req = WorkerReq::Raster {
+            let bitmap = ask(&worker, |reply| WorkerReq::Raster {
                 doc_id,
                 page_index: 0,
                 pixel_w: 153,
                 pixel_h: 198,
                 expected_gen: 1,
                 active_gen: Arc::new(AtomicU64::new(1)),
-                reply: tx,
-            };
-            let bitmap = send(&worker, req, rx).expect("raster");
+                reply,
+            })
+            .expect("raster");
             let pixel = |x: u32, y: u32| {
                 let at = ((y * bitmap.width + x) * 4) as usize;
                 bitmap.bgra[at..at + 3].to_vec()
@@ -12087,7 +11793,7 @@ mod tests {
         assert!(mutate(&worker, base, PageMutation::Undo).is_err());
 
         for doc_id in [base, base + 1, base + 2] {
-            worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id }));
         }
         fs::remove_dir_all(dir).ok();
     }
@@ -12318,14 +12024,10 @@ mod tests {
             build_searchable_test_pdf(&["inserted one", "inserted two"]),
         )
         .unwrap();
-        let (itx, irx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ProbeFile {
-                path: other.clone(),
-                reply: itx,
-            })
-            .unwrap();
+        let irx = worker.request(|reply| WorkerReq::ProbeFile {
+            path: other.clone(),
+            reply,
+        });
         assert_eq!(smol::block_on(irx).unwrap(), Ok(2));
         let layout = mutate(
             &worker,
@@ -12372,18 +12074,14 @@ mod tests {
         // and inserted pages, and reopens with the same layout.
         let saved_path = dir.join("edit-saved.pdf");
         fs::write(&saved_path, b"an earlier version").unwrap();
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id,
-                path: saved_path.clone(),
-                expected: Stamp::read(&saved_path),
-                redactions: Vec::new(),
-                check: None,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id,
+            path: saved_path.clone(),
+            expected: Stamp::read(&saved_path),
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         let outcome = smol::block_on(rx).unwrap().expect("save should succeed");
         assert!(outcome.file_size > 0);
 
@@ -12392,19 +12090,15 @@ mod tests {
         assert_eq!(count2, 6);
         assert_eq!(page_of_needle(&worker, doc_id2, "beta"), Some(3));
         assert_eq!(page_of_needle(&worker, doc_id2, "inserted two"), Some(5));
-        let (ttx, trx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Raster {
-                doc_id: doc_id2,
-                page_index: 1,
-                pixel_w: 79,
-                pixel_h: 61,
-                expected_gen: 1,
-                active_gen: Arc::new(AtomicU64::new(1)),
-                reply: ttx,
-            })
-            .unwrap();
+        let trx = worker.request(|reply| WorkerReq::Raster {
+            doc_id: doc_id2,
+            page_index: 1,
+            pixel_w: 79,
+            pixel_h: 61,
+            expected_gen: 1,
+            active_gen: Arc::new(AtomicU64::new(1)),
+            reply,
+        });
         let bitmap = smol::block_on(trx).unwrap().expect("rotated page rasters");
         assert!(
             bitmap.width > bitmap.height,
@@ -12418,36 +12112,28 @@ mod tests {
         // serializes the edited document, but `source` on disk still holds
         // its open-time bytes, so the first in-place save with the open
         // stamp succeeds and re-arms on its fresh stamp.
-        let (ctx, crx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id: doc_id2,
-                path: source.clone(),
-                expected: stamp,
-                redactions: Vec::new(),
-                check: None,
-                reply: ctx,
-            })
-            .unwrap();
+        let crx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id: doc_id2,
+            path: source.clone(),
+            expected: stamp,
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         let first = smol::block_on(crx)
             .unwrap()
             .expect("a clean in-place save succeeds");
         assert!(first.stamp.changed_from(&stamp), "the stamp moved");
 
         fs::write(&source, b"%PDF-1.4 externally replaced").unwrap();
-        let (stx, srx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveDocument {
-                doc_id: doc_id2,
-                path: source.clone(),
-                expected: first.stamp,
-                redactions: Vec::new(),
-                check: None,
-                reply: stx,
-            })
-            .unwrap();
+        let srx = worker.request(|reply| WorkerReq::SaveDocument {
+            doc_id: doc_id2,
+            path: source.clone(),
+            expected: first.stamp,
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         let refused = smol::block_on(srx).unwrap();
         assert!(
             refused.is_err(),
@@ -12463,11 +12149,8 @@ mod tests {
             "the external content survives the refused save"
         );
 
-        worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
-        worker
-            .tx
-            .send(WorkerReq::Close { doc_id: doc_id2 })
-            .unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id }));
+        assert!(worker.send(WorkerReq::Close { doc_id: doc_id2 }));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12481,24 +12164,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let corrupt = dir.join("corrupt.pdf");
         fs::write(&corrupt, b"not a pdf at all").unwrap();
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ProbeFile {
-                path: corrupt,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::ProbeFile {
+            path: corrupt,
+            reply,
+        });
         let refused = smol::block_on(rx).unwrap();
         assert!(refused.is_err(), "corrupt sources are refused");
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::ProbeFile {
-                path: dir.join("missing.pdf"),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::ProbeFile {
+            path: dir.join("missing.pdf"),
+            reply,
+        });
         assert!(smol::block_on(rx).unwrap().is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -12517,44 +12192,32 @@ mod tests {
         )
         .unwrap();
         let doc_id = 4450;
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id,
-                password: None,
-                path: source.clone(),
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::Open {
+            doc_id,
+            password: None,
+            path: source.clone(),
+            reply,
+        });
         smol::block_on(rx).unwrap().result.unwrap();
         // A sibling already occupies the -copy name: the writer picks -copy-1.
         let occupied = dir.join("copy-source-copy.pdf");
         fs::write(&occupied, b"occupied").unwrap();
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveCopy {
-                doc_id,
-                source: source.clone(),
-                suffix: "copy",
-                redactions: Vec::new(),
-                check: None,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveCopy {
+            doc_id,
+            source: source.clone(),
+            suffix: "copy",
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         let written = smol::block_on(rx).unwrap().expect("copy should write");
         assert_ne!(written, occupied, "never clobber an existing sibling");
-        let (otx, orx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::Open {
-                doc_id: 4451,
-                password: None,
-                path: written,
-                reply: otx,
-            })
-            .unwrap();
+        let orx = worker.request(|reply| WorkerReq::Open {
+            doc_id: 4451,
+            password: None,
+            path: written,
+            reply,
+        });
         let reopened = smol::block_on(orx).unwrap().result.unwrap();
         assert_eq!(reopened.page_sizes.len(), 2);
         // The original is untouched.
@@ -12563,8 +12226,8 @@ mod tests {
             Some(0),
             "the in-worker document still serves the original"
         );
-        worker.tx.send(WorkerReq::Close { doc_id }).unwrap();
-        worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
+        assert!(worker.send(WorkerReq::Close { doc_id }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4461 }));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -13298,18 +12961,14 @@ mod tests {
             },
         );
 
-        let (tx, rx) = oneshot::channel();
-        worker
-            .tx
-            .send(WorkerReq::SaveCopy {
-                doc_id: 4490,
-                source: ai_path.clone(),
-                suffix: "copy",
-                redactions: Vec::new(),
-                check: None,
-                reply: tx,
-            })
-            .unwrap();
+        let rx = worker.request(|reply| WorkerReq::SaveCopy {
+            doc_id: 4490,
+            source: ai_path.clone(),
+            suffix: "copy",
+            redactions: Vec::new(),
+            check: None,
+            reply,
+        });
         let copy = smol::block_on(rx).unwrap().expect("copy should succeed");
         assert_eq!(copy.file_name().unwrap(), "logo-copy.pdf");
         assert_eq!(
@@ -13420,16 +13079,12 @@ mod tests {
             worker: &WorkerClient,
             doc_id: u64,
         ) -> Vec<omni_core::pdf_forms::FormField> {
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::ExtractFormFields {
-                    doc_id,
-                    expected_gen: 1,
-                    active_gen: Arc::new(AtomicU64::new(1)),
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::ExtractFormFields {
+                doc_id,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply,
+            });
             smol::block_on(rx)
                 .unwrap()
                 .expect("form extraction completes")
@@ -13453,19 +13108,15 @@ mod tests {
 
         /// Dark pixels inside a normalized page rect of the worker raster.
         fn ink_in(worker: &WorkerClient, doc_id: u64, rect: (f32, f32, f32, f32)) -> usize {
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::Raster {
-                    doc_id,
-                    page_index: 0,
-                    pixel_w: 612,
-                    pixel_h: 792,
-                    expected_gen: 1,
-                    active_gen: Arc::new(AtomicU64::new(1)),
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::Raster {
+                doc_id,
+                page_index: 0,
+                pixel_w: 612,
+                pixel_h: 792,
+                expected_gen: 1,
+                active_gen: Arc::new(AtomicU64::new(1)),
+                reply,
+            });
             let bitmap = smol::block_on(rx).unwrap().expect("raster");
             let (x, y, w, h) = rect;
             let width = bitmap.width as usize;
@@ -13500,7 +13151,7 @@ mod tests {
                 omni_core::pdf_forms::FormFieldValue::Text("Ada Lovelace".into()),
             );
             assert!(ink_in(&worker, 4464, rect) > 20, "the typed name renders");
-            worker.tx.send(WorkerReq::Close { doc_id: 4464 }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id: 4464 }));
             fs::remove_dir_all(dir).unwrap();
         }
 
@@ -13591,34 +13242,26 @@ mod tests {
             assert_eq!(fields[by_key("Size#0")].value.as_deref(), Some("Large"));
 
             // An unknown key refuses honestly without disturbing the document.
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::MutatePages {
-                    doc_id: 4460,
-                    mutation: PageMutation::SetFormField {
-                        key: "Missing#9".into(),
-                        value: omni_core::pdf_forms::FormFieldValue::Text("x".into()),
-                    },
-                    marked: false,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::MutatePages {
+                doc_id: 4460,
+                mutation: PageMutation::SetFormField {
+                    key: "Missing#9".into(),
+                    value: omni_core::pdf_forms::FormFieldValue::Text("x".into()),
+                },
+                marked: false,
+                reply,
+            });
             assert!(smol::block_on(rx).unwrap().is_err(), "unknown key refuses");
 
             // ⌘S: the saved file reopens with every value intact.
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::SaveDocument {
-                    doc_id: 4460,
-                    path: source.clone(),
-                    expected: stamp,
-                    redactions: Vec::new(),
-                    check: None,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::SaveDocument {
+                doc_id: 4460,
+                path: source.clone(),
+                expected: stamp,
+                redactions: Vec::new(),
+                check: None,
+                reply,
+            });
             smol::block_on(rx).unwrap().expect("save succeeds");
             open_for_edit(&worker, 4461, source.clone());
             let fields = extract_form_fields(&worker, 4461);
@@ -13638,16 +13281,12 @@ mod tests {
             let rects: Vec<_> = ["FullName#0", "Agree#0", "Pick#1", "Size#0"]
                 .map(|key| fields[by_key(key)].rect)
                 .into();
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::SaveFlattenedCopy {
-                    doc_id: 4461,
-                    source: source.clone(),
-                    mode: omni_core::pdf_flatten::FlattenMode::Display,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::SaveFlattenedCopy {
+                doc_id: 4461,
+                source: source.clone(),
+                mode: omni_core::pdf_flatten::FlattenMode::Display,
+                reply,
+            });
             let flat = smol::block_on(rx).unwrap().expect("flatten publishes");
             open_for_edit(&worker, 4465, flat);
             assert!(
@@ -13657,9 +13296,9 @@ mod tests {
             for rect in rects {
                 assert!(ink_in(&worker, 4465, rect) > 0, "value baked at {rect:?}");
             }
-            worker.tx.send(WorkerReq::Close { doc_id: 4465 }).unwrap();
-            worker.tx.send(WorkerReq::Close { doc_id: 4461 }).unwrap();
-            worker.tx.send(WorkerReq::Close { doc_id: 4460 }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id: 4465 }));
+            assert!(worker.send(WorkerReq::Close { doc_id: 4461 }));
+            assert!(worker.send(WorkerReq::Close { doc_id: 4460 }));
         }
 
         #[::core::prelude::v1::test]
@@ -13683,20 +13322,16 @@ mod tests {
             let source = dir.join("turned.pdf");
             doc.save(&source).unwrap();
             open_for_edit(&worker, 4466, source);
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::DetectFormBlanks {
-                    doc_id: 4466,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::DetectFormBlanks {
+                doc_id: 4466,
+                reply,
+            });
             let plan = smol::block_on(rx).unwrap().expect("detection completes");
             assert_eq!(plan.len(), 1, "{plan:?}");
             let (x, _, w, _) = plan[0].1[0].rect;
             assert!((x - 100.0 / 792.0).abs() < 0.01, "{x}");
             assert!((w - 400.0 / 792.0).abs() < 0.01, "{w}");
-            worker.tx.send(WorkerReq::Close { doc_id: 4466 }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id: 4466 }));
             fs::remove_dir_all(dir).unwrap();
         }
 
@@ -13712,14 +13347,10 @@ mod tests {
             open_for_edit(&worker, 4462, source.clone());
 
             // Detection: the fixture's thin rule at y=498 becomes one overlay.
-            let (tx, rx) = oneshot::channel();
-            worker
-                .tx
-                .send(WorkerReq::DetectFormBlanks {
-                    doc_id: 4462,
-                    reply: tx,
-                })
-                .unwrap();
+            let rx = worker.request(|reply| WorkerReq::DetectFormBlanks {
+                doc_id: 4462,
+                reply,
+            });
             let plan = smol::block_on(rx).unwrap().expect("detection completes");
             assert_eq!(plan.len(), 1, "one page carries the rule");
             let (page, overlays) = &plan[0];
@@ -13737,7 +13368,7 @@ mod tests {
             );
             assert!(h > 0.0 && h < 0.05);
 
-            worker.tx.send(WorkerReq::Close { doc_id: 4462 }).unwrap();
+            assert!(worker.send(WorkerReq::Close { doc_id: 4462 }));
         }
     }
 }

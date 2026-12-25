@@ -25,7 +25,7 @@ impl PdfView {
         if !self.session.is_dirty() && !self.info.protected {
             return Task::ready(Ok(PdfSource::File(self.path.clone())));
         }
-        let (doc_id, tx) = (doc.id, doc.worker.tx.clone());
+        let doc = doc.clone();
         let locked = self.info.protected.then(|| self.path.clone());
         cx.background_executor().spawn(async move {
             if let Some(path) = locked {
@@ -34,13 +34,7 @@ impl PdfView {
                     return Err("this PDF does not allow printing".to_owned());
                 }
             }
-            let gone = "the PDF engine is unavailable";
-            let (reply, rx) = oneshot::channel();
-            tx.send(WorkerReq::PrintBytes { doc_id, reply })
-                .map_err(|_| gone)?;
-            rx.await
-                .unwrap_or_else(|_| Err(gone.to_owned()))
-                .map(PdfSource::Bytes)
+            doc.print_bytes().await.map(PdfSource::Bytes)
         })
     }
 }

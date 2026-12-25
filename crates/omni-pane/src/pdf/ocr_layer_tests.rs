@@ -1,6 +1,5 @@
 //! The searchable-PDF text layer (#584), read back through PDFium.
 
-use super::WorkerReq;
 use super::form_window_tests::{Harness, build_form_test_pdf};
 use super::stamp::tests::rotated_pages;
 use gpui::TestAppContext;
@@ -18,54 +17,43 @@ struct Seen {
 }
 
 fn inspect(h: &mut Harness, bytes: Vec<u8>) -> Vec<Seen> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    h.read(|view| {
-        view.doc
-            .as_ref()
-            .expect("open document")
-            .worker
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
-                let seen: Vec<_> = (0..doc.pages().len())
-                    .map(|index| {
-                        let page = doc.pages().get(index).expect("page");
-                        let (w, h) = (page.width().value as u32, page.height().value as u32);
-                        let text = page.text().expect("text");
-                        let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-                        let mut all = String::new();
-                        for c in text.chars().iter() {
-                            let Some(ch) = c.unicode_char() else { continue };
-                            all.push(ch);
-                            if ch.is_whitespace() {
-                                continue;
-                            }
-                            let r = c.tight_bounds().expect("bounds");
-                            bounds = [
-                                bounds[0].min(r.left().value.into()),
-                                bounds[1].min(r.bottom().value.into()),
-                                bounds[2].max(r.right().value.into()),
-                                bounds[3].max(r.top().value.into()),
-                            ];
-                        }
-                        let search = text.search("Привет", &PdfSearchOptions::new());
-                        let found = search.is_ok_and(|s| s.find_next().is_some());
-                        let bitmap =
-                            super::raster_page_in_worker(&doc, index.into(), w, h).expect("render");
-                        Seen {
-                            text: all,
-                            found,
-                            bounds,
-                            inked: bitmap.bgra.chunks(4).any(|p| p[0] < 250),
-                        }
-                    })
-                    .collect();
-                let _ = tx.send(seen);
-            })))
-            .ok()
-            .expect("worker");
-    });
-    rx.recv().expect("inspection")
+    h.on_engine(move |pdfium| {
+        let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
+        let seen: Vec<_> = (0..doc.pages().len())
+            .map(|index| {
+                let page = doc.pages().get(index).expect("page");
+                let (w, h) = (page.width().value as u32, page.height().value as u32);
+                let text = page.text().expect("text");
+                let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+                let mut all = String::new();
+                for c in text.chars().iter() {
+                    let Some(ch) = c.unicode_char() else { continue };
+                    all.push(ch);
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    let r = c.tight_bounds().expect("bounds");
+                    bounds = [
+                        bounds[0].min(r.left().value.into()),
+                        bounds[1].min(r.bottom().value.into()),
+                        bounds[2].max(r.right().value.into()),
+                        bounds[3].max(r.top().value.into()),
+                    ];
+                }
+                let search = text.search("Привет", &PdfSearchOptions::new());
+                let found = search.is_ok_and(|s| s.find_next().is_some());
+                let bitmap =
+                    super::raster_page_in_worker(&doc, index.into(), w, h).expect("render");
+                Seen {
+                    text: all,
+                    found,
+                    bounds,
+                    inked: bitmap.bgra.chunks(4).any(|p| p[0] < 250),
+                }
+            })
+            .collect();
+        seen
+    })
 }
 
 #[gpui::test]
@@ -150,17 +138,12 @@ fn scan_pdf(pages: &[(&[&str], i64)]) -> Option<Vec<u8>> {
         }
         let mut bytes = Vec::new();
         typeset.save_to(&mut bytes).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        engine
-            .tx
-            .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-                let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
-                let bitmap = super::raster_page_in_worker(&doc, 0, 1200, 1800).expect("render");
-                let _ = tx.send((bitmap.width, bitmap.height, bitmap.bgra));
-            })))
-            .ok()
-            .expect("worker");
-        let (width, height, bgra) = rx.recv().expect("raster");
+        let raster = engine.on_engine(move |pdfium| {
+            let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
+            let bitmap = super::raster_page_in_worker(&doc, 0, 1200, 1800).expect("render");
+            Ok((bitmap.width, bitmap.height, bitmap.bgra))
+        });
+        let (width, height, bgra) = smol::block_on(raster).expect("raster");
         let gray: Vec<u8> = bgra.chunks(4).map(|p| p[1]).collect();
         let upright = image::GrayImage::from_raw(width, height, gray).unwrap();
         // Store it turned counter-clockwise so /Rotate brings it back.
@@ -373,13 +356,7 @@ mod vision {
         let Some(mut h) = Harness::open(cx, "ocr-cancel", &bytes) else {
             return;
         };
-        let (doc_id, worker, stamp) = h.read(|view| {
-            (
-                view.doc.as_ref().unwrap().id,
-                view.doc.as_ref().unwrap().worker.tx.clone(),
-                view.info.stamp,
-            )
-        });
+        let (doc, stamp) = h.read(|view| (view.doc.clone().unwrap(), view.info.stamp));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let export = Export {
             review: None,
@@ -394,17 +371,13 @@ mod vision {
             written: Default::default(),
         };
         let started = std::cell::RefCell::new(Vec::new());
-        let outcome = smol::block_on(export.recognize(
-            doc_id,
-            worker,
-            &Default::default(),
-            &|page, total| {
+        let outcome =
+            smol::block_on(export.recognize(&doc, &Default::default(), &|page, total| {
                 started.borrow_mut().push((page, total));
                 if page == 2 {
                     cancel.store(true, Ordering::Relaxed);
                 }
-            },
-        ));
+            }));
         assert_eq!(outcome.err().as_deref(), Some("Export cancelled"));
         assert_eq!(started.into_inner(), [(1, 3), (2, 3)]);
 

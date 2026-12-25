@@ -115,8 +115,7 @@ impl Export {
     /// `progress` hears each page before it starts.
     pub(super) async fn recognize(
         &self,
-        doc_id: u64,
-        worker: mpsc::Sender<WorkerReq>,
+        doc: &PdfDocHandle,
         options: &ocr::Options,
         progress: &dyn Fn(usize, usize),
     ) -> Result<Output, String> {
@@ -133,16 +132,7 @@ impl Export {
         for (done, &index) in self.pages.iter().enumerate() {
             self.check()?;
             progress(done + 1, self.pages.len());
-            let (reply, rx) = oneshot::channel();
-            worker
-                .send(WorkerReq::PrepareScan {
-                    doc_id,
-                    index,
-                    mode: options.mode,
-                    reply,
-                })
-                .map_err(|_| "PDF worker unavailable")?;
-            let prepared = rx.await.map_err(|_| "PDF worker unavailable")??;
+            let prepared = doc.prepare_scan(index, options.mode).await?;
             self.check()?;
             if let ocr::Prepared::Raster { png, native } = prepared {
                 scans.push(ocr::recognize(index, &png, &options.languages, native)?);

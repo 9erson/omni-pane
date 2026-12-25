@@ -106,26 +106,11 @@ impl PdfView {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::SaveFlattenedCopy {
-                doc_id: doc.id,
-                source: self.path.clone(),
-                mode,
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.save_flattened(self.path.clone(), mode);
         self.edit_status = Some("Saving flattened copy…".to_owned());
         let generation = self.shell.watch.generation();
         cx.spawn(async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let result = crate::import_copy::place_copy(result, cx).await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.shell.watch.fresh(generation) {

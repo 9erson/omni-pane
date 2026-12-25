@@ -669,7 +669,11 @@ mod tests {
                     |_| {
                         let (reply, rx) = futures::channel::oneshot::channel();
                         sender = Some(reply);
-                        crate::save_flow::worker_reply(rx, "gone")
+                        async move {
+                            rx.await.unwrap_or_else(|_| {
+                                Err(crate::save_flow::SaveFailure::failed("gone"))
+                            })
+                        }
                     },
                     |saver, _, result| {
                         use crate::save_flow::SaveFailure::*;

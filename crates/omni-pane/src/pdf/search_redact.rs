@@ -261,24 +261,13 @@ impl PdfView {
                 return;
             }
         };
-        let (reply, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::FindRedactions {
-                doc_id: doc.id,
-                matcher,
-                reply,
-            })
-            .is_ok();
+        let reply = doc.find_redactions(matcher);
         panel.pages = pages;
-        panel.searching = sent;
-        panel.message = (!sent).then(|| "PDF worker unavailable".to_owned());
+        panel.searching = true;
+        panel.message = None;
         cx.notify();
         cx.spawn(async move |weak, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("PDF worker unavailable".into()));
+            let result = reply.await;
             let _ = weak.update(cx, |this, cx| {
                 let Some(panel) = &mut this.search_panel else {
                     return;

@@ -48,10 +48,7 @@ impl Held {
     }
 
     pub(super) fn release(&self, request: WorkerReq) {
-        assert!(
-            self.real.worker.tx.send(request).is_ok(),
-            "the worker is running"
-        );
+        assert!(self.real.worker.send(request), "the worker is running");
     }
 
     /// Hand the document back to the worker.
@@ -157,10 +154,7 @@ fn a_worker_that_disappears_leaves_the_edits_to_save_again(cx: &mut TestAppConte
     let save = h.update(|view, _, cx| view.save_edits(cx));
     drop(held.write().expect("the save"));
     h.settle(|view| !view.is_saving());
-    assert_eq!(
-        smol::block_on(save),
-        Err("PDF worker unavailable".to_owned())
-    );
+    assert_eq!(smol::block_on(save), Err(client::ENGINE_STOPPED.to_owned()));
     assert_eq!(fs::read(&h.path).unwrap(), original);
     assert!(h.read(|view| view.is_dirty()));
 
@@ -297,7 +291,7 @@ fn the_permission_dialog_learns_the_result_through_a_refresh(cx: &mut TestAppCon
     h.settle(|view| !view.is_saving() && view.probed && view.doc.is_some());
     assert_eq!(
         dialog_error(&mut h).as_deref(),
-        Some("PDF worker unavailable")
+        Some(client::ENGINE_STOPPED)
     );
     assert_eq!(fs::read(&h.path).unwrap(), original);
     drop(held);

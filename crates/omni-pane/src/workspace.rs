@@ -349,7 +349,7 @@ impl Workspace {
         {
             self.inspector_pdf_thumb.in_flight = Some(key.clone());
             let bg = cx.background_executor().spawn(async move {
-                let bitmap = rx.await.ok()?.ok()?;
+                let bitmap = rx.await.ok()?;
                 crate::pdf::PdfView::bitmap_to_render_image(bitmap)
             });
             cx.spawn(async move |weak, cx| {

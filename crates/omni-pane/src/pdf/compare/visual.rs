@@ -57,8 +57,7 @@ impl CompareView {
                     None => RgbaImage::new(0, 0),
                     Some(answer) => answer
                         .ok_or_else(failed)?
-                        .await
-                        .map_err(|_| failed())??
+                        .await?
                         .into_rgba_image()
                         .ok_or_else(failed)?,
                 });

@@ -551,7 +551,7 @@ impl Workspace {
                 decode: Box<dyn FnOnce() -> Result<image::RgbaImage, String> + Send>,
             },
             Pdf {
-                rx: futures::channel::oneshot::Receiver<Result<crate::pdf::RasterBitmap, String>>,
+                rx: crate::pdf::Reply<Result<crate::pdf::RasterBitmap, String>>,
                 natural_pt: (f64, f64),
             },
         }
@@ -645,7 +645,7 @@ impl Workspace {
                     }
                 }
                 Job::Pdf { rx, natural_pt } => match rx.await {
-                    Ok(Ok(bitmap)) => bitmap.into_rgba_image().map(|pixels| SlideFrame {
+                    Ok(bitmap) => bitmap.into_rgba_image().map(|pixels| SlideFrame {
                         image: crate::viewer::rgba_to_render_image(pixels),
                         natural: natural_pt,
                         dpi: None,

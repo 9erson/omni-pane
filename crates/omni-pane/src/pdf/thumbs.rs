@@ -11,15 +11,7 @@ struct WorkerPages;
 pub(super) fn on_engine<T: Send + 'static>(
     body: impl FnOnce(&Pdfium) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let gone = || "the PDF engine is unavailable".to_owned();
-    let (reply, rx) = mpsc::channel();
-    ensure_engine()?
-        .tx
-        .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
-            let _ = reply.send(body(pdfium));
-        })))
-        .map_err(|_| gone())?;
-    rx.recv().map_err(|_| gone())?
+    smol::block_on(ensure_engine()?.on_engine(body))
 }
 
 impl PdfPages for WorkerPages {

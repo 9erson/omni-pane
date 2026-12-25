@@ -151,14 +151,14 @@ fn request_page(
 fn request_source(
     view: &PdfView,
     page: u32,
-    rx: futures::channel::oneshot::Receiver<Result<super::RasterBitmap, String>>,
+    rx: super::Reply<Result<super::RasterBitmap, String>>,
     cx: &mut Context<PdfView>,
 ) -> Task<()> {
     let generation = view.shell.watch.generation();
     cx.spawn(async move |weak, cx| {
         let pixels = match rx.await {
-            Ok(Ok(bitmap)) => bitmap.into_rgba_image().map(Arc::new),
-            _ => None,
+            Ok(bitmap) => bitmap.into_rgba_image().map(Arc::new),
+            Err(_) => None,
         };
         let _ = weak.update(cx, |view: &mut PdfView, cx| {
             if !view.loupe.active || view.loupe.generation != generation || view.loupe.page != page

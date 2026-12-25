@@ -199,17 +199,13 @@ fn a_locked_pdf_prints_from_an_unlocked_copy() {
         omni_core::pdf_permissions::PermissionPlan::new("reader".into(), "admin".into(), [true; 5])
             .unwrap();
     let locked = plan.apply(&build_form_test_pdf(), None).unwrap();
-    let (reply, rx) = std::sync::mpsc::channel();
-    worker
-        .tx
-        .send(super::WorkerReq::OnEngine(Box::new(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_byte_vec(locked, Some("reader"))
-                .unwrap();
-            let _ = reply.send(super::print_source::print_bytes(pdfium, &doc));
-        })))
-        .unwrap();
-    let copy = lopdf::Document::load_mem(&rx.recv().unwrap().unwrap()).unwrap();
+    let printed = worker.on_engine(move |pdfium| {
+        let doc = pdfium
+            .load_pdf_from_byte_vec(locked, Some("reader"))
+            .unwrap();
+        super::print_source::print_bytes(pdfium, &doc)
+    });
+    let copy = lopdf::Document::load_mem(&smol::block_on(printed).unwrap()).unwrap();
     assert!(!copy.is_encrypted() && !copy.was_encrypted());
     assert_eq!(copy.get_pages().len(), 1);
 }

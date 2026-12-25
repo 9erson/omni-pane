@@ -794,21 +794,10 @@ impl PdfView {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let doc_id = doc.id;
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .worker
-            .tx
-            .send(WorkerReq::DetectFormBlanks { doc_id, reply: tx })
-            .is_ok();
+        let reply = doc.form_blanks();
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -844,27 +833,11 @@ impl PdfView {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let doc_id = doc.id;
-        let expected_gen = self.active_raster_gen.load(Ordering::Relaxed);
-        let active_gen = self.active_raster_gen.clone();
-        let (tx, rx) = oneshot::channel();
-        if doc
-            .worker
-            .tx
-            .send(WorkerReq::ExtractFormFields {
-                doc_id,
-                expected_gen,
-                active_gen,
-                reply: tx,
-            })
-            .is_err()
-        {
-            return;
-        }
+        let reply = doc.form_fields(self.raster_current());
         self.form_extraction += 1;
         let request = self.form_extraction;
         cx.spawn_in(window, async move |weak, cx| {
-            let Ok(Some(fields)) = rx.await else {
+            let Some(fields) = reply.await else {
                 return;
             };
             let _ = weak.update(cx, |this, cx| {

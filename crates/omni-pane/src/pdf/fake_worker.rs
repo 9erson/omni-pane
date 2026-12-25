@@ -16,6 +16,15 @@ pub(super) struct HeldEdit {
     reply: oneshot::Sender<Result<MutationOutcome, String>>,
 }
 
+/// A read the worker has not answered.
+pub(super) struct HeldRead<T>(oneshot::Sender<T>);
+
+impl<T> HeldRead<T> {
+    pub(super) fn answer(self, value: T) {
+        let _ = self.0.send(value);
+    }
+}
+
 /// An open request the worker has not answered.
 pub(super) struct HeldOpen(oneshot::Sender<OpenOutcome>);
 
@@ -61,6 +70,28 @@ impl FakeWorker {
             WorkerReq::MutatePages {
                 mutation, reply, ..
             } => Ok(HeldEdit { mutation, reply }),
+            other => Err(other),
+        })
+    }
+
+    /// The oldest unanswered page drawing.
+    pub(super) fn next_raster(&self) -> Option<HeldRead<Result<RasterBitmap, String>>> {
+        self.take(|request| match request {
+            WorkerReq::Raster { reply, .. } => Ok(HeldRead(reply)),
+            other => Err(other),
+        })
+    }
+
+    pub(super) fn next_text(&self) -> Option<HeldRead<Option<ExtractedPage>>> {
+        self.take(|request| match request {
+            WorkerReq::ExtractText { reply, .. } => Ok(HeldRead(reply)),
+            other => Err(other),
+        })
+    }
+
+    pub(super) fn next_search(&self) -> Option<HeldRead<Option<Vec<SearchMatch>>>> {
+        self.take(|request| match request {
+            WorkerReq::Search { reply, .. } => Ok(HeldRead(reply)),
             other => Err(other),
         })
     }
@@ -243,5 +274,88 @@ mod tests {
             shown(cx, window),
             (original, Some(client::ENGINE_STOPPED.into()))
         );
+    }
+
+    #[gpui::test]
+    fn late_reads_of_an_old_document_are_dropped(cx: &mut TestAppContext) {
+        use crate::text_input::SetText as _;
+        let (_, window, _, worker) = crate::pdf::tests::edit_test_view(cx, "late-reads");
+        window
+            .update(cx, |view, w, cx| {
+                view.open_search(w, cx);
+                let input = view.search_input.clone();
+                input.update(cx, |input, cx| input.set_text("alpha", w, cx));
+                view.on_search_query_changed(w, cx);
+                view.spawn_page_raster(0, 100, 1., w, cx);
+                view.spawn_page_text_layout(0, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut rasters: Vec<_> = std::iter::from_fn(|| worker.next_raster()).collect();
+        let mut texts: Vec<_> = std::iter::from_fn(|| worker.next_text()).collect();
+        let mut searches: Vec<_> = std::iter::from_fn(|| worker.next_search()).collect();
+        assert!(!rasters.is_empty() && !texts.is_empty() && !searches.is_empty());
+
+        window.update(cx, |view, w, cx| view.reload(w, cx)).unwrap();
+        cx.run_until_parked();
+        worker.next_open().expect("the reload").open(5);
+        cx.run_until_parked();
+        for raster in rasters.drain(..) {
+            raster.answer(Ok(RasterBitmap {
+                width: 1,
+                height: 1,
+                bgra: vec![0; 4],
+            }));
+        }
+        for text in texts.drain(..) {
+            text.answer(Some(ExtractedPage {
+                info: PageInfo::default(),
+                layout: None,
+                links: Vec::new(),
+            }));
+        }
+        for search in searches.drain(..) {
+            search.answer(Some(vec![SearchMatch {
+                page: 3,
+                rects: Vec::new(),
+            }]));
+        }
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert_eq!(view.page_cache.len() + view.thumbnails.len(), 0);
+                assert!(!view.text_cache.contains((0, 0)));
+                assert!(view.search_matches.is_empty());
+                assert_eq!(view.current_page, 0);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_stopped_engine_says_so_and_a_reload_recovers(cx: &mut TestAppContext) {
+        let (_, window, _, worker) = crate::pdf::tests::edit_test_view(cx, "stopped-engine");
+        drop(worker);
+        window
+            .update(cx, |view, w, cx| view.spawn_page_raster(0, 100, 1., w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let replacement = FakeWorker::new();
+        let next = replacement.client();
+        window
+            .update(cx, |view, w, cx| {
+                assert_eq!(view.export_message.as_deref(), Some(client::ENGINE_STOPPED));
+                assert_eq!(view.page_sizes.len(), 5, "the tab keeps its document");
+                view.connect = Arc::new(move || Ok(next.clone()));
+                view.reload(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        replacement.next_open().expect("the reload").open(5);
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(view.is_loaded() && view.export_message.is_none());
+            })
+            .unwrap();
     }
 }
