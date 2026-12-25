@@ -646,7 +646,7 @@ mod native {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
-    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_app_kit::{NSAccessibility as _, NSAccessibilityGroupRole, NSView, NSWindow};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     // The established framework-link precedent (PDF OCR links Vision):
@@ -784,6 +784,14 @@ mod native {
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
                     | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
             );
+            // The view only holds its controls. As a named group it can also be
+            // found by its picture.
+            view.setAccessibilityElement(true);
+            // SAFETY: the constant is a plain role name.
+            view.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
+            view.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&crate::name(
+                path,
+            ))));
             content.addSubview(&view);
             self.view = Some(view);
             self.player = Some(player);

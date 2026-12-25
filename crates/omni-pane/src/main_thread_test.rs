@@ -12,6 +12,10 @@ const LIMIT: Duration = Duration::from_secs(60);
 type Body = fn(MainThreadMarker);
 
 const BODIES: &[(&str, Body)] = &[
+    (
+        "native_accessibility",
+        crate::native_accessibility::tests::embedded_views,
+    ),
     ("print_layout", crate::print::tests::print_layout),
     ("print_paper", crate::print::tests::print_paper),
     ("print_accessory", crate::print::tests::print_accessory),

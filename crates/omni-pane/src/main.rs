@@ -1,4 +1,8 @@
 #[cfg(test)]
+mod accessibility_test;
+#[cfg(test)]
+mod accessibility_tree;
+#[cfg(test)]
 mod archive_convert_test;
 #[cfg(test)]
 mod archive_dispatch_test;
@@ -174,6 +178,7 @@ mod metadata_sheet;
 #[cfg(test)]
 mod metadata_sheet_test;
 mod model3d;
+mod native_accessibility;
 mod native_menu;
 mod open_with;
 mod palette;
@@ -355,6 +360,8 @@ struct Workspace {
     // GPUI rebuilds the handle between mouse-down and the drag threshold.
     resize_origin: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     id: i64,
+    /// The title last given to the window.
+    window_title: String,
     state: Session,
     views: HashMap<Id, TabView>,
     readings: HashMap<Id, reading::Snapshot>,
@@ -492,6 +499,11 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
         ..Default::default()
     };
     let opening = cx.open_window(options, move |window, cx| {
+        // GPUI test windows panic on raw window access.
+        #[cfg(not(test))]
+        if let Some(view) = ui::native_window_view(window) {
+            native_accessibility::keep_embedded_views(view);
+        }
         let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
     });
@@ -567,10 +579,8 @@ fn main() {
         return;
     }
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
-    // Accessibility stays off until embedded web and video views survive it:
-    // the accessibility tree replaces them in the window (#251).
-    let application = Application::new_inaccessible(gpui_platform::current_platform(false))
-        .with_assets(AppAssets);
+    let application =
+        Application::with_platform(gpui_platform::current_platform(false)).with_assets(AppAssets);
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
         let _ = tx.try_send(

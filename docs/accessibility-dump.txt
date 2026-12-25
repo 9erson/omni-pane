@@ -1,0 +1,62 @@
+Output of scripts/accessibility-dump.swift for #677: debug build, macOS 27.2,
+2026-12-25. The left pane previews an HTML file, the right pane plays an MP4,
+and the Explorer and Inspector are open.
+
+AXWindow (AXStandardWindow) "page.html — Omni Pane" @760,349 1040x720
+  AXGroup @760,349 1040x720
+    AXGroup (AXLandmarkRegion) "Title Strip" @760,349 1040x30
+      AXButton "Toggle Explorer (⌘B)" @838,348 32x32
+      AXButton "Toggle Inspector (⌥⌘B)" @1762,348 32x32
+    AXGroup (AXLandmarkRegion) "Explorer" @760,379 228x690
+    AXGroup (AXLandmarkRegion) "Pane 1 of 2" @992,379 287x690
+      AXButton "+" @1143,379 44x32
+      AXButton "▾" @1187,379 42x32
+      AXButton "⋯" @1229,379 50x32
+      AXGroup (AXLandmarkRegion) "Footer" @992,1047 287x22
+    AXGroup (AXLandmarkRegion) "Pane 2 of 2" @1283,379 283x690
+      AXButton "+" @1430,379 44x32
+      AXButton "▾" @1474,379 42x32
+      AXButton "⋯" @1516,379 50x32
+      AXGroup (AXLandmarkRegion) "Footer" @1283,1047 283x22
+    AXGroup (AXLandmarkRegion) "Inspector" @1570,379 230x690
+      … 25 Inspector metadata values left out
+  AXGroup "clip.mp4" @1283,409 283x638
+    AXCheckBox (AXToggle) "play/pause" = 0 @1304,1017 17x11
+    AXStaticText "elapsed time" = 00:00 @1339,1014 36x17
+    AXCheckBox (AXToggle) "toggle elapsed time, timecode, and framecount" = 0 @1339,1014 36x17
+    AXGroup (AXHostingView) @1391,1015 34x15
+      AXSlider "timeline" = 0 @1391,1015 34x16
+        AXValueIndicator @1391,1015 20x16
+    AXStaticText "duration" = 00:03 @1433,1014 44x17
+    AXCheckBox (AXToggle) "toggle duration and remaining time" = 1 @1433,1014 44x17
+    AXButton "More Controls" @1523,1017 22x11
+    AXButton "show legible media selection menu" @1485,1017 25x11
+    AXButton "show audible media selection menu" @1475,1022 21x11
+    AXButton "show action menu" @1475,1023 22x11
+    AXButton "show chapter menu" @1475,1022 23x11
+    AXButton "playback speed" @1518,1017 21x11
+    AXCheckBox (AXToggle) "zoom" = 0 @1475,1020 22x11
+    AXCheckBox (AXToggle) "Show Live Text" = 0 @1475,1023 23x11
+    AXCheckBox (AXToggle) "toggle full screen" = 0 @1297,430 22x11
+    AXButton "toggle picture in picture playback" @1297,430 28x11
+    AXButton "show external playback menu" @1298,425 23x15
+      AXButton "show external playback menu" @1297,424 25x17
+    AXButton "share" @1297,431 21x11
+    AXButton "mute" @1519,427 24x11
+    AXSlider "volume" = 1 @1382,424 130x18
+      AXValueIndicator = 1 @1491,425 20x16
+  AXGroup @992,437 287x610
+    AXGroup @992,437 287x610
+      AXScrollArea @992,437 287x610
+        AXWebArea "Sample page" @992,437 287x610
+          AXHeading "Embedded heading" = 1 @1000,458 271x38
+            AXStaticText = Embedded heading @1000,458 265x38
+          AXGroup @1000,516 271x19
+            AXStaticText = Paragraph in the page. @1000,516 144x19
+          AXButton "Page button" @1000,552 80x19
+          AXTextField "Page field" "Page field" @1083,550 157x22
+  AXButton (AXCloseButton) @771,357 16x16
+  AXButton (AXFullScreenButton) @817,357 16x16
+    AXGroup @818,358 14x14
+      AXGroup @818,358 14x14
+  AXButton (AXMinimizeButton) @794,357 16x16

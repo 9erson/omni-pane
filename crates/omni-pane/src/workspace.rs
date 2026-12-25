@@ -390,6 +390,7 @@ impl Workspace {
             resize_origin: Default::default(),
             probe_task: None,
             id,
+            window_title: String::new(),
             state,
             views: HashMap::new(),
             readings: HashMap::new(),

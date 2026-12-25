@@ -10,7 +10,7 @@ use gpui::prelude::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _, KeyDownEvent,
-    MouseButton, Pixels, Point, SharedString, Size, Window, WindowControlArea, canvas, div,
+    MouseButton, Pixels, Point, Role, SharedString, Size, Window, WindowControlArea, canvas, div,
     ease_out_quint, px, relative, svg,
 };
 use gpui_component::{
@@ -679,7 +679,15 @@ impl Workspace {
         // single document fills the pane edge to edge. Several tabs keep
         // the header for switching.
         let zen_single_tab = self.zen.is_on() && pane.tabs.len() == 1;
-        let mut pane_el = div().flex().flex_col().size_full().min_w_0().min_h_0();
+        let mut pane_el = div()
+            .id(("pane", pane_id))
+            .role(Role::Region)
+            .aria_label(self.pane_name(pane_id))
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0();
         if !zen_single_tab {
             pane_el = pane_el.child(
                 div()
@@ -805,6 +813,9 @@ impl Workspace {
                 });
             pane_el = pane_el.child(
                 div()
+                    .id(("footer", pane_id))
+                    .role(Role::Region)
+                    .aria_label("Footer")
                     .h(px(22.))
                     .flex_shrink_0()
                     .px_2()
@@ -1023,6 +1034,25 @@ fn present_tab_menu(
 }
 
 impl Workspace {
+    /// The window is named after its active tab, so windows can be told apart
+    /// in the Window menu and by assistive technology.
+    fn sync_window_title(&mut self, w: &mut Window, cx: &App) {
+        let title = format!("{} — Omni Pane", self.title(self.state.current(), cx));
+        if self.window_title != title {
+            w.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
+    /// Panes have no visible name, so several are numbered in reading order.
+    fn pane_name(&self, id: Id) -> String {
+        let panes = self.state.layout().panes();
+        match panes.iter().position(|pane| pane.id == id) {
+            Some(at) if panes.len() > 1 => format!("Pane {} of {}", at + 1, panes.len()),
+            _ => "Pane".into(),
+        }
+    }
+
     fn render_layout(&self, layout: &Layout, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match layout {
             Layout::Leaf(pane) => self.render_pane(pane, w, cx),
@@ -1077,6 +1107,7 @@ fn inspector_value_column(
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_title(w, cx);
         self.sync_drag_frame(w, cx);
         self.refresh_previews(cx);
         self.sync_html_surfaces(w, cx);
@@ -1338,8 +1369,15 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .when(self.state.explorer(), |d| {
-                        d.child(div().w(px(self.state.left())).child(self.explorer.clone()))
-                            .child(self.sidebar_grip(true, cx))
+                        d.child(
+                            div()
+                                .id("explorer")
+                                .role(Role::Region)
+                                .aria_label("Explorer")
+                                .w(px(self.state.left()))
+                                .child(self.explorer.clone()),
+                        )
+                        .child(self.sidebar_grip(true, cx))
                     })
                     .child(div().flex_1().min_w_0().child(layout))
                     .when(self.state.inspector(), |d| {
@@ -1929,6 +1967,8 @@ impl Render for Workspace {
                         d.child(self.sidebar_grip(false, cx)).child(
                             div()
                                 .id("inspector-scroll")
+                                .role(Role::Region)
+                                .aria_label("Inspector")
                                 .h_full()
                                 .overflow_y_scroll()
                                 .w(px(self.state.right()))
@@ -2769,6 +2809,8 @@ impl Workspace {
     fn title_strip(&self, w: &Window, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("title-strip")
+            .role(Role::Region)
+            .aria_label("Title Strip")
             .h(px(30.))
             .flex_shrink_0()
             .flex()

@@ -72,6 +72,20 @@ debug, run alternately on 2026-12-25 with the method above (load average 4).
 All three differences are below what one capture resolves. The window itself
 appears 15 ms later (502 against 517 ms, 10 runs).
 
+### With accessibility on (#677)
+
+No assistive technology connected, against the upgrade above, both debug, run
+alternately on 2026-12-25. These runs compare sampled bytes of an uncompressed
+capture, so compare within this table only.
+
+| Measure | Off | On | Runs each |
+|---|---:|---:|---:|
+| Startup with one `.py` file | 339 ms | 347 ms | 8 |
+| Palette open (⌘K) | 104 ms | 109 ms | 8 |
+| Launch into a 10,000-entry directory | 509 ms | 514 ms | 20 |
+
+### Appearance
+
 What looks different, comparing the scenes above and other viewers side by side:
 
 - The editor's line numbers sit about 5 px further right and the current-line
