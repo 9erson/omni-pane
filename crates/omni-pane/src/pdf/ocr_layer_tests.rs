@@ -23,6 +23,7 @@ fn inspect(h: &mut Harness, bytes: Vec<u8>) -> Vec<Seen> {
         view.doc
             .as_ref()
             .expect("open document")
+            .worker
             .tx
             .send(WorkerReq::OnEngine(Box::new(move |pdfium| {
                 let doc = pdfium.load_pdf_from_byte_vec(bytes, None).expect("PDF");
@@ -375,7 +376,7 @@ mod vision {
         let (doc_id, worker, stamp) = h.read(|view| {
             (
                 view.doc.as_ref().unwrap().id,
-                view.doc.as_ref().unwrap().tx.clone(),
+                view.doc.as_ref().unwrap().worker.tx.clone(),
                 view.info.stamp,
             )
         });

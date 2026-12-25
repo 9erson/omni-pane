@@ -616,6 +616,7 @@ impl CompareView {
         let (reply, answer) = oneshot::channel();
         loaded
             .handle
+            .worker
             .tx
             .send(WorkerReq::Raster {
                 doc_id: loaded.handle.id,
@@ -1169,7 +1170,7 @@ async fn read(path: PathBuf, password: Option<String>) -> Result<Loaded, String>
     // Dropped on every early return, so the worker never keeps the document.
     let handle = PdfDocHandle {
         id: doc_id,
-        tx: worker.tx.clone(),
+        worker: worker.clone(),
     };
     let (reply, opened) = oneshot::channel();
     worker

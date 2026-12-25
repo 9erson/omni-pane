@@ -25,7 +25,7 @@ impl PdfView {
         if !self.session.is_dirty() && !self.info.protected {
             return Task::ready(Ok(PdfSource::File(self.path.clone())));
         }
-        let (doc_id, tx) = (doc.id, doc.tx.clone());
+        let (doc_id, tx) = (doc.id, doc.worker.tx.clone());
         let locked = self.info.protected.then(|| self.path.clone());
         cx.background_executor().spawn(async move {
             if let Some(path) = locked {

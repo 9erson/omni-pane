@@ -263,6 +263,7 @@ impl PdfView {
         };
         let (reply, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::FindRedactions {
                 doc_id: doc.id,

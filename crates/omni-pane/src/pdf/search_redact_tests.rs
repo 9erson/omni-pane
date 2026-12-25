@@ -242,7 +242,7 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
                 reply: copy,
             },
         ] {
-            assert!(doc.tx.send(request).is_ok());
+            assert!(doc.worker.tx.send(request).is_ok());
         }
     });
     assert!(smol::block_on(a).unwrap().is_err(), "serialize");
@@ -257,7 +257,12 @@ fn the_worker_refuses_every_unscrubbed_copy_while_marks_are_pending(cx: &mut Tes
     h.read(|view| {
         let doc = view.doc.as_ref().unwrap();
         let doc_id = doc.id;
-        assert!(doc.tx.send(WorkerReq::Serialize { doc_id, reply }).is_ok());
+        assert!(
+            doc.worker
+                .tx
+                .send(WorkerReq::Serialize { doc_id, reply })
+                .is_ok()
+        );
     });
     assert!(smol::block_on(rx).unwrap().is_ok());
 }

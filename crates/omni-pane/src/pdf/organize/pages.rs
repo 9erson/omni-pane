@@ -115,7 +115,10 @@ impl PdfView {
         let (reply, rx) = oneshot::channel();
         let sent = self.doc.as_ref().is_some_and(|doc| {
             let path = path.clone();
-            doc.tx.send(WorkerReq::ProbeFile { path, reply }).is_ok()
+            doc.worker
+                .tx
+                .send(WorkerReq::ProbeFile { path, reply })
+                .is_ok()
         });
         let generation = self.shell.watch.generation();
         cx.spawn_in(w, async move |weak, cx| {
@@ -194,7 +197,7 @@ impl PdfView {
             return;
         };
         let (reply, rx) = oneshot::channel();
-        let _ = doc.tx.send(WorkerReq::Serialize {
+        let _ = doc.worker.tx.send(WorkerReq::Serialize {
             doc_id: doc.id,
             reply,
         });

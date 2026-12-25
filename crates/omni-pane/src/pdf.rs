@@ -1,4 +1,5 @@
 mod autofill;
+mod client;
 mod compare;
 use crate::surface_a11y::PressUnless as _;
 use crate::surface_a11y::announce;
@@ -12,6 +13,8 @@ mod crop;
 mod device;
 mod draw;
 mod export;
+#[cfg(test)]
+mod fake_worker;
 mod flatten;
 #[cfg(test)]
 pub(crate) mod form_window_tests;
@@ -61,6 +64,7 @@ use crate::file_watch::Stamp;
 use crate::save_flow::{SaveFailure, SavePlan};
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::text_input::SetText as _;
+use client::{PdfDocHandle, WorkerClient};
 use export::{Export, Format};
 use futures::channel::oneshot;
 use gpui::{
@@ -728,26 +732,10 @@ impl DocHistory {
     }
 }
 
-#[derive(Clone)]
-struct PdfWorker {
-    tx: mpsc::Sender<WorkerReq>,
-}
-
-struct PdfDocHandle {
-    id: u64,
-    tx: mpsc::Sender<WorkerReq>,
-}
-
-impl Drop for PdfDocHandle {
-    fn drop(&mut self) {
-        let _ = self.tx.send(WorkerReq::Close { doc_id: self.id });
-    }
-}
-
 static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
-static ENGINE: Mutex<Option<PdfWorker>> = Mutex::new(None);
+static ENGINE: Mutex<Option<WorkerClient>> = Mutex::new(None);
 
-fn ensure_engine() -> Result<PdfWorker, String> {
+fn ensure_engine() -> Result<WorkerClient, String> {
     let mut guard = ENGINE
         .lock()
         .map_err(|_| "PDF engine lock poisoned".to_owned())?;
@@ -778,7 +766,7 @@ fn ensure_engine() -> Result<PdfWorker, String> {
     Ok(worker)
 }
 
-fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<PdfWorker, String> {
+fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<WorkerClient, String> {
     let (tx, rx) = mpsc::channel::<WorkerReq>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     std::thread::Builder::new()
@@ -797,7 +785,7 @@ fn spawn_worker_from_candidates(candidates: Vec<PathBuf>) -> Result<PdfWorker, S
     init_rx
         .recv()
         .map_err(|_| "PDF worker exited during startup".to_owned())??;
-    Ok(PdfWorker { tx })
+    Ok(WorkerClient::new(tx))
 }
 
 fn format_pdfium_open_error(err: PdfiumError) -> String {
@@ -2467,7 +2455,9 @@ pub struct PdfView {
     /// turns one page and resets.
     wheel_page_travel: f64,
     doc: Option<Arc<PdfDocHandle>>,
-    worker: Option<PdfWorker>,
+    worker: Option<WorkerClient>,
+    /// Reaches the PDF worker: the shared engine, or a test's fake.
+    connect: Arc<dyn Fn() -> Result<WorkerClient, String> + Send + Sync>,
     page_sizes: Vec<(f64, f64)>,
     max_page_width: f64,
     max_page_height: f64,
@@ -2839,6 +2829,7 @@ impl PdfView {
             wheel_page_travel: 0.0,
             doc: None,
             worker: None,
+            connect: Arc::new(ensure_engine),
             page_sizes: Vec::new(),
             max_page_width: 612.0,
             max_page_height: 792.0,
@@ -3689,18 +3680,8 @@ impl PdfView {
             self.session.restore_snapshot(&pre);
             return;
         };
-        let doc_id = doc.id;
-        let (tx, rx) = oneshot::channel();
         let marked = !self.pending_redactions().is_empty();
-        let sent = doc
-            .tx
-            .send(WorkerReq::MutatePages {
-                doc_id,
-                mutation,
-                marked,
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.mutate(mutation, marked);
         let prev_count = pre.page_count();
         let bookmark_op = (structural
             && !matches!(op, omni_core::pdf_edit::PdfEditOp::CropPages { .. }))
@@ -3708,12 +3689,7 @@ impl PdfView {
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     // A reload superseded this document; the completion from
@@ -3889,30 +3865,18 @@ impl PdfView {
             self.session.restore_snapshot(&pre);
             return;
         };
-        let doc_id = doc.id;
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .tx
-            .send(WorkerReq::MutatePages {
-                doc_id,
-                mutation: if forward {
-                    PageMutation::Redo
-                } else {
-                    PageMutation::Undo
-                },
-                marked: !self.pending_redactions().is_empty(),
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.mutate(
+            if forward {
+                PageMutation::Redo
+            } else {
+                PageMutation::Undo
+            },
+            !self.pending_redactions().is_empty(),
+        );
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -4014,6 +3978,7 @@ impl PdfView {
         };
         let (tx, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::ProbeFile {
                 path: path.clone(),
@@ -4186,7 +4151,7 @@ impl PdfView {
             let reason = "Open a readable PDF before saving".to_owned();
             return Task::ready(Err(reason));
         };
-        let worker = doc.tx.clone();
+        let worker = doc.worker.tx.clone();
         let scrubbed = !redactions.is_empty();
         let (reply, rx) = oneshot::channel();
         let request = WorkerReq::SaveDocument {
@@ -4331,6 +4296,7 @@ impl PdfView {
         let source = self.path.clone();
         let (tx, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::SaveCopy {
                 doc_id,
@@ -4652,6 +4618,7 @@ impl PdfView {
         let active_gen = self.active_raster_gen.clone();
         let (tx, rx) = oneshot::channel();
         let sent = doc
+            .worker
             .tx
             .send(WorkerReq::ExtractAnnotations {
                 doc_id,
@@ -5422,7 +5389,7 @@ impl PdfView {
         } else {
             format!("Export PDF ({range})")
         };
-        let sender = Arc::new(Mutex::new(doc.tx.clone()));
+        let sender = Arc::new(Mutex::new(doc.worker.tx.clone()));
         let keep_doc = Arc::new(Mutex::new(doc));
         let review_slot: Arc<Mutex<Option<Arc<ocr::Review>>>> = Default::default();
         let review_writer = review_slot.clone();
@@ -5947,8 +5914,9 @@ impl PdfView {
 
         let path = self.path.clone();
         let doc_id = NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed);
+        let connect = self.connect.clone();
         let work = cx.background_executor().spawn(async move {
-            let worker = match ensure_engine() {
+            let worker = match connect() {
                 Ok(worker) => worker,
                 Err(reason) => {
                     let meta = fs::metadata(&path).ok();
@@ -5966,7 +5934,7 @@ impl PdfView {
             };
             let handle = Arc::new(PdfDocHandle {
                 id: doc_id,
-                tx: worker.tx.clone(),
+                worker: worker.clone(),
             });
             let (tx, rx) = oneshot::channel();
             if worker
@@ -7381,30 +7349,18 @@ impl PdfView {
             self.session.restore_snapshot(&pre);
             return;
         };
-        let doc_id = doc.id;
-        let (tx, rx) = oneshot::channel();
-        let sent = doc
-            .tx
-            .send(WorkerReq::MutatePages {
-                doc_id,
-                mutation: PageMutation::Move {
-                    indices: from.iter().map(|&i| i as u32).collect(),
-                    to,
-                },
-                marked: !self.pending_redactions().is_empty(),
-                reply: tx,
-            })
-            .is_ok();
+        let reply = doc.mutate(
+            PageMutation::Move {
+                indices: from.iter().map(|&i| i as u32).collect(),
+                to,
+            },
+            !self.pending_redactions().is_empty(),
+        );
         let prev_count = pre.page_count();
         self.page_mutation = true;
         let generation = self.shell.watch.generation();
         cx.spawn_in(window, async move |weak, cx| {
-            let result = if sent {
-                rx.await
-                    .unwrap_or_else(|_| Err("PDF worker unavailable".into()))
-            } else {
-                Err("PDF engine unavailable".into())
-            };
+            let result = reply.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
@@ -8880,6 +8836,7 @@ impl Render for PdfView {
 
 #[cfg(test)]
 mod tests {
+    use super::fake_worker::FakeWorker;
     use super::*;
 
     #[::core::prelude::v1::test]
@@ -10558,7 +10515,7 @@ mod tests {
 
     /// Which page holds `needle`, via the same worker search the viewer
     /// uses. `None` when no page matches.
-    fn page_of_needle(worker: &PdfWorker, doc_id: u64, needle: &str) -> Option<u32> {
+    fn page_of_needle(worker: &WorkerClient, doc_id: u64, needle: &str) -> Option<u32> {
         let (tx, rx) = oneshot::channel();
         worker
             .tx
@@ -10574,7 +10531,7 @@ mod tests {
         matches.first().map(|m| m.page)
     }
 
-    fn mutate(worker: &PdfWorker, doc_id: u64, mutation: PageMutation) -> LayoutSnapshot {
+    fn mutate(worker: &WorkerClient, doc_id: u64, mutation: PageMutation) -> LayoutSnapshot {
         let (tx, rx) = oneshot::channel();
         worker
             .tx
@@ -10591,7 +10548,7 @@ mod tests {
             .layout
     }
 
-    fn open_for_edit(worker: &PdfWorker, doc_id: u64, path: PathBuf) -> (Stamp, usize) {
+    fn open_for_edit(worker: &WorkerClient, doc_id: u64, path: PathBuf) -> (Stamp, usize) {
         let (tx, rx) = oneshot::channel();
         worker
             .tx
@@ -10904,23 +10861,11 @@ mod tests {
     #[gpui::test]
     fn draw_tool_drag_commits_shape_select_move_and_undo(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        let (_path, window, dispatched) = edit_test_view(cx, "draw");
+        let (_path, window, dispatched, worker) = edit_test_view(cx, "draw");
+        let mut bounds = (0., 0., 0., 0.);
+        let pos = page_positions(cx, window);
         window
             .update(cx, |this, w, cx| {
-                let left = (this.column_width(1.) - 612.) / 2.;
-                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
-                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
-                let press = |x: f64, y: f64| MouseDownEvent {
-                    position: pos(x, y),
-                    button: MouseButton::Left,
-                    ..Default::default()
-                };
-                let move_to = |x: f64, y: f64| MouseMoveEvent {
-                    position: pos(x, y),
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                };
-
                 // Activating the tool routes through the shared command
                 // surface and stays off the dirty list.
                 this.apply_pdf_command(PdfCommand::DrawRectangle, w, cx);
@@ -10931,7 +10876,7 @@ mod tests {
                 assert!(!this.is_dirty());
 
                 // A click is not a shape: nothing commits.
-                this.on_mouse_down(&press(300., 300.), w, cx);
+                this.on_mouse_down(&left_press(pos(300., 300.)), w, cx);
                 this.on_mouse_up(
                     &MouseUpEvent {
                         position: pos(300., 300.),
@@ -10944,8 +10889,8 @@ mod tests {
                 assert!(this.session.pages()[0].shapes.is_empty());
 
                 // A real drag commits exactly one undoable shape.
-                this.on_mouse_down(&press(153., 198.), w, cx);
-                this.on_mouse_move(&move_to(459., 396.), w, cx);
+                this.on_mouse_down(&left_press(pos(153., 198.)), w, cx);
+                this.on_mouse_move(&left_drag(pos(459., 396.)), w, cx);
                 assert!(this.draw_draft.is_some(), "the draft is live mid-drag");
                 this.on_mouse_up(
                     &MouseUpEvent {
@@ -10958,7 +10903,7 @@ mod tests {
                 );
                 assert!(this.draw_draft.is_none());
                 assert_eq!(this.session.pages()[0].shapes.len(), 1);
-                let bounds = this.session.pages()[0].shapes[0].bounds();
+                bounds = this.session.pages()[0].shapes[0].bounds();
                 assert!(
                     (bounds.0 - 153. / 612.).abs() < 1e-3 && (bounds.1 - 198. / 792.).abs() < 1e-3,
                     "the geometry is normalized page space"
@@ -10971,21 +10916,22 @@ mod tests {
                     ),
                     "the first edit promotes the preview tab"
                 );
-
-                // The fake worker never replies, so the in-flight flag is
-                // cleared by hand — the session applied optimistically,
-                // exactly what a real completion would confirm.
-                this.page_mutation = false;
-
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        // The redraw measured the real window.
+        let pos = page_positions(cx, window);
+        window
+            .update(cx, |this, w, cx| {
                 // The tool stays active for the next stroke; cancelling
                 // it returns the canvas to reading and selecting.
                 this.apply_pdf_command(PdfCommand::CancelDrawTool, w, cx);
                 assert_eq!(this.draw_tool, None);
 
                 // Pressing inside the shape selects it and arms a move.
-                this.on_mouse_down(&press(300., 320.), w, cx);
+                this.on_mouse_down(&left_press(pos(300., 320.)), w, cx);
                 assert_eq!(this.selected_shape, Some((0, 0)));
-                this.on_mouse_move(&move_to(390., 396.), w, cx);
+                this.on_mouse_move(&left_drag(pos(390., 396.)), w, cx);
                 this.on_mouse_up(
                     &MouseUpEvent {
                         position: pos(390., 396.),
@@ -11003,8 +10949,11 @@ mod tests {
                     moved
                 );
                 assert!(this.selected_shape == Some((0, 0)));
-                this.page_mutation = false;
-
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 // ⌘Z undoes the move, then the draw.
                 this.apply_pdf_command(PdfCommand::Undo, w, cx);
                 assert_eq!(
@@ -11012,17 +10961,25 @@ mod tests {
                     bounds,
                     "the move undid"
                 );
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 this.apply_pdf_command(PdfCommand::Undo, w, cx);
                 assert!(this.session.pages()[0].shapes.is_empty());
                 assert!(!this.is_dirty() && !this.can_undo());
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 this.apply_pdf_command(PdfCommand::Redo, w, cx);
                 assert_eq!(this.session.pages()[0].shapes.len(), 1);
 
                 // Clicking empty space deselects but never steals the
                 // press from the text selection.
-                this.on_mouse_down(&press(30., 30.), w, cx);
+                this.on_mouse_down(&left_press(pos(30., 30.)), w, cx);
                 this.on_mouse_up(
                     &MouseUpEvent {
                         position: pos(30., 30.),
@@ -11043,7 +11000,7 @@ mod tests {
     fn redact_selection_marks_each_line_undoably(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
         use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
-        let (_path, window, _) = edit_test_view(cx, "redact-selection");
+        let (_path, window, _, worker) = edit_test_view(cx, "redact-selection");
         window
             .update(cx, |this, w, cx| {
                 let mut layout = PageTextLayout::default();
@@ -11078,7 +11035,11 @@ mod tests {
                 this.apply_pdf_command(PdfCommand::RedactSelection, w, cx);
                 assert_eq!(this.session.pages()[0].redactions.len(), 2);
                 assert!(this.selection_page.is_none());
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 let _ = this.save_edits(cx);
                 assert_eq!(this.redaction_confirm.as_ref().map(|c| c.regions), Some(2));
                 this.cancel_redaction_confirmation(cx);
@@ -11091,18 +11052,15 @@ mod tests {
     #[gpui::test]
     fn redact_tool_drag_marks_confirms_and_deletes_undoably(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        let (_path, window, dispatched) = edit_test_view(cx, "redact");
+        let (_path, window, dispatched, worker) = edit_test_view(cx, "redact");
+        let pos = page_positions(cx, window);
+        let press = |x: f64, y: f64| MouseDownEvent {
+            position: pos(x, y),
+            button: MouseButton::Left,
+            ..Default::default()
+        };
         window
             .update(cx, |this, w, cx| {
-                let left = (this.column_width(1.) - 612.) / 2.;
-                let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
-                let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
-                let press = |x: f64, y: f64| MouseDownEvent {
-                    position: pos(x, y),
-                    button: MouseButton::Left,
-                    ..Default::default()
-                };
-
                 // Activating the tool routes through the shared command
                 // surface and stays off the dirty list.
                 this.apply_pdf_command(PdfCommand::RedactRegion, w, cx);
@@ -11150,8 +11108,11 @@ mod tests {
                     dispatched.lock().unwrap().as_slice(),
                     [Command::PromoteTab(_)]
                 ));
-                this.page_mutation = false;
-
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 // ⌘S with pending redactions opens the explicit
                 // confirmation instead of saving — nothing is destroyed
                 // silently, and the panel names the region and page.
@@ -11173,14 +11134,22 @@ mod tests {
                 // CancelDrawTool also retires it.
                 this.apply_pdf_command(PdfCommand::DeleteRedaction(0, 0), w, cx);
                 assert!(this.session.pages()[0].redactions.is_empty());
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 this.apply_pdf_command(PdfCommand::Undo, w, cx);
                 assert_eq!(
                     this.session.pages()[0].redactions.len(),
                     1,
                     "undo restores the mark"
                 );
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
                 this.apply_pdf_command(PdfCommand::Undo, w, cx);
                 assert!(this.session.pages()[0].redactions.is_empty());
                 assert!(!this.is_dirty() && !this.can_undo());
@@ -11205,7 +11174,7 @@ mod tests {
     #[gpui::test]
     fn crop_drag_updates_inspector_and_dispatches_one_document_edit(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        let (_, window, dispatched) = edit_test_view(cx, "crop");
+        let (_, window, dispatched, _worker) = edit_test_view(cx, "crop");
         window
             .update(cx, |this, w, cx| {
                 this.max_page_width = 612.;
@@ -11262,7 +11231,7 @@ mod tests {
     }
 
     fn extract_markup(
-        worker: &PdfWorker,
+        worker: &WorkerClient,
         doc_id: u64,
     ) -> Vec<omni_core::pdf_markup::AnnotationInfo> {
         let (tx, rx) = oneshot::channel();
@@ -11952,11 +11921,11 @@ mod tests {
             assert!(pdf_bytes_contain(&original, secret), "fixture: {secret}");
         }
 
-        fn send<T>(worker: &PdfWorker, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
+        fn send<T>(worker: &WorkerClient, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
             worker.tx.send(req).expect("worker alive");
             smol::block_on(rx).expect("reply")
         }
-        fn open(worker: &PdfWorker, doc_id: u64, path: &Path) {
+        fn open(worker: &WorkerClient, doc_id: u64, path: &Path) {
             let (tx, rx) = oneshot::channel();
             let req = WorkerReq::Open {
                 doc_id,
@@ -11966,7 +11935,7 @@ mod tests {
             };
             send(worker, req, rx).result.expect("open");
         }
-        fn text(worker: &PdfWorker, doc_id: u64) -> String {
+        fn text(worker: &WorkerClient, doc_id: u64) -> String {
             let (tx, rx) = oneshot::channel();
             let req = WorkerReq::ExtractText {
                 doc_id,
@@ -11978,7 +11947,7 @@ mod tests {
             let page = send(worker, req, rx).expect("page extraction");
             page.layout.map(|l| l.text).unwrap_or_default()
         }
-        fn hits(worker: &PdfWorker, doc_id: u64, query: &str) -> usize {
+        fn hits(worker: &WorkerClient, doc_id: u64, query: &str) -> usize {
             let (tx, rx) = oneshot::channel();
             let req = WorkerReq::Search {
                 doc_id,
@@ -11989,7 +11958,11 @@ mod tests {
             };
             send(worker, req, rx).map_or(0, |m| m.len())
         }
-        fn mutate(worker: &PdfWorker, doc_id: u64, mutation: PageMutation) -> Result<(), String> {
+        fn mutate(
+            worker: &WorkerClient,
+            doc_id: u64,
+            mutation: PageMutation,
+        ) -> Result<(), String> {
             let (tx, rx) = oneshot::channel();
             let req = WorkerReq::MutatePages {
                 doc_id,
@@ -12018,7 +11991,7 @@ mod tests {
             }]
         };
         fn save(
-            worker: &PdfWorker,
+            worker: &WorkerClient,
             doc_id: u64,
             path: &Path,
             expected: Stamp,
@@ -12142,133 +12115,152 @@ mod tests {
             *slot.borrow_mut() = Some(std::sync::Arc::new(TestKey([0x5a; 32])));
         });
 
-        let (_path, window, _dispatched) = edit_test_view(cx, "sig");
-        window.update(cx, |this, w, cx| {
-            let left = (this.column_width(1.) - 612.) / 2.;
-            let top = (this.slot_height_for_scale(1.) - 792.) / 2.;
-            let pos = |x: f64, y: f64| point(px((left + x) as f32), px((top + y) as f32));
-            let press = |x: f64, y: f64| MouseDownEvent {
-                position: pos(x, y),
-                button: MouseButton::Left,
-                ..Default::default()
-            };
-            let move_to = |x: f64, y: f64| MouseMoveEvent {
-                position: pos(x, y),
-                pressed_button: Some(MouseButton::Left),
-                ..Default::default()
-            };
+        let (_path, window, _dispatched, worker) = edit_test_view(cx, "sig");
+        let pos = page_positions(cx, window);
+        let press = |x: f64, y: f64| MouseDownEvent {
+            position: pos(x, y),
+            button: MouseButton::Left,
+            ..Default::default()
+        };
+        let move_to = |x: f64, y: f64| MouseMoveEvent {
+            position: pos(x, y),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        };
+        let store = SignatureStore::new(&store_dir, std::sync::Arc::new(TestKey([0x5a; 32])));
+        window
+            .update(cx, |this, w, cx| {
+                // The command opens the panel and the (synthetic-key) library.
+                this.apply_pdf_command(PdfCommand::CaptureSignature, w, cx);
+                assert!(this.signature_capture.is_some());
+                assert!(!this.is_dirty(), "opening the panel is not an edit");
 
-            // The command opens the panel and the (synthetic-key) library.
-            this.apply_pdf_command(PdfCommand::CaptureSignature, w, cx);
-            assert!(this.signature_capture.is_some());
-            assert!(!this.is_dirty(), "opening the panel is not an edit");
+                // The capture box is not laid out in the windowed test, so the
+                // test pins its bounds where the panel would paint.
+                this.signature_box_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds {
+                    origin: pos(120., 120.),
+                    size: gpui::size(px(340.), px(170.)),
+                }));
 
-            // The capture box is not laid out in the windowed test, so the
-            // test pins its bounds where the panel would paint.
-            this.signature_box_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds {
-                origin: pos(120., 120.),
-                size: gpui::size(px(340.), px(170.)),
-            }));
+                // A squiggle: two strokes inside the box.
+                this.on_mouse_down(&press(150., 150.), w, cx);
+                this.on_mouse_move(&move_to(200., 170.), w, cx);
+                this.on_mouse_move(&move_to(250., 150.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(250., 150.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                this.on_mouse_down(&press(160., 180.), w, cx);
+                this.on_mouse_move(&move_to(240., 190.), w, cx);
+                this.on_mouse_up(
+                    &MouseUpEvent {
+                        position: pos(240., 190.),
+                        button: MouseButton::Left,
+                        ..Default::default()
+                    },
+                    w,
+                    cx,
+                );
+                assert!(
+                    this.signature_capture.as_ref().unwrap().capture.has_ink(),
+                    "the drawn strokes are live in the panel"
+                );
 
-            // A squiggle: two strokes inside the box.
-            this.on_mouse_down(&press(150., 150.), w, cx);
-            this.on_mouse_move(&move_to(200., 170.), w, cx);
-            this.on_mouse_move(&move_to(250., 150.), w, cx);
-            this.on_mouse_up(
-                &MouseUpEvent {
-                    position: pos(250., 150.),
-                    button: MouseButton::Left,
-                    ..Default::default()
-                },
-                w,
-                cx,
-            );
-            this.on_mouse_down(&press(160., 180.), w, cx);
-            this.on_mouse_move(&move_to(240., 190.), w, cx);
-            this.on_mouse_up(
-                &MouseUpEvent {
-                    position: pos(240., 190.),
-                    button: MouseButton::Left,
-                    ..Default::default()
-                },
-                w,
-                cx,
-            );
-            assert!(
-                this.signature_capture.as_ref().unwrap().capture.has_ink(),
-                "the drawn strokes are live in the panel"
-            );
+                // Save & Place: the library gains one encrypted entry and the
+                // page one undoable placement.
+                this.apply_pdf_command(PdfCommand::DeleteShape(0, 0), w, cx);
+                this.commit_signature_capture(w, cx);
+                assert!(this.signature_capture.is_none(), "success closes the panel");
+                assert_eq!(this.saved_signatures.len(), 1);
+                assert_eq!(this.session.pages()[0].signatures.len(), 1);
+                assert!(this.is_dirty() && this.can_undo());
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
+                // The container is encrypted: the signature's name never
+                // appears in the bytes.
+                let container = std::fs::read(store_dir.join("signatures.omnisig")).unwrap();
+                let raw = String::from_utf8_lossy(&container).into_owned();
+                assert!(!raw.contains("Signature"), "the container leaks plaintext");
+                assert_eq!(&container[..7], b"OMNISIG");
 
-            // Save & Place: the library gains one encrypted entry and the
-            // page one undoable placement. The fake worker never replies,
-            // so the in-flight flag is cleared by hand.
-            this.apply_pdf_command(PdfCommand::DeleteShape(0, 0), w, cx);
-            this.page_mutation = false;
-            this.commit_signature_capture(w, cx);
-            assert!(this.signature_capture.is_none(), "success closes the panel");
-            assert_eq!(this.saved_signatures.len(), 1);
-            assert_eq!(this.session.pages()[0].signatures.len(), 1);
-            assert!(this.is_dirty() && this.can_undo());
-            this.page_mutation = false;
+                // The library reads back through a fresh store with the same
+                // key: an encrypted round trip, not just a memory list.
+                let loaded = store.load().unwrap();
+                assert_eq!(loaded.len(), 1);
+                assert!(matches!(
+                    &loaded[0].content,
+                    omni_core::pdf_signature::SignatureContent::Ink { strokes, .. }
+                        if strokes.len() == 2
+                ));
 
-            // The container is encrypted: the signature's name never
-            // appears in the bytes.
-            let container = std::fs::read(store_dir.join("signatures.omnisig")).unwrap();
-            let raw = String::from_utf8_lossy(&container).into_owned();
-            assert!(!raw.contains("Signature"), "the container leaks plaintext");
-            assert_eq!(&container[..7], b"OMNISIG");
+                // A second placement from the library lands on the page.
+                this.apply_pdf_command(PdfCommand::PlaceSavedSignature(0), w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
+                assert_eq!(this.session.pages()[0].signatures.len(), 2);
 
-            // The library reads back through a fresh store with the same
-            // key: an encrypted round trip, not just a memory list.
-            let store = SignatureStore::new(&store_dir, std::sync::Arc::new(TestKey([0x5a; 32])));
-            let loaded = store.load().unwrap();
-            assert_eq!(loaded.len(), 1);
-            assert!(matches!(
-                &loaded[0].content,
-                omni_core::pdf_signature::SignatureContent::Ink { strokes, .. }
-                    if strokes.len() == 2
-            ));
+                // Undo peels both placements back off; redo restores them.
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
+                assert_eq!(this.session.pages()[0].signatures.len(), 1);
+                this.apply_pdf_command(PdfCommand::Undo, w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
+                assert!(this.session.pages()[0].signatures.is_empty());
+                this.apply_pdf_command(PdfCommand::Redo, w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, w, cx| {
+                assert_eq!(this.session.pages()[0].signatures.len(), 1);
 
-            // A second placement from the library lands on the page.
-            this.apply_pdf_command(PdfCommand::PlaceSavedSignature(0), w, cx);
-            this.page_mutation = false;
-            assert_eq!(this.session.pages()[0].signatures.len(), 2);
+                // Deleting the library entry keeps the placed copy savable:
+                // the content is cached by id.
+                this.apply_pdf_command(PdfCommand::DeleteSavedSignature(0), w, cx);
+                assert!(this.saved_signatures.is_empty());
+                assert_eq!(
+                    store.load().unwrap().len(),
+                    0,
+                    "the deletion persists in the encrypted store"
+                );
+                assert_eq!(this.session.pages()[0].signatures.len(), 1);
+                assert!(
+                    this.signature_contents
+                        .contains_key(&this.session.pages()[0].signatures[0].signature_id)
+                );
 
-            // Undo peels both placements back off; redo restores them
-            // (the fake worker's reply path is bypassed by hand).
-            this.apply_pdf_command(PdfCommand::Undo, w, cx);
-            this.page_mutation = false;
-            assert_eq!(this.session.pages()[0].signatures.len(), 1);
-            this.apply_pdf_command(PdfCommand::Undo, w, cx);
-            this.page_mutation = false;
-            assert!(this.session.pages()[0].signatures.is_empty());
-            this.apply_pdf_command(PdfCommand::Redo, w, cx);
-            this.page_mutation = false;
-            assert_eq!(this.session.pages()[0].signatures.len(), 1);
+                // Deleting the placed signature through the shared command.
+                this.apply_pdf_command(PdfCommand::DeleteSignature(0, 0), w, cx);
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, _, _| {
+                assert!(this.session.pages()[0].signatures.is_empty());
 
-            // Deleting the library entry keeps the placed copy savable:
-            // the content is cached by id.
-            this.apply_pdf_command(PdfCommand::DeleteSavedSignature(0), w, cx);
-            assert!(this.saved_signatures.is_empty());
-            assert_eq!(
-                store.load().unwrap().len(),
-                0,
-                "the deletion persists in the encrypted store"
-            );
-            assert_eq!(this.session.pages()[0].signatures.len(), 1);
-            assert!(
-                this.signature_contents
-                    .contains_key(&this.session.pages()[0].signatures[0].signature_id)
-            );
-
-            // Deleting the placed signature through the shared command.
-            this.apply_pdf_command(PdfCommand::DeleteSignature(0, 0), w, cx);
-            this.page_mutation = false;
-            assert!(this.session.pages()[0].signatures.is_empty());
-
-            crate::files::clear_test_signatures_dir();
-            crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| *slot.borrow_mut() = None);
-        });
+                crate::files::clear_test_signatures_dir();
+                crate::pdf::signatures::TEST_KEY_PROVIDER.with(|slot| *slot.borrow_mut() = None);
+            })
+            .unwrap();
         let _ = fs::remove_dir_all(&store_dir);
         let _ = SignatureFont::default();
     }
@@ -12578,10 +12570,8 @@ mod tests {
 
     // --- #438: windowed dirty/dispatch tests over the edit session ---
 
-    /// A windowed viewer with deterministic viewer state and a fake worker
-    /// channel: mutation requests send fine but their completions stay
-    /// parked (never drained), so the optimistic session state under test
-    /// is exactly what the assertions observe.
+    /// A window on a five-page document held by a worker the test answers
+    /// for.
     pub(super) fn edit_test_view(
         cx: &mut gpui::TestAppContext,
         tag: &str,
@@ -12589,6 +12579,7 @@ mod tests {
         std::path::PathBuf,
         gpui::WindowHandle<PdfView>,
         Arc<Mutex<Vec<Command>>>,
+        FakeWorker,
     ) {
         let dir = std::env::temp_dir().join(format!("omni-pdf-{tag}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -12612,23 +12603,79 @@ mod tests {
                 cx,
             )
         });
+        let worker = FakeWorker::new();
+        let client = worker.client();
         window
-            .update(cx, |this, _w, cx| {
+            .update(cx, |this, window, cx| {
                 this.zoom.set_scale(1.0);
-                this.probed = true;
-                this.page_sizes = vec![(612.0, 792.0); 5];
+                this.connect = Arc::new(move || Ok(client.clone()));
+                this.reload(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        worker.next_open().expect("an open request").open(5);
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert!(this.is_loaded(), "the fake's document is open");
                 this.viewport_bounds = Bounds {
                     origin: point(px(0.), px(0.)),
                     size: gpui::size(px(800.), px(600.)),
                 };
-                this.info.stamp = crate::file_watch::Stamp::synthetic(None, 42);
-                // A fake worker channel: sends succeed, replies never come.
-                let (tx, _rx) = mpsc::channel();
-                this.doc = Some(Arc::new(PdfDocHandle { id: 7, tx }));
-                this.session = omni_core::pdf_edit::PdfEditSession::original(5);
             })
             .unwrap();
-        (pdf_path, window, sink)
+        (pdf_path, window, sink, worker)
+    }
+
+    fn left_press(position: Point<Pixels>) -> MouseDownEvent {
+        MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            ..Default::default()
+        }
+    }
+
+    fn left_drag(position: Point<Pixels>) -> MouseMoveEvent {
+        MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        }
+    }
+
+    /// Maps page 1 points to window positions at 100%.
+    fn page_positions(
+        cx: &mut gpui::TestAppContext,
+        window: gpui::WindowHandle<PdfView>,
+    ) -> impl Fn(f64, f64) -> Point<Pixels> + Copy + use<> {
+        let (left, top) = window
+            .update(cx, |this, _, _| {
+                let origin =
+                    this.viewport_bounds.origin + this.scroll.0.borrow().base_handle.offset();
+                (
+                    px_f64(origin.x) + (this.column_width(1.) - 612.) / 2.,
+                    px_f64(origin.y) + (this.slot_height_for_scale(1.) - 792.) / 2.,
+                )
+            })
+            .unwrap();
+        move |x, y| point(px((left + x) as f32), px((top + y) as f32))
+    }
+
+    /// The worker applies the edit it is holding, keeping the page count
+    /// the view already shows.
+    pub(super) fn apply_held_edit(
+        cx: &mut gpui::TestAppContext,
+        window: gpui::WindowHandle<PdfView>,
+        worker: &FakeWorker,
+    ) {
+        let pages = window
+            .update(cx, |this, _, _| this.session.page_count())
+            .unwrap();
+        worker
+            .next_edit()
+            .expect("an edit on the worker")
+            .apply(pages);
+        cx.run_until_parked();
     }
 
     fn press(page: usize, y: f64, platform: bool, shift: bool) -> MouseDownEvent {
@@ -12647,7 +12694,7 @@ mod tests {
 
     #[gpui::test]
     fn pdf_permissions_command_gates_protected_saves_and_dismisses(cx: &mut gpui::TestAppContext) {
-        let (_, window, _) = edit_test_view(cx, "permissions");
+        let (_, window, _, _worker) = edit_test_view(cx, "permissions");
         window
             .update(cx, |this, w, cx| {
                 use crate::viewer_commands::PdfCommand;
@@ -12668,7 +12715,7 @@ mod tests {
     fn pdf_permissions_guards_unsaved_keywords_drafts_close_and_read_only(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_, window, _) = edit_test_view(cx, "permissions-unsaved");
+        let (_, window, _, _worker) = edit_test_view(cx, "permissions-unsaved");
         window
             .update(cx, |this, w, cx| {
                 // Dirty keywords block edit_permissions.
@@ -12737,7 +12784,7 @@ mod tests {
         use omni_core::pdf_edit::{PdfEditOp, PdfEditSession};
         use omni_core::pdf_reading::PdfBookmark;
 
-        let (_, window, _) = edit_test_view(cx, "bookmark-remap");
+        let (_, window, _, _worker) = edit_test_view(cx, "bookmark-remap");
         window
             .update(cx, |this, w, cx| {
                 this.probed = true;
@@ -12841,10 +12888,10 @@ mod tests {
 
     #[gpui::test]
     fn markup_dispatch_dirties_shares_history_and_refuses_cleanly(cx: &mut gpui::TestAppContext) {
-        let (_pdf_path, window, dispatched) = edit_test_view(cx, "markup-dispatch");
+        use crate::viewer_commands::PdfCommand;
+        let (_pdf_path, window, dispatched, worker) = edit_test_view(cx, "markup-dispatch");
         window
             .update(cx, |this, window, cx| {
-                use crate::viewer_commands::PdfCommand;
                 use omni_core::pdf_selection::{CharBox, PageTextLayout, SelectionRect};
 
                 // Without a selection the highlight refuses honestly and
@@ -12881,7 +12928,6 @@ mod tests {
                 this.apply_pdf_command(PdfCommand::HighlightSelection, window, cx);
                 assert!(this.is_dirty());
                 assert!(this.can_undo());
-                assert!(this.page_mutation);
                 assert!(
                     matches!(
                         dispatched.lock().unwrap().as_slice(),
@@ -12890,7 +12936,11 @@ mod tests {
                     "the first markup edit promotes the preview tab"
                 );
                 // Undo gates on the shared session like page edits do.
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, window, cx| {
                 assert!(this.session.can_undo());
 
                 // A sticky note needs no selection; the placement anchor
@@ -12906,7 +12956,7 @@ mod tests {
 
         // A restricted document refuses markup with the same honest
         // explanation as page edits, and never dirties.
-        let (_p2, window2, _d2) = edit_test_view(cx, "markup-protected");
+        let (_p2, window2, _d2, _worker) = edit_test_view(cx, "markup-protected");
         window2
             .update(cx, |this2, window2, cx2| {
                 use crate::viewer_commands::PdfCommand as Pc;
@@ -12926,7 +12976,7 @@ mod tests {
     fn page_edit_dispatch_marks_dirty_promotes_and_refuses_protected(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_pdf_path, window, dispatched) = edit_test_view(cx, "edit-dispatch");
+        let (_pdf_path, window, dispatched, _worker) = edit_test_view(cx, "edit-dispatch");
 
         window
             .update(cx, |this, window, cx| {
@@ -12972,7 +13022,7 @@ mod tests {
 
         // A permission-restricted document refuses destructive edits with
         // the honest explanation and reveals the rail that carries it.
-        let (_p2, window2, d2) = edit_test_view(cx, "edit-protected");
+        let (_p2, window2, d2, _worker) = edit_test_view(cx, "edit-protected");
         window2
             .update(cx, |this, window, cx| {
                 use crate::viewer_commands::{PdfCommand, ViewerCommand};
@@ -12998,20 +13048,20 @@ mod tests {
     fn undo_restores_a_clean_session_and_revert_and_save_route_through_commands(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_pdf_path, window, _dispatched) = edit_test_view(cx, "edit-undo");
+        use crate::viewer_commands::PdfCommand;
+        let (_pdf_path, window, _dispatched, worker) = edit_test_view(cx, "edit-undo");
 
         window
             .update(cx, |this, window, cx| {
-                use crate::viewer_commands::PdfCommand;
-
                 // Rotate, then undo: the page list returns to the baseline,
-                // the tab is clean again, and redo holds the edit. (The
-                // fake worker's completion never fires, so each step clears
-                // the in-flight flag exactly as a real reply would; the
-                // real round trip is the engine-gated worker test.)
+                // the tab is clean again, and redo holds the edit.
                 this.apply_pdf_command(PdfCommand::RotatePagesRight, window, cx);
                 assert!(this.is_dirty());
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, window, cx| {
                 this.apply_pdf_command(PdfCommand::Undo, window, cx);
                 assert!(
                     !this.is_dirty(),
@@ -13023,10 +13073,18 @@ mod tests {
                 // Redo dirties again; undoing through the same command path
                 // cleans up. No promote replays — the preview already
                 // promoted on the first edit.
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, window, cx| {
                 this.apply_pdf_command(PdfCommand::Redo, window, cx);
                 assert!(this.is_dirty());
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, window, cx| {
                 this.apply_pdf_command(PdfCommand::Undo, window, cx);
                 assert!(!this.is_dirty());
 
@@ -13047,7 +13105,11 @@ mod tests {
                 // Save Copy dispatches through the same command path; with
                 // the fake worker the request fails synchronously and the
                 // status line starts speaking immediately.
-                this.page_mutation = false;
+            })
+            .unwrap();
+        apply_held_edit(cx, window, &worker);
+        window
+            .update(cx, |this, window, cx| {
                 this.apply_pdf_command(PdfCommand::SaveCopy, window, cx);
                 assert!(
                     this.edit_status.is_some(),
@@ -13061,7 +13123,7 @@ mod tests {
 
     #[gpui::test]
     fn rail_selection_and_reorder_drag_follow_explorer_semantics(cx: &mut gpui::TestAppContext) {
-        let (_pdf_path, window, dispatched) = edit_test_view(cx, "rail-drag");
+        let (_pdf_path, window, dispatched, _worker) = edit_test_view(cx, "rail-drag");
         window
             .update(cx, |this, window, cx| {
                 // Deterministic rail geometry for the drop-index math.
@@ -13136,7 +13198,7 @@ mod tests {
     fn in_place_save_refuses_ai_files_and_leaves_the_source_untouched(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (placeholder_path, window, _) = edit_test_view(cx, "ai-save");
+        let (placeholder_path, window, _, _worker) = edit_test_view(cx, "ai-save");
         let ai_path = placeholder_path.with_file_name("logo.ai");
         let source = build_searchable_test_pdf(&["alpha beta"]);
         fs::write(&ai_path, &source).unwrap();
@@ -13165,7 +13227,7 @@ mod tests {
 
     #[gpui::test]
     fn in_place_save_refuses_lpdf_bundle_documents(cx: &mut gpui::TestAppContext) {
-        let (placeholder_path, window, _) = edit_test_view(cx, "lpdf-save");
+        let (placeholder_path, window, _, _worker) = edit_test_view(cx, "lpdf-save");
         let dir = placeholder_path.parent().unwrap().to_owned();
         let bundle_pdf = dir.join("Guide.lpdf").join("en.lproj").join("Guide.pdf");
         let source = build_searchable_test_pdf(&["alpha beta"]);
@@ -13197,7 +13259,7 @@ mod tests {
     fn keyword_save_refuses_read_only_sources_and_leaves_the_source_untouched(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (placeholder_path, window, _) = edit_test_view(cx, "ai-keywords");
+        let (placeholder_path, window, _, _worker) = edit_test_view(cx, "ai-keywords");
         let ai_path = placeholder_path.with_file_name("logo.ai");
         let source = build_searchable_test_pdf(&["alpha beta"]);
         fs::write(&ai_path, &source).unwrap();
@@ -13355,7 +13417,7 @@ mod tests {
         use super::*;
 
         fn extract_form_fields(
-            worker: &PdfWorker,
+            worker: &WorkerClient,
             doc_id: u64,
         ) -> Vec<omni_core::pdf_forms::FormField> {
             let (tx, rx) = oneshot::channel();
@@ -13374,7 +13436,7 @@ mod tests {
         }
 
         fn set_field(
-            worker: &PdfWorker,
+            worker: &WorkerClient,
             doc_id: u64,
             key: &str,
             value: omni_core::pdf_forms::FormFieldValue,
@@ -13390,7 +13452,7 @@ mod tests {
         }
 
         /// Dark pixels inside a normalized page rect of the worker raster.
-        fn ink_in(worker: &PdfWorker, doc_id: u64, rect: (f32, f32, f32, f32)) -> usize {
+        fn ink_in(worker: &WorkerClient, doc_id: u64, rect: (f32, f32, f32, f32)) -> usize {
             let (tx, rx) = oneshot::channel();
             worker
                 .tx

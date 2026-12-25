@@ -9,14 +9,14 @@ use omni_core::pdf_redact::RedactionMark;
 const WIDTH: u32 = 60;
 const HEIGHT: u32 = 80;
 
-fn send<T>(worker: &PdfWorker, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
+fn send<T>(worker: &WorkerClient, req: WorkerReq, rx: oneshot::Receiver<T>) -> T {
     worker.tx.send(req).expect("worker alive");
     smol::block_on(rx).expect("reply")
 }
 
 /// Bake the marks as the viewer does, then save a redacted copy.
 fn redact(
-    worker: &PdfWorker,
+    worker: &WorkerClient,
     doc_id: u64,
     bytes: &[u8],
     marks: &[RedactionMark],

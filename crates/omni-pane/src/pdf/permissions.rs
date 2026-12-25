@@ -273,7 +273,7 @@ impl PdfView {
         };
         dialog.error = None;
         let (reply, rx) = oneshot::channel();
-        let worker = doc.tx.clone();
+        let worker = doc.worker.tx.clone();
         let request = WorkerReq::SetPermissions {
             doc_id: doc.id,
             request,
