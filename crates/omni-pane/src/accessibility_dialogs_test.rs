@@ -272,3 +272,20 @@ fn focus_stays_in_a_dialog_through_tab_and_blank_clicks(cx: &mut TestAppContext)
         );
     }
 }
+
+/// Native pages are hidden while an overlay covers them (#685).
+#[gpui::test]
+fn a_web_page_is_shown_again_once_a_dialog_closes(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt"], cx);
+    run(&opened, cx, Command::Browser);
+    let shown = |cx: &mut TestAppContext| {
+        opened
+            .2
+            .read_with(cx, |ws, _| ws.visible.contains(&ws.state.current()))
+    };
+    assert!(shown(cx));
+    run(&opened, cx, Command::Palette);
+    assert!(!shown(cx));
+    press(&opened, cx, "escape");
+    assert!(shown(cx));
+}

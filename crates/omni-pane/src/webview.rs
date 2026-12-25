@@ -8,23 +8,55 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Context, Element, ElementId, Entity, FocusHandle, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels, Render, Size, Style, Window,
-    div, prelude::*,
+    InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels, Render, Size, Style,
+    Subscription, Task, Window, div, prelude::*,
 };
-use wry::{Rect, dpi};
+use wry::{Rect, WebViewExtMacOS as _, dpi};
 
 pub(crate) struct WebView {
     focus_handle: FocusHandle,
     webview: Rc<wry::WebView>,
     visible: bool,
+    /// Shown again and not yet painted.
+    returned: bool,
+    _keyboard: (Task<()>, [Subscription; 2]),
 }
 
 impl WebView {
     /// The view stays empty-sized until its first layout.
-    pub(crate) fn new(webview: wry::WebView, cx: &mut App) -> Self {
+    pub(crate) fn new(webview: wry::WebView, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _ = webview.set_bounds(Rect::default());
+        let focus_handle = cx.focus_handle();
+        // GPUI's focus and AppKit's keyboard follow each other. Otherwise the
+        // page keeps what is typed after focus has moved back to the window.
+        let moves = crate::native_accessibility::keyboard_moves();
+        let follow = cx.spawn_in(window, async move |this, cx| {
+            while moves.recv().await.is_ok() {
+                let followed = this.update_in(cx, |this, window, cx| {
+                    if crate::native_accessibility::has_keyboard(&this.webview.webview()) {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                });
+                if followed.is_err() {
+                    break;
+                }
+            }
+        });
+        let entered = cx.on_focus_in(&focus_handle, window, |this, _, _| {
+            let page = this.webview.webview();
+            if this.visible && !crate::native_accessibility::has_keyboard(&page) {
+                let _ = this.webview.focus();
+            }
+        });
+        let left = cx.on_focus_out(&focus_handle, window, |this, _, _, _| {
+            if crate::native_accessibility::has_keyboard(&this.webview.webview()) {
+                let _ = this.webview.focus_parent();
+            }
+        });
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle,
+            returned: false,
+            _keyboard: (follow, [entered, left]),
             webview: Rc::new(webview),
             visible: true,
         }
@@ -32,6 +64,7 @@ impl WebView {
 
     pub(crate) fn show(&mut self) {
         let _ = self.webview.set_visible(true);
+        self.returned |= !self.visible;
         self.visible = true;
     }
 
@@ -133,6 +166,12 @@ impl Element for WebViewElement {
         cx: &mut App,
     ) {
         let webview = self.0.read(cx).webview.clone();
+        // A dialog that covered the page has closed and given focus back.
+        self.0.update(cx, |host, _| {
+            if std::mem::take(&mut host.returned) && host.focus_handle.is_focused(window) {
+                let _ = webview.focus();
+            }
+        });
         window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
             // A click outside the page takes keyboard focus away from it.
             if !bounds.contains(&event.position) {

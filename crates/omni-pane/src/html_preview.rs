@@ -179,7 +179,7 @@ impl HtmlSurface {
             .build_as_child(window)
             .map_err(|err| err.to_string())?;
         Ok(Self {
-            web: cx.new(|cx| WebView::new(web, cx)),
+            web: cx.new(|cx| WebView::new(web, window, cx)),
             applied: 0,
             granted: false,
             from_disk: false,

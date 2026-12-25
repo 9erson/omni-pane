@@ -113,6 +113,7 @@ pub(crate) fn embedded_views(mtm: MainThreadMarker) {
     };
     super::keep_embedded_views(&host);
     super::keep_embedded_views(&host);
+    let moves = super::keyboard_moves();
     let content = Content(content);
 
     // Nothing embedded: only what the interface paints.
@@ -124,6 +125,11 @@ pub(crate) fn embedded_views(mtm: MainThreadMarker) {
     let video = text_view("video", rect(0., 200., 100., 100.), mtm);
     host.addSubview(&web);
     host.addSubview(&video);
+    assert!(window.makeFirstResponder(Some(&web)));
+    assert!(moves.try_recv().is_ok(), "the keyboard moved to the page");
+    assert!(super::has_keyboard(&web) && !super::has_keyboard(&video));
+    assert!(window.makeFirstResponder(None));
+    assert!(moves.try_recv().is_ok() && !super::has_keyboard(&web));
     assert_eq!(content.children().len(), 3);
     assert_eq!((content.lists(&web), content.lists(&video)), (1, 1));
     assert!(is(content.at(300., 150.), &web));
