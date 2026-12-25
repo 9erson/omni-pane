@@ -481,7 +481,14 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
                 .collect()
         })
     };
-    assert!(toolbar(cx).is_empty());
+    assert_eq!(
+        toolbar(cx)
+            .into_iter()
+            .map(|(cmd, _)| cmd)
+            .collect::<Vec<_>>(),
+        [Command::Convert],
+        "Preview exposes only Convert"
+    );
     assert!(live(cx).is_empty(), "no menu rows in Preview");
     let rows = f.palette(cx);
     assert!(verbs.iter().all(|verb| !rows.contains(verb)));
@@ -507,10 +514,16 @@ fn toolbar_palette_and_menu_offer_the_same_edit_verbs(cx: &mut TestAppContext) {
     let (save, tools) = buttons.split_last().unwrap();
     assert_eq!(save.0, doc(DocCommand::SaveEdits));
     for (command, label) in tools {
-        assert!(verbs.contains(command));
+        if *command == Command::Convert {
+            continue;
+        }
+        assert!(verbs.contains(command), "unexpected {command:?}");
         assert_eq!(palette_label(command), Some(label.as_str()));
     }
-    assert!(buttons.len() >= 8, "formatting and find are on the toolbar");
+    assert!(
+        buttons.len() >= 10,
+        "formatting, groups and find are on the toolbar"
+    );
 }
 
 #[gpui::test]
@@ -1111,15 +1124,25 @@ fn table_cells_edit_and_save_in_both_formats(cx: &mut TestAppContext) {
             DocCommand::PreviousCell,
             DocCommand::ClearCell,
         ] {
-            assert!(rows.contains(&doc(verb)));
             assert!(cx.update(|cx| view.read(cx).row_is_live(&doc(verb))));
-            assert!(toolbar.available().contains(&doc(verb)));
+            assert!(toolbar.commands().contains(&doc(verb)));
+            if verb == DocCommand::ClearCell {
+                assert!(
+                    !rows.contains(&doc(verb)),
+                    "ClearCell waits for cursor in table"
+                );
+                assert!(toolbar.reason(doc(verb)).is_some());
+            } else {
+                assert!(rows.contains(&doc(verb)));
+                assert!(toolbar.available().contains(&doc(verb)));
+            }
         }
 
         // Step to a cell and type over it.
         f.select(cx, 0..0);
         f.run(cx, DocCommand::NextCell);
         assert_eq!(f.selected(cx), 3..4);
+        assert_eq!(f.toolbar(cx).reason(doc(DocCommand::ClearCell)), None);
         f.key(cx, "z");
         f.run(cx, DocCommand::NextCell);
         f.run(cx, DocCommand::ClearCell);

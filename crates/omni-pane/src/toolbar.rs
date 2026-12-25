@@ -36,6 +36,8 @@ mod convert;
 mod convert_test;
 pub(crate) mod directory;
 pub(crate) mod doc;
+#[cfg(test)]
+mod doc_test;
 pub(crate) mod image;
 #[cfg(test)]
 mod inspector_test;

@@ -643,6 +643,46 @@ pub fn list_at(doc: &Document, offset: usize) -> Option<Option<ListKind>> {
     found
 }
 
+/// The inline style at byte offset `offset`, or `None` outside styled
+/// paragraphs and headings (such as inside a table or an empty paragraph).
+pub fn style_at(doc: &Document, offset: usize) -> Option<RunStyle> {
+    let spans = entry_spans(doc);
+    let total = spans.last().map_or(0, |(_, end)| *end);
+    let offset = offset.min(total);
+    let mut span_index = 0usize;
+    for block in &doc.blocks {
+        let Some(runs) = block.runs() else {
+            span_index += block.entry_count();
+            continue;
+        };
+        let Some((entry_start, entry_end)) = spans.get(span_index).copied() else {
+            break;
+        };
+        span_index += 1;
+        if offset < entry_start || offset > entry_end {
+            continue;
+        }
+        let local = offset - entry_start;
+        let mut at = 0usize;
+        for run in runs {
+            let end = at + run.as_text().len();
+            if local < end || (local == end && end == entry_end - entry_start) {
+                return Some(run.style().clone());
+            }
+            at = end;
+        }
+        return runs.last().map(|run| run.style().clone());
+    }
+    None
+}
+
+/// Whether byte offset `offset` falls inside a table cell.
+pub fn in_table_at(doc: &Document, offset: usize) -> bool {
+    cell_ranges(doc)
+        .iter()
+        .any(|cell| (cell.start..=cell.end).contains(&offset))
+}
+
 /// Whether text holds only characters XML documents can store.
 pub fn storable_text(text: &str) -> bool {
     text.chars().all(|ch| {
