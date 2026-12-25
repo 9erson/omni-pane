@@ -6,7 +6,7 @@
 //! state, and one renderer draws it. The descriptor carries the shell's own
 //! command type `C` and icon type `I`, as [`crate::pane_menu`] does.
 
-use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
+use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem, MenuSubmenu};
 
 /// One command on the toolbar or in one of its menus.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +136,8 @@ pub enum ControlKind<C, I> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control<C, I> {
     pub section: Section,
+    /// The lowest priority moves into the `»` menu first.
+    pub priority: u8,
     pub kind: ControlKind<C, I>,
 }
 
@@ -208,9 +210,239 @@ impl<C, I> TabToolbar<C, I> {
     }
 }
 
+/// The `»` menu: what did not fit, in the bar's order. A dropdown becomes a
+/// submenu, and its rows keep their state, shortcut and reason.
+pub fn overflow_menu<'a, C: Clone + 'a, I: 'a>(
+    controls: impl IntoIterator<Item = &'a Control<C, I>>,
+    shortcut: &mut dyn FnMut(&C) -> Option<String>,
+) -> MenuDescriptor<C> {
+    let mut entries = Vec::new();
+    let mut section = None;
+    for control in controls {
+        if section.is_some_and(|last| last != control.section) {
+            entries.push(MenuEntry::Separator);
+        }
+        section = Some(control.section);
+        entries.push(match &control.kind {
+            ControlKind::Tool(tool) => MenuEntry::Item(menu_item(tool, shortcut)),
+            ControlKind::Group(group) => MenuEntry::Submenu(MenuSubmenu {
+                label: group.label.to_owned(),
+                shortcut: None,
+                enabled: true,
+                items: group
+                    .tools()
+                    .map(|tool| menu_item(tool, shortcut))
+                    .collect(),
+            }),
+        });
+    }
+    MenuDescriptor::new(entries)
+}
+
+/// What [`fit`] needs to know about one control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot {
+    pub width: f32,
+    pub priority: u8,
+    pub section: Section,
+}
+
+/// The widths [`fit`] shares out, in one unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    /// The whole row, inside its padding.
+    pub total: f32,
+    pub divider: f32,
+    /// The `»` button.
+    pub more: f32,
+    /// Save and the view switch, with their labels.
+    pub trailing: f32,
+}
+
+/// What the row shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fit {
+    /// Whether each control stays on the row; the rest are in the `»` menu.
+    pub shown: Vec<bool>,
+    /// Save and the view switch drop their labels. They never leave the row.
+    pub compact: bool,
+}
+
+/// Share out the row: controls leave by ascending priority, the last of equals
+/// first, until the rest fits. Only when no control is left and the row is
+/// still too narrow do Save and the view switch drop their labels.
+pub fn fit(slots: &[Slot], room: Room) -> Fit {
+    let mut shown = vec![true; slots.len()];
+    let width = |shown: &[bool]| {
+        let mut width = room.trailing;
+        let mut section = None;
+        for (slot, _) in slots.iter().zip(shown).filter(|(_, shown)| **shown) {
+            if section.is_some_and(|last| last != slot.section) {
+                width += room.divider;
+            }
+            section = Some(slot.section);
+            width += slot.width;
+        }
+        if shown.contains(&false) {
+            width += room.more;
+        }
+        width
+    };
+    while width(&shown) > room.total {
+        let Some(leaving) = (0..slots.len())
+            .filter(|&index| shown[index])
+            .min_by_key(|&index| (slots[index].priority, std::cmp::Reverse(index)))
+        else {
+            return Fit {
+                shown,
+                compact: true,
+            };
+        };
+        shown[leaving] = false;
+    }
+    Fit {
+        shown,
+        compact: false,
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    const ROOM: Room = Room {
+        total: 1000.,
+        divider: 5.,
+        more: 20.,
+        trailing: 100.,
+    };
+
+    fn slot(section: Section, priority: u8, width: f32) -> Slot {
+        Slot {
+            width,
+            priority,
+            section,
+        }
+    }
+
+    /// Undo, Redo, two tools and two groups: 240 wide, 10 of it dividers.
+    fn bar() -> Vec<Slot> {
+        vec![
+            slot(Section::History, 90, 20.),
+            slot(Section::History, 90, 20.),
+            slot(Section::Tools, 60, 20.),
+            slot(Section::Tools, 60, 20.),
+            slot(Section::Groups, 40, 75.),
+            slot(Section::Groups, 40, 75.),
+        ]
+    }
+
+    fn at(total: f32) -> Fit {
+        fit(&bar(), Room { total, ..ROOM })
+    }
+
+    #[test]
+    fn a_wide_row_shows_everything() {
+        for total in [340., 1000.] {
+            let fit = at(total);
+            assert_eq!(fit.shown, [true; 6], "{total}");
+            assert!(!fit.compact);
+        }
+    }
+
+    #[test]
+    fn controls_leave_by_priority_and_the_last_of_equals_first() {
+        assert_eq!(at(339.).shown, [true, true, true, true, true, false]);
+        // 285 = trailing, four small ones, a group, dividers and the menu.
+        assert_eq!(at(285.).shown, [true, true, true, true, true, false]);
+        assert_eq!(at(284.).shown, [true, true, true, true, false, false]);
+        assert_eq!(at(204.).shown, [true, true, true, false, false, false]);
+        assert_eq!(at(184.).shown, [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_higher_priority_outlasts_its_position() {
+        let mut bar = bar();
+        bar[5].priority = 95;
+        let fit = fit(
+            &bar,
+            Room {
+                total: 200.,
+                ..ROOM
+            },
+        );
+        assert_eq!(fit.shown, [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn too_narrow_for_any_tool_keeps_save_and_the_view_switch() {
+        let fit = at(120.);
+        assert_eq!(fit.shown, [false; 6]);
+        assert!(!fit.compact, "the menu button and the labels still fit");
+        let fit = at(119.);
+        assert_eq!(fit.shown, [false; 6]);
+        assert!(fit.compact);
+        assert_eq!(at(0.).shown, [false; 6]);
+    }
+
+    #[test]
+    fn widening_brings_everything_back() {
+        let widths = (0..400).map(|total| {
+            let fit = at(total as f32);
+            fit.shown.iter().filter(|shown| **shown).count()
+        });
+        let counts: Vec<_> = widths.collect();
+        assert!(counts.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(counts.last(), Some(&6));
+    }
+
+    #[test]
+    fn a_row_without_controls_needs_no_menu() {
+        let fit = fit(
+            &[],
+            Room {
+                total: 100.,
+                ..ROOM
+            },
+        );
+        assert!(fit.shown.is_empty() && !fit.compact);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_overflow_menu_keeps_groups_and_sections() {
+        let mut blocked = tool("blocked");
+        blocked.unavailable = Some("Locked".into());
+        let controls = [
+            Control {
+                section: Section::Tools,
+                priority: 0,
+                kind: ControlKind::Tool(blocked),
+            },
+            Control {
+                section: Section::Groups,
+                priority: 0,
+                kind: ControlKind::Group(
+                    ToolGroup::new("t", "T", (), [row("a"), GroupRow::Separator, row("bb")])
+                        .unwrap(),
+                ),
+            },
+        ];
+        let menu = overflow_menu(&controls, &mut |_| Some("⌘K".into()));
+        assert_eq!(menu.entries.len(), 3);
+        let item = menu.items().next().unwrap();
+        assert_eq!(item.reason.as_deref(), Some("Locked"));
+        assert_eq!(item.shortcut.as_deref(), Some("⌘K"));
+        assert_eq!(menu.entries[1], MenuEntry::Separator);
+        let group = menu.submenus().next().unwrap();
+        assert_eq!(group.label, "T");
+        let labels: Vec<_> = group.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["a", "bb"]);
+    }
 
     fn tool(label: &str) -> Tool<u8, ()> {
         Tool {
@@ -271,6 +503,7 @@ mod tests {
         let save = |menu| TabToolbar {
             controls: vec![Control {
                 section: Section::History,
+                priority: 0,
                 kind: ControlKind::Tool(tool("undo")),
             }],
             save: Some(SaveControl {

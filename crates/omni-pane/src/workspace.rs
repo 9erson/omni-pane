@@ -416,6 +416,7 @@ impl Workspace {
             drag_ui: Default::default(),
             command_mru: Default::default(),
             preset_manager: Default::default(),
+            toolbar_nav: Default::default(),
             command_gate_cache: Default::default(),
             toasts: Default::default(),
             jobs: crate::jobs::JobManager::global(cx),
@@ -1127,6 +1128,7 @@ impl Workspace {
             self.auto_pairs.remove(&tab);
             self.editor_positions.remove(&tab);
             self.editor_indents.remove(&tab);
+            self.toolbar_nav.borrow_mut().remove(&tab);
         }
         for doc in verdict.orphaned_docs {
             self.buffers.remove(doc);
