@@ -13,6 +13,9 @@ const LATTICE: usize = 128;
 const MAX_GRIDS: u32 = 256;
 /// Decoded voxel values across one grid (about 2 GB of traffic, never held).
 const MAX_VALUES: usize = 512 * 1024 * 1024;
+/// Tiles kept (about 100 MB). Inactive ones restored from a node's mask take
+/// no bytes in the file, so the file's size does not bound them.
+const MAX_TILES: usize = 4 << 20;
 
 const ZIP: u32 = 1;
 const ACTIVE_MASK: u32 = 2;
@@ -20,6 +23,10 @@ const BLOSC: u32 = 4;
 
 type Result<T> = std::result::Result<T, String>;
 type Matrix = [[f64; 4]; 4];
+
+fn too_many() -> String {
+    "Too many voxels for the viewport.".into()
+}
 
 fn broken() -> String {
     "Truncated or damaged OpenVDB file.".into()
@@ -241,10 +248,7 @@ impl Decoder<'_> {
 
     /// `count` packed values, decompressed.
     fn raw(&mut self, r: &mut Reader<'_>, count: usize) -> Result<Vec<f32>> {
-        self.budget = self
-            .budget
-            .checked_sub(count)
-            .ok_or("Too many voxels for the viewport.")?;
+        self.budget = self.budget.checked_sub(count).ok_or_else(too_many)?;
         let width = match (self.grid.half, self.grid.double) {
             (true, _) => 2,
             (false, true) => 8,
@@ -617,6 +621,9 @@ fn topology(r: &mut Reader<'_>, decoder: &mut Decoder<'_>) -> Result<Tree> {
         leaves: Vec::new(),
     };
     let (tiles, roots) = (r.u32()?, r.u32()?);
+    if tiles as usize > MAX_TILES {
+        return Err(too_many());
+    }
     for _ in 0..tiles {
         tree.tiles.push(Tile {
             origin: r.coord()?,
@@ -630,6 +637,9 @@ fn topology(r: &mut Reader<'_>, decoder: &mut Decoder<'_>) -> Result<Tree> {
         for (i, value) in node.values.iter().enumerate() {
             let active = bit(&node.active, i);
             if !bit(&node.children, i) && (active || *value != background) {
+                if tiles.len() >= MAX_TILES {
+                    return Err(too_many());
+                }
                 tiles.push(Tile {
                     origin: node.place(i)?,
                     dim: node.child,

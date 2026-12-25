@@ -288,3 +288,16 @@ mod absent {
         }
     }
 }
+
+#[cfg(all(test, omni_swift))]
+mod reply_tests {
+    unsafe extern "C" {
+        fn omni_reply_frees_late_values() -> bool;
+    }
+
+    #[test]
+    fn a_scene_that_arrives_late_is_freed() {
+        // SAFETY: takes nothing; test threads are not the main thread.
+        assert!(unsafe { omni_reply_frees_late_values() });
+    }
+}

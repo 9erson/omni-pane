@@ -11,6 +11,11 @@ use super::*;
 /// Problems kept per score; a closing entry says when there were more.
 pub const MAX_DIAGNOSTICS: usize = 200;
 const MAX_NODES: u32 = 4_000_000;
+/// A timewise score is rewritten with a `<measure>` in every part for every
+/// measure, present or not, so both factors are bounded.
+const MAX_TIMEWISE_PARTS: usize = 1_000;
+const MAX_TIMEWISE_CELLS: usize = 500_000;
+const NO_ENTITIES: &str = "Entity declarations (<!ENTITY) are not supported";
 /// Broken measures blanked before the rest of the score is given up.
 const MAX_REPAIRS: usize = 16;
 
@@ -53,8 +58,23 @@ pub fn read(source: &str) -> Reading<'_> {
         }
     };
     let lines = Lines::new(text);
-    let parts = parts_of(root, timewise);
-    let partwise = timewise.then(|| to_partwise(text, root, &parts));
+    let converted = parts_of(root, timewise).and_then(|parts| {
+        let partwise = match timewise {
+            true => Some(to_partwise(text, root, &parts)?),
+            false => None,
+        };
+        Some((parts, partwise))
+    });
+    let Some((parts, partwise)) = converted else {
+        problems.add(1, None, "The timewise score is too large to convert");
+        return Reading {
+            score: Score {
+                diagnostics: problems.finish(0),
+                ..Default::default()
+            },
+            engravable: None,
+        };
+    };
     let score = Reader {
         lines: &lines,
         problems,
@@ -68,9 +88,15 @@ pub fn read(source: &str) -> Reading<'_> {
     }
 }
 
+/// Entities expand without limit, and their nodes point back into the DOCTYPE
+/// instead of at their place in the document.
+pub(super) fn declares_entities(text: &str) -> bool {
+    text.contains("<!ENTITY")
+}
+
 pub(super) fn parse(text: &str) -> Result<Document<'_>, roxmltree::Error> {
     let options = roxmltree::ParsingOptions {
-        allow_dtd: true,
+        allow_dtd: !declares_entities(text),
         nodes_limit: MAX_NODES,
         ..Default::default()
     };
@@ -140,6 +166,12 @@ impl Lines {
 
 /// `source`, or the closest well-formed text with every line in its place.
 fn well_formed<'a>(source: &'a str, problems: &mut Problems) -> Option<Cow<'a, str>> {
+    if declares_entities(source) {
+        let at = source.find("<!ENTITY").unwrap_or(0);
+        let line = source[..at].matches('\n').count() + 1;
+        problems.add(line, None, NO_ENTITIES);
+        return None;
+    }
     let mut text = Cow::Borrowed(source);
     for _ in 0..MAX_REPAIRS {
         let error = match parse(&text) {
@@ -324,10 +356,11 @@ fn child_text(node: Node, name: &str) -> Option<String> {
     child(node, name).and_then(text_of)
 }
 
-fn parts_of<'a, 'i>(root: Node<'a, 'i>, timewise: bool) -> Vec<PartMusic<'a, 'i>> {
+/// `None` when a timewise score has too many parts and measures.
+fn parts_of<'a, 'i>(root: Node<'a, 'i>, timewise: bool) -> Option<Vec<PartMusic<'a, 'i>>> {
     let id = |node: Node| node.attribute("id").unwrap_or_default().to_owned();
     if !timewise {
-        return elements(root, "part")
+        let parts = elements(root, "part")
             .map(|part| PartMusic {
                 id: id(part),
                 node: part,
@@ -341,28 +374,44 @@ fn parts_of<'a, 'i>(root: Node<'a, 'i>, timewise: bool) -> Vec<PartMusic<'a, 'i>
                     .collect(),
             })
             .collect();
+        return Some(parts);
     }
     let measures: Vec<_> = elements(root, "measure").collect();
     let mut parts: Vec<PartMusic> = Vec::new();
     for (index, &measure) in measures.iter().enumerate() {
         for music in elements(measure, "part") {
             let id = id(music);
-            let slot = parts.iter().position(|p| p.id == id).unwrap_or_else(|| {
-                parts.push(PartMusic {
-                    id,
-                    node: music,
-                    cells: vec![None; measures.len()],
-                });
-                parts.len() - 1
-            });
+            let slot = match parts.iter().position(|p| p.id == id) {
+                Some(slot) => slot,
+                None => {
+                    let cells = (parts.len() + 1).saturating_mul(measures.len());
+                    if parts.len() == MAX_TIMEWISE_PARTS || cells > MAX_TIMEWISE_CELLS {
+                        return None;
+                    }
+                    parts.push(PartMusic {
+                        id,
+                        node: music,
+                        cells: vec![None; measures.len()],
+                    });
+                    parts.len() - 1
+                }
+            };
             parts[slot].cells[index].get_or_insert(Cell { measure, music });
         }
     }
-    parts
+    Some(parts)
 }
 
-/// The same score as `score-partwise` text.
-fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> String {
+/// The length of `<` and the name, prefix included, of the tag `text` begins
+/// with.
+pub(super) fn name_len(text: &str) -> usize {
+    text.find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+        .unwrap_or(text.len())
+}
+
+/// The same score as `score-partwise` text, or `None` when that would be
+/// larger than a score may be.
+fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> Option<String> {
     let tag = |node: Node| {
         let range = node.range();
         let len = tag_len(&text[range.clone()]).unwrap_or(range.len());
@@ -378,8 +427,8 @@ fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> String {
     };
     // A start tag's attributes, as written.
     let attributes = |node: Node| {
-        let name = node.tag_name().name().len() + 1;
-        text[tag(node)][name..]
+        let tag = &text[tag(node)];
+        tag[name_len(tag)..]
             .trim_end_matches('>')
             .trim_end_matches('/')
             .trim_end()
@@ -404,11 +453,14 @@ fn to_partwise(text: &str, root: Node, parts: &[PartMusic]) -> String {
                 out.push_str(&text[content(cell.music)]);
             }
             out.push_str("</measure>\n");
+            if out.len() as u64 > MAX_SOURCE_BYTES {
+                return None;
+            }
         }
         out.push_str("</part>\n");
     }
     out.push_str("</score-partwise>\n");
-    out
+    Some(out)
 }
 
 // --- Content ---

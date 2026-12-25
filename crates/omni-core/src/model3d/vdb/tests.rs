@@ -12,6 +12,8 @@ pub struct Fixture {
     pub compression: u32,
     pub half: bool,
     pub level_set: bool,
+    /// Extra root children holding nothing but inactive interior tiles.
+    pub hollow_roots: usize,
 }
 
 impl Default for Fixture {
@@ -21,6 +23,7 @@ impl Default for Fixture {
             compression: 0,
             half: false,
             level_set: true,
+            hollow_roots: 0,
         }
     }
 }
@@ -177,7 +180,7 @@ impl Fixture {
         out.extend(1u32.to_le_bytes());
         out.extend(if self.level_set { 3f32 } else { 0. }.to_le_bytes());
         out.extend(0u32.to_le_bytes());
-        out.extend(1u32.to_le_bytes());
+        out.extend((1 + self.hollow_roots as u32).to_le_bytes());
         out.extend([0; 12]);
         self.node(&mut out, 5, &[0]);
         let leaves: Vec<[i32; 3]> = (0..64).map(|i| [i >> 4, i >> 2 & 3, i & 3]).collect();
@@ -200,6 +203,17 @@ impl Fixture {
         };
         for at in &leaves {
             out.extend(leaf(*at).1);
+        }
+        for i in 1..=self.hollow_roots {
+            out.extend(
+                [i as i32 * UPPER, 0, 0]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes),
+            );
+            let none = vec![0u8; 4096];
+            out.extend(&none);
+            out.extend(&none);
+            self.values(&mut out, &vec![-3.; 32768], &none);
         }
         let blocks = out.len() as i64;
         for at in &leaves {
@@ -259,6 +273,7 @@ fn level_sets_polygonize_under_every_encoding() {
             compression,
             half,
             level_set: true,
+            ..Default::default()
         }
         .bytes();
         let volume = load(&bytes).unwrap_or_else(|e| panic!("{version}/{compression}: {e}"));
@@ -321,6 +336,24 @@ fn half_floats_cover_every_class() {
         assert_eq!(half(bits), value);
     }
     assert!(half(0x7e00).is_nan());
+}
+
+#[test]
+fn inactive_tiles_are_bounded() {
+    let hollow = |hollow_roots| {
+        Fixture {
+            compression: ZIP | ACTIVE_MASK,
+            hollow_roots,
+            ..Default::default()
+        }
+        .bytes()
+    };
+    assert_ball(&load(&hollow(1)).unwrap(), 0.05);
+    // 129 upper nodes of 32768 tiles each, from under 2 MB.
+    let bytes = hollow(129);
+    assert!(bytes.len() < 2 << 20, "{}", bytes.len());
+    let message = load(&bytes).err().unwrap();
+    assert!(message.contains("Too many"), "{message}");
 }
 
 #[test]

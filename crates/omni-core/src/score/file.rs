@@ -220,7 +220,7 @@ fn is_member(name: &str) -> bool {
 /// MusicXML, by its media type or by having none.
 fn root_file(container: &str) -> Option<String> {
     let options = roxmltree::ParsingOptions {
-        allow_dtd: true,
+        allow_dtd: !super::read::declares_entities(container),
         nodes_limit: 10_000,
         ..Default::default()
     };

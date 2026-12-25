@@ -778,3 +778,77 @@ fn a_page_map_finds_measures_as_pages_arrive() {
     assert_eq!(map.first_visible(0, 0.9), Some(5), "next page");
     assert_eq!(map.first_visible(2, 0.9), Some(7), "nothing follows");
 }
+
+const LAUGHS: &str = r#"<!DOCTYPE score-partwise [<!ENTITY m '<measure number="2"/>'>
+<!ENTITY a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;">]>"#;
+
+#[test]
+fn entity_declarations_are_refused() {
+    let source = format!(
+        "{LAUGHS}\n<score-partwise><part id=\"P1\"><measure number=\"1\">&b;</measure>&m;</part></score-partwise>"
+    );
+    // A measure from an entity sits in the DOCTYPE, which used to panic.
+    assert_eq!(tag_measures(&source), source);
+    let reading = read(&source);
+    assert!(reading.engravable.is_none() && reading.score.measures.is_empty());
+    assert_eq!(
+        messages(&reading.score),
+        ["Entity declarations (<!ENTITY) are not supported"]
+    );
+}
+
+#[test]
+fn a_container_with_entities_is_not_expanded() {
+    let container = r#"<!DOCTYPE container [<!ENTITY p "other.musicxml">]>
+<container><rootfiles><rootfile full-path="&p;"/></rootfiles></container>"#;
+    let [first, other] =
+        ["partwise", "timewise"].map(|layout| format!("<score-{layout}></score-{layout}>"));
+    let bytes = package(&[
+        ("META-INF/container.xml", container),
+        ("a.musicxml", &first),
+        ("other.musicxml", &other),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "laughs.mxl", &bytes);
+    // Read as if there were no container.
+    assert_eq!(source_of(&path).unwrap(), first);
+}
+
+#[test]
+fn an_oversized_timewise_score_is_not_converted() {
+    let score = |measures: usize, parts: usize, attribute: usize| {
+        let parts: String = (0..parts).map(|i| format!("<part id=\"{i}\"/>")).collect();
+        format!(
+            "<score-timewise><measure number=\"1\" width=\"{}\">{parts}</measure>{}</score-timewise>",
+            "1".repeat(attribute),
+            "<measure/>".repeat(measures - 1)
+        )
+    };
+    for (what, source) in [
+        ("parts", score(1, 1_001, 0)),
+        ("cells", score(1_000, 501, 0)),
+        ("bytes", score(1, 700, 100_000)),
+    ] {
+        let reading = read(&source);
+        assert!(reading.engravable.is_none(), "{what}");
+        assert_eq!(
+            messages(&reading.score),
+            ["The timewise score is too large to convert"],
+            "{what}"
+        );
+    }
+    assert!(read(&score(1_000, 500, 0)).engravable.is_some());
+}
+
+#[test]
+fn prefixed_measures_are_tagged_and_converted() {
+    let source = r#"<score-partwise xmlns:mus="urn:m"><part id="P1"><mus:measure number="1" id="own"></mus:measure><mus:measure/></part></score-partwise>"#;
+    assert_eq!(
+        tag_measures(source),
+        r#"<score-partwise xmlns:mus="urn:m"><part id="P1"><mus:measure id="omni-measure-0" number="1" ></mus:measure><mus:measure id="omni-measure-1"/></part></score-partwise>"#
+    );
+    let timewise = r#"<score-timewise xmlns:mus="urn:m"><mus:measure number="7"><part id="P1"/></mus:measure></score-timewise>"#;
+    let partwise = read(timewise).engravable.unwrap();
+    assert!(partwise.contains(r#"<measure number="7">"#), "{partwise}");
+    assert!(super::read::parse(&partwise).is_ok(), "{partwise}");
+}

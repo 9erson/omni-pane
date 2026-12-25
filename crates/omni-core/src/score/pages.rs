@@ -21,7 +21,9 @@ pub fn tag_measures(engravable: &str) -> String {
     for part in parts.filter(|n| n.has_tag_name("part")) {
         let measures = part.children().filter(|n| n.has_tag_name("measure"));
         for (index, measure) in measures.enumerate() {
-            let name_end = measure.range().start + "<measure".len();
+            // The name as written may carry a prefix.
+            let start = measure.range().start;
+            let name_end = start + super::read::name_len(&engravable[start..]);
             out.push_str(&engravable[copied..name_end]);
             out.push_str(&format!(" id=\"{ID}{index}\""));
             copied = name_end;

@@ -124,23 +124,38 @@ final class RealityScene {
 }
 
 final class Reply<T>: @unchecked Sendable {
-    var value: T?
+    private let lock = NSLock()
+    private var value: T?
+    private var abandoned = false
+    /// Frees a value that arrives after the wait gave up.
+    private let discard: (T) -> Void
     let ready = DispatchSemaphore(value: 0)
+    init(discard: @escaping (T) -> Void = { _ in }) { self.discard = discard }
     func send(_ value: T?) {
-        self.value = value
+        lock.lock()
+        let late = abandoned
+        if !late { self.value = value }
+        lock.unlock()
+        if late, let value { discard(value) }
         ready.signal()
     }
+    private func take(abandon: Bool) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        if value == nil && abandon { abandoned = true }
+        return value
+    }
     /// Waits off the main thread, or keeps the main run loop turning on it.
-    func wait() -> T? {
-        let limit = Date(timeIntervalSinceNow: 20)
+    func wait(seconds: Double = 20) -> T? {
+        let limit = Date(timeIntervalSinceNow: seconds)
         if Thread.isMainThread {
             while ready.wait(timeout: .now()) == .timedOut {
-                if Date() > limit { return nil }
+                if Date() > limit { return take(abandon: true) }
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
             }
-            return value
+            return take(abandon: false)
         }
-        return ready.wait(timeout: .now() + 20) == .success ? value : nil
+        return take(abandon: ready.wait(timeout: .now() + seconds) == .timedOut)
     }
 }
 
@@ -198,15 +213,33 @@ public func omniRealityCreate(
         tints.append(SIMD4(colors[i * 4], colors[i * 4 + 1], colors[i * 4 + 2], 1))
         start += count
     }
-    let reply = Reply<UnsafeMutableRawPointer>()
-    DispatchQueue.main.async { [descriptors, tints] in
-        MainActor.assumeIsolated {
-            let scene = try? RealityScene(
-                descriptors.map { try MeshResource.generate(from: [$0]) }, colors: tints)
-            reply.send(scene.map { Unmanaged.passRetained($0).toOpaque() })
+    let reply = Reply<UnsafeMutableRawPointer> { Unmanaged<AnyObject>.fromOpaque($0).release() }
+    Task { @MainActor [descriptors, tints] in
+        // The async initializer builds meshes without holding the main thread.
+        var resources: [MeshResource] = []
+        for descriptor in descriptors {
+            guard let mesh = try? await MeshResource(from: [descriptor]) else {
+                return reply.send(nil)
+            }
+            resources.append(mesh)
         }
+        let scene = try? RealityScene(resources, colors: tints)
+        reply.send(scene.map { Unmanaged.passRetained($0).toOpaque() })
     }
     return reply.wait()
+}
+
+/// For the tests: whether a value sent after the wait gave up is freed, and
+/// one sent in time is not. Call off the main thread.
+@_cdecl("omni_reply_frees_late_values")
+public func omniReplyFreesLateValues() -> Bool {
+    var freed: [Int] = []
+    let late = Reply<Int> { freed.append($0) }
+    guard late.wait(seconds: 0) == nil else { return false }
+    late.send(1)
+    let prompt = Reply<Int> { freed.append($0) }
+    prompt.send(2)
+    return prompt.wait(seconds: 0) == 2 && freed == [1]
 }
 
 @_cdecl("omni_reality_render")
