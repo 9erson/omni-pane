@@ -745,12 +745,11 @@ fn html_commands_follow_the_path_derived_language(cx: &mut TestAppContext) {
         let tab = ws.state.tab(ws.state.current());
         let applies = |path: &str| {
             crate::command_registry::command_applies(
-                tab,
-                None,
-                None,
-                Some(std::path::Path::new(path)),
-                false,
-                &[],
+                &crate::command_registry::TabQuery {
+                    tab,
+                    active_path: Some(std::path::Path::new(path)),
+                    ..Default::default()
+                },
                 &Command::PreviewHtml,
             )
         };

@@ -1823,6 +1823,10 @@ impl TabEdits for Entity<ModelView> {
 }
 
 impl ViewerVerbs for Entity<ModelView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand> {
         Some(ViewerCommand::Model3d(match gesture {
             ZoomGesture::Magnify(factor) => Model3dCommand::ZoomBy(factor),
@@ -1845,6 +1849,18 @@ impl TabCapabilities for Entity<ModelView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::commands::Command;
+        use crate::viewer_commands::{Model3dCommand, ViewerCommand};
+        match command {
+            Command::Viewer(ViewerCommand::Model3d(Model3dCommand::ExportSnapshotPng)) => {
+                self.read(cx).snapshot_frame().is_some()
+            }
+            Command::ExportMesh => self.read(cx).exportable_mesh(),
+            _ => true,
+        }
+    }
+
     fn activity(&self, _: &App) -> Activity {
         Activity::Idle
     }
@@ -2011,7 +2027,7 @@ mod tests {
             preview: false,
         };
         let applies = |tab: &Tab, command: &Command| {
-            command_applies(Some(tab), None, None, None, false, &[], command)
+            command_applies(&crate::command_registry::TabQuery::tab(Some(tab)), command)
         };
         assert!(applies(
             &tab(&obj),

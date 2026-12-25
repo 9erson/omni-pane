@@ -1,0 +1,275 @@
+//! The palette, the right-click menus, File > Export and the command runner
+//! give one answer about a tab (#692). Each test puts a tab in a state and
+//! compares what the surfaces offer.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui::{AppContext as _, Entity, TestAppContext};
+use omni_core::{Id, Store};
+
+use crate::commands::Command;
+use crate::tab_view::TabView;
+use crate::viewer_commands::{PdfCommand, ViewerCommand};
+use crate::viewer_shell::EXTERNAL_HANDOFF_TAIL;
+use crate::{Database, Preferences, Workspace};
+
+pub(crate) struct Harness {
+    pub(crate) window: gpui::WindowHandle<gpui_component::Root>,
+    pub(crate) workspace: Entity<Workspace>,
+}
+
+/// A fresh temp folder holding `files`, canonicalized.
+pub(crate) fn folder(tag: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("omni-692-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    dir.canonicalize().unwrap()
+}
+
+pub(crate) fn open(cx: &mut TestAppContext, paths: Vec<PathBuf>) -> Harness {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
+        cx.set_global(Database(db));
+        crate::commands::install(cx);
+    });
+    let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+    let captured = slot.clone();
+    let window = cx.add_window(|window, cx| {
+        let workspace =
+            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), paths, window, cx));
+        *captured.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let workspace = slot.borrow().clone().expect("workspace captured");
+    Harness { window, workspace }
+}
+
+/// Wait for a background worker to bring a view to the state `done` sees.
+#[track_caller]
+pub(crate) fn wait_until(cx: &mut TestAppContext, done: impl Fn(&mut TestAppContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done(cx) {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+}
+
+impl Harness {
+    pub(crate) fn run(&self, cx: &mut TestAppContext, command: Command) {
+        self.window
+            .update(cx, |_, window, cx| {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.run(command, window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    pub(crate) fn current(&self, cx: &mut TestAppContext) -> Id {
+        cx.update(|cx| self.workspace.read(cx).state.current())
+    }
+
+    /// The viewer's own rows the palette and menu bar offer for `tab`, plus
+    /// the shared rows acting on its file, in registry order.
+    pub(crate) fn offered(&self, cx: &mut TestAppContext, tab: Id) -> Vec<Command> {
+        self.window
+            .update(cx, |_, window, cx| {
+                let workspace = self.workspace.read(cx);
+                let gate = workspace.command_gate_for(tab, window, cx);
+                crate::command_registry::PALETTE_COMMANDS
+                    .iter()
+                    .map(|spec| spec.command)
+                    .filter(|command| gate.allows(command))
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// The registry rows of `tab`'s context menu, without the external tail
+    /// and the key-binding-only rows.
+    pub(crate) fn menu(&self, cx: &mut TestAppContext, tab: Id) -> Vec<Command> {
+        let rows = cx.update(|cx| self.workspace.read(cx).views[&tab].menu_rows_for_test(cx));
+        rows.into_iter()
+            .filter(|command| !EXTERNAL_HANDOFF_TAIL.contains(command))
+            .filter(|command| crate::command_registry::palette_label(command).is_some())
+            .collect()
+    }
+
+    /// The menu carries the palette's rows of the viewer's own family, and
+    /// every shared row it shows is one the palette offers.
+    #[track_caller]
+    pub(crate) fn assert_menu_matches(
+        &self,
+        cx: &mut TestAppContext,
+        tab: Id,
+        own: impl Fn(&Command) -> bool,
+    ) -> Vec<Command> {
+        let offered = self.offered(cx, tab);
+        let menu = self.menu(cx, tab);
+        let expected: Vec<_> = offered.iter().copied().filter(|c| own(c)).collect();
+        let shown: Vec<_> = menu.iter().copied().filter(|c| own(c)).collect();
+        assert_eq!(shown, expected, "menu and palette rows differ");
+        for command in &menu {
+            assert!(offered.contains(command), "menu alone offers {command:?}");
+        }
+        menu
+    }
+
+    pub(crate) fn pdf(&self, cx: &mut TestAppContext) -> Entity<crate::pdf::PdfView> {
+        cx.update(|cx| {
+            let workspace = self.workspace.read(cx);
+            let Some(TabView::Pdf(view)) = workspace.views.get(&workspace.state.current()) else {
+                panic!("active tab is not a PDF");
+            };
+            view.clone()
+        })
+    }
+}
+
+pub(crate) fn pdf_bytes() -> Vec<u8> {
+    let mut pdf = String::from("%PDF-1.7\n");
+    let mut offsets = String::new();
+    for (i, object) in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources <<>> >>",
+    ]
+    .iter()
+    .enumerate()
+    {
+        offsets.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    let xref = pdf.len();
+    pdf.push_str(&format!("xref\n0 4\n0000000000 65535 f \n{offsets}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"));
+    pdf.into_bytes()
+}
+
+fn is_pdf(command: &Command) -> bool {
+    matches!(command, Command::Viewer(ViewerCommand::Pdf(_)))
+}
+
+fn pdf(command: PdfCommand) -> Command {
+    Command::Viewer(ViewerCommand::Pdf(command))
+}
+
+const MARKUP: [PdfCommand; 4] = [
+    PdfCommand::HighlightSelection,
+    PdfCommand::UnderlineSelection,
+    PdfCommand::StrikeoutSelection,
+    PdfCommand::RedactSelection,
+];
+
+/// A workspace on a PDF the worker has read, or `None` without PDFium.
+fn loaded_pdf(cx: &mut TestAppContext, tag: &str) -> Option<Harness> {
+    if !crate::pdf::engine_available_for_test() {
+        eprintln!("skipped: no PDFium library");
+        return None;
+    }
+    let dir = folder(tag, &[("a.pdf", &pdf_bytes())]);
+    let h = open(cx, vec![dir.join("a.pdf")]);
+    let view = h.pdf(cx);
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
+    Some(h)
+}
+
+#[gpui::test]
+fn pdf_text_markup_needs_a_selection_everywhere(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "markup") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let menu = h.assert_menu_matches(cx, tab, is_pdf);
+    for command in MARKUP {
+        assert!(
+            !menu.contains(&pdf(command)),
+            "{command:?} without a selection"
+        );
+    }
+    assert!(menu.contains(&pdf(PdfCommand::DeletePages)));
+
+    let view = h.pdf(cx);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.seed_selection_for_test(0, "hello", 0.0, 0.45);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let menu = h.assert_menu_matches(cx, tab, is_pdf);
+    for command in MARKUP {
+        assert!(menu.contains(&pdf(command)), "{command:?} with a selection");
+    }
+}
+
+#[gpui::test]
+fn protected_pdf_hides_page_edits_and_a_shortcut_says_why(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "protected") else {
+        return;
+    };
+    let tab = h.current(cx);
+    let view = h.pdf(cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+    let menu = h.assert_menu_matches(cx, tab, is_pdf);
+    for command in [
+        PdfCommand::DeletePages,
+        PdfCommand::RotatePagesLeft,
+        PdfCommand::AddStickyNote,
+    ] {
+        assert!(
+            !menu.contains(&pdf(command)),
+            "{command:?} on a protected PDF"
+        );
+    }
+
+    h.run(cx, pdf(PdfCommand::HighlightSelection));
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).edit_status_for_test(),
+            Some(omni_core::pdf_edit::PROTECTED_EDIT_BLOCKER)
+        );
+    });
+}
+
+#[gpui::test]
+fn opening_a_menu_during_a_view_update_reads_no_workspace(cx: &mut TestAppContext) {
+    let dir = folder("reentry", &[("a.pdf", &pdf_bytes())]);
+    let h = open(cx, vec![dir.join("a.pdf")]);
+    let view = h.pdf(cx);
+    cx.update(|cx| {
+        h.workspace.update(cx, |_, cx| {
+            view.update(cx, |view, _| {
+                assert!(!view.menu_state().entries().is_empty());
+            })
+        })
+    });
+}
+
+#[gpui::test]
+fn a_background_pane_menu_reflects_its_own_tab(cx: &mut TestAppContext) {
+    let Some(h) = loaded_pdf(cx, "background") else {
+        return;
+    };
+    let background = h.current(cx);
+    h.run(cx, Command::SplitRight);
+    let foreground = h.current(cx);
+    assert_ne!(background, foreground);
+    let view = h.pdf(cx);
+    wait_until(cx, |cx| cx.update(|cx| view.read(cx).is_loaded()));
+    cx.update(|cx| view.update(cx, |view, cx| view.protect_for_test(cx)));
+    cx.run_until_parked();
+
+    let behind = h.assert_menu_matches(cx, background, is_pdf);
+    assert!(behind.contains(&pdf(PdfCommand::DeletePages)));
+    let front = h.assert_menu_matches(cx, foreground, is_pdf);
+    assert!(!front.contains(&pdf(PdfCommand::DeletePages)));
+}

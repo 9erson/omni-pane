@@ -411,7 +411,7 @@ fn registry_applicability_agrees_with_the_live_view(cx: &mut TestAppContext) {
                     .collect();
                 let applies = |tab, command: ViewerCommand| {
                     let command = Command::Viewer(command);
-                    command_applies(Some(tab), None, None, None, false, &[], &command)
+                    command_applies(&crate::command_registry::TabQuery::tab(Some(tab)), &command)
                 };
                 for (name, view, tab) in &tabs {
                     for spec in PALETTE_COMMANDS {

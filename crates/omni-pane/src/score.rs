@@ -681,6 +681,10 @@ impl Render for ScoreView {
 }
 
 impl ViewerVerbs for Entity<ScoreView> {
+    fn file_facts<'a>(&self, cx: &'a gpui::App) -> &'a crate::offer::SharedFacts {
+        &self.read(cx).shell.facts
+    }
+
     fn zoom_command(&self, gesture: ZoomGesture) -> Option<ViewerCommand> {
         Some(ViewerCommand::Score(match gesture {
             ZoomGesture::Magnify(factor) => ScoreCommand::ZoomBy(factor),
@@ -704,6 +708,10 @@ impl TabCapabilities for Entity<ScoreView> {
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
         Some(self)
     }
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, cx: &App) -> Activity {
         if self.read(cx).playback.is_playing() {
             Activity::Playing

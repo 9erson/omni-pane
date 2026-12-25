@@ -855,12 +855,13 @@ pub(crate) fn inspector_transforms(
         .filter(|spec| !spec.export)
         .filter(|spec| {
             command_applies(
-                tab,
-                json_context,
-                pathed_json_language,
-                active_path,
-                false,
-                &[],
+                &crate::command_registry::TabQuery {
+                    tab,
+                    sniffed_json_language: json_context,
+                    pathed_json_language,
+                    active_path,
+                    ..Default::default()
+                },
                 &spec.command,
             )
         })

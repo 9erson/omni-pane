@@ -392,6 +392,20 @@ impl TabCapabilities for gpui::Entity<LargeFile> {
         None
     }
 
+    fn offers(&self, command: &crate::commands::Command, _: &gpui::App) -> bool {
+        use crate::commands::Command;
+        // A paged file has no loaded view and no editor buffer.
+        !crate::command_registry::requires_loaded_view(command)
+            && !matches!(
+                command,
+                Command::Undo
+                    | Command::Redo
+                    | Command::ExportWebPdf(_)
+                    | Command::CapturePage
+                    | Command::ExportEpub
+            )
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }

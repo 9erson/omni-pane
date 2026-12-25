@@ -105,21 +105,11 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
     });
     // The scope gate follows the tab's viewer kind.
     assert!(crate::command_registry::command_applies(
-        epub_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(epub_tab),
         &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
     assert!(!crate::command_registry::command_applies(
-        text_tab,
-        None,
-        None,
-        None,
-        false,
-        &[],
+        &crate::command_registry::TabQuery::tab(text_tab),
         &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
     ));
 }

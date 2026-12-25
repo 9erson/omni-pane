@@ -148,17 +148,19 @@ fn media_tab(kind: ViewerKind, path: &'static str) -> Option<&'static Tab> {
     })
 }
 fn speech_applies(tab: Option<&Tab>) -> bool {
-    command_applies(tab, None, None, None, false, &[], &Command::Speak)
+    command_applies(
+        &crate::command_registry::TabQuery::tab(tab),
+        &Command::Speak,
+    )
 }
 fn share_applies(tab: Option<&Tab>, targets: &[PathBuf]) -> bool {
     // The gate takes probed targets, exactly like resolver output.
     command_applies(
-        tab,
-        None,
-        None,
-        None,
-        false,
-        &crate::file_target::probe_paths(targets),
+        &crate::command_registry::TabQuery {
+            tab,
+            file_targets: &crate::file_target::probe_paths(targets),
+            ..Default::default()
+        },
         &Command::Share,
     )
 }

@@ -107,6 +107,8 @@ mod odt_dispatch_test;
 mod odt_edit;
 
 #[cfg(test)]
+mod command_offer_test;
+#[cfg(test)]
 mod explorer_focus_test;
 #[cfg(test)]
 mod favorites_expansion_test;
@@ -194,6 +196,7 @@ mod metadata_sheet_test;
 mod model3d;
 mod native_accessibility;
 mod native_menu;
+mod offer;
 mod open_with;
 mod palette;
 #[cfg(test)]

@@ -682,6 +682,73 @@ fn make_input(
     input
 }
 
+/// The batch rows a multi-selection of `paths` offers.
+pub(crate) fn batch_rows(paths: &[PathBuf]) -> Vec<(&'static str, Command)> {
+    [
+        (
+            "Batch Convert…",
+            Command::BatchConvert,
+            OperationKind::Convert,
+        ),
+        (
+            "Batch Optimize…",
+            Command::BatchOptimize,
+            OperationKind::Optimize,
+        ),
+        (
+            "Watermark Image…",
+            Command::WatermarkImage,
+            OperationKind::Watermark,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, operation)| convert::batch_applicable(paths, *operation))
+    .map(|(label, command, _)| (label, command))
+    .chain(
+        omni_core::pdf_compress::selection_applicable(paths)
+            .then_some(("Compress Selected PDFs…", Command::CompressSelectedPdfs)),
+    )
+    .chain(omni_core::images_to_pdf::combinable(paths).then_some((
+        "Combine Selected Images to PDF…",
+        Command::CombineImagesToPdf,
+    )))
+    .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
+    .chain(
+        omni_core::pdf_compress::selection_applicable(paths)
+            .then_some(("Run Pipeline on Selected PDFs…", Command::RunPdfPipeline)),
+    )
+    .chain(
+        omni_core::pdf_compare::selection_applicable(paths)
+            .then_some(("Compare Selected PDFs", Command::ComparePdfs)),
+    )
+    .chain(
+        omni_core::pdf_merge::selection_applicable(paths)
+            .then_some(("Merge Selected PDFs…", Command::MergeSelectedPdfs)),
+    )
+    .chain(
+        omni_core::pdf_stamp::numberable(paths)
+            .then_some(("Bates Number Selected PDFs…", Command::BatesNumberPdfs)),
+    )
+    .chain(
+        omni_core::sheet_convert::merge_applicable(paths)
+            .then_some(("Merge CSVs / Sheets into Workbook…", Command::MergeSheets)),
+    )
+    .chain(
+        (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
+            .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
+    )
+    .chain(
+        omni_core::thumbnail::applicable(paths)
+            .then_some([
+                ("Generate Thumbnail…", Command::GenerateThumbnail),
+                ("Create Contact Sheet…", Command::CreateContactSheet),
+            ])
+            .into_iter()
+            .flatten(),
+    )
+    .collect()
+}
+
 impl Workspace {
     /// Resolve the active conversion source cheaply (extension-only, zero disk
     /// I/O) for command-palette gating of `Convert…` / `Optimize / Compress…`.
@@ -1630,70 +1697,7 @@ impl Workspace {
 
     /// Inspector `Transforms` rows for a multi-selection.
     pub(crate) fn batch_transforms(&self, cx: &App) -> Vec<(&'static str, Command)> {
-        let paths = self.multi_selection(cx);
-        [
-            (
-                "Batch Convert…",
-                Command::BatchConvert,
-                OperationKind::Convert,
-            ),
-            (
-                "Batch Optimize…",
-                Command::BatchOptimize,
-                OperationKind::Optimize,
-            ),
-            (
-                "Watermark Image…",
-                Command::WatermarkImage,
-                OperationKind::Watermark,
-            ),
-        ]
-        .into_iter()
-        .filter(|(_, _, operation)| convert::batch_applicable(&paths, *operation))
-        .map(|(label, command, _)| (label, command))
-        .chain(
-            omni_core::pdf_compress::selection_applicable(&paths)
-                .then_some(("Compress Selected PDFs…", Command::CompressSelectedPdfs)),
-        )
-        .chain(omni_core::images_to_pdf::combinable(&paths).then_some((
-            "Combine Selected Images to PDF…",
-            Command::CombineImagesToPdf,
-        )))
-        .chain((paths.len() >= 2).then_some(("Create Archive…", Command::CreateArchive)))
-        .chain(
-            omni_core::pdf_compress::selection_applicable(&paths)
-                .then_some(("Run Pipeline on Selected PDFs…", Command::RunPdfPipeline)),
-        )
-        .chain(
-            omni_core::pdf_compare::selection_applicable(&paths)
-                .then_some(("Compare Selected PDFs", Command::ComparePdfs)),
-        )
-        .chain(
-            omni_core::pdf_merge::selection_applicable(&paths)
-                .then_some(("Merge Selected PDFs…", Command::MergeSelectedPdfs)),
-        )
-        .chain(
-            omni_core::pdf_stamp::numberable(&paths)
-                .then_some(("Bates Number Selected PDFs…", Command::BatesNumberPdfs)),
-        )
-        .chain(
-            omni_core::sheet_convert::merge_applicable(&paths)
-                .then_some(("Merge CSVs / Sheets into Workbook…", Command::MergeSheets)),
-        )
-        .chain(
-            (paths.len() >= 2 && paths.iter().all(|p| omni_core::audio_tags::is_taggable(p)))
-                .then_some(("Edit Audio Metadata…", Command::EditAudioMetadata)),
-        )
-        .chain(
-            omni_core::thumbnail::applicable(&paths)
-                .then_some([
-                    ("Generate Thumbnail…", Command::GenerateThumbnail),
-                    ("Create Contact Sheet…", Command::CreateContactSheet),
-                ])
-                .into_iter()
-                .flatten(),
-        )
-        .collect()
+        batch_rows(&self.multi_selection(cx))
     }
 
     pub(crate) fn convert_set_pack(&mut self, pack: bool, cx: &mut Context<Self>) {

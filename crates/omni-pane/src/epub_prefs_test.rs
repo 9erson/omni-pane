@@ -220,21 +220,11 @@ fn preference_commands_apply_only_to_epub_viewer_tabs() {
         Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
     ] {
         assert!(crate::command_registry::command_applies(
-            epub_tab,
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(epub_tab),
             &command
         ));
         assert!(!crate::command_registry::command_applies(
-            text_tab,
-            None,
-            None,
-            None,
-            false,
-            &[],
+            &crate::command_registry::TabQuery::tab(text_tab),
             &command
         ));
     }

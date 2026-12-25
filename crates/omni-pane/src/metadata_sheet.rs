@@ -325,12 +325,6 @@ impl Workspace {
         )
     }
 
-    /// Whether the Explorer selection is a batch `Edit Metadata…` can take.
-    pub(crate) fn batch_metadata_offered(&self, cx: &App) -> bool {
-        let selected = self.multi_selection(cx);
-        selected.len() >= 2 && selected.iter().all(|p| EditTarget::of(p).is_some())
-    }
-
     pub(crate) fn open_metadata_sheet(
         &mut self,
         explicit: Option<Vec<PathBuf>>,

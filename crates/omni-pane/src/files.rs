@@ -133,6 +133,14 @@ impl TabCapabilities for gpui::Entity<Files> {
         None
     }
 
+    fn offers(&self, command: &crate::commands::Command, cx: &gpui::App) -> bool {
+        use crate::commands::Command;
+        !matches!(
+            command,
+            Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
+        ) || self.read(cx).history_step(command).is_some()
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }

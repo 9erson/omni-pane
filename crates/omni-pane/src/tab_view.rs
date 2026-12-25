@@ -282,6 +282,10 @@ impl TabCapabilities for ErrorTab {
         None
     }
 
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
@@ -782,13 +786,15 @@ impl TabView {
             .is_some_and(|viewer| viewer.dispatch(cmd, w, cx))
     }
 
-    /// The EPUB view, for the live-selection palette gate and tests.
+    #[cfg(test)]
     pub(super) fn as_epub(&self) -> Option<&Entity<EpubView>> {
         match self {
             Self::Epub(view) => Some(view),
             _ => None,
         }
     }
+
+    /// The EPUB view, for the live-selection palette gate and tests.
 
     /// The large-file view, for the #416 password card's archive gate.
     pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
@@ -820,6 +826,23 @@ impl TabView {
             Self::Sheet(view) => Some(view),
             _ => None,
         }
+    }
+
+    /// The commands the tab's context menu carries, in menu order.
+    #[cfg(test)]
+    pub(crate) fn menu_rows_for_test(&self, cx: &App) -> Vec<Command> {
+        use crate::viewer_shell::ViewerMenuEntry;
+        let entries = match self {
+            Self::Pdf(view) => view.read(cx).menu_state().entries(),
+            _ => panic!("no menu rows for this viewer yet"),
+        };
+        entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ViewerMenuEntry::Row(row) => Some(row.command),
+                ViewerMenuEntry::Separator => None,
+            })
+            .collect()
     }
 
     pub(super) fn tab_icon_override(&self) -> Option<IconName> {

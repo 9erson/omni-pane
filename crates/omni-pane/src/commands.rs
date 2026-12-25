@@ -23,10 +23,11 @@ use serde::Deserialize;
 
 use crate::command_registry::{
     CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, KEY_CTX_EDITOR_FIND_INPUT, KEY_CTX_EDITOR_INPUT,
-    KEY_CTX_EDITOR_REPLACE_INPUT, UNBOUND_SHORTCUTS, command_applies, command_applies_with_facts,
-    editor_keys, label_context, palette_iter, palette_label, rebindable_shortcuts,
+    KEY_CTX_EDITOR_REPLACE_INPUT, TabQuery, UNBOUND_SHORTCUTS, command_applies, editor_keys,
+    label_context, palette_iter, palette_label, rebindable_shortcuts,
 };
-use crate::viewer_commands::{AudioCommand, EpubCommand, ViewerCommand};
+use crate::offer::{FileRows, offered};
+use crate::viewer_commands::{AudioCommand, ViewerCommand};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub(super) enum Command {
@@ -1472,12 +1473,13 @@ impl Workspace {
                 let (language, pathed) = self.json_gate_languages(doc);
                 let source = self.state.docs()[&doc].path.clone();
                 if !command_applies(
-                    Some(active),
-                    Some(&language),
-                    Some(&pathed),
-                    source.as_deref(),
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery {
+                        tab: Some(active),
+                        sniffed_json_language: Some(&language),
+                        pathed_json_language: Some(&pathed),
+                        active_path: source.as_deref(),
+                        ..Default::default()
+                    },
                     &cmd,
                 ) {
                     return;
@@ -1524,12 +1526,11 @@ impl Workspace {
                 let current = self.state.current();
                 let tab = self.state.tab(current);
                 if !crate::command_registry::command_applies(
-                    tab,
-                    None,
-                    None,
-                    self.path(current).map(|p| p.as_path()),
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery {
+                        tab,
+                        active_path: self.path(current).map(|p| p.as_path()),
+                        ..Default::default()
+                    },
                     &cmd,
                 ) {
                     return;
@@ -2560,12 +2561,11 @@ impl Workspace {
                 };
                 let (gate_language, _) = self.json_gate_languages(doc);
                 if !crate::command_registry::command_applies(
-                    Some(active),
-                    Some(&gate_language),
-                    None,
-                    None,
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery {
+                        tab: Some(active),
+                        sniffed_json_language: Some(&gate_language),
+                        ..Default::default()
+                    },
                     &cmd,
                 ) {
                     return;
@@ -2608,12 +2608,7 @@ impl Workspace {
                 let current = self.state.current();
                 let active = self.state.tab(current);
                 if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery::tab(active),
                     &Command::BrowserNav(nav),
                 ) {
                     return;
@@ -2639,12 +2634,7 @@ impl Workspace {
             // Show in Finder and presents deferred.
             Command::Speak => {
                 if !command_applies(
-                    self.state.tab(self.state.current()),
-                    None,
-                    None,
-                    None,
-                    false,
-                    &[],
+                    &crate::command_registry::TabQuery::tab(self.state.tab(self.state.current())),
                     &Command::Speak,
                 ) {
                     return;
@@ -2660,12 +2650,11 @@ impl Workspace {
             }
             Command::Share => {
                 if !command_applies(
-                    self.state.tab(self.state.current()),
-                    None,
-                    None,
-                    None,
-                    false,
-                    &self.resolve_file_targets(w, cx),
+                    &crate::command_registry::TabQuery {
+                        tab: self.state.tab(self.state.current()),
+                        file_targets: &self.resolve_file_targets(w, cx),
+                        ..Default::default()
+                    },
                     &Command::Share,
                 ) {
                     return;
@@ -2678,7 +2667,10 @@ impl Workspace {
                 // menu and ⌘P hide through `CommandScope::Printable`).
                 let current = self.state.current();
                 let active = self.state.tab(current);
-                if !command_applies(active, None, None, None, false, &[], &Command::Print) {
+                if !command_applies(
+                    &crate::command_registry::TabQuery::tab(active),
+                    &Command::Print,
+                ) {
                     return;
                 }
                 match crate::print::print_target(active) {
@@ -2949,15 +2941,14 @@ impl Workspace {
                 let current = self.state.current();
                 let active = self.state.tab(current);
                 if !command_applies(
-                    active,
-                    None,
-                    None,
-                    None,
-                    crate::command_registry::FilesGate {
-                        score: self.score_gate(current, cx),
+                    &crate::command_registry::TabQuery {
+                        tab: active,
+                        files: crate::command_registry::FilesGate {
+                            score: self.score_gate(current, cx),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
-                    &[],
                     &Command::Viewer(viewer_command),
                 ) {
                     return;
@@ -3474,59 +3465,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Whether the active image tab offers `command` right now.
-    fn image_offers(&self, command: &Command, cx: &App) -> bool {
-        let Command::Viewer(ViewerCommand::Image(command)) = command else {
-            return true;
-        };
-        match self.views.get(&self.state.current()) {
-            Some(crate::tab_view::TabView::Image(view)) => view.read(cx).offers(*command, cx),
-            _ => true,
-        }
-    }
-
-    /// Exports that depend on the active view's content: loaded pages, the
-    /// probed audio source, a terminal selection or a rendered model.
-    fn export_offered(&self, command: &Command, cx: &App) -> bool {
-        use crate::tab_view::TabView;
-        match (self.views.get(&self.state.current()), command) {
-            (Some(TabView::Pdf(view)), _) if crate::command_registry::is_export(command) => {
-                view.read(cx).is_loaded()
-            }
-            (Some(TabView::Epub(view)), _) if crate::command_registry::is_export(command) => {
-                view.read(cx).is_loaded()
-            }
-            (Some(TabView::Doc(view)), _) if crate::command_registry::is_export(command) => {
-                view.read(cx).is_loaded()
-            }
-            (Some(TabView::Sheet(view)), _) if crate::command_registry::is_export(command) => {
-                view.read(cx).is_loaded()
-            }
-            // A paged file has no buffer; an empty browser tab has no page.
-            (
-                Some(TabView::Large(_)),
-                Command::ExportWebPdf(_) | Command::CapturePage | Command::ExportEpub,
-            ) => false,
-            (Some(TabView::Browser(view)), Command::ExportWebPdf(_) | Command::CapturePage) => {
-                view.read(cx).native_page(cx).is_some()
-            }
-            (Some(TabView::Audio(view)), Command::Viewer(ViewerCommand::Audio(command))) => {
-                view.read(cx).offers(*command)
-            }
-            (Some(TabView::Terminal(view)), Command::TerminalExport(_)) => {
-                view.read(cx).has_selection()
-            }
-            (
-                Some(TabView::Model3d(view)),
-                Command::Viewer(ViewerCommand::Model3d(
-                    crate::viewer_commands::Model3dCommand::ExportSnapshotPng,
-                )),
-            ) => view.read(cx).snapshot_frame().is_some(),
-            (Some(TabView::Model3d(view)), Command::ExportMesh) => view.read(cx).exportable_mesh(),
-            _ => true,
-        }
-    }
-
     /// Run an image transform preset end to end: gate on the source format,
     /// refuse over-cap sources with a clear pill, then submit a managed job
     /// (#618) that outlives the tab and reports in the Activity Pill. The
@@ -3837,21 +3775,20 @@ impl Workspace {
             )
             .into_any_element()
     }
-    /// Whether the active tab's EPUB reading surface holds a live chapter
-    /// text selection (#394): the extra palette gate that keeps the Copy
-    /// Selection row out until a selection exists.
-    pub(crate) fn epub_selection_live(&self, cx: &App) -> bool {
-        self.views
-            .get(&self.state.current())
-            .and_then(|v| v.as_epub())
-            .is_some_and(|epub| epub.read(cx).epub_selection_live())
-    }
-
     /// Build the shared applicability gate for the active tab (#655).
     /// Does not inspect `self.overlay`, so the menu bar can evaluate it
     /// while the palette is closed.
     pub(crate) fn command_gate<'a>(&'a self, w: &'a Window, cx: &'a App) -> CommandGate<'a> {
-        let current = self.state.current();
+        self.command_gate_for(self.state.current(), w, cx)
+    }
+
+    /// The gate for the tab `current`, which need not be the active one.
+    pub(crate) fn command_gate_for<'a>(
+        &'a self,
+        current: Id,
+        w: &'a Window,
+        cx: &'a App,
+    ) -> CommandGate<'a> {
         let active = self.state.tab(current);
         let (sniffed_json_language, pathed_json_language) = active
             .and_then(|tab| match &tab.resource {
@@ -3873,7 +3810,6 @@ impl Workspace {
             surface: self.files_surface(w, cx).is_some(),
             score: self.score_gate(current, cx),
         };
-        let paged = self.views.get(&current).is_some_and(|v| v.is_large());
         let md_toolbar = self.markdown_toolbar_state(current);
         // #622: zero-I/O extension/language hint check, reusing the memoized
         // JSON gate languages resolved above.
@@ -3886,7 +3822,11 @@ impl Workspace {
                 ))
             }
             Resource::Media { path, .. } => omni_core::convert::SourceInfo::from_path_hint(path),
-            Resource::File(_) => self.convert_source_info(cx),
+            Resource::File(path) => {
+                omni_core::convert::SourceInfo::from_path_hint(path).filter(|info| {
+                    info.format.category() == omni_core::convert::FormatCategory::Archive
+                })
+            }
             _ => None,
         });
         let path_facts = self.command_gate_cache.borrow_mut().path_facts(active);
@@ -3904,7 +3844,6 @@ impl Workspace {
             file_targets: Default::default(),
             selection_files: selection_files.filter(|_| explorer_selection),
             selection_gate: Default::default(),
-            paged,
             md_toolbar,
             convert_source,
             slideshow_available: self.slideshow_available(cx),
@@ -3914,7 +3853,6 @@ impl Workspace {
             has_retryable_failure: jobs.has_retryable_failure(),
             has_completed_jobs: jobs.has_completed(),
             has_reading: self.readings.contains_key(&current),
-            epub_selection_live: self.epub_selection_live(cx),
             path_facts,
         }
     }
@@ -4010,7 +3948,6 @@ pub(crate) struct CommandGate<'a> {
     file_targets: OnceCell<Vec<crate::file_target::FileTarget>>,
     selection_files: Option<gpui::Entity<crate::files::Files>>,
     selection_gate: OnceCell<crate::files::SelectionGate>,
-    paged: bool,
     md_toolbar: omni_core::tab_toolbar::MarkdownToolbarState,
     convert_source: Option<omni_core::convert::SourceInfo>,
     slideshow_available: bool,
@@ -4020,25 +3957,23 @@ pub(crate) struct CommandGate<'a> {
     has_retryable_failure: bool,
     has_completed_jobs: bool,
     has_reading: bool,
-    epub_selection_live: bool,
     path_facts: crate::command_registry::GatePathFacts,
 }
 
 impl CommandGate<'_> {
-    /// Whether `command` applies to the active tab right now.
+    /// Whether `command` applies to the gate's tab right now.
     pub(crate) fn allows(&self, command: &Command) -> bool {
+        let view_offers = self
+            .workspace
+            .views
+            .get(&self.current)
+            .is_none_or(|view| view.capabilities().offers(command, self.cx));
+        self.judge(command, view_offers)
+    }
+
+    /// The gate's verdict given the view's own answer.
+    fn judge(&self, command: &Command, view_offers: bool) -> bool {
         (*command != Command::CloseReading || self.has_reading)
-            // #394: Copy Selection only exists while a chapter selection
-            // is live on the active reading surface.
-            && (*command != Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
-                || self.epub_selection_live)
-            // Document draft verbs only exist in Edit mode (#534).
-            && !matches!(
-                self.workspace.views.get(&self.current),
-                Some(crate::tab_view::TabView::Doc(view)) if !view.read(self.cx).row_is_live(command)
-            )
-            && self.workspace.image_offers(command, self.cx)
-            && self.workspace.export_offered(command, self.cx)
             // #462: slideshow and Zoom All rows only exist when they
             // can act — the show for its own verbs, media tabs for
             // Zoom All.
@@ -4057,106 +3992,40 @@ impl CommandGate<'_> {
                 Command::ShowJobs => true,
                 Command::RetryLastFailedJob => self.has_retryable_failure,
                 Command::ClearCompletedJobs => self.has_completed_jobs,
-                Command::Convert => self
-                    .convert_source
-                    .as_ref()
-                    .is_some_and(omni_core::convert::supports_convert),
-                Command::Optimize => self
-                    .convert_source
-                    .as_ref()
-                    .is_some_and(omni_core::convert::supports_optimize),
-                Command::ExportEpub
-            | Command::ExportSvgPdf
-            | Command::OptimizeSvg
-            | Command::TraceImage
-            | Command::ExportDrawingSvg
-            | Command::ExportDrawingPdf
-            | Command::ExportDrawingPng
-            | Command::ExportMesh
-            | Command::ExportFont
-            | Command::SubsetFont
-            | Command::ExportSlidesMarkdown
-            | Command::ExportSlidesText
-            | Command::ExportSlidesMedia
-            | Command::ExportSlidesPdf
-            | Command::ExportSlidesImages => {
-                    self.convert_source.as_ref().is_some_and(|info| {
-                        crate::convert_sheet::vector_command_offers(info.format, *command)
-                    })
-                }
-                Command::GenerateThumbnail | Command::CreateContactSheet => {
-                    !self.workspace.still_sources(self.cx).is_empty()
-                }
-                Command::WatermarkImage => {
-                    self.convert_source
-                        .as_ref()
-                        .is_some_and(omni_core::convert::supports_watermark)
-                        || self
-                            .workspace
-                            .batch_transforms(self.cx)
-                            .iter()
-                            .any(|(_, offered)| offered == command)
-                }
-                Command::BatchConvert
-                | Command::BatchOptimize
-                | Command::CompressSelectedPdfs
-                | Command::MergeSheets
-                | Command::BatesNumberPdfs
-                | Command::CombineImagesToPdf
-                | Command::MergeSelectedPdfs
-                | Command::ComparePdfs
-                | Command::RunPdfPipeline => self
-                    .workspace
-                    .batch_transforms(self.cx)
-                    .iter()
-                    .any(|(_, offered)| offered == command),
                 _ => true,
             }
             && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
             && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
-            && (!matches!(
-                command,
-                Command::DirectoryBack | Command::DirectoryForward | Command::DirectoryUp
-            ) || self
-                .workspace
-                .views
-                .get(&self.current)
-                .and_then(|v| v.as_directory())
-                .is_some_and(|dir| dir.read(self.cx).history_step(command).is_some()))
             && (!crate::files::SelectionGate::covers(command)
                 || self.selection_files.as_ref().is_none_or(|files| {
                     self.selection_gate
                         .get_or_init(|| files.read(self.cx).selection_gate())
                         .allows(command)
                 }))
-            && !(self.paged
-                && (crate::command_registry::requires_loaded_view(command)
-                    || matches!(command, Command::Undo | Command::Redo)))
-            // #643: these also follow a multi-selection, checked above.
-            && (matches!(
-                command,
-                Command::GenerateThumbnail
-                    | Command::CreateContactSheet
-                    | Command::ExportSelectionMetadata(_)
-            ) || (*command == Command::EditMetadata
-                && self.workspace.batch_metadata_offered(self.cx))
-                || command_applies_with_facts(
-                self.active,
-                Some(self.sniffed_json_language.as_str()),
-                Some(self.pathed_json_language.as_str()),
-                self.active_path,
-                self.files_gate,
-                // No export row is scoped to file targets.
-                if crate::command_registry::is_export(command) {
-                    &[]
-                } else {
-                    self.file_targets.get_or_init(|| {
-                        self.workspace.resolve_file_targets(self.window, self.cx)
-                    })
+            && offered(
+                &TabQuery {
+                    tab: self.active,
+                    sniffed_json_language: Some(self.sniffed_json_language.as_str()),
+                    pathed_json_language: Some(self.pathed_json_language.as_str()),
+                    active_path: self.active_path,
+                    files: self.files_gate,
+                    // No export row is scoped to file targets.
+                    file_targets: if crate::command_registry::is_export(command) {
+                        &[]
+                    } else {
+                        self.file_targets.get_or_init(|| {
+                            self.workspace.resolve_file_targets(self.window, self.cx)
+                        })
+                    },
+                    path_facts: Some(&self.path_facts),
                 },
-                Some(&self.path_facts),
+                &FileRows {
+                    convert_source: self.convert_source.as_ref(),
+                    selection: &|| self.workspace.multi_selection(self.cx),
+                },
+                view_offers,
                 command,
-            ))
+            )
     }
 }
 

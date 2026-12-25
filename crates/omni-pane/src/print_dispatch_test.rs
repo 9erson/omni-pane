@@ -116,8 +116,12 @@ fn the_file_menu_offers_print() {
 
 #[test]
 fn print_applies_to_image_pdf_and_browser_tabs_only() {
-    let applies =
-        |tab: Option<&Tab>| command_applies(tab, None, None, None, false, &[], &Command::Print);
+    let applies = |tab: Option<&Tab>| {
+        command_applies(
+            &crate::command_registry::TabQuery::tab(tab),
+            &Command::Print,
+        )
+    };
     assert!(applies(image_tab("/tmp/photo.png")));
     assert!(applies(pdf_tab("/tmp/doc.pdf")));
     assert!(applies(tab(Resource::Browser(
@@ -140,22 +144,14 @@ fn other_viewer_commands_do_not_gain_print_gating() {
         crate::viewer_commands::ImageViewCommand::ZoomIn,
     ));
     assert!(command_applies(
-        image_tab("/tmp/photo.png"),
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &zoom,
+        &crate::command_registry::TabQuery::tab(image_tab("/tmp/photo.png")),
+        &zoom
     ));
     assert!(!command_applies(
-        tab(Resource::Browser("https://example.com".into())),
-        None,
-        None,
-        None,
-        false,
-        &[],
-        &zoom,
+        &crate::command_registry::TabQuery::tab(tab(Resource::Browser(
+            "https://example.com".into()
+        ))),
+        &zoom
     ));
 }
 
@@ -218,7 +214,10 @@ fn dispatching_print_on_an_image_tab_runs_the_pipeline(cx: &mut TestAppContext) 
     assert!(cx.update(|cx| {
         let current = harness.workspace.read(cx).state.current();
         let active = harness.workspace.read(cx).state.tab(current);
-        command_applies(active, None, None, None, false, &[], &Command::Print)
+        command_applies(
+            &crate::command_registry::TabQuery::tab(active),
+            &Command::Print,
+        )
     }));
 
     harness

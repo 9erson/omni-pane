@@ -24,6 +24,10 @@ impl TabCapabilities for gpui::Entity<EditorState> {
         None
     }
 
+    fn offers(&self, _: &crate::commands::Command, _: &gpui::App) -> bool {
+        true
+    }
+
     fn activity(&self, _: &gpui::App) -> Activity {
         Activity::Idle
     }
