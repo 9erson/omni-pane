@@ -293,23 +293,6 @@ pub struct ValidationError {
     pub message: String,
 }
 
-/// Validate every option present in `schema` against `values`. Required fields
-/// must be present; unknown extra keys are ignored.
-pub fn validate_options(
-    schema: &OptionSchema,
-    values: &OptionValues,
-) -> Result<(), Vec<ValidationError>> {
-    let mut errors = Vec::new();
-    for field in &schema.fields {
-        validate_field(field, values.get(field.key), &mut errors);
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
-}
-
 /// Validate only the fields visible for `(source, values)`. Hidden conditional
 /// options never block dispatch.
 pub fn validate_options_for(

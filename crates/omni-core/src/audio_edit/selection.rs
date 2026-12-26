@@ -226,13 +226,6 @@ impl AudioSelection {
         }
     }
 
-    /// Resolve a sweep press once the gesture ends: moves below
-    /// `CLICK_SLOP_PX` are a click (caller seeks; the selection stays),
-    /// longer drags committed the swept range.
-    pub fn sweep_committed(distance_px: f64) -> bool {
-        distance_px >= CLICK_SLOP_PX
-    }
-
     /// Handle hit test in pixel space: which handle edge is within
     /// `HANDLE_GRAB_PX` of the pressed x.
     pub fn hit_handle(
@@ -321,27 +314,6 @@ mod tests {
         sel.clear();
         assert_eq!(sel, AudioSelection::new());
         assert_eq!(sel.range_ms(), None);
-    }
-
-    #[test]
-    fn sweeps_classify_clicks_and_drags_by_the_three_pixel_slop() {
-        assert!(AudioSelection::sweep_committed(3.0));
-        assert!(AudioSelection::sweep_committed(12.5));
-        assert!(!AudioSelection::sweep_committed(2.9));
-        // Without an active selection every press sweeps.
-        assert_eq!(
-            AudioSelection::press_kind(false, 210., 10., 1000., 0, 0, 10_000),
-            Some(PressKind::Sweep)
-        );
-        // With handles present, a press on one grabs it and a press away sweeps.
-        assert_eq!(
-            AudioSelection::press_kind(true, 10. + 200., 10., 1000., 2_000, 8_000, 10_000),
-            Some(PressKind::DragHandle(Handle::Start))
-        );
-        assert_eq!(
-            AudioSelection::press_kind(true, 10. + 500., 10., 1000., 2_000, 8_000, 10_000),
-            Some(PressKind::Sweep)
-        );
     }
 
     #[test]

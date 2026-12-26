@@ -104,9 +104,7 @@ fn compress_preset_shrinks_webp_and_png() {
     for name in ["a.webp", "a.png"] {
         let source = save(dir.path(), name, &photo(200, 150));
         let original = std::fs::read(&source).unwrap();
-        let presets = presets_for(&crate::media_transforms::MediaSource::StaticRaster {
-            format: crate::media_transforms::source_format_for(&source).unwrap(),
-        });
+        let presets = presets_for(crate::media_transforms::source_format_for(&source).unwrap());
         assert!(presets.contains(&MediaPreset::Compress), "{name}");
         let out = dir.path().join(format!("small-{name}"));
         apply_preset(&source, &out, MediaPreset::Compress).unwrap();

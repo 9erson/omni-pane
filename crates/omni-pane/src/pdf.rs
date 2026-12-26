@@ -10100,27 +10100,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[::core::prelude::v1::test]
-    fn export_page_naming_uses_the_actual_page_index() {
-        // Exporting 0-based page 4 (page 5) must name the output after the
-        // page, not write `stem-page-1.png`, so separate exports never
-        // collide into the same `-1` sibling.
-        let source = Path::new("/tmp/doc.pdf");
-        let page_five = omni_core::media_transforms::output_path(
-            source,
-            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 5 },
-        )
-        .unwrap();
-        assert_eq!(page_five, PathBuf::from("/tmp/doc-page-5.png"));
-        let page_one = omni_core::media_transforms::output_path(
-            source,
-            omni_core::media_transforms::MediaPreset::ExportPageAsPng { page: 1 },
-        )
-        .unwrap();
-        assert_eq!(page_one, PathBuf::from("/tmp/doc-page-1.png"));
-        assert_ne!(page_one, page_five);
-    }
-
     // --- #438: page-edit session over the real pdfium worker ---
 
     /// Which page holds `needle`, via the same worker search the viewer

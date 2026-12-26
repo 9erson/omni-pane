@@ -14,10 +14,6 @@ pub struct PopoverCounter {
 }
 
 impl PopoverCounter {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Register a popover opening; returns the new open count.
     pub fn open(&mut self) -> usize {
         self.open += 1;
@@ -78,7 +74,7 @@ mod tests {
 
     #[test]
     fn counter_opens_and_closes_in_balance() {
-        let mut counter = PopoverCounter::new();
+        let mut counter = PopoverCounter::default();
         assert_eq!(counter.open(), 1);
         assert!(counter.has_open());
         assert_eq!(counter.open(), 2);
@@ -89,7 +85,7 @@ mod tests {
 
     #[test]
     fn counter_does_not_underflow_on_repeated_closes() {
-        let mut counter = PopoverCounter::new();
+        let mut counter = PopoverCounter::default();
         for _ in 0..5 {
             counter.close();
         }
@@ -100,7 +96,7 @@ mod tests {
     fn counter_survives_nested_and_stray_cycles() {
         // Nested opens (popover spawning a sub-popover) then an extra stray
         // close must still land back at zero, keeping browsers visible.
-        let mut counter = PopoverCounter::new();
+        let mut counter = PopoverCounter::default();
         counter.open();
         counter.open();
         counter.close();
@@ -112,7 +108,7 @@ mod tests {
 
     #[test]
     fn counter_starts_empty() {
-        let counter = PopoverCounter::new();
+        let counter = PopoverCounter::default();
         assert_eq!(counter.open_count(), 0);
         assert!(!counter.has_open());
     }

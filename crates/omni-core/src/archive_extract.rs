@@ -126,25 +126,8 @@ impl Extraction {
     }
 }
 
-/// Human-readable completion summary for a finished extraction (#412): the
-/// success count always, plus skip/failure counts and budget-truncation or
-/// cancellation notes when they apply. Mirrors the EPUB export summary.
-pub fn summary(run: &Extraction) -> String {
-    let mut out = counts_prefix(run);
-    if run.stopped_early {
-        out.push_str(STOPPED_EARLY);
-    }
-    if run.truncated {
-        out.push_str(" · stopped at the extraction budget");
-    }
-    if run.cancelled {
-        out.push_str(" · cancelled, kept what was written");
-    }
-    out
-}
-
 /// The "Extracted N files · X skipped · Y failed" counts prefix shared by
-/// [`summary`] and [`completion_message`].
+/// [`completion_message`].
 fn counts_prefix(run: &Extraction) -> String {
     let mut out = format!(
         "Extracted {} file{}",
@@ -933,32 +916,8 @@ fn extract_rar(path: &Path, runner: &mut Runner<'_>) -> Result<()> {
 /// through [`target_path`], so traversal names write nothing anywhere;
 /// nested archives come out as opaque files. Archive-level refusals (not
 /// an archive, over the listing's packed/entry caps, split volumes)
-/// surface as `Err` before anything is written.
-pub fn extract(
-    archive: &Path,
-    destination: &Path,
-    selection: &[String],
-    policy: ConflictPolicy,
-    password: Option<&str>,
-    budget: Budget,
-    cancelled: &AtomicBool,
-    on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
-) -> Result<Extraction> {
-    extract_with_progress(
-        archive,
-        destination,
-        selection,
-        policy,
-        password,
-        budget,
-        cancelled,
-        on_conflict,
-        &mut |_| {},
-    )
-}
-
-/// Shell entry (#415): [`extract`] with the run's live progress plumbing
-/// (#413), so long extractions surface completed entries as they land.
+/// surface as `Err` before anything is written. `progress` reports completed
+/// entries as they land (#413).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_with_progress(
     archive: &Path,
@@ -998,33 +957,6 @@ pub fn extract_whole(
         archive,
         destination,
         &[],
-        ConflictPolicy::Numbered,
-        password,
-        Budget::default(),
-        cancelled,
-        &mut |_| ConflictChoice::Skip,
-        progress,
-    )
-}
-
-/// Selected-entries command (#414): write only the listing's selected
-/// member names under the same numbered-sibling policy and progress
-/// plumbing as [`extract_whole`] — collisions publish `name-1` siblings
-/// and existing files are never replaced (the conflict sheet is #415).
-/// Names absent from the archive surface as per-entry failures. `password`
-/// unlocks encrypted members when the tab verified one (#416).
-pub fn extract_selected(
-    archive: &Path,
-    destination: &Path,
-    selection: &[String],
-    password: Option<&str>,
-    cancelled: &AtomicBool,
-    progress: &mut dyn FnMut(usize),
-) -> Result<Extraction> {
-    run(
-        archive,
-        destination,
-        selection,
         ConflictPolicy::Numbered,
         password,
         Budget::default(),
@@ -1317,6 +1249,50 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn extract(
+        archive: &Path,
+        destination: &Path,
+        selection: &[String],
+        policy: ConflictPolicy,
+        password: Option<&str>,
+        budget: Budget,
+        cancelled: &AtomicBool,
+        on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
+    ) -> Result<Extraction> {
+        extract_with_progress(
+            archive,
+            destination,
+            selection,
+            policy,
+            password,
+            budget,
+            cancelled,
+            on_conflict,
+            &mut |_| {},
+        )
+    }
+
+    fn extract_selected(
+        archive: &Path,
+        destination: &Path,
+        selection: &[String],
+        password: Option<&str>,
+        cancelled: &AtomicBool,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Extraction> {
+        run(
+            archive,
+            destination,
+            selection,
+            ConflictPolicy::Numbered,
+            password,
+            Budget::default(),
+            cancelled,
+            &mut |_| ConflictChoice::Skip,
+            progress,
+        )
+    }
+
     fn no_conflicts() -> impl FnMut(&str) -> ConflictChoice {
         |_| panic!("conflict sheet must not be consulted without a collision")
     }
@@ -1415,7 +1391,10 @@ mod tests {
         assert_eq!(fs::read(destination.join("docs/deep/file.md"))?, b"md");
         // A selected name the archive never had is a per-entry failure, and
         // the summary accounts for it alongside the writes.
-        assert_eq!(summary(&run), "Extracted 2 files · 1 failed");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 2 files · 1 failed · gone.txt: Not present in archive"
+        );
         assert!(run.outcomes.contains(&Outcome::Failed {
             name: "gone.txt".into(),
             message: "Not present in archive".into(),
@@ -1545,7 +1524,7 @@ mod tests {
                 ..
             }
         )));
-        assert!(summary(&run).contains("stopped early"));
+        assert!(completion_message(&run).contains("stopped early"));
         Ok(())
     }
 
@@ -1603,7 +1582,10 @@ mod tests {
             ],
             ..Extraction::default()
         };
-        assert_eq!(summary(&run), "Extracted 2 files · 2 skipped · 1 failed");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 2 files · 2 skipped · 1 failed · f.txt: size mismatch"
+        );
         assert!(completion_message(&run).ends_with("f.txt: size mismatch"));
 
         let skipped_only = Extraction {
@@ -1635,15 +1617,15 @@ mod tests {
             }],
             ..Extraction::default()
         };
-        assert_eq!(summary(&one), "Extracted 1 file");
+        assert_eq!(completion_message(&one), "Extracted 1 file");
 
         let mut stopped = one.clone();
         stopped.truncated = true;
-        assert!(summary(&stopped).ends_with(" · stopped at the extraction budget"));
+        assert!(completion_message(&stopped).ends_with(" · stopped at the extraction budget"));
 
         let mut cancelled = one;
         cancelled.cancelled = true;
-        assert!(summary(&cancelled).ends_with(" · cancelled, kept what was written"));
+        assert!(completion_message(&cancelled).ends_with(" · cancelled, kept what was written"));
     }
 
     fn extract_all(archive: &Path, destination: &Path) -> Extraction {
@@ -1712,7 +1694,10 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(summary(&run), "Extracted 3 files · 1 skipped");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 3 files · 1 skipped · Unsafe path"
+        );
         Ok(())
     }
 
@@ -1743,7 +1728,7 @@ mod tests {
 
         assert!(!destination.join("notes.txt").exists());
         assert_eq!(fs::read(destination.join("docs/deep/file.md"))?, b"md");
-        assert_eq!(summary(&run), "Extracted 1 file");
+        assert_eq!(completion_message(&run), "Extracted 1 file");
 
         let missing = extract(
             &archive,
@@ -1825,7 +1810,7 @@ mod tests {
 
         assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
         assert_eq!(run.extracted(), 2);
-        assert_eq!(summary(&run), "Extracted 2 files");
+        assert_eq!(completion_message(&run), "Extracted 2 files");
         Ok(())
     }
 
@@ -1861,7 +1846,10 @@ mod tests {
         assert_eq!(asked, ["notes.txt", "fresh.txt"]);
         assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
         assert_eq!(fs::read(destination.join("fresh.txt"))?, b"old");
-        assert_eq!(summary(&run), "Extracted 1 file · 1 skipped");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 1 file · 1 skipped · 1 name already existed"
+        );
         Ok(())
     }
 
@@ -1924,7 +1912,7 @@ mod tests {
         assert!(run.cancelled);
         // The cancelled-on entry was never written nor decided: no outcome.
         assert_eq!(
-            summary(&run),
+            completion_message(&run),
             "Extracted 0 files · cancelled, kept what was written"
         );
         Ok(())
@@ -1965,7 +1953,7 @@ mod tests {
         assert!(run.truncated);
         assert!(!run.cancelled);
         assert_eq!(
-            summary(&run),
+            completion_message(&run),
             "Extracted 2 files · stopped at the extraction budget"
         );
 
@@ -2274,7 +2262,10 @@ mod tests {
 
         assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
         assert_eq!(fs::read(destination.join("fresh.txt"))?, b"old");
-        assert_eq!(summary(&run), "Extracted 1 file · 1 skipped");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 1 file · 1 skipped · 1 name already existed"
+        );
         Ok(())
     }
 
@@ -2304,7 +2295,7 @@ mod tests {
         )?;
         assert_eq!(fs::read(destination.join("notes.txt"))?, b"hello");
         assert_eq!(fs::read(destination.join("fresh.txt"))?, b"new");
-        assert_eq!(summary(&run), "Extracted 2 files");
+        assert_eq!(completion_message(&run), "Extracted 2 files");
 
         let skip = ConflictDecisions {
             apply_all: Some(false),
@@ -2326,7 +2317,10 @@ mod tests {
         )?;
         assert_eq!(fs::read(destination.join("notes.txt"))?, b"old");
         assert_eq!(fs::read(destination.join("fresh.txt"))?, b"new");
-        assert_eq!(summary(&run), "Extracted 1 file · 1 skipped");
+        assert_eq!(
+            completion_message(&run),
+            "Extracted 1 file · 1 skipped · 1 name already existed"
+        );
         Ok(())
     }
 

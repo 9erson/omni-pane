@@ -12,8 +12,6 @@
 //! live in the capture box's normalized space (`0.0..=1.0`, `y` from the
 //! top), so the same signature places identically at any size.
 
-use std::fmt;
-
 /// One saved signature's unique identity: 16 hex chars from 8 random
 /// bytes, so placements can reference the library without indices shifting.
 pub type SignatureId = String;
@@ -50,15 +48,6 @@ impl SignatureFont {
         }
     }
 
-    /// The PDFium built-in token the worker loads the font with.
-    pub fn pdfium_name(self) -> &'static str {
-        match self {
-            SignatureFont::TimesItalic => "Times-Italic",
-            SignatureFont::HelveticaOblique => "Helvetica-Oblique",
-            SignatureFont::CourierOblique => "Courier-Oblique",
-        }
-    }
-
     /// The next font in picker order (wrapping).
     pub fn cycle(self) -> SignatureFont {
         let pos = SIGNATURE_FONTS
@@ -66,12 +55,6 @@ impl SignatureFont {
             .position(|f| *f == self)
             .map_or(0, |p| (p + 1) % SIGNATURE_FONTS.len());
         SIGNATURE_FONTS[pos]
-    }
-}
-
-impl fmt::Display for SignatureFont {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
     }
 }
 
@@ -390,65 +373,14 @@ pub fn default_placement_rect(content: &SignatureContent) -> (f64, f64, f64, f64
     }
 }
 
-/// One signature's strokes in unrotated PDF points, ready for the worker
-/// to bake as exactly one stroked path object. The placement's normalized
-/// page rect maps through the same rotation-aware conversion the shapes
-/// use; the stroke space maps linearly into that rect (`y` flipped, since
-/// stroke space runs from the top).
-pub fn signature_strokes_in_points(
-    content: &SignatureContent,
-    rect_points: (f64, f64, f64, f64),
-) -> Option<Vec<Vec<(f64, f64)>>> {
-    let (l, b, r, t) = rect_points;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
-        return None;
-    }
-    match content {
-        SignatureContent::Ink { strokes, .. } => Some(
-            strokes
-                .iter()
-                .map(|stroke| {
-                    stroke
-                        .iter()
-                        .map(|&(sx, sy)| (l + sx * (r - l), b + (1. - sy) * (t - b)))
-                        .collect()
-                })
-                .collect(),
-        ),
-        SignatureContent::Typed { .. } => None,
-    }
-}
-
-/// A typed signature's target rectangle in unrotated PDF points, for the
-/// worker to size and place its text object into.
-pub fn typed_rect_in_points(
-    content: &SignatureContent,
-    rect_points: (f64, f64, f64, f64),
-) -> Option<(&'static str, String, (f64, f64, f64, f64))> {
-    let (l, b, r, t) = rect_points;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
-        return None;
-    }
-    match content {
-        SignatureContent::Ink { .. } => None,
-        SignatureContent::Typed { text, font } => {
-            Some((font.pdfium_name(), text.clone(), (l, b, r, t)))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn fonts_cycle_and_name_the_pdfium_built_ins() {
+    fn fonts_cycle() {
         assert_eq!(SignatureFont::default(), SignatureFont::TimesItalic);
         assert_eq!(SignatureFont::TimesItalic.label(), "Times Italic");
-        assert_eq!(
-            SignatureFont::HelveticaOblique.pdfium_name(),
-            "Helvetica-Oblique"
-        );
         assert_eq!(
             SignatureFont::CourierOblique.cycle(),
             SignatureFont::TimesItalic,
@@ -582,33 +514,6 @@ mod tests {
         // A drag that collapses below the minimum extent is refused.
         assert!(p.resized(3, (0.12, 0.22)).is_none());
         assert!(p.resized(1, (f64::NAN, 0.5)).is_none());
-    }
-
-    #[test]
-    fn strokes_map_into_the_target_rect_with_the_y_flip() {
-        let content = SignatureContent::Ink {
-            strokes: vec![vec![(0.0, 0.0), (1.0, 1.0)]],
-            aspect: 1.0,
-        };
-        let rect = (100.0, 100.0, 200.0, 200.0);
-        let paths = signature_strokes_in_points(&content, rect).unwrap();
-        assert_eq!(paths, vec![vec![(100.0, 200.0), (200.0, 100.0)]]);
-        // Typed content has no stroke paths.
-        let typed = SignatureContent::Typed {
-            text: "x".into(),
-            font: SignatureFont::default(),
-        };
-        assert!(signature_strokes_in_points(&typed, rect).is_none());
-        // Degenerate target rects refuse honestly.
-        assert!(signature_strokes_in_points(&content, (0., 0., 0., 0.)).is_none());
-        assert!(signature_strokes_in_points(&content, (0., 0., f64::NAN, 1.)).is_none());
-        // Ink content has no typed rect.
-        assert!(typed_rect_in_points(&content, rect).is_none());
-        let (font, text, typed_rect) = typed_rect_in_points(&typed, rect).unwrap();
-        assert_eq!(font, "Times-Italic");
-        assert_eq!(text, "x");
-        assert_eq!(typed_rect, rect);
-        assert!(typed_rect_in_points(&typed, (f64::NAN, 0., 1., 1.)).is_none());
     }
 
     #[test]

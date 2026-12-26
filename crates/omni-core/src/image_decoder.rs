@@ -81,14 +81,8 @@ pub fn image_decoder() -> Option<Arc<dyn ImageDecodeSeam>> {
     platform_decoder()
 }
 
-#[cfg(target_os = "macos")]
 fn platform_decoder() -> Option<Arc<dyn ImageDecodeSeam>> {
     Some(Arc::new(ImageIODecoder))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn platform_decoder() -> Option<Arc<dyn ImageDecodeSeam>> {
-    None
 }
 
 /// macOS ImageIO implementation of [`ImageDecodeSeam`]: metadata comes from

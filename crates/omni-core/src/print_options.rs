@@ -44,16 +44,7 @@ impl Default for PrintSettings {
     }
 }
 
-impl PrintSettings {
-    /// Coerce arbitrary values into the legal grid: tile counts outside
-    /// [`COPIES_PER_PAGE_CHOICES`] fall back to one.
-    pub fn sanitized(mut self) -> Self {
-        if !COPIES_PER_PAGE_CHOICES.contains(&self.copies_per_page) {
-            self.copies_per_page = 1;
-        }
-        self
-    }
-}
+impl PrintSettings {}
 
 /// The tile counts the accessory offers for Copies per Page.
 pub const COPIES_PER_PAGE_CHOICES: [u32; 6] = [1, 2, 4, 6, 9, 16];
@@ -274,20 +265,6 @@ mod tests {
         assert!(!settings.auto_rotate);
         assert!(!settings.show_notes);
         assert_eq!(settings.page_range, "");
-    }
-
-    #[test]
-    fn sanitize_rejects_non_layout_tile_counts() {
-        let settings = PrintSettings {
-            copies_per_page: 5,
-            ..Default::default()
-        };
-        assert_eq!(settings.sanitized().copies_per_page, 1);
-        let legal = PrintSettings {
-            copies_per_page: 9,
-            ..Default::default()
-        };
-        assert_eq!(legal.sanitized().copies_per_page, 9);
     }
 
     #[test]

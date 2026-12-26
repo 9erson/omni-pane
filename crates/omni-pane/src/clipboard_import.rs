@@ -1,6 +1,6 @@
 //! The macOS pasteboard half of New from Clipboard (#460): read the
 //! general pasteboard's flavor list, pick the one importable flavor with
-//! [`omni_core::clipboard_import::detect`] (images before PDF), fetch its
+//! [`omni_core::clipboard_import::offered`] (images before PDF), fetch its
 //! payload and re-check the bytes before anything opens a tab. All the
 //! decision logic is omni-core's; this module is only the thin AppKit
 //! bridge plus the fixture seam the tests and the applicability gate read

@@ -96,16 +96,6 @@ impl RedactionMark {
         )
     }
 
-    /// Whether a normalized page point falls inside the mark (with a
-    /// tolerance), for selection hit-testing.
-    pub fn hit(&self, point: (f64, f64), tolerance: f64) -> bool {
-        let (x0, y0, x1, y1) = self.bounds();
-        point.0 >= x0 - tolerance
-            && point.0 <= x1 + tolerance
-            && point.1 >= y0 - tolerance
-            && point.1 <= y1 + tolerance
-    }
-
     /// The mark as an unrotated PDF-point rectangle `(l, b, r, t)` inside
     /// the page's visible box, undoing the page's rotation — the frame the
     /// worker scrubs and bakes in.
@@ -887,14 +877,6 @@ mod tests {
         // The clamped rect never leaves the page.
         let (x, y, w, h) = mark.rect;
         assert!(x >= 0. && y >= 0. && x + w <= 1. && y + h <= 1.);
-    }
-
-    #[test]
-    fn mark_hit_tests_with_tolerance() {
-        let mark = RedactionMark::new((0.2, 0.2, 0.3, 0.3)).expect("valid");
-        assert!(mark.hit((0.35, 0.35), 0.01));
-        assert!(mark.hit((0.19, 0.35), 0.02), "tolerance reaches outside");
-        assert!(!mark.hit((0.1, 0.1), 0.01));
     }
 
     #[test]

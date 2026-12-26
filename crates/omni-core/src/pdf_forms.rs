@@ -230,27 +230,11 @@ impl FormFieldOverlay {
         })
     }
 
-    pub fn with_text(mut self, text: String) -> Self {
-        self.text = text;
-        self
-    }
-
     /// Turn with the page, so the box keeps covering the same blank.
     pub fn turn(&mut self, quarter_turns: i32) {
         for _ in 0..quarter_turns.rem_euclid(4) {
             let (x, y, w, h) = self.rect;
             self.rect = ((1.0 - y - h).max(0.0), x, h, w);
-        }
-    }
-
-    /// Move the overlay by a normalized delta, clamped onto the page.
-    pub fn moved(self, dx: f64, dy: f64) -> Self {
-        let (x, y, w, h) = self.rect;
-        let x = (x + dx).clamp(0.0, 1.0 - w);
-        let y = (y + dy).clamp(0.0, 1.0 - h);
-        Self {
-            rect: (x, y, w, h),
-            ..self
         }
     }
 }
@@ -417,44 +401,6 @@ pub fn form_rect_normalized(
     ))
 }
 
-/// Convert a normalized rendered-page rectangle `(x, y, w, h)` — the space
-/// flat-form overlays live in — into unrotated PDF points `(l, b, r, t)`
-/// inside the visible page box, undoing the page's rotation. Clamps into
-/// the box; a degenerate box yields `None`.
-pub fn form_rect_in_points(
-    rect: (f32, f32, f32, f32),
-    visible: (f64, f64, f64, f64),
-    quarters: u8,
-) -> Option<(f64, f64, f64, f64)> {
-    let (l, b, r, t) = visible;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
-        return None;
-    }
-    let (x, y, w, h) = (
-        f64::from(rect.0),
-        f64::from(rect.1),
-        f64::from(rect.2),
-        f64::from(rect.3),
-    );
-    let to_points = |nx: f64, ny: f64| -> (f64, f64) {
-        let (rx, ry) = match quarters % 4 {
-            // Undo the rendered-page mapping back to unrotated normalized
-            // bottom-up space, then scale into the visible box.
-            0 => (nx, 1.0 - ny),
-            1 => (ny, nx),
-            2 => (1.0 - nx, ny),
-            _ => (1.0 - ny, 1.0 - nx),
-        };
-        (
-            l + rx.clamp(0.0, 1.0) * (r - l),
-            b + ry.clamp(0.0, 1.0) * (t - b),
-        )
-    };
-    let (x0, y0) = to_points(x, y);
-    let (x1, y1) = to_points(x + w, y + h);
-    Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,15 +559,6 @@ mod tests {
             "off right edge"
         );
         assert!(FormFieldOverlay::new((0.1, f64::NAN, 0.3, 0.02)).is_none());
-
-        let overlay = FormFieldOverlay::new((0.8, 0.05, 0.1, 0.02))
-            .unwrap()
-            .moved(0.5, 0.0);
-        assert_eq!(overlay.rect.0, 0.9, "the move clamps onto the page");
-        let moved = FormFieldOverlay::new((0.1, 0.9, 0.1, 0.02))
-            .unwrap()
-            .moved(0.0, 0.5);
-        assert_eq!(moved.rect.1, 0.98, "clamped at the bottom edge");
     }
 
     #[test]
@@ -745,30 +682,23 @@ mod tests {
         assert!((ry - ey as f32).abs() < 1e-6);
         assert!((rw - ew as f32).abs() < 1e-6);
         assert!((rh - eh as f32).abs() < 1e-6);
-        // And back again.
-        let back = form_rect_in_points(rect, visible, 0).unwrap();
-        for (got, want) in [back.0, back.1, back.2, back.3]
-            .into_iter()
-            .zip([points.0, points.1, points.2, points.3])
-        {
-            assert!((got - want).abs() < 1e-3, "{got} != {want}");
-        }
-
         // A quarter-turned page remaps the same widget honestly.
-        let rotated = form_rect_normalized(points, visible, 1).unwrap();
-        let back = form_rect_in_points(rotated, visible, 1).unwrap();
-        for (got, want) in [back.0, back.1, back.2, back.3]
-            .into_iter()
-            .zip([points.0, points.1, points.2, points.3])
-        {
-            assert!((got - want).abs() < 1e-3, "{got} != {want}");
+        let (x, y, w, h) = form_rect_normalized(points, visible, 1).unwrap();
+        let (l, b, r, t) = points;
+        let (width, height) = (visible.2 - visible.0, visible.3 - visible.1);
+        for (got, want) in [
+            (x, (b - visible.1) / height),
+            (y, (l - visible.0) / width),
+            (w, (t - b) / height),
+            (h, (r - l) / width),
+        ] {
+            assert!((f64::from(got) - want).abs() < 1e-6, "{got} != {want}");
         }
 
         // Off-page and degenerate inputs clamp or refuse.
         assert!(form_rect_normalized((-50.0, 0.0, 10.0, 20.0), visible, 0).is_some());
         assert!(form_rect_normalized((0.0, 0.0, 0.0, 20.0), visible, 0).is_none());
         assert!(form_rect_normalized(points, (0.0, 0.0, 612.0, 792.0), 4).is_some());
-        assert!(form_rect_in_points((0.0, 0.0, 0.5, 0.5), (0.0, 0.0, 0.0, 0.0), 0).is_none());
     }
 
     #[test]

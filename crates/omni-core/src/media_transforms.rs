@@ -50,10 +50,6 @@ pub enum MediaPreset {
     StripMetadata,
     /// Re-encode lossily at quality 75 (JPEG/WebP sources only).
     Compress,
-    /// Export one PDF page as PNG at 2x page scale.
-    ExportPageAsPng { page: usize },
-    /// Export every PDF page as PNG at 2x page scale, capped at 100 pages.
-    ExportAllPagesAsPng,
 }
 
 impl MediaPreset {
@@ -71,8 +67,6 @@ impl MediaPreset {
             MediaPreset::CropSquare => "Crop Center Square",
             MediaPreset::StripMetadata => "Strip Metadata Copy",
             MediaPreset::Compress => "Compress",
-            MediaPreset::ExportPageAsPng { .. } => "Export Page as PNG",
-            MediaPreset::ExportAllPagesAsPng => "Export All Pages as PNG",
         }
     }
 
@@ -82,25 +76,6 @@ impl MediaPreset {
             MediaPreset::ConvertToPng => Some(ImageFormat::Png),
             MediaPreset::ConvertToJpeg => Some(ImageFormat::Jpeg),
             MediaPreset::ConvertToWebP => Some(ImageFormat::WebP),
-            _ => None,
-        }
-    }
-
-    /// The resize scale, when the preset resizes.
-    pub fn resize_factor(self) -> Option<f64> {
-        match self {
-            MediaPreset::Resize50 => Some(0.5),
-            MediaPreset::Resize25 => Some(0.25),
-            _ => None,
-        }
-    }
-
-    /// The rotation angle, when the preset rotates.
-    pub fn rotate_angle(self) -> Option<RotateAngle> {
-        match self {
-            MediaPreset::Rotate90Cw => Some(RotateAngle::Cw90),
-            MediaPreset::Rotate90Ccw => Some(RotateAngle::Ccw90),
-            MediaPreset::Rotate180 => Some(RotateAngle::Deg180),
             _ => None,
         }
     }
@@ -120,23 +95,8 @@ impl MediaPreset {
             MediaPreset::CropSquare => "crop_square".to_owned(),
             MediaPreset::StripMetadata => "strip_metadata".to_owned(),
             MediaPreset::Compress => "compress".to_owned(),
-            MediaPreset::ExportPageAsPng { .. } => "export_page_png".to_owned(),
-            MediaPreset::ExportAllPagesAsPng => "export_all_pages_png".to_owned(),
         }
     }
-}
-
-/// The media source a preset set is computed for.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MediaSource {
-    /// A static raster image (PNG, JPEG, WebP, BMP, TIFF).
-    StaticRaster { format: SourceImageFormat },
-    /// An animated GIF: never transformable.
-    AnimatedGif,
-    /// An SVG vector image: never transformable.
-    Svg,
-    /// A PDF document with the given page count.
-    Pdf { page_count: usize },
 }
 
 /// Static raster source formats.
@@ -181,52 +141,43 @@ const COMPRESSIBLE: [SourceImageFormat; 3] = [
     SourceImageFormat::Png,
 ];
 
-/// Presets that apply to `source`, in display order. A convert preset is
-/// omitted when the source already has the target format; decode-only formats
-/// (HEIC/HEIF/AVIF) offer cross-format exports only; nothing is offered for
-/// animated GIF, animated WebP, or SVG sources.
-pub fn presets_for(source: &MediaSource) -> Vec<MediaPreset> {
-    match source {
-        MediaSource::StaticRaster { format } => {
-            if format.is_native_decode_only() {
-                return vec![
-                    MediaPreset::ConvertToPng,
-                    MediaPreset::ConvertToJpeg,
-                    MediaPreset::ConvertToWebP,
-                ];
-            }
-            let mut presets = Vec::new();
-            for preset in [
-                MediaPreset::ConvertToPng,
-                MediaPreset::ConvertToJpeg,
-                MediaPreset::ConvertToWebP,
-                MediaPreset::Resize50,
-                MediaPreset::Resize25,
-                MediaPreset::Rotate90Cw,
-                MediaPreset::Rotate90Ccw,
-                MediaPreset::Rotate180,
-                MediaPreset::CropSquare,
-                MediaPreset::StripMetadata,
-            ] {
-                // Skip convert-to-self: the target extension matches the source.
-                if let Some(target) = preset.target_format() {
-                    if target.extension() == format.extension() {
-                        continue;
-                    }
-                }
-                presets.push(preset);
-            }
-            if COMPRESSIBLE.contains(format) {
-                presets.push(MediaPreset::Compress);
-            }
-            presets
-        }
-        MediaSource::Pdf { .. } => vec![
-            MediaPreset::ExportPageAsPng { page: 1 },
-            MediaPreset::ExportAllPagesAsPng,
-        ],
-        MediaSource::AnimatedGif | MediaSource::Svg => Vec::new(),
+/// Presets that apply to a static raster source of `format`, in display
+/// order. A convert preset is omitted when the source already has the target
+/// format; decode-only formats (HEIC/HEIF/AVIF) offer cross-format exports
+/// only.
+pub fn presets_for(format: SourceImageFormat) -> Vec<MediaPreset> {
+    if format.is_native_decode_only() {
+        return vec![
+            MediaPreset::ConvertToPng,
+            MediaPreset::ConvertToJpeg,
+            MediaPreset::ConvertToWebP,
+        ];
     }
+    let mut presets = Vec::new();
+    for preset in [
+        MediaPreset::ConvertToPng,
+        MediaPreset::ConvertToJpeg,
+        MediaPreset::ConvertToWebP,
+        MediaPreset::Resize50,
+        MediaPreset::Resize25,
+        MediaPreset::Rotate90Cw,
+        MediaPreset::Rotate90Ccw,
+        MediaPreset::Rotate180,
+        MediaPreset::CropSquare,
+        MediaPreset::StripMetadata,
+    ] {
+        // Skip convert-to-self: the target extension matches the source.
+        if let Some(target) = preset.target_format() {
+            if target.extension() == format.extension() {
+                continue;
+            }
+        }
+        presets.push(preset);
+    }
+    if COMPRESSIBLE.contains(&format) {
+        presets.push(MediaPreset::Compress);
+    }
+    presets
 }
 
 /// Maximum input size later slices accept: 50 megapixels.
@@ -270,8 +221,6 @@ pub fn output_name(source_path: &Path, preset: MediaPreset) -> Option<String> {
         MediaPreset::Rotate180 => format!("{stem}-rotated-180.{same_ext}"),
         MediaPreset::CropSquare => format!("{stem}-cropped-square.{same_ext}"),
         MediaPreset::StripMetadata => format!("{stem}-clean.{same_ext}"),
-        MediaPreset::ExportPageAsPng { page } => format!("{stem}-page-{page}.png"),
-        MediaPreset::ExportAllPagesAsPng => format!("{stem}-pages.png"),
     })
 }
 
@@ -286,23 +235,6 @@ fn same_format_ext<'a>(source_path: &Path, file_name: &'a str) -> &'a str {
     }
     let ext = existing_ext(file_name);
     if ext.is_empty() { "png" } else { ext }
-}
-
-/// Page-numbered sibling PNG names for a PDF export, one per page, with the
-/// same collision numbering as [`output_path`].
-pub fn pdf_page_export_paths(pdf_path: &Path, page_count: usize) -> Vec<PathBuf> {
-    let file_name = pdf_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
-    let parent = pdf_path.parent().unwrap_or(Path::new(""));
-    (1..=page_count)
-        .map(|page| avoid_collision(parent, format!("{stem}-page-{page}.png"), pdf_path))
-        .collect()
 }
 
 /// Extract one zero-based TIFF page or the whole document, one full-size
@@ -377,20 +309,6 @@ pub fn pdf_export_plan(page_count: usize, selected: Option<u32>) -> PdfExportPla
     }
 }
 
-/// Completion pill text for a finished PDF page export: where the outputs
-/// landed, how many pages were written, and the truncation note when the
-/// document exceeded the cap.
-pub fn pdf_export_summary(out_dir: &Path, written: usize, truncated: bool) -> String {
-    let pages = if written == 1 { "page" } else { "pages" };
-    let mut text = format!("Exported {written} {pages} as PNG to {}", out_dir.display());
-    if truncated {
-        text.push_str(&format!(
-            " (document exceeds {PDF_EXPORT_PAGE_CAP}-page export cap)"
-        ));
-    }
-    text
-}
-
 /// Map a media file's sniffed image-format label to a static raster source
 /// format, or `None` for non-raster or animated media (SVG, GIF, animated
 /// WebP, PDF, unknown).
@@ -436,7 +354,7 @@ pub fn convert_preset_applies(path: &Path, preset: MediaPreset) -> bool {
     let Some(format) = source_format_for(path) else {
         return false;
     };
-    presets_for(&MediaSource::StaticRaster { format }).contains(&preset)
+    presets_for(format).contains(&preset)
 }
 
 /// Native platform image metadata extracted in-process (macOS ImageIO via the
@@ -889,9 +807,6 @@ pub fn apply_preset(
             });
         }
         MediaPreset::Compress => compress_image(source, output)?,
-        MediaPreset::ExportPageAsPng { .. } | MediaPreset::ExportAllPagesAsPng => {
-            return Err("PDF export presets are executed by the PDF viewer".to_owned());
-        }
     }
     Ok("")
 }
@@ -1330,13 +1245,9 @@ pub(crate) fn avoid_collision(parent: &Path, first: String, source: &Path) -> Pa
 mod tests {
     use super::*;
 
-    fn raster(format: SourceImageFormat) -> MediaSource {
-        MediaSource::StaticRaster { format }
-    }
-
     #[test]
     fn png_source_omits_convert_to_png() {
-        let presets = presets_for(&raster(SourceImageFormat::Png));
+        let presets = presets_for(SourceImageFormat::Png);
         assert_eq!(
             presets,
             vec![
@@ -1362,7 +1273,7 @@ mod tests {
             SourceImageFormat::Avif,
         ] {
             assert_eq!(
-                presets_for(&raster(format)),
+                presets_for(format),
                 vec![
                     MediaPreset::ConvertToPng,
                     MediaPreset::ConvertToJpeg,
@@ -1375,7 +1286,7 @@ mod tests {
 
     #[test]
     fn jpeg_source_gets_compress_and_no_convert_to_jpeg() {
-        let presets = presets_for(&raster(SourceImageFormat::Jpeg));
+        let presets = presets_for(SourceImageFormat::Jpeg);
         assert!(presets.contains(&MediaPreset::ConvertToPng));
         assert!(presets.contains(&MediaPreset::Compress));
         assert!(!presets.contains(&MediaPreset::ConvertToJpeg));
@@ -1383,7 +1294,7 @@ mod tests {
 
     #[test]
     fn webp_source_gets_compress_and_no_convert_to_webp() {
-        let presets = presets_for(&raster(SourceImageFormat::WebP));
+        let presets = presets_for(SourceImageFormat::WebP);
         assert!(presets.contains(&MediaPreset::ConvertToPng));
         assert!(presets.contains(&MediaPreset::Compress));
         assert!(!presets.contains(&MediaPreset::ConvertToWebP));
@@ -1392,26 +1303,9 @@ mod tests {
     #[test]
     fn lossless_sources_get_no_compress() {
         for format in [SourceImageFormat::Bmp, SourceImageFormat::Tiff] {
-            let presets = presets_for(&raster(format));
+            let presets = presets_for(format);
             assert!(!presets.contains(&MediaPreset::Compress), "{format:?}");
         }
-    }
-
-    #[test]
-    fn gif_and_svg_sources_get_nothing() {
-        assert!(presets_for(&MediaSource::AnimatedGif).is_empty());
-        assert!(presets_for(&MediaSource::Svg).is_empty());
-    }
-
-    #[test]
-    fn pdf_source_gets_page_exports() {
-        assert_eq!(
-            presets_for(&MediaSource::Pdf { page_count: 3 }),
-            vec![
-                MediaPreset::ExportPageAsPng { page: 1 },
-                MediaPreset::ExportAllPagesAsPng,
-            ]
-        );
     }
 
     #[test]
@@ -1479,23 +1373,11 @@ mod tests {
 
     #[test]
     fn output_path_never_returns_source() {
-        let presets = presets_for(&raster(SourceImageFormat::Jpeg));
+        let presets = presets_for(SourceImageFormat::Jpeg);
         for preset in presets {
             let out = output_path(Path::new("/tmp/cat.jpg"), preset).unwrap();
             assert_ne!(out, Path::new("/tmp/cat.jpg"), "{preset:?}");
         }
-    }
-
-    #[test]
-    fn pdf_pages_get_numbered_sibling_names() {
-        let paths = pdf_page_export_paths(Path::new("/tmp/doc.pdf"), 2);
-        assert_eq!(
-            paths,
-            vec![
-                PathBuf::from("/tmp/doc-page-1.png"),
-                PathBuf::from("/tmp/doc-page-2.png"),
-            ]
-        );
     }
 
     #[test]
@@ -1534,19 +1416,6 @@ mod tests {
         let exact = pdf_export_plan(PDF_EXPORT_PAGE_CAP, None);
         assert_eq!(exact.page_indices.len(), PDF_EXPORT_PAGE_CAP);
         assert!(!exact.truncated);
-    }
-
-    #[test]
-    fn export_summary_reports_destination_count_and_truncation() {
-        let summary = pdf_export_summary(Path::new("/tmp"), 1, false);
-        assert_eq!(summary, "Exported 1 page as PNG to /tmp");
-        let summary = pdf_export_summary(Path::new("/tmp/docs"), 3, false);
-        assert_eq!(summary, "Exported 3 pages as PNG to /tmp/docs");
-        let summary = pdf_export_summary(Path::new("/tmp/docs"), 100, true);
-        assert_eq!(
-            summary,
-            "Exported 100 pages as PNG to /tmp/docs (document exceeds 100-page export cap)"
-        );
     }
 
     use image::GenericImageView;
@@ -2267,38 +2136,6 @@ mod tests {
         assert_eq!(source_format_for(&anim_path), None);
         assert!(!convert_preset_applies(&anim_path, MediaPreset::Resize50));
 
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn preset_execution_parameters_live_on_the_preset() {
-        assert_eq!(MediaPreset::Resize50.resize_factor(), Some(0.5));
-        assert_eq!(MediaPreset::Resize25.resize_factor(), Some(0.25));
-        assert_eq!(MediaPreset::ConvertToPng.resize_factor(), None);
-        assert_eq!(
-            MediaPreset::Rotate90Ccw.rotate_angle(),
-            Some(RotateAngle::Ccw90)
-        );
-        assert_eq!(
-            MediaPreset::Rotate180.rotate_angle(),
-            Some(RotateAngle::Deg180)
-        );
-        assert_eq!(MediaPreset::CropSquare.rotate_angle(), None);
-        assert_eq!(MediaPreset::Compress.slug(), "compress");
-        assert_eq!(MediaPreset::Resize50.slug(), "resize:0.5");
-    }
-
-    #[test]
-    fn apply_preset_refuses_pdf_export_presets() {
-        let dir = std::env::temp_dir().join("omni_apply_preset_pdf_refusal");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("doc.pdf");
-        std::fs::write(&source, b"%PDF-1.4").unwrap();
-        let output = dir.join("doc-page.png");
-        assert!(apply_preset(&source, &output, MediaPreset::ExportAllPagesAsPng).is_err());
-        assert!(apply_preset(&source, &output, MediaPreset::ExportPageAsPng { page: 1 }).is_err());
-        assert!(!output.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

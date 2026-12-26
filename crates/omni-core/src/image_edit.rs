@@ -181,39 +181,6 @@ impl ImageEditOp {
             _ => false,
         }
     }
-
-    /// The profile name this op leaves the image tagged with, when it is a
-    /// profile op: the Assign/Convert target.
-    pub fn carried_profile_name(&self) -> Option<&str> {
-        match self {
-            Self::AssignProfile { name, .. } | Self::ConvertProfile { name, .. } => {
-                Some(name.as_str())
-            }
-            _ => None,
-        }
-    }
-
-    /// Human-readable name for notices and observability.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::RotateCw => "Rotate 90° CW",
-            Self::RotateCcw => "Rotate 90° CCW",
-            Self::Rotate180 => "Rotate 180°",
-            Self::FlipHorizontal => "Flip Horizontal",
-            Self::FlipVertical => "Flip Vertical",
-            Self::Crop { .. } => "Crop",
-            Self::AdjustColor(_) => "Adjust Color",
-            Self::ClearSelection(_) => "Delete Selection",
-            Self::Resize { resample, .. } if *resample => "Adjust Size",
-            Self::Resize { .. } => "Set Resolution",
-            Self::AssignProfile { .. } => "Assign ColorSync Profile",
-            Self::ConvertProfile { .. } => "Convert to Profile",
-            Self::RemoveBackground { .. } => "Remove Background",
-            Self::AddMarkup(_) => "Add Markup",
-            Self::RemoveMarkup(_) => "Delete Markup",
-            Self::ReplaceMarkup { .. } => "Edit Markup",
-        }
-    }
 }
 
 /// The undo/redo history of one image tab's edit session. The `base` is the
@@ -527,13 +494,6 @@ impl ImageEdits {
         items
     }
 
-    /// Whether the session carries placed markup (#454).
-    pub fn has_markup(&self) -> bool {
-        self.done
-            .iter()
-            .any(|op| matches!(op, ImageEditOp::AddMarkup(_)))
-    }
-
     /// The resolution override the session records, if any: the dpi of the
     /// most recent non-resampling size change.
     pub fn dpi_override(&self) -> Option<u32> {
@@ -619,12 +579,6 @@ pub fn save_plan(format_label: &str, animated: bool) -> SavePlan {
     }
 }
 
-/// Whether PNG bytes carry the APNG animation chunk (`acTL`), even one that
-/// declares a single frame: rewriting such a file would drop the chunk.
-pub fn png_is_animated(bytes: &[u8]) -> bool {
-    crate::viewer::apng_control(bytes).is_some()
-}
-
 /// Header-only APNG check on a file: reads the 8-byte PNG signature and
 /// walks chunk headers (seeking past chunk payloads and CRCs) until `acTL`,
 /// `IDAT`, `IEND`, EOF, or a chunk bound. Never loads pixel payloads.
@@ -699,14 +653,6 @@ impl CropAspect {
         match self {
             Self::Free => "Free",
             Self::Ratio(_) => "Original",
-        }
-    }
-
-    /// Cycling the single aspect button: free ↔ original ratio.
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Free => Self::Ratio(1.0),
-            Self::Ratio(_) => Self::Free,
         }
     }
 }
@@ -1196,15 +1142,6 @@ impl AdjustSize {
             })
         }
     }
-
-    /// The current dimensions shown in the sheet's unit — what the fields
-    /// are refilled with when the user reopens or resets.
-    pub fn base_fields(&self) -> (f64, f64) {
-        (
-            pixels_to_unit(self.base.0, self.unit, self.dpi, self.base.0),
-            pixels_to_unit(self.base.1, self.unit, self.dpi, self.base.1),
-        )
-    }
 }
 
 /// Whether a source labeled `format_label` can carry a resolution in its
@@ -1350,7 +1287,6 @@ mod tests {
             assert!(!views.contains(&view), "{op:?} duplicates an earlier view");
             views.push(view);
         }
-        assert!(ops.iter().all(|op| !op.label().is_empty()));
     }
 
     #[test]
@@ -1414,35 +1350,6 @@ mod tests {
                 "{format} must not rewrite in place"
             );
         }
-    }
-
-    #[test]
-    fn apng_chunks_are_detected_and_static_pngs_pass() {
-        let signature: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-        let chunk = |kind: &[u8; 4], data: &[u8]| -> Vec<u8> {
-            let mut bytes = (data.len() as u32).to_be_bytes().to_vec();
-            bytes.extend_from_slice(kind);
-            bytes.extend_from_slice(data);
-            bytes.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
-            bytes
-        };
-        let ihdr = chunk(b"IHDR", &[0; 13]);
-        let actl = chunk(b"acTL", &[0; 8]);
-        let idat = chunk(b"IDAT", &[1, 2, 3]);
-
-        let mut animated = signature.to_vec();
-        animated.extend_from_slice(&ihdr);
-        animated.extend_from_slice(&actl);
-        animated.extend_from_slice(&idat);
-        assert!(png_is_animated(&animated));
-
-        let mut still = signature.to_vec();
-        still.extend_from_slice(&ihdr);
-        still.extend_from_slice(&idat);
-        assert!(!png_is_animated(&still));
-
-        assert!(!png_is_animated(&[]));
-        assert!(!png_is_animated(b"GIF89a whatever"));
     }
 
     #[test]
@@ -1946,9 +1853,8 @@ mod tests {
     }
 
     #[test]
-    fn selection_ops_carry_labels_and_keep_the_view() {
+    fn selection_ops_keep_the_view() {
         let op = ImageEditOp::ClearSelection(ImageSelection::rectangle(rect(0, 0, 1, 1)).unwrap());
-        assert_eq!(op.label(), "Delete Selection");
         assert!(!op.clone().is_noop((4, 4), 72));
         assert_eq!(
             op.clone().apply_to(ViewOrientation::default()),
@@ -2007,7 +1913,6 @@ mod tests {
             name: "Display P3".into(),
             data: vec![1, 2, 3],
         };
-        assert_eq!(op.label(), "Assign ColorSync Profile");
         assert_eq!(
             op.clone().apply_size((10, 8)),
             (10, 8),
@@ -2097,11 +2002,6 @@ mod tests {
         assert!(
             !ImageEditOp::AddMarkup(star_item()).is_noop((100, 100), 72),
             "placing is never a no-op"
-        );
-        assert_eq!(
-            ImageEditOp::AddMarkup(star_item()).label(),
-            "Add Markup",
-            "ops carry observability labels"
         );
 
         // Undo drops the placement; redo restores it.
@@ -2206,7 +2106,6 @@ mod tests {
             edits.markup_items((100, 100)).is_empty(),
             "the written file now carries the pixels"
         );
-        assert!(!edits.has_markup());
     }
 
     #[test]

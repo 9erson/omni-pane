@@ -62,11 +62,6 @@ impl InspectorTargetState {
         self.pinned
     }
 
-    /// Explicitly set pin state (ignored if no override is active).
-    pub fn set_pinned(&mut self, pinned: bool) {
-        self.pinned = pinned && self.current.is_some();
-    }
-
     /// Called when the Explorer selection changes. Clears the override unless
     /// pinned. Returns `true` if the override was cleared.
     pub fn on_explorer_selection_changed(&mut self) -> bool {
@@ -93,12 +88,6 @@ impl InspectorTargetState {
         self.current = None;
         self.pinned = false;
     }
-
-    /// Resolve the effective inspected path: override wins over the active
-    /// tab's path.
-    pub fn resolve<'a>(&'a self, active_tab_path: Option<&'a Path>) -> Option<&'a Path> {
-        self.current.as_deref().or(active_tab_path)
-    }
 }
 
 #[cfg(test)]
@@ -112,10 +101,6 @@ mod tests {
         assert_eq!(state.current(), None);
         assert!(!state.is_pinned());
         assert!(state.history().is_empty());
-        assert_eq!(
-            state.resolve(Some(Path::new("/a.txt"))),
-            Some(Path::new("/a.txt"))
-        );
     }
 
     #[test]
@@ -148,17 +133,13 @@ mod tests {
         let mut state = InspectorTargetState::default();
         let target = PathBuf::from("/tmp/pinned.rs");
         state.bind(target.clone());
-        state.set_pinned(true);
+        state.toggle_pin();
         state.clear();
 
         assert_eq!(state.current(), None);
         assert!(!state.is_pinned());
         assert_eq!(state.history(), &[target]);
         assert!(state.has_chrome(), "history keeps the target strip visible");
-        assert_eq!(
-            state.resolve(Some(Path::new("/tmp/active.rs"))),
-            Some(Path::new("/tmp/active.rs"))
-        );
     }
 
     #[test]

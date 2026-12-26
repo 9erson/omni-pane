@@ -48,11 +48,6 @@ impl TriggerTracker {
         self.last_end = None;
         self.len = 0;
     }
-
-    /// Length in bytes of the identifier typed so far.
-    pub fn len(&self) -> usize {
-        self.len
-    }
 }
 
 /// A Python identifier character: ASCII letters, digits, underscore.
@@ -453,7 +448,7 @@ mod trigger_tests {
         let mut t = TriggerTracker::default();
         assert!(t.record(0, "abc", 3));
         t.reset();
-        assert_eq!(t.len(), 0);
+        assert_eq!(t.len, 0);
         assert!(
             !t.record(9, "d", 10),
             "after a reset one character cannot fire"

@@ -24,9 +24,7 @@ pub use export::{export_job, mxl_package};
 pub use file::{
     MAX_SOURCE_BYTES, ScoreFormat, detect, extract_job, has_source_name, is_source, source_of,
 };
-pub use pages::{
-    EngravedPage, MeasureBox, NoteSpot, PageMap, engraved_page, measure_boxes, tag_measures,
-};
+pub use pages::{EngravedPage, MeasureBox, NoteSpot, PageMap, engraved_page, tag_measures};
 pub use performance::{Instrument, Performance, PlayedMeasure, PlayedNote};
 pub use read::{MAX_DIAGNOSTICS, Reading, read};
 pub use sequencer::{Sequencer, Sound, TEMPO_STEPS};

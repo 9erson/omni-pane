@@ -7,8 +7,7 @@
 //! directory) inside the existing Application Support favorites store.
 //!
 //! The module also carries the sidebar section model shared with the
-//! listing: section-tagged rows make the section headers non-selectable, and [`next_selectable_index`] is the pure
-//! keyboard-navigation helper that skips them.
+//! listing: section-tagged rows make the section headers non-selectable.
 
 use crate::sidebar::SidebarSection;
 use std::path::{Path, PathBuf};
@@ -191,33 +190,6 @@ impl RowSection {
     pub fn is_favorite(self) -> bool {
         matches!(self, Self::Favorite)
     }
-}
-
-/// Keyboard navigation steps over the selectable rows only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavMove {
-    First,
-    Last,
-    Up,
-    Down,
-}
-
-/// The next selectable index for `mv`, skipping non-selectable rows
-/// (section headers). `from` is the current index, if any. Returns `None`
-/// when no row qualifies (e.g. only headers exist, or Up from the top).
-pub fn next_selectable_index(
-    selectable: &dyn Fn(usize) -> bool,
-    len: usize,
-    from: Option<usize>,
-    mv: NavMove,
-) -> Option<usize> {
-    let mut candidates: Box<dyn Iterator<Item = usize>> = match mv {
-        NavMove::First => Box::new(0..len),
-        NavMove::Last => Box::new((0..len).rev()),
-        NavMove::Down => Box::new(from.map_or(0, |i| i + 1)..len),
-        NavMove::Up => Box::new((0..from.unwrap_or(0)).rev()),
-    };
-    candidates.find(|&i| selectable(i))
 }
 
 #[cfg(test)]
@@ -452,55 +424,5 @@ mod tests {
         assert!(!RowSection::Entry.is_favorite());
         assert!(!RowSection::FavoritesHeader.is_favorite());
         assert!(!RowSection::WorkspaceHeader.is_favorite());
-    }
-
-    fn selectable_rows() -> Vec<bool> {
-        // header, entry, entry, divider, entry
-        vec![false, true, true, false, true]
-    }
-
-    #[test]
-    fn keyboard_nav_skips_headers() {
-        let rows = selectable_rows();
-        let selectable = |i: usize| rows[i];
-        assert_eq!(
-            next_selectable_index(&selectable, 5, None, NavMove::First),
-            Some(1)
-        );
-        assert_eq!(
-            next_selectable_index(&selectable, 5, None, NavMove::Last),
-            Some(4)
-        );
-        // Down from the second entry skips the divider.
-        assert_eq!(
-            next_selectable_index(&selectable, 5, Some(2), NavMove::Down),
-            Some(4)
-        );
-        // Up from the last entry skips the divider.
-        assert_eq!(
-            next_selectable_index(&selectable, 5, Some(4), NavMove::Up),
-            Some(2)
-        );
-        // Up from the first entry lands nowhere.
-        assert_eq!(
-            next_selectable_index(&selectable, 5, Some(1), NavMove::Up),
-            None
-        );
-        // Down from the last entry lands nowhere.
-        assert_eq!(
-            next_selectable_index(&selectable, 5, Some(4), NavMove::Down),
-            None
-        );
-        // No current selection: Down starts at the first selectable row.
-        assert_eq!(
-            next_selectable_index(&selectable, 5, None, NavMove::Down),
-            Some(1)
-        );
-        // All-header listing never selects.
-        let only_headers = |_: usize| false;
-        assert_eq!(
-            next_selectable_index(&only_headers, 3, None, NavMove::Down),
-            None
-        );
     }
 }

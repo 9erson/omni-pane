@@ -728,7 +728,7 @@ fn page_svg(measures: &[(usize, u32, u32)]) -> String {
 
 #[test]
 fn boxes_span_the_staves_in_fractions_of_the_page() {
-    let boxes = measure_boxes(&page_svg(&[(4, 50, 100), (5, 250, 100)]));
+    let boxes = engraved_page(&page_svg(&[(4, 50, 100), (5, 250, 100)])).measures;
     let first = MeasureBox {
         measure: 4,
         x: 0.1,
@@ -739,7 +739,7 @@ fn boxes_span_the_staves_in_fractions_of_the_page() {
     assert_eq!(boxes[0], first);
     assert_eq!((boxes[1].measure, boxes[1].x), (5, 0.3));
     assert_eq!(boxes.len(), 2);
-    assert_eq!(measure_boxes("not svg"), []);
+    assert_eq!(engraved_page("not svg").measures, []);
 }
 
 /// An overfull page is a taller canvas, fitted to the paper's height.
@@ -747,7 +747,7 @@ fn boxes_span_the_staves_in_fractions_of_the_page() {
 fn boxes_follow_a_page_that_was_shrunk() {
     let page = page_svg(&[(0, 0, 100), (1, 700, 100)]);
     let page = page.replacen("<svg ", "<svg width=\"500px\" height=\"500px\" ", 1);
-    let boxes = measure_boxes(&page);
+    let boxes = engraved_page(&page).measures;
     // Half as wide as the paper, so a quarter is left on either side.
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
     assert!(near(boxes[0].x, 0.25 + 0.05 / 2.), "{boxes:?}");
@@ -757,7 +757,7 @@ fn boxes_follow_a_page_that_was_shrunk() {
 
 #[test]
 fn a_page_map_finds_measures_as_pages_arrive() {
-    let boxes = |list: &[(usize, u32, u32)]| measure_boxes(&page_svg(list));
+    let boxes = |list: &[(usize, u32, u32)]| engraved_page(&page_svg(list)).measures;
     let mut map = PageMap::new(3);
     assert_eq!(map.locate(0), None);
     // Measures 2 to 4 rest together, engraved as measure 2.

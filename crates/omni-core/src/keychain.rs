@@ -34,7 +34,6 @@ unsafe extern "C" {
 
     fn SecItemAdd(attributes: *const c_void, result: *mut *const c_void) -> i32;
     fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
-    fn SecItemDelete(query: *const c_void) -> i32;
 }
 
 type CFStringRef = *const CFString;
@@ -142,28 +141,4 @@ fn add_key(key: &[u8; KEY_LEN]) -> Result<(), i32> {
     ]);
     let status = unsafe { SecItemAdd(query_ptr(&query), std::ptr::null_mut()) };
     if status == 0 { Ok(()) } else { Err(status) }
-}
-
-/// Remove the master key (the "forget my saved signatures" path). The
-/// encrypted container alone is useless without it. `Ok(false)` when no
-/// key existed.
-pub fn delete_master_key() -> Result<bool, String> {
-    let service = CFString::from_str(SERVICE);
-    let account = CFString::from_str(ACCOUNT);
-    let query = sec_dict(&[
-        (
-            unsafe { kSecClass },
-            cf_ref(unsafe { kSecClassGenericPassword }),
-        ),
-        (unsafe { kSecAttrService }, service.as_ref()),
-        (unsafe { kSecAttrAccount }, account.as_ref()),
-    ]);
-    let status = unsafe { SecItemDelete(query_ptr(&query)) };
-    if status == 0 {
-        Ok(true)
-    } else if status == ERR_ITEM_NOT_FOUND {
-        Ok(false)
-    } else {
-        Err(format!("Keychain delete failed (OS error {status})"))
-    }
 }

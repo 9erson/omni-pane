@@ -10,6 +10,14 @@ fn png(path: &Path) {
         .unwrap();
 }
 
+/// Whether the requested values pass the plan's own schema.
+fn valid(plan: &BatchPlan, request: &BatchRequest) -> bool {
+    let info = SourceInfo::new(FormatId::PlainText);
+    let mut values = plan.schema.defaults(&info);
+    values.extend(request.values.clone());
+    crate::convert::validate_options_for(&plan.schema, &info, &values).is_ok()
+}
+
 fn request(operation: OperationKind, target: Option<FormatId>) -> BatchRequest {
     BatchRequest {
         operation,
@@ -83,14 +91,11 @@ fn optimize_keeps_each_format_and_merges_the_option_fields() {
     assert_eq!(plan.runnable(), 3);
     let keys: Vec<_> = plan.schema.fields.iter().map(|f| f.key).collect();
     assert!(keys.contains(&"resize_percent") && keys.contains(&"line_endings"));
-    assert!(plan.validate().is_ok());
+    assert!(valid(&plan, &request(OperationKind::Optimize, None)));
     let mut bad = request(OperationKind::Optimize, None);
     bad.values.insert("quality".into(), OptionValue::Int(0));
-    assert!(
-        plan_batch(&sources, &bad, &ToolCapabilities::default())
-            .validate()
-            .is_err()
-    );
+    let bad_plan = plan_batch(&sources, &bad, &ToolCapabilities::default());
+    assert!(!valid(&bad_plan, &bad));
 }
 
 #[test]

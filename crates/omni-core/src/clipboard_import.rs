@@ -95,14 +95,6 @@ pub fn offered(flavors: &[&str]) -> Vec<MediaFlavor> {
         .collect()
 }
 
-/// The flavor to import from a pasteboard offering `flavors` — the first
-/// in [`offered`]'s preference order. `None` when the clipboard holds no
-/// compatible media at all — the honest absent/disabled state the command
-/// reports.
-pub fn detect(flavors: &[&str]) -> Option<MediaFlavor> {
-    offered(flavors).into_iter().next()
-}
-
 /// A flavor's data read off the pasteboard, judged importable.
 pub fn importable(flavor: MediaFlavor, bytes: &[u8]) -> bool {
     !bytes.is_empty() && flavor.accepts(bytes)
@@ -267,24 +259,35 @@ mod tests {
         // A copy that offers everything lands on the first listed image
         // flavor (PNG), never the PDF.
         assert_eq!(
-            detect(&["com.adobe.pdf", "public.tiff", "public.png", "public.jpeg"]),
+            offered(&["com.adobe.pdf", "public.tiff", "public.png", "public.jpeg"])
+                .first()
+                .copied(),
             Some(MediaFlavor::Png)
         );
         // Within images the ticket lists PNG, then TIFF, then JPEG.
         assert_eq!(
-            detect(&["public.tiff", "public.jpeg"]),
+            offered(&["public.tiff", "public.jpeg"]).first().copied(),
             Some(MediaFlavor::Tiff)
         );
-        assert_eq!(detect(&["public.jpeg"]), Some(MediaFlavor::Jpeg));
+        assert_eq!(
+            offered(&["public.jpeg"]).first().copied(),
+            Some(MediaFlavor::Jpeg)
+        );
         // PDF only when no image flavor exists.
-        assert_eq!(detect(&["com.adobe.pdf"]), Some(MediaFlavor::Pdf));
+        assert_eq!(
+            offered(&["com.adobe.pdf"]).first().copied(),
+            Some(MediaFlavor::Pdf)
+        );
     }
 
     #[test]
     fn detection_is_honestly_absent_for_incompatible_clipboards() {
-        assert_eq!(detect(&[]), None);
-        assert_eq!(detect(&["public.utf8-plain-text"]), None);
-        assert_eq!(detect(&["public.rtf", "public.html"]), None);
+        assert_eq!(offered(&[]).first().copied(), None);
+        assert_eq!(offered(&["public.utf8-plain-text"]).first().copied(), None);
+        assert_eq!(
+            offered(&["public.rtf", "public.html"]).first().copied(),
+            None
+        );
     }
 
     #[test]
@@ -299,10 +302,6 @@ mod tests {
             ]
         );
         assert_eq!(offered(&["public.utf8-plain-text"]), Vec::new());
-        assert_eq!(
-            detect(&["com.adobe.pdf"]),
-            offered(&["com.adobe.pdf"]).into_iter().next()
-        );
     }
 
     #[test]

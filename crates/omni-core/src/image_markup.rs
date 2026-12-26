@@ -1065,9 +1065,7 @@ mod tests {
             text: Default::default(),
         };
         composite(&mut canvas, &[MarkupItem::Shape(rect)]);
-        let stroke = stroke_width_px(100, 100); // 2.0
-        let _ = stroke;
-        // The centered stroke covers the border line's own pixels and the
+        // The centered 2 px stroke covers the border line's own pixels and the
         // one left of it: x 9 and 10 at mid height, nothing inside.
         assert_eq!(canvas.get_pixel(9, 25).0[..3], [C.r, C.g, C.b]);
         assert_eq!(canvas.get_pixel(10, 25).0[..3], [C.r, C.g, C.b]);

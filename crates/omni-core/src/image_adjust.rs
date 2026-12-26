@@ -866,7 +866,7 @@ mod tests {
 
     #[test]
     fn shadows_lift_dark_regions_more_than_bright_ones() {
-        let mut source = ramp();
+        let source = ramp();
         let lifted = ColorAdjustments::default()
             .with_shadows(0.8)
             .apply(source.clone());
@@ -878,7 +878,6 @@ mod tests {
             moved(&lifted, 20) > moved(&lifted, 220),
             "shadows act on the dark end"
         );
-        let _ = &mut source;
     }
 
     #[test]
@@ -1070,7 +1069,6 @@ mod tests {
     fn the_adjust_op_is_recognized_by_the_session_model() {
         let adjustments = ColorAdjustments::default().with_exposure(0.5);
         let op = crate::image_edit::ImageEditOp::AdjustColor(adjustments);
-        assert_eq!(op.label(), "Adjust Color");
         assert!(!op.clone().is_noop((10, 10), 72));
         assert!(
             crate::image_edit::ImageEditOp::AdjustColor(ColorAdjustments::default())
