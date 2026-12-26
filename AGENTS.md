@@ -1,5 +1,7 @@
 # Working on Omni Pane
 
+In a new worktree, run `scripts/seed-target.sh` before the first cargo command. It clones the main checkout's build cache, so dependencies need not compile again; it reuses the most when the main checkout has built the same tests.
+
 Read [product](docs/product.md) and [architecture](docs/architecture.md) before changing behavior. Keep the two-crate workspace small. Add abstractions when a concrete feature needs them.
 
 Keep model logic testable without GPUI. Route shortcuts, palette actions and context menus through the same commands. Protect unsaved content across close, conflict and recovery paths. Keep user data local and omit telemetry.
