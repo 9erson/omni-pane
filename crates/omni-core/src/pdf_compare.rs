@@ -468,6 +468,130 @@ fn overlay_pixel(
     ([r, gb, gb, 255], true)
 }
 
+struct OverlayParams<'a> {
+    a_raw: &'a [u8],
+    aw: usize,
+    ah: usize,
+    b_raw: &'a [u8],
+    bw: usize,
+    bh: usize,
+    width: usize,
+    weight_a_q8: u32,
+    weight_b_q8: u32,
+    kept_q8: u32,
+    tol: u8,
+}
+
+fn overlay_rows(out: &mut [u8], y_start: usize, p: &OverlayParams<'_>) -> u64 {
+    if p.width == 0 || out.is_empty() {
+        return 0;
+    }
+    let row_bytes = p.width * 4;
+    let rows = out.len() / row_bytes;
+    let white = [255u8; 3];
+    let mut changed = 0u64;
+
+    for dy in 0..rows {
+        let y = y_start + dy;
+        let out_row = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
+        let a_row = (y < p.ah).then(|| &p.a_raw[y * p.aw * 4..(y + 1) * p.aw * 4]);
+        let b_row = (y < p.bh).then(|| &p.b_raw[y * p.bw * 4..(y + 1) * p.bw * 4]);
+        match (a_row, b_row) {
+            (Some(ar), Some(br)) => {
+                let both = p.aw.min(p.bw);
+                let mut x = 0;
+                while x < both {
+                    let o = x * 4;
+                    let (px, diff) = overlay_pixel(
+                        on_white_px(&ar[o..o + 4]),
+                        on_white_px(&br[o..o + 4]),
+                        p.weight_a_q8,
+                        p.weight_b_q8,
+                        p.kept_q8,
+                        p.tol,
+                    );
+                    out_row[o..o + 4].copy_from_slice(&px);
+                    changed += u64::from(diff);
+                    x += 1;
+                }
+                if p.aw > both {
+                    let mut x = both;
+                    while x < p.aw {
+                        let o = x * 4;
+                        let (px, diff) = overlay_pixel(
+                            on_white_px(&ar[o..o + 4]),
+                            white,
+                            p.weight_a_q8,
+                            p.weight_b_q8,
+                            p.kept_q8,
+                            p.tol,
+                        );
+                        out_row[o..o + 4].copy_from_slice(&px);
+                        changed += u64::from(diff);
+                        x += 1;
+                    }
+                } else if p.bw > both {
+                    let mut x = both;
+                    while x < p.bw {
+                        let o = x * 4;
+                        let (px, diff) = overlay_pixel(
+                            white,
+                            on_white_px(&br[o..o + 4]),
+                            p.weight_a_q8,
+                            p.weight_b_q8,
+                            p.kept_q8,
+                            p.tol,
+                        );
+                        out_row[o..o + 4].copy_from_slice(&px);
+                        changed += u64::from(diff);
+                        x += 1;
+                    }
+                }
+            }
+            (Some(ar), None) => {
+                let mut x = 0;
+                while x < p.aw {
+                    let o = x * 4;
+                    let (px, diff) = overlay_pixel(
+                        on_white_px(&ar[o..o + 4]),
+                        white,
+                        p.weight_a_q8,
+                        p.weight_b_q8,
+                        p.kept_q8,
+                        p.tol,
+                    );
+                    out_row[o..o + 4].copy_from_slice(&px);
+                    changed += u64::from(diff);
+                    x += 1;
+                }
+                out_row[p.aw * 4..].fill(255);
+            }
+            (None, Some(br)) => {
+                let mut x = 0;
+                while x < p.bw {
+                    let o = x * 4;
+                    let (px, diff) = overlay_pixel(
+                        white,
+                        on_white_px(&br[o..o + 4]),
+                        p.weight_a_q8,
+                        p.weight_b_q8,
+                        p.kept_q8,
+                        p.tol,
+                    );
+                    out_row[o..o + 4].copy_from_slice(&px);
+                    changed += u64::from(diff);
+                    x += 1;
+                }
+                out_row[p.bw * 4..].fill(255);
+            }
+            (None, None) => {
+                out_row.fill(255);
+            }
+        }
+    }
+    changed
+}
+
 /// Composite two rasters of one page rendered at the same scale, anchored top
 /// left; where one is smaller it counts as blank paper. Ink only in A turns
 /// cyan, ink only in B red, unchanged ink a faded grey.
@@ -479,122 +603,59 @@ pub fn overlay(a: &RgbaImage, b: &RgbaImage, style: OverlayStyle) -> Overlay {
     let weight_b_q8 = ((2. * style.blend).clamp(0., 1.) * 256.).round() as u32;
     let kept_q8 = if style.diffs_only { 20u32 } else { 102u32 };
     let tol = style.tolerance;
-    let a_raw = a.as_raw();
-    let b_raw = b.as_raw();
+    let params = OverlayParams {
+        a_raw: a.as_raw(),
+        aw,
+        ah,
+        b_raw: b.as_raw(),
+        bw,
+        bh,
+        width,
+        weight_a_q8,
+        weight_b_q8,
+        kept_q8,
+        tol,
+    };
     let mut raw = vec![0u8; width * height * 4];
-    let mut changed = 0u64;
-    let white = [255u8; 3];
-
-    for y in 0..height {
-        let out_row = &mut raw[y * width * 4..(y + 1) * width * 4];
-        let a_row = if y < ah {
-            Some(&a_raw[y * aw * 4..(y + 1) * aw * 4])
-        } else {
-            None
-        };
-        let b_row = if y < bh {
-            Some(&b_raw[y * bw * 4..(y + 1) * bw * 4])
-        } else {
-            None
-        };
-        match (a_row, b_row) {
-            (Some(ar), Some(br)) => {
-                let both = aw.min(bw);
-                for ((out_px, ap), bp) in out_row[..both * 4]
-                    .chunks_exact_mut(4)
-                    .zip(ar[..both * 4].chunks_exact(4))
-                    .zip(br[..both * 4].chunks_exact(4))
-                {
-                    let (px, diff) = overlay_pixel(
-                        on_white_px(ap),
-                        on_white_px(bp),
-                        weight_a_q8,
-                        weight_b_q8,
-                        kept_q8,
-                        tol,
-                    );
-                    out_px.copy_from_slice(&px);
-                    changed += u64::from(diff);
+    let threads = if width.saturating_mul(height) >= 262_144 && height >= 2 {
+        std::thread::available_parallelism().map_or(1, |p| p.get().min(16).min(height))
+    } else {
+        1
+    };
+    let changed = if threads <= 1 {
+        overlay_rows(&mut raw, 0, &params)
+    } else {
+        let band_rows = height.div_ceil(threads);
+        let row_bytes = width * 4;
+        let params = &params;
+        std::thread::scope(|scope| {
+            let mut slice = &mut raw[..];
+            let mut y = 0;
+            let mut first = None;
+            let mut handles = Vec::with_capacity(threads);
+            while y < height {
+                let y_end = (y + band_rows).min(height);
+                let (head, tail) = slice.split_at_mut((y_end - y) * row_bytes);
+                slice = tail;
+                if first.is_none() {
+                    first = Some((head, y));
+                } else {
+                    handles.push(scope.spawn(move || overlay_rows(head, y, params)));
                 }
-                if aw > both {
-                    for (out_px, ap) in out_row[both * 4..aw * 4]
-                        .chunks_exact_mut(4)
-                        .zip(ar[both * 4..].chunks_exact(4))
-                    {
-                        let (px, diff) = overlay_pixel(
-                            on_white_px(ap),
-                            white,
-                            weight_a_q8,
-                            weight_b_q8,
-                            kept_q8,
-                            tol,
-                        );
-                        out_px.copy_from_slice(&px);
-                        changed += u64::from(diff);
-                    }
-                } else if bw > both {
-                    for (out_px, bp) in out_row[both * 4..bw * 4]
-                        .chunks_exact_mut(4)
-                        .zip(br[both * 4..].chunks_exact(4))
-                    {
-                        let (px, diff) = overlay_pixel(
-                            white,
-                            on_white_px(bp),
-                            weight_a_q8,
-                            weight_b_q8,
-                            kept_q8,
-                            tol,
-                        );
-                        out_px.copy_from_slice(&px);
-                        changed += u64::from(diff);
-                    }
+                y = y_end;
+            }
+            let mut total = match first {
+                Some((head, y0)) => overlay_rows(head, y0, params),
+                None => 0,
+            };
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    total += part;
                 }
             }
-            (Some(ar), None) => {
-                for (out_px, ap) in out_row[..aw * 4]
-                    .chunks_exact_mut(4)
-                    .zip(ar.chunks_exact(4))
-                {
-                    let (px, diff) = overlay_pixel(
-                        on_white_px(ap),
-                        white,
-                        weight_a_q8,
-                        weight_b_q8,
-                        kept_q8,
-                        tol,
-                    );
-                    out_px.copy_from_slice(&px);
-                    changed += u64::from(diff);
-                }
-                for out_px in out_row[aw * 4..].chunks_exact_mut(4) {
-                    out_px.copy_from_slice(&[255, 255, 255, 255]);
-                }
-            }
-            (None, Some(br)) => {
-                for (out_px, bp) in out_row[..bw * 4]
-                    .chunks_exact_mut(4)
-                    .zip(br.chunks_exact(4))
-                {
-                    let (px, diff) = overlay_pixel(
-                        white,
-                        on_white_px(bp),
-                        weight_a_q8,
-                        weight_b_q8,
-                        kept_q8,
-                        tol,
-                    );
-                    out_px.copy_from_slice(&px);
-                    changed += u64::from(diff);
-                }
-                for out_px in out_row[bw * 4..].chunks_exact_mut(4) {
-                    out_px.copy_from_slice(&[255, 255, 255, 255]);
-                }
-            }
-            (None, None) => {
-                out_row.fill(255);
-            }
-        }
-    }
+            total
+        })
+    };
     let image =
         RgbaImage::from_raw(width as u32, height as u32, raw).expect("overlay buffer matches size");
     let total = (width as u64) * (height as u64);

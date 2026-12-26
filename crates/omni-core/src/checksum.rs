@@ -1,9 +1,9 @@
 //! Lazy, stamp-keyed, bounded SHA-256 checksum engine for the Inspector (#516).
 //!
 //! Pure decision logic and stamp comparison are unit-testable without hashing
-//! large files. Hashing is backed by `sha2::Sha256`.
+//! large files. Hashing is backed by `ring::digest::SHA256` (hardware-
+//! accelerated on ARMv8/Apple Silicon when available).
 
-use sha2::Digest as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -78,12 +78,12 @@ impl ChecksumCache {
     }
 }
 
-/// Stream `path` in 256 KiB chunks and return its lowercase hex SHA-256 digest,
+/// Stream `path` in 1 MiB chunks and return its lowercase hex SHA-256 digest,
 /// returning `None` if the file cannot be read or exceeds `max_bytes`.
 pub fn sha256_file(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf).ok()?;
@@ -101,9 +101,9 @@ pub fn sha256_file(path: &Path, max_bytes: u64) -> Option<String> {
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Streaming SHA-256 hasher backed by `sha2::Sha256`.
+/// Streaming SHA-256 hasher backed by `ring::digest::SHA256`.
 pub struct Sha256 {
-    inner: sha2::Sha256,
+    inner: ring::digest::Context,
 }
 
 impl Default for Sha256 {
@@ -115,7 +115,7 @@ impl Default for Sha256 {
 impl Sha256 {
     pub fn new() -> Self {
         Self {
-            inner: sha2::Sha256::new(),
+            inner: ring::digest::Context::new(&ring::digest::SHA256),
         }
     }
 
@@ -124,9 +124,9 @@ impl Sha256 {
     }
 
     pub fn finalize_hex(self) -> String {
-        let digest = self.inner.finalize();
+        let digest = self.inner.finish();
         let mut out = String::with_capacity(64);
-        for byte in digest {
+        for &byte in digest.as_ref() {
             out.push(HEX_LOWER[(byte >> 4) as usize] as char);
             out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
         }

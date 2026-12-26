@@ -687,19 +687,57 @@ fn compare_keys(a: &SortKey, b: &SortKey) -> std::cmp::Ordering {
     }
 }
 
-/// Zero-allocation ASCII case-insensitive substring check where `needle_lower`
-/// is already lowercased ASCII bytes.
-fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+/// Byte-level ASCII case-insensitive substring check for a short haystack
+/// (`haystack.len() < 32`) where `needle_lower` is already lowercased ASCII
+/// bytes and `1 <= needle_lower.len() <= haystack.len()`.
+#[inline]
+fn contains_ignore_ascii_case_short(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    first_lower: u8,
+    same_case: bool,
+) -> bool {
     let n = needle_lower.len();
-    if n == 0 {
-        return true;
+    let limit = haystack.len() - n;
+    if same_case {
+        for i in 0..=limit {
+            if haystack[i] == first_lower
+                && (n == 1
+                    || haystack[i + 1..i + n]
+                        .iter()
+                        .zip(&needle_lower[1..])
+                        .all(|(&h, &nl)| h.to_ascii_lowercase() == nl))
+            {
+                return true;
+            }
+        }
+    } else {
+        for i in 0..=limit {
+            if (haystack[i] | 0x20) == first_lower
+                && (n == 1
+                    || haystack[i + 1..i + n]
+                        .iter()
+                        .zip(&needle_lower[1..])
+                        .all(|(&h, &nl)| h.to_ascii_lowercase() == nl))
+            {
+                return true;
+            }
+        }
     }
-    if haystack.len() < n {
-        return false;
-    }
-    let first_lower = needle_lower[0];
-    let first_upper = first_lower.to_ascii_uppercase();
-    let same_case = first_lower == first_upper;
+    false
+}
+
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower`
+/// is already lowercased ASCII bytes, using `memchr` for longer haystacks.
+#[inline]
+fn contains_ignore_ascii_case_long(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    first_lower: u8,
+    first_upper: u8,
+    same_case: bool,
+) -> bool {
+    let n = needle_lower.len();
     if n == 1 {
         return if same_case {
             memchr::memchr(first_lower, haystack).is_some()
@@ -720,12 +758,36 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
             return false;
         };
         let at = pos + rel;
-        if haystack[at + 1..at + n].eq_ignore_ascii_case(&needle_lower[1..]) {
+        if haystack[at + 1..at + n]
+            .iter()
+            .zip(&needle_lower[1..])
+            .all(|(&h, &nl)| h.to_ascii_lowercase() == nl)
+        {
             return true;
         }
         pos = at + 1;
     }
     false
+}
+
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower`
+/// is already lowercased ASCII bytes.
+fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let same_case = first_lower == first_upper;
+    if haystack.len() < 32 {
+        contains_ignore_ascii_case_short(haystack, needle_lower, first_lower, same_case)
+    } else {
+        contains_ignore_ascii_case_long(haystack, needle_lower, first_lower, first_upper, same_case)
+    }
 }
 
 /// Parse a finite `f64`, rejecting strings that cannot start one before
@@ -1166,16 +1228,45 @@ pub fn find_matches<'a>(
     let needle_bytes = needle.as_bytes();
     let needle_is_ascii = needle.is_ascii();
     let mut out = Vec::new();
-    for (visual, &row) in order.iter().enumerate() {
-        for col in 0..cols {
-            let cell = value(row, col);
-            let matched = if needle_is_ascii && cell.is_ascii() {
-                contains_ignore_ascii_case(cell.as_bytes(), needle_bytes)
-            } else {
-                cell.to_lowercase().contains(&needle)
-            };
-            if matched {
-                out.push(visual * cols + col);
+    if needle_is_ascii {
+        let n = needle_bytes.len();
+        let first_lower = needle_bytes[0];
+        let first_upper = first_lower.to_ascii_uppercase();
+        let same_case = first_lower == first_upper;
+        // Only U+0130 ('İ') and U+212A ('K') lowercase to ASCII bytes ('i', 'k').
+        let needs_ascii_check = memchr::memchr2(b'i', b'k', needle_bytes).is_some();
+        for (visual, &row) in order.iter().enumerate() {
+            let row_base = visual * cols;
+            for col in 0..cols {
+                let cell = value(row, col);
+                let bytes = cell.as_bytes();
+                let matched = if needs_ascii_check && !bytes.is_ascii() {
+                    cell.to_lowercase().contains(&needle)
+                } else if bytes.len() < n {
+                    false
+                } else if bytes.len() < 32 {
+                    contains_ignore_ascii_case_short(bytes, needle_bytes, first_lower, same_case)
+                } else {
+                    contains_ignore_ascii_case_long(
+                        bytes,
+                        needle_bytes,
+                        first_lower,
+                        first_upper,
+                        same_case,
+                    )
+                };
+                if matched {
+                    out.push(row_base + col);
+                }
+            }
+        }
+    } else {
+        for (visual, &row) in order.iter().enumerate() {
+            let row_base = visual * cols;
+            for col in 0..cols {
+                if value(row, col).to_lowercase().contains(&needle) {
+                    out.push(row_base + col);
+                }
             }
         }
     }

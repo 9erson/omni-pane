@@ -51,6 +51,14 @@ impl Default for ColorAdjustments {
 }
 
 const MILLI: i32 = 1000;
+const PARALLEL_PIXELS: usize = 262_144;
+
+fn parallel_threads(work_items: usize) -> usize {
+    if work_items < 2 {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(1, |p| p.get().min(16).min(work_items))
+}
 
 impl ColorAdjustments {
     pub fn exposure(&self) -> f32 {
@@ -205,6 +213,12 @@ impl ColorAdjustments {
             let wt_g = 1.0 - 0.2 * tint;
             let wt_b = 1.0 - 0.2 * temperature;
             let raw = out.as_mut();
+            let pixels = raw.len() / 4;
+            let threads = if pixels >= PARALLEL_PIXELS {
+                parallel_threads(pixels / 65_536)
+            } else {
+                1
+            };
             if !tone && !saturation && !sepia {
                 // Fully separable: bake white balance into byte LUTs as well.
                 let mut lut_r = [0u8; 256];
@@ -221,47 +235,61 @@ impl ColorAdjustments {
                     lut_g[i] = to_u8(g);
                     lut_b[i] = to_u8(b);
                 }
-                for pixel in raw.chunks_exact_mut(4) {
-                    pixel[0] = lut_r[usize::from(pixel[0])];
-                    pixel[1] = lut_g[usize::from(pixel[1])];
-                    pixel[2] = lut_b[usize::from(pixel[2])];
+                if threads <= 1 {
+                    apply_byte_luts(raw, &lut_r, &lut_g, &lut_b);
+                } else {
+                    let chunk_bytes = pixels.div_ceil(threads) * 4;
+                    let (lut_r, lut_g, lut_b) = (&lut_r, &lut_g, &lut_b);
+                    std::thread::scope(|scope| {
+                        let mut chunks = raw.chunks_mut(chunk_bytes);
+                        let first = chunks.next();
+                        let handles: Vec<_> = chunks
+                            .map(|chunk| {
+                                scope.spawn(move || apply_byte_luts(chunk, lut_r, lut_g, lut_b))
+                            })
+                            .collect();
+                        if let Some(chunk) = first {
+                            apply_byte_luts(chunk, lut_r, lut_g, lut_b);
+                        }
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                    });
                 }
             } else {
-                let one_minus_sepia = 1.0 - sepia_amount;
-                for pixel in raw.chunks_exact_mut(4) {
-                    let mut r = lut[usize::from(pixel[0])];
-                    let mut g = lut[usize::from(pixel[1])];
-                    let mut b = lut[usize::from(pixel[2])];
-                    if tone {
-                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        let inv = 1.0 - lum;
-                        let gain = 1.0 + highlights * lum * lum + shadows * inv * inv;
-                        r *= gain;
-                        g *= gain;
-                        b *= gain;
-                    }
-                    if white_balance {
-                        r *= wt_r;
-                        g *= wt_g;
-                        b *= wt_b;
-                    }
-                    if saturation {
-                        let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        r = gray + (r - gray) * saturation_gain;
-                        g = gray + (g - gray) * saturation_gain;
-                        b = gray + (b - gray) * saturation_gain;
-                    }
-                    if sepia {
-                        let mr = 0.393 * r + 0.769 * g + 0.189 * b;
-                        let mg = 0.349 * r + 0.686 * g + 0.168 * b;
-                        let mb = 0.272 * r + 0.534 * g + 0.131 * b;
-                        r = r * one_minus_sepia + mr * sepia_amount;
-                        g = g * one_minus_sepia + mg * sepia_amount;
-                        b = b * one_minus_sepia + mb * sepia_amount;
-                    }
-                    pixel[0] = to_u8(r);
-                    pixel[1] = to_u8(g);
-                    pixel[2] = to_u8(b);
+                let params = ColorPipeParams {
+                    lut: &lut,
+                    tone,
+                    highlights,
+                    shadows,
+                    white_balance,
+                    wt_r,
+                    wt_g,
+                    wt_b,
+                    saturation,
+                    saturation_gain,
+                    sepia,
+                    sepia_amount,
+                    one_minus_sepia: 1.0 - sepia_amount,
+                };
+                if threads <= 1 {
+                    apply_color_pipeline(raw, &params);
+                } else {
+                    let chunk_bytes = pixels.div_ceil(threads) * 4;
+                    let params = &params;
+                    std::thread::scope(|scope| {
+                        let mut chunks = raw.chunks_mut(chunk_bytes);
+                        let first = chunks.next();
+                        let handles: Vec<_> = chunks
+                            .map(|chunk| scope.spawn(move || apply_color_pipeline(chunk, params)))
+                            .collect();
+                        if let Some(chunk) = first {
+                            apply_color_pipeline(chunk, params);
+                        }
+                        for handle in handles {
+                            let _ = handle.join();
+                        }
+                    });
                 }
             }
         }
@@ -314,6 +342,131 @@ fn horizontal_box_sum(row: &[u8], width: usize, dst: &mut [u16]) {
     dst[d + 2] = u16::from(row[p - 2]) + u16::from(row[p + 2]) * 2;
 }
 
+struct ColorPipeParams<'a> {
+    lut: &'a [f32; 256],
+    tone: bool,
+    highlights: f32,
+    shadows: f32,
+    white_balance: bool,
+    wt_r: f32,
+    wt_g: f32,
+    wt_b: f32,
+    saturation: bool,
+    saturation_gain: f32,
+    sepia: bool,
+    sepia_amount: f32,
+    one_minus_sepia: f32,
+}
+
+fn apply_byte_luts(raw: &mut [u8], lut_r: &[u8; 256], lut_g: &[u8; 256], lut_b: &[u8; 256]) {
+    let mut i = 0;
+    while i + 4 <= raw.len() {
+        raw[i] = lut_r[raw[i] as usize];
+        raw[i + 1] = lut_g[raw[i + 1] as usize];
+        raw[i + 2] = lut_b[raw[i + 2] as usize];
+        i += 4;
+    }
+}
+
+fn apply_color_pipeline(raw: &mut [u8], p: &ColorPipeParams<'_>) {
+    let mut i = 0;
+    while i + 4 <= raw.len() {
+        let mut r = p.lut[raw[i] as usize];
+        let mut g = p.lut[raw[i + 1] as usize];
+        let mut b = p.lut[raw[i + 2] as usize];
+        if p.tone {
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let inv = 1.0 - lum;
+            let gain = 1.0 + p.highlights * lum * lum + p.shadows * inv * inv;
+            r *= gain;
+            g *= gain;
+            b *= gain;
+        }
+        if p.white_balance {
+            r *= p.wt_r;
+            g *= p.wt_g;
+            b *= p.wt_b;
+        }
+        if p.saturation {
+            let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = gray + (r - gray) * p.saturation_gain;
+            g = gray + (g - gray) * p.saturation_gain;
+            b = gray + (b - gray) * p.saturation_gain;
+        }
+        if p.sepia {
+            let mr = 0.393 * r + 0.769 * g + 0.189 * b;
+            let mg = 0.349 * r + 0.686 * g + 0.168 * b;
+            let mb = 0.272 * r + 0.534 * g + 0.131 * b;
+            r = r * p.one_minus_sepia + mr * p.sepia_amount;
+            g = g * p.one_minus_sepia + mg * p.sepia_amount;
+            b = b * p.one_minus_sepia + mb * p.sepia_amount;
+        }
+        raw[i] = to_u8(r);
+        raw[i + 1] = to_u8(g);
+        raw[i + 2] = to_u8(b);
+        i += 4;
+    }
+}
+
+fn unsharp_mask_band(
+    band: &mut [u8],
+    width: usize,
+    k: i32,
+    top_halo: Option<&[u8]>,
+    bot_halo: Option<&[u8]>,
+) {
+    let row_bytes = width * 4;
+    let bh = band.len() / row_bytes;
+    if bh == 0 {
+        return;
+    }
+    let sum_len = width * 3;
+    let mut row_prev = vec![0u16; sum_len];
+    let mut row_curr = vec![0u16; sum_len];
+    let mut row_next = vec![0u16; sum_len];
+
+    horizontal_box_sum(&band[..row_bytes], width, &mut row_curr);
+    match top_halo {
+        Some(top) => horizontal_box_sum(top, width, &mut row_prev),
+        None => row_prev.copy_from_slice(&row_curr),
+    }
+
+    for ly in 0..bh {
+        if ly + 1 < bh {
+            let next_start = (ly + 1) * row_bytes;
+            horizontal_box_sum(
+                &band[next_start..next_start + row_bytes],
+                width,
+                &mut row_next,
+            );
+        } else if let Some(bot) = bot_halo {
+            horizontal_box_sum(bot, width, &mut row_next);
+        } else {
+            row_next.copy_from_slice(&row_curr);
+        }
+
+        let cur_start = ly * row_bytes;
+        let out_row = &mut band[cur_start..cur_start + row_bytes];
+        let mut x = 0;
+        while x < width {
+            let p = x * 4;
+            let d = x * 3;
+            for c in 0..3 {
+                let v = i32::from(out_row[p + c]);
+                let sum9 = i32::from(row_prev[d + c])
+                    + i32::from(row_curr[d + c])
+                    + i32::from(row_next[d + c]);
+                let diff = v * 9 - sum9;
+                let sharpened = v + ((diff * k + 32768) >> 16);
+                out_row[p + c] = sharpened.clamp(0, 255) as u8;
+            }
+            x += 1;
+        }
+        std::mem::swap(&mut row_prev, &mut row_curr);
+        std::mem::swap(&mut row_curr, &mut row_next);
+    }
+}
+
 /// One in-place unsharp-mask pass using a separable rolling 3-row integer box
 /// blur: `v + amount * (v - sum9 / 9)`. Edges clamp to the border.
 fn unsharp_mask_in_place(image: &mut image::RgbaImage, amount: f32) {
@@ -323,42 +476,55 @@ fn unsharp_mask_in_place(image: &mut image::RgbaImage, amount: f32) {
         return;
     }
     let row_bytes = width * 4;
-    let sum_len = width * 3;
     let k = (f64::from(amount) / 9.0 * 65536.0).round() as i32;
-    let mut row_prev = vec![0u16; sum_len];
-    let mut row_curr = vec![0u16; sum_len];
-    let mut row_next = vec![0u16; sum_len];
     let raw = image.as_mut();
+    let threads = if width * height >= PARALLEL_PIXELS {
+        parallel_threads(height)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        unsharp_mask_band(raw, width, k, None, None);
+        return;
+    }
 
-    horizontal_box_sum(&raw[..row_bytes], width, &mut row_curr);
-    row_prev.copy_from_slice(&row_curr);
+    let band_rows = height.div_ceil(threads);
+    let mut halos = Vec::with_capacity(threads);
+    let mut y = 0;
+    while y < height {
+        let y_end = (y + band_rows).min(height);
+        let top = (y > 0).then(|| raw[(y - 1) * row_bytes..y * row_bytes].to_vec());
+        let bot =
+            (y_end < height).then(|| raw[y_end * row_bytes..(y_end + 1) * row_bytes].to_vec());
+        halos.push((top, bot));
+        y = y_end;
+    }
 
-    for y in 0..height {
-        let next_y = (y + 1).min(height - 1);
-        let next_start = next_y * row_bytes;
-        horizontal_box_sum(
-            &raw[next_start..next_start + row_bytes],
-            width,
-            &mut row_next,
-        );
-
-        let cur_start = y * row_bytes;
-        let out_row = &mut raw[cur_start..cur_start + row_bytes];
-        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
-            let d = x * 3;
-            for c in 0..3 {
-                let v = i32::from(px[c]);
-                let sum9 = i32::from(row_prev[d + c])
-                    + i32::from(row_curr[d + c])
-                    + i32::from(row_next[d + c]);
-                let diff = v * 9 - sum9;
-                let sharpened = v + ((diff * k + 32768) >> 16);
-                px[c] = sharpened.clamp(0, 255) as u8;
+    std::thread::scope(|scope| {
+        let mut slice = raw;
+        let mut handles = Vec::with_capacity(halos.len());
+        let mut first = None;
+        for (top, bot) in &halos {
+            let take = slice.len().min(band_rows * row_bytes);
+            let (head, tail) = slice.split_at_mut(take);
+            slice = tail;
+            if first.is_none() {
+                first = Some((head, top.as_deref(), bot.as_deref()));
+            } else {
+                let top = top.as_deref();
+                let bot = bot.as_deref();
+                handles.push(scope.spawn(move || {
+                    unsharp_mask_band(head, width, k, top, bot);
+                }));
             }
         }
-        std::mem::swap(&mut row_prev, &mut row_curr);
-        std::mem::swap(&mut row_curr, &mut row_next);
-    }
+        if let Some((head, top, bot)) = first {
+            unsharp_mask_band(head, width, k, top, bot);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
 }
 
 /// The tonal distribution of one raster: 256 bins per channel plus
@@ -385,11 +551,43 @@ impl Default for Histogram {
 impl Histogram {
     /// Bin every pixel of `image` (including fully transparent ones).
     pub fn compute(image: &image::RgbaImage) -> Self {
-        let mut histogram = Self::default();
-        for pixel in image.as_raw().chunks_exact(4) {
-            histogram.record(pixel[0], pixel[1], pixel[2]);
+        let raw = image.as_raw();
+        let pixels = raw.len() / 4;
+        let threads = if pixels >= PARALLEL_PIXELS {
+            parallel_threads(pixels / 65_536)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            return compute_histogram_slice(raw);
         }
-        histogram
+        let chunk_bytes = pixels.div_ceil(threads) * 4;
+        std::thread::scope(|scope| {
+            let mut chunks = raw.chunks(chunk_bytes);
+            let first = chunks.next();
+            let handles: Vec<_> = chunks
+                .map(|chunk| scope.spawn(move || compute_histogram_slice(chunk)))
+                .collect();
+            let mut total = match first {
+                Some(chunk) => compute_histogram_slice(chunk),
+                None => Self::default(),
+            };
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    total.merge(&part);
+                }
+            }
+            total
+        })
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for i in 0..256 {
+            self.luminance[i] += other.luminance[i];
+            self.red[i] += other.red[i];
+            self.green[i] += other.green[i];
+            self.blue[i] += other.blue[i];
+        }
     }
 
     /// Total pixel count across the luminance bins.
@@ -439,6 +637,32 @@ impl Histogram {
 /// The share of pixels each tail may clip when Auto Levels balances the
 /// endpoints: 0.1% per side, matching Preview's conservative default.
 const AUTO_LEVELS_CLIP: f64 = 0.001;
+
+fn compute_histogram_slice(raw: &[u8]) -> Histogram {
+    let mut luminance = [0u32; 256];
+    let mut red = [0u32; 256];
+    let mut green = [0u32; 256];
+    let mut blue = [0u32; 256];
+    let mut i = 0;
+    while i + 4 <= raw.len() {
+        let r = raw[i] as usize;
+        let g = raw[i + 1] as usize;
+        let b = raw[i + 2] as usize;
+        red[r] += 1;
+        green[g] += 1;
+        blue[b] += 1;
+        // Fixed-point Rec. 709 luma (54 + 183 + 19 = 256): matches `record`.
+        let lum = (54 * r + 183 * g + 19 * b + 128) >> 8;
+        luminance[lum] += 1;
+        i += 4;
+    }
+    Histogram {
+        luminance,
+        red,
+        green,
+        blue,
+    }
+}
 
 /// Auto Levels (#450): balanced black/white endpoints from the histogram's
 /// tails, clipping 0.1% at each end. Every other parameter stays neutral.

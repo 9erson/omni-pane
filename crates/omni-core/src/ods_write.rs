@@ -132,10 +132,30 @@ fn write_paragraph_line(line: &str, out: &mut String) {
     out.push_str("</text:p>");
 }
 
+const fn make_plain_xml_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut b = 0x21usize;
+    while b < 0x7f {
+        if b != b'&' as usize && b != b'<' as usize && b != b'>' as usize && b != b'"' as usize {
+            table[b] = true;
+        }
+        b += 1;
+    }
+    table
+}
+
+const PLAIN_XML_TEXT: [bool; 256] = make_plain_xml_table();
+
 /// One `text:p` per line; repeated spaces and tabs use their elements, which
 /// readers would otherwise collapse.
 fn paragraphs(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
+    if bytes.iter().all(|&b| PLAIN_XML_TEXT[b as usize]) {
+        out.push_str("<text:p>");
+        out.push_str(text);
+        out.push_str("</text:p>");
+        return;
+    }
     let mut start = 0;
     loop {
         match memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
@@ -161,6 +181,7 @@ const CONTENT_CHUNK_CAP: usize = 64 * 1024;
 
 fn write_content(sheets: &[Sheet], writer: &mut impl std::io::Write) -> std::io::Result<()> {
     let mut out = String::with_capacity(CONTENT_CHUNK_CAP);
+    let mut num_buf = String::with_capacity(32);
     out.push_str(concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
         "<office:document-content",
@@ -190,15 +211,24 @@ fn write_content(sheets: &[Sheet], writer: &mut impl std::io::Write) -> std::io:
                         out.push_str("</table:table-cell>");
                     }
                     Cell::Number(n) => {
-                        let _ = write!(
-                            out,
-                            "<table:table-cell office:value-type=\"float\" office:value=\"{n}\"><text:p>{n}</text:p></table:table-cell>"
+                        num_buf.clear();
+                        let _ = write!(num_buf, "{n}");
+                        out.push_str(
+                            "<table:table-cell office:value-type=\"float\" office:value=\"",
+                        );
+                        out.push_str(&num_buf);
+                        out.push_str("\"><text:p>");
+                        out.push_str(&num_buf);
+                        out.push_str("</text:p></table:table-cell>");
+                    }
+                    Cell::Bool(true) => {
+                        out.push_str(
+                            "<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"><text:p>true</text:p></table:table-cell>",
                         );
                     }
-                    Cell::Bool(b) => {
-                        let _ = write!(
-                            out,
-                            "<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"{b}\"><text:p>{b}</text:p></table:table-cell>"
+                    Cell::Bool(false) => {
+                        out.push_str(
+                            "<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"false\"><text:p>false</text:p></table:table-cell>",
                         );
                     }
                 }
@@ -238,7 +268,8 @@ pub fn write(sheets: &[Sheet]) -> Result<Vec<u8>> {
     let plain =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let packed = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(1));
     // The type member comes first and uncompressed so sniffing sees it.
     zip.start_file("mimetype", plain)?;
     zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet")?;

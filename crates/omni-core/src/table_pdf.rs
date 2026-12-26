@@ -53,7 +53,7 @@ impl Table {
         for row in self.header.iter().chain(&self.rows) {
             widths.resize(widths.len().max(row.len()), 0);
             for (width, cell) in widths.iter_mut().zip(row) {
-                let longest = cell.lines().map(units).max().unwrap_or(0);
+                let longest = max_line_units(cell);
                 *width = (*width).max(longest.min(MAX_CHARS));
             }
         }
@@ -74,17 +74,36 @@ fn units(line: &str) -> usize {
         .sum()
 }
 
+/// Longest line width in monospace columns, with a single-pass fast path for
+/// printable ASCII single-line cells.
+#[inline]
+fn max_line_units(cell: &str) -> usize {
+    let bytes = cell.as_bytes();
+    if bytes.iter().all(|&b| (0x20..0x80).contains(&b)) {
+        return bytes.len();
+    }
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        cell.lines().map(units).max().unwrap_or(0)
+    } else {
+        units(cell)
+    }
+}
+
+#[inline]
+fn cell_lines(cell: &str, room: usize) -> usize {
+    let bytes = cell.as_bytes();
+    if bytes.len() <= room && bytes.iter().all(|&b| b != b'\n' && b < 0x80) {
+        return 1;
+    }
+    cell.split('\n')
+        .map(|line| units(line).div_ceil(room).max(1))
+        .sum()
+}
+
 /// The printed height of one row.
-fn row_height(cells: &[String], widths: &[usize], columns: std::ops::Range<usize>) -> usize {
+fn row_height(cells: &[String], rooms: &[usize], columns: std::ops::Range<usize>) -> usize {
     let lines = columns
-        .map(|i| {
-            let room = ((widths[i] - PAD_PX) / CHAR_PX).max(1);
-            cells.get(i).map_or(1, |cell| {
-                cell.split('\n')
-                    .map(|line| units(line).div_ceil(room).max(1))
-                    .sum()
-            })
-        })
+        .map(|i| cells.get(i).map_or(1, |cell| cell_lines(cell, rooms[i])))
         .max()
         .unwrap_or(1);
     lines * LINE_PX + ROW_PX
@@ -110,41 +129,50 @@ fn split(widths: &[usize], room: usize) -> Vec<std::ops::Range<usize>> {
     groups
 }
 
-fn write_escaped(out: &mut String, text: &str) {
-    let bytes = text.as_bytes();
+#[inline]
+fn write_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
+        let esc: &[u8] = match b {
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
             _ => continue,
         };
         if start < i {
-            out.push_str(&text[start..i]);
+            out.extend_from_slice(&bytes[start..i]);
         }
-        out.push_str(esc);
+        out.extend_from_slice(esc);
         start = i + 1;
     }
     if start < bytes.len() {
-        out.push_str(&text[start..]);
+        out.extend_from_slice(&bytes[start..]);
     }
 }
 
-fn row(out: &mut String, cells: &[String], columns: std::ops::Range<usize>, tag: &str) {
-    out.push_str("<tr>");
-    for i in columns {
-        out.push('<');
-        out.push_str(tag);
-        out.push('>');
-        if let Some(text) = cells.get(i) {
-            write_escaped(out, text);
+#[inline]
+fn row(
+    out: &mut Vec<u8>,
+    cells: &[String],
+    columns: std::ops::Range<usize>,
+    open: &[u8],
+    close: &[u8],
+) {
+    out.extend_from_slice(b"<tr>");
+    let end = columns.end;
+    let present_end = end.min(cells.len());
+    if columns.start < present_end {
+        for cell in &cells[columns.start..present_end] {
+            out.extend_from_slice(open);
+            write_escaped(out, cell.as_bytes());
+            out.extend_from_slice(close);
         }
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
     }
-    out.push_str("</tr>");
+    for _ in present_end.max(columns.start)..end {
+        out.extend_from_slice(open);
+        out.extend_from_slice(close);
+    }
+    out.extend_from_slice(b"</tr>");
 }
 
 /// The print document and the page it is set up for. With `fit`, every
@@ -186,8 +214,12 @@ pub fn document(
         .flat_map(|r| r.iter())
         .map(String::len)
         .sum();
-    let mut body = String::with_capacity(text_bytes + cells * 12 + 256);
+    let mut body: Vec<u8> = Vec::with_capacity(text_bytes + cells * 10 + 256);
     for (table, widths) in tables.iter().zip(&widths) {
+        let rooms: Vec<usize> = widths
+            .iter()
+            .map(|&w| ((w - PAD_PX) / CHAR_PX).max(1))
+            .collect();
         let escaped_name =
             (tables.len() > 1).then(|| table.name.replace('&', "&amp;").replace('<', "&lt;"));
         let groups = if fit {
@@ -201,39 +233,49 @@ pub fn document(
                 room = room.saturating_sub(TITLE_PX);
             }
             if let Some(header) = &table.header {
-                room = room.saturating_sub(row_height(header, widths, columns.clone()));
+                room = room.saturating_sub(row_height(header, &rooms, columns.clone()));
             }
             let heights: Vec<usize> = table
                 .rows
                 .iter()
-                .map(|cells| row_height(cells, widths, columns.clone()))
+                .map(|cells| row_height(cells, &rooms, columns.clone()))
                 .collect();
+            let total: usize = widths[columns.clone()].iter().sum();
+            let mut table_head = String::with_capacity(columns.len() * 28 + 64);
+            let _ = write!(table_head, "<table style=\"width:{total}px\"><colgroup>");
+            for width in &widths[columns.clone()] {
+                let _ = write!(table_head, "<col style=\"width:{width}px\">");
+            }
+            table_head.push_str("</colgroup>");
+            let mut table_head_bytes = table_head.into_bytes();
+            if let Some(header) = &table.header {
+                table_head_bytes.extend_from_slice(b"<thead>");
+                row(
+                    &mut table_head_bytes,
+                    header,
+                    columns.clone(),
+                    b"<th>",
+                    b"</th>",
+                );
+                table_head_bytes.extend_from_slice(b"</thead>");
+            }
+            table_head_bytes.extend_from_slice(b"<tbody>");
             for page in paginate(&heights, room) {
-                body.push_str("<section>");
+                body.extend_from_slice(b"<section>");
                 if let Some(name) = &escaped_name {
-                    body.push_str("<h2>");
-                    body.push_str(name);
-                    body.push_str("</h2>");
+                    body.extend_from_slice(b"<h2>");
+                    body.extend_from_slice(name.as_bytes());
+                    body.extend_from_slice(b"</h2>");
                 }
-                let total: usize = widths[columns.clone()].iter().sum();
-                let _ = write!(body, "<table style=\"width:{total}px\"><colgroup>");
-                for width in &widths[columns.clone()] {
-                    let _ = write!(body, "<col style=\"width:{width}px\">");
-                }
-                body.push_str("</colgroup>");
-                if let Some(header) = &table.header {
-                    body.push_str("<thead>");
-                    row(&mut body, header, columns.clone(), "th");
-                    body.push_str("</thead>");
-                }
-                body.push_str("<tbody>");
+                body.extend_from_slice(&table_head_bytes);
                 for cells in &table.rows[page] {
-                    row(&mut body, cells, columns.clone(), "td");
+                    row(&mut body, cells, columns.clone(), b"<td>", b"</td>");
                 }
-                body.push_str("</tbody></table></section>");
+                body.extend_from_slice(b"</tbody></table></section>");
             }
         }
     }
+    let body = String::from_utf8(body).expect("generated table HTML is valid UTF-8");
     Ok((printable_document(title, &body, CSS), setup))
 }
 
