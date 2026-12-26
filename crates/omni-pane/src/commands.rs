@@ -2186,13 +2186,17 @@ impl Workspace {
                 let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
                 #[cfg(target_os = "macos")]
                 {
-                    match crate::open_with::pick_and_launch(&files) {
-                        crate::open_with::PickerOutcome::Canceled
-                        | crate::open_with::PickerOutcome::Launched => {}
-                        crate::open_with::PickerOutcome::Failed => {
-                            self.report_failure(crate::open_with::failure_message(&files), cx);
-                        }
-                    }
+                    crate::open_with::pick_and_launch(
+                        files.clone(),
+                        w,
+                        cx,
+                        move |this, outcome, cx| {
+                            if outcome == crate::open_with::PickerOutcome::Failed {
+                                this.report_failure(crate::open_with::failure_message(&files), cx);
+                                cx.notify();
+                            }
+                        },
+                    );
                 }
                 #[cfg(not(target_os = "macos"))]
                 if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {

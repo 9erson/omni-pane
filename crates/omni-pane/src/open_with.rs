@@ -190,18 +190,22 @@ pub(crate) fn launch_with_app(app: &Path, files: &[PathBuf]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Present the native macOS application picker (`Other…`): an open
-/// panel initialized at `/Applications`, restricted to application
-/// bundles. `on_cancel` restores workspace focus after a dismissal;
-/// canceling is otherwise silent.
-#[cfg(target_os = "macos")]
-pub(crate) fn present_app_picker(on_cancel: impl FnOnce()) -> Option<PathBuf> {
+/// Present the native application picker (`Other…`): an open panel started
+/// at `/Applications` and restricted to application bundles, as a sheet on
+/// `window`. Resolves to `None` when it is dismissed.
+///
+/// Call it with no App borrow held. The panel reports through a completion
+/// handler, so there is no nested run loop to re-enter GPUI from.
+#[cfg(all(target_os = "macos", not(test)))]
+async fn choose_app(
+    window: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
+) -> Option<PathBuf> {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSModalResponseCancel, NSModalResponseOK, NSOpenPanel};
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSOpenPanel};
     use objc2_foundation::{NSString, NSURL};
 
-    let mtm = MainThreadMarker::new()?;
-    let panel = NSOpenPanel::openPanel(mtm);
+    let window = window?;
+    let panel = NSOpenPanel::openPanel(MainThreadMarker::new()?);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
@@ -215,12 +219,17 @@ pub(crate) fn present_app_picker(on_cancel: impl FnOnce()) -> Option<PathBuf> {
             bundle_type,
         ]));
     }
-    let response = panel.runModal();
-    if response == NSModalResponseCancel {
-        on_cancel();
+    let (reply, response) = futures::channel::oneshot::channel::<NSModalResponse>();
+    let reply = std::cell::Cell::new(Some(reply));
+    let handler = block2::RcBlock::new(move |response: NSModalResponse| {
+        if let Some(reply) = reply.take() {
+            let _ = reply.send(response);
+        }
+    });
+    panel.beginSheetModalForWindow_completionHandler(&window, &handler);
+    if response.await.ok()? != NSModalResponseOK {
         return None;
     }
-    debug_assert_eq!(response, NSModalResponseOK);
     panel
         .URLs()
         .firstObject()
@@ -228,9 +237,34 @@ pub(crate) fn present_app_picker(on_cancel: impl FnOnce()) -> Option<PathBuf> {
         .map(|p| PathBuf::from(p.to_string()))
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn present_app_picker(_on_cancel: impl FnOnce()) -> Option<PathBuf> {
+#[cfg(all(not(target_os = "macos"), not(test)))]
+async fn choose_app(_window: Option<()>) -> Option<PathBuf> {
     None
+}
+
+/// Windowed tests answer the picker from a queue and count its showings.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::{cell::RefCell, path::PathBuf};
+
+    thread_local! {
+        static SHOWN: RefCell<usize> = const { RefCell::new(0) };
+        static ANSWER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// The next picker returns `app`; unanswered pickers are dismissed.
+    pub(crate) fn answer(app: PathBuf) {
+        ANSWER.with_borrow_mut(|next| *next = Some(app));
+    }
+
+    pub(crate) fn shown() -> usize {
+        SHOWN.with_borrow(|count| *count)
+    }
+
+    pub(super) fn show() -> Option<PathBuf> {
+        SHOWN.with_borrow_mut(|count| *count += 1);
+        ANSWER.with_borrow_mut(Option::take)
+    }
 }
 
 /// Toast for a failed Open With launch (#336): concise, count-aware,
@@ -330,29 +364,53 @@ pub(crate) fn discover_apps(_files: &[PathBuf]) -> Vec<SubmenuItem> {
 }
 
 /// The full `Other…` handoff: pick an application bundle, validate it
-/// defensively, then launch all resolved target files with it.
-pub(crate) fn pick_and_launch(files: &[PathBuf]) -> PickerOutcome {
-    let Some(app) = present_app_picker(|| restore_workspace_focus()) else {
-        return PickerOutcome::Canceled;
-    };
-    if !validate_app_bundle(&app) {
-        return PickerOutcome::Failed;
-    }
-    if launch_with_app(&app, files) {
-        PickerOutcome::Launched
-    } else {
-        PickerOutcome::Failed
-    }
+/// defensively, then launch all resolved target files with it. The picker
+/// opens from a spawned task, after the calling update has returned, and
+/// `on_outcome` reports back in a fresh one.
+pub(crate) fn pick_and_launch<E: 'static>(
+    files: Vec<PathBuf>,
+    w: &mut gpui::Window,
+    cx: &mut gpui::Context<E>,
+    on_outcome: impl FnOnce(&mut E, PickerOutcome, &mut gpui::Context<E>) + 'static,
+) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    let window = crate::ui::native_window_view(w).and_then(|view| view.window());
+    cx.spawn_in(w, async move |weak, cx| {
+        // One-tick yield so the presenting update's borrow is released before
+        // AppKit takes over (#274/#337 hygiene).
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(1))
+            .await;
+        #[cfg(test)]
+        let app = fixture::show();
+        #[cfg(not(test))]
+        let app = choose_app(window).await;
+        let outcome = match app {
+            None => {
+                restore_workspace_focus();
+                PickerOutcome::Canceled
+            }
+            Some(app) if validate_app_bundle(&app) && launch_with_app(&app, &files) => {
+                PickerOutcome::Launched
+            }
+            Some(_) => PickerOutcome::Failed,
+        };
+        let _ = weak.update(cx, |this, cx| on_outcome(this, outcome, cx));
+    })
+    .detach();
 }
 
 /// Re-focus Omni Pane after the picker is dismissed without a choice.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn restore_workspace_focus() {
     use objc2_app_kit::NSApplication;
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         NSApplication::sharedApplication(mtm).activate();
     }
 }
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn restore_workspace_focus() {}
 
 #[cfg(test)]
 mod tests {

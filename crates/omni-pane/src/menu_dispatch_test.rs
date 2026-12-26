@@ -294,3 +294,44 @@ fn external_settings_edits_debounce_and_skip_invalid_or_unchanged_files() {
     assert_eq!(poll(&own), None);
     assert_eq!(poll(&own), None, "the app's own write changes nothing");
 }
+
+/// Open With → Other… opens its picker only after the dispatching update has
+/// returned: AppKit re-entering GPUI under that borrow aborts the process.
+#[gpui::test]
+fn open_with_other_presents_the_picker_after_the_command(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    let file = missing.with_file_name("a.txt");
+    crate::open_with::fixture::answer(missing.with_file_name("Not An App.app"));
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_path(file, false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |_, window, cx| {
+            let action = RunExplicit {
+                command: Command::OpenWith,
+                targets: Vec::new(),
+            };
+            window.dispatch_action(Box::new(action), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        crate::open_with::fixture::shown(),
+        0,
+        "the picker waits for its own main-queue turn"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+
+    assert_eq!(crate::open_with::fixture::shown(), 1);
+    let reported = cx.update(|cx| toasts(&workspace, cx));
+    assert!(
+        reported.iter().any(|t| t.contains("Open With failed")),
+        "{reported:?}"
+    );
+}

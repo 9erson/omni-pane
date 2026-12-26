@@ -2749,13 +2749,17 @@ impl Files {
                 // #324: the `Other…` row drives #323's native picker flow
                 // with the explicit targets.
                 let files = self.menu_targets(p);
-                match crate::open_with::pick_and_launch(&files) {
-                    crate::open_with::PickerOutcome::Canceled
-                    | crate::open_with::PickerOutcome::Launched => {}
-                    crate::open_with::PickerOutcome::Failed => {
-                        self.error = Some(crate::open_with::failure_message(&files));
-                    }
-                }
+                crate::open_with::pick_and_launch(
+                    files.clone(),
+                    w,
+                    cx,
+                    move |this, outcome, cx| {
+                        if outcome == crate::open_with::PickerOutcome::Failed {
+                            this.error = Some(crate::open_with::failure_message(&files));
+                            cx.notify();
+                        }
+                    },
+                );
             }
         }
         cx.notify()
