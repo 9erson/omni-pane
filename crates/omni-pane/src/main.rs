@@ -286,6 +286,8 @@ mod still_dispatch_test;
 mod surface_a11y;
 mod svg_raster;
 #[cfg(test)]
+mod support_dir_test;
+#[cfg(test)]
 mod svg_viewer_test;
 mod tab_capabilities;
 #[cfg(test)]
@@ -349,8 +351,22 @@ impl Global for Preferences {}
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
+/// The app's data folder. Every file the app keeps of its own lives under it,
+/// so a new store must build its path from here rather than from the home
+/// folder.
+#[cfg(not(test))]
 fn support() -> PathBuf {
     home().join("Library/Application Support/Omni Pane")
+}
+/// Test builds never resolve to the real data folder: each test thread gets a
+/// temp folder of its own, removed when the thread ends.
+#[cfg(test)]
+fn support() -> PathBuf {
+    thread_local! {
+        static SUPPORT: tempfile::TempDir =
+            tempfile::tempdir().expect("temp app data folder for tests");
+    }
+    SUPPORT.with(|dir| dir.path().to_path_buf())
 }
 // Windowed tests redirect the settings file to a temp path (or an
 // intentionally unwritable one for rollback tests) so they never touch the

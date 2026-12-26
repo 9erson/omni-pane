@@ -309,14 +309,14 @@ static UNDO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub(crate) fn next_undo_id() -> u64 {
     UNDO_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
-fn pins_file() -> PathBuf {
+pub(crate) fn pins_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
         // Tests redirect both persisted stores so they never read or write
         // the real user favorites.
         return p;
     }
-    home().join("Library/Application Support/Omni Pane/favorites.json")
+    crate::support().join("favorites.json")
 }
 // Windowed tests redirect the store to a temp file so they never read or
 // write the real user state (thread-local: each `cargo test` runs on its
@@ -370,12 +370,12 @@ fn default_volume_source() -> Arc<dyn volumes::VolumeSource> {
     }
     Arc::new(NoVolumes)
 }
-fn explorer_state_file() -> PathBuf {
+pub(crate) fn explorer_state_file() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_STATE_FILE.with(|slot| slot.borrow().clone()) {
         return p;
     }
-    home().join("Library/Application Support/Omni Pane/explorer-state.json")
+    crate::support().join("explorer-state.json")
 }
 /// Root directory of the per-book EPUB reader-preference sidecars (#396),
 /// inside the app's Application Support directory.
@@ -388,7 +388,7 @@ pub(crate) fn signatures_dir() -> PathBuf {
     if let Some(p) = TEST_SIGNATURES_DIR.with(|slot| slot.borrow().clone()) {
         return p;
     }
-    home().join("Library/Application Support/Omni Pane/signatures")
+    crate::support().join("signatures")
 }
 // Windowed tests redirect the signature store to a temp directory so they
 // never read or write the real user state (thread-local, like the
@@ -410,7 +410,7 @@ pub(crate) fn reader_prefs_dir() -> PathBuf {
     if let Some(p) = TEST_READER_PREFS_DIR.with(|slot| slot.borrow().clone()) {
         return p;
     }
-    home().join("Library/Application Support/Omni Pane/reader-prefs")
+    crate::support().join("reader-prefs")
 }
 // Windowed tests redirect the reader-preference store to a temp directory
 // so they never read or write the real user state (thread-local: each

@@ -580,6 +580,8 @@ Use TOML for editable local preferences (`Settings` in `omni-core`) and SQLite f
 
 Session persistence keeps a JSON fallback file beside the SQLite database, written before each row update: on load the fallback wins when the committed row carries no recovery drafts but the fallback does, and an unreadable database is quarantined (renamed aside, never deleted) with sessions continuing in memory while recovery drafts keep writing. Avoid speculative plugin hosts.
 
+Every file the app keeps of its own (settings, presets, session database, favorites, Explorer state, reader preferences, signatures, logs, unsaved imports) lives under `~/Library/Application Support/Omni Pane`, and `omni-pane` builds those paths from one function, `support()`. In test builds it returns a temporary folder per test thread, so a test that redirects nothing still cannot reach the user's data.
+
 ## Spreadsheets: grid editing
 
 Spreadsheet grid decisions live in `omni_core::sheet_edit` (pure, GPUI-free): the typed sort comparator, ordered per-column predicates and `visible_order`, batch and structural (row/column) undo entries, column widths, find matching and wrap-around stepping, and address parsing with go-to clamping. `omni_core::csv::CsvShape` maps the restructured grid back to source records so delimited saves keep original spelling. `omni-pane::xlsx` owns only presentation: a virtualized fixed-row-height list, a header, a row gutter and first column pinned by offsetting them by the horizontal scroll, and runtime-only per-tab view state.
