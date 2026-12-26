@@ -57,8 +57,6 @@ pub struct Layer {
     items: Vec<Item>,
 }
 
-impl Layer {}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drawing {
     /// Layers holding geometry, by name.

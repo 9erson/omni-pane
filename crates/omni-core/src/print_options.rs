@@ -44,8 +44,6 @@ impl Default for PrintSettings {
     }
 }
 
-impl PrintSettings {}
-
 /// The tile counts the accessory offers for Copies per Page.
 pub const COPIES_PER_PAGE_CHOICES: [u32; 6] = [1, 2, 4, 6, 9, 16];
 

@@ -1139,7 +1139,7 @@ impl ConversionRoute {
     }
 }
 
-/// Summary of one target format returned by [`available_targets_for`].
+/// Summary of one target format returned by [`available_targets_for_source`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetOption {
     pub route_id: &'static str,
