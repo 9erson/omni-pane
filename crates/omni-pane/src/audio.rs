@@ -1726,9 +1726,9 @@ impl AudioView {
     }
 
     /// Whether the probed source can serve `command`: stream copies need AAC
-    /// in the matching container and cover export needs a cover. The audio
-    /// player's own command surface is matched exhaustively over its
-    /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
+    /// in the matching container and cover export needs a cover. (The
+    /// dispatch match in `run` covers the sub-enum exhaustively, with no
+    /// wildcard over foreign viewer verbs.)
     pub(crate) fn offers(&self, command: crate::viewer_commands::AudioCommand) -> bool {
         use crate::viewer_commands::AudioCommand;
         if self.fixed_timeline_blocks(command) {
