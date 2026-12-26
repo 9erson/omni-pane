@@ -1384,6 +1384,9 @@ pub struct ImageView {
     svg_split: bool,
     svg_editor: Option<Entity<EditorState>>,
     svg_editor_sub: Option<Subscription>,
+    /// The tab's wrap choice for the source editor (#733): the mirror the
+    /// next split opens with, kept across close and reopen in this tab.
+    svg_wrap: bool,
     svg_preview_image: Option<Arc<RenderImage>>,
     svg_preview_stale: bool,
     svg_render_task: Option<Task<()>>,
@@ -1473,6 +1476,7 @@ impl ImageView {
             svg_split: false,
             svg_editor: None,
             svg_editor_sub: None,
+            svg_wrap: true,
             svg_preview_image: None,
             svg_preview_stale: false,
             svg_render_task: None,
@@ -1537,6 +1541,8 @@ impl ImageView {
             Command::Viewer(crate::viewer_commands::ViewerCommand::Image(command)) => {
                 self.offers(*command, cx)
             }
+            // #733: the wrap control only while the source editor is open.
+            Command::ToggleWordWrap => self.svg_split && self.svg_editor.is_some(),
             _ => true,
         }
     }
@@ -2368,6 +2374,28 @@ impl ImageView {
     #[cfg(test)]
     pub(super) fn svg_split_open(&self) -> bool {
         self.svg_split
+    }
+
+    /// #733: flip this tab's wrap state for the SVG source editor. Records
+    /// the choice for the next split open and applies it to the live editor
+    /// without touching its text, drafts or the preview.
+    pub(crate) fn set_source_wrap(
+        &mut self,
+        wrapped: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.svg_wrap = wrapped;
+        if let Some(editor) = &self.svg_editor {
+            editor.update(cx, |state, cx| state.set_soft_wrap(wrapped, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Test visibility for the #733 per-tab wrap choice.
+    #[cfg(test)]
+    pub(super) fn svg_source_wrap(&self) -> bool {
+        self.svg_wrap
     }
 
     /// Test visibility for the #434 representation states.
@@ -3512,7 +3540,8 @@ impl ImageView {
             let editor = cx.new(|cx| {
                 let mut state = editor_state("xml", window, cx)
                     .line_number(true)
-                    .soft_wrap(false);
+                    // #733: the source starts wrapped, or as the tab chose.
+                    .soft_wrap(self.svg_wrap);
                 state.set_text(text_for_editor, window, cx);
                 fit_tabs(&mut state, DEFAULT_INDENT, cx);
                 state

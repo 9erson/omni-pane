@@ -1965,8 +1965,20 @@ impl Workspace {
                 let tab = self.state.current();
                 let wrapped = !self.tab_wrapped(tab);
                 self.tab_wrap.insert(tab, wrapped);
-                if let Some(input) = self.views.get(&tab).and_then(|v| v.as_editor()) {
-                    input.update(cx, |input, cx| input.set_soft_wrap(wrapped, w, cx));
+                match self.views.get(&tab) {
+                    Some(crate::TabView::Image(image)) => {
+                        image.update(cx, |view, cx| view.set_source_wrap(wrapped, w, cx));
+                    }
+                    Some(crate::TabView::Model3d(model)) => {
+                        model.update(cx, |view, cx| view.set_source_wrap(wrapped, w, cx));
+                    }
+                    // The editor's caret and undo history stay untouched.
+                    Some(view) => {
+                        if let Some(input) = view.as_editor() {
+                            input.update(cx, |input, cx| input.set_soft_wrap(wrapped, w, cx));
+                        }
+                    }
+                    None => {}
                 }
                 self.changed(cx);
             }

@@ -222,6 +222,7 @@ mod password_sheet_test;
 mod pdf;
 #[cfg(test)]
 mod pdf_pipeline_test;
+#[cfg(test)]
 mod perf_wrap_test;
 #[cfg(test)]
 mod pipeline_test;
@@ -285,6 +286,8 @@ mod slides;
 #[cfg(test)]
 mod slides_test;
 mod slideshow;
+#[cfg(test)]
+mod source_wrap_test;
 mod speech;
 #[cfg(test)]
 mod speech_share_dispatch_test;
