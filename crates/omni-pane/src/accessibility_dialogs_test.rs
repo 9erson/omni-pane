@@ -316,3 +316,20 @@ fn settings_refuses_a_shortcut_another_command_has(cx: &mut TestAppContext) {
     );
     assert!(!row.is_actionable(), "it cannot be applied");
 }
+
+/// Spec #777: the shortcuts sheet's empty state is one shared muted
+/// presentation, and a screen reader hears its message exactly once.
+#[gpui::test]
+fn the_shortcuts_sheet_hears_its_empty_state_once(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt"], cx);
+    let tree = run(&opened, cx, Command::Shortcuts);
+    tree.node(Role::Dialog, "Keyboard Shortcuts");
+    let tree = press(&opened, cx, "q q z z");
+    let dialog = tree.within(Role::Dialog, "Keyboard Shortcuts");
+    let heard = dialog
+        .nodes()
+        .iter()
+        .filter(|node| node.name().as_deref() == Some("No matching shortcuts"))
+        .count();
+    assert_eq!(heard, 1, "{}", dialog.outline());
+}

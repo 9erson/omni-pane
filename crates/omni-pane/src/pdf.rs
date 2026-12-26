@@ -7481,12 +7481,7 @@ impl PdfView {
             } else {
                 "Nothing matches this filter"
             };
-            rows = rows.child(
-                div()
-                    .p_2()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(gpui::text!(empty)),
-            );
+            rows = rows.child(crate::ui::empty_state(cx, empty));
         }
         for row in filtered {
             let SidebarRow::Annotation(info) = row else {
@@ -7807,7 +7802,7 @@ impl PdfView {
                 Rail::Marks => "No bookmarks yet. Press ⌘B on a page to add one.",
                 _ => "Nothing to show",
             };
-            div().p_2().child(gpui::text!(empty)).into_any_element()
+            crate::ui::empty_state(cx, empty)
         } else {
             let list = uniform_list(
                 ("pdf-rail", rail as usize),

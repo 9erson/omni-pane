@@ -83,6 +83,20 @@ pub(crate) fn said(
     if urgent { region.assertive() } else { region }
 }
 
+/// The one empty-list presentation (spec #777): quiet, muted, centred, and
+/// exactly one text node, so a screen reader hears the message once.
+/// Content-height, so it works inside scrollable lists as well as panels.
+pub(crate) fn empty_state(cx: &App, text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .w_full()
+        .py_4()
+        .px_2()
+        .text_center()
+        .text_color(cx.theme().muted_foreground)
+        .child(gpui::text!(text.into()))
+        .into_any_element()
+}
+
 /// A click, also taken from assistive technology. Without its own handler a
 /// press is a synthetic click at the element's centre, which a control
 /// scrolled out of view never receives.

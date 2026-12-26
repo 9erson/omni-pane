@@ -756,17 +756,7 @@ pub(crate) fn render_overlay_shortcuts(
         }))
         .child(Input::new(filter))
         .when(visible.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No matching shortcuts")
-                    .child(crate::ui::said(
-                        "shortcuts-none",
-                        "No matching shortcuts",
-                        false,
-                    )),
-            )
+            el.child(crate::ui::empty_state(cx, "No matching shortcuts"))
         })
         .children(visible.into_iter().map(|section| {
             div()

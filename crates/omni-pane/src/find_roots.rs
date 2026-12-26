@@ -977,7 +977,7 @@ impl FindRootsPanel {
                         }))
                         .into_any_element()
                 }
-                _ => div().child(self.status()).into_any_element(),
+                _ => crate::ui::empty_state(cx, self.status()),
             })
             .when_some(self.summary.as_ref(), |el, summary| {
                 el.flex()
