@@ -3913,15 +3913,14 @@ impl Workspace {
                     .map(|n| vec![(format!("Go to line {n}"), Command::Line(n))])
                     .unwrap_or_default(),
                 PaletteMode::Files => {
-                    // The session recents position is the recency tier: a
-                    // recent path leads an identically-matched walked one.
+                    // A recent path leads one whose name matches as well.
                     let recency = |name: &str| {
                         self.state
                             .recents()
                             .iter()
                             .position(|p| p.to_string_lossy() == name)
                     };
-                    crate::palette::rank_matched(
+                    crate::palette::rank_paths(
                         query,
                         files.iter().enumerate().filter_map(|(i, path)| {
                             let name = path.to_string_lossy().into_owned();

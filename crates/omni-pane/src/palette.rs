@@ -206,6 +206,37 @@ fn name_tier(name: &str, query: &str) -> u8 {
     if word_prefixed { 1 } else { u8::MAX }
 }
 
+/// The ranking tier of a matched path. People type file names, so any match in
+/// the name comes before a match that needs the folders: 0 the whole name, 1
+/// its start, 2 a word in it, 3 a run of it, 4 its letters in order; then 5 a
+/// run of the path and 6 its letters in order.
+fn path_tier(path: &str, query: &str) -> u8 {
+    let path = path.to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    if name == query {
+        0
+    } else if name_tier(name, query) <= 1 {
+        1 + name_tier(name, query)
+    } else if name.contains(query) {
+        3
+    } else if fuzzy_matches(name, query) {
+        4
+    } else if path.contains(query) {
+        5
+    } else {
+        6
+    }
+}
+
+/// [`rank_matched`] for file paths, best file name first.
+pub fn rank_paths<T: Copy>(
+    query: &str,
+    candidates: impl Iterator<Item = (impl Into<String>, T)>,
+    recency: &impl Fn(&str) -> Option<usize>,
+) -> Vec<(String, T)> {
+    rank_by(path_tier, query, candidates, recency)
+}
+
 /// One scoring path for every mode that ranks display names: filter with
 /// the shared case-insensitive subsequence matcher (ranking never widens
 /// what matches), then order candidates in weighted tiers — prefix >
@@ -221,13 +252,22 @@ pub fn rank_matched<T: Copy>(
     candidates: impl Iterator<Item = (impl Into<String>, T)>,
     recency: &impl Fn(&str) -> Option<usize>,
 ) -> Vec<(String, T)> {
+    rank_by(name_tier, query, candidates, recency)
+}
+
+fn rank_by<T: Copy>(
+    tier: fn(&str, &str) -> u8,
+    query: &str,
+    candidates: impl Iterator<Item = (impl Into<String>, T)>,
+    recency: &impl Fn(&str) -> Option<usize>,
+) -> Vec<(String, T)> {
     let query_lower = query.to_lowercase();
     let mut scored: Vec<(u8, Option<usize>, usize, String, T)> = candidates
         .enumerate()
         .map(|(static_index, (name, payload))| (static_index, name.into(), payload))
         .filter(|(_, name, _)| fuzzy_matches(name, query))
         .map(|(static_index, name, payload)| {
-            let tier = name_tier(&name, &query_lower);
+            let tier = tier(&name, &query_lower);
             (tier, recency(&name), static_index, name, payload)
         })
         .collect();
@@ -422,6 +462,37 @@ mod tests {
                 ("Beta".to_owned(), Payload(1)),
             ]
         );
+    }
+
+    #[test]
+    fn a_file_name_match_beats_a_path_match() {
+        let paths = [
+            // Matches only with the letters of its folders.
+            "/work/notes/aab-trash.txt",
+            "/work/old-notes.txt",
+            "/work/notes.txt.bak",
+            "/work/Notes.txt",
+        ];
+        let ranked = |query: &str, recent: Option<&str>| -> Vec<String> {
+            let recency = |name: &str| (Some(name) == recent).then_some(0);
+            rank_paths(query, paths.iter().map(|p| (*p, ())), &recency)
+                .into_iter()
+                .map(|(path, ())| path)
+                .collect()
+        };
+        let expected = [paths[3], paths[2], paths[1], paths[0]];
+        assert_eq!(ranked("notes.txt", None), expected);
+        assert_eq!(
+            ranked("notes.txt", Some(paths[0])),
+            expected,
+            "opening a file lately does not outweigh its name"
+        );
+        assert_eq!(
+            ranked("", Some(paths[2]))[0],
+            paths[2],
+            "recents lead before anything is typed"
+        );
+        assert_eq!(ranked("work/notes.txt", None)[0], paths[2]);
     }
 
     #[test]
