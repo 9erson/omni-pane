@@ -318,13 +318,36 @@ fn column_label(mut index: u32) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
+/// Stack-buffer decimal formatting for `i64` values, bypassing `core::fmt`
+/// machinery on hot spreadsheet loads with hundreds of thousands of numbers.
+fn format_i64(value: i64) -> String {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    let neg = value < 0;
+    let mut n = value.unsigned_abs();
+    if n == 0 {
+        return "0".to_owned();
+    }
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: `buf[pos..]` contains only ASCII digits and an optional `-`.
+    unsafe { std::str::from_utf8_unchecked(&buf[pos..]) }.to_owned()
+}
+
 /// Use the shortest decimal representation that round-trips.
 fn trim_number(value: f64) -> String {
     if !value.is_finite() {
         return "#NUM!".to_owned();
     }
     if value == value.trunc() && value.abs() < 1e15 {
-        return format!("{}", value as i64);
+        return format_i64(value as i64);
     }
     value.to_string()
 }
@@ -376,7 +399,7 @@ pub(crate) fn workbook_cells(path: &Path) -> Result<Vec<omni_core::ods_write::Sh
 fn format_value(value: &Data) -> Option<SheetCell> {
     let (text, numeric, kind) = match value {
         Data::Empty => return None,
-        Data::Int(i) => (i.to_string(), true, CellKind::Number(*i as f64)),
+        Data::Int(i) => (format_i64(*i), true, CellKind::Number(*i as f64)),
         Data::Float(f) => (trim_number(*f), true, CellKind::Number(*f)),
         Data::String(s) => (s.clone(), false, CellKind::Text),
         Data::Bool(b) => (
@@ -565,19 +588,38 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
     };
     let mut grid = Vec::with_capacity(rows as usize);
     let mut used_cells = 0u64;
-    for r in 0..rows {
-        let mut row = Vec::with_capacity(cols as usize);
-        for c in 0..cols {
-            let cell = range
-                .get_value((start.0 + r, start.1 + c))
-                .and_then(format_value)
-                .unwrap_or_else(SheetCell::blank);
-            if !cell.text.is_empty() {
-                used_cells += 1;
+    let exact_box = range.start() == Some(start)
+        && range.height() == rows as usize
+        && range.width() == cols as usize;
+    if exact_box {
+        // Direct row iteration avoids per-cell `(r, c)` bounds arithmetic
+        // across up to 2M cells.
+        for src_row in range.rows() {
+            let mut row = Vec::with_capacity(cols as usize);
+            for value in src_row {
+                let cell = format_value(value).unwrap_or_else(SheetCell::blank);
+                if !cell.text.is_empty() {
+                    used_cells += 1;
+                }
+                row.push(cell);
             }
-            row.push(cell);
+            grid.push(row);
         }
-        grid.push(row);
+    } else {
+        for r in 0..rows {
+            let mut row = Vec::with_capacity(cols as usize);
+            for c in 0..cols {
+                let cell = range
+                    .get_value((start.0 + r, start.1 + c))
+                    .and_then(format_value)
+                    .unwrap_or_else(SheetCell::blank);
+                if !cell.text.is_empty() {
+                    used_cells += 1;
+                }
+                row.push(cell);
+            }
+            grid.push(row);
+        }
     }
 
     LoadOutcome {

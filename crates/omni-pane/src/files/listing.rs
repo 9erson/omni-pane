@@ -1,5 +1,4 @@
 use super::{HashSet, Path, PathBuf, name};
-use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use omni_core::directory_columns::{ColumnSort, SortFields, compare_rows};
 use omni_core::favorites::{RowSection, canonicalize};
@@ -68,6 +67,78 @@ impl DirCanon {
     }
 }
 
+/// Fast pure-Rust natural comparison matching `localizedStandardCompare` on
+/// ASCII alphanumeric runs and identical punctuation separators. Returns
+/// `None` whenever non-ASCII bytes, differing punctuation, or equal-value
+/// digit runs with different leading zeros appear so the caller can defer
+/// those rare pairs to Foundation's `NSString::localizedStandardCompare`.
+fn natural_cmp_ascii_fast(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < ab.len() && ib < bb.len() {
+        let ca = ab[ia];
+        let cb = bb[ib];
+        if !ca.is_ascii() || !cb.is_ascii() {
+            return None;
+        }
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let sa = ia;
+            while ia < ab.len() && ab[ia].is_ascii_digit() {
+                ia += 1;
+            }
+            let sb = ib;
+            while ib < bb.len() && bb[ib].is_ascii_digit() {
+                ib += 1;
+            }
+            let mut ta = sa;
+            while ta < ia && ab[ta] == b'0' {
+                ta += 1;
+            }
+            let mut tb = sb;
+            while tb < ib && bb[tb] == b'0' {
+                tb += 1;
+            }
+            let ord = (ia - ta)
+                .cmp(&(ib - tb))
+                .then_with(|| ab[ta..ia].cmp(&bb[tb..ib]));
+            if ord != std::cmp::Ordering::Equal {
+                return Some(ord);
+            }
+            // Equal numeric value with different leading-zero counts: defer
+            // to Foundation so Finder's tie-break matches exactly.
+            if (ia - sa) != (ib - sb) {
+                return None;
+            }
+            continue;
+        }
+        let la = ca.to_ascii_lowercase();
+        let lb = cb.to_ascii_lowercase();
+        if la == lb {
+            ia += 1;
+            ib += 1;
+            continue;
+        }
+        if la.is_ascii_lowercase() && lb.is_ascii_lowercase() {
+            return Some(la.cmp(&lb));
+        }
+        // Differing non-letters (punctuation vs letter/digit/punctuation):
+        // defer to Foundation for exact locale collation order.
+        return None;
+    }
+    Some(ab.len().cmp(&bb.len()))
+}
+
+/// Locale-aware natural comparison matching `compare_entries`, using
+/// [`natural_cmp_ascii_fast`] to avoid `NSString` allocations and ObjC FFI
+/// on the overwhelmingly common ASCII alphanumeric case.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    natural_cmp_ascii_fast(a, b).unwrap_or_else(|| {
+        NSString::from_str(&a.to_lowercase())
+            .localizedStandardCompare(&NSString::from_str(&b.to_lowercase()))
+            .into()
+    })
+}
+
 /// #266 unified deterministic entry comparator shared by the cached
 /// directory source and the fallback listing reader: folders before files,
 /// then locale-aware natural comparison applied to case-folded names
@@ -82,12 +153,10 @@ pub(super) fn compare_entries(
     b: &str,
     b_folder: bool,
 ) -> std::cmp::Ordering {
-    compare_keys(
-        &EntrySortKey::new(a, a_folder),
-        a,
-        &EntrySortKey::new(b, b_folder),
-        b,
-    )
+    b_folder
+        .cmp(&a_folder)
+        .then_with(|| natural_cmp(a, b))
+        .then_with(|| a.cmp(b))
 }
 
 /// #503: order a directory tab's rows under its column sort. The rows of a
@@ -111,48 +180,15 @@ pub(super) fn sort_rows(rows: &mut [Row], sort: ColumnSort) {
                 ..fields(b)
             },
             |x, y| {
-                NSString::from_str(x)
-                    .localizedStandardCompare(&NSString::from_str(y))
-                    .into()
+                natural_cmp_ascii_fast(x, y).unwrap_or_else(|| {
+                    NSString::from_str(x)
+                        .localizedStandardCompare(&NSString::from_str(y))
+                        .into()
+                })
             },
             || compare_entries(&name(&a.path), a.folder, &name(&b.path), b.folder),
         )
     });
-}
-
-/// Sort key precomputed once per entry instead of per comparison: lowering
-/// and converting to `NSString` inside every comparison cost the sort
-/// ~2·n·log₂n string allocations and Objective-C conversions for n entries
-/// (~260k of each for a 10,000-entry folder). The key holds the identical
-/// folded text, so comparing keys is bit-identical to comparing the folded
-/// names through [`compare_entries`].
-struct EntrySortKey {
-    folder: bool,
-    folded: Retained<NSString>,
-}
-
-impl EntrySortKey {
-    fn new(raw: &str, folder: bool) -> Self {
-        Self {
-            folder,
-            folded: NSString::from_str(&raw.to_lowercase()),
-        }
-    }
-}
-
-/// The single comparison core behind [`compare_entries`]: folder-first
-/// ordering, then `localizedStandardCompare` over the pre-folded keys, then
-/// the exact case-sensitive byte tie-break on the raw names.
-fn compare_keys(
-    ka: &EntrySortKey,
-    raw_a: &str,
-    kb: &EntrySortKey,
-    raw_b: &str,
-) -> std::cmp::Ordering {
-    kb.folder
-        .cmp(&ka.folder)
-        .then_with(|| ka.folded.localizedStandardCompare(&kb.folded).into())
-        .then_with(|| raw_a.cmp(raw_b))
 }
 
 /// Injectable filesystem listing seam (reused by #176 folder sizes).
@@ -277,8 +313,8 @@ pub(super) fn is_entry(row: &Row) -> bool {
 
 /// One directory read shared by the cached directory-source and the fallback
 /// listing path: builds rows and natural-sorts them (folders first). Sorting
-/// decorates each entry with its [`EntrySortKey`] once so the comparator
-/// never rebuilds lowercased `NSString`s per comparison.
+/// uses [`compare_entries`]'s pure-Rust ASCII natural fast path so typical
+/// folders never allocate `NSString`s per entry or per comparison.
 fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String, Row)>, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("{} · {e}", name(path)))?;
     let mut sniff_budget = SNIFF_BUDGET_PER_READ;
@@ -294,15 +330,8 @@ fn read_entries(path: &Path, hidden: bool, details: bool) -> Result<Vec<(String,
         let row = row_from_entry(entry, folder, details, &mut sniff_budget);
         rows.push((label.to_string_lossy().into_owned(), row));
     }
-    let mut decorated: Vec<(EntrySortKey, String, Row)> = rows
-        .into_iter()
-        .map(|(label, row)| (EntrySortKey::new(&label, row.folder), label, row))
-        .collect();
-    decorated.sort_by(|(ka, la, _), (kb, lb, _)| compare_keys(ka, la, kb, lb));
-    Ok(decorated
-        .into_iter()
-        .map(|(_, label, row)| (label, row))
-        .collect())
+    rows.sort_by(|(la, ra), (lb, rb)| compare_entries(la, ra.folder, lb, rb.folder));
+    Ok(rows)
 }
 
 /// The files of `dir` in listing order, honoring the hidden-files preference.

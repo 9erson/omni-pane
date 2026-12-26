@@ -157,16 +157,13 @@ fn file_text(path: &Path, live_buffers: &HashMap<PathBuf, String>) -> Option<Str
     omni_core::read_text(path).ok()
 }
 
-/// Non-overlapping, left-to-right byte offsets of `query` within one line,
-/// honoring the case option. Offsets always refer to the original line.
-/// Case-insensitive matching folds ASCII bytes, so offsets stay exact for
-/// every query (multi-byte UTF-8 text is matched byte-exactly); Unicode
-/// case folding is intentionally not applied because it would misalign
-/// offsets when folding changes byte lengths.
-fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
-    let mut hits = Vec::new();
+/// Appends non-overlapping, left-to-right byte offsets of `query` within one
+/// line into `hits`, honoring the case option. Offsets always refer to the
+/// original line. Reuses the caller's buffer to avoid per-line allocations.
+fn push_line_matches(line: &str, query: &FindQuery, hits: &mut Vec<usize>) {
+    hits.clear();
     if query.text.is_empty() {
-        return hits;
+        return;
     }
     let bytes = line.as_bytes();
     let needle = query.text.as_bytes();
@@ -177,13 +174,8 @@ fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
             hits.push(at);
             from = at + query.text.len();
         }
-        return hits;
+        return;
     }
-    // Case-insensitive: a match must open with the needle's first byte
-    // (either case), so candidate starts are found with a SIMD two-needle
-    // search instead of a per-byte advance. Only ASCII bytes fold, so an
-    // ASCII candidate is automatically on a char boundary; a multi-byte
-    // needle's first byte gets an explicit boundary check.
     let (first, alt) = ascii_fold_pair(needle[0]);
     let mut at = 0usize;
     while let Some(rel) = memchr::memchr2(first, alt, &bytes[at..]) {
@@ -197,17 +189,18 @@ fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
             at = start + 1;
             continue;
         }
-        // A multi-byte first byte can also be a continuation byte inside
-        // another character; those positions are not match starts.
         if needle[0] >= 0x80 && !line.is_char_boundary(start) {
             at = start + 1;
             continue;
         }
         hits.push(start);
-        // Continue past the match, which may itself end mid-character; the
-        // boundary rule above still screens the next candidates.
         at = start + needle.len();
     }
+}
+
+fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
+    let mut hits = Vec::new();
+    push_line_matches(line, query, &mut hits);
     hits
 }
 
@@ -221,6 +214,44 @@ fn ascii_fold_pair(b: u8) -> (u8, u8) {
     } else {
         (b, b)
     }
+}
+
+/// Scan one file for literal matches up to `remaining` hits, returning the
+/// matches and optional file stamp when at least one match was found.
+fn scan_one_file(
+    path: &Path,
+    live_buffers: &HashMap<PathBuf, String>,
+    query: &FindQuery,
+    remaining: usize,
+) -> (Vec<RootMatch>, Option<crate::file_watch::Stamp>, bool) {
+    let Some(text) = file_text(path, live_buffers) else {
+        return (Vec::new(), None, false);
+    };
+    let mut file_matches = Vec::new();
+    let mut hits = Vec::new();
+    let mut hit_cap = false;
+    'lines: for (index, line) in text.lines().enumerate() {
+        push_line_matches(line, query, &mut hits);
+        for &at in &hits {
+            if file_matches.len() >= remaining {
+                hit_cap = true;
+                break 'lines;
+            }
+            file_matches.push(RootMatch {
+                path: path.to_path_buf(),
+                line: index + 1,
+                column: line[..at].chars().count(),
+                preview: line.trim().to_string(),
+            });
+        }
+    }
+    let stamp = if !file_matches.is_empty() && !hit_cap {
+        let s = crate::file_watch::Stamp::read(path);
+        if s.exists { Some(s) } else { None }
+    } else {
+        None
+    };
+    (file_matches, stamp, hit_cap)
 }
 
 /// Scan the explorer roots for literal matches. Matches carry the file
@@ -240,34 +271,76 @@ pub fn scan_roots(
         roots_searched: roots.len(),
         ..ScanOutcome::default()
     };
-    for path in files {
-        let Some(text) = file_text(&path, live_buffers) else {
-            continue;
-        };
-        let mut file_matches = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            for at in line_matches(line, query) {
-                if outcome.matches.len() + file_matches.len() >= limits.max_matches {
-                    outcome.truncated = true;
-                    outcome.matches.extend(file_matches);
-                    return outcome;
-                }
-                file_matches.push(RootMatch {
-                    path: path.clone(),
-                    line: index + 1,
-                    column: line[..at].chars().count(),
-                    preview: line.trim().to_string(),
-                });
+    if files.len() <= 32 {
+        for path in files {
+            let remaining = limits.max_matches.saturating_sub(outcome.matches.len());
+            let (file_matches, stamp, hit_cap) =
+                scan_one_file(&path, live_buffers, query, remaining);
+            outcome.matches.extend(file_matches);
+            if hit_cap {
+                outcome.truncated = true;
+                return outcome;
+            }
+            if let Some(stamp) = stamp {
+                outcome.stamps.push((path, stamp));
             }
         }
-        if !file_matches.is_empty() {
-            // Stamp matched files at read time so Replace All can skip a
-            // file that changed on disk since the scan.
-            let stamp = crate::file_watch::Stamp::read(&path);
-            if stamp.exists {
-                outcome.stamps.push((path.clone(), stamp));
+        return outcome;
+    }
+
+    // Read and scan files in ordered parallel batches, preserving exact
+    // path-ordered output and stopping as soon as `max_matches` is reached.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let batch_size = (workers * 16).max(64);
+    for batch in files.chunks(batch_size) {
+        let remaining_cap = limits.max_matches.saturating_sub(outcome.matches.len());
+        let chunk_size = batch.len().div_ceil(workers);
+        let mut results: Vec<
+            Vec<(
+                PathBuf,
+                Vec<RootMatch>,
+                Option<crate::file_watch::Stamp>,
+                bool,
+            )>,
+        > = std::thread::scope(|s| {
+            let handles: Vec<_> = batch
+                .chunks(chunk_size)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|path| {
+                                let (m, st, cap) =
+                                    scan_one_file(path, live_buffers, query, remaining_cap);
+                                (path.clone(), m, st, cap)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for chunk in results.drain(..) {
+            for (path, file_matches, stamp, hit_cap) in chunk {
+                if outcome.matches.len() + file_matches.len() >= limits.max_matches {
+                    let keep = limits.max_matches.saturating_sub(outcome.matches.len());
+                    outcome.matches.extend(file_matches.into_iter().take(keep));
+                    outcome.truncated = true;
+                    return outcome;
+                }
+                if hit_cap {
+                    outcome.matches.extend(file_matches);
+                    outcome.truncated = true;
+                    return outcome;
+                }
+                outcome.matches.extend(file_matches);
+                if let Some(stamp) = stamp {
+                    outcome.stamps.push((path, stamp));
+                }
             }
-            outcome.matches.extend(file_matches);
         }
     }
     outcome

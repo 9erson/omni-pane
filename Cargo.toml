@@ -109,3 +109,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package."tiff"]
 opt-level = 3
+# wave3-P4: spreadsheet and OOXML parsing dominate xlsx_open_1m_rows and
+# docx_open_3000_para in debug builds.
+[profile.dev.package."calamine"]
+opt-level = 3
+[profile.dev.package."quick-xml"]
+opt-level = 3

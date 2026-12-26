@@ -619,6 +619,21 @@ fn push_span(runs: &mut Vec<Run>, text: &str, style: RunStyle) {
     });
 }
 
+/// Single-pass SIMD scan for the next `http://` or `https://` prefix in `rest`.
+fn find_http_scheme(rest: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    for pos in memchr::memchr_iter(b'h', bytes) {
+        let tail = &bytes[pos..];
+        if tail.starts_with(b"https://") {
+            return Some((pos, 8));
+        }
+        if tail.starts_with(b"http://") {
+            return Some((pos, 7));
+        }
+    }
+    None
+}
+
 /// Scan plain text for bare `http://` or `https://` URLs and promote them
 /// into link runs, trimming trailing sentence punctuation while preserving
 /// balanced parentheses inside URLs (e.g. Wikipedia links).
@@ -626,16 +641,9 @@ fn push_autolinked(runs: &mut Vec<Run>, text: &str, base: &RunStyle) {
     let mut cursor = 0;
     while cursor < text.len() {
         let rest = &text[cursor..];
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
-        let rel = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => {
-                push_span(runs, rest, base.clone());
-                break;
-            }
+        let Some((rel, scheme_len)) = find_http_scheme(rest) else {
+            push_span(runs, rest, base.clone());
+            break;
         };
         let start = cursor + rel;
         let preceded_by_word = text[..start]
@@ -643,11 +651,6 @@ fn push_autolinked(runs: &mut Vec<Run>, text: &str, base: &RunStyle) {
             .next_back()
             .is_some_and(|c| c.is_alphanumeric());
         let after_scheme = &text[start..];
-        let scheme_len = if after_scheme.starts_with("https://") {
-            8
-        } else {
-            7
-        };
         let raw_end = after_scheme
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
             .map_or(text.len(), |i| start + i);
