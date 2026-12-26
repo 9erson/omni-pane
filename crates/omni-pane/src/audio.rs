@@ -2741,6 +2741,9 @@ impl AudioView {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.shell.load.probed = false;
+        // A reload restarts the loading clock (#776): a stale one would
+        // flash "Loading…" on the first frame.
+
         self.shell.load.error = None;
         self.player = None;
         self.playing = false;

@@ -117,6 +117,25 @@ fn settings_report_values_state_and_headings(cx: &mut TestAppContext) {
     // per-tab toolbar control now.
     let camera = tree.node(Role::Button, "3D starting view");
     assert_eq!(camera.property("value"), "Isometric");
+    // The row must tell the truth about the persisted preset, not its
+    // neighbour's label. Redirect the settings store first so the save
+    // never touches the real one.
+    let settings_store = tempfile::tempdir().unwrap();
+    crate::set_test_settings_file(settings_store.path().join("settings.toml"));
+    opened
+        .1
+        .update(cx, |_, _, cx| {
+            opened.2.update(cx, |ws, cx| {
+                let mut settings = ws.settings.clone();
+                settings.model3d.camera = omni_core::model3d::CameraPreset::Top;
+                ws.update_preferences(settings, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tree = AccessibilityTree::read(opened.1, cx);
+    let camera = tree.node(Role::Button, "3D starting view");
+    assert_eq!(camera.property("value"), "Top");
     let system = tree.node(Role::RadioButton, "System");
     assert!(!system.property("toggled").is_null());
     tree.node(Role::TextInput, "PDF annotation author");

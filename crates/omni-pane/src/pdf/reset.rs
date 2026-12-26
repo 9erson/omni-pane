@@ -15,6 +15,9 @@ impl PdfView {
 
         // The document itself.
         self.probed = false;
+        // The reload restarts the loading clock (#776): a stale one would
+        // flash "Loading…" on the first frame.
+
         self.error = None;
         self.info = DocumentInfo::default();
         self.title = None;

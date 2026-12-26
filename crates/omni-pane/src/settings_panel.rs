@@ -778,12 +778,13 @@ fn settings_section(
 fn model3d_camera_label(settings: &Settings) -> &'static str {
     use omni_core::model3d::CameraPreset::*;
     match settings.model3d.camera {
-        Default | Front => "Isometric",
-        Back => "Front",
-        Left => "Back",
-        Right => "Left",
-        Top => "Right",
-        Bottom => "Top",
+        Default => "Isometric",
+        Front => "Front",
+        Back => "Back",
+        Left => "Left",
+        Right => "Right",
+        Top => "Top",
+        Bottom => "Bottom",
     }
 }
 

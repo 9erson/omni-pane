@@ -3059,6 +3059,9 @@ impl SheetView {
         self.shell.watch.bump();
         let generation = self.shell.watch.generation();
         self.shell.load.probed = false;
+        // A reload restarts the loading clock (#776): a stale one would
+        // flash "Loading…" on the first frame.
+
         self.shell.load.error = None;
         self.selection = None;
         self.drag_last = None;
@@ -5229,6 +5232,9 @@ impl SheetView {
     pub(crate) fn unload_for_test(&mut self, cx: &mut Context<Self>) {
         self.loaded = None;
         self.shell.load.probed = false;
+        // A reload restarts the loading clock (#776): a stale one would
+        // flash "Loading…" on the first frame.
+
         cx.notify();
     }
 
