@@ -1,5 +1,7 @@
 //! PDF pages for thumbnails and contact sheets (#643), drawn on the pdfium
-//! worker thread and waited for on the job's own thread.
+//! worker thread and waited for on the job's own thread. The worker keeps the
+//! job's document open across calls, so a rail of many pages reads the file
+//! once, not once per page.
 
 use std::path::Path;
 
@@ -8,6 +10,8 @@ use omni_core::thumbnail::PdfPages;
 
 struct WorkerPages;
 
+/// Run one engine-thread closure for callers outside the thumbnails job:
+/// conversion routes and repair still work against raw pdfium.
 pub(super) fn on_engine<T: Send + 'static>(
     body: impl FnOnce(&Pdfium) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -16,37 +20,13 @@ pub(super) fn on_engine<T: Send + 'static>(
 
 impl PdfPages for WorkerPages {
     fn page_count(&self, path: &Path) -> Result<u32, String> {
-        let path = path.to_path_buf();
-        on_engine(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_file(&path, None)
-                .map_err(format_pdfium_open_error)?;
-            Ok(u32::from(doc.pages().len()))
-        })
+        let reply = ensure_engine()?.thumb_pages(path.to_path_buf());
+        smol::block_on(reply)
     }
 
     fn render(&self, path: &Path, page: u32, longest_px: u32) -> Result<image::RgbaImage, String> {
-        let path = path.to_path_buf();
-        on_engine(move |pdfium| {
-            let doc = pdfium
-                .load_pdf_from_file(&path, None)
-                .map_err(format_pdfium_open_error)?;
-            let unreadable = || format!("Unable to render page {}", page + 1);
-            let page = u16::try_from(page)
-                .ok()
-                .and_then(|index| doc.pages().get(index).ok())
-                .ok_or_else(unreadable)?;
-            let (w, h) = (
-                f64::from(page.width().value),
-                f64::from(page.height().value),
-            );
-            let scale = f64::from(longest_px) / w.max(h).max(1.0);
-            let side = |v: f64| (v * scale).round().max(1.0) as i32;
-            let bitmap = page
-                .render_with_config(&PdfRenderConfig::new().set_fixed_size(side(w), side(h)))
-                .map_err(|_| unreadable())?;
-            Ok(bitmap.as_image().into_rgba8())
-        })
+        let reply = ensure_engine()?.thumb_render(path.to_path_buf(), page, longest_px);
+        smol::block_on(reply)
     }
 }
 

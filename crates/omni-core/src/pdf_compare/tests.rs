@@ -195,3 +195,99 @@ fn reports_summarise_visual_differences_by_page() {
     );
     assert_eq!(percent(0.000001), "<0.01%");
 }
+
+/// A deterministic pseudo-random lowercase word.
+fn random_word(state: &mut u64) -> String {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let len = 3 + (*state >> 33) as usize % 7;
+    (0..len)
+        .map(|i| (b'a' + ((*state >> (i * 5)) % 26) as u8) as char)
+        .collect()
+}
+
+/// `count` pseudo-random pages of 30 words each.
+fn random_pages(seed: u64, count: usize) -> Vec<PageTextLayout> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            let mut text = String::new();
+            for _ in 0..30 {
+                text.push_str(&random_word(&mut state));
+                text.push(' ');
+            }
+            page(text.trim_end())
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_matches_only_its_copy_among_many_lookalikes() {
+    // With hundreds of below-threshold pairs, every page must still pair with
+    // its own copy, both here and in the perf fixture's shape.
+    let a = random_pages(0x5EED_2026_000B, 60);
+    let b = random_pages(0x5EED_2026_000B, 60);
+    let found = align_pages(&a, &b);
+    assert_eq!(found.len(), 60);
+    for (index, pair) in found.iter().enumerate() {
+        assert_eq!(pair.a, Some(index), "pair {index}");
+        assert_eq!(pair.b, Some(index), "pair {index}");
+    }
+}
+
+#[test]
+fn fingerprint_overlap_matches_a_string_set_reference() {
+    // The hashed fingerprints must agree with the original word-set overlap:
+    // above the threshold they are equal; below it, the summary bound still
+    // holds (it never under-reports a page pair's similarity).
+    let pages = random_pages(0x5EED_2026_000F, 60);
+    let reference = |page: &PageTextLayout| -> std::collections::HashSet<String> {
+        let lower: Vec<String> = words(&page.text)
+            .iter()
+            .map(|w| w.text.to_lowercase())
+            .collect();
+        lower
+            .windows(2)
+            .map(|w| w.join(" "))
+            .chain(lower.iter().cloned())
+            .collect()
+    };
+    for first in pages.iter().step_by(7) {
+        let fa = Fingerprints::of(first);
+        let ra = reference(first);
+        for second in pages.iter().step_by(5) {
+            let fb = Fingerprints::of(second);
+            let rb = reference(second);
+            let exact = 2.0 * ra.intersection(&rb).count() as f32 / (ra.len() + rb.len()) as f32;
+            let hashed = similarity(&fa, &fb);
+            if ra.is_empty() && rb.is_empty() {
+                assert_eq!(hashed, SAME_PAGE);
+            } else if exact >= SAME_PAGE {
+                assert!((hashed - exact).abs() < 1e-6, "{hashed} vs {exact}");
+            } else {
+                assert!(hashed < SAME_PAGE, "{hashed} vs {exact}");
+            }
+        }
+    }
+}
+
+#[test]
+fn word_hashes_ignore_case_and_split_on_whitespace() {
+    assert_eq!(word_hash("Alpha"), word_hash("alpha"));
+    assert_ne!(word_hash("alpha"), word_hash("beta"));
+    assert_ne!(word_hash("a"), word_hash("a b"));
+}
+
+#[test]
+fn wide_comparisons_fill_their_score_matrix_across_threads() {
+    // 512 x 512 crosses the parallel-fill threshold; the walk must land on
+    // the same diagonal the single-threaded path produces.
+    let a = random_pages(0x5EED_2026_0011, 512);
+    let b = random_pages(0x5EED_2026_0011, 512);
+    let found = align_pages(&a, &b);
+    assert_eq!(found.len(), 512);
+    for (index, pair) in found.iter().enumerate() {
+        assert_eq!((pair.a, pair.b), (Some(index), Some(index)), "pair {index}");
+    }
+}

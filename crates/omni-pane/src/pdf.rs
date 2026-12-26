@@ -487,6 +487,19 @@ enum WorkerReq {
         path: PathBuf,
         reply: oneshot::Sender<Result<u32, String>>,
     },
+    /// Thumbnail and contact-sheet jobs (#643): one page count and one page
+    /// render against a document the worker keeps open across the job's
+    /// calls, instead of re-reading the file for every page.
+    ThumbPages {
+        path: PathBuf,
+        reply: oneshot::Sender<Result<u32, String>>,
+    },
+    ThumbRender {
+        path: PathBuf,
+        page: u32,
+        longest_px: u32,
+        reply: oneshot::Sender<Result<RgbaImage, String>>,
+    },
     /// Apply one page mutation (#438) to the worker document. `Undo` /
     /// `Redo` pop the worker's whole-document byte snapshots instead of
     /// mutating in place, so restored states are exact.
@@ -885,9 +898,96 @@ fn redacted_bytes(
     omni_core::pdf_redact::finish_redaction(&scrubbed, &pages)
 }
 
+/// Recent whole-document searches per document. Extracting a page's text
+/// dominates a search, so a repeat query replays the stored matches; any
+/// change to the document drops its entries.
+struct SearchCache {
+    entries: HashMap<u64, HashMap<String, Vec<SearchMatch>>>,
+}
+
+impl SearchCache {
+    /// Matches stay bounded: past a few queries per document, start over.
+    const QUERIES_PER_DOC: usize = 8;
+
+    fn remember(&mut self, doc_id: u64, query: &str, matches: Vec<SearchMatch>) {
+        let doc = self.entries.entry(doc_id).or_default();
+        if !doc.contains_key(query) && doc.len() >= Self::QUERIES_PER_DOC {
+            doc.clear();
+        }
+        doc.insert(query.to_owned(), matches);
+    }
+
+    fn replay(&self, doc_id: u64, query: &str) -> Option<Vec<SearchMatch>> {
+        self.entries
+            .get(&doc_id)
+            .and_then(|doc| doc.get(query))
+            .cloned()
+    }
+
+    fn forget_doc(&mut self, doc_id: u64) {
+        self.entries.remove(&doc_id);
+    }
+}
+
+/// The worker's one cached thumbnail document: kept open across a job's page
+/// renders so a rail or contact sheet does not re-read the file per page, and
+/// re-read when the file changes on disk. Only one is held, so worker memory
+/// stays bounded.
+fn with_thumbnail_doc<'a, T: Send>(
+    pdfium: &'a Pdfium,
+    held: &mut Option<(PathBuf, Stamp, PdfDocument<'a>)>,
+    path: &Path,
+    body: impl FnOnce(&PdfDocument<'a>) -> Result<T, String>,
+) -> Result<T, String> {
+    let stamp = Stamp::read(path);
+    match held {
+        Some((kept, _, _)) if kept != path => *held = None,
+        Some((_, at, _)) if at.changed_from(&stamp) => *held = None,
+        _ => {}
+    }
+    if held.is_none() {
+        let doc = pdfium
+            .load_pdf_from_file(path, None)
+            .map_err(format_pdfium_open_error)?;
+        *held = Some((path.to_path_buf(), stamp, doc));
+    }
+    let Some((_, _, doc)) = held.as_ref() else {
+        return Err("Unable to open the PDF for thumbnails".to_owned());
+    };
+    body(doc)
+}
+
+/// One thumbnail page at `longest_px` on the longest side, exactly as the
+/// thumbnails job drew it before the document cache existed.
+fn render_thumbnail_page(
+    doc: &PdfDocument<'_>,
+    page: u32,
+    longest_px: u32,
+) -> Result<RgbaImage, String> {
+    let unreadable = || format!("Unable to render page {}", page + 1);
+    let page = u16::try_from(page)
+        .ok()
+        .and_then(|index| doc.pages().get(index).ok())
+        .ok_or_else(unreadable)?;
+    let (w, h) = (
+        f64::from(page.width().value),
+        f64::from(page.height().value),
+    );
+    let scale = f64::from(longest_px) / w.max(h).max(1.0);
+    let side = |v: f64| (v * scale).round().max(1.0) as i32;
+    let bitmap = page
+        .render_with_config(&PdfRenderConfig::new().set_fixed_size(side(w), side(h)))
+        .map_err(|_| unreadable())?;
+    Ok(bitmap.as_image().into_rgba8())
+}
+
 fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
     let mut docs: HashMap<u64, PdfDocument<'a>> = HashMap::new();
     let mut history: HashMap<u64, DocHistory> = HashMap::new();
+    let mut search_cache = SearchCache {
+        entries: HashMap::new(),
+    };
+    let mut thumb_doc: Option<(PathBuf, Stamp, PdfDocument<'a>)> = None;
     // Documents whose pages carry redaction boxes over intact content.
     let mut marked_docs: HashSet<u64> = HashSet::new();
     while let Ok(req) = rx.recv() {
@@ -904,6 +1004,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
             } => {
                 docs.remove(&doc_id);
                 marked_docs.remove(&doc_id);
+                search_cache.forget_doc(doc_id);
                 let outcome =
                     open_document_in_worker(pdfium, &mut docs, doc_id, &path, password.as_deref());
                 let _ = reply.send(outcome);
@@ -943,7 +1044,15 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
                     let _ = reply.send(None);
                     continue;
                 };
-                let matches = search_document_in_worker(doc, &query, expected_gen, &active_gen);
+                let matches = if let Some(cached) = search_cache.replay(doc_id, &query) {
+                    Some(cached)
+                } else {
+                    let found = search_document_in_worker(doc, &query, expected_gen, &active_gen);
+                    if let Some(found) = &found {
+                        search_cache.remember(doc_id, &query, found.clone());
+                    }
+                    found
+                };
                 let _ = reply.send(matches);
             }
             WorkerReq::ExtractText {
@@ -971,6 +1080,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
             }
             WorkerReq::Close { doc_id } => {
                 docs.remove(&doc_id);
+                search_cache.forget_doc(doc_id);
             }
             WorkerReq::PrepareScan {
                 doc_id,
@@ -1010,6 +1120,23 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
                 };
                 let _ = reply.send(result);
             }
+            WorkerReq::ThumbPages { path, reply } => {
+                let result = with_thumbnail_doc(pdfium, &mut thumb_doc, &path, |doc| {
+                    Ok(u32::from(doc.pages().len()))
+                });
+                let _ = reply.send(result);
+            }
+            WorkerReq::ThumbRender {
+                path,
+                page,
+                longest_px,
+                reply,
+            } => {
+                let result = with_thumbnail_doc(pdfium, &mut thumb_doc, &path, |doc| {
+                    render_thumbnail_page(doc, page, longest_px)
+                });
+                let _ = reply.send(result);
+            }
             WorkerReq::MutatePages {
                 doc_id,
                 mutation,
@@ -1019,6 +1146,8 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
                 let result =
                     mutate_document_in_worker(pdfium, &mut docs, &mut history, doc_id, mutation);
                 if result.is_ok() {
+                    // Page content moved, so stored searches are stale.
+                    search_cache.forget_doc(doc_id);
                     if marked {
                         marked_docs.insert(doc_id);
                     } else {
@@ -8357,6 +8486,39 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn search_cache_replays_stays_bounded_and_forgets_edited_documents() {
+        let mut cache = SearchCache {
+            entries: HashMap::new(),
+        };
+        let matches = vec![SearchMatch {
+            page: 1,
+            rects: vec![NormalizedRect {
+                x: 0.,
+                y: 0.,
+                w: 0.5,
+                h: 0.5,
+            }],
+        }];
+        cache.remember(7, "alpha", matches.clone());
+        assert_eq!(cache.replay(7, "alpha"), Some(matches.clone()));
+        assert_eq!(cache.replay(7, "beta"), None);
+        assert_eq!(cache.replay(8, "alpha"), None);
+
+        // Past a few queries per document the store starts over, staying
+        // bounded without touching other documents.
+        for q in 0..12 {
+            cache.remember(7, &format!("q{q}"), Vec::new());
+        }
+        assert!(cache.entries[&7].len() <= SearchCache::QUERIES_PER_DOC);
+        assert!(cache.replay(7, "alpha").is_none(), "old queries evicted");
+
+        cache.remember(8, "alpha", matches.clone());
+        cache.forget_doc(7);
+        assert_eq!(cache.replay(7, "q3"), None, "edited doc forgotten");
+        assert_eq!(cache.replay(8, "alpha"), Some(matches));
+    }
+
+    #[::core::prelude::v1::test]
     fn zoom_ladder_steps_and_clamps() {
         // Stepping up from shrink-to-fit uses the effective scale as the base.
         let mut z = ZoomState::default();
@@ -8617,7 +8779,7 @@ mod tests {
             doc_id: 9001,
             query: "gamma".into(),
             expected_gen: 1,
-            active_gen,
+            active_gen: active_gen.clone(),
             reply,
         });
         let matches = smol::block_on(srx)
@@ -8633,6 +8795,19 @@ mod tests {
                 assert!(r.y >= 0.0 && r.y <= 1.0 && r.h > 0.0);
             }
         }
+
+        // A repeat of the same query replays the stored matches unchanged.
+        let srx = worker.request(|reply| WorkerReq::Search {
+            doc_id: 9001,
+            query: "gamma".into(),
+            expected_gen: 1,
+            active_gen: active_gen.clone(),
+            reply,
+        });
+        let replayed = smol::block_on(srx)
+            .unwrap()
+            .expect("repeat search should complete");
+        assert_eq!(replayed, matches, "replay must equal the first search");
 
         assert!(worker.send(WorkerReq::Close { doc_id: 9001 }));
 

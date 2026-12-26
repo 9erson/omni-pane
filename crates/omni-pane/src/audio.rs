@@ -722,24 +722,52 @@ struct Waveform {
 use omni_core::audio_edit::spectrum_bins as spectrum;
 
 fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Option<Waveform> {
+    decode_peaks_inner(path, expected_gen, active_gen, true)
+}
+
+/// The test seam: `false` forces every packet through the symphonia decoder,
+/// so the little-endian i16 shortcut can be checked against it exactly.
+#[cfg(test)]
+fn decode_peaks_via_decoder(
+    path: &Path,
+    expected_gen: u64,
+    active_gen: &AtomicU64,
+) -> Option<Waveform> {
+    decode_peaks_inner(path, expected_gen, active_gen, false)
+}
+
+fn decode_peaks_inner(
+    path: &Path,
+    expected_gen: u64,
+    active_gen: &AtomicU64,
+    fast_pcm: bool,
+) -> Option<Waveform> {
     let (mut track, params) = open_track(path, None).ok()?;
     let id = track.default_track()?.id;
     let total = params.n_frames.filter(|&n| n > 0)?;
     let cap = WAVEFORM_MAX_DECODE_SECS * u64::from(params.sample_rate?);
-    let mut decoder = get_codecs().make(&params, &Default::default()).ok()?;
+    let limit = cap.min(total);
+    // Little-endian 16-bit PCM carries raw samples in every packet; converting
+    // them here skips the codec's per-sample loop entirely.
+    let pcm_channels = (fast_pcm && params.codec == symphonia::core::codecs::CODEC_TYPE_PCM_S16LE)
+        .then_some(params.channels)
+        .flatten()
+        .map(symphonia::core::audio::Channels::count)
+        .filter(|&channels| channels > 0);
+    let mut decoder = None;
+    if pcm_channels.is_none() {
+        decoder = Some(get_codecs().make(&params, &Default::default()).ok()?);
+    }
     let count = usize::try_from(total.min(WAVEFORM_BUCKETS as u64)).ok()?;
     let mut wave = Waveform {
         peaks: vec![0.; count],
         spectrum: vec![[0.; 24]; count],
         ..Default::default()
     };
-    let mut frames = 0u64;
-    let mut n = 0u64;
-    let mut energy = 0.;
-    let mut window = Vec::with_capacity(64);
-    let mut previous = 0;
+    let mut fold = PeaksFold::default();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    while frames < cap.min(total) {
+    let mut interleaved: Vec<f32> = Vec::new();
+    while fold.frames < limit {
         if active_gen.load(Ordering::Relaxed) != expected_gen {
             return None;
         }
@@ -749,66 +777,69 @@ fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Optio
         if packet.track_id() != id {
             continue;
         }
-        let Ok(decoded) = decoder.decode(&packet) else {
-            break;
-        };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count();
-        if channels == 0 {
-            break;
-        }
-        if wave.channels.is_empty() {
-            wave.channels = vec![vec![0.; count]; channels.min(8)];
-        }
-        let len = decoded.frames().max(1);
-        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(len as u64, spec));
-        if buf.capacity() < len * channels {
-            *buf = SampleBuffer::new(len as u64, spec);
-        }
-        buf.copy_interleaved_ref(decoded);
-        for frame in buf.samples().chunks_exact(channels) {
-            if frames >= cap.min(total) {
+        let mut channels = 0usize;
+        let samples: &[f32] = if let Some(pcm_channels) = pcm_channels {
+            channels = pcm_channels;
+            interleaved.clear();
+            interleaved.reserve(packet.buf().len() / 2);
+            for pair in packet.buf().chunks_exact(2) {
+                interleaved.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_768.0);
+            }
+            interleaved.truncate(interleaved.len() - interleaved.len() % channels);
+            &interleaved[..]
+        } else {
+            let Some(decoder) = decoder.as_mut() else {
+                break;
+            };
+            let Ok(decoded) = decoder.decode(&packet) else {
+                break;
+            };
+            let spec = *decoded.spec();
+            channels = spec.channels.count();
+            if channels == 0 {
                 break;
             }
-            let b = (frames as u128 * count as u128 / total as u128) as usize;
-            if b != previous {
-                wave.spectrum[previous] = spectrum(&window);
-                previous = b;
-                window.clear();
+            let len = decoded.frames().max(1);
+            let buf = sample_buf.get_or_insert_with(|| SampleBuffer::new(len as u64, spec));
+            if buf.capacity() < len * channels {
+                *buf = SampleBuffer::new(len as u64, spec);
             }
-            if window.len() < 64 {
-                window.push(frame[0]);
-            }
-            for (i, &sample) in frame.iter().enumerate() {
-                let v = sample.abs();
-                if !v.is_finite() {
-                    continue;
-                }
-                if let Some(channel) = wave.channels.get_mut(i) {
-                    channel[b] = channel[b].max(v);
-                }
-                wave.peaks[b] = wave.peaks[b].max(v);
-                wave.peak = wave.peak.max(v);
-                wave.clipped += u64::from(v >= CLIP_THRESHOLD);
-                energy += f64::from(v).powi(2);
-                n += 1;
-            }
-            frames += 1;
+            buf.copy_interleaved_ref(decoded);
+            buf.samples()
+        };
+        if !fold.fold(
+            &mut wave,
+            samples,
+            channels,
+            count,
+            total,
+            limit,
+            expected_gen,
+            active_gen,
+        ) {
+            return None;
         }
     }
-    if frames == 0 {
+    if fold.frames == 0 {
         return None;
     }
-    wave.spectrum[previous] = spectrum(&window);
-    wave.coverage = frames as f64 / total as f64;
-    wave.rms = (energy / n.max(1) as f64).sqrt();
+    // Mono files only folded the per-bucket maxima: the single lane mirrors
+    // them exactly.
+    if !fold.lanes_written && wave.channels.len() == 1 {
+        wave.channels[0] = wave.peaks.clone();
+    }
+    wave.spectrum[fold.previous] = spectrum(&fold.window);
+    wave.coverage = fold.frames as f64 / total as f64;
+    wave.rms = (fold.energy / fold.samples.max(1) as f64).sqrt();
+    let peak = wave.peaks.iter().copied().fold(0f32, f32::max);
+    wave.peak = peak;
     for lane in std::iter::once(&mut wave.peaks).chain(wave.channels.iter_mut()) {
-        lane.truncate(previous + 1);
+        lane.truncate(fold.previous + 1);
         for peak in lane {
             *peak /= wave.peak.max(1e-6);
         }
     }
-    wave.spectrum.truncate(previous + 1);
+    wave.spectrum.truncate(fold.previous + 1);
     Some(wave)
 }
 
@@ -827,6 +858,107 @@ fn visible_bar_peaks(peaks: &[f32], bar_count: usize) -> Vec<f32> {
             peaks[start..end].iter().fold(0.0_f32, |m, &p| m.max(p))
         })
         .collect()
+}
+
+/// Folding state for one `decode_peaks` pass over interleaved samples.
+#[derive(Default)]
+struct PeaksFold {
+    frames: u64,
+    samples: u64,
+    energy: f64,
+    clipped: u64,
+    /// The bucket the last frame landed in.
+    previous: usize,
+    /// First-channel samples of the current bucket, for the spectrum.
+    window: Vec<f32>,
+    /// Current bucket, and `frames*count - bucket*total` so the bucket index
+    /// advances with an add-and-carry instead of a per-frame wide division.
+    bucket: usize,
+    numer: u64,
+    /// Whether any per-channel lane took a sample; mono files skip the lanes.
+    lanes_written: bool,
+}
+
+impl PeaksFold {
+    /// Fold interleaved `samples` into `wave`. `false` = cancelled.
+    fn fold(
+        &mut self,
+        wave: &mut Waveform,
+        samples: &[f32],
+        channels: usize,
+        count: usize,
+        total: u64,
+        limit: u64,
+        expected_gen: u64,
+        active_gen: &AtomicU64,
+    ) -> bool {
+        for frame in samples.chunks_exact(channels) {
+            if self.frames >= limit {
+                return true;
+            }
+            if active_gen.load(Ordering::Relaxed) != expected_gen {
+                return false;
+            }
+            if wave.channels.is_empty() {
+                wave.channels = vec![vec![0.; count]; channels.min(8)];
+            }
+            let b = self.bucket;
+            if b != self.previous {
+                wave.spectrum[self.previous] = spectrum(&self.window);
+                self.previous = b;
+                self.window.clear();
+            }
+            if self.window.len() < 64 {
+                self.window.push(frame[0]);
+            }
+            let mono = channels == 1;
+            let peaks = &mut wave.peaks[b];
+            if mono {
+                for &sample in frame {
+                    let v = sample.abs();
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    if v > *peaks {
+                        *peaks = v;
+                    }
+                    self.clipped += u64::from(v >= CLIP_THRESHOLD);
+                    self.energy += f64::from(v) * f64::from(v);
+                    self.samples += 1;
+                }
+            } else {
+                let lanes = wave.channels.as_mut_slice();
+                for (i, &sample) in frame.iter().enumerate() {
+                    let v = sample.abs();
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    if let Some(lane) = lanes.get_mut(i) {
+                        self.lanes_written = true;
+                        let cell = &mut lane[b];
+                        if v > *cell {
+                            *cell = v;
+                        }
+                    }
+                    if v > *peaks {
+                        *peaks = v;
+                    }
+                    self.clipped += u64::from(v >= CLIP_THRESHOLD);
+                    self.energy += f64::from(v) * f64::from(v);
+                    self.samples += 1;
+                }
+            }
+            self.frames += 1;
+            // Advance to the next frame's bucket; `numer` holds
+            // `frames*count - bucket*total`, so this is an add-and-carry.
+            self.numer += count as u64;
+            while self.numer >= total {
+                self.numer -= total;
+                self.bucket += 1;
+            }
+        }
+        true
+    }
 }
 
 // ---- Pure display helpers --------------------------------------------------
@@ -3882,6 +4014,68 @@ fn baseline_reverify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small mono 16-bit PCM WAV with varied samples, so peak/rms/spectrum
+    /// all carry real values.
+    fn write_test_wav(path: &std::path::Path, frames: usize) {
+        use std::io::Write as _;
+        let mut out = std::io::BufWriter::new(fs::File::create(path).unwrap());
+        out.write_all(b"RIFF").unwrap();
+        out.write_all(&((36 + frames * 2) as u32).to_le_bytes())
+            .unwrap();
+        out.write_all(b"WAVEfmt ").unwrap();
+        out.write_all(&16u32.to_le_bytes()).unwrap();
+        out.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+        out.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        out.write_all(&8000u32.to_le_bytes()).unwrap();
+        out.write_all(&16000u32.to_le_bytes()).unwrap();
+        out.write_all(&2u16.to_le_bytes()).unwrap();
+        out.write_all(&16u16.to_le_bytes()).unwrap();
+        out.write_all(b"data").unwrap();
+        out.write_all(&(frames as u32 * 2).to_le_bytes()).unwrap();
+        for frame in 0..frames {
+            let sample: i16 = match frame % 7 {
+                0 => 20_000,
+                1 => -32_767,
+                2 => 0,
+                3 => 123,
+                4 => -456,
+                5 => 32_767,
+                _ => ((frame % 13) as i16 - 6) * 1_000,
+            };
+            out.write_all(&sample.to_le_bytes()).unwrap();
+        }
+        out.flush().unwrap();
+    }
+
+    #[test]
+    fn pcm_shortcut_decodes_identically_to_the_symphonia_decoder() {
+        let dir = std::env::temp_dir().join(format!("omni-audio-peaks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("peaks.wav");
+        // Past one spectrum window so bucket changes and window flushes run.
+        write_test_wav(&path, 512);
+        let active = Arc::new(AtomicU64::new(1));
+        let shortcut = decode_peaks(&path, 1, &active).expect("shortcut peaks");
+        let decoded = decode_peaks_via_decoder(&path, 1, &active).expect("decoder peaks");
+        assert_eq!(shortcut.coverage, decoded.coverage);
+        assert_eq!(shortcut.peak, decoded.peak);
+        assert_eq!(shortcut.rms, decoded.rms, "same accumulation order");
+        assert_eq!(shortcut.clipped, decoded.clipped);
+        assert_eq!(shortcut.peaks.len(), decoded.peaks.len());
+        assert_eq!(shortcut.channels.len(), decoded.channels.len());
+        for (index, (a, b)) in shortcut
+            .peaks
+            .iter()
+            .zip(&decoded.peaks)
+            .chain(shortcut.channels[0].iter().zip(&decoded.channels[0]))
+            .enumerate()
+        {
+            assert_eq!(a, b, "peak lane sample {index}");
+        }
+        assert_eq!(shortcut.spectrum, decoded.spectrum, "spectrum buckets");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn wav_saves_publish_through_the_shared_flow_and_leave_no_debris() {

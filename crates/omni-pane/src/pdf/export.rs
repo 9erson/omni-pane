@@ -333,57 +333,86 @@ impl Export {
     }
 
     fn images(&self, doc: &PdfDocument<'_>) -> Result<String, String> {
+        const ENCODE_THREADS: usize = 4;
+        /// Pages held at once stay near 100 MB even at the 16 MP page cap.
+        const RASTER_PIXEL_BUDGET: u64 = 24_000_000;
+        let png = self.format == Format::Png;
+        let ext = if png { "png" } else { "jpg" };
         let mut first = None;
-        for (written, &index) in self.pages.iter().enumerate() {
-            let result = (|| {
-                self.check()?;
-                let size = doc
-                    .pages()
-                    .page_size(index as u16)
-                    .map_err(|_| "Cannot read page dimensions")?;
-                let (w, h) = (
-                    (size.width().value * 2.).round().max(1.) as u32,
-                    (size.height().value * 2.).round().max(1.) as u32,
-                );
-                if w > 8192 || h > 8192 || w * h > 16_777_216 {
-                    return Err("Page too large for 2× export".to_owned());
-                }
-                let mut raster = raster_page_in_worker(doc, index, w, h)?;
-                for px in raster.bgra.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
-                let image = RgbaImage::from_raw(raster.width, raster.height, raster.bgra)
-                    .ok_or("Invalid raster")?;
-                let png = self.format == Format::Png;
-                let ext = if png { "png" } else { "jpg" };
-                self.write(&format!("-page-{}.{ext}", index + 1), |file| {
-                    let mut writer = std::io::BufWriter::new(file);
-                    if png {
-                        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-                        image::DynamicImage::ImageRgba8(image).write_with_encoder(
-                            PngEncoder::new_with_quality(
-                                &mut writer,
-                                CompressionType::Default,
-                                FilterType::Up,
-                            ),
-                        )
-                    } else {
-                        let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
-                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90)
-                            .encode_image(&rgb)
+        let mut saved = 0usize;
+        let mut stop: Option<(String, u32)> = None;
+        let mut at = 0;
+        while at < self.pages.len() && stop.is_none() {
+            // Raster a window of pages on the worker, then encode them side
+            // by side: the encoder, not pdfium, is the slow half of a PNG
+            // batch, and it runs off the engine thread.
+            let mut batch: Vec<(u32, RgbaImage)> = Vec::new();
+            let mut budget = 0u64;
+            while at < self.pages.len() && batch.len() < ENCODE_THREADS {
+                let index = self.pages[at];
+                let image = (|| {
+                    self.check()?;
+                    let size = doc
+                        .pages()
+                        .page_size(index as u16)
+                        .map_err(|_| "Cannot read page dimensions")?;
+                    let (w, h) = (
+                        (size.width().value * 2.).round().max(1.) as u32,
+                        (size.height().value * 2.).round().max(1.) as u32,
+                    );
+                    if w > 8192 || h > 8192 || w * h > 16_777_216 {
+                        return Err("Page too large for 2× export".to_owned());
                     }
-                    .map_err(|e| e.to_string())?;
-                    writer.flush().map_err(|e| e.to_string())
-                })
-            })()
-            .map_err(|e| {
-                format!(
-                    "{e} · {written}/{} saved, stopped at page {}",
-                    self.pages.len(),
-                    index + 1
-                )
-            })?;
-            first.get_or_insert(result);
+                    let mut raster = raster_page_in_worker(doc, index, w, h)?;
+                    for px in raster.bgra.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                    }
+                    RgbaImage::from_raw(raster.width, raster.height, raster.bgra)
+                        .ok_or_else(|| "Invalid raster".to_owned())
+                })();
+                match image {
+                    Ok(image) => {
+                        let pixels = u64::from(image.width()) * u64::from(image.height());
+                        if !batch.is_empty() && budget + pixels > RASTER_PIXEL_BUDGET {
+                            break;
+                        }
+                        budget += pixels;
+                        batch.push((index, image));
+                        at += 1;
+                    }
+                    Err(e) => {
+                        stop = Some((e, index));
+                        break;
+                    }
+                }
+            }
+            let encoded = Self::encode_batch(&batch, png);
+            for ((index, _), bytes) in batch.iter().zip(encoded) {
+                let written = bytes.and_then(|bytes| {
+                    self.write(&format!("-page-{}.{ext}", index + 1), |file| {
+                        let mut writer = std::io::BufWriter::new(file);
+                        writer.write_all(&bytes).map_err(|e| e.to_string())?;
+                        writer.flush().map_err(|e| e.to_string())
+                    })
+                });
+                match written {
+                    Ok(path) => {
+                        saved += 1;
+                        first.get_or_insert(path);
+                    }
+                    Err(e) => {
+                        stop = Some((e, *index));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((e, index)) = stop {
+            return Err(format!(
+                "{e} · {saved}/{} saved, stopped at page {}",
+                self.pages.len(),
+                index + 1
+            ));
         }
         if self.pages.len() == 1 {
             return Ok(format!("Saved {}", name(&first.unwrap())));
@@ -393,6 +422,49 @@ impl Export {
             self.pages.len(),
             name(&first.unwrap())
         ))
+    }
+
+    /// Encode each page's pixels on its own thread; pages write to disk in
+    /// page order afterwards, so failures surface exactly where the
+    /// per-page loop surfaced them.
+    fn encode_batch(batch: &[(u32, RgbaImage)], png: bool) -> Vec<Result<Vec<u8>, String>> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(_, image)| {
+                    scope.spawn(move || -> Result<Vec<u8>, String> {
+                        let mut bytes = Vec::new();
+                        if png {
+                            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                            // Fast compression keeps the batch off the
+                            // deflate slow path; the Up filter still suits
+                            // page-shaped content.
+                            image::DynamicImage::ImageRgba8(image.clone())
+                                .write_with_encoder(PngEncoder::new_with_quality(
+                                    &mut bytes,
+                                    CompressionType::Fast,
+                                    FilterType::Up,
+                                ))
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+                            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                                .encode_image(&rgb)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(bytes)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Encoder thread stopped".to_owned()))
+                })
+                .collect()
+        })
     }
 
     fn extract(&self, doc: &PdfDocument<'_>) -> Result<String, String> {

@@ -124,6 +124,27 @@ impl WorkerClient {
     pub(super) fn probe(&self, path: PathBuf) -> Reply<Result<u32, String>> {
         self.call(|reply| WorkerReq::ProbeFile { path, reply })
     }
+
+    /// Thumbnail-job page count against the worker's cached thumbnail
+    /// document, so a rail build opens the file once instead of per page.
+    pub(super) fn thumb_pages(&self, path: PathBuf) -> Reply<Result<u32, String>> {
+        self.call(|reply| WorkerReq::ThumbPages { path, reply })
+    }
+
+    /// One thumbnail page through the worker's cached thumbnail document.
+    pub(super) fn thumb_render(
+        &self,
+        path: PathBuf,
+        page: u32,
+        longest_px: u32,
+    ) -> Reply<Result<RgbaImage, String>> {
+        self.call(|reply| WorkerReq::ThumbRender {
+            path,
+            page,
+            longest_px,
+            reply,
+        })
+    }
 }
 
 /// Lets a request lapse once the view has moved past `expected`.

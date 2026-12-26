@@ -3,7 +3,6 @@
 //! comparator and the report. GPUI- and PDFium-free: the caller supplies each
 //! page's text layout and rasters.
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use image::{Rgba, RgbaImage};
@@ -130,42 +129,151 @@ fn words(text: &str) -> Vec<Word<'_>> {
         .collect()
 }
 
-fn fingerprint(page: &PageTextLayout) -> HashSet<String> {
-    let lower: Vec<String> = words(&page.text)
+/// FNV-1a over bytes, seeded so unigrams and bigrams share one mixer.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+    bytes
         .iter()
-        .map(|w| w.text.to_lowercase())
-        .collect();
-    // Word pairs keep two pages of the same vocabulary apart.
-    lower
-        .windows(2)
-        .map(|w| w.join(" "))
-        .chain(lower.iter().cloned())
-        .collect()
+        .fold(seed, |h, b| (h ^ u64::from(*b)).wrapping_mul(FNV_PRIME))
 }
 
-fn similarity(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
-    if a.is_empty() && b.is_empty() {
+/// splitmix64 finalizer, so near-identical words spread over the whole range.
+fn avalanche(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
+/// The hash of one word lowercased, without building the lowercase copy.
+fn word_hash(word: &str) -> u64 {
+    let mut h = FNV_OFFSET;
+    for c in word.chars().flat_map(char::to_lowercase) {
+        let mut buf = [0u8; 4];
+        h = fnv1a(h, c.encode_utf8(&mut buf).as_bytes());
+    }
+    avalanche(h)
+}
+
+/// One page's fingerprint: every word and word pair hashed once, kept as a
+/// sorted vector for exact overlap counts and a 4096-bit summary for a cheap
+/// upper bound on the overlap of two pages that share nothing.
+struct Fingerprints {
+    /// Sorted, deduplicated unigram and bigram hashes.
+    sorted: Vec<u64>,
+    bits: [u64; 64],
+    bits_count: u32,
+}
+
+impl Fingerprints {
+    fn of(page: &PageTextLayout) -> Self {
+        let word_hashes: Vec<u64> = words(&page.text)
+            .iter()
+            .map(|w| word_hash(w.text))
+            .collect();
+        // Word pairs keep two pages of the same vocabulary apart.
+        let mut hashes: Vec<u64> = word_hashes.clone();
+        hashes.extend(
+            word_hashes
+                .windows(2)
+                .map(|pair| avalanche(fnv1a(pair[0], &pair[1].to_le_bytes()))),
+        );
+        let mut bits = [0u64; 64];
+        for &h in &hashes {
+            let slot = (h % 4096) as usize;
+            bits[slot / 64] |= 1 << (slot % 64);
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        Fingerprints {
+            bits_count: bits.iter().map(|b| b.count_ones()).sum(),
+            bits,
+            sorted: hashes,
+        }
+    }
+}
+
+fn similarity(a: &Fingerprints, b: &Fingerprints) -> f32 {
+    if a.sorted.is_empty() && b.sorted.is_empty() {
         // Scans without text pair up by position.
         return SAME_PAGE;
     }
-    let shared = a.intersection(b).count();
-    2.0 * shared as f32 / (a.len() + b.len()) as f32
+    // Shared summary bits bound the shared words from above (shared words
+    // imply shared bits, and the bit counts never exceed the set sizes), so a
+    // summary Dice below the threshold rules the pair out without a merge.
+    let shared_bits = a
+        .bits
+        .iter()
+        .zip(b.bits)
+        .map(|(&x, y)| (x & y).count_ones())
+        .sum::<u32>();
+    let bound = 2.0 * shared_bits as f32 / (a.bits_count + b.bits_count) as f32;
+    if bound < SAME_PAGE {
+        return bound;
+    }
+    let shared = a
+        .sorted
+        .iter()
+        .filter(|h| b.sorted.binary_search(h).is_ok())
+        .count();
+    2.0 * shared as f32 / (a.sorted.len() + b.sorted.len()) as f32
 }
 
 /// Match pages by their words, keeping both orders. Unmatched runs that sit
 /// between the same two matches are paired by position, so a rewritten page
 /// reads as changed; what is left over was inserted or removed.
 pub fn align_pages(a: &[PageTextLayout], b: &[PageTextLayout]) -> Vec<PagePair> {
-    let fa: Vec<_> = a.iter().map(fingerprint).collect();
-    let fb: Vec<_> = b.iter().map(fingerprint).collect();
+    let fa: Vec<_> = a.iter().map(Fingerprints::of).collect();
+    let fb: Vec<_> = b.iter().map(Fingerprints::of).collect();
     let (n, m) = (fa.len(), fb.len());
     let width = m + 1;
     let mut best = vec![0f32; (n + 1) * width];
     let mut score = vec![0f32; n * m];
+    {
+        // Every cell is independent, so wide comparisons fill the score
+        // matrix across threads; the walk itself stays sequential.
+        let wide = n.saturating_mul(m) >= 256 * 1024;
+        let threads = if wide {
+            std::thread::available_parallelism().map_or(1, |p| p.get().min(16).min(n.max(1)))
+        } else {
+            1
+        };
+        if threads <= 1 {
+            for i in 0..n {
+                for (j, cell) in score[i * m..(i + 1) * m].iter_mut().enumerate() {
+                    *cell = similarity(&fa[i], &fb[j]);
+                }
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let chunk = n.div_ceil(threads);
+                let mut slice = &mut score[..];
+                let mut start = 0;
+                while start < n {
+                    let upto = (start + chunk).min(n);
+                    let (head, tail) = slice.split_at_mut((upto - start) * m);
+                    let (fa, fb) = (&fa, &fb);
+                    scope.spawn(move || {
+                        for i in start..upto {
+                            let row = &mut head[(i - start) * m..(i - start + 1) * m];
+                            for (j, cell) in row.iter_mut().enumerate() {
+                                *cell = similarity(&fa[i], &fb[j]);
+                            }
+                        }
+                    });
+                    start = upto;
+                    slice = tail;
+                }
+            });
+        }
+    }
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            let s = similarity(&fa[i], &fb[j]);
-            score[i * m + j] = s;
+            let s = score[i * m + j];
             let skip = best[(i + 1) * width + j].max(best[i * width + j + 1]);
             best[i * width + j] = if s >= SAME_PAGE {
                 skip.max(s + best[(i + 1) * width + j + 1])
