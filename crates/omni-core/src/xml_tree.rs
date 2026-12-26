@@ -101,27 +101,72 @@ fn attr_ranges(open: &str, name: &str) -> Option<(std::ops::Range<usize>, std::o
 impl XmlTree {
     pub fn parse(source: &str) -> Result<Self> {
         let doc = roxmltree::Document::parse(source)?;
+        let root = doc.root_element();
         let mut tree = Self {
-            nodes: Vec::new(),
-            prolog: String::new(),
-            epilog: String::new(),
+            nodes: Vec::with_capacity((source.len() / 24).max(16)),
+            prolog: source[..root.range().start].to_owned(),
+            epilog: source[root.range().end..].to_owned(),
             root: 0,
         };
-        let root = doc.root_element();
-        tree.prolog = source[..root.range().start].to_owned();
-        tree.epilog = source[root.range().end..].to_owned();
         tree.root = tree.import(root, source, None);
         ensure!(
-            tree.serialize() == source,
+            tree.matches_source(source),
             "This document's XML cannot be edited without rewriting it"
         );
         Ok(tree)
     }
 
+    /// Streams the parsed slices against `source` in place to confirm a
+    /// lossless round-trip without allocating a full serialized copy.
+    fn matches_source(&self, source: &str) -> bool {
+        let bytes = source.as_bytes();
+        let mut at = 0usize;
+        let mut check = |chunk: &str| {
+            let chunk = chunk.as_bytes();
+            if bytes[at..].starts_with(chunk) {
+                at += chunk.len();
+                true
+            } else {
+                false
+            }
+        };
+        if !check(&self.prolog) {
+            return false;
+        }
+        enum Step {
+            Open(NodeId),
+            Close(NodeId),
+        }
+        let mut steps = Vec::with_capacity(64);
+        steps.push(Step::Open(self.root));
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Open(id) => {
+                    let node = &self.nodes[id];
+                    if !check(&node.open) {
+                        return false;
+                    }
+                    if !node.close.is_empty() {
+                        steps.push(Step::Close(id));
+                    }
+                    steps.extend(node.children.iter().rev().map(|c| Step::Open(*c)));
+                }
+                Step::Close(id) => {
+                    if !check(&self.nodes[id].close) {
+                        return false;
+                    }
+                }
+            }
+        }
+        check(&self.epilog) && at == bytes.len()
+    }
+
     fn import(&mut self, node: roxmltree::Node, source: &str, parent: Option<NodeId>) -> NodeId {
         // Iterative, so hostile nesting cannot exhaust the stack.
         let first = self.nodes.len();
-        let mut pending = vec![(node, parent)];
+        let mut pending = Vec::with_capacity(64);
+        pending.push((node, parent));
+        let mut children = Vec::new();
         while let Some((node, parent)) = pending.pop() {
             let raw = &source[node.range()];
             let (name, open, close) = if node.is_element() {
@@ -153,8 +198,9 @@ impl XmlTree {
             if let Some(parent) = parent {
                 self.nodes[parent].children.push(id);
             }
-            let children: Vec<_> = node.children().collect();
-            pending.extend(children.into_iter().rev().map(|child| (child, Some(id))));
+            children.clear();
+            children.extend(node.children());
+            pending.extend(children.drain(..).rev().map(|child| (child, Some(id))));
         }
         first
     }

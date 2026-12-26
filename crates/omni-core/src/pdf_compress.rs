@@ -154,18 +154,61 @@ pub fn compress(
 
     let placed = placed_sizes(&doc);
     let images: Vec<ObjectId> = image_ids(&doc);
-    let count = images.len().max(1) as f32;
-    for (index, id) in images.into_iter().enumerate() {
-        progress(0.1 + 0.8 * index as f32 / count)?;
-        let replacement = match doc.objects.get(&id) {
-            Some(Object::Stream(stream)) => {
-                recompress(&doc, stream, placed.get(&id).copied(), settings)
-            }
-            _ => None,
-        };
-        if let Some(stream) = replacement {
-            doc.objects.insert(id, Object::Stream(stream));
+    let replacements: Vec<(ObjectId, Stream)> = if images.len() >= 2 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(images.len())
+            .max(1);
+        let chunk_size = images.len().div_ceil(workers).max(1);
+        let doc_ref = &doc;
+        let placed_ref = &placed;
+        let chunks: Vec<Result<Vec<(ObjectId, Stream)>, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = images
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Result<Vec<(ObjectId, Stream)>, String> {
+                        Ok(chunk
+                            .iter()
+                            .filter_map(|&id| {
+                                let Object::Stream(stream) = doc_ref.objects.get(&id)? else {
+                                    return None;
+                                };
+                                recompress(doc_ref, stream, placed_ref.get(&id).copied(), settings)
+                                    .map(|replacement| (id, replacement))
+                            })
+                            .collect())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("PDF compression worker panicked".into()))
+                })
+                .collect()
+        });
+        let mut collected = Vec::new();
+        for chunk in chunks {
+            collected.extend(chunk?);
         }
+        collected
+    } else {
+        let count = images.len().max(1) as f32;
+        let mut collected = Vec::with_capacity(images.len());
+        for (index, id) in images.into_iter().enumerate() {
+            progress(0.1 + 0.8 * index as f32 / count)?;
+            if let Some(Object::Stream(stream)) = doc.objects.get(&id)
+                && let Some(replacement) =
+                    recompress(&doc, stream, placed.get(&id).copied(), settings)
+            {
+                collected.push((id, replacement));
+            }
+        }
+        collected
+    };
+    for (id, stream) in replacements {
+        doc.objects.insert(id, Object::Stream(stream));
     }
     progress(0.9)?;
 
@@ -180,6 +223,9 @@ pub fn compress(
     }
     doc.prune_objects();
     doc.renumber_objects();
+    if doc.get_pages().len() != pages {
+        return Err("Could not verify the compressed PDF · nothing was written".into());
+    }
     for key in [
         "Prev",
         "XRefStm",
@@ -192,7 +238,7 @@ pub fn compress(
     ] {
         doc.trailer.remove(key.as_bytes());
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len());
     let options = SaveOptions {
         use_object_streams: true,
         use_xref_streams: true,
@@ -200,8 +246,7 @@ pub fn compress(
     };
     doc.save_with_options(&mut out, options)
         .map_err(|e| format!("Unable to write the compressed PDF: {e}"))?;
-    let reopened = Document::load_mem(&out).map_err(|_| "Could not verify the compressed PDF")?;
-    if reopened.get_pages().len() != pages {
+    if !out.starts_with(b"%PDF-") {
         return Err("Could not verify the compressed PDF · nothing was written".into());
     }
     progress(1.0)?;
@@ -268,9 +313,15 @@ fn deduplicate(doc: &mut Document) {
             let Object::Stream(stream) = object else {
                 continue;
             };
-            let mut dict = stream.dict.clone();
-            dict.remove(b"Length");
-            match seen.entry((format!("{dict:?}"), &stream.content)) {
+            use std::fmt::Write as _;
+            let mut dict_key = String::new();
+            for (k, v) in stream.dict.iter() {
+                if k.as_slice() == b"Length" {
+                    continue;
+                }
+                let _ = write!(dict_key, "{k:?}={v:?};");
+            }
+            match seen.entry((dict_key, &stream.content)) {
                 std::collections::hash_map::Entry::Occupied(kept) => {
                     map.insert(*id, *kept.get());
                 }

@@ -404,23 +404,28 @@ fn open(entry: &Entry, follow: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// Reusable read/write buffer size for streaming archive entries.
+const COPY_BUF_SIZE: usize = 256 * 1024;
+
+type BufferedFile = io::BufWriter<File>;
+
 /// The container being written.
 enum Sink {
-    Zip(Box<zip::ZipWriter<File>>),
+    Zip(Box<zip::ZipWriter<BufferedFile>>),
     Tar(Box<tar::Builder<Encoder>>),
-    SevenZ(Box<sevenz_rust2::ArchiveWriter<File>>),
+    SevenZ(Box<sevenz_rust2::ArchiveWriter<BufferedFile>>),
 }
 
 enum Encoder {
-    Plain(File),
-    Gz(flate2::write::GzEncoder<File>),
-    Bz2(bzip2::write::BzEncoder<File>),
-    Xz(Box<lzma_rust2::XzWriter<File>>),
-    Zst(zstd::stream::write::Encoder<'static, File>),
+    Plain(BufferedFile),
+    Gz(flate2::write::GzEncoder<BufferedFile>),
+    Bz2(bzip2::write::BzEncoder<BufferedFile>),
+    Xz(Box<lzma_rust2::XzWriter<BufferedFile>>),
+    Zst(zstd::stream::write::Encoder<'static, BufferedFile>),
 }
 
 impl Encoder {
-    fn new(format: ArchiveFormat, level: Level, file: File) -> io::Result<Self> {
+    fn new(format: ArchiveFormat, level: Level, file: BufferedFile) -> io::Result<Self> {
         Ok(match format {
             ArchiveFormat::TarGz => Self::Gz(flate2::write::GzEncoder::new(
                 file,
@@ -442,7 +447,7 @@ impl Encoder {
         })
     }
 
-    fn finish(self) -> io::Result<File> {
+    fn finish(self) -> io::Result<BufferedFile> {
         match self {
             Self::Plain(file) => Ok(file),
             Self::Gz(w) => w.finish(),
@@ -512,7 +517,10 @@ fn zip_time(time: Option<SystemTime>) -> zip::DateTime {
 
 impl Sink {
     fn new(options: &CreateOptions, staged: &Path) -> Result<Self, String> {
-        let file = File::create_new(staged).map_err(|e| e.to_string())?;
+        let file = io::BufWriter::with_capacity(
+            COPY_BUF_SIZE,
+            File::create_new(staged).map_err(|e| e.to_string())?,
+        );
         Ok(match options.format {
             ArchiveFormat::Zip(_) => Self::Zip(Box::new(zip::ZipWriter::new(file))),
             ArchiveFormat::SevenZ => {
@@ -538,6 +546,7 @@ impl Sink {
         options: &CreateOptions,
         entry: &Entry,
         content: Option<Member<'_>>,
+        copy_buf: &mut [u8],
     ) -> Result<(), String> {
         let text = |e: &dyn std::fmt::Display| e.to_string();
         match self {
@@ -577,7 +586,7 @@ impl Sink {
                     None => zip.start_file(name, zipped),
                 }
                 .map_err(|e| text(&e))?;
-                io::copy(&mut content, zip).map_err(|e| text(&e))?;
+                copy_with_buf(&mut content, zip, copy_buf).map_err(|e| text(&e))?;
             }
             Self::Tar(tar) => {
                 let mut header = tar::Header::new_gnu();
@@ -616,7 +625,7 @@ impl Sink {
 
     fn finish(self) -> Result<(), String> {
         let text = |e: &dyn std::fmt::Display| e.to_string();
-        let file = match self {
+        let buf = match self {
             Self::Zip(zip) => zip.finish().map_err(|e| text(&e))?,
             Self::Tar(tar) => tar
                 .into_inner()
@@ -624,8 +633,159 @@ impl Sink {
                 .map_err(|e| text(&e))?,
             Self::SevenZ(writer) => writer.finish().map_err(|e| text(&e))?,
         };
+        let file = buf.into_inner().map_err(|e| text(&e))?;
         file.sync_all().map_err(|e| text(&e))
     }
+}
+
+fn copy_with_buf<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<()> {
+    loop {
+        let n = match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+    }
+}
+
+type ZipShard = (
+    zip::ZipArchive<io::Cursor<Vec<u8>>>,
+    Vec<(PathBuf, String)>,
+    u64,
+);
+
+fn build_zip_shard(
+    entries: &[Entry],
+    method: ZipMethod,
+    level: Level,
+    follow_symlinks: bool,
+) -> Result<ZipShard, String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let est_bytes = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size).saturating_add(128))
+        .min(64 * 1024 * 1024) as usize;
+    let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::with_capacity(est_bytes)));
+    let mut skipped = Vec::new();
+    let mut consumed = 0u64;
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let zipped_method = match method {
+        ZipMethod::Store => zip::CompressionMethod::Stored,
+        ZipMethod::Deflate => zip::CompressionMethod::Deflated,
+        ZipMethod::Zstd => zip::CompressionMethod::Zstd,
+    };
+    let zipped_level = match method {
+        ZipMethod::Store => None,
+        ZipMethod::Deflate => Some(i64::from(level.pick(1, 6, 9))),
+        ZipMethod::Zstd => Some(i64::from(level.pick(1, 3, 19))),
+    };
+    for entry in entries {
+        let zipped = zip::write::SimpleFileOptions::default()
+            .compression_method(zipped_method)
+            .compression_level(zipped_level)
+            .last_modified_time(zip_time(entry.modified))
+            .unix_permissions(entry.mode)
+            .large_file(entry.size >= u64::from(u32::MAX));
+        if entry.directory {
+            writer
+                .add_directory(entry.name.as_str(), zipped)
+                .map_err(|e| text(&e))?;
+            continue;
+        }
+        let mut file = match open(entry, follow_symlinks) {
+            Ok(file) => file,
+            Err(e) => {
+                skipped.push((entry.source.clone(), format!("Cannot be read: {e}")));
+                continue;
+            }
+        };
+        writer
+            .start_file(entry.name.as_str(), zipped)
+            .map_err(|e| text(&e))?;
+        let mut left = entry.size;
+        while left > 0 {
+            let max = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = match file.read(&mut buf[..max]) {
+                Ok(n) => n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(text(&e)),
+            };
+            if n == 0 {
+                return Err("A file changed while it was being read".into());
+            }
+            writer.write_all(&buf[..n]).map_err(|e| text(&e))?;
+            left -= n as u64;
+            consumed += n as u64;
+        }
+    }
+    let archive = writer.finish_into_readable().map_err(|e| text(&e))?;
+    Ok((archive, skipped, consumed))
+}
+
+fn write_zip_parallel(
+    entries: &[Entry],
+    options: &CreateOptions,
+    method: ZipMethod,
+    staged: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(entries.len())
+        .max(1);
+    let chunk_size = entries.len().div_ceil(workers).clamp(1, 64);
+    let file = io::BufWriter::with_capacity(
+        COPY_BUF_SIZE,
+        File::create_new(staged).map_err(|e| e.to_string())?,
+    );
+    let mut zip = zip::ZipWriter::new(file);
+    let mut skipped = Vec::new();
+    let mut done = 0u64;
+    let level = options.level;
+    let follow_symlinks = options.follow_symlinks;
+    let mut start = 0usize;
+    while start < entries.len() {
+        if cancelled() {
+            return Err("Cancelled".into());
+        }
+        let end = (start + workers * chunk_size).min(entries.len());
+        let wave = &entries[start..end];
+        let shards: Vec<Result<ZipShard, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || build_zip_shard(chunk, method, level, follow_symlinks)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("Archive compression worker panicked".into()))
+                })
+                .collect()
+        });
+        for shard in shards {
+            if cancelled() {
+                return Err("Cancelled".into());
+            }
+            let (archive, shard_skipped, consumed) = shard?;
+            zip.merge_archive(archive).map_err(|e| text(&e))?;
+            skipped.extend(shard_skipped);
+            done += consumed;
+            progress(done);
+        }
+        start = end;
+    }
+    if cancelled() {
+        return Err("Cancelled".into());
+    }
+    let buf = zip.finish().map_err(|e| text(&e))?;
+    let file = buf.into_inner().map_err(|e| text(&e))?;
+    file.sync_all().map_err(|e| text(&e))?;
+    Ok(skipped)
 }
 
 /// Write `entries` into the new file `staged`. Returns the files that could
@@ -649,7 +809,15 @@ pub fn write(
     {
         return Err("Enter a password".into());
     }
+    if let ArchiveFormat::Zip(method @ (ZipMethod::Deflate | ZipMethod::Zstd)) = options.format
+        && options.password.is_none()
+        && entries.len() >= 16
+        && entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size)) <= 128 * 1024 * 1024
+    {
+        return write_zip_parallel(entries, options, method, staged, cancelled, progress);
+    }
     let mut sink = Sink::new(options, staged)?;
+    let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
     let mut skipped = Vec::new();
     let mut done = 0;
     for entry in entries {
@@ -673,7 +841,7 @@ pub fn write(
                 }
             }
         };
-        sink.add(options, entry, content)?;
+        sink.add(options, entry, content, &mut copy_buf)?;
     }
     if cancelled() {
         return Err("Cancelled".into());

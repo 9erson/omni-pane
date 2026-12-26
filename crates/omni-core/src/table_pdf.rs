@@ -66,6 +66,9 @@ impl Table {
 
 /// Monospace columns a line takes; East Asian and emoji characters take two.
 fn units(line: &str) -> usize {
+    if line.is_ascii() {
+        return line.len();
+    }
     line.chars()
         .map(|c| if c >= '\u{2e80}' { 2 } else { 1 })
         .sum()
@@ -107,15 +110,39 @@ fn split(widths: &[usize], room: usize) -> Vec<std::ops::Range<usize>> {
     groups
 }
 
+fn write_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
 fn row(out: &mut String, cells: &[String], columns: std::ops::Range<usize>, tag: &str) {
     out.push_str("<tr>");
     for i in columns {
-        let text = cells.get(i).map_or("", String::as_str);
-        let text = text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
-        let _ = write!(out, "<{tag}>{text}</{tag}>");
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        if let Some(text) = cells.get(i) {
+            write_escaped(out, text);
+        }
+        out.push_str("</");
+        out.push_str(tag);
+        out.push('>');
     }
     out.push_str("</tr>");
 }
@@ -153,8 +180,16 @@ pub fn document(
         .map_or(1.0, |v| setup.printable_width() / f64::from(v));
     // A little short of the sheet, so WebKit never breaks a page of its own.
     let height = (setup.page_size().1 - 2.0 * setup.margin) / shrink * 0.95;
-    let mut body = String::new();
+    let text_bytes: usize = tables
+        .iter()
+        .flat_map(|t| t.header.iter().chain(&t.rows))
+        .flat_map(|r| r.iter())
+        .map(String::len)
+        .sum();
+    let mut body = String::with_capacity(text_bytes + cells * 12 + 256);
     for (table, widths) in tables.iter().zip(&widths) {
+        let escaped_name = (tables.len() > 1)
+            .then(|| table.name.replace('&', "&amp;").replace('<', "&lt;"));
         let groups = if fit {
             std::iter::once(0..widths.len()).collect()
         } else {
@@ -175,9 +210,10 @@ pub fn document(
                 .collect();
             for page in paginate(&heights, room) {
                 body.push_str("<section>");
-                if tables.len() > 1 {
-                    let name = table.name.replace('&', "&amp;").replace('<', "&lt;");
-                    let _ = write!(body, "<h2>{name}</h2>");
+                if let Some(name) = &escaped_name {
+                    body.push_str("<h2>");
+                    body.push_str(name);
+                    body.push_str("</h2>");
                 }
                 let total: usize = widths[columns.clone()].iter().sum();
                 let _ = write!(body, "<table style=\"width:{total}px\"><colgroup>");

@@ -776,28 +776,85 @@ pub fn find_matches(text: &str, query: &str, match_case: bool) -> Vec<std::ops::
             .map(|(at, found)| at..at + found.len())
             .collect();
     }
-    let folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(first) = text[from..].chars().next() {
-        let mut wanted = folded.iter();
-        let mut end = from;
-        // A character may fold to several; a match covers whole characters.
-        for ch in text[from..].chars() {
-            if wanted.as_slice().is_empty() || !ch.to_lowercase().all(|c| wanted.next() == Some(&c))
-            {
+    if text.is_ascii() && query.is_ascii() {
+        let hay = text.as_bytes();
+        let needle_len = query.len();
+        if hay.len() < needle_len {
+            return Vec::new();
+        }
+        let needle = query.as_bytes().to_ascii_lowercase();
+        let first_lower = needle[0];
+        let first_upper = first_lower.to_ascii_uppercase();
+        let same_case = first_lower == first_upper;
+        let limit = hay.len() - needle_len;
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos <= limit {
+            let slice = &hay[pos..=limit];
+            let found = if same_case {
+                memchr::memchr(first_lower, slice)
+            } else {
+                memchr::memchr2(first_lower, first_upper, slice)
+            };
+            let Some(rel) = found else {
                 break;
-            }
-            end += ch.len_utf8();
-            if wanted.as_slice().is_empty() {
-                out.push(from..end);
-                break;
+            };
+            let at = pos + rel;
+            if needle_len == 1 || hay[at + 1..at + needle_len].eq_ignore_ascii_case(&needle[1..]) {
+                out.push(at..at + needle_len);
+                pos = at + needle_len;
+            } else {
+                pos = at + 1;
             }
         }
-        from = match out.last() {
-            Some(found) if found.start == from => end,
-            _ => from + first.len_utf8(),
+        return out;
+    }
+    // Non-ASCII fallback: fold the haystack once, recording original char
+    // boundaries so multi-char case folds only match whole characters.
+    let mut needle = String::with_capacity(query.len());
+    for ch in query.chars() {
+        for lc in ch.to_lowercase() {
+            needle.push(lc);
+        }
+    }
+    let mut lower = String::with_capacity(text.len());
+    let mut boundaries: Vec<(usize, usize)> = Vec::with_capacity(text.len() + 1);
+    for (orig_start, ch) in text.char_indices() {
+        boundaries.push((lower.len(), orig_start));
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+    }
+    boundaries.push((lower.len(), text.len()));
+
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let lower_bytes = lower.as_bytes();
+    let needle_len = needle.len();
+    let mut out = Vec::new();
+    let mut l_pos = 0;
+    let mut ci = 0;
+    while l_pos + needle_len <= lower_bytes.len() {
+        let Some(rel) = finder.find(&lower_bytes[l_pos..]) else {
+            break;
         };
+        let l_at = l_pos + rel;
+        let l_end = l_at + needle_len;
+        while ci < boundaries.len() && boundaries[ci].0 < l_at {
+            ci += 1;
+        }
+        if ci < boundaries.len() && boundaries[ci].0 == l_at {
+            let mut cj = ci;
+            while cj < boundaries.len() && boundaries[cj].0 < l_end {
+                cj += 1;
+            }
+            if cj < boundaries.len() && boundaries[cj].0 == l_end {
+                out.push(boundaries[ci].1..boundaries[cj].1);
+                l_pos = l_end;
+                ci = cj;
+                continue;
+            }
+        }
+        l_pos = l_at + 1;
     }
     out
 }

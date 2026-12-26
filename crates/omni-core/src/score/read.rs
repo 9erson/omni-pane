@@ -31,9 +31,27 @@ pub struct Reading<'a> {
 /// beyond repair is read up to that point; both are reported.
 pub fn read(source: &str) -> Reading<'_> {
     let mut problems = Problems::default();
-    let text = well_formed(source, &mut problems);
-    let doc = text.as_deref().and_then(|text| parse(text).ok());
-    let Some((text, doc)) = text.as_ref().zip(doc) else {
+    if declares_entities(source) {
+        let at = source.find("<!ENTITY").unwrap_or(0);
+        let line = source[..at].matches('\n').count() + 1;
+        problems.add(line, None, NO_ENTITIES);
+        return Reading {
+            score: Score {
+                diagnostics: problems.finish(0),
+                ..Default::default()
+            },
+            engravable: None,
+        };
+    }
+    if let Ok(doc) = parse(source) {
+        let (score, partwise) = read_parsed(source, doc.root_element(), problems);
+        let music = !score.measures.is_empty();
+        return Reading {
+            engravable: music.then(|| partwise.map_or(Cow::Borrowed(source), Cow::Owned)),
+            score,
+        };
+    }
+    let Some(text) = well_formed(source, &mut problems) else {
         return Reading {
             score: Score {
                 diagnostics: problems.finish(0),
@@ -42,19 +60,37 @@ pub fn read(source: &str) -> Reading<'_> {
             engravable: None,
         };
     };
-    let root = doc.root_element();
+    let Ok(doc) = parse(&text) else {
+        return Reading {
+            score: Score {
+                diagnostics: problems.finish(0),
+                ..Default::default()
+            },
+            engravable: None,
+        };
+    };
+    let (score, partwise) = read_parsed(&text, doc.root_element(), problems);
+    let music = !score.measures.is_empty();
+    drop(doc);
+    Reading {
+        engravable: music.then(|| partwise.map_or(text, Cow::Owned)),
+        score,
+    }
+}
+
+fn read_parsed(text: &str, root: Node, mut problems: Problems) -> (Score, Option<String>) {
     let timewise = match root.tag_name().name() {
         "score-partwise" => false,
         "score-timewise" => true,
         other => {
             problems.add(1, None, format!("<{other}> is not a MusicXML score"));
-            return Reading {
-                score: Score {
+            return (
+                Score {
                     diagnostics: problems.finish(0),
                     ..Default::default()
                 },
-                engravable: None,
-            };
+                None,
+            );
         }
     };
     let lines = Lines::new(text);
@@ -67,25 +103,20 @@ pub fn read(source: &str) -> Reading<'_> {
     });
     let Some((parts, partwise)) = converted else {
         problems.add(1, None, "The timewise score is too large to convert");
-        return Reading {
-            score: Score {
+        return (
+            Score {
                 diagnostics: problems.finish(0),
                 ..Default::default()
             },
-            engravable: None,
-        };
+            None,
+        );
     };
     let score = Reader {
         lines: &lines,
         problems,
     }
     .score(root, &parts);
-    let music = !score.measures.is_empty();
-    drop(doc);
-    Reading {
-        engravable: music.then(|| partwise.map_or_else(|| text.clone(), Cow::Owned)),
-        score,
-    }
+    (score, partwise)
 }
 
 /// Entities expand without limit, and their nodes point back into the DOCTYPE
@@ -149,12 +180,10 @@ struct Lines(Vec<usize>);
 
 impl Lines {
     fn new(text: &str) -> Self {
-        let breaks = text.bytes().enumerate().filter(|(_, b)| *b == b'\n');
-        Self(
-            std::iter::once(0)
-                .chain(breaks.map(|(i, _)| i + 1))
-                .collect(),
-        )
+        let mut starts = Vec::with_capacity(text.len() / 40 + 1);
+        starts.push(0);
+        starts.extend(memchr::memchr_iter(b'\n', text.as_bytes()).map(|i| i + 1));
+        Self(starts)
     }
 
     fn of(&self, node: Node) -> usize {
@@ -341,8 +370,34 @@ pub(super) fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, '
     node.children().find(|c| c.has_tag_name(name))
 }
 
+/// Trimmed text of a simple single-text-node element without allocation.
+fn raw_text<'a, 'i>(node: Node<'a, 'i>) -> Option<&'a str> {
+    let mut children = node.children();
+    let first = children.next()?;
+    if children.next().is_some() || !first.is_text() {
+        return None;
+    }
+    let trimmed = first.text()?.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Zero-allocation text view for simple elements, falling back to [`text_of`].
+fn text_cow<'a, 'i>(node: Node<'a, 'i>) -> Option<Cow<'a, str>> {
+    if let Some(raw) = raw_text(node)
+        && raw.bytes().all(|b| b > b' ' && b < 0x7f)
+    {
+        return Some(Cow::Borrowed(raw));
+    }
+    text_of(node).map(Cow::Owned)
+}
+
 /// The element's text on one line, or `None` when blank.
 pub(super) fn text_of(node: Node) -> Option<String> {
+    if let Some(raw) = raw_text(node)
+        && raw.bytes().all(|b| b > b' ' && b < 0x7f)
+    {
+        return Some(raw.to_owned());
+    }
     let text: String = node
         .descendants()
         .filter(Node::is_text)
@@ -640,7 +695,9 @@ impl Reader<'_> {
             match node.tag_name().name() {
                 "attributes" => {
                     self.attributes(node, number, running);
-                    let declared = child_text(node, "staves").and_then(|t| t.parse().ok());
+                    let declared = child(node, "staves")
+                        .and_then(text_cow)
+                        .and_then(|t| t.parse().ok());
                     staves = staves.max(declared.unwrap_or(1));
                 }
                 "note" => {
@@ -702,9 +759,10 @@ impl Reader<'_> {
         if let Some(fifths) = child(node, "key").and_then(|key| child(key, "fifths")) {
             let minor = fifths
                 .parent()
-                .and_then(|key| child_text(key, "mode"))
-                .is_some_and(|mode| matches!(mode.as_str(), "minor" | "aeolian"));
-            match text_of(fifths).and_then(|t| t.parse().ok()) {
+                .and_then(|key| child(key, "mode"))
+                .and_then(text_cow)
+                .is_some_and(|mode| matches!(mode.as_ref(), "minor" | "aeolian"));
+            match text_cow(fifths).and_then(|t| t.parse().ok()) {
                 Some(fifths) => running.key = Some(Key { fifths, minor }),
                 None => self.invalid(fifths, number),
             }
@@ -730,11 +788,18 @@ impl Reader<'_> {
         let Some(pitch) = child(note, "pitch") else {
             return;
         };
-        let step = child_text(pitch, "step").unwrap_or_default();
-        let octave = child_text(pitch, "octave").unwrap_or_default();
-        let known = matches!(step.as_str(), "A" | "B" | "C" | "D" | "E" | "F" | "G")
-            && matches!(octave.parse::<u8>(), Ok(0..=9));
+        let step = child(pitch, "step").and_then(text_cow);
+        let octave = child(pitch, "octave").and_then(text_cow);
+        let known = matches!(
+            step.as_deref(),
+            Some("A" | "B" | "C" | "D" | "E" | "F" | "G")
+        ) && matches!(
+            octave.as_deref().and_then(|o| o.parse::<u8>().ok()),
+            Some(0..=9)
+        );
         if !known {
+            let step = step.as_deref().unwrap_or_default();
+            let octave = octave.as_deref().unwrap_or_default();
             let message = format!("“{step}{octave}” is not a pitch");
             self.problems.add(self.lines.of(pitch), number, message);
         }
@@ -749,7 +814,7 @@ impl Reader<'_> {
         };
         let Some(value) = positive(duration) else {
             // Zero is allowed in practice, for hidden or cue material.
-            if text_of(duration).and_then(|t| t.parse().ok()) != Some(0f64) {
+            if text_cow(duration).and_then(|t| t.parse().ok()) != Some(0f64) {
                 self.invalid(duration, number);
             }
             return 0.;
@@ -764,7 +829,7 @@ impl Reader<'_> {
 }
 
 fn positive(node: Node) -> Option<f64> {
-    let value: f64 = text_of(node)?.parse().ok()?;
+    let value: f64 = text_cow(node)?.parse().ok()?;
     (value.is_finite() && value > 0.).then_some(value)
 }
 
@@ -783,7 +848,7 @@ fn time(node: Node) -> Option<Time> {
     }
     let (mut labels, mut quarters) = (Vec::new(), 0f64);
     for (beats, unit) in elements(node, "beats").zip(elements(node, "beat-type")) {
-        let (beats, unit) = (text_of(beats)?, text_of(unit)?);
+        let (beats, unit) = (text_cow(beats)?, text_cow(unit)?);
         let mut count = 0f64;
         for beat in beats.split('+') {
             count += beat.trim().parse::<f64>().ok()?;

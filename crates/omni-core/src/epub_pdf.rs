@@ -71,39 +71,112 @@ pub struct PaginatedBook {
     pub truncated: bool,
 }
 
-/// Wraps one logical line into rendered lines of at most [`MAX_LINE_CHARS`].
-/// Words longer than the column are truncated; the overflow is dropped.
-fn wrap_line(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
+struct Paginator {
+    pages: Vec<PageLines>,
+    current: Vec<String>,
+    truncated: bool,
+}
+
+impl Paginator {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            current: Vec::with_capacity(LINES_PER_PAGE),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, line: String) -> bool {
+        if self.pages.len() >= MAX_PDF_PAGES {
+            self.truncated = true;
+            return false;
+        }
+        if self.current.len() == LINES_PER_PAGE {
+            let full = std::mem::replace(&mut self.current, Vec::with_capacity(LINES_PER_PAGE));
+            self.pages.push(PageLines { lines: full });
+            if self.pages.len() >= MAX_PDF_PAGES {
+                self.truncated = true;
+                return false;
+            }
+        }
+        self.current.push(line);
+        true
+    }
+
+    fn finish(mut self) -> PaginatedBook {
+        if !self.current.is_empty() {
+            if self.pages.len() < MAX_PDF_PAGES {
+                self.pages.push(PageLines {
+                    lines: self.current,
+                });
+            } else {
+                self.truncated = true;
+            }
+        }
+        PaginatedBook {
+            pages: self.pages,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Wraps one logical line into rendered lines of at most [`MAX_LINE_CHARS`],
+/// streaming them directly into `paginator`. Words longer than the column are
+/// truncated; the overflow is dropped. Returns `false` if pagination hit
+/// [`MAX_PDF_PAGES`].
+fn wrap_line_into(line: &str, paginator: &mut Paginator) -> bool {
+    let mut emitted = false;
     for logical in line.split('\n') {
         let mut current = String::new();
+        let mut current_chars = 0usize;
         for word in logical.split_whitespace() {
-            if word.chars().count() > MAX_LINE_CHARS {
+            let word_chars = if word.is_ascii() {
+                word.len()
+            } else {
+                word.chars().count()
+            };
+            if word_chars > MAX_LINE_CHARS {
                 if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
+                    if !paginator.push(std::mem::take(&mut current)) {
+                        return false;
+                    }
+                    emitted = true;
+                    current_chars = 0;
                 }
                 let truncated: String = word.chars().take(MAX_LINE_CHARS).collect();
-                out.push(truncated);
+                if !paginator.push(truncated) {
+                    return false;
+                }
+                emitted = true;
                 continue;
             }
-            if !current.is_empty()
-                && current.chars().count() + 1 + word.chars().count() > MAX_LINE_CHARS
-            {
-                out.push(std::mem::take(&mut current));
+            if !current.is_empty() && current_chars + 1 + word_chars > MAX_LINE_CHARS {
+                if !paginator.push(std::mem::take(&mut current)) {
+                    return false;
+                }
+                emitted = true;
+                current_chars = 0;
             }
-            if !current.is_empty() {
+            if current.is_empty() {
+                current.reserve(logical.len().min(MAX_LINE_CHARS));
+            } else {
                 current.push(' ');
+                current_chars += 1;
             }
             current.push_str(word);
+            current_chars += word_chars;
         }
         if !current.is_empty() {
-            out.push(current);
+            if !paginator.push(current) {
+                return false;
+            }
+            emitted = true;
         }
     }
-    if out.is_empty() {
-        out.push(String::new());
+    if !emitted && !paginator.push(String::new()) {
+        return false;
     }
-    out
+    true
 }
 
 /// Paginates chapter texts into bounded Letter-page line layouts.
@@ -112,56 +185,34 @@ fn wrap_line(line: &str) -> Vec<String> {
 /// counts themselves via [`count_readable`]. Pagination stops at
 /// [`MAX_PDF_PAGES`] with [`PaginatedBook::truncated`] set.
 pub fn paginate_chapters(chapters: &[EpubChapter]) -> PaginatedBook {
-    let mut pages: Vec<PageLines> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut truncated = false;
+    let mut paginator = Paginator::new();
 
     for (ci, chapter) in chapters.iter().enumerate() {
-        let mut logical: Vec<String> = Vec::new();
-        if !chapter.title.trim().is_empty() {
-            logical.extend(wrap_line(&chapter.title));
+        if !chapter.title.trim().is_empty() && !wrap_line_into(&chapter.title, &mut paginator) {
+            break;
         }
+        let mut stopped = false;
         for line in chapter.text.lines() {
-            if line.trim().is_empty() {
-                logical.push(String::new());
+            let ok = if line.trim().is_empty() {
+                paginator.push(String::new())
             } else {
-                logical.extend(wrap_line(line));
-            }
-        }
-        // Blank line between chapters, not after the last one.
-        if ci + 1 < chapters.len() {
-            logical.push(String::new());
-        }
-
-        for line in logical {
-            if pages.len() >= MAX_PDF_PAGES {
-                truncated = true;
+                wrap_line_into(line, &mut paginator)
+            };
+            if !ok {
+                stopped = true;
                 break;
             }
-            if current.len() == LINES_PER_PAGE {
-                pages.push(PageLines {
-                    lines: std::mem::take(&mut current),
-                });
-                if pages.len() >= MAX_PDF_PAGES {
-                    truncated = true;
-                    break;
-                }
-            }
-            current.push(line);
         }
-        if truncated {
+        if stopped {
+            break;
+        }
+        // Blank line between chapters, not after the last one.
+        if ci + 1 < chapters.len() && !paginator.push(String::new()) {
             break;
         }
     }
-    if !current.is_empty() {
-        if pages.len() < MAX_PDF_PAGES {
-            pages.push(PageLines { lines: current });
-        } else {
-            truncated = true;
-        }
-    }
 
-    PaginatedBook { pages, truncated }
+    paginator.finish()
 }
 
 /// How many of the given chapters carry readable body text.
