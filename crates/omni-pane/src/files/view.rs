@@ -433,8 +433,6 @@ impl Files {
             EditKind::Move => folder.display().to_string(),
             _ => String::new(),
         };
-        // #406: borrowed by the deferred selection batch below; the
-        // input closure takes ownership of the value itself.
         let rename_value = value.clone();
         if kind == EditKind::NewFolder
             && self.history.current().is_none()
@@ -455,18 +453,9 @@ impl Files {
             input.focus(w, cx)
         });
         // #372: Rename renders inline inside the target row instead
-        // of the top-bar input strip. Scroll the target row into
-        // view, then schedule a deferred selection batch so typing
-        // replaces the filename — #406: ⌘A followed by one synthetic
-        // shift-left per extension character shrinks the selection to
-        // just the stem, so typing keeps the extension; with no
-        // extension the burst degenerates to plain ⌘A. Gated on the
-        // input still holding focus when the keystrokes land.
+        // of the top-bar input strip, so scroll that row into view. #406:
+        // the stem starts selected, so typing keeps the extension.
         if kind == EditKind::Rename {
-            // #406: the selection shrinks one keystroke per extension
-            // grapheme, not per byte or scalar — multi-scalar
-            // graphemes (combining accents, ZWJ emoji, flags) move one
-            // step each, matching gpui's shift-left granularity.
             let slot = inline_rename_slot(
                 self.edit.as_ref(),
                 self.selected_section,
@@ -474,30 +463,12 @@ impl Files {
                 &self.rows,
             );
             let is_dir = slot.is_some_and(|i| self.rows[i].folder);
-            let stem_graphemes = rename::rename_preselect(&rename_value, is_dir)
-                .map(|r| rename_value[..r.end].graphemes(true).count())
-                .unwrap_or_else(|| rename_value.graphemes(true).count());
-            let shift_lefts = rename_value.graphemes(true).count() - stem_graphemes;
             if let Some(i) = slot {
                 self.scroll.scroll_to_item(i, ScrollStrategy::Center);
             }
-            if let Ok(select_all) = gpui::Keystroke::parse("cmd-a") {
-                let shift_left = gpui::Keystroke::parse("shift-left").ok();
-                let mut batch = vec![select_all];
-                if let Some(shift_left) = shift_left {
-                    for _ in 0..shift_lefts {
-                        batch.push(shift_left.clone());
-                    }
-                }
-                let rename_input = self.input.read(cx).focus_handle(cx);
-                w.defer(cx, move |w, cx| {
-                    if rename_input.is_focused(w) {
-                        for k in batch {
-                            w.dispatch_keystroke(k, cx);
-                        }
-                    }
-                });
-            }
+            self.input.update(cx, |input, cx| {
+                rename::select_stem(input, &rename_value, is_dir, cx)
+            });
         }
         cx.notify()
     }

@@ -1,5 +1,5 @@
-//! Pure, GPUI-free rename validation and inline-edit state transitions shared
-//! by the file explorer, active tab title pencil (#201), and inspector pencil (#202).
+//! Rename validation, inline-edit state transitions and the field's initial
+//! selection, shared by the file explorer, active tab title pencil (#201), and inspector pencil (#202).
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,19 @@ pub(crate) fn rename_preselect(name: &str, is_dir: bool) -> Option<Range<usize>>
         return None;
     }
     Some(0..path.file_stem()?.len())
+}
+
+/// Preselect what typing should replace in a rename field that holds `name`.
+/// Set on the input itself: ⌘A sent as a keystroke is an app command that runs
+/// after the keys queued behind it.
+pub(crate) fn select_stem(
+    input: &mut gpui_component::input::InputState,
+    name: &str,
+    is_dir: bool,
+    cx: &mut gpui::Context<gpui_component::input::InputState>,
+) {
+    let stem = rename_preselect(name, is_dir).unwrap_or(0..name.len());
+    input.set_selected_range(stem, cx);
 }
 
 /// Check for an existing sibling file, folder, or symlink before issuing the

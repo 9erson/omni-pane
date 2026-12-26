@@ -6184,7 +6184,6 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "toml 0.9.12+spec-1.1.0",
- "unicode-segmentation",
  "url",
  "usvg 0.45.1",
  "zip 4.2.0",

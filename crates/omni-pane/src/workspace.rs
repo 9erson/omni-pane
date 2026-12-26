@@ -850,10 +850,12 @@ impl Workspace {
             return;
         }
         let current_name = name(&path);
+        let is_dir = path.is_dir();
         let input = cx.new(|cx| gpui_component::input::InputState::new(w, cx));
         input.update(cx, |input, cx| {
-            input.set_text(current_name, w, cx);
+            input.set_text(current_name.clone(), w, cx);
             input.focus(w, cx);
+            crate::files::rename::select_stem(input, &current_name, is_dir, cx);
         });
         let sub = cx.subscribe_in(&input, w, |this, _input, event, w, cx| match event {
             gpui_component::input::InputEvent::PressEnter { .. } => {

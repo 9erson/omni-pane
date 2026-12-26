@@ -167,3 +167,43 @@ fn a_restored_session_draft_also_refuses_to_overwrite(cx: &mut TestAppContext) {
         "changed elsewhere\n"
     );
 }
+
+/// Under the real keymap, where ⌘A is an app command.
+#[gpui::test]
+fn renaming_in_the_explorer_keeps_the_extension(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("report.txt", "x");
+    let root = path.parent().unwrap().to_path_buf();
+    h.update(cx, |ws, w, cx| {
+        if !ws.state.explorer() {
+            ws.run(Command::Explorer, w, cx);
+        }
+        ws.explorer.update(cx, |files, cx| files.add_root(root, cx));
+    });
+    let explorer = h.workspace.read_with(cx, |ws, _| ws.explorer.clone());
+    h.update(cx, |_, w, cx| {
+        explorer.update(cx, |files, cx| {
+            files.run_verb(Command::RenameFile, path.clone(), w, cx)
+        });
+    });
+    h.keys(cx, "n");
+    explorer.read_with(cx, |files, cx| {
+        assert_eq!(files.inline_input_for_test().read(cx).value(), "n.txt");
+    });
+}
+
+#[gpui::test]
+fn renaming_a_tab_keeps_the_extension(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("report.txt", "x");
+    h.open(cx, &path);
+    h.update(cx, |ws, w, cx| {
+        let id = ws.state.current();
+        ws.run(Command::RenameTab(id), w, cx);
+    });
+    h.keys(cx, "n");
+    h.workspace.read_with(cx, |ws, cx| {
+        let rename = ws.inline_rename.as_ref().expect("still renaming");
+        assert_eq!(rename.input.read(cx).value(), "n.txt");
+    });
+}
