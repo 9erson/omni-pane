@@ -56,7 +56,7 @@ const FAILED: &[(&str, &str, &[u8])] = &[
 
 fn files(kind: &str) -> PathBuf {
     let wav = omni_core::audio_edit::AudioBuffer::new(8000, 1, vec![0.25; 800])
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap();
     let dir = folder(
         &format!("inspector-{kind}"),

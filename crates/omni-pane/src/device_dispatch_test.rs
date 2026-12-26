@@ -1,5 +1,5 @@
 //! Screenshot, scanner and Continuity Camera import tests (#461): the
-//! registry carries the five Utilities rows, the File menu offers them
+//! registry carries the six Utilities rows, the File menu offers them
 //! beside the creation verbs, and windowed dispatch lands captures and
 //! picked files in staged, dirty, saveable tabs — or raises the honest
 //! pill (denied Screen Recording permission, failed capture, junk file)

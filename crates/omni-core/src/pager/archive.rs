@@ -965,8 +965,8 @@ pub(super) fn browse(
     } else {
         None
     };
-    // #402 retired the raw `content.xml` body extraction for `.odt`: those
-    // files route to the doc viewer now, so only `.odp` keeps it here.
+    // `.odt` files route to the doc viewer, so only `.odp` keeps the raw
+    // `content.xml` body extraction here.
     let body = |name: &str| match extension {
         "odp" => name == "content.xml",
         "pptx" => name

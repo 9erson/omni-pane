@@ -1129,8 +1129,7 @@ mod tests {
 
     // --- differential tests: the fast scanner must agree with serde_json
     // byte-for-byte on everything it accepts, and bail (falling back to
-    // serde) on everything else. The legacy helpers replicate the original
-    // implementation exactly.
+    // serde) on everything else.
 
     fn legacy_format(text: &str) -> Result<String, JsonError> {
         let value =

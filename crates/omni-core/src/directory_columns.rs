@@ -6,7 +6,7 @@
 //! directory view both consume this model so they can never drift apart.
 //! Layout state is ephemeral and resolved per render; it is never persisted.
 //!
-//! Draggable borders and double-click reset belong to follow-up #226.
+//! Draggable borders and double-click reset are implemented here.
 
 /// Name is the flexible leading column; it never shrinks below this floor.
 pub const NAME_MIN_WIDTH: f32 = 120.0;

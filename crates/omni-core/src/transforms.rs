@@ -561,11 +561,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sort_lines_is_stable_and_expands_partial_line_selections() {
+    fn sort_lines_sorts_ascending_and_expands_partial_line_selections() {
         let text = "pear\nApple\npear\nbanana\n";
         // Ascending lexicographic (byte order: uppercase before
-        // lowercase); the two equal "pear" lines keep their original
-        // relative order (stable).
+        // lowercase); the two byte-equal "pear" lines are
+        // indistinguishable, so the unstable sort's tie order is not
+        // observable.
         let sorted = sort_lines(text, None);
         assert_eq!(sorted, "Apple\nbanana\npear\npear\n");
         let discriminating = "b\na\nab\nB\n";

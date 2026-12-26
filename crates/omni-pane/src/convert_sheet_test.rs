@@ -300,7 +300,7 @@ fn convert_sheet_supports_return_to_run_from_filter_input(cx: &mut TestAppContex
 #[gpui::test]
 fn convert_sheet_reports_missing_audio_encoder_and_blocks_dispatch(cx: &mut TestAppContext) {
     let wav = omni_core::audio_edit::AudioBuffer::new(44100, 1, vec![0.0; 1024])
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap();
     let partial_ffmpeg = ToolCapabilities::with([(
         ToolId::Ffmpeg,

@@ -286,7 +286,7 @@ pub fn note_anchor_in_points(
 // Shapes live in normalized page space (`0.0..=1.0`, `y` from the top),
 // exactly like the drag rectangles above, so every screen mapping and
 // rotation conversion reuses the same two helpers. The pdfium worker turns
-// each shape into one path object baked into page content through the same
+// each shape into path objects baked into page content through the same
 // staged-write pipeline the page edits use; this module stays GPUI-free
 // and pdfium-free.
 
@@ -893,7 +893,8 @@ impl ShapeDraft {
 }
 
 /// One shape's geometry in unrotated PDF points, ready for the worker to
-/// bake into page content as exactly one path object.
+/// bake into page content as one or more objects (see
+/// [`baked_object_count`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapePath {
     Rect {

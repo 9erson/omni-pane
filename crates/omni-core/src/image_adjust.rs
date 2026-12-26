@@ -4,14 +4,12 @@
 //! thousandths so the session op stays `Eq` and every slider position is
 //! deterministic.
 //!
-//! Architecture choice (documented per #450): adjustments commit as
-//! destructive pixel ops through `ImageEditOp::AdjustColor` — the honest
-//! smaller path consistent with #447's checkpoint semantics, where a baked
-//! save resets the baseline — rather than a parallel non-destructive
-//! adjustment stack. The live panel preview is display-only derivation, and
-//! an explicit Save/Export bakes the adjustments into the written pixels
-//! through `ImageEdits::apply_to_pixels`, so what lands on disk always
-//! matches what the canvas showed.
+//! Adjustments commit as destructive pixel ops through
+//! `ImageEditOp::AdjustColor` rather than a parallel non-destructive
+//! adjustment stack. The live panel preview is display-only derivation,
+//! and an explicit Save/Export bakes the adjustments into the written
+//! pixels through `ImageEdits::apply_to_pixels`, so what lands on disk
+//! always matches what the canvas showed.
 
 /// The Adjust Color panel's parameters, each in thousandths of its unit.
 /// Defaults are the neutral image; `is_neutral` gates no-op commits.

@@ -116,10 +116,7 @@ fn count_matching_word<'a>(
     word: &'a str,
     query: &str,
 ) {
-    // Skip pure numbers; they are not identifiers to complete. Candidates
-    // must extend the query (strict prefix), so filtering here is exactly
-    // the old collect-all-then-filter behavior for the candidate set and
-    // their frequencies.
+    // Skip pure numbers; they are not identifiers to complete.
     if word.starts_with(query)
         && word != query
         && !word.chars().next().is_some_and(|c| c.is_ascii_digit())

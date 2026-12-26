@@ -163,7 +163,7 @@ pub enum Direction {
 }
 
 impl Layout {
-    /// Every leaf of the tree, in reading order.
+    /// How many leaves the tree holds.
     fn leaf_count(&self) -> usize {
         match self {
             Self::Leaf(_) => 1,

@@ -172,9 +172,8 @@ mod imageio {
     /// its `PixelBufferPixelFormat`). ImageIO and AVFoundation nest these
     /// under the `DataDescription` key; some writers put them under
     /// `Metadata`, and hand-built containers may flatten them into the info
-    /// dict itself. Reading only one shape left every real depth, matte and
-    /// gain-map photo with an empty representation list and undecodable aux
-    /// pixels (#422 review).
+    /// dict itself. Reading only one shape leaves real depth, matte and
+    /// gain-map photos with an empty representation list.
     pub(super) fn aux_member_dict<'a>(info: &'a CFDictionary) -> Option<&'a CFDictionary> {
         if dict_dict(info, &dimensions_key()).is_some() {
             return dict_dict(info, &dimensions_key());
@@ -390,8 +389,7 @@ mod imageio {
             // and bit depth from the header-only per-frame properties.
             // Every format is capped at [`MAX_IMAGE_REPRESENTATIONS`] — the
             // per-page property walk on a huge multi-page TIFF is quadratic
-            // in practice, so an uncapped TIFF once spent 34 s on 8,000 tiny
-            // IFDs (#422 review). The page's `total_pages` carries the true
+            // in practice. The page's `total_pages` carries the true
             // document length so the cap is never mistaken for it.
             let count = unsafe { source.count() };
             if count > 1 {
@@ -1026,7 +1024,7 @@ mod tests {
         ok && path.exists()
     }
 
-    /// macOS integration (#422 review): a HEIC photo carrying real auxiliary
+    /// A HEIC photo carrying real auxiliary
     /// data must enumerate its auxiliary representation and decode the
     /// member's pixels. The fixture is written with the documented
     /// `CGImageDestinationAddAuxiliaryDataInfo` writer; hosts whose ImageIO

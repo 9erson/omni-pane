@@ -294,14 +294,15 @@ enum ProbedImage {
         target: (u32, u32),
         image: Arc<RenderImage>,
     },
-    /// Fully rasterized SVG: logical dimensions, planned raster target, and
-    /// the rendered image produced off the main thread (#377).
     /// Every playable frame of an animated source, within the byte budget.
     Animation {
         dimensions: (u32, u32),
         frames: Arc<RenderImage>,
         truncated: bool,
     },
+    /// Fully rasterized SVG (or a DXF drawing rendered through the same
+    /// path): logical dimensions, planned raster target, and the rendered
+    /// image produced off the main thread (#377).
     Svg {
         dimensions: (u32, u32),
         target: (u32, u32),

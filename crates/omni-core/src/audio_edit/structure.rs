@@ -532,7 +532,7 @@ mod tests {
         fs::write(
             &path,
             AudioBuffer::new(rate, channels, samples)
-                .encode_wav_pcm16()
+                .encode_wav()
                 .unwrap(),
         )
         .unwrap();

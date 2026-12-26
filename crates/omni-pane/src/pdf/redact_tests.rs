@@ -68,7 +68,8 @@ fn redact(
 }
 
 /// A one-or-more page document from raw content streams. `resources` and
-/// `extra` let a case add objects before the pages are assembled.
+/// the prefilled `doc` let a case add objects before the pages are
+/// assembled.
 fn document(contents: &[&str], resources: Dictionary, rotate: i64, mut doc: Document) -> Vec<u8> {
     let pages = doc.new_object_id();
     let kids: Vec<Object> = contents

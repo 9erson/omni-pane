@@ -625,7 +625,8 @@ mod tests {
         assert!(parse_ico_representations(&cursor).is_empty());
         let zero = vec![0u8, 0, 1, 0, 0, 0];
         assert!(parse_ico_representations(&zero).is_empty());
-        // Entry count past the cap is refused.
+        // A count past the cap is clamped; with no entries following the
+        // header the result is empty.
         let mut huge = vec![0u8, 0, 1, 0];
         huge.extend_from_slice(&(u16::MAX).to_le_bytes());
         assert!(parse_ico_representations(&huge).is_empty());

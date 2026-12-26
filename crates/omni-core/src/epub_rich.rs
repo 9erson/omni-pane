@@ -126,7 +126,7 @@ fn styles(book: &mut Book) -> String {
     css
 }
 
-/// The print document and the book's title.
+/// The book's chapters as one printable HTML document.
 pub fn document(path: &Path) -> Result<String> {
     let cancelled = AtomicBool::new(false);
     let parsed = epub_book(path, &cancelled)?.ok_or_else(|| anyhow::anyhow!("Not an EPUB book"))?;

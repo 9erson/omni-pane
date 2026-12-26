@@ -88,8 +88,6 @@ pub fn sniffed_kind_uttype(kind: &str) -> &'static str {
         "Executable" => "public.unix-executable",
         // No system UTType exists for WebAssembly yet; generic data is the
         // honest fallback, same as unknown labels below.
-        // No system UTType exists for WebAssembly yet; generic data is the
-        // honest fallback, same as unknown labels below.
         _ => "public.data",
     }
 }

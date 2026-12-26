@@ -1,4 +1,4 @@
-//! #648 end to end: planning with a second input, and real FFmpeg runs for
+//! End to end: planning with a second input, and real FFmpeg runs for
 //! GIF, animated WebP, subtitles and watermarks.
 
 use std::cell::Cell;

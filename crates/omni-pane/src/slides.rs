@@ -226,7 +226,6 @@ impl SlidesView {
                         | Command::ExportSlidesMedia
                         | Command::ExportSlidesPdf
                         | Command::ExportSlidesImages
-                        // #643.
                         | Command::GenerateThumbnail
                         | Command::CreateContactSheet
                 )

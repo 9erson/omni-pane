@@ -1,4 +1,4 @@
-//! Video to animated GIF (two-pass palette) and animated WebP (#648). FFmpeg
+//! Video to animated GIF (two-pass palette) and animated WebP. FFmpeg
 //! samples and scales; WebP frames go through the built-in encoder, so no
 //! libwebp build of FFmpeg is needed.
 

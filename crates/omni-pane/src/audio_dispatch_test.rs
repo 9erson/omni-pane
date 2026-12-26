@@ -108,7 +108,7 @@ fn wav_workspace_with(
         .map(|i| ((i % 100) as f32) / 200.0)
         .collect();
     let bytes = omni_core::audio_edit::AudioBuffer::new(8000, channels, samples)
-        .encode_wav_pcm16()
+        .encode_wav()
         .expect("encode wav");
     std::fs::write(&path, bytes).unwrap();
     let path = path.canonicalize().unwrap();
@@ -370,7 +370,7 @@ fn standard_edit_and_save_verbs_route_to_the_audio_view(cx: &mut TestAppContext)
     assert!(!dirty(cx), "⌘S must save the edit buffer back to the file");
     let saved = std::fs::read(&path).expect("saved file readable");
     assert_eq!(
-        omni_core::audio_edit::AudioBuffer::decode_wav_pcm16(&saved)
+        omni_core::audio_edit::AudioBuffer::decode_wav(&saved)
             .expect("decode saved wav")
             .frame_count(),
         8000,

@@ -686,12 +686,10 @@ pub(crate) fn heading(
 /// with the tests so the rendered wiring stays pinned without a UI pass.
 pub(crate) const SETTINGS_HIDDEN_FILES_ROW_ID: &str = "settings-hidden-files";
 
-/// The Settings PDF-annotation-author row's element id (#442), shared with
-/// the tests the same way.
+/// The Settings PDF-annotation-author row's element id (#442).
 pub(crate) const SETTINGS_PDF_AUTHOR_ROW_ID: &str = "settings-pdf-author";
 
-/// The Settings Contacts-AutoFill row's element id (#446), shared with the
-/// tests the same way.
+/// The Settings Contacts-AutoFill row's element id (#446).
 pub(crate) const SETTINGS_PDF_AUTOFILL_ROW_ID: &str = "settings-pdf-autofill";
 
 pub(crate) fn pdf_autofill_row_label(enabled: bool) -> String {

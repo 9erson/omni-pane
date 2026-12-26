@@ -6,14 +6,13 @@
 //! [`omni_core::device_import`]; this module is the thin seam the tests
 //! stub out.
 //!
-//! Under `cfg(test)` the process and the permission calls are never
 //! [`request`] is the one door to scanner and iPhone/iPad hardware for every
 //! consumer (new tabs, PDF page insert, signature capture); the native half
 //! is [`crate::device_native`], and `camera_native` for the Mac's camera.
 //!
-//! Under `cfg(test)` no hardware is ever touched, and install the [`capture_fixture`] and
-//! [`permission_fixture`] stubs, so dispatch tests are deterministic and
-//! no test ever prompts or captures.
+//! Under `cfg(test)` no hardware is ever touched: tests install the
+//! [`capture_fixture`] and [`permission_fixture`] stubs, so dispatch tests
+//! are deterministic and no test ever prompts or captures.
 
 use futures::channel::oneshot;
 use omni_core::device_import::{

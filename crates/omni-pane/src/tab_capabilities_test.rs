@@ -33,7 +33,7 @@ fn write_tone(path: &Path, sample_count: usize) {
         .map(|i| ((i % 100) as f32) / 200.0)
         .collect();
     let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap();
     std::fs::write(path, bytes).unwrap();
 }

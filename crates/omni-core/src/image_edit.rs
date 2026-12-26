@@ -162,8 +162,7 @@ impl ImageEditOp {
                 }
             }
             // A selection snapshot never covers less than one pixel, so
-            // clearing always changes something (the emptiness guard runs
-            // at delete time, where the pixels are available). A neutral
+            // clearing always changes something. A neutral
             // adjustment changes nothing by definition. Profile ops are
             // never model-level no-ops either: re-assigning the carried
             // profile is filtered by the session before recording, which

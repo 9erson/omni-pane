@@ -5,9 +5,7 @@
 //! predicates evaluate the new `FileOrFolderTarget` / `FileTarget`
 //! registry scopes from the resolved result. Resolution and scope checks
 //! are shared verbatim by shortcut dispatch, the `⌘K` palette and the
-//! Explorer context-menu capability flags. The actual Finder reveal and
-//! Open With picker land in #322; this slice is resolution, registration
-//! and applicability.
+//! Explorer context-menu capability flags.
 
 use std::path::{Path, PathBuf};
 

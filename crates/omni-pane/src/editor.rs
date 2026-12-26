@@ -832,17 +832,11 @@ pub(super) fn restore_view(
     );
 }
 
-/// Python-aware Enter: the component already inserted `\n` plus the previous
-/// line's indent as its baseline; nudge it to the level omni-core computes so
-/// the baseline and the rule never stack.
-/// Typed proof that a language Enter event arrived on this view. The
-/// component may emit its Enter while its own update is still on the
-/// stack (an open completion menu accepts on Enter), so the indent
-/// adjustment must never re-enter the input state inline. Only the
-/// language Enter dispatch arm can mint a token, and a token's only
-/// ability is scheduling the adjustment on the effect cycle — the
-/// adjustment consumes it there. The panic class of bug (inline re-entry
-/// during the component's update) is unrepresentable by construction.
+/// Typed proof that a language Enter event arrived on this view. Only the
+/// language Enter dispatch arm can mint one and its only ability is
+/// scheduling the indent adjustment on the effect cycle, so an Enter
+/// emitted while the component's update is still on the stack (an open
+/// completion menu accepting) can never re-enter the input inline.
 pub(super) struct EnterToken {
     view: Entity<EditorState>,
 }
@@ -861,6 +855,9 @@ impl EnterToken {
     }
 }
 
+/// Python-aware Enter: the component already inserted `\n` plus the previous
+/// line's indent as its baseline; nudge it to the level omni-core computes so
+/// the baseline and the rule never stack.
 fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Workspace>) {
     let view = token.view;
     view.update(cx, |input, cx| {
@@ -887,7 +884,6 @@ fn adjust_python_indent(token: EnterToken, w: &mut Window, cx: &mut Context<Work
     });
 }
 
-/// Re-derive language-derived behavior on live editor views, in place: the
 /// Make one editor view consistent with `language`: set the highlighter id
 /// and attach or detach the completion provider. Editor construction and
 /// Save As both call this — no other site sets the highlighter or the

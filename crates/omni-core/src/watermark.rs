@@ -1,6 +1,6 @@
-//! Image watermarking (#639): a [`WatermarkSpec`] drawn onto straight-alpha
+//! Image watermarking: a [`WatermarkSpec`] drawn onto straight-alpha
 //! RGBA pixels. Shared by `Watermark Image…`, batch jobs and the pipeline
-//! watermark step (#637).
+//! watermark step.
 
 use crate::vector_convert::int;
 use std::path::{Path, PathBuf};

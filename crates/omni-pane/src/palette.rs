@@ -379,13 +379,11 @@ mod tests {
         assert_eq!(ranked[0], ("Format JSON".to_owned(), Payload(1)));
         assert_eq!(ranked[1], ("Seek Audio Forward".to_owned(), Payload(0)));
 
-        // Recency tier: "fo" with "Seek Audio Forward" just used — it stays
-        // in its word tier but... no: it still ranks in its STRONGEST tier
-        // (word-boundary), with recency only breaking ties. A candidate in
-        // no name tier but in the MRU ranks in the recency tier. "je" only
-        // matches "Format JSON" as a subsequence (j...e); recently used it
-        // leads over a merely-recency candidate is impossible here, so pin
-        // the recency tier with a fresh candidate set.
+        // Recency tier: "fo" with "Seek Audio Forward" just used — recency
+        // only breaks ties, so it stays in its word-boundary tier. A
+        // candidate in no name tier but in the MRU ranks in the recency
+        // tier. "je" only matches "Format JSON" as a subsequence (j...e),
+        // so pin the recency tier with a fresh candidate set.
         let mru = {
             let mut mru = CommandMru::default();
             mru.record("Seek Audio Forward");

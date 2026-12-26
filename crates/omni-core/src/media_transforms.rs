@@ -1,6 +1,6 @@
 //! Media transform presets modeled as data: which presets apply to a given
 //! media source and how their output files are named. Pure and GPUI-free so
-//! later slices (command variants, executor, Inspector buttons) share one
+//! the command variants, executor and Inspector buttons share one
 //! applicability and naming truth. No encoding or decoding happens here.
 
 use std::io::{Cursor, Write};
@@ -180,7 +180,7 @@ pub fn presets_for(format: SourceImageFormat) -> Vec<MediaPreset> {
     presets
 }
 
-/// Maximum input size later slices accept: 50 megapixels.
+/// Maximum input size: 50 megapixels.
 pub const MAX_INPUT_PIXELS: u64 = 50_000_000;
 
 /// Whether a source of `width` x `height` pixels exceeds the input cap and
@@ -489,9 +489,10 @@ pub fn oriented_rgba(image: image::DynamicImage, orientation: u8) -> image::Rgba
     }
 }
 
-/// Convert the raster at `source` into `target` format at `output`, with EXIF
-/// orientation already applied by the caller. JPEG output flattens any alpha
-/// channel onto white. Never touches the source file.
+/// Convert the raster at `source` into `target` format at `output`,
+/// applying EXIF `orientation` (native-decode formats rely on the platform
+/// rasterizer doing the same). JPEG output flattens any alpha channel onto
+/// white. Never touches the source file.
 pub fn convert_image_ex(
     source: &Path,
     output: &Path,

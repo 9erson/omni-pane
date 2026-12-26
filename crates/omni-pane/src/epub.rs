@@ -59,10 +59,10 @@ pub struct EpubView {
     epub_sel_map: Option<ChapterLineMap>,
     epub_sel_drag: bool,
     epub_sel_line_bounds: Arc<Mutex<Vec<gpui::Bounds<Pixels>>>>,
-    /// #396: trailing-edge debounce for per-book preference saves. Bumped
-    /// on every preference change so a superseded timer never writes.
+    /// Trailing-edge debounce generation for per-book preference saves.
+    /// Bumped on every preference change so a superseded timer never writes.
     prefs_generation: u64,
-    /// #397: scroll state of the chapter body. GPUI applies wheel deltas
+    /// Scroll state of the chapter body. GPUI applies wheel deltas
     /// to this handle's shared offset; the debounced save reads the final
     /// offset here at wake time, so listener-vs-scroller ordering never
     /// matters and the saved value is always the settled scroll position.
@@ -148,13 +148,13 @@ impl EpubView {
                     this.open_fallback(false, window, cx);
                     return;
                 };
-                // #396: restore this book's reader preferences from its
+                // Restore this book's reader preferences from its
                 // sidecar before the first render — a corrupt, truncated or
                 // missing sidecar degrades to the validated defaults, so
                 // reading never blocks on local state.
                 let mut reader = ReaderState::from_book(&book);
                 reader.prefs = omni_core::epub_prefs::load_reader_prefs(&this.sidecar());
-                // #397: land where reading stopped — the clamped chapter
+                // Land where reading stopped — the clamped chapter
                 // and the staged scroll offset. A moved book has a new
                 // canonical path, hence no sidecar, hence defaults: it
                 // starts fresh instead of mis-restoring.
@@ -369,7 +369,7 @@ impl EpubView {
                         ReaderContent::Available(text) => Some(ChapterLineMap::new(text)),
                         _ => None,
                     };
-                    // #397: apply the staged scroll offset when the
+                    // Apply the staged scroll offset when the
                     // chapter's content arrives — a restore target on open,
                     // a reset to the top on navigation. GPUI clamps the
                     // offset against the available content at paint, so an
@@ -783,8 +783,7 @@ impl EpubView {
 
     /// Left-press on the reading column: plain press starts a new selection
     /// at the hit point; shift-press extends the existing selection from
-    /// its fixed anchor (PDF-viewer semantics). State half of the mouse
-    /// handler, testable without GPUI.
+    /// its fixed anchor (PDF-viewer semantics).
     pub(crate) fn epub_selection_press(
         &mut self,
         position: Point<Pixels>,
@@ -1025,7 +1024,7 @@ impl EpubView {
             .track_scroll(&self.epub_scroll)
             .px_2()
             .py_3()
-            // #397: wheel events over a displayed chapter mark the reading
+            // Wheel events over a displayed chapter mark the reading
             // position dirty for the debounced save. GPUI's own handler
             // applies the delta to the tracked scroll handle; the save reads
             // the settled offset at wake time, so this listener only marks.

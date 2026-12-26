@@ -1,4 +1,4 @@
-//! `ffprobe` stream inspection (#638): one hardened run, parsed into the
+//! `ffprobe` stream inspection: one hardened run, parsed into the
 //! facts the planner and the Inspector need.
 
 use std::path::Path;

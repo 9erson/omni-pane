@@ -1,4 +1,4 @@
-//! Local macOS speech synthesis session (#464).
+//! Local macOS speech synthesis session.
 //!
 //! One session-wide engine behind the shared `Command::Speak` /
 //! `Command::StopSpeaking` verbs: an `AVSpeechSynthesizer` driven through

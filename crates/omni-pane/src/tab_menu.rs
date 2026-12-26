@@ -1,4 +1,4 @@
-//! Per-tab right-click context menu (#288): a GPUI-free targeting rule and
+//! Per-tab right-click context menu: a GPUI-free targeting rule and
 //! menu builder colocated-tested like `pane_menu`. The targeting rule
 //! resolves the tab under the pointer from the strip's captured tab rects
 //! and the click's x coordinate; the builder turns the clicked tab's state

@@ -217,9 +217,7 @@ pub enum PageLoadOutcome {
     Synced,
 }
 
-/// Navigation state for one browser tab: the real loaded URL plus optional
-/// active-search display state preserving the user's typed query.
-/// #221: what resolving a reported WebKit navigation failure should do.
+/// What resolving a reported WebKit navigation failure should do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NavigationFailureOutcome {
     /// No fallback is armed; the failure surfaces without a redirect.
@@ -230,6 +228,8 @@ pub enum NavigationFailureOutcome {
     FallbackSearch { query: String, url: String },
 }
 
+/// Navigation state for one browser tab: the real loaded URL plus optional
+/// active-search display state preserving the user's typed query.
 #[derive(Debug, Default)]
 pub struct BrowserTabNav {
     loaded_url: String,

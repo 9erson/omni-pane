@@ -5,14 +5,11 @@
 //! Proof picker. Pure byte and table logic — every function here is
 //! deterministic and testable without GPUI or any platform API.
 //!
-//! Color-space architecture note (documented per #451): the editor's
-//! working pixels are normalized to sRGB at decode time — the macOS seam
-//! ([`crate::image_colorsync`]) color-matches embedded-profile pixels
-//! through Core Graphics/ColorSync when a profile is present. Assign
-//! Profile therefore *tags* the working pixels without changing values,
-//! Convert to Profile transforms values into the target space through the
-//! seam, and Soft Proof is a display-only derivation. What lands on disk
-//! always carries the tag its pixels were written for.
+//! The editor's working pixels are normalized to sRGB at decode time (the
+//! macOS seam [`crate::image_colorsync`] color-matches embedded-profile
+//! pixels through ColorSync), so Assign Profile only *tags* the working
+//! pixels, Convert to Profile transforms values through the seam, and Soft
+//! Proof is a display-only derivation.
 
 use std::path::{Path, PathBuf};
 
@@ -439,8 +436,9 @@ pub fn profile_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// List the ICC profiles in `dirs` (non-recursively, `.icc` and `.icc`
-/// case variants plus extension-less files), sorted by display name. Files
+/// List the ICC profiles in `dirs` (non-recursively, `.icc`/`.icm`
+/// extensions in any case plus extension-less files), sorted by display
+/// name. Files
 /// that cannot be read or parsed are skipped honestly — the picker only
 /// offers profiles this build can color-match with.
 pub fn list_profiles(dirs: &[PathBuf]) -> Vec<LocalProfile> {

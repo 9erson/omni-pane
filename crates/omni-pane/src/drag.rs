@@ -1,4 +1,3 @@
-// Targeted imports (replacing the crate-root glob).
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},

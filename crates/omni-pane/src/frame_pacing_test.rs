@@ -151,7 +151,7 @@ fn the_playing_bars_redraw_at_their_capped_rate(cx: &mut TestAppContext) {
     let path = fixture("wav", "a.wav");
     // Silence, long enough that it is still playing at the end.
     let bytes = omni_core::audio_edit::AudioBuffer::new(8000, 1, vec![0.0; 8000 * 60])
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap();
     std::fs::write(&path, bytes).unwrap();
     let (window, workspace) = open(cx, path);

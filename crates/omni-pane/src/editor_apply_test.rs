@@ -1,9 +1,9 @@
 //! Windowed test for the one apply function (issue #56): the same
 //! un-recreated editor view flips Python → non-Python → Python through
 //! `apply_language` — the exact function Save As drives — with the
-//! completion provider attaching and detaching and text, cursor and undo
-//! text and cursor untouched (undo is the component's edit path and is not
-//! asserted here).
+//! completion provider attaching and detaching while the text and the
+//! cursor stay untouched (undo history is the component's edit path and
+//! is not asserted here).
 
 use crate::text_input::SetText as _;
 use gpui::{

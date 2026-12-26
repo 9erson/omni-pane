@@ -14,9 +14,6 @@
 //! `--list` prints the registry, `--runs N` overrides the sample count,
 //! and `--table` appends a tab-separated `name / median_ms / p95_ms /
 //! min_ms / samples / bytes_or_items` summary table.
-//!
-//! Baselines only — no optimization work happens here. Debug-build
-//! timings are the point: later workers re-run this exact binary.
 
 use omni_core::Session;
 use omni_core::buffers::{Buffer, MAX_EDITABLE_BYTES};

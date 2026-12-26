@@ -143,7 +143,6 @@ pub(crate) const fn row(command: Command) -> Row {
 }
 
 /// A dropdown row that shows a check mark while it is on.
-#[allow(dead_code, reason = "for the kinds that move in #720-#728")]
 pub(crate) const fn toggle_row(command: Command) -> Row {
     Row::Command(Place::new(command, None).toggle())
 }

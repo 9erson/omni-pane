@@ -77,11 +77,8 @@ pub fn anchor_for(origin: PopupOrigin, content: ContentRect, flipped: bool) -> A
 
 /// Pure pointer-to-AppKit coordinate conversion: map a pointer's
 /// top-left-origin window position to the anchor point in the host content
-/// view's coordinates, at the point itself.
-///
-/// Works for flipped (`y` grows downward from the content view's top) and
-/// unflipped AppKit host views, non-zero content origins, and any window
-/// position — it is a pure function of the point and the content rect.
+/// view's coordinates, at the point itself. Pure in the point, the content
+/// rect and the flippedness, so it holds for any host view.
 pub fn pointer_anchor(point: PointerPoint, content: ContentRect, flipped: bool) -> AnchorPoint {
     let x = point.x - content.x;
     let y = if flipped {
@@ -94,12 +91,8 @@ pub fn pointer_anchor(point: PointerPoint, content: ContentRect, flipped: bool) 
 
 /// Pure trigger-to-AppKit coordinate conversion: map a trigger button's
 /// top-left-origin window bounds to the anchor point in the host content
-/// view's coordinates, directly beneath the button's bottom edge.
-///
-/// Works for flipped (`y` grows downward from the content view's top) and
-/// unflipped AppKit host views, non-zero pane origins in splits, and any
-/// window size — including post-resize/move bounds, since it is a pure
-/// function of the two rects.
+/// view's coordinates, directly beneath the button's bottom edge. Pure in
+/// the two rects and the flippedness, so it holds for any host view.
 pub fn popup_anchor(trigger: TriggerRect, content: ContentRect, flipped: bool) -> AnchorPoint {
     let x = trigger.x - content.x;
     let trigger_bottom = trigger.y + trigger.height;

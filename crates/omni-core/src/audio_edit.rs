@@ -1,6 +1,7 @@
 //! Pure, GPUI-free PCM audio edit buffer with selection, clipboard, undo,
 //! cut/copy/paste/trim/normalize operations, peak bucket generation, and
-//! a zero-dependency WAV RIFF/PCM16 read/write codec.
+//! a zero-dependency WAV RIFF codec reading and writing 8/16/24/32-bit PCM
+//! and 32-bit float WAV.
 
 pub mod convert;
 pub mod options;
@@ -544,7 +545,7 @@ impl AudioBuffer {
     /// Replace only the data payload and size fields, including when chunks
     /// follow the samples or carry nonzero pad bytes. In-place saves reuse
     /// the source `encoding`/`bits` header verbatim via the preserved prefix.
-    pub fn encode_wav_pcm16(&self) -> Result<Vec<u8>> {
+    pub fn encode_wav(&self) -> Result<Vec<u8>> {
         let sample_bytes = usize::from(self.bits / 8);
         let data_bytes = u32::try_from(self.samples.len())?
             .checked_mul(sample_bytes as u32)
@@ -587,7 +588,7 @@ impl AudioBuffer {
         Ok(out)
     }
 
-    pub fn decode_wav_pcm16(bytes: &[u8]) -> Result<Self> {
+    pub fn decode_wav(bytes: &[u8]) -> Result<Self> {
         let info = WavInfo::inspect(std::io::Cursor::new(bytes))?;
         info.check_edit(bytes.len() as u64)?;
         let width = usize::from(info.bits / 8);
@@ -673,7 +674,8 @@ mod tests {
         let max_after_redo = buf.samples.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
         assert!((max_after_redo - 0.99).abs() < 1e-4);
 
-        // Unbounded undo past 20 entries.
+        // Undo stays available past the batch size (history is capped at
+        // MAX_HISTORY, evicting oldest-first).
         let mut long = AudioBuffer::new(4, 1, vec![0.1, 0.2]);
         for _ in 0..30 {
             assert!(long.copy(0, 1));
@@ -687,15 +689,15 @@ mod tests {
     }
 
     #[test]
-    fn peaks_and_wav_pcm16_round_trip() {
+    fn peaks_and_wav_round_trip() {
         let orig = AudioBuffer::new(8000, 2, vec![0.0, 0.5, -0.5, 0.25, 0.75, -0.75, 0.1, -0.1]);
         let peaks = orig.peaks(2);
         assert_eq!(peaks.len(), 2);
         assert!((peaks[0] - 0.5).abs() < 1e-4);
         assert!((peaks[1] - 0.75).abs() < 1e-4);
 
-        let wav = orig.encode_wav_pcm16().unwrap();
-        let decoded = AudioBuffer::decode_wav_pcm16(&wav).expect("decode wav");
+        let wav = orig.encode_wav().unwrap();
+        let decoded = AudioBuffer::decode_wav(&wav).expect("decode wav");
         assert_eq!(decoded.sample_rate, 8000);
         assert_eq!(decoded.channels, 2);
         assert_eq!(decoded.samples.len(), orig.samples.len());
@@ -707,20 +709,20 @@ mod tests {
     #[test]
     fn preserve_riff_metadata_padding_cues_and_full_scale() {
         let mut wav = AudioBuffer::new(8000, 1, vec![-1., 0.5, 0.75])
-            .encode_wav_pcm16()
+            .encode_wav()
             .unwrap();
         wav.splice(36..36, b"JUNK\x01\0\0\0x!".iter().copied());
         wav.extend_from_slice(b"LIST\x04\0\0\0INFOcue \x1c\0\0\0\x01\0\0\0");
         wav.extend_from_slice(&[0; 24]);
         let size = (wav.len() - 8) as u32;
         wav[4..8].copy_from_slice(&size.to_le_bytes());
-        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
-        assert_eq!(buf.encode_wav_pcm16().unwrap(), wav);
+        let mut buf = AudioBuffer::decode_wav(&wav).unwrap();
+        assert_eq!(buf.encode_wav().unwrap(), wav);
         assert!(!buf.trim(1, 2));
         assert!(!buf.cut(0, 1));
         assert!(!buf.fade(1, 3, true));
         assert!(buf.normalize(1, 3));
-        let edited = buf.snapshot().encode_wav_pcm16().unwrap();
+        let edited = buf.snapshot().encode_wav().unwrap();
         assert_eq!(edited[..56], wav[..56]);
         assert_eq!(edited[60..], wav[60..]);
         assert_eq!(
@@ -741,26 +743,19 @@ mod tests {
 
     #[test]
     fn reject_malformed_wavs_and_repair_lengths_after_trimming_tagged_audio() {
-        let mut wav = AudioBuffer::new(8000, 2, vec![1.; 6])
-            .encode_wav_pcm16()
-            .unwrap();
+        let mut wav = AudioBuffer::new(8000, 2, vec![1.; 6]).encode_wav().unwrap();
         wav.extend_from_slice(b"LIST\x04\0\0\0INFO");
         let size = (wav.len() - 8) as u32;
         wav[4..8].copy_from_slice(&size.to_le_bytes());
-        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        let mut buf = AudioBuffer::decode_wav(&wav).unwrap();
         assert!(buf.trim(0, 2));
-        let result = buf.encode_wav_pcm16().unwrap();
+        let result = buf.encode_wav().unwrap();
         assert!(result.ends_with(b"INFO"));
-        assert_eq!(
-            AudioBuffer::decode_wav_pcm16(&result)
-                .unwrap()
-                .frame_count(),
-            2
-        );
+        assert_eq!(AudioBuffer::decode_wav(&result).unwrap().frame_count(), 2);
         for index in [4, 20, 28, 32, 34, 40] {
             let mut broken = wav.clone();
             broken[index] ^= 1;
-            assert!(AudioBuffer::decode_wav_pcm16(&broken).is_err());
+            assert!(AudioBuffer::decode_wav(&broken).is_err());
         }
         assert!(
             WavInfo::inspect(std::io::Cursor::new(wav))
@@ -836,7 +831,7 @@ mod tests {
         ];
         for (encoding, bits, data) in cases {
             let wav = wav_bytes(encoding, bits, &data);
-            let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+            let mut buf = AudioBuffer::decode_wav(&wav).unwrap();
             assert_eq!(buf.encoding(), encoding);
             assert_eq!(buf.bits(), bits);
             assert!(buf.fixed_timeline(), "cue chunk pins the timeline");
@@ -850,17 +845,17 @@ mod tests {
             // Fade is blocked by the pinned timeline; normalize is not.
             assert!(!buf.fade(0, buf.frame_count(), true));
             assert!(buf.normalize(0, buf.frame_count()));
-            let edited = buf.encode_wav_pcm16().unwrap();
+            let edited = buf.encode_wav().unwrap();
             assert_eq!(edited.len(), wav.len());
             assert_eq!(&edited[..40], &wav[..40]);
             assert_eq!(&edited[edited.len() - 12..], &wav[wav.len() - 12..]);
-            let re = AudioBuffer::decode_wav_pcm16(&edited).unwrap();
+            let re = AudioBuffer::decode_wav(&edited).unwrap();
             assert_eq!(re.encoding(), encoding);
             assert_eq!(re.bits(), bits);
             assert_eq!(re.frame_count(), buf.frame_count());
             // Round-trip fidelity of an untouched decode.
-            let plain = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
-            let again = plain.encode_wav_pcm16().unwrap();
+            let plain = AudioBuffer::decode_wav(&wav).unwrap();
+            let again = plain.encode_wav().unwrap();
             assert_eq!(again, wav, "encode(decode(wav)) must be byte-identical");
         }
     }
@@ -868,15 +863,15 @@ mod tests {
     #[test]
     fn decode_preserves_original_samples_across_encodings() {
         // 8-bit unsigned 128 = silence; float 0.5 half-scale; signed paths sign-extend.
-        let quiet = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 8, &[128, 255, 0])).unwrap();
+        let quiet = AudioBuffer::decode_wav(&wav_bytes(1, 8, &[128, 255, 0])).unwrap();
         assert_eq!(quiet.samples()[0], 0.0);
         assert!(quiet.samples()[1] > 0.99);
         assert!(quiet.samples()[2] < -0.99);
-        let half = AudioBuffer::decode_wav_pcm16(&wav_bytes(3, 32, &0.5f32.to_le_bytes())).unwrap();
+        let half = AudioBuffer::decode_wav(&wav_bytes(3, 32, &0.5f32.to_le_bytes())).unwrap();
         assert!((half.samples()[0] - 0.5).abs() < 1e-6);
-        let neg = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 24, &[0xff, 0xff, 0xff])).unwrap();
+        let neg = AudioBuffer::decode_wav(&wav_bytes(1, 24, &[0xff, 0xff, 0xff])).unwrap();
         assert!((neg.samples()[0] + 1.0 / 8_388_608.0).abs() < 1e-12);
-        let big = AudioBuffer::decode_wav_pcm16(&wav_bytes(1, 32, &(-4i32).to_le_bytes())).unwrap();
+        let big = AudioBuffer::decode_wav(&wav_bytes(1, 32, &(-4i32).to_le_bytes())).unwrap();
         assert!(big.samples()[0] < 0.0);
     }
 
@@ -907,9 +902,9 @@ mod tests {
     #[test]
     fn revision_is_monotonic_across_edit_undo_redo_and_reload() {
         let wav = AudioBuffer::new(1000, 1, vec![0.1, 0.2, 0.3])
-            .encode_wav_pcm16()
+            .encode_wav()
             .unwrap();
-        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        let mut buf = AudioBuffer::decode_wav(&wav).unwrap();
         let loaded = buf.revision();
         assert!(loaded >= 1, "reload bumps the revision");
         buf.normalize(0, 3);

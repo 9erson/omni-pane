@@ -1,14 +1,9 @@
-//! EPUB-to-PDF export is a bounded, pure-Rust transform (#382).
-//!
-//! Whole-book export is computable end-to-end in `omni-core` with no GPUI
-//! and no new dependency: chapter texts paginate into fixed Letter pages
-//! (612x792 pt, 1-inch margins, 12 pt type) with word wrapping and
-//! overlong-word truncation, and a hand-rolled PDF 1.4 writer emits valid
-//! bytes (catalog, page tree, base-14 Helvetica content streams, a
-//! byte-precise xref table and trailer). Text encodes as WinAnsi (cp1252)
-//! with replacement for unmappable characters and a surfaced replacement
-//! count. Images and inline layout are omitted; this is text-only by
-//! design and the documented limitation.
+//! EPUB-to-PDF export is a bounded, pure-Rust transform (#382): chapter
+//! texts paginate into fixed Letter pages (612x792 pt, 1-inch margins,
+//! 12 pt type) and a hand-rolled PDF 1.4 writer emits the bytes, encoding
+//! text as WinAnsi (cp1252) with replacement for unmappable characters and
+//! a surfaced replacement count. Images and inline layout are omitted;
+//! this is text-only by design and the documented limitation.
 //!
 //! Output is bounded: pagination stops at [`MAX_PDF_PAGES`] and the
 //! truncation is surfaced in the result. A book with zero readable
