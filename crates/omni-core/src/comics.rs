@@ -355,6 +355,32 @@ pub fn export_pdf(
     Ok(out)
 }
 
+fn decode_bytes(bytes: &[u8], index: usize) -> Result<DynamicImage> {
+    let format = image::guess_format(bytes)
+        .map_err(|_| anyhow::anyhow!("Page {} is not an image", index + 1))?;
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions()?;
+    ensure!(
+        u64::from(width) * u64::from(height) <= MAX_PIXELS,
+        "A page has too many pixels"
+    );
+    Ok(image::ImageReader::with_format(std::io::Cursor::new(bytes), format).decode()?)
+}
+
+fn write_fast_png(image: &DynamicImage, path: &Path) -> Result<()> {
+    let file = File::create(path)?;
+    let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    // Up row filter + Fast compression: PNG is still 100% lossless, so decoded
+    // pixels are identical while avoiding the slow multi-filter adaptive search.
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        writer,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Up,
+    );
+    image.write_with_encoder(encoder)?;
+    Ok(())
+}
+
 /// Write pages as `stem-001.png` beside `folder`'s other files without
 /// replacing any. `page` limits the export to one page.
 pub fn export_pngs(
@@ -364,20 +390,98 @@ pub fn export_pngs(
     page: Option<usize>,
     check: &mut dyn FnMut(usize, usize) -> Result<()>,
 ) -> Result<Vec<PathBuf>> {
-    let count = open(path)?.pages.len();
+    let comic = open(path)?;
+    let count = comic.pages.len();
     let width = count.to_string().len().max(3);
-    let pages = match page {
-        Some(page) => page..page + 1,
-        None => 0..count,
+    let pages: Vec<usize> = match page {
+        Some(p) => vec![p],
+        None => (0..count).collect(),
     };
     let total = pages.len();
     let stage = crate::jobs::JobStage::new_in(folder)?;
     let mut written = Vec::with_capacity(total);
-    for (done, index) in pages.enumerate() {
+
+    if comic.kind == ComicKind::Zip {
+        // Open the ZIP once instead of re-opening and re-parsing the central
+        // directory for every page, then decode + PNG-encode in parallel.
+        let mut zip = zip_archive(path)?;
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(total)
+            .max(1);
+        let mut done = 0usize;
+        for chunk in pages.chunks(workers) {
+            let mut batch = Vec::with_capacity(chunk.len());
+            for &index in chunk {
+                check(done + batch.len(), total)?;
+                let name = comic
+                    .pages
+                    .get(index)
+                    .ok_or_else(|| anyhow::anyhow!("No page {}", index + 1))?;
+                let entry = zip.by_name(name)?;
+                let cap = entry.size().min(4 * 1024 * 1024) as usize;
+                let mut bytes = Vec::with_capacity(cap);
+                entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 <= MAX_PAGE_BYTES,
+                    "A page is over 32 MiB"
+                );
+                let staged = stage.file(&format!("page-{index}.png"));
+                batch.push((index, bytes, staged));
+            }
+
+            if batch.len() == 1 {
+                let (index, bytes, staged) = batch.pop().unwrap();
+                let image = decode_bytes(&bytes, index)?;
+                write_fast_png(&image, &staged)?;
+                let name = format!("{stem}-{:0width$}.png", index + 1);
+                written.push(crate::jobs::publish_no_clobber(
+                    &staged,
+                    &folder.join(name),
+                    crate::jobs::Collision::NumberFrom(1),
+                )?);
+                done += 1;
+            } else {
+                let results: Vec<Result<(usize, PathBuf)>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch
+                        .into_iter()
+                        .map(|(index, bytes, staged)| {
+                            scope.spawn(move || -> Result<(usize, PathBuf)> {
+                                let image = decode_bytes(&bytes, index)?;
+                                write_fast_png(&image, &staged)?;
+                                Ok((index, staged))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err(anyhow::anyhow!("PNG export worker panicked")))
+                        })
+                        .collect()
+                });
+                for result in results {
+                    let (index, staged) = result?;
+                    let name = format!("{stem}-{:0width$}.png", index + 1);
+                    written.push(crate::jobs::publish_no_clobber(
+                        &staged,
+                        &folder.join(name),
+                        crate::jobs::Collision::NumberFrom(1),
+                    )?);
+                    done += 1;
+                }
+            }
+        }
+        return Ok(written);
+    }
+
+    for (done, index) in pages.into_iter().enumerate() {
         check(done, total)?;
         let name = format!("{stem}-{:0width$}.png", index + 1);
-        let staged = stage.file("page.png");
-        decode_page(path, index, None)?.save_with_format(&staged, image::ImageFormat::Png)?;
+        let staged = stage.file(&format!("page-{index}.png"));
+        let image = decode_page(path, index, None)?;
+        write_fast_png(&image, &staged)?;
         written.push(crate::jobs::publish_no_clobber(
             &staged,
             &folder.join(name),
