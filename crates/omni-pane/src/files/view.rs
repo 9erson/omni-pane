@@ -365,13 +365,7 @@ impl Files {
                 }
             }
             Undo => {
-                let id = self.undo.last().map(|(id, _)| *id);
-                let checked = self.undo.last().map(|(_, u)| u.checked());
-                match checked {
-                    Some(Ok(op)) => self.run(op, id, cx),
-                    Some(Err(e)) => self.error = Some(e.to_string()),
-                    None => {}
-                }
+                self.undo_last(cx);
             }
             Pin => self.toggle_favorite(&p, cx),
             Remove => {

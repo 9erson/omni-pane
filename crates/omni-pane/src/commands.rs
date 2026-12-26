@@ -1730,6 +1730,12 @@ impl Workspace {
             | Command::SelectAll => {
                 if cmd == Command::SelectAll && self.archive_select_all_verb(w, cx) {
                     // #414: an archive listing's multi-selection owns ⌘A.
+                } else if cmd == Command::Undo
+                    && let Some(files) = self.focused_files(w, cx)
+                {
+                    // The Explorer's list holds the keyboard, so there is no
+                    // text to undo: this is the row menu's Undo.
+                    files.update(cx, |files, cx| files.undo_last(cx));
                 } else if let Some(audio_cmd) = self.audio_edit_verb(cmd, w, cx) {
                     self.run(Command::Viewer(ViewerCommand::Audio(audio_cmd)), w, cx);
                 } else if let Some(pdf_cmd) = self.pdf_edit_verb(cmd, w, cx) {

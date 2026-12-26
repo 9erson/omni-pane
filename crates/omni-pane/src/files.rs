@@ -990,6 +990,15 @@ impl Files {
         self.run(op, Some(undo_id), cx);
     }
 
+    /// Undo this surface's latest file operation. False when there is none.
+    pub(crate) fn undo_last(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.undo.last().map(|(id, _)| *id) else {
+            return false;
+        };
+        self.undo_by_id(id, cx);
+        true
+    }
+
     /// Windowed-test seam: the live undo entry ids, oldest first.
     #[cfg(test)]
     pub(crate) fn undo_ids_for_test(&self) -> Vec<u64> {

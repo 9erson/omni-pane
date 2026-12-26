@@ -207,3 +207,39 @@ fn renaming_a_tab_keeps_the_extension(cx: &mut TestAppContext) {
         assert_eq!(rename.input.read(cx).value(), "n.txt");
     });
 }
+
+/// A plain move stands in for the Trash, whose inverse is the same move back,
+/// so the real Trash is never touched.
+#[gpui::test]
+fn command_z_undoes_a_file_operation_only_while_the_explorer_has_focus(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let trashed = h.file("gone.txt", "x");
+    let original = trashed.with_file_name("back.txt");
+    let note = h.file("note.txt", "note");
+    h.open(cx, &note);
+    h.keys(cx, "x");
+    let explorer = h.workspace.read_with(cx, |ws, _| ws.explorer.clone());
+    h.update(cx, |ws, w, cx| {
+        if !ws.state.explorer() {
+            ws.run(Command::Explorer, w, cx);
+        }
+        explorer.update(cx, |files, _| {
+            files.push_undo_move_entry_for_test(trashed.clone(), original.clone());
+        });
+    });
+
+    h.update(cx, |ws, w, cx| {
+        let input = ws.views[&ws.state.current()].focus_handle(cx).unwrap();
+        w.focus(&input, cx);
+    });
+    h.keys(cx, "cmd-z");
+    assert_eq!(h.editor(cx).0, "note", "the editor keeps its own undo");
+    assert!(trashed.exists());
+
+    h.update(cx, |ws, w, cx| {
+        let list = ws.explorer_focus(cx);
+        w.focus(&list, cx);
+    });
+    h.keys(cx, "cmd-z");
+    assert!(original.exists() && !trashed.exists());
+}
