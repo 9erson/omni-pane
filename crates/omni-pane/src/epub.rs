@@ -1396,11 +1396,12 @@ impl Render for EpubView {
         if self.reader.is_some() {
             return self.render_reader(cx);
         }
+        // Spec #776: the e-book view shares the delayed Loading… presentation
+        // the other blank-until-read viewers use.
+        let due = crate::surface_a11y::loading_due(true, &mut self.shell.load.loading_since);
         self.shell
             .surface("epub-loading-surface", "EpubReader")
-            .p_2()
-            .text_size(px(13.))
-            .child(gpui::Text::new("epub-loading".into(), "Loading…".into()))
+            .child(crate::surface_a11y::loading_element(due, cx))
             .into_any_element()
     }
 }

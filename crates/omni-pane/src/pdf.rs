@@ -8361,7 +8361,12 @@ impl Render for PdfView {
         } else if !self.probed || self.page_sizes.is_empty() {
             div()
                 .size_full()
-                .child(crate::surface_a11y::loading())
+                .child({
+                    let due =
+                        crate::surface_a11y::loading_due(true, &mut self.shell.load.loading_since);
+
+                    crate::surface_a11y::loading_element(due, cx)
+                })
                 .into_any_element()
         } else {
             let count = self.page_sizes.len().div_ceil(self.columns());

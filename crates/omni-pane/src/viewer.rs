@@ -4614,7 +4614,12 @@ impl Render for ImageView {
         } else if !self.probed && self.large_image.is_none() {
             div()
                 .size_full()
-                .child(crate::surface_a11y::loading())
+                .child({
+                    let due =
+                        crate::surface_a11y::loading_due(true, &mut self.shell.load.loading_since);
+
+                    crate::surface_a11y::loading_element(due, cx)
+                })
                 .into_any_element()
         } else if let Some(turned) = turned {
             match turned {

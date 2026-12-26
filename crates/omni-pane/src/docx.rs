@@ -4772,155 +4772,161 @@ impl Focusable for DocxView {
 
 impl Render for DocxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content: gpui::AnyElement =
-            if let (Some(panel), Some(doc)) = (self.panel, self.doc.as_ref()) {
-                self.review_view(panel, doc, cx)
-            } else if self.editing {
-                let editor = div()
-                    .flex_1()
-                    .min_h_0()
-                    .key_context(crate::command_registry::KEY_CTX_DOC_EDIT)
-                    .child(crate::text_input::frame(
-                        &self.editor,
-                        crate::text_input::DEFAULT_INDENT,
-                        gpui_component::input::Textarea::new(&self.editor)
-                            .aria_label("Document text")
-                            .h(gpui::relative(1.))
-                            .appearance(false)
-                            .bordered(false),
-                    ));
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .when(self.find.open, |frame| {
-                        frame.child(self.find_bar(window, cx))
-                    })
-                    .child(editor)
-                    .into_any_element()
-            } else if let Some(reason) = self.shell.load.error.clone() {
-                crate::viewer_shell::render_error_card(
-                    &name(&self.path),
-                    &[format!(
-                        "Format: {}",
-                        doc_format_from_extension(&self.path).unwrap_or("Doc")
-                    )],
-                    None,
-                    None,
-                    &reason,
-                    |this, w, cx| this.reload(w, cx),
-                    &self.shell,
-                    cx,
-                )
-            } else if !self.shell.load.probed {
-                div()
-                    .size_full()
-                    .child(crate::surface_a11y::loading())
-                    .into_any_element()
-            } else {
-                let doc = self.doc.clone().expect("probed without a parsed document");
-                let empty = doc.blocks.is_empty();
-                // Blocks are direct children of the scroll container, so the
-                // scroll handle can find and reach each one.
-                let mut children = Vec::with_capacity(doc.blocks.len() + 2);
-                let mut image_index = 0usize;
-                for (index, block) in doc.blocks.iter().enumerate() {
-                    children.push(match block {
-                        Block::Paragraph(para) => self.paragraph_element(para, index, cx),
-                        Block::Table { rows, .. } => self.table_element(rows, index, cx),
-                        Block::Image { image } => match self.images.get(*image) {
-                            Some(render) => {
-                                image_index += 1;
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .justify_center()
-                                    .py(px(6.))
-                                    .child(
-                                        img(render.clone())
-                                            .id(("docx-image", image_index))
-                                            .object_fit(ObjectFit::Contain)
-                                            .max_w_full()
-                                            .max_h(px(IMAGE_MAX_HEIGHT)),
-                                    )
-                                    .into_any_element()
-                            }
-                            None => div()
-                                .w_full()
-                                .py(px(6.))
-                                .text_center()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Image not shown")
-                                .into_any_element(),
-                        },
-                    });
-                }
-                if doc.truncated {
-                    children.push(
-                        div()
-                            .mt(px(10.))
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Document truncated for preview")
-                            .into_any_element(),
-                    );
-                }
-                if empty {
-                    children.push(
-                        div()
-                            .w_full()
-                            .py(px(32.))
-                            .flex()
-                            .justify_center()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Empty document")
-                            .into_any_element(),
-                    );
-                }
+        let content: gpui::AnyElement = if let (Some(panel), Some(doc)) =
+            (self.panel, self.doc.as_ref())
+        {
+            self.review_view(panel, doc, cx)
+        } else if self.editing {
+            let editor = div()
+                .flex_1()
+                .min_h_0()
+                .key_context(crate::command_registry::KEY_CTX_DOC_EDIT)
+                .child(crate::text_input::frame(
+                    &self.editor,
+                    crate::text_input::DEFAULT_INDENT,
+                    gpui_component::input::Textarea::new(&self.editor)
+                        .aria_label("Document text")
+                        .h(gpui::relative(1.))
+                        .appearance(false)
+                        .bordered(false),
+                ));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .when(self.find.open, |frame| {
+                    frame.child(self.find_bar(window, cx))
+                })
+                .child(editor)
+                .into_any_element()
+        } else if let Some(reason) = self.shell.load.error.clone() {
+            crate::viewer_shell::render_error_card(
+                &name(&self.path),
+                &[format!(
+                    "Format: {}",
+                    doc_format_from_extension(&self.path).unwrap_or("Doc")
+                )],
+                None,
+                None,
+                &reason,
+                |this, w, cx| this.reload(w, cx),
+                &self.shell,
+                cx,
+            )
+        } else if !self.shell.load.probed {
+            div()
+                .size_full()
+                .child({
+                    let due =
+                        crate::surface_a11y::loading_due(true, &mut self.shell.load.loading_since);
 
-                // Definite widths down the chain: each row stretches to the
-                // scroll container and centers a reading column capped at
-                // CONTENT_MAX_WIDTH; percentage widths against a flex-row
-                // parent resolve indefinite and collapse text to one
-                // character per line.
-                let rows = children.into_iter().map(|child| {
+                    crate::surface_a11y::loading_element(due, cx)
+                })
+                .into_any_element()
+        } else {
+            let doc = self.doc.clone().expect("probed without a parsed document");
+            let empty = doc.blocks.is_empty();
+            // Blocks are direct children of the scroll container, so the
+            // scroll handle can find and reach each one.
+            let mut children = Vec::with_capacity(doc.blocks.len() + 2);
+            let mut image_index = 0usize;
+            for (index, block) in doc.blocks.iter().enumerate() {
+                children.push(match block {
+                    Block::Paragraph(para) => self.paragraph_element(para, index, cx),
+                    Block::Table { rows, .. } => self.table_element(rows, index, cx),
+                    Block::Image { image } => match self.images.get(*image) {
+                        Some(render) => {
+                            image_index += 1;
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .py(px(6.))
+                                .child(
+                                    img(render.clone())
+                                        .id(("docx-image", image_index))
+                                        .object_fit(ObjectFit::Contain)
+                                        .max_w_full()
+                                        .max_h(px(IMAGE_MAX_HEIGHT)),
+                                )
+                                .into_any_element()
+                        }
+                        None => div()
+                            .w_full()
+                            .py(px(6.))
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Image not shown")
+                            .into_any_element(),
+                    },
+                });
+            }
+            if doc.truncated {
+                children.push(
+                    div()
+                        .mt(px(10.))
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Document truncated for preview")
+                        .into_any_element(),
+                );
+            }
+            if empty {
+                children.push(
                     div()
                         .w_full()
-                        .flex_shrink_0()
+                        .py(px(32.))
+                        .flex()
+                        .justify_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Empty document")
+                        .into_any_element(),
+                );
+            }
+
+            // Definite widths down the chain: each row stretches to the
+            // scroll container and centers a reading column capped at
+            // CONTENT_MAX_WIDTH; percentage widths against a flex-row
+            // parent resolve indefinite and collapse text to one
+            // character per line.
+            let rows = children.into_iter().map(|child| {
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(px(16.))
+                    .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(child))
+            });
+            let view = cx.entity();
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .id(("docx-scroll", self.shell.watch.generation()))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .px(px(16.))
-                        .child(div().w_full().max_w(px(CONTENT_MAX_WIDTH)).child(child))
-                });
-                let view = cx.entity();
-                div()
-                    .size_full()
-                    .relative()
-                    .child(
-                        div()
-                            .id(("docx-scroll", self.shell.watch.generation()))
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .flex()
-                            .flex_col()
-                            .py(px(24.))
-                            .children(rows),
-                    )
-                    .when(self.restore.is_some(), |frame| {
-                        // Lays out after the blocks, once their bounds exist.
-                        frame.child(
-                            gpui::canvas(
-                                move |_, _, cx| view.update(cx, |this, cx| this.apply_restore(cx)),
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .size_0(),
+                        .py(px(24.))
+                        .children(rows),
+                )
+                .when(self.restore.is_some(), |frame| {
+                    // Lays out after the blocks, once their bounds exist.
+                    frame.child(
+                        gpui::canvas(
+                            move |_, _, cx| view.update(cx, |this, cx| this.apply_restore(cx)),
+                            |_, _, _, _| {},
                         )
-                    })
-                    .into_any_element()
-            };
+                        .absolute()
+                        .size_0(),
+                    )
+                })
+                .into_any_element()
+        };
 
         let messages = self.status_messages(cx);
         let mut body = div().size_full().flex().flex_col();
