@@ -321,6 +321,7 @@ impl EpubView {
     }
 
     /// The live reader state, for dispatch tests and toolbar rendering.
+    #[cfg(test)]
     pub(crate) fn reader(&self) -> Option<&ReaderState> {
         self.reader.as_ref()
     }

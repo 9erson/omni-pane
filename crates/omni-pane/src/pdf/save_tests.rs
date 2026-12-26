@@ -382,7 +382,7 @@ fn a_protected_copy_blocks_other_saves_and_leaves_the_original_alone(cx: &mut Te
     let held = Held::new(&mut h);
     h.update(|view, _, cx| view.write_permissions(true, cx));
     let copy = held.write().expect("the copy");
-    let save = h.update(|view, window, cx| {
+    let save = h.update(|view, _window, cx| {
         view.write_permissions(false, cx);
         view.save_edits(cx)
     });

@@ -158,7 +158,7 @@ fn encrypted_skips_and_locked_listings_offer_the_password_card(cx: &mut TestAppC
     cx.run_until_parked();
     window
         .update(cx, |_, _, cx| {
-            workspace.update(cx, |ws, cx| {
+            workspace.update(cx, |ws, _cx| {
                 assert!(
                     ws.toasts
                         .toasts()

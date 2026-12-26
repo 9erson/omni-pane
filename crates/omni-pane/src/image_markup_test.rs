@@ -11,7 +11,7 @@
 use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::{
-    MediaState, Resource, Store,
+    Store,
     image_edit::ImageEdits,
     image_markup::MarkupItem,
     pdf_markup::{DEFAULT_COLOR, PALETTE},

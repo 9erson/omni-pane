@@ -23,11 +23,13 @@ use gpui::Context;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+#[cfg(not(test))]
+use objc2_app_kit::NSViewController;
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSBezierPath, NSBitmapImageRep, NSButton,
     NSCalibratedRGBColorSpace, NSColor, NSCompositingOperation, NSControl, NSControlStateValueOn,
     NSGraphicsContext, NSImage, NSPopUpButton, NSPrintInfo, NSPrintOperation,
-    NSPrintingPaginationMode, NSStringDrawing, NSView, NSViewController,
+    NSPrintingPaginationMode, NSStringDrawing, NSView,
 };
 use objc2_foundation::{NSAffineTransform, NSPoint, NSRange, NSRect, NSSize, NSString};
 

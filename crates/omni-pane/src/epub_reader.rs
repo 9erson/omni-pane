@@ -230,6 +230,7 @@ impl ReaderState {
 
     /// A scroll over a displayed chapter marks the position dirty (#397)
     /// and records the new scroll-top. Returns whether anything changed.
+    #[cfg(test)]
     pub(crate) fn note_scroll(&mut self, scroll_top: f32) -> bool {
         if !matches!(self.content, ReaderContent::Available(_)) {
             return false;

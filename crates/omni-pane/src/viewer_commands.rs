@@ -278,8 +278,6 @@ impl ImageViewCommand {
                     | Self::SelectEllipse
                     | Self::SelectLasso
                     | Self::SelectSmartLasso
-            | Self::SelectSmartLasso
-                    | Self::SelectSmartLasso
                     | Self::SelectInstantAlpha
                     | Self::InvertSelection
                     | Self::CopySelection

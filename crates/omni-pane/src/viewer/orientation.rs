@@ -81,7 +81,7 @@ fn derive_frames(
         // committed ops, the preview draft and the matching passes all
         // read true RGBA — exactly the bytes the committed save path
         // applies — so swap once in and once out, painting BGRA back.
-        let mut pixels = swap_rb(pixels);
+        let pixels = swap_rb(pixels);
         let pixels = edits.apply_to_pixels(pixels, scale);
         let mut pixels = if preview.is_neutral() {
             pixels

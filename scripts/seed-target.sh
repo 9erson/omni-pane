@@ -20,12 +20,15 @@ done
 tmp="$root/target.seeding.$$"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp"
-for part in debug pdfium verovio CACHEDIR.TAG .rustc_info.json; do
+for part in debug pdfium verovio .rustc_info.json; do
     if [ -e "$main/target/$part" ]; then cp -cR "$main/target/$part" "$tmp/"; fi
 done
-mv "$tmp" "$root/target"
+# cargo clean refuses a target directory without this tag, and main's may lack it.
+echo 'Signature: 8a477f597d28d172789f06886806bc55' > "$tmp/CACHEDIR.TAG"
 
 # Cargo judges workspace crates by mtime, so the main checkout's artifacts could
-# pass as current for this branch's sources. Drop them; dependencies stay.
-cargo clean --quiet --manifest-path "$root/Cargo.toml" --target-dir "$root/target" -p omni-core -p omni-pane
+# pass as current for this branch's sources. Drop them before the rename, so a
+# failure leaves no target/. Dependencies stay. No --quiet: it hides errors.
+cargo clean --manifest-path "$root/Cargo.toml" --target-dir "$tmp" -p omni-core -p omni-pane
+mv "$tmp" "$root/target"
 echo "seed-target: cloned dependencies from $main"

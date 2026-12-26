@@ -17,7 +17,7 @@ fn markdown(cx: &mut TestAppContext, tag: &str) -> Harness {
 }
 
 fn resize(h: &Harness, cx: &mut TestAppContext, width: f32) {
-    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    let visual = VisualTestContext::from_window(h.window.into(), cx);
     visual.simulate_resize(size(px(width), px(600.)));
     visual.run_until_parked();
 }

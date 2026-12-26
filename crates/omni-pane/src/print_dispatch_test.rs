@@ -164,11 +164,9 @@ fn other_viewer_commands_do_not_gain_print_gating() {
 struct Harness {
     window: gpui::WindowHandle<gpui_component::Root>,
     workspace: Entity<Workspace>,
-    dir: PathBuf,
 }
 
 fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
-    let dir = open.parent().unwrap().to_path_buf();
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -193,11 +191,7 @@ fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
     });
     cx.run_until_parked();
     let workspace = slot.borrow().clone().expect("workspace captured");
-    Harness {
-        window,
-        workspace,
-        dir,
-    }
+    Harness { window, workspace }
 }
 
 #[gpui::test]

@@ -4643,7 +4643,6 @@ impl PdfView {
         if self.markup_blocker().is_some() {
             return;
         }
-        let author = self.default_author(cx);
         window.focus(&self.shell.focus, cx);
         self.apply_markup_op(
             omni_core::pdf_edit::PdfEditOp::EditMarkupText {
@@ -12171,7 +12170,7 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn press(page: usize, y: f64, platform: bool, shift: bool) -> MouseDownEvent {
+    fn press(_page: usize, y: f64, platform: bool, shift: bool) -> MouseDownEvent {
         MouseDownEvent {
             button: MouseButton::Left,
             position: point(px(20.), px(y as f32)),
@@ -12534,7 +12533,7 @@ mod tests {
         let (_p2, window2, d2, _worker) = edit_test_view(cx, "edit-protected");
         window2
             .update(cx, |this, window, cx| {
-                use crate::viewer_commands::{PdfCommand, ViewerCommand};
+                use crate::viewer_commands::PdfCommand;
                 this.info.protected = true;
                 this.apply_pdf_command(PdfCommand::DeletePages, window, cx);
                 assert_eq!(

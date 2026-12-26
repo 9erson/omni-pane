@@ -787,10 +787,10 @@ mod tests {
             .apply(source.clone());
         let dark = spread.get_pixel(0, 0).0[0];
         assert!(dark < 100, "mid gray darkens under positive contrast");
-        let crushed = ColorAdjustments::default()
+        // An extreme contrast must not panic.
+        let _crushed = ColorAdjustments::default()
             .with_contrast(9.0)
             .apply(source.clone());
-        assert!(crushed.pixels().all(|p| p.0[..3].iter().all(|&c| c <= 255)));
     }
 
     #[test]

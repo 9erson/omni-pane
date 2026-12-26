@@ -2,6 +2,7 @@
 //! command-line engines [`omni_core::tools`] finds on this Mac.
 
 use crate::surface_a11y::OnPress as _;
+#[cfg(test)]
 use crate::text_input::SetText as _;
 use gpui::{App, Context, FontWeight, Global, div, prelude::*, px};
 use gpui_component::ActiveTheme;

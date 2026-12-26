@@ -221,6 +221,7 @@ impl ToolbarDecl {
             .flat_map(|own| convert::ROWS.iter().chain(own))
     }
 
+    #[cfg(test)]
     fn places(&self) -> impl Iterator<Item = Place> {
         let rows = self.groups.iter().flat_map(|group| group.rows);
         let rows = rows.chain(self.convert_rows());
@@ -234,6 +235,7 @@ impl ToolbarDecl {
     }
 
     /// Every command declared here, except the view switch's.
+    #[cfg(test)]
     pub(crate) fn commands(&self) -> Vec<Command> {
         self.history
             .into_iter()
@@ -245,11 +247,6 @@ impl ToolbarDecl {
             )
             .chain(self.save.iter().map(|row| row.command))
             .collect()
-    }
-
-    /// Whether the toolbar is where this kind of tab keeps `command`.
-    pub(crate) fn places_command(&self, command: &Command) -> bool {
-        self.commands().contains(command)
     }
 }
 

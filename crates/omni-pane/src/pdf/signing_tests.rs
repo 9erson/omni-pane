@@ -339,7 +339,7 @@ fn keychain_identities_sign_the_open_pdf(cx: &mut TestAppContext) {
         open_panel(&mut h);
         h.update(|view, _, cx| view.list_keychain_identities(cx));
         h.settle(|view| view.sign_panel.as_ref().unwrap().identities.is_some());
-        h.update(|view, window, cx| {
+        h.update(|view, _window, cx| {
             let panel = view.sign_panel.as_mut().unwrap();
             let identities = panel.identities.as_ref().unwrap();
             panel.chosen = identities.iter().position(|i| i.label == *label);

@@ -133,6 +133,8 @@ mod native {
 /// audibly. Thread-local because GPUI dispatch runs on the main thread,
 /// where all of this must live anyway.
 struct SpeechSession {
+    // Tests record calls instead of driving an engine.
+    #[cfg_attr(test, allow(dead_code))]
     engine: Option<native::SpeechEngine>,
     speaking_tab: Option<omni_core::Id>,
     rate: f32,

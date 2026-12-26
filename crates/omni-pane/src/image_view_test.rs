@@ -2240,7 +2240,7 @@ fn convert_profile_color_matches_as_one_undoable_op(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_save_of_an_assigned_fixture_embeds_the_profile(cx: &mut TestAppContext) {
+fn a_save_of_an_assigned_fixture_embeds_the_profile(_cx: &mut TestAppContext) {
     // The byte-level seam the explicit save uses: encode a fixture PNG,
     // record an AssignProfile op, and the injected bytes carry exactly the
     // assigned profile (acceptance: assignment embeds on save).

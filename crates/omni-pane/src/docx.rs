@@ -277,6 +277,7 @@ pub(crate) fn list_picker_rows() -> Vec<(&'static str, DocCommand)> {
 }
 
 /// Heading picker labels for levels 1..=6.
+#[cfg(test)]
 fn level_label(level: u8) -> &'static str {
     match level {
         1 => "Heading 1",
@@ -289,6 +290,7 @@ fn level_label(level: u8) -> &'static str {
 }
 
 /// List picker labels per kind.
+#[cfg(test)]
 fn level_list_label(kind: omni_core::document_text::ListKind) -> &'static str {
     match kind {
         omni_core::document_text::ListKind::Bullet => "Bulleted List",
@@ -3998,9 +4000,7 @@ impl DocxView {
                         );
                         crate::jobs::JobManager::global(cx)
                             .update(cx, |jobs, cx| jobs.submit_observed(managed, cx).1)
-                    }) else {
-                        return;
-                    };
+                    });
                     let Ok(outcome) = rx.await else {
                         return;
                     };

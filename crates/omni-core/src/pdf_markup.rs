@@ -1633,10 +1633,6 @@ mod tests {
         );
     }
 
-    fn bounds(shape: &CanvasShape) -> (f64, f64, f64, f64) {
-        shape.bounds()
-    }
-
     fn test_rect() -> CanvasShape {
         CanvasShape {
             kind: ShapeKind::Rectangle,

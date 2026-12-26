@@ -1,3 +1,6 @@
+// The test binary's unwind tables exceed the 16MB that ld's compact unwind
+// format can encode; ld says so on every test build.
+#![cfg_attr(all(test, target_os = "macos"), allow(linker_messages))]
 #[cfg(test)]
 mod accessibility_app_test;
 #[cfg(test)]
@@ -31,6 +34,9 @@ mod batch_convert_test;
 mod browser;
 #[cfg(not(test))]
 mod camera_native;
+// `camera_native` is its only user, so test builds would report it unused.
+#[cfg(test)]
+use objc2_av_foundation as _;
 #[cfg(test)]
 mod clipboard_dispatch_test;
 mod clipboard_import;
@@ -146,6 +152,8 @@ mod finder_reveal;
 mod font;
 #[cfg(test)]
 mod font_test;
+#[cfg(test)]
+mod frame_pacing_test;
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;

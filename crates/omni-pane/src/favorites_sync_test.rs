@@ -62,7 +62,6 @@ fn workspace_of(slot: &WorkspaceSlot) -> Entity<Workspace> {
 /// Common fixture: globals, a seeded store, and `windows` shell windows.
 struct Fixture {
     store: PathBuf,
-    dir: PathBuf,
     seed: PathBuf,
     target: PathBuf,
     a: Win,
@@ -104,7 +103,6 @@ fn setup(tag: &str, windows: usize, cx: &mut TestAppContext) -> Fixture {
     let b = (windows > 1).then(|| wins.pop().unwrap());
     Fixture {
         store,
-        dir,
         seed,
         target,
         a: wins.remove(0),

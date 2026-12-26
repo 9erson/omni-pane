@@ -25,15 +25,14 @@ use gpui_component::{
 };
 use omni_core::sheet_edit::SheetEdits;
 use omni_core::{MediaState, Resource, viewer::spreadsheet_format_from_extension};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::BTreeMap,
     fs,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 const ROW_HEIGHT: f64 = 22.0;
@@ -2891,6 +2890,7 @@ fn perform_save(
 /// Unique per-invocation temp name beside the target (pid + serial, like
 /// `omni_core::store::save_text`), created exclusive so double-activate saves
 /// can never interleave through a shared fixed name.
+#[cfg(test)]
 fn save_temp_sibling(path: &Path) -> PathBuf {
     static SAVE_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
     path.with_file_name(format!(

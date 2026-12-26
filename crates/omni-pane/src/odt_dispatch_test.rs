@@ -6,7 +6,7 @@
 use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::{MediaState, Session, Store};
-use std::{fs, io::Write as _, path::PathBuf, sync::Arc};
+use std::{fs, io::Write as _, path::PathBuf};
 
 use crate::commands::Command;
 use crate::tab_view::TabView;
@@ -87,7 +87,7 @@ fn odt_tab_opens_the_document_viewer_and_dispatches_shared_verbs(cx: &mut TestAp
         let tab = workspace.state.current();
         let summary = match workspace.views.get(&tab) {
             Some(TabView::Doc(view)) => view.read(cx).summary(),
-            other => panic!("expected a doc view for the odt tab, found another view kind"),
+            _ => panic!("expected a doc view for the odt tab, found another view kind"),
         };
         (tab, summary)
     });

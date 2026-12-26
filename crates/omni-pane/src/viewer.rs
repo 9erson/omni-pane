@@ -39,7 +39,7 @@ use omni_core::{
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
-    image_view::{FolderStep, Transport, ViewOrientation},
+    image_view::{FolderStep, Transport},
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -1275,6 +1275,16 @@ struct NeighborAnswer {
     found: bool,
 }
 
+/// An empty child view of [`ImageView`]: notifying it redraws it and its
+/// ancestors.
+struct FrameClock;
+
+impl Render for FrameClock {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
 pub struct ImageView {
     path: PathBuf,
     zoom: ZoomState,
@@ -1307,8 +1317,13 @@ pub struct ImageView {
     frames: Option<Arc<RenderImage>>,
     /// Footer notice when the budget or frame cap cut the animation short.
     frames_truncated: Option<String>,
-    /// When the current animation frame was first painted.
+    /// When the current animation frame became due.
     frame_shown_at: Option<Instant>,
+    /// The one-shot timer for the next frame, and when it is due.
+    frame_wake: Option<(Instant, Task<()>)>,
+    /// Notified to repaint a new frame. Notifying this view itself would also
+    /// run its observers, which mark the session changed.
+    frame_clock: Entity<FrameClock>,
     native_info: Option<NativeImageInfo>,
     raster_alpha: bool,
     resize_dialog: Option<resize::ResizeDialog>,
@@ -1431,6 +1446,8 @@ impl ImageView {
             frames: None,
             frames_truncated: None,
             frame_shown_at: None,
+            frame_wake: None,
+            frame_clock: cx.new(|_| FrameClock),
             native_info: None,
             raster_alpha: false,
             resize_dialog: None,
@@ -1814,7 +1831,7 @@ impl ImageView {
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 let frame = view
-                    .update(cx, |this, _| this.advance_animation(&frames, window))
+                    .update(cx, |this, cx| this.advance_animation(&frames, cx))
                     .unwrap_or(0);
                 if let Err(error) = window.paint_image(
                     bounds,
@@ -1835,23 +1852,58 @@ impl ImageView {
         )
     }
 
-    fn advance_animation(&mut self, frames: &RenderImage, window: &mut Window) -> usize {
+    /// The frame to paint now. While playing, a timer repaints at the next
+    /// frame's due time; a hidden view is not painted, so it arms no more.
+    fn advance_animation(&mut self, frames: &RenderImage, cx: &mut Context<Self>) -> usize {
         let count = frames.frame_count();
         let frame = self.transport.frame.min(count.saturating_sub(1));
         if !self.transport.playing || count < 2 {
             self.frame_shown_at = None;
+            self.frame_wake = None;
             return frame;
         }
-        let now = Instant::now();
-        let shown_at = *self.frame_shown_at.get_or_insert(now);
-        let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
-        let delay = omni_core::animation::effective_delay_ms(numerator / denominator.max(1));
-        if now.duration_since(shown_at) >= Duration::from_millis(delay.into()) {
+        let delay = |frame: usize| {
+            let (numerator, denominator) = frames.delay(frame).numer_denom_ms();
+            let millis = omni_core::animation::effective_delay_ms(numerator / denominator.max(1));
+            Duration::from_millis(millis.into())
+        };
+        let now = cx.background_executor().now();
+        let mut shown_at = *self.frame_shown_at.get_or_insert(now);
+        let mut due = shown_at + delay(frame);
+        if now >= due {
             self.transport.frame = (frame + 1) % count;
-            self.frame_shown_at = Some(now);
+            // Count from the due time so that late paints do not add up, and
+            // from now after a stall so that playback does not race ahead.
+            let late = now.duration_since(due) >= delay(self.transport.frame);
+            shown_at = if late { now } else { due };
+            self.frame_shown_at = Some(shown_at);
+            due = shown_at + delay(self.transport.frame);
         }
-        window.request_animation_frame();
+        self.wake_at(due, cx);
         self.transport.frame
+    }
+
+    fn wake_at(&mut self, due: Instant, cx: &mut Context<Self>) {
+        if self.frame_wake.as_ref().is_some_and(|(at, _)| *at == due) {
+            return;
+        }
+        let executor = cx.background_executor();
+        let timer = executor.timer(due.saturating_duration_since(executor.now()));
+        let wake = cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.frame_wake = None;
+                this.frame_clock.update(cx, |_, cx| cx.notify());
+            });
+        });
+        // Replacing a pending wake drops it, which cancels its timer.
+        self.frame_wake = Some((due, wake));
+    }
+
+    /// Whether a frame timer is pending.
+    #[cfg(test)]
+    pub(crate) fn frame_timer_pending(&self) -> bool {
+        self.frame_wake.is_some()
     }
 
     /// The shown image as a decode job, or `None` while loading or failed.
@@ -1892,11 +1944,13 @@ impl ImageView {
     }
 
     /// The tab's zoom state, for tests and the shell (#462).
+    #[cfg(test)]
     pub(crate) fn zoom_state(&self) -> &ZoomState {
         &self.zoom
     }
 
     /// Whether the loupe lens is up (#462).
+    #[cfg(test)]
     pub(crate) fn loupe_active(&self) -> bool {
         self.loupe.active()
     }
@@ -3604,6 +3658,7 @@ impl ImageView {
         self.transport = Transport::restored(self.transport.paused_frame());
         self.drop_frames(Some(window), cx);
         self.frame_shown_at = None;
+        self.frame_wake = None;
         self.resize_debounce = None;
         self.svg_render_task = None;
         self.svg_zoom_debounce = None;
@@ -4587,6 +4642,7 @@ impl Render for ImageView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(bounds_probe)
+            .children(self.frames.is_some().then(|| self.frame_clock.clone()))
             .children(self.is_multipage_tiff().then(|| {
                 let total = self.representations.len();
                 let page = format!("Page {} of {total}", self.selected_rep + 1);
