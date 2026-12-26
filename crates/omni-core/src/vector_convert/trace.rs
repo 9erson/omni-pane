@@ -60,19 +60,30 @@ pub fn trace_image(
         rgba = resize_rgba(rgba, size.0, size.1);
         downscaled_to = Some(size);
     }
-    // The tracer divides by the visible pixel count.
-    if rgba.pixels().all(|pixel| pixel[3] == 0) {
-        return Err("Nothing to trace: the image is fully transparent".into());
-    }
-    // The tracer ignores alpha except for fully transparent areas, so blend
-    // everything else onto white.
-    for pixel in rgba.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        for channel in 0..3 {
-            let value = u32::from(pixel[channel]);
-            pixel[channel] = ((value * alpha + 255 * (255 - alpha)) / 255) as u8;
+    // Check for an all-transparent image and blend onto white in a single pass
+    // over raw RGBA bytes. The tracer divides by the visible pixel count and
+    // ignores alpha except for fully transparent areas.
+    let mut any_visible = false;
+    for px in rgba.as_mut().chunks_exact_mut(4) {
+        let alpha = px[3];
+        if alpha == 255 {
+            any_visible = true;
+        } else if alpha == 0 {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+        } else {
+            any_visible = true;
+            let a = u32::from(alpha);
+            let white = 255 * (255 - a);
+            px[0] = ((u32::from(px[0]) * a + white) / 255) as u8;
+            px[1] = ((u32::from(px[1]) * a + white) / 255) as u8;
+            px[2] = ((u32::from(px[2]) * a + white) / 255) as u8;
+            px[3] = 255;
         }
-        pixel[3] = if alpha == 0 { 0 } else { 255 };
+    }
+    if !any_visible {
+        return Err("Nothing to trace: the image is fully transparent".into());
     }
     check()?;
 

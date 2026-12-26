@@ -11,7 +11,9 @@
 
 use crate::image_edit::clamp_crop;
 use crate::media_transforms::CropRect;
-use image::{Rgba, RgbaImage};
+#[cfg(test)]
+use image::Rgba;
+use image::RgbaImage;
 
 /// The widest color distance Instant Alpha treats as "the same color",
 /// clamped so a wild tolerance can never silently turn into "select the
@@ -157,68 +159,133 @@ pub fn flood_mask(image: &RgbaImage, seed: (u32, u32), tolerance: u8) -> Option<
     if seed.0 >= width || seed.1 >= height {
         return None;
     }
-    let target = *image.get_pixel(seed.0, seed.1);
+    let w = width as usize;
+    let h = height as usize;
+    let raw = image.as_raw();
+    let seed_idx = seed.1 as usize * w + seed.0 as usize;
+    let sp = seed_idx * 4;
+    let (sr, sg, sb, sa) = (raw[sp], raw[sp + 1], raw[sp + 2], raw[sp + 3]);
     // Compare premultiplied channels, so every fully transparent pixel
     // counts as one color regardless of the RGB its bytes happen to carry,
     // while opaque colors compare channel by channel as usual.
-    let premultiplied = |pixel: &Rgba<u8>| -> [u16; 4] {
-        let alpha = u16::from(pixel.0[3]);
-        [
-            u16::from(pixel.0[0]) * alpha,
-            u16::from(pixel.0[1]) * alpha,
-            u16::from(pixel.0[2]) * alpha,
-            alpha * 255,
-        ]
+    let sa16 = u16::from(sa);
+    let tr = u16::from(sr) * sa16;
+    let tg = u16::from(sg) * sa16;
+    let tb = u16::from(sb) * sa16;
+    let ta = sa16 * 255;
+    let tol_scaled = u16::from(tolerance) * 255;
+
+    let seed_opaque = sa == 255;
+    let is_close = |idx: usize| -> bool {
+        let p = idx * 4;
+        let pa = raw[p + 3];
+        if seed_opaque && pa == 255 {
+            return raw[p].abs_diff(sr) <= tolerance
+                && raw[p + 1].abs_diff(sg) <= tolerance
+                && raw[p + 2].abs_diff(sb) <= tolerance;
+        }
+        let pa16 = u16::from(pa);
+        (u16::from(raw[p]) * pa16).abs_diff(tr) <= tol_scaled
+            && (u16::from(raw[p + 1]) * pa16).abs_diff(tg) <= tol_scaled
+            && (u16::from(raw[p + 2]) * pa16).abs_diff(tb) <= tol_scaled
+            && (pa16 * 255).abs_diff(ta) <= tol_scaled
     };
-    let target = premultiplied(&target);
-    let close = |pixel: &Rgba<u8>| {
-        premultiplied(pixel)
-            .iter()
-            .zip(target.iter())
-            .all(|(channel, seed)| channel.abs_diff(*seed) <= u16::from(tolerance) * 255)
-    };
-    let mut visited = vec![false; (width as usize) * (height as usize)];
-    visited[(seed.1 * width + seed.0) as usize] = true;
-    let mut reached = vec![seed];
-    let mut head = 0usize;
-    while head < reached.len() {
-        let (x, y) = reached[head];
-        head += 1;
-        let neighbors = [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ];
-        for (nx, ny) in neighbors {
-            if nx < width
-                && ny < height
-                && !visited[(ny * width + nx) as usize]
-                && close(image.get_pixel(nx, ny))
-            {
-                visited[(ny * width + nx) as usize] = true;
-                reached.push((nx, ny));
+
+    // Scanline 4-connected fill: sweeps horizontal runs directly over raw bytes
+    // so the queue holds one entry per contiguous run rather than per pixel.
+    let mut visited = vec![false; w * h];
+    visited[seed_idx] = true;
+    let mut queue = vec![seed_idx];
+    let (mut min_x, mut max_x) = (seed.0 as usize, seed.0 as usize);
+    let (mut min_y, mut max_y) = (seed.1 as usize, seed.1 as usize);
+
+    while let Some(idx) = queue.pop() {
+        let y = idx / w;
+        let x = idx - y * w;
+        let row_base = y * w;
+
+        let mut lx = x;
+        while lx > 0 {
+            let ni = row_base + lx - 1;
+            if visited[ni] || !is_close(ni) {
+                break;
+            }
+            visited[ni] = true;
+            lx -= 1;
+        }
+        let mut rx = x;
+        while rx + 1 < w {
+            let ni = row_base + rx + 1;
+            if visited[ni] || !is_close(ni) {
+                break;
+            }
+            visited[ni] = true;
+            rx += 1;
+        }
+        if lx < min_x {
+            min_x = lx;
+        }
+        if rx > max_x {
+            max_x = rx;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+        if y > 0 {
+            let above = row_base - w;
+            let mut in_run = false;
+            for nx in lx..=rx {
+                let ni = above + nx;
+                if !visited[ni] && is_close(ni) {
+                    if !in_run {
+                        visited[ni] = true;
+                        queue.push(ni);
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                }
+            }
+        }
+        if y + 1 < h {
+            let below = row_base + w;
+            let mut in_run = false;
+            for nx in lx..=rx {
+                let ni = below + nx;
+                if !visited[ni] && is_close(ni) {
+                    if !in_run {
+                        visited[ni] = true;
+                        queue.push(ni);
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                }
             }
         }
     }
-    let (mut min_x, mut min_y) = (u32::MAX, u32::MAX);
-    let (mut max_x, mut max_y) = (0u32, 0u32);
-    for &(x, y) in &reached {
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-    }
+
+    let bw = max_x - min_x + 1;
+    let bh = max_y - min_y + 1;
     let bounds = CropRect {
-        x: min_x,
-        y: min_y,
-        width: max_x - min_x + 1,
-        height: max_y - min_y + 1,
+        x: min_x as u32,
+        y: min_y as u32,
+        width: bw as u32,
+        height: bh as u32,
     };
-    let mut bits = vec![false; (bounds.width as usize) * (bounds.height as usize)];
-    for &(x, y) in &reached {
-        bits[((y - min_y) * bounds.width + (x - min_x)) as usize] = true;
-    }
+    let bits = if bw == w && bh == h {
+        visited
+    } else {
+        let mut bits = Vec::with_capacity(bw * bh);
+        for y in min_y..=max_y {
+            let start = y * w + min_x;
+            bits.extend_from_slice(&visited[start..start + bw]);
+        }
+        bits
+    };
     Some(FloodMask { bounds, bits })
 }
 

@@ -5,7 +5,9 @@
 
 use std::fmt::Write as _;
 
-use image::{Rgba, RgbaImage};
+#[cfg(test)]
+use image::Rgba;
+use image::RgbaImage;
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
 use crate::pdf_selection::{PageTextLayout, Selection, SelectionRect, selection_rects};
@@ -419,47 +421,183 @@ pub struct Overlay {
 }
 
 /// The pixel as seen on white paper.
-fn on_white(page: &RgbaImage, x: u32, y: u32) -> [u8; 3] {
-    let Some(Rgba([r, g, b, a])) = page.get_pixel_checked(x, y).copied() else {
-        return [255; 3];
-    };
-    [r, g, b].map(|c| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8)
+#[inline]
+fn on_white_px(px: &[u8]) -> [u8; 3] {
+    let a = px[3];
+    if a == 255 {
+        return [px[0], px[1], px[2]];
+    }
+    let a32 = u32::from(a);
+    let inv = 255 * (255 - a32);
+    [
+        ((u32::from(px[0]) * a32 + inv) / 255) as u8,
+        ((u32::from(px[1]) * a32 + inv) / 255) as u8,
+        ((u32::from(px[2]) * a32 + inv) / 255) as u8,
+    ]
 }
 
-fn ink([r, g, b]: [u8; 3]) -> f32 {
-    255. - (0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b))
+/// Fixed-point Rec. 601 ink density (0 = white, 255 = black).
+#[inline]
+fn ink([r, g, b]: [u8; 3]) -> u32 {
+    let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8;
+    255 - luma
+}
+
+#[inline]
+fn overlay_pixel(
+    pa: [u8; 3],
+    pb: [u8; 3],
+    weight_a_q8: u32,
+    weight_b_q8: u32,
+    kept_q8: u32,
+    tol: u8,
+) -> ([u8; 4], bool) {
+    let differs =
+        pa[0].abs_diff(pb[0]) > tol || pa[1].abs_diff(pb[1]) > tol || pa[2].abs_diff(pb[2]) > tol;
+    if !differs {
+        let v = 255u32.saturating_sub((ink(pa) * kept_q8) >> 8) as u8;
+        return ([v, v, v, 255], false);
+    }
+    let (ia, ib) = (ink(pa), ink(pb));
+    if ia.abs_diff(ib) <= u32::from(tol) {
+        // Same weight of ink in another colour.
+        return ([200, 0, 200, 255], true);
+    }
+    let r = 255u32.saturating_sub((ia * weight_a_q8) >> 8) as u8;
+    let gb = 255u32.saturating_sub((ib * weight_b_q8) >> 8) as u8;
+    ([r, gb, gb, 255], true)
 }
 
 /// Composite two rasters of one page rendered at the same scale, anchored top
 /// left; where one is smaller it counts as blank paper. Ink only in A turns
 /// cyan, ink only in B red, unchanged ink a faded grey.
 pub fn overlay(a: &RgbaImage, b: &RgbaImage, style: OverlayStyle) -> Overlay {
-    let (width, height) = (a.width().max(b.width()), a.height().max(b.height()));
-    let weight_a = (2. * (1. - style.blend)).clamp(0., 1.);
-    let weight_b = (2. * style.blend).clamp(0., 1.);
-    let kept = if style.diffs_only { 0.08 } else { 0.4 };
+    let (aw, ah) = (a.width() as usize, a.height() as usize);
+    let (bw, bh) = (b.width() as usize, b.height() as usize);
+    let (width, height) = (aw.max(bw), ah.max(bh));
+    let weight_a_q8 = ((2. * (1. - style.blend)).clamp(0., 1.) * 256.).round() as u32;
+    let weight_b_q8 = ((2. * style.blend).clamp(0., 1.) * 256.).round() as u32;
+    let kept_q8 = if style.diffs_only { 20u32 } else { 102u32 };
+    let tol = style.tolerance;
+    let a_raw = a.as_raw();
+    let b_raw = b.as_raw();
+    let mut raw = vec![0u8; width * height * 4];
     let mut changed = 0u64;
-    let image = RgbaImage::from_fn(width, height, |x, y| {
-        let (pa, pb) = (on_white(a, x, y), on_white(b, x, y));
-        let differs = pa
-            .iter()
-            .zip(pb)
-            .any(|(&ca, cb)| ca.abs_diff(cb) > style.tolerance);
-        let shade = |ink: f32| (255. - ink).clamp(0., 255.) as u8;
-        if !differs {
-            let v = shade(ink(pa) * kept);
-            return Rgba([v, v, v, 255]);
+    let white = [255u8; 3];
+
+    for y in 0..height {
+        let out_row = &mut raw[y * width * 4..(y + 1) * width * 4];
+        let a_row = if y < ah {
+            Some(&a_raw[y * aw * 4..(y + 1) * aw * 4])
+        } else {
+            None
+        };
+        let b_row = if y < bh {
+            Some(&b_raw[y * bw * 4..(y + 1) * bw * 4])
+        } else {
+            None
+        };
+        match (a_row, b_row) {
+            (Some(ar), Some(br)) => {
+                let both = aw.min(bw);
+                for ((out_px, ap), bp) in out_row[..both * 4]
+                    .chunks_exact_mut(4)
+                    .zip(ar[..both * 4].chunks_exact(4))
+                    .zip(br[..both * 4].chunks_exact(4))
+                {
+                    let (px, diff) = overlay_pixel(
+                        on_white_px(ap),
+                        on_white_px(bp),
+                        weight_a_q8,
+                        weight_b_q8,
+                        kept_q8,
+                        tol,
+                    );
+                    out_px.copy_from_slice(&px);
+                    changed += u64::from(diff);
+                }
+                if aw > both {
+                    for (out_px, ap) in out_row[both * 4..aw * 4]
+                        .chunks_exact_mut(4)
+                        .zip(ar[both * 4..].chunks_exact(4))
+                    {
+                        let (px, diff) = overlay_pixel(
+                            on_white_px(ap),
+                            white,
+                            weight_a_q8,
+                            weight_b_q8,
+                            kept_q8,
+                            tol,
+                        );
+                        out_px.copy_from_slice(&px);
+                        changed += u64::from(diff);
+                    }
+                } else if bw > both {
+                    for (out_px, bp) in out_row[both * 4..bw * 4]
+                        .chunks_exact_mut(4)
+                        .zip(br[both * 4..].chunks_exact(4))
+                    {
+                        let (px, diff) = overlay_pixel(
+                            white,
+                            on_white_px(bp),
+                            weight_a_q8,
+                            weight_b_q8,
+                            kept_q8,
+                            tol,
+                        );
+                        out_px.copy_from_slice(&px);
+                        changed += u64::from(diff);
+                    }
+                }
+            }
+            (Some(ar), None) => {
+                for (out_px, ap) in out_row[..aw * 4]
+                    .chunks_exact_mut(4)
+                    .zip(ar.chunks_exact(4))
+                {
+                    let (px, diff) = overlay_pixel(
+                        on_white_px(ap),
+                        white,
+                        weight_a_q8,
+                        weight_b_q8,
+                        kept_q8,
+                        tol,
+                    );
+                    out_px.copy_from_slice(&px);
+                    changed += u64::from(diff);
+                }
+                for out_px in out_row[aw * 4..].chunks_exact_mut(4) {
+                    out_px.copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            (None, Some(br)) => {
+                for (out_px, bp) in out_row[..bw * 4]
+                    .chunks_exact_mut(4)
+                    .zip(br.chunks_exact(4))
+                {
+                    let (px, diff) = overlay_pixel(
+                        white,
+                        on_white_px(bp),
+                        weight_a_q8,
+                        weight_b_q8,
+                        kept_q8,
+                        tol,
+                    );
+                    out_px.copy_from_slice(&px);
+                    changed += u64::from(diff);
+                }
+                for out_px in out_row[bw * 4..].chunks_exact_mut(4) {
+                    out_px.copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+            (None, None) => {
+                out_row.fill(255);
+            }
         }
-        changed += 1;
-        let (ia, ib) = (ink(pa), ink(pb));
-        if (ia - ib).abs() <= f32::from(style.tolerance) {
-            // Same weight of ink in another colour.
-            return Rgba([200, 0, 200, 255]);
-        }
-        let (ia, ib) = (ia * weight_a, ib * weight_b);
-        Rgba([shade(ia), shade(ib), shade(ib), 255])
-    });
-    let total = u64::from(width) * u64::from(height);
+    }
+    let image =
+        RgbaImage::from_raw(width as u32, height as u32, raw).expect("overlay buffer matches size");
+    let total = (width as u64) * (height as u64);
     Overlay {
         image,
         changed: if total == 0 {

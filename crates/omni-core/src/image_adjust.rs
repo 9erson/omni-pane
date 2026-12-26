@@ -184,65 +184,90 @@ impl ColorAdjustments {
         let per_pixel_touched =
             levels || exposure || contrast || tone || white_balance || saturation || sepia;
         if per_pixel_touched {
-            for pixel in out.pixels_mut() {
-                let mut c = [
-                    f32::from(pixel.0[0]) / 255.0,
-                    f32::from(pixel.0[1]) / 255.0,
-                    f32::from(pixel.0[2]) / 255.0,
-                ];
+            // Collapse the independent per-channel stages (levels → exposure →
+            // contrast) into one 256-entry table so per-pixel loops never call
+            // `powf` or divide by 255.
+            let mut lut = [0.0f32; 256];
+            for (i, slot) in lut.iter_mut().enumerate() {
+                let mut v = i as f32 / 255.0;
                 if levels {
-                    for v in &mut c {
-                        *v = ((*v - black) / span).clamp(0.0, 1.0);
-                        *v = v.powf(gamma);
-                    }
+                    v = ((v - black) / span).clamp(0.0, 1.0).powf(gamma);
                 }
                 if exposure {
-                    for v in &mut c {
-                        *v *= exposure_gain;
-                    }
+                    v *= exposure_gain;
                 }
                 if contrast {
-                    for v in &mut c {
-                        *v = (*v - 0.5) * contrast_slope + 0.5;
+                    v = (v - 0.5) * contrast_slope + 0.5;
+                }
+                *slot = v;
+            }
+            let wt_r = 1.0 + 0.2 * temperature;
+            let wt_g = 1.0 - 0.2 * tint;
+            let wt_b = 1.0 - 0.2 * temperature;
+            let raw = out.as_mut();
+            if !tone && !saturation && !sepia {
+                // Fully separable: bake white balance into byte LUTs as well.
+                let mut lut_r = [0u8; 256];
+                let mut lut_g = [0u8; 256];
+                let mut lut_b = [0u8; 256];
+                for i in 0..256 {
+                    let v = lut[i];
+                    let (r, g, b) = if white_balance {
+                        (v * wt_r, v * wt_g, v * wt_b)
+                    } else {
+                        (v, v, v)
+                    };
+                    lut_r[i] = to_u8(r);
+                    lut_g[i] = to_u8(g);
+                    lut_b[i] = to_u8(b);
+                }
+                for pixel in raw.chunks_exact_mut(4) {
+                    pixel[0] = lut_r[usize::from(pixel[0])];
+                    pixel[1] = lut_g[usize::from(pixel[1])];
+                    pixel[2] = lut_b[usize::from(pixel[2])];
+                }
+            } else {
+                let one_minus_sepia = 1.0 - sepia_amount;
+                for pixel in raw.chunks_exact_mut(4) {
+                    let mut r = lut[usize::from(pixel[0])];
+                    let mut g = lut[usize::from(pixel[1])];
+                    let mut b = lut[usize::from(pixel[2])];
+                    if tone {
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        let inv = 1.0 - lum;
+                        let gain = 1.0 + highlights * lum * lum + shadows * inv * inv;
+                        r *= gain;
+                        g *= gain;
+                        b *= gain;
                     }
-                }
-                if tone {
-                    let lum = luma(&c);
-                    let gain = 1.0 + highlights * lum * lum + shadows * (1.0 - lum) * (1.0 - lum);
-                    for v in &mut c {
-                        *v *= gain;
+                    if white_balance {
+                        r *= wt_r;
+                        g *= wt_g;
+                        b *= wt_b;
                     }
-                }
-                if white_balance {
-                    c[0] *= 1.0 + 0.2 * temperature;
-                    c[2] *= 1.0 - 0.2 * temperature;
-                    c[1] *= 1.0 - 0.2 * tint;
-                }
-                if saturation {
-                    let gray = luma(&c);
-                    for v in &mut c {
-                        *v = gray + (*v - gray) * saturation_gain;
+                    if saturation {
+                        let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        r = gray + (r - gray) * saturation_gain;
+                        g = gray + (g - gray) * saturation_gain;
+                        b = gray + (b - gray) * saturation_gain;
                     }
-                }
-                if sepia {
-                    let (r, g, b) = (c[0], c[1], c[2]);
-                    let mixed = [
-                        0.393 * r + 0.769 * g + 0.189 * b,
-                        0.349 * r + 0.686 * g + 0.168 * b,
-                        0.272 * r + 0.534 * g + 0.131 * b,
-                    ];
-                    for (v, m) in c.iter_mut().zip(mixed) {
-                        *v = *v * (1.0 - sepia_amount) + m * sepia_amount;
+                    if sepia {
+                        let mr = 0.393 * r + 0.769 * g + 0.189 * b;
+                        let mg = 0.349 * r + 0.686 * g + 0.168 * b;
+                        let mb = 0.272 * r + 0.534 * g + 0.131 * b;
+                        r = r * one_minus_sepia + mr * sepia_amount;
+                        g = g * one_minus_sepia + mg * sepia_amount;
+                        b = b * one_minus_sepia + mb * sepia_amount;
                     }
-                }
-                for (channel, v) in pixel.0[..3].iter_mut().zip(c) {
-                    *channel = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    pixel[0] = to_u8(r);
+                    pixel[1] = to_u8(g);
+                    pixel[2] = to_u8(b);
                 }
             }
         }
         let sharpness = self.sharpness();
         if sharpness > 0.0 {
-            out = unsharp_mask(&out, sharpness);
+            unsharp_mask_in_place(&mut out, sharpness);
         }
         out
     }
@@ -252,42 +277,84 @@ fn clamp_milli(value: f32, min: i32, max: i32) -> i32 {
     ((value * MILLI as f32).round() as i64).clamp(i64::from(min), i64::from(max)) as i32
 }
 
-/// Rec. 709 luma of one [0, 1] RGB triple.
-fn luma(c: &[f32; 3]) -> f32 {
-    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-/// One unsharp-mask pass: blend each channel toward `v + amount * (v - blur)`
-/// where `blur` is the 3x3 box average around it. Edges clamp to the border.
-fn unsharp_mask(image: &image::RgbaImage, amount: f32) -> image::RgbaImage {
-    let (width, height) = image.dimensions();
-    let mut out = image.clone();
-    let at = |x: i64, y: i64, channel: usize| -> f32 {
-        let x = x.clamp(0, i64::from(width) - 1) as u32;
-        let y = y.clamp(0, i64::from(height) - 1) as u32;
-        f32::from(image.get_pixel(x, y).0[channel])
-    };
-    for y in 0..i64::from(height) {
-        for x in 0..i64::from(width) {
-            let pixel = out.get_pixel_mut(x as u32, y as u32);
-            for channel in 0..3 {
-                let blur = (at(x - 1, y - 1, channel)
-                    + at(x, y - 1, channel)
-                    + at(x + 1, y - 1, channel)
-                    + at(x - 1, y, channel)
-                    + at(x, y, channel)
-                    + at(x + 1, y, channel)
-                    + at(x - 1, y + 1, channel)
-                    + at(x, y + 1, channel)
-                    + at(x + 1, y + 1, channel))
-                    / 9.0;
-                let value = at(x, y, channel);
-                let sharpened = value + amount * (value - blur);
-                pixel.0[channel] = sharpened.round().clamp(0.0, 255.0) as u8;
+/// Fill `dst` (length `width * 3`) with horizontal 3-tap sums of `row` (RGBA bytes),
+/// clamping border pixels without per-pixel bounds checks.
+fn horizontal_box_sum(row: &[u8], width: usize, dst: &mut [u16]) {
+    if width == 0 {
+        return;
+    }
+    if width == 1 {
+        dst[0] = u16::from(row[0]) * 3;
+        dst[1] = u16::from(row[1]) * 3;
+        dst[2] = u16::from(row[2]) * 3;
+        return;
+    }
+    // Left border (x = 0, clamped to 0).
+    dst[0] = u16::from(row[0]) * 2 + u16::from(row[4]);
+    dst[1] = u16::from(row[1]) * 2 + u16::from(row[5]);
+    dst[2] = u16::from(row[2]) * 2 + u16::from(row[6]);
+    // Interior pixels (no clamping).
+    for x in 1..width - 1 {
+        let p = x * 4;
+        let d = x * 3;
+        dst[d] = u16::from(row[p - 4]) + u16::from(row[p]) + u16::from(row[p + 4]);
+        dst[d + 1] = u16::from(row[p - 3]) + u16::from(row[p + 1]) + u16::from(row[p + 5]);
+        dst[d + 2] = u16::from(row[p - 2]) + u16::from(row[p + 2]) + u16::from(row[p + 6]);
+    }
+    // Right border (x = width - 1, clamped to width - 1).
+    let p = (width - 1) * 4;
+    let d = (width - 1) * 3;
+    dst[d] = u16::from(row[p - 4]) + u16::from(row[p]) * 2;
+    dst[d + 1] = u16::from(row[p - 3]) + u16::from(row[p + 1]) * 2;
+    dst[d + 2] = u16::from(row[p - 2]) + u16::from(row[p + 2]) * 2;
+}
+
+/// One in-place unsharp-mask pass using a separable rolling 3-row integer box
+/// blur: `v + amount * (v - sum9 / 9)`. Edges clamp to the border.
+fn unsharp_mask_in_place(image: &mut image::RgbaImage, amount: f32) {
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let row_bytes = width * 4;
+    let sum_len = width * 3;
+    let k = (f64::from(amount) / 9.0 * 65536.0).round() as i32;
+    let mut row_prev = vec![0u16; sum_len];
+    let mut row_curr = vec![0u16; sum_len];
+    let mut row_next = vec![0u16; sum_len];
+    let raw = image.as_mut();
+
+    horizontal_box_sum(&raw[..row_bytes], width, &mut row_curr);
+    row_prev.copy_from_slice(&row_curr);
+
+    for y in 0..height {
+        let next_y = (y + 1).min(height - 1);
+        let next_start = next_y * row_bytes;
+        horizontal_box_sum(&raw[next_start..next_start + row_bytes], width, &mut row_next);
+
+        let cur_start = y * row_bytes;
+        let out_row = &mut raw[cur_start..cur_start + row_bytes];
+        for (x, px) in out_row.chunks_exact_mut(4).enumerate() {
+            let d = x * 3;
+            for c in 0..3 {
+                let v = i32::from(px[c]);
+                let sum9 = i32::from(row_prev[d + c])
+                    + i32::from(row_curr[d + c])
+                    + i32::from(row_next[d + c]);
+                let diff = v * 9 - sum9;
+                let sharpened = v + ((diff * k + 32768) >> 16);
+                px[c] = sharpened.clamp(0, 255) as u8;
             }
         }
+        std::mem::swap(&mut row_prev, &mut row_curr);
+        std::mem::swap(&mut row_curr, &mut row_next);
     }
-    out
 }
 
 /// The tonal distribution of one raster: 256 bins per channel plus
@@ -315,9 +382,8 @@ impl Histogram {
     /// Bin every pixel of `image` (including fully transparent ones).
     pub fn compute(image: &image::RgbaImage) -> Self {
         let mut histogram = Self::default();
-        for pixel in image.pixels() {
-            let (r, g, b) = (pixel.0[0], pixel.0[1], pixel.0[2]);
-            histogram.record(r, g, b);
+        for pixel in image.as_raw().chunks_exact(4) {
+            histogram.record(pixel[0], pixel[1], pixel[2]);
         }
         histogram
     }
@@ -329,16 +395,17 @@ impl Histogram {
 
     /// Bin one pixel's channels. The single home of the luminance mapping,
     /// shared with the viewer's histogram over BGRA display frames.
+    #[inline]
     pub fn record(&mut self, red: u8, green: u8, blue: u8) {
         self.red[usize::from(red)] += 1;
         self.green[usize::from(green)] += 1;
         self.blue[usize::from(blue)] += 1;
-        let lum = luma(&[
-            f32::from(red) / 255.0,
-            f32::from(green) / 255.0,
-            f32::from(blue) / 255.0,
-        ]);
-        self.luminance[(lum.clamp(0.0, 1.0) * 255.0).round() as usize] += 1;
+        // Fixed-point Rec. 709 luma (54 + 183 + 19 = 256): exact for grays and
+        // matches pure red/green/blue bin rounding without per-pixel float math.
+        let lum =
+            ((54 * u32::from(red) + 183 * u32::from(green) + 19 * u32::from(blue) + 128) >> 8)
+                as usize;
+        self.luminance[lum] += 1;
     }
 
     /// Luminance counts squashed into `bins` display buckets, each scaled

@@ -18,9 +18,38 @@ const MIN_EDGE: u8 = 24;
 /// Snap `rough` (corner coordinates, closed implicitly) to the edges within
 /// `radius` pixels of it. Returns the outline's vertices.
 pub fn snap(image: &RgbaImage, rough: &[(f64, f64)], radius: u32) -> Vec<(f64, f64)> {
-    let lattice = Lattice { image };
+    let width = i64::from(image.width());
+    let height = i64::from(image.height());
+    if rough.is_empty() || width == 0 || height == 0 {
+        return rough.to_vec();
+    }
     let radius = i64::from(radius.max(1));
-    let mut anchors: Vec<(i64, i64)> = resample(rough, (radius * 2) as f64)
+    let samples = resample(rough, (radius * 2) as f64);
+    if samples.len() < 3 {
+        return rough.to_vec();
+    }
+
+    // Bound the corner-lattice region that anchor snapping and segment walks
+    // can touch so edge strengths and Dijkstra scratch buffers stay compact
+    // and are reused across every segment.
+    let (mut min_x, mut max_x) = (width, 0i64);
+    let (mut min_y, mut max_y) = (height, 0i64);
+    for &(sx, sy) in &samples {
+        let cx = (sx.round() as i64).clamp(0, width);
+        let cy = (sy.round() as i64).clamp(0, height);
+        min_x = min_x.min(cx);
+        max_x = max_x.max(cx);
+        min_y = min_y.min(cy);
+        max_y = max_y.max(cy);
+    }
+    let pad = radius * 2 + 1;
+    let roi_left = (min_x - pad).max(0);
+    let roi_top = (min_y - pad).max(0);
+    let roi_right = (max_x + pad).min(width);
+    let roi_bottom = (max_y + pad).min(height);
+    let mut lattice = Lattice::new(image, roi_left, roi_top, roi_right, roi_bottom);
+
+    let mut anchors: Vec<(i64, i64)> = samples
         .into_iter()
         .map(|at| lattice.nearest_edge(at, radius))
         .collect();
@@ -28,10 +57,11 @@ pub fn snap(image: &RgbaImage, rough: &[(f64, f64)], radius: u32) -> Vec<(f64, f
     if anchors.len() < 3 {
         return rough.to_vec();
     }
+    let mut scratch = WalkScratch::new(lattice.roi_len());
     let mut outline = Vec::new();
     for (index, &from) in anchors.iter().enumerate() {
         let to = anchors[(index + 1) % anchors.len()];
-        lattice.walk(from, to, radius, &mut outline);
+        lattice.walk(from, to, radius, &mut scratch, &mut outline);
     }
     corners_only(&outline)
 }
@@ -72,63 +102,166 @@ fn corners_only(outline: &[(i64, i64)]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// The `(width + 1) × (height + 1)` corners between an image's pixels.
-struct Lattice<'a> {
-    image: &'a RgbaImage,
+/// Reusable Dijkstra scratch buffers for [`Lattice::walk`]. A generation
+/// stamp avoids clearing the whole grid between segments.
+struct WalkScratch {
+    cost: Vec<u32>,
+    stamp: Vec<u32>,
+    previous: Vec<u32>,
+    generation: u32,
+    queue: BinaryHeap<Reverse<(u32, u32)>>,
 }
 
-impl Lattice<'_> {
-    fn size(&self) -> (i64, i64) {
-        (
-            i64::from(self.image.width()),
-            i64::from(self.image.height()),
-        )
+impl WalkScratch {
+    fn new(len: usize) -> Self {
+        Self {
+            cost: vec![u32::MAX; len],
+            stamp: vec![0; len],
+            previous: vec![0; len],
+            generation: 0,
+            queue: BinaryHeap::new(),
+        }
     }
 
-    /// The contrast among the pixels touching a corner.
-    fn strength(&self, (x, y): (i64, i64)) -> u8 {
-        let (width, height) = self.size();
-        let (mut low, mut high) = ([u8::MAX; 4], [0u8; 4]);
-        for (px, py) in [(x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)] {
-            let pixel = self
-                .image
-                .get_pixel(
-                    px.clamp(0, width - 1) as u32,
-                    py.clamp(0, height - 1) as u32,
-                )
-                .0;
-            // Premultiplied, so invisible RGB under zero alpha is no edge.
-            let alpha = u16::from(pixel[3]);
-            for channel in 0..4 {
-                let value = if channel == 3 {
-                    pixel[3]
-                } else {
-                    (u16::from(pixel[channel]) * alpha / 255) as u8
-                };
-                low[channel] = low[channel].min(value);
-                high[channel] = high[channel].max(value);
+    fn begin(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.generation = 1;
+        }
+        self.queue.clear();
+        self.generation
+    }
+}
+
+/// The `(width + 1) × (height + 1)` corners between an image's pixels, with a
+/// lazy edge-strength cache scoped to the active bounding box.
+struct Lattice<'a> {
+    raw: &'a [u8],
+    width: i64,
+    height: i64,
+    roi_left: i64,
+    roi_top: i64,
+    roi_cols: i64,
+    roi_rows: i64,
+    strength_cache: Vec<i16>,
+}
+
+impl<'a> Lattice<'a> {
+    fn new(image: &'a RgbaImage, roi_left: i64, roi_top: i64, roi_right: i64, roi_bottom: i64) -> Self {
+        let roi_cols = roi_right - roi_left + 1;
+        let roi_rows = roi_bottom - roi_top + 1;
+        let count = (roi_cols * roi_rows) as usize;
+        Self {
+            raw: image.as_raw(),
+            width: i64::from(image.width()),
+            height: i64::from(image.height()),
+            roi_left,
+            roi_top,
+            roi_cols,
+            roi_rows,
+            strength_cache: vec![-1; count],
+        }
+    }
+
+    #[inline]
+    fn roi_len(&self) -> usize {
+        (self.roi_cols * self.roi_rows) as usize
+    }
+
+    #[inline]
+    fn roi_index(&self, x: i64, y: i64) -> usize {
+        ((y - self.roi_top) * self.roi_cols + (x - self.roi_left)) as usize
+    }
+
+    #[inline]
+    fn premul_pixel(&self, px: i64, py: i64) -> [u8; 4] {
+        let cx = px.clamp(0, self.width - 1) as usize;
+        let cy = py.clamp(0, self.height - 1) as usize;
+        let offset = (cy * self.width as usize + cx) * 4;
+        let r = self.raw[offset];
+        let g = self.raw[offset + 1];
+        let b = self.raw[offset + 2];
+        let a = self.raw[offset + 3];
+        if a == 255 {
+            return [r, g, b, 255];
+        }
+        let alpha = u16::from(a);
+        [
+            (u16::from(r) * alpha / 255) as u8,
+            (u16::from(g) * alpha / 255) as u8,
+            (u16::from(b) * alpha / 255) as u8,
+            a,
+        ]
+    }
+
+    /// The contrast among the pixels touching a corner (uncached).
+    #[inline]
+    fn compute_strength(&self, x: i64, y: i64) -> u8 {
+        let p0 = self.premul_pixel(x - 1, y - 1);
+        let p1 = self.premul_pixel(x, y - 1);
+        let p2 = self.premul_pixel(x - 1, y);
+        let p3 = self.premul_pixel(x, y);
+        let mut best = 0u8;
+        for c in 0..4 {
+            let low = p0[c].min(p1[c]).min(p2[c]).min(p3[c]);
+            let high = p0[c].max(p1[c]).max(p2[c]).max(p3[c]);
+            let diff = high - low;
+            if diff > best {
+                best = diff;
             }
         }
-        (0..4).map(|c| high[c] - low[c]).max().unwrap_or(0)
+        best
+    }
+
+    /// The contrast among the pixels touching a corner, cached inside the ROI.
+    #[inline]
+    fn strength(&mut self, x: i64, y: i64) -> u8 {
+        if x >= self.roi_left
+            && x < self.roi_left + self.roi_cols
+            && y >= self.roi_top
+            && y < self.roi_top + self.roi_rows
+        {
+            let idx = self.roi_index(x, y);
+            let cached = self.strength_cache[idx];
+            if cached >= 0 {
+                return cached as u8;
+            }
+            let val = self.compute_strength(x, y);
+            self.strength_cache[idx] = i16::from(val);
+            val
+        } else {
+            self.compute_strength(x, y)
+        }
     }
 
     /// The best edge corner within `radius` of `at`, preferring strong and
     /// close; `at` itself when nothing there is an edge.
-    fn nearest_edge(&self, at: (f64, f64), radius: i64) -> (i64, i64) {
-        let (width, height) = self.size();
+    fn nearest_edge(&mut self, at: (f64, f64), radius: i64) -> (i64, i64) {
         let origin = (
-            (at.0.round() as i64).clamp(0, width),
-            (at.1.round() as i64).clamp(0, height),
+            (at.0.round() as i64).clamp(0, self.width),
+            (at.1.round() as i64).clamp(0, self.height),
         );
+        let radius_f = radius as f64;
+        let radius_sq = radius_f * radius_f;
         let mut best = (f64::MIN, origin);
-        for y in (origin.1 - radius).max(0)..=(origin.1 + radius).min(height) {
-            for x in (origin.0 - radius).max(0)..=(origin.0 + radius).min(width) {
-                let strength = self.strength((x, y));
-                let distance = (x as f64 - at.0).hypot(y as f64 - at.1);
-                if strength < MIN_EDGE || distance > radius as f64 {
+        let y_start = (origin.1 - radius).max(0);
+        let y_end = (origin.1 + radius).min(self.height);
+        let x_start = (origin.0 - radius).max(0);
+        let x_end = (origin.0 + radius).min(self.width);
+        for y in y_start..=y_end {
+            let dy = y as f64 - at.1;
+            let dy_sq = dy * dy;
+            for x in x_start..=x_end {
+                let dx = x as f64 - at.0;
+                if dx * dx + dy_sq > radius_sq {
                     continue;
                 }
-                let score = f64::from(strength) - distance * 4.0;
+                let strength = self.strength(x, y);
+                if strength < MIN_EDGE {
+                    continue;
+                }
+                let score = f64::from(strength) - (dx * dx + dy_sq).sqrt() * 4.0;
                 if score > best.0 {
                     best = (score, (x, y));
                 }
@@ -139,51 +272,85 @@ impl Lattice<'_> {
 
     /// Append the cheapest 4-connected path from `from` up to, not
     /// including, `to`, searched within `radius` of their bounding box.
-    fn walk(&self, from: (i64, i64), to: (i64, i64), radius: i64, out: &mut Vec<(i64, i64)>) {
-        let (width, height) = self.size();
+    fn walk(
+        &mut self,
+        from: (i64, i64),
+        to: (i64, i64),
+        radius: i64,
+        scratch: &mut WalkScratch,
+        out: &mut Vec<(i64, i64)>,
+    ) {
+        if from == to {
+            return;
+        }
         let left = (from.0.min(to.0) - radius).max(0);
         let top = (from.1.min(to.1) - radius).max(0);
-        let columns = (from.0.max(to.0) + radius).min(width) - left + 1;
-        let rows = (from.1.max(to.1) + radius).min(height) - top + 1;
-        let index = |(x, y): (i64, i64)| ((y - top) * columns + (x - left)) as usize;
+        let right = (from.0.max(to.0) + radius).min(self.width);
+        let bottom = (from.1.max(to.1) + radius).min(self.height);
         let (dx, dy) = ((to.0 - from.0) as f64, (to.1 - from.1) as f64);
         let length = dx.hypot(dy).max(1.0);
-        let step_cost = |at: (i64, i64)| {
-            let flatness = 255 - u32::from(self.strength(at));
-            let off_line =
-                ((at.0 - from.0) as f64 * dy - (at.1 - from.1) as f64 * dx).abs() / length;
-            20 + flatness * 4 + ((off_line / radius as f64).min(1.0) * 100.0) as u32
-        };
-        let count = (columns * rows) as usize;
-        let mut cost = vec![u32::MAX; count];
-        let mut previous = vec![from; count];
-        cost[index(from)] = 0;
-        let mut queue = BinaryHeap::from([Reverse((0u32, from.0, from.1))]);
-        while let Some(Reverse((reached, x, y))) = queue.pop() {
-            if (x, y) == to {
+        let inv_len_radius = 100.0 / (length * radius as f64);
+        let roi_cols = self.roi_cols as usize;
+        let roi_left = self.roi_left;
+        let roi_top = self.roi_top;
+
+        let gen = scratch.begin();
+        let from_idx = self.roi_index(from.0, from.1);
+        let to_idx = self.roi_index(to.0, to.1);
+        scratch.stamp[from_idx] = gen;
+        scratch.cost[from_idx] = 0;
+        scratch.queue.push(Reverse((0u32, from_idx as u32)));
+
+        while let Some(Reverse((reached, idx_u32))) = scratch.queue.pop() {
+            let idx = idx_u32 as usize;
+            if idx == to_idx {
                 break;
             }
-            if reached > cost[index((x, y))] {
+            if scratch.stamp[idx] == gen && reached > scratch.cost[idx] {
                 continue;
             }
-            for next in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-                if next.0 < left || next.0 >= left + columns || next.1 < top || next.1 >= top + rows
-                {
+            let ry = idx / roi_cols;
+            let rx = idx - ry * roi_cols;
+            let x = roi_left + rx as i64;
+            let y = roi_top + ry as i64;
+
+            let neighbors: [(i64, i64, usize); 4] = [
+                (x - 1, y, idx.wrapping_sub(1)),
+                (x + 1, y, idx + 1),
+                (x, y - 1, idx.wrapping_sub(roi_cols)),
+                (x, y + 1, idx + roi_cols),
+            ];
+            for (nx, ny, nidx) in neighbors {
+                if nx < left || nx > right || ny < top || ny > bottom {
                     continue;
                 }
-                let total = reached + step_cost(next);
-                if total < cost[index(next)] {
-                    cost[index(next)] = total;
-                    previous[index(next)] = (x, y);
-                    queue.push(Reverse((total, next.0, next.1)));
+                let flatness = 255 - u32::from(self.strength(nx, ny));
+                let cross = ((nx - from.0) as f64 * dy - (ny - from.1) as f64 * dx).abs();
+                let penalty = (cross * inv_len_radius).min(100.0) as u32;
+                let total = reached + 20 + flatness * 4 + penalty;
+                let prev_cost = if scratch.stamp[nidx] == gen {
+                    scratch.cost[nidx]
+                } else {
+                    u32::MAX
+                };
+                if total < prev_cost {
+                    scratch.stamp[nidx] = gen;
+                    scratch.cost[nidx] = total;
+                    scratch.previous[nidx] = idx_u32;
+                    scratch.queue.push(Reverse((total, nidx as u32)));
                 }
             }
         }
+        if scratch.stamp[to_idx] != gen {
+            return;
+        }
         let start = out.len();
-        let mut at = to;
-        while at != from {
-            at = previous[index(at)];
-            out.push(at);
+        let mut cur = to_idx;
+        while cur != from_idx {
+            cur = scratch.previous[cur] as usize;
+            let ry = cur / roi_cols;
+            let rx = cur - ry * roi_cols;
+            out.push((roi_left + rx as i64, roi_top + ry as i64));
         }
         out[start..].reverse();
     }
