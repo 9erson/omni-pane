@@ -39,7 +39,7 @@ use omni_core::{
     image_reps::{
         self as image_reps_model, ImageRepSlot, ImageRepresentation, MAX_IMAGE_REPRESENTATIONS,
     },
-    image_view::{FolderStep, Transport, ViewOrientation},
+    image_view::{FolderStep, Transport},
     media_transforms::{
         NativeImageInfo, decode_native_image, decode_native_image_auxiliary,
         decode_native_image_frame, frame_representations, probe_native_image_info,
@@ -1937,11 +1937,13 @@ impl ImageView {
     }
 
     /// The tab's zoom state, for tests and the shell (#462).
+    #[cfg(test)]
     pub(crate) fn zoom_state(&self) -> &ZoomState {
         &self.zoom
     }
 
     /// Whether the loupe lens is up (#462).
+    #[cfg(test)]
     pub(crate) fn loupe_active(&self) -> bool {
         self.loupe.active()
     }

@@ -726,6 +726,7 @@ impl TabView {
         self.capabilities().inspector_media(window, cx)
     }
 
+    #[cfg(test)]
     pub(super) fn summary(&self, path: Option<&std::path::Path>, cx: &App) -> TabSummary {
         self.capabilities().summary(path, cx)
     }

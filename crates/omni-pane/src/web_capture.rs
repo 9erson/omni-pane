@@ -345,6 +345,8 @@ type Shots = Result<(Plan, Vec<Tile>), String>;
 
 struct Request {
     page: Page,
+    // Only the real `serve` reads this; the windowed-test one does not.
+    #[cfg_attr(test, allow(dead_code))]
     cancelled: Arc<AtomicBool>,
     reply: mpsc::SyncSender<Shots>,
 }

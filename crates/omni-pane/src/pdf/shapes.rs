@@ -26,7 +26,7 @@
 use super::*;
 use omni_core::pdf_markup::{
     CanvasShape, LOUPE_MAGNIFICATION, SHAPE_STROKE_POINTS, ShapeKind, ShapePath, TEXT_LINE_HEIGHT,
-    TEXT_PADDING, baked_object_count, point_in_box, shape_paths_in_points, wrap_text,
+    TEXT_PADDING, point_in_box, shape_paths_in_points, wrap_text,
 };
 use omni_core::pdf_redact::RedactionMark;
 use omni_core::pdf_signature::{SignatureContent, SignaturePlacement};

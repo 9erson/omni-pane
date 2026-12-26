@@ -70,7 +70,7 @@ fn is_space(byte: u8) -> bool {
 /// The `N G` in front of an `obj` keyword at `at`.
 fn header(bytes: &[u8], at: usize) -> Option<(u32, u16, usize)> {
     let mut end = at;
-    let mut number = |end: &mut usize| {
+    let number = |end: &mut usize| {
         let mut i = *end;
         while i > 0 && is_space(bytes[i - 1]) {
             i -= 1;

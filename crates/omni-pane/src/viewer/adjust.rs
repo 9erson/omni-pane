@@ -229,14 +229,13 @@ impl ImageView {
         &mut self,
         param: AdjustParam,
         value: f32,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = &mut self.adjust else {
             return;
         };
         param.set(&mut panel.draft, value);
-        drop(panel);
         self.schedule_histogram(cx);
         cx.notify();
     }
@@ -416,17 +415,6 @@ impl ImageView {
             .histogram
             .as_ref()
             .map(Histogram::total)
-    }
-
-    /// Run Auto Levels like its button does (test seam).
-    #[cfg(test)]
-    pub(crate) fn adjust_run_auto_levels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_auto_levels(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn adjust_run_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_reset(window, cx);
     }
 
     /// The panel card, floating over the canvas' right edge.

@@ -379,7 +379,7 @@ mod tests {
                     CGPDFContextEndPage(Some(&context));
                 }
             }
-            unsafe { CGPDFContextClose(Some(&context)) };
+            CGPDFContextClose(Some(&context));
             assert!(fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false));
         }
 

@@ -21,9 +21,6 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{Escape, Input, InputEvent, InputState},
 };
-#[cfg(test)]
-#[cfg(test)]
-use omni_core::image_edit::ImageSizeUnit;
 use omni_core::image_edit::{AdjustSize, DEFAULT_IMAGE_DPI, ImageEditOp};
 use omni_core::media_transforms::exceeds_pixel_cap;
 
@@ -167,7 +164,6 @@ impl ImageView {
         other.update(cx, |state, cx| {
             state.set_text(format_number(followed), window, cx)
         });
-        drop(dialog);
         self.schedule_estimate(window, cx);
     }
 
@@ -334,30 +330,10 @@ impl ImageView {
         self.schedule_estimate(window, cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn resize_sheet_unit(&self) -> Option<ImageSizeUnit> {
-        Some(self.resize_dialog.as_ref()?.sheet.unit())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resize_sheet_resample(
-        &mut self,
-        resample: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_sheet_resample(resample, window, cx);
-    }
-
     /// Cycle the unit like the sheet's button does (test seam).
     #[cfg(test)]
     pub(crate) fn resize_cycle_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_sheet_unit(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn resize_estimate(&self) -> Option<&str> {
-        self.resize_dialog.as_ref()?.estimate.as_deref()
     }
 
     /// The sheet card over the image.

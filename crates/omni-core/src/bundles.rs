@@ -61,12 +61,6 @@ fn normalize_locale_tag(raw: &str) -> String {
     }
 }
 
-/// `tag` covers `locale` when they are equal after normalization or when one
-/// is the bare language of the other (`en_us` matches `en` and vice versa).
-fn locale_matches(tag: &str, locale: &str) -> bool {
-    locale_rank(tag, locale).is_some()
-}
-
 /// Match quality of a folder tag against the requested locale, so an exact
 /// tag always wins over a broader match regardless of lexical sort order:
 /// `0` exact normalized tag (`en_gb` ↔ `en_GB`), `1` same language with one

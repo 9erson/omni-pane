@@ -551,7 +551,7 @@ impl PdfView {
         }
         // A miss deselects but does not consume: the text selection may
         // still start.
-        drop(self.selected_shape.take());
+        self.selected_shape = None;
         false
     }
 

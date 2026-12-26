@@ -6,7 +6,6 @@ use super::*;
 use crate::surface_a11y::OnPress as _;
 use crate::viewer_commands::ViewerCommand;
 use gpui::Role;
-use gpui::StatefulInteractiveElement as _;
 use gpui::{AnyElement, ScrollStrategy, UniformListScrollHandle, uniform_list};
 use std::ops::Range;
 
@@ -56,6 +55,7 @@ impl ImageView {
     }
 
     /// The rail verbs this image offers the Inspector.
+    #[cfg(test)]
     pub(crate) fn rail_commands(&self) -> Vec<(&'static str, Command)> {
         crate::command_registry::PALETTE_COMMANDS
             .iter()

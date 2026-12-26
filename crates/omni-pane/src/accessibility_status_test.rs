@@ -1,7 +1,7 @@
 //! What a screen reader finds in the Inspector, the footer, job surfaces and
 //! toasts.
 
-use gpui::{AccessibleAction, AppContext as _, Role, TestAppContext};
+use gpui::{AccessibleAction, Role, TestAppContext};
 use omni_core::jobs::{ConcurrencyClass, Job, JobKind};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};

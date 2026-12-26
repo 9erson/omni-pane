@@ -25,7 +25,7 @@ use gpui::{
 use gpui_component::Root;
 
 use crate::commands::Command as Verb;
-use crate::files::{self, Command, FileEvent, Files};
+use crate::files::{self, FileEvent, Files};
 use omni_core::favorites::RowSection;
 
 /// root/{a.txt, clip.mp4, pic.png, sub/{deep.txt}}

@@ -344,7 +344,7 @@ impl Workspace {
         // or is dropped on queue cancellation.
         let guard_slot = Arc::new(Mutex::new(Some(guard)));
         // Coalesce progress when the UI is busy. Never queue an update per file.
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let progress_tx = Arc::new(Mutex::new(tx));
         let (done_tx, done_rx) = oneshot::channel();
         let result_tx = Arc::new(Mutex::new(Some(done_tx)));

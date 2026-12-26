@@ -4374,7 +4374,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // Every recognized video container routes to the Video viewer tab
         // (#407) — never the paged metadata card.
-        for (name, head, container) in [
+        for (name, _head, container) in [
             ("movie.mp4", MP4_HEAD, MP4_HEAD),
             ("clip.mov", MOV_HEAD, MOV_HEAD),
             ("clip.m4v", M4V_HEAD, M4V_HEAD),

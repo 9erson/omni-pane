@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use gpui::{Focusable as _, Role, TestAppContext, WindowHandle};
+use gpui::{Role, TestAppContext, WindowHandle};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};
 use crate::commands::Command;
