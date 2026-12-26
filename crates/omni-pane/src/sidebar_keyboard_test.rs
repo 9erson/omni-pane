@@ -525,15 +525,15 @@ fn location_rows_refuse_destructive_keyboard_actions(cx: &mut TestAppContext) {
     );
 }
 
+struct StaticVolumes(Vec<omni_core::sidebar::Volume>);
+impl files::volumes::VolumeSource for StaticVolumes {
+    fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
+        self.0.clone()
+    }
+}
+
 #[gpui::test]
 fn cmd_down_on_unavailable_location_or_volume_emits_nothing(cx: &mut TestAppContext) {
-    struct StaticVolumes(Vec<omni_core::sidebar::Volume>);
-    impl files::volumes::VolumeSource for StaticVolumes {
-        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
-            self.0.clone()
-        }
-    }
-
     let home = temp_tree("missing-loc-home");
     // Ensure Desktop does NOT exist so the Location row is unavailable.
     let missing_desktop = home.join("Desktop");
@@ -580,13 +580,6 @@ fn cmd_down_on_unavailable_location_or_volume_emits_nothing(cx: &mut TestAppCont
 
 #[gpui::test]
 fn volume_row_refuses_delete_and_duplicate_actions(cx: &mut TestAppContext) {
-    struct StaticVolumes(Vec<omni_core::sidebar::Volume>);
-    impl files::volumes::VolumeSource for StaticVolumes {
-        fn volumes(&self) -> Vec<omni_core::sidebar::Volume> {
-            self.0.clone()
-        }
-    }
-
     let vol_dir = temp_tree("vol-refuse");
     let (window, files, _rec, _root) = sidebar_window("vol-refuse-sb", cx);
     cx.update(|cx| {

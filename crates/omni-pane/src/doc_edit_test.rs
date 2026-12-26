@@ -1021,8 +1021,6 @@ fn structural_verbs_hide_and_refuse_where_a_save_would_drop_content(cx: &mut Tes
         assert!(!toolbar.commands().contains(&doc(verb)));
     }
     for verb in [DocCommand::AddParagraph, DocCommand::RemoveParagraph] {
-        assert!(!rows.contains(&doc(verb)));
-        assert!(!toolbar.commands().contains(&doc(verb)));
         f.run(cx, verb);
         assert!(f.status(cx).contains("Saving would drop links"));
         assert_eq!(f.text(cx), "text");

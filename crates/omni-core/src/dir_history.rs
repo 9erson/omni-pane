@@ -95,49 +95,13 @@ impl DirHistory {
     /// skipped intermediate land on forward in chronological order. Out-of-
     /// bounds offsets are safe no-ops returning `None`.
     pub fn jump_back(&mut self, offset: usize) -> Option<PathBuf> {
-        if offset >= self.back.len() {
-            return None;
-        }
-        let prior = self.current.take();
-        let mut skipped = Vec::new();
-        let mut target = None;
-        for _ in 0..=offset {
-            if let Some(t) = target.take() {
-                skipped.push(t);
-            }
-            target = self.back.pop();
-        }
-        let target = target?;
-        Self::push_capped(&mut self.forward, prior);
-        for p in skipped {
-            Self::push_capped(&mut self.forward, Some(p));
-        }
-        self.current = Some(target.clone());
-        Some(target)
+        self.jump(false, offset)
     }
 
     /// Jump forward `offset` steps (0 = single-step); symmetric to
     /// [`DirHistory::jump_back`].
     pub fn jump_forward(&mut self, offset: usize) -> Option<PathBuf> {
-        if offset >= self.forward.len() {
-            return None;
-        }
-        let prior = self.current.take();
-        let mut skipped = Vec::new();
-        let mut target = None;
-        for _ in 0..=offset {
-            if let Some(t) = target.take() {
-                skipped.push(t);
-            }
-            target = self.forward.pop();
-        }
-        let target = target?;
-        Self::push_capped(&mut self.back, prior);
-        for p in skipped {
-            Self::push_capped(&mut self.back, Some(p));
-        }
-        self.current = Some(target.clone());
-        Some(target)
+        self.jump(true, offset)
     }
 
     /// Prefix-rewrite matching paths in `current`, back and forward after an
@@ -159,12 +123,12 @@ impl DirHistory {
     /// The current folder is never touched by skipped entries; surviving
     /// stack entries keep their order.
     pub fn guarded_back(&mut self, exists: impl Fn(&Path) -> bool) -> GuardedStep {
-        self.guarded_step(false, exists)
+        self.guarded_jump(false, 0, exists)
     }
 
     /// Single-step forward, symmetric to [`DirHistory::guarded_back`].
     pub fn guarded_forward(&mut self, exists: impl Fn(&Path) -> bool) -> GuardedStep {
-        self.guarded_step(true, exists)
+        self.guarded_jump(true, 0, exists)
     }
 
     /// Guarded multi-step jump back `offset` steps (#283, 0 = single step).
@@ -188,6 +152,35 @@ impl DirHistory {
         exists: impl Fn(&Path) -> bool,
     ) -> GuardedStep {
         self.guarded_jump(true, offset, exists)
+    }
+
+    /// Move `offset + 1` entries through one stack; the prior current and the
+    /// skipped entries land on the other in chronological order.
+    fn jump(&mut self, forward: bool, offset: usize) -> Option<PathBuf> {
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        if offset >= from.len() {
+            return None;
+        }
+        let prior = self.current.take();
+        let mut skipped = Vec::new();
+        let mut target = None;
+        for _ in 0..=offset {
+            if let Some(t) = target.take() {
+                skipped.push(t);
+            }
+            target = from.pop();
+        }
+        let target = target?;
+        Self::push_capped(to, prior);
+        for p in skipped {
+            Self::push_capped(to, Some(p));
+        }
+        self.current = Some(target.clone());
+        Some(target)
     }
 
     /// Shared guarded jump: walk the direction's stack from the top, prune
@@ -242,33 +235,6 @@ impl DirHistory {
     fn stack_entry(&self, forward: bool, depth: usize) -> PathBuf {
         let stack = if forward { &self.forward } else { &self.back };
         stack[stack.len() - 1 - depth].clone()
-    }
-
-    fn guarded_step(&mut self, forward: bool, exists: impl Fn(&Path) -> bool) -> GuardedStep {
-        let mut last_stale = None;
-        loop {
-            let next = if forward {
-                self.peek_forward()
-            } else {
-                self.peek_back()
-            }
-            .map(Path::to_path_buf);
-            let Some(next) = next else { break };
-            if exists(&next) {
-                let landed = if forward {
-                    self.go_forward()
-                } else {
-                    self.go_back()
-                };
-                return landed.map_or(GuardedStep::Empty, GuardedStep::Moved);
-            }
-            self.prune(&next);
-            last_stale = Some(next);
-        }
-        match last_stale {
-            Some(p) => GuardedStep::Stale(p),
-            None => GuardedStep::Empty,
-        }
     }
 
     /// Remove a stale entry (e.g. a deleted folder) from wherever it appears,

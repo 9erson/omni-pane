@@ -656,29 +656,19 @@ pub(crate) fn watermark_schema() -> OptionSchema {
 }
 
 fn text_export_schema(allow_encoding: bool) -> OptionSchema {
-    let mut fields = vec![OptionField {
-        key: "line_endings",
-        label: "Line Endings",
-        description: "Normalize line breaks in the output text.",
-        kind: OptionKind::EnumChoice {
-            choices: LINE_ENDINGS,
-            default: "preserve",
-        },
-        visible_when: VisibilityCondition::Always,
-        required: true,
-    }];
+    let mut fields = vec![choice(
+        "line_endings",
+        "Line Endings",
+        "Normalize line breaks in the output text.",
+        LINE_ENDINGS,
+    )];
     if allow_encoding {
-        fields.push(OptionField {
-            key: "encoding",
-            label: "Encoding",
-            description: "Character encoding for the written copy.",
-            kind: OptionKind::EnumChoice {
-                choices: TEXT_ENCODINGS,
-                default: "utf8",
-            },
-            visible_when: VisibilityCondition::Always,
-            required: true,
-        });
+        fields.push(choice(
+            "encoding",
+            "Encoding",
+            "Character encoding for the written copy.",
+            TEXT_ENCODINGS,
+        ));
     }
     OptionSchema::new(fields)
 }
@@ -691,14 +681,6 @@ fn audio_schema(target: FormatId) -> OptionSchema {
         kind: OptionKind::EnumChoice { choices, default },
         visible_when: VisibilityCondition::Always,
         required: true,
-    };
-    let toggle = |key, label, description, default| OptionField {
-        key,
-        label,
-        description,
-        kind: OptionKind::Bool { default },
-        visible_when: VisibilityCondition::Always,
-        required: false,
     };
     let number = |key, label, description, (min, max), unit, default| OptionField {
         key,

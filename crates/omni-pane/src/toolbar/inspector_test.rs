@@ -2,9 +2,9 @@
 //! (#714), proof that every command has a toolbar place or a named exception
 //! (#729), and toolbar/⌘K parity across every file type and state.
 
+use super::settle;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gpui::TestAppContext;
 
@@ -100,14 +100,6 @@ fn files(kind: &str) -> PathBuf {
     }
     crate::epub_dispatch_test::write_epub(&dir.join("book.epub"));
     dir
-}
-
-/// Let the loaders, some of them on real threads, finish.
-fn settle(cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// The command as the fixture names it: one name for all presets and one for

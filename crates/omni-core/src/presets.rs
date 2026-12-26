@@ -4,6 +4,7 @@
 //! Secrets cannot reach the file: [`OptionKind::Secret`] values have no TOML
 //! form, and secret-looking keys are dropped on both read and write.
 
+use crate::convert::batch::BatchSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::Path;
@@ -16,6 +17,9 @@ use crate::convert::{
     registry_routes,
 };
 use crate::pipeline::{PipelineRecipe, builtin_recipes, target_key, target_named};
+
+/// The problem a batch source carries when the preset does not apply to it.
+pub const NOT_ACCEPTED: &str = "Not accepted by this preset";
 
 /// The schema version this build writes. Newer files are left untouched.
 pub const VERSION: u32 = 1;
@@ -227,6 +231,15 @@ impl ConvertPreset {
             }
         }
         result
+    }
+
+    /// Set aside every usable source this preset does not apply to.
+    pub fn mark_unaccepted(&self, sources: &mut [BatchSource]) {
+        for source in sources {
+            if source.problem.is_none() && source.info.as_ref().is_some_and(|i| !self.accepts(i)) {
+                source.problem = Some(NOT_ACCEPTED.into());
+            }
+        }
     }
 
     /// Whether the preset applies to `source`, from its format alone.

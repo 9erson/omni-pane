@@ -47,14 +47,19 @@ pub fn export_job(
     draft: Option<String>,
     convert: impl Fn(&JobContext, &str) -> Result<Vec<u8>, String> + Send + Sync + 'static,
 ) -> Job {
-    sibling_job(source, title, draft, move |ctx, source, text| {
-        Ok((source.with_extension(extension), convert(ctx, text)?))
-    })
+    sibling_job(
+        JobKind::Convert,
+        source,
+        title,
+        draft,
+        move |ctx, source, text| Ok((source.with_extension(extension), convert(ctx, text)?)),
+    )
 }
 
 /// A job that turns a score's MusicXML into a new file, given the source and
 /// the text. The file gets the returned name, numbered when it is taken.
 pub(super) fn sibling_job(
+    kind: JobKind,
     source: PathBuf,
     title: &'static str,
     draft: Option<String>,
@@ -64,7 +69,7 @@ pub(super) fn sibling_job(
     + 'static,
 ) -> Job {
     Job::new(
-        JobKind::Convert,
+        kind,
         ConcurrencyClass::CpuBounded,
         title,
         vec![source],

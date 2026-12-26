@@ -4533,6 +4533,9 @@ pub(crate) fn scope_applies(
         })
     );
     let viewer = tab.and_then(Tab::viewer);
+    let md =
+        active_path.is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some());
+    let html = active_path.is_some_and(omni_core::viewer::is_html_path);
     match scope {
         CommandScope::ArchiveListing => files.archive_listing,
         CommandScope::Always => true,
@@ -4544,39 +4547,19 @@ pub(crate) fn scope_applies(
         }
         CommandScope::Capturable => {
             matches!(tab.map(|t| &t.resource), Some(Resource::Browser(_)))
-                || is_editor
-                    && active_path.is_some_and(|p| {
-                        omni_core::viewer::is_html_path(p)
-                            || omni_core::viewer::markdown_format_from_extension(p).is_some()
-                    })
+                || is_editor && (html || md)
                 || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Markdown)
         }
-        CommandScope::PlainEditor => {
-            is_editor
-                && !active_path.is_some_and(|p| {
-                    omni_core::viewer::is_html_path(p)
-                        || omni_core::viewer::markdown_format_from_extension(p).is_some()
-                })
-        }
+        CommandScope::PlainEditor => is_editor && !(html || md),
         CommandScope::JsonEditor => {
             let json = omni_core::languages::language_by_id("json").map(|l| l.id);
             is_editor && sniffed_json_language.is_some_and(|lang| json == Some(lang))
         }
         CommandScope::Markdown => {
-            (is_editor
-                && active_path.is_some_and(|p| {
-                    omni_core::viewer::markdown_format_from_extension(p).is_some()
-                }))
-                || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Markdown)
+            (is_editor && md) || viewer.is_some_and(|(kind, _)| kind == ViewerKind::Markdown)
         }
-        CommandScope::MarkdownSource => {
-            is_editor
-                && active_path
-                    .is_some_and(|p| omni_core::viewer::markdown_format_from_extension(p).is_some())
-        }
-        CommandScope::HtmlEditor => {
-            is_editor && active_path.is_some_and(omni_core::viewer::is_html_path)
-        }
+        CommandScope::MarkdownSource => is_editor && md,
+        CommandScope::HtmlEditor => is_editor && html,
         CommandScope::PythonEditor => {
             is_editor
                 && active_path.is_some_and(|p| {
@@ -4914,12 +4897,10 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
         // Viewer commands honor their palette row's own scope too, so
         // per-format gating (e.g. #402's DOCX-only review/export rows on
         // `DocxDocument`) applies wherever `command_applies` drives menus.
-        if let Some(spec) = PALETTE_COMMANDS
-            .iter()
-            .find(|spec| spec.command == *command)
+        if let Some(scope) = row_scope(command)
             && !scope_applies(
                 tab,
-                spec.scope,
+                scope,
                 sniffed_json_language,
                 active_path,
                 files,

@@ -1,18 +1,14 @@
 //! What a screen reader finds in the Inspector, the footer, job surfaces and
 //! toasts.
 
+use crate::accessibility_tree::Opened;
+use crate::accessibility_tree::announcements;
 use gpui::{AccessibleAction, Role, TestAppContext};
 use omni_core::jobs::{ConcurrencyClass, Job, JobKind};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};
 use crate::commands::Command;
 use crate::jobs::JobManager;
-
-type Opened = (
-    tempfile::TempDir,
-    gpui::WindowHandle<gpui_component::Root>,
-    gpui::Entity<crate::Workspace>,
-);
 
 fn open(cx: &mut TestAppContext) -> Opened {
     let dir = tempfile::tempdir().unwrap();
@@ -32,15 +28,6 @@ fn update(
         .update(cx, |_, w, cx| opened.2.update(cx, |ws, cx| f(ws, w, cx)))
         .unwrap();
     AccessibilityTree::read(opened.1, cx)
-}
-
-fn announcements(tree: &AccessibilityTree) -> Vec<String> {
-    tree.all(Role::Status)
-        .iter()
-        .filter_map(|node| node.property("value").as_str())
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 #[gpui::test]

@@ -1,6 +1,6 @@
 //! Audio and video toolbar behavior (#725).
 
-use std::time::Duration;
+use super::settle;
 
 use gpui::TestAppContext;
 use omni_core::audio_edit::AudioBuffer;
@@ -16,13 +16,6 @@ const fn audio(command: AudioCommand) -> Command {
 
 const fn video(command: VideoCommand) -> Command {
     Command::Viewer(ViewerCommand::Video(command))
-}
-
-fn settle(cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn plain_wav() -> Vec<u8> {

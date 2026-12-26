@@ -118,11 +118,6 @@ impl std::fmt::Debug for IconBitmap {
     }
 }
 
-/// Home directory for classification, falling back to the volume root.
-pub fn home_dir() -> PathBuf {
-    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
-}
-
 /// Classify `path` into its typed icon key. `kind` is the row's Kind label:
 /// for extensionless regular files a specific sniffed label (#264) selects
 /// [`IconKey::SniffedKind`], while "File"/empty rows — and all sidebar-tree
@@ -551,7 +546,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod smoke {
         use super::*;
-        use crate::icons::{NativeIconSource, home_dir};
+        use crate::home as home_dir;
+        use crate::icons::NativeIconSource;
 
         fn settled(bitmap: Option<IconBitmap>, label: &str) -> IconBitmap {
             bitmap.unwrap_or_else(|| panic!("{label} produced no bitmap"))

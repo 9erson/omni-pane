@@ -14,7 +14,7 @@ pub(super) struct SavePermissions {
 
 const MAX_PERMISSIONS_BYTES: u64 = 128 * 1024 * 1024;
 
-fn is_read_only_path(path: &Path) -> bool {
+pub(super) fn is_read_only_path(path: &Path) -> bool {
     super::read_only_source(path) || fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
 }
 

@@ -14,8 +14,6 @@ use zip::{ZipArchive, ZipWriter};
 use super::edit::{EditField, FieldEdit, MetadataPatch};
 use crate::xml_tree::{NodeId, XmlTree, escape};
 
-const PART_BYTES: u64 = 4 * 1024 * 1024;
-
 const CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
 const EP: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
 const DC: &str = "http://purl.org/dc/elements/1.1/";
@@ -169,19 +167,7 @@ fn open(path: &Path) -> Result<ZipArchive<File>, String> {
 }
 
 fn part(archive: &mut ZipArchive<File>, name: &str) -> Result<String, String> {
-    let entry = archive.by_name(name).map_err(|e| match e {
-        zip::result::ZipError::FileNotFound => format!("The package has no {name}"),
-        e => format!("Unreadable {name}: {e}"),
-    })?;
-    let mut text = String::new();
-    entry
-        .take(PART_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("Unreadable {name}: {e}"))?;
-    if text.len() as u64 > PART_BYTES {
-        return Err(format!("{name} is too large"));
-    }
-    Ok(text)
+    super::readers::part(archive, name)?.ok_or_else(|| format!("The package has no {name}"))
 }
 
 fn parse(xml: &str) -> Result<XmlTree, String> {
@@ -385,23 +371,24 @@ fn patched_part(xml: &str, kind: PackageKind, patch: &MetadataPatch) -> Result<S
 
 /// OOXML keeps the company and manager names beside the core properties.
 fn patched_app(xml: &str) -> Result<String, String> {
-    let mut tree = parse(xml)?;
-    let root = tree.root();
-    let doomed: Vec<_> = tree
-        .elements(root)
-        .filter(|n| tree.is(*n, EP, "Company") || tree.is(*n, EP, "Manager"))
-        .collect();
-    for node in doomed {
-        tree.detach(node);
-    }
-    Ok(tree.serialize())
+    without_children(xml, |tree, n| {
+        tree.is(n, EP, "Company") || tree.is(n, EP, "Manager")
+    })
 }
 
 /// OOXML custom properties hold client, author and matter names.
 fn emptied(xml: &str) -> Result<String, String> {
+    without_children(xml, |_, _| true)
+}
+
+/// `xml` with the root's child elements that `doomed` selects removed.
+fn without_children(
+    xml: &str,
+    doomed: impl Fn(&XmlTree, NodeId) -> bool,
+) -> Result<String, String> {
     let mut tree = parse(xml)?;
     let root = tree.root();
-    let doomed: Vec<_> = tree.elements(root).collect();
+    let doomed: Vec<_> = tree.elements(root).filter(|n| doomed(&tree, *n)).collect();
     for node in doomed {
         tree.detach(node);
     }

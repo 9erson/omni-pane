@@ -261,21 +261,18 @@ impl<'a> State<'a> {
                 // collector (the unknown-container skip below would drop
                 // them). The boundary event is stashed and handled by the
                 // enclosing loop.
-                Event::Text(_) | Event::Code(_) | Event::SoftBreak | Event::HardBreak => {
-                    self.pending = Some(event);
-                    let runs = self.inline_runs(None);
-                    if !runs.is_empty() {
-                        self.push(&mut blocks, Block::Paragraph { runs });
-                    }
-                }
-                Event::Start(
-                    tag @ (Tag::Strong
+                event @ (Event::Text(_)
+                | Event::Code(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::Start(
+                    Tag::Strong
                     | Tag::Emphasis
                     | Tag::Strikethrough
                     | Tag::Link { .. }
-                    | Tag::Image { .. }),
-                ) => {
-                    self.pending = Some(Event::Start(tag));
+                    | Tag::Image { .. },
+                )) => {
+                    self.pending = Some(event);
                     let runs = self.inline_runs(None);
                     if !runs.is_empty() {
                         self.push(&mut blocks, Block::Paragraph { runs });

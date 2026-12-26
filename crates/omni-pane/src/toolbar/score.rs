@@ -52,7 +52,7 @@ pub(crate) static PACKED: ToolbarDecl = ToolbarDecl {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use super::super::settle;
 
     use gpui::TestAppContext;
     use omni_core::tab_toolbar::GroupRow;
@@ -60,13 +60,6 @@ mod tests {
     use crate::command_offer_test::{folder, open};
     use crate::commands::Command;
     use crate::score_test::{SCORE, packed};
-
-    fn settle(cx: &mut TestAppContext) {
-        for _ in 0..30 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 
     #[gpui::test]
     fn score_toolbar_has_transpose_voices_and_parts_and_inspector_drops_toggles(

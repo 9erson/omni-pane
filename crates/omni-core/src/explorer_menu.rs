@@ -257,6 +257,22 @@ impl ExplorerTarget {
     }
 }
 
+fn menu_item(
+    action: ExplorerMenuAction,
+    shortcut: Option<String>,
+    enabled: bool,
+) -> MenuEntry<ExplorerMenuAction> {
+    MenuEntry::Item(MenuItem {
+        label: label(action).to_string(),
+        shortcut,
+        enabled,
+        command: action,
+        activates_target: false,
+        checked: false,
+        reason: None,
+    })
+}
+
 /// Build the canonical descriptor. `resolve` receives each action with its
 /// canonical default hint and returns the displayed shortcut (or `None` to
 /// drop the hint), so live registry/table lookups can override defaults.
@@ -280,15 +296,7 @@ pub fn build_explorer_menu(
                            action: ExplorerMenuAction,
                            enabled: bool| {
             let shortcut = resolve(action, default_hint(action));
-            entries.push(MenuEntry::Item(MenuItem {
-                label: label(action).to_string(),
-                shortcut,
-                enabled,
-                command: action,
-                activates_target: false,
-                checked: false,
-                reason: None,
-            }));
+            entries.push(menu_item(action, shortcut, enabled));
         };
         // The background target is the folder itself; writes land in it.
         let writable = target.exists && target.parent_writable;
@@ -336,15 +344,7 @@ pub fn build_explorer_menu(
                     enabled: bool,
                     hint: Option<&str>| {
         let shortcut = resolve(action, hint.or_else(|| default_hint(action)));
-        entries.push(MenuEntry::Item(MenuItem {
-            label: label(action).to_string(),
-            shortcut,
-            enabled,
-            command: action,
-            activates_target: false,
-            checked: false,
-            reason: None,
-        }));
+        entries.push(menu_item(action, shortcut, enabled));
     };
 
     // Fixed primary section, canonical order.

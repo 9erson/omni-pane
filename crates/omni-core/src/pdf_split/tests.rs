@@ -1,4 +1,5 @@
 use super::*;
+use crate::archive_extract::test_support::sorted_dir_names as listing;
 use crate::jobs::JobQueue;
 use crate::pdf_assembly::tests::{document, markers};
 
@@ -101,15 +102,6 @@ fn execute(job: Job, cancel: bool) -> Vec<String> {
         }
     }
     files
-}
-
-fn listing(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]

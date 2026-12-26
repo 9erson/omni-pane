@@ -1,6 +1,6 @@
 //! Spreadsheet toolbar behavior (#726).
 
-use std::time::Duration;
+use super::settle;
 
 use gpui::{TestAppContext, VisualTestContext};
 
@@ -11,13 +11,6 @@ use crate::viewer_commands::{SheetCommand, ViewerCommand};
 
 const fn sheet(command: SheetCommand) -> Command {
     Command::Viewer(ViewerCommand::Sheet(command))
-}
-
-fn settle(cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[gpui::test]

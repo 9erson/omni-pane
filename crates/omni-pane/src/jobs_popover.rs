@@ -5,7 +5,7 @@
 
 use crate::surface_a11y::OnPress as _;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
@@ -100,7 +100,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !path.exists() {
-            let name = short_name(&path);
+            let name = crate::name(&path);
             self.report_failure(format!("{name} was moved or deleted"), cx);
             return;
         }
@@ -196,18 +196,18 @@ fn snapshot_job(record: &JobRecord, now: u64, expanded: bool) -> JobSnapshot {
                 output,
                 bytes,
             } => OutcomeRow::Written {
-                source_name: short_name(source),
+                source_name: crate::name(source),
                 output: output.clone(),
-                output_name: short_name(output),
+                output_name: crate::name(output),
                 bytes: *bytes,
                 before: compressed_from(source, output),
             },
             JobItemOutcome::Skipped { source, reason } => OutcomeRow::Skipped {
-                source_name: short_name(source),
+                source_name: crate::name(source),
                 reason: reason.clone(),
             },
             JobItemOutcome::Failed { source, message } => OutcomeRow::Failed {
-                source_name: short_name(source),
+                source_name: crate::name(source),
                 message: message.clone(),
             },
         })
@@ -232,13 +232,6 @@ fn snapshot_job(record: &JobRecord, now: u64, expanded: bool) -> JobSnapshot {
         outcomes,
         expanded,
     }
-}
-
-fn short_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
 }
 
 fn state_badge(

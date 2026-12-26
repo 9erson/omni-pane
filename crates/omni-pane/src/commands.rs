@@ -390,6 +390,20 @@ pub(super) enum Command {
     Viewer(crate::viewer_commands::ViewerCommand),
 }
 
+/// Report one file an export job wrote from `source`.
+fn record_written(
+    ctx: &omni_core::jobs::JobContext,
+    source: &std::path::Path,
+    out: &std::path::Path,
+) {
+    let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    ctx.record(omni_core::jobs::JobItemOutcome::Written {
+        source: source.to_path_buf(),
+        output: out.to_path_buf(),
+        bytes,
+    });
+}
+
 impl Workspace {
     fn export_snapshot(
         &self,
@@ -2776,13 +2790,7 @@ impl Workspace {
                                         )?
                                     };
                                     for out in &paths {
-                                        let bytes =
-                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
-                                            source: source.to_path_buf(),
-                                            output: out.clone(),
-                                            bytes,
-                                        });
+                                        record_written(ctx, source, out);
                                     }
                                     Ok(if paths.len() == 1 {
                                         format!("Wrote {}", paths[0].display())
@@ -2819,13 +2827,7 @@ impl Workspace {
                                         &|| ctx.check(),
                                     )?;
                                     for out in &export.outputs {
-                                        let bytes =
-                                            std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-                                        ctx.record(omni_core::jobs::JobItemOutcome::Written {
-                                            source: source.to_path_buf(),
-                                            output: out.clone(),
-                                            bytes,
-                                        });
+                                        record_written(ctx, source, out);
                                     }
                                     let count = export.outputs.len();
                                     Ok(if export.truncated {
@@ -2859,13 +2861,7 @@ impl Workspace {
                                     let out = omni_core::animation::export_animation_frame(
                                         source, frame, &edits,
                                     )?;
-                                    let bytes =
-                                        std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-                                    ctx.record(omni_core::jobs::JobItemOutcome::Written {
-                                        source: source.to_path_buf(),
-                                        output: out.clone(),
-                                        bytes,
-                                    });
+                                    record_written(ctx, source, &out);
                                     Ok(format!("Wrote {}", out.display()))
                                 },
                             );
@@ -3200,48 +3196,27 @@ impl Workspace {
                 (omni_core::MediaState::Sheet { .. } | omni_core::MediaState::Doc { .. }, kind) => {
                     // These viewers have no fit mode: Fit lands on the
                     // resting 100%, same as Actual.
-                    let applied = match (self.views.get(&id), kind) {
-                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::In) => {
-                            sheet.update(cx, |v, cx| {
-                                v.apply_sheet_command(SheetCommand::ZoomIn, w, cx)
-                            });
+                    match self.views.get(&id) {
+                        Some(crate::tab_view::TabView::Sheet(sheet)) => {
+                            let command = match kind {
+                                ZoomAll::In => SheetCommand::ZoomIn,
+                                ZoomAll::Out => SheetCommand::ZoomOut,
+                                ZoomAll::Fit | ZoomAll::Actual => SheetCommand::ZoomActual,
+                            };
+                            sheet.update(cx, |v, cx| v.apply_sheet_command(command, w, cx));
                             true
                         }
-                        (Some(crate::tab_view::TabView::Sheet(sheet)), ZoomAll::Out) => {
-                            sheet.update(cx, |v, cx| {
-                                v.apply_sheet_command(SheetCommand::ZoomOut, w, cx)
-                            });
-                            true
-                        }
-                        (
-                            Some(crate::tab_view::TabView::Sheet(sheet)),
-                            ZoomAll::Fit | ZoomAll::Actual,
-                        ) => {
-                            sheet.update(cx, |v, cx| {
-                                v.apply_sheet_command(SheetCommand::ZoomActual, w, cx)
-                            });
-                            true
-                        }
-                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::In) => {
-                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomIn, w, cx));
-                            true
-                        }
-                        (Some(crate::tab_view::TabView::Doc(doc)), ZoomAll::Out) => {
-                            doc.update(cx, |v, cx| v.apply_doc_command(DocCommand::ZoomOut, w, cx));
-                            true
-                        }
-                        (
-                            Some(crate::tab_view::TabView::Doc(doc)),
-                            ZoomAll::Fit | ZoomAll::Actual,
-                        ) => {
-                            doc.update(cx, |v, cx| {
-                                v.apply_doc_command(DocCommand::ZoomActual, w, cx)
-                            });
+                        Some(crate::tab_view::TabView::Doc(doc)) => {
+                            let command = match kind {
+                                ZoomAll::In => DocCommand::ZoomIn,
+                                ZoomAll::Out => DocCommand::ZoomOut,
+                                ZoomAll::Fit | ZoomAll::Actual => DocCommand::ZoomActual,
+                            };
+                            doc.update(cx, |v, cx| v.apply_doc_command(command, w, cx));
                             true
                         }
                         _ => self.stored_media_zoom(id, kind, cx),
-                    };
-                    applied
+                    }
                 }
                 _ => false,
             };
@@ -3739,7 +3714,7 @@ impl Workspace {
         cx: &'a App,
     ) -> CommandGate<'a> {
         let active = self.state.tab(current);
-        let (sniffed_json_language, pathed_json_language) = active
+        let (sniffed_json_language, _) = active
             .and_then(|tab| match &tab.resource {
                 Resource::Editor(doc) => Some(self.json_gate_languages(*doc)),
                 _ => None,
@@ -3760,24 +3735,9 @@ impl Workspace {
             score: self.score_gate(current, cx),
         };
         let md_toolbar = self.markdown_toolbar_state(current);
-        // #622: zero-I/O extension/language hint check, reusing the memoized
-        // JSON gate languages resolved above.
-        let convert_source = active.and_then(|tab| match &tab.resource {
-            Resource::Editor(doc) => {
-                let path = self.state.docs().get(doc).and_then(|d| d.path.as_deref());
-                let is_json = sniffed_json_language == "json" || pathed_json_language == "json";
-                Some(omni_core::convert::SourceInfo::for_editor_hint(
-                    path, is_json,
-                ))
-            }
-            Resource::Media { path, .. } => omni_core::convert::SourceInfo::from_path_hint(path),
-            Resource::File(path) => {
-                omni_core::convert::SourceInfo::from_path_hint(path).filter(|info| {
-                    info.format.category() == omni_core::convert::FormatCategory::Archive
-                })
-            }
-            _ => None,
-        });
+        // #622: zero-I/O extension/language hint check, on the memoized
+        // JSON gate languages.
+        let convert_source = self.convert_source_info_of(current);
         let path_facts = self.command_gate_cache.borrow_mut().path_facts(active);
         let jobs = self.jobs.read(cx);
         CommandGate {

@@ -8,6 +8,7 @@
 //! the system-picker seam (`crate::share::fixture`). The engine and the
 //! share popover never synthesize or present in an automated run.
 
+use crate::pdf::build_searchable_test_pdf_with_info;
 use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::{Resource, Tab, ViewerKind};
 use std::path::{Path, PathBuf};
@@ -414,7 +415,10 @@ fn speaking_a_pdf_tab_extracts_the_active_page(cx: &mut TestAppContext) {
     let open = dir.join("book.pdf");
     std::fs::write(
         &open,
-        build_searchable_test_pdf(&["alpha beta gamma", "second page text"]),
+        build_searchable_test_pdf_with_info(
+            &["alpha beta gamma", "second page text"],
+            "<< /Title (Omni Speech Test) >>",
+        ),
     )
     .unwrap();
     let harness = harness(cx, open.as_path());
@@ -543,7 +547,14 @@ fn speaking_a_pdf_tab_prefers_the_active_selection(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let open = dir.join("book.pdf");
-    std::fs::write(&open, build_searchable_test_pdf(&["whole page text"])).unwrap();
+    std::fs::write(
+        &open,
+        build_searchable_test_pdf_with_info(
+            &["whole page text"],
+            "<< /Title (Omni Speech Test) >>",
+        ),
+    )
+    .unwrap();
     let harness = harness(cx, open.as_path());
 
     harness
@@ -571,56 +582,4 @@ fn speaking_a_pdf_tab_prefers_the_active_selection(cx: &mut TestAppContext) {
     assert_eq!(utterances.len(), 1);
     assert_eq!(utterances[0].text, "Hello");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Minimal well-formed PDF with one text run per page (the pdf.rs fixture
-/// shape), parsed by PDFKit in the deferred extraction path.
-fn build_searchable_test_pdf(page_texts: &[&str]) -> Vec<u8> {
-    let mut objects: Vec<String> = Vec::new();
-    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
-    let page_count = page_texts.len();
-    let mut kids = Vec::new();
-    for i in 0..page_count {
-        kids.push(format!("{} 0 R", 5 + i * 2));
-    }
-    objects.push(format!(
-        "<< /Type /Pages /Kids [{}] /Count {} >>",
-        kids.join(" "),
-        page_count
-    ));
-    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
-    objects.push("<< /Title (Omni Speech Test) >>".into());
-    for (i, text) in page_texts.iter().enumerate() {
-        let page_obj_num = 5 + i * 2;
-        let content_obj_num = page_obj_num + 1;
-        let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
-        objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
-        ));
-        objects.push(format!(
-            "<< /Length {} >>\nstream\n{stream}\nendstream",
-            stream.len()
-        ));
-    }
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = vec![0usize];
-    for (idx, body) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
-    }
-    let xref_offset = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-    pdf.extend_from_slice(b"0000000000 65535 f \n");
-    for &off in &offsets[1..] {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    pdf
 }

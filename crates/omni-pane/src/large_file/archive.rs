@@ -443,7 +443,7 @@ impl Workspace {
         cx.spawn_in(w, async move |weak, cx| {
             let mut rx = rx;
             let mut done_rx = done_rx;
-            loop {
+            let done = loop {
                 futures::select! {
                     completed = rx.next() => match completed {
                         Some(completed) => {
@@ -454,54 +454,21 @@ impl Workspace {
                                 }
                             });
                         }
-                        None => break,
+                        None => break None,
                     },
-                    done = done_rx => {
-                        let _ = view.update(cx, |this, cx| {
-                            this.extraction = None;
-                            cx.notify();
-                        });
-                        if let Ok((result, _guard)) = done {
-                            let _ = weak.update_in(cx, |this, w, cx| {
-                                let message = match &result {
-                                    Ok(run) => archive_extract::completion_message(run),
-                                    Err(e) => format!("Extraction stopped · {e}"),
-                                };
-                                if result.is_ok() {
-                                    this.report_toast(message, cx);
-                                } else {
-                                    this.report_failure(message, cx);
-                                }
-                                for files in this.favorites_surfaces() {
-                                    files.update(cx, |files, cx| files.refresh(cx));
-                                }
-                                // #416: a run that skipped encrypted entries without a
-                                // session password offers the unlock card once.
-                                if let Ok(run) = &result
-                                    && !unlocked
-                                    && run.outcomes.iter().any(|outcome| {
-                                        matches!(
-                                            outcome,
-                                            archive_extract::Outcome::Skipped {
-                                                reason: archive_extract::SkipReason::Encrypted,
-                                                ..
-                                            }
-                                        )
-                                    })
-                                {
-                                    this.offer_password_sheet(w, cx);
-                                }
-                            });
-                        }
-                        return;
-                    }
+                    done = done_rx => break Some(done),
                 }
-            }
+            };
+            // Progress can close before the outcome arrives.
+            let done = match done {
+                Some(done) => done,
+                None => done_rx.await,
+            };
             let _ = view.update(cx, |this, cx| {
                 this.extraction = None;
                 cx.notify();
             });
-            if let Ok((result, _guard)) = done_rx.await {
+            if let Ok((result, _guard)) = done {
                 let _ = weak.update_in(cx, |this, w, cx| {
                     let message = match &result {
                         Ok(run) => archive_extract::completion_message(run),
@@ -515,6 +482,8 @@ impl Workspace {
                     for files in this.favorites_surfaces() {
                         files.update(cx, |files, cx| files.refresh(cx));
                     }
+                    // #416: a run that skipped encrypted entries without a
+                    // session password offers the unlock card once.
                     if let Ok(run) = &result
                         && !unlocked
                         && run.outcomes.iter().any(|outcome| {

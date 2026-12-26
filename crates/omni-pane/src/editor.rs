@@ -215,7 +215,7 @@ impl Workspace {
             if !this.buffers.apply_edit(doc, text.clone()) {
                 return;
             }
-            this.state.promote_tab(tab);
+            this.state.promote_preview(tab);
             // The typing view already carries the text: sync every other
             // open view of the document.
             let others: Vec<_> = this

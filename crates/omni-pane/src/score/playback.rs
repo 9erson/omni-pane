@@ -116,11 +116,20 @@ impl Playback {
     }
 }
 
+/// A position or length as "0:12". Negative and NaN moments read as zero
+/// (the `as` cast already saturates them there).
+fn time_text(ms: f64) -> String {
+    format_audio_time(ms.max(0.) as u64)
+}
+
 /// "0:12 / 3:45", and the tempo where it is not the written one.
 fn time_label(sequencer: &Sequencer) -> String {
-    let time = |ms: f64| format_audio_time(ms.max(0.) as u64);
     let length = sequencer.performance().length;
-    let mut label = format!("{} / {}", time(sequencer.position()), time(length));
+    let mut label = format!(
+        "{} / {}",
+        time_text(sequencer.position()),
+        time_text(length)
+    );
     if sequencer.tempo() != 1. {
         label.push_str(&format!(" · {}", tempo_label(sequencer)));
     }
@@ -488,7 +497,6 @@ impl ScoreView {
             _ if sequencer.is_playing() => "Pause",
             _ => "Play",
         };
-        let time = |ms: f64| format_audio_time(ms as u64);
         let pill = pill
             .child(button(
                 "score-to-start",
@@ -504,8 +512,8 @@ impl ScoreView {
             ))
             .child(format!(
                 "{} / {}",
-                time(sequencer.position()),
-                time(sequencer.performance().length)
+                time_text(sequencer.position()),
+                time_text(sequencer.performance().length)
             ))
             .child(rule())
             .child(button(

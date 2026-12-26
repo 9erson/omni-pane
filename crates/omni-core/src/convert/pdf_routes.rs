@@ -40,7 +40,7 @@ fn field(
     }
 }
 
-fn pages() -> OptionField {
+pub(super) fn pages() -> OptionField {
     field(
         "page_range",
         "Pages",

@@ -1,5 +1,6 @@
 //! Logical page labels (#589): the catalog's `/PageLabels` number tree.
 
+use crate::pdf_assembly::resolve;
 use lopdf::{Dictionary, Document, Object, decode_text_string, dictionary, text_string};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,10 +121,6 @@ pub(super) fn write(
         }
     }
     Ok(())
-}
-
-fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
-    doc.dereference(object).ok().map(|(_, o)| o)
 }
 
 fn collect(doc: &Document, node: &Dictionary, depth: u8, out: &mut Vec<PageLabelRange>) {

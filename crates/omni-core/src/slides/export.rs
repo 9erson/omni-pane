@@ -1,3 +1,4 @@
+use super::error_text;
 use super::*;
 use std::io::{Read, Write};
 
@@ -90,8 +91,7 @@ pub fn export_media_zip(
         return Err("The presentation has no embedded media".into());
     }
     let mut package = super::parse::open(source)?;
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let file = std::fs::File::create_new(staged).map_err(|e| text(&e))?;
+    let file = std::fs::File::create_new(staged).map_err(|e| error_text(&e))?;
     let mut out = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default().large_file(true);
     let mut taken = std::collections::HashSet::new();
@@ -106,22 +106,22 @@ pub fn export_media_zip(
             base
         };
         let name = crate::archive_create::unique_name(base, &mut taken);
-        let mut entry = package.by_name(&media.name).map_err(|e| text(&e))?;
-        out.start_file(name, options).map_err(|e| text(&e))?;
+        let mut entry = package.by_name(&media.name).map_err(|e| error_text(&e))?;
+        out.start_file(name, options).map_err(|e| error_text(&e))?;
         loop {
             if cancelled() {
                 return Err("Cancelled".into());
             }
-            let read = entry.read(&mut buffer).map_err(|e| text(&e))?;
+            let read = entry.read(&mut buffer).map_err(|e| error_text(&e))?;
             if read == 0 {
                 break;
             }
             budget = budget
                 .checked_sub(read as u64)
                 .ok_or("The embedded media is larger than the safety limit")?;
-            out.write_all(&buffer[..read]).map_err(|e| text(&e))?;
+            out.write_all(&buffer[..read]).map_err(|e| error_text(&e))?;
         }
     }
-    out.finish().map_err(|e| text(&e))?;
+    out.finish().map_err(|e| error_text(&e))?;
     Ok(deck.media.len())
 }

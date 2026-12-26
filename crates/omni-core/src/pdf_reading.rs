@@ -266,8 +266,9 @@ impl MetricsUnit {
     pub fn format_length(self, points: f64) -> String {
         match self {
             MetricsUnit::Points => format!("{} {}", round(points, 1), self.suffix()),
-            MetricsUnit::Inches => format!("{:.2} {}", self.convert(points), self.suffix()),
-            MetricsUnit::Centimeters => format!("{:.2} {}", self.convert(points), self.suffix()),
+            MetricsUnit::Inches | MetricsUnit::Centimeters => {
+                format!("{:.2} {}", self.convert(points), self.suffix())
+            }
         }
     }
 
@@ -280,13 +281,7 @@ impl MetricsUnit {
                 round(h_points, 1),
                 self.suffix()
             ),
-            MetricsUnit::Inches => format!(
-                "{:.2} × {:.2} {}",
-                self.convert(w_points),
-                self.convert(h_points),
-                self.suffix()
-            ),
-            MetricsUnit::Centimeters => format!(
+            MetricsUnit::Inches | MetricsUnit::Centimeters => format!(
                 "{:.2} × {:.2} {}",
                 self.convert(w_points),
                 self.convert(h_points),
@@ -346,20 +341,10 @@ fn round(points: f64, digits: i32) -> f64 {
 /// Bounding box over per-line selection rectangles, for the metrics
 /// inspector's active-selection measurement. Empty input yields `None`.
 pub fn selection_bounds(rects: &[crate::pdf_selection::LineRect]) -> Option<SelectionRect> {
-    let mut bounds: Option<SelectionRect> = None;
-    for line in rects {
-        let r = &line.rect;
-        bounds = Some(match bounds {
-            None => *r,
-            Some(b) => SelectionRect {
-                x: b.x.min(r.x),
-                y: b.y.min(r.y),
-                w: (b.x + b.w).max(r.x + r.w) - b.x.min(r.x),
-                h: (b.y + b.h).max(r.y + r.h) - b.y.min(r.y),
-            },
-        });
-    }
-    bounds
+    rects
+        .iter()
+        .map(|line| line.rect)
+        .reduce(|bounds, rect| bounds.union(&rect))
 }
 
 /// In-place dark-appearance transform (#437) over a BGRA raster: each color

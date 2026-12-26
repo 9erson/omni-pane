@@ -431,24 +431,18 @@ fn render_row(
                     this.preset_duplicate(&copy_id, cx);
                 })),
         )
-        .child(
+        .child({
+            let label = match (builtin, confirming) {
+                (true, _) => "Hide",
+                (false, true) => "Confirm Delete",
+                (false, false) => "Delete",
+            };
             crate::ui::labeled_button(("preset-delete", index), gpui_component::Size::XSmall)
-                .accessibility_label(format!(
-                    "{} {name}",
-                    match (builtin, confirming) {
-                        (true, _) => "Hide",
-                        (false, true) => "Confirm Delete",
-                        (false, false) => "Delete",
-                    }
-                ))
-                .label(match (builtin, confirming) {
-                    (true, _) => "Hide",
-                    (false, true) => "Confirm Delete",
-                    (false, false) => "Delete",
-                })
+                .accessibility_label(format!("{label} {name}"))
+                .label(label)
                 .on_press(cx.listener(move |this, _, _, cx| {
                     this.preset_delete(&delete_id, builtin, cx);
-                })),
-        )
+                }))
+        })
         .into_any_element()
 }

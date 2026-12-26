@@ -1,6 +1,6 @@
 //! Document formatting toolbar behavior (#727).
 
-use std::time::Duration;
+use super::settle;
 
 use gpui::TestAppContext;
 use omni_core::document_text::ListKind;
@@ -12,13 +12,6 @@ use crate::viewer_commands::{DocCommand, ViewerCommand};
 
 const fn doc(command: DocCommand) -> Command {
     Command::Viewer(ViewerCommand::Doc(command))
-}
-
-fn settle(cx: &mut TestAppContext) {
-    for _ in 0..30 {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 #[gpui::test]

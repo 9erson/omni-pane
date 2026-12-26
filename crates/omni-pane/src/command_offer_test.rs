@@ -71,6 +71,15 @@ pub(crate) fn wait_until(cx: &mut TestAppContext, done: impl Fn(&mut TestAppCont
     }
 }
 
+/// Let loaders, some on real threads, finish before asserting.
+#[track_caller]
+fn settle_loaders(cx: &mut TestAppContext) {
+    for _ in 0..50 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Harness {
     pub(crate) fn run(&self, cx: &mut TestAppContext, command: Command) {
         self.window
@@ -575,10 +584,7 @@ fn the_remaining_viewer_menus_match_loading_loaded_and_failed(cx: &mut TestAppCo
         let tab = h.current(cx);
         h.assert_menu_matches(cx, tab, own_rows(kind));
         // Let the loaders, some of them on real threads, finish.
-        for _ in 0..50 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        settle_loaders(cx);
         let menu = h.assert_menu_matches(cx, tab, own_rows(kind));
         let offered = h.offered(cx, tab);
         match name {
@@ -774,12 +780,6 @@ fn media_menus_match_before_loading_and_after_a_failure(cx: &mut TestAppContext)
         .unwrap();
     crate::doc_edit_test::write_document(&dir.join("a.docx"), &["alpha"]);
     cx.executor().allow_parking();
-    let settle = |cx: &mut TestAppContext| {
-        for _ in 0..50 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    };
     type Own = fn(&Command) -> bool;
     let video: Own = |c| matches!(c, Command::Viewer(ViewerCommand::Video(_)));
     for (name, own) in [
@@ -794,7 +794,7 @@ fn media_menus_match_before_loading_and_after_a_failure(cx: &mut TestAppContext)
         let h = open_unparked(cx, vec![dir.join(name)]);
         let tab = h.current(cx);
         h.assert_menu_matches(cx, tab, own);
-        settle(cx);
+        settle_loaders(cx);
         h.assert_menu_matches(cx, tab, own);
     }
 
@@ -815,7 +815,7 @@ fn media_menus_match_before_loading_and_after_a_failure(cx: &mut TestAppContext)
             .unwrap();
         let tab = h.current(cx);
         h.assert_menu_matches(cx, tab, compare);
-        settle(cx);
+        settle_loaders(cx);
         h.assert_menu_matches(cx, tab, compare);
     }
 }

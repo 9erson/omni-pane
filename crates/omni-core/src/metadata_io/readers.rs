@@ -317,6 +317,12 @@ fn pdf(doc: &mut MetadataDocument, path: &Path) -> Result<(), String> {
         .and_then(resolve)
         .and_then(|o| o.as_dict().ok().cloned())
     {
+        let text = |key: &[u8]| {
+            info.get(key)
+                .ok()
+                .and_then(resolve)
+                .and_then(|o| lopdf::decode_text_string(&o).ok())
+        };
         for (field, key) in [
             ("Title", &b"Title"[..]),
             ("Author", b"Author"),
@@ -326,21 +332,11 @@ fn pdf(doc: &mut MetadataDocument, path: &Path) -> Result<(), String> {
             ("CreatedDate", b"CreationDate"),
             ("ModifiedDate", b"ModDate"),
         ] {
-            if let Some(value) = info
-                .get(key)
-                .ok()
-                .and_then(resolve)
-                .and_then(|o| lopdf::decode_text_string(&o).ok())
-            {
+            if let Some(value) = text(key) {
                 doc.field(field, value);
             }
         }
-        if let Some(producer) = info
-            .get(b"Producer")
-            .ok()
-            .and_then(resolve)
-            .and_then(|o| lopdf::decode_text_string(&o).ok())
-        {
+        if let Some(producer) = text(b"Producer") {
             doc.fact("producer", producer);
         }
     }
@@ -381,7 +377,7 @@ fn package(path: &Path) -> Result<Package, String> {
 }
 
 /// A UTF-8 XML part, or `None` when the package has none.
-fn part(package: &mut Package, name: &str) -> Result<Option<String>, String> {
+pub(super) fn part(package: &mut Package, name: &str) -> Result<Option<String>, String> {
     let entry = match package.by_name(name) {
         Ok(entry) => entry,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),

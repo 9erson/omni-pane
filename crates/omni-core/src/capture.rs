@@ -4,6 +4,7 @@
 
 pub mod website;
 
+use crate::web_pdf::choice;
 use image::{RgbaImage, imageops};
 
 use crate::convert::{
@@ -63,12 +64,17 @@ impl CaptureSetup {
                 _ => Area::Viewport,
             },
             scale: if text("scale") == "1" { 1 } else { 2 },
-            window: match text("window") {
-                "tablet" => (768, 1024),
-                "mobile" => (390, 844),
-                _ => (1440, 900),
-            },
+            window: window_size(text("window")),
         }
+    }
+}
+
+/// The window for a `desktop`, `tablet` or `mobile` preset; desktop otherwise.
+fn window_size(preset: &str) -> (u32, u32) {
+    match preset {
+        "tablet" => (768, 1024),
+        "mobile" => (390, 844),
+        _ => (1440, 900),
     }
 }
 
@@ -177,23 +183,6 @@ pub fn encode(pixels: RgbaImage, setup: &CaptureSetup) -> Result<Vec<u8>, String
     platform_encoder()
         .ok_or(UNAVAILABLE)?
         .encode(pixels, &options)
-}
-
-fn choice(
-    key: &'static str,
-    label: &'static str,
-    description: &'static str,
-    choices: &'static [(&'static str, &'static str)],
-    default: &'static str,
-) -> OptionField {
-    OptionField {
-        key,
-        label,
-        description,
-        kind: OptionKind::EnumChoice { choices, default },
-        visible_when: VisibilityCondition::Always,
-        required: false,
-    }
 }
 
 /// The sheet's PNG, JPEG and WebP rows. `window` adds the window presets for a

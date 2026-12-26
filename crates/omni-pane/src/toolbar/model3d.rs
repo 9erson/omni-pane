@@ -28,7 +28,7 @@ pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use super::super::settle;
 
     use gpui::TestAppContext;
 
@@ -39,13 +39,6 @@ mod tests {
 
     fn model3d(cmd: Model3dCommand) -> Command {
         Command::Viewer(ViewerCommand::Model3d(cmd))
-    }
-
-    fn settle(cx: &mut TestAppContext) {
-        for _ in 0..30 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     #[gpui::test]

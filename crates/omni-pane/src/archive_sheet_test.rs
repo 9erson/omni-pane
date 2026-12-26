@@ -2,22 +2,19 @@
 //! sheet's job, password isolation, and packing a batch.
 
 use crate::text_input::SetText as _;
-use std::cell::RefCell;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::path::PathBuf;
 
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::Store;
 use omni_core::archive_create::{ArchiveFormat, ZipMethod};
 use omni_core::convert::FormatId;
 use omni_core::jobs::JobState;
 use omni_core::tools::ToolCapabilities;
 
+use crate::Workspace;
 use crate::commands::{Command, Overlay, RunExplicit};
 use crate::engines::LocalEngines;
 use crate::jobs::JobManager;
-use crate::{Database, Preferences, Workspace};
 
 struct Harness {
     window: gpui::WindowHandle<Root>,
@@ -34,25 +31,12 @@ fn harness(cx: &mut TestAppContext) -> Harness {
             .save(root.join(name))
             .unwrap();
     }
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        cx.set_global(LocalEngines::with_capabilities(ToolCapabilities::default()));
-        crate::commands::install(cx);
-    });
-    let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
-    let captured = slot.clone();
+    cx.update(|cx| cx.set_global(LocalEngines::with_capabilities(ToolCapabilities::default())));
     let roots = vec![root.clone()];
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(1, Default::default(), roots, window, cx));
-        *captured.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
+    let (window, workspace) = crate::accessibility_tree::open_workspace(roots, cx);
     Harness {
         window,
-        workspace: slot.borrow().clone().unwrap(),
+        workspace,
         _dir: dir,
         root,
     }

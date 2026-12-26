@@ -63,6 +63,15 @@ mod toggle_test;
 pub(crate) mod video;
 pub(crate) mod view;
 
+/// Let background work and its redraws land in a toolbar test.
+#[cfg(test)]
+fn settle(cx: &mut gpui::TestAppContext) {
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(crate) type Toolbar = TabToolbar<Command, IconName>;
 
 /// Where one command sits, and how it behaves there.

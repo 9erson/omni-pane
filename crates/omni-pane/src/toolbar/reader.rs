@@ -9,18 +9,11 @@ pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use super::super::settle;
 
     use gpui::TestAppContext;
 
     use crate::command_offer_test::{folder, open};
-
-    fn settle(cx: &mut TestAppContext) {
-        for _ in 0..30 {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 
     #[gpui::test]
     fn epub_font_and_slides_show_convert_only(cx: &mut TestAppContext) {

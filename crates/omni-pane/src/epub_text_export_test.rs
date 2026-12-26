@@ -4,19 +4,17 @@
 //! reader gate, carry no default keybindings, appear in the Shortcuts
 //! cheatsheet, and dispatch through the same runner as the PDF export.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::{Resource, Session, Store};
+use omni_core::Resource;
 use std::path::PathBuf;
 
+use crate::Workspace;
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
 use crate::viewer_commands::EpubExportScope;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 const EXPORT_ROWS: [(Command, &str); 4] = [
     (
@@ -56,23 +54,7 @@ fn workspace_on(
     write_file(&path);
     let path: PathBuf = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
     (window, workspace)
 }
 
@@ -226,23 +208,7 @@ fn export_commands_are_a_noop_without_a_reader(cx: &mut TestAppContext) {
     std::fs::write(&path, b"plain notes").unwrap();
     let path: PathBuf = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let _window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().unwrap();
+    let (_window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
 
     for (command, _) in EXPORT_ROWS {
         _window

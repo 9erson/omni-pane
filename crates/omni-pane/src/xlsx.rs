@@ -1224,12 +1224,9 @@ struct ExportData<'a> {
     header: bool,
 }
 
+/// HTML-escaped cell text with visible line breaks.
 fn escaped_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\n', "<br>")
+    omni_core::web_pdf::escape_html(text).replace('\n', "<br>")
 }
 
 impl ExportData<'_> {

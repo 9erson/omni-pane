@@ -157,37 +157,29 @@ fn depth_suffix(depth: u32, unit: BitDepthUnit) -> String {
 }
 
 impl ImageRepresentation {
-    /// The photo's primary frame representation.
-    pub fn primary(width: u32, height: u32) -> Self {
+    fn undeclared(slot: ImageRepSlot, width: u32, height: u32) -> Self {
         Self {
-            slot: ImageRepSlot::Primary,
+            slot,
             width,
             height,
             bit_depth: None,
             bit_depth_unit: BitDepthUnit::default(),
         }
+    }
+
+    /// The photo's primary frame representation.
+    pub fn primary(width: u32, height: u32) -> Self {
+        Self::undeclared(ImageRepSlot::Primary, width, height)
     }
 
     /// A frame representation with no declared bit depth.
     pub fn frame(index: usize, width: u32, height: u32) -> Self {
-        Self {
-            slot: ImageRepSlot::Frame(index),
-            width,
-            height,
-            bit_depth: None,
-            bit_depth_unit: BitDepthUnit::default(),
-        }
+        Self::undeclared(ImageRepSlot::Frame(index), width, height)
     }
 
     /// An auxiliary representation with no declared bit depth.
     pub fn auxiliary(kind: ImageAuxKind, width: u32, height: u32) -> Self {
-        Self {
-            slot: ImageRepSlot::Auxiliary(kind),
-            width,
-            height,
-            bit_depth: None,
-            bit_depth_unit: BitDepthUnit::default(),
-        }
+        Self::undeclared(ImageRepSlot::Auxiliary(kind), width, height)
     }
 
     /// Rail label: `Primary`, `512 × 512 · 32-bit` for icon sizes, or the

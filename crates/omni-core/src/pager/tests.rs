@@ -449,24 +449,14 @@ fn bzip2_xz_zstd_sniff_list_preview_unsafe_and_limits() -> Result<()> {
     assert!(super::archive::is_zstd(&[0x28, 0xb5, 0x2f, 0xfd]));
 
     // Entry-count bomb guard (> ENTRIES) on tar.zst.
-    let mut many_tar = Vec::new();
-    for i in 0..(super::archive::ENTRIES + 1) {
-        let name = format!("f{i}.txt");
-        let mut header = vec![0u8; 512];
-        header[..name.len()].copy_from_slice(name.as_bytes());
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        header[124..136].copy_from_slice(b"00000000000\0");
-        header[136..148].copy_from_slice(b"00000000000\0");
-        header[156] = b'0';
-        header[257..262].copy_from_slice(b"ustar");
-        header[263..265].copy_from_slice(b"00");
-        header[148..156].fill(b' ');
-        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        many_tar.extend(header);
-    }
+    let names: Vec<String> = (0..(super::archive::ENTRIES + 1))
+        .map(|i| format!("f{i}.txt"))
+        .collect();
+    let members: Vec<(&str, Option<&[u8]>)> = names
+        .iter()
+        .map(|name| (name.as_str(), Some(&[][..])))
+        .collect();
+    let mut many_tar = raw_tar_bytes(&members);
     many_tar.extend(std::iter::repeat_n(0u8, 1024));
     fs::write(&p, zstd_bytes(&many_tar))?;
     assert!(preview(&p, Request::default()).is_err());
@@ -1402,16 +1392,7 @@ fn epub_exports_whole_book_to_pdf_in_reading_order() -> Result<()> {
     // The reading surface's plan drives the export: resolved chapters in
     // reading order as (title, member) pairs, an unreadable member among
     // them counted as skipped rather than failing the run.
-    let book = epub_book(&path, &Arc::default())?.expect("epub classifies as a book");
-    let order: Vec<(String, String)> = book
-        .resolved_chapters()
-        .iter()
-        .map(|ch| (ch.title.clone(), book.chapters[ch.spine_index].path.clone()))
-        .chain(std::iter::once((
-            "Ghost".to_string(),
-            "OEBPS/missing.xhtml".to_string(),
-        )))
-        .collect();
+    let order = handbook_order(&path);
 
     let export = export_book_pdf(&path, &order, &Arc::default())?;
     assert_eq!(export.chapters_skipped, 1);
@@ -1423,10 +1404,10 @@ fn epub_exports_whole_book_to_pdf_in_reading_order() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
+/// A one-chapter EPUB whose chapter is empty, so export plans have nothing
+/// readable to pick.
+fn blank_epub(dir: &tempfile::TempDir) -> Result<std::path::PathBuf> {
     use zip::{ZipWriter, write::SimpleFileOptions};
-    let dir = tempdir()?;
     let path = dir.path().join("blank.epub");
     let mut zip = ZipWriter::new(File::create(&path)?);
     let opts = SimpleFileOptions::default();
@@ -1456,6 +1437,13 @@ fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
     zip.start_file("OEBPS/ch1.xhtml", opts)?;
     zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
     zip.finish()?;
+    Ok(path)
+}
+
+#[test]
+fn epub_export_refuses_books_with_zero_readable_chapters() -> Result<()> {
+    let dir = tempdir()?;
+    let path = blank_epub(&dir)?;
 
     let order = [("Only".to_string(), "OEBPS/ch1.xhtml".to_string())];
     assert!(validate_epub_export_plan(&path, &order, None).is_err());
@@ -1664,37 +1652,8 @@ fn epub_chapter_export_refuses_out_of_range_and_unreadable_chapters() -> Result<
 
 #[test]
 fn epub_text_exports_refuse_books_with_zero_readable_chapters() -> Result<()> {
-    use zip::{ZipWriter, write::SimpleFileOptions};
     let dir = tempdir()?;
-    let path = dir.path().join("blank.epub");
-    let mut zip = ZipWriter::new(File::create(&path)?);
-    let opts = SimpleFileOptions::default();
-    zip.start_file("mimetype", opts)?;
-    zip.write_all(b"application/epub+zip")?;
-    zip.start_file("META-INF/container.xml", opts)?;
-    zip.write_all(
-        br#"<?xml version="1.0"?>
-<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
-  <rootfiles>
-    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
-  </rootfiles>
-</container>"#,
-    )?;
-    zip.start_file("OEBPS/content.opf", opts)?;
-    zip.write_all(
-        br#"<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Blank</dc:title>
-    <dc:language>en</dc:language>
-  </metadata>
-  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
-  <spine><itemref idref="c1"/></spine>
-</package>"#,
-    )?;
-    zip.start_file("OEBPS/ch1.xhtml", opts)?;
-    zip.write_all(b"<html xmlns='http://www.w3.org/1999/xhtml'><body></body></html>")?;
-    zip.finish()?;
+    let path = blank_epub(&dir)?;
 
     let order = [("Only".to_string(), "OEBPS/ch1.xhtml".to_string())];
     for format in [EpubTextFormat::Text, EpubTextFormat::Markdown] {

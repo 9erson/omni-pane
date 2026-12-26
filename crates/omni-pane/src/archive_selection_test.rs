@@ -1,7 +1,6 @@
-use crate::{Database, Preferences, Workspace, commands::Command};
-use gpui::{AppContext, TestAppContext};
-use gpui_component::Root;
-use omni_core::{Session, Store};
+use crate::{Database, Preferences, commands::Command};
+use gpui::TestAppContext;
+use omni_core::Store;
 use std::{fs, io::Write, path::Path};
 
 // Programmatic fixture, as the listing tests do: entry order defines the
@@ -27,15 +26,6 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn init(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        crate::commands::install(cx);
-    });
-}
-
 #[gpui::test]
 fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext) {
     let dir = temp_dir("semantics");
@@ -49,17 +39,8 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
             ("b.txt", b"b".as_slice()),
         ],
     );
-    init(cx);
-    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let capture = slot.clone();
     let owned = path.clone();
-    let window = cx.add_window(move |w, cx| {
-        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![owned], w, cx));
-        *capture.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, w, cx)
-    });
-    let workspace = slot.take().unwrap();
-    cx.run_until_parked();
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![owned], cx);
     window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |ws, cx| {
@@ -144,17 +125,8 @@ fn extract_selected_here_writes_only_the_selection(cx: &mut TestAppContext) {
             ("docs/deep/file.md", b"md".as_slice()),
         ],
     );
-    init(cx);
-    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let capture = slot.clone();
     let owned = path.clone();
-    let window = cx.add_window(move |w, cx| {
-        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![owned], w, cx));
-        *capture.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, w, cx)
-    });
-    let workspace = slot.take().unwrap();
-    cx.run_until_parked();
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![owned], cx);
     window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |ws, cx| {

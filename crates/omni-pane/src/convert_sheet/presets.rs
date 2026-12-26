@@ -18,10 +18,9 @@ use super::ConvertSheet;
 use crate::Workspace;
 use crate::commands::{Command, Overlay};
 use crate::presets_ui::{PresetSubject, library, preset_key, presets_file, reload};
+use omni_core::presets::NOT_ACCEPTED;
 
-const NOT_ACCEPTED: &str = "Not accepted by this preset";
-
-fn operation_of(kind: OperationKind) -> Option<PresetOperation> {
+pub(super) fn operation_of(kind: OperationKind) -> Option<PresetOperation> {
     match kind {
         OperationKind::Convert => Some(PresetOperation::Convert),
         OperationKind::Optimize => Some(PresetOperation::Optimize),
@@ -71,15 +70,8 @@ impl ConvertSheet {
                 if source.problem.as_deref() == Some(NOT_ACCEPTED) {
                     source.problem = None;
                 }
-                if source.problem.is_none()
-                    && source
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| !preset.accepts(info))
-                {
-                    source.problem = Some(NOT_ACCEPTED.into());
-                }
             }
+            preset.mark_unaccepted(&mut batch.sources);
         }
         let target = match (&self.batch, self.operation) {
             // A batch Optimize has one stand-in target.

@@ -303,6 +303,19 @@ pub struct FrameExport {
     pub truncated: bool,
 }
 
+/// Write frame `number` (from 1) as `<stem>-frame-N.png` beside `path`,
+/// never over an existing file.
+fn write_frame(path: &Path, number: usize, pixels: RgbaImage) -> Result<PathBuf, String> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let output = crate::media_transforms::avoid_collision(
+        path.parent().unwrap_or(Path::new("")),
+        format!("{stem}-frame-{number}.png"),
+        path,
+    );
+    crate::media_transforms::write_png_exclusive(pixels, &output)?;
+    Ok(output)
+}
+
 /// Write up to `cap` frames as numbered `-frame-N.png` siblings, through the
 /// view's `edits`, stopping when `check` fails. Nothing is overwritten.
 pub fn export_animation_frames(
@@ -311,21 +324,14 @@ pub fn export_animation_frames(
     cap: usize,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<FrameExport, String> {
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let mut export = FrameExport {
         outputs: Vec::new(),
         truncated: false,
     };
     let write = |export: &mut FrameExport, pixels: RgbaImage| -> Result<(), String> {
         check()?;
-        let output = crate::media_transforms::avoid_collision(
-            parent,
-            format!("{stem}-frame-{}.png", export.outputs.len() + 1),
-            path,
-        );
         let pixels = edits.apply_to_pixels(pixels, 1.0);
-        crate::media_transforms::write_png_exclusive(pixels, &output)?;
+        let output = write_frame(path, export.outputs.len() + 1, pixels)?;
         export.outputs.push(output);
         Ok(())
     };
@@ -362,14 +368,7 @@ pub fn export_animation_frame(
     edits: &ImageEdits,
 ) -> Result<PathBuf, String> {
     let pixels = edits.apply_to_pixels(decode_animation_frame(path, index)?, 1.0);
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let output = crate::media_transforms::avoid_collision(
-        path.parent().unwrap_or(Path::new("")),
-        format!("{stem}-frame-{}.png", index + 1),
-        path,
-    );
-    crate::media_transforms::write_png_exclusive(pixels, &output)?;
-    Ok(output)
+    write_frame(path, index + 1, pixels)
 }
 
 #[cfg(test)]

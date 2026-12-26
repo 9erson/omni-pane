@@ -1543,7 +1543,7 @@ impl Workspace {
 
     /// Turn a preview tab permanent so later edits, drags or pins keep it.
     pub(super) fn promote(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.state.promote_tab(id);
+        self.state.promote_preview(id);
         self.changed(cx);
     }
 

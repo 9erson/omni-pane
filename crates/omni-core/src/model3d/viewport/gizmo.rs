@@ -1,7 +1,7 @@
 //! #458 pivot manipulator: three world-axis handles at the orbit pivot.
 //! Dragging a handle moves the pivot along that axis while the model stays
 //! put on screen.
-use super::{Camera, Point};
+use super::{Camera, Point, stamp_disc};
 
 /// Handle reach in normalized view units at 100% zoom.
 const REACH: f32 = 0.45;
@@ -97,16 +97,11 @@ impl Camera {
     /// Draw the handles over a finished RGBA frame.
     pub fn draw_gizmo(&self, frame: &mut [u8], size: usize, center: [f32; 3], radius: f32) {
         let mut dot = |x: f32, y: f32, r: isize, color: [u8; 4]| {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let (x, y) = (x as isize + dx, y as isize + dy);
-                    let inside = x >= 0 && y >= 0 && x < size as isize && y < size as isize;
-                    if inside && dx * dx + dy * dy <= r * r {
-                        let i = (y as usize * size + x as usize) * 4;
-                        frame[i..i + 4].copy_from_slice(&color);
-                    }
-                }
-            }
+            let mut plot = |index: usize| {
+                let i = index * 4;
+                frame[i..i + 4].copy_from_slice(&color);
+            };
+            stamp_disc(size, x as isize, y as isize, r, &mut plot);
         };
         for axis in GizmoAxis::ALL {
             let Some((a, b)) = self.gizmo_segment(axis, center, radius, size as f32) else {

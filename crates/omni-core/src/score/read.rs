@@ -27,6 +27,17 @@ pub struct Reading<'a> {
     pub engravable: Option<Cow<'a, str>>,
 }
 
+/// A reading with diagnostics only: there is nothing to engrave.
+fn unengravable<'a>(problems: Problems) -> Reading<'a> {
+    Reading {
+        score: Score {
+            diagnostics: problems.finish(0),
+            ..Default::default()
+        },
+        engravable: None,
+    }
+}
+
 /// Read MusicXML text. Broken measures are left blank, and text that breaks
 /// beyond repair is read up to that point; both are reported.
 pub fn read(source: &str) -> Reading<'_> {
@@ -35,13 +46,7 @@ pub fn read(source: &str) -> Reading<'_> {
         let at = source.find("<!ENTITY").unwrap_or(0);
         let line = source[..at].matches('\n').count() + 1;
         problems.add(line, None, NO_ENTITIES);
-        return Reading {
-            score: Score {
-                diagnostics: problems.finish(0),
-                ..Default::default()
-            },
-            engravable: None,
-        };
+        return unengravable(problems);
     }
     if let Ok(doc) = parse(source) {
         let (score, partwise) = read_parsed(source, doc.root_element(), problems);
@@ -52,22 +57,10 @@ pub fn read(source: &str) -> Reading<'_> {
         };
     }
     let Some(text) = well_formed(source, &mut problems) else {
-        return Reading {
-            score: Score {
-                diagnostics: problems.finish(0),
-                ..Default::default()
-            },
-            engravable: None,
-        };
+        return unengravable(problems);
     };
     let Ok(doc) = parse(&text) else {
-        return Reading {
-            score: Score {
-                diagnostics: problems.finish(0),
-                ..Default::default()
-            },
-            engravable: None,
-        };
+        return unengravable(problems);
     };
     let (score, partwise) = read_parsed(&text, doc.root_element(), problems);
     let music = !score.measures.is_empty();

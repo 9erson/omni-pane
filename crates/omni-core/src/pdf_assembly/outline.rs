@@ -1,5 +1,6 @@
 //! Reading, retargeting and writing `/Outlines`.
 
+use super::resolve;
 use std::collections::{HashMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId, decode_text_string, text_string};
@@ -12,10 +13,6 @@ pub struct Bookmark {
     /// Zero-based target page.
     pub page: Option<usize>,
     pub children: Vec<Bookmark>,
-}
-
-fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
-    doc.dereference(object).ok().map(|(_, object)| object)
 }
 
 fn entry<'a>(doc: &'a Document, dictionary: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {

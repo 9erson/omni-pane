@@ -1,11 +1,16 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::archive_create::{self, ArchiveFormat, CreateOptions, ZipMethod};
-use crate::archive_extract::extract_whole;
+use crate::archive_extract::test_support::sorted_dir_names;
+
+/// Unpack `archive` into a scratch dir and map every extracted file's name
+/// to its bytes.
+fn unpack(archive: &Path, password: Option<&str>) -> std::collections::BTreeMap<String, Vec<u8>> {
+    crate::archive_extract::test_support::unpack(archive, password, &Default::default())
+}
 use crate::convert::{
     BatchRequest, BatchSource, FormatId, OperationKind, OptionValue, OptionValues, OutputPolicy,
     Secret, SourceInfo, batch_targets, plan_batch,
@@ -74,43 +79,6 @@ fn reasons(outcomes: &[JobItemOutcome]) -> String {
         .join("\n")
 }
 
-fn listing(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
-/// Every path under the unpacked archive; folders end in `/`.
-fn unpack(archive: &Path, password: Option<&str>) -> BTreeMap<String, Vec<u8>> {
-    let dir = tempfile::tempdir().unwrap();
-    let run = extract_whole(
-        archive,
-        dir.path(),
-        password,
-        &Default::default(),
-        &mut |_| {},
-    )
-    .unwrap();
-    assert_eq!(run.failed(), 0, "{:?}", run.outcomes);
-    let mut found = BTreeMap::new();
-    let mut folders = vec![dir.path().to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.strip_prefix(dir.path()).unwrap().to_string_lossy();
-            if path.is_dir() {
-                folders.push(path.clone());
-            } else {
-                found.insert(name.into_owned(), fs::read(&path).unwrap());
-            }
-        }
-    }
-    found
-}
-
 /// An archive of `project/` in `format`, holding junk files and an empty folder.
 fn source(dir: &Path, format: ArchiveFormat, password: Option<&str>) -> PathBuf {
     let work = tempfile::tempdir().unwrap();
@@ -174,7 +142,11 @@ fn every_container_repacks_into_every_other_keeping_payloads() {
             fs::remove_file(output).unwrap();
         }
         assert_eq!(fs::read(&input).unwrap(), before);
-        assert_eq!(listing(dir.path()).len(), 1, "no stage left behind");
+        assert_eq!(
+            sorted_dir_names(dir.path()).len(),
+            1,
+            "no stage left behind"
+        );
     }
 }
 
@@ -243,8 +215,8 @@ fn hostile_and_irregular_entries_are_reported_and_never_escape() {
     ] {
         assert!(reasons.contains(wanted), "{reasons}");
     }
-    assert_eq!(listing(dir.path()), ["inside"]);
-    assert_eq!(listing(&inside), ["evil.tar.bz2", "evil.zip"]);
+    assert_eq!(sorted_dir_names(dir.path()), ["inside"]);
+    assert_eq!(sorted_dir_names(&inside), ["evil.tar.bz2", "evil.zip"]);
 }
 
 #[test]
@@ -278,7 +250,7 @@ fn passwords_open_sources_and_lock_targets() {
                 &values,
             ));
             assert!(reasons(&outcomes).contains(wanted), "{outcomes:?}");
-            assert_eq!(listing(dir.path()).len(), 1);
+            assert_eq!(sorted_dir_names(dir.path()).len(), 1);
         }
         let values = [("source_password", "open sesame"), ("password", "new one")];
         let target = match format {
@@ -305,7 +277,7 @@ fn an_expansion_bomb_stops_at_the_cap_and_writes_nothing() {
     zip.finish().unwrap();
     let outcomes = run(convert_job(&[input], FormatId::Tar, &[]));
     assert!(outputs(&outcomes).is_empty());
-    assert_eq!(listing(dir.path()), ["bomb.zip"]);
+    assert_eq!(sorted_dir_names(dir.path()), ["bomb.zip"]);
 }
 
 #[test]
@@ -325,10 +297,10 @@ fn cancelling_mid_repack_leaves_only_the_source() {
     let flag = queue.cancel_flag(id).unwrap();
     let worker = std::thread::spawn(move || run.run());
     // The stage beside the source appears once the repack is under way.
-    while listing(dir.path()).len() == 1 && !worker.is_finished() {
+    while sorted_dir_names(dir.path()).len() == 1 && !worker.is_finished() {
         std::thread::yield_now();
     }
     flag.store(true, std::sync::atomic::Ordering::Relaxed);
     queue.finish(id, worker.join().unwrap(), 0);
-    assert_eq!(listing(dir.path()), ["many.zip"]);
+    assert_eq!(sorted_dir_names(dir.path()), ["many.zip"]);
 }

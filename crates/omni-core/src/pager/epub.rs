@@ -342,7 +342,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn parent_dir(path: &str) -> &str {
+pub(crate) fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 

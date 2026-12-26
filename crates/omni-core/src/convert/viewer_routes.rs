@@ -63,17 +63,7 @@ const TABLES: &[FormatId] = &[FormatId::Csv, FormatId::Tsv, FormatId::Xlsx, Form
 pub(super) fn add(routes: &mut Vec<ConversionRoute>) {
     for &(id, sources, target, summary) in EXPORTS {
         let schema = if sources == PDF {
-            OptionSchema::new(vec![OptionField {
-                key: "page_range",
-                label: "Pages",
-                description: "Blank exports every page.",
-                kind: OptionKind::PageRange {
-                    placeholder: "1-3, 5",
-                    default: "",
-                },
-                visible_when: VisibilityCondition::Always,
-                required: false,
-            }])
+            OptionSchema::new(vec![super::pdf_routes::pages()])
         } else {
             OptionSchema::empty()
         };

@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::io::Write;
 use std::path::PathBuf;
 
 use super::*;
@@ -96,13 +95,12 @@ fn write(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
 }
 
 fn package(members: &[(&str, &str)]) -> Vec<u8> {
-    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let options = zip::write::SimpleFileOptions::default();
-    for (name, text) in members {
-        zip.start_file(*name, options).unwrap();
-        zip.write_all(text.as_bytes()).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
+    crate::slides::fixtures::package(
+        &members
+            .iter()
+            .map(|(name, text)| (*name, text.as_bytes()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn container(path: &str) -> String {

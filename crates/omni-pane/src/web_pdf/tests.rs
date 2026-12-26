@@ -6,7 +6,7 @@ use objc2_foundation::{NSDate, NSRunLoop};
 use omni_core::web_pdf::PaperSize;
 use pdfium_render::prelude::*;
 
-fn turn() {
+pub(crate) fn turn() {
     NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
 }
 

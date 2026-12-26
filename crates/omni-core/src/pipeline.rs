@@ -1077,5 +1077,32 @@ pub fn builtin_recipes() -> Vec<PipelineRecipe> {
 
 #[cfg(test)]
 mod pdf_tests;
+
+/// Shared job and output helpers for the pipeline test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::jobs::{Job, JobItemOutcome, JobQueue};
+
+    /// Run `job` alone on a fresh queue and return its outcomes.
+    pub(crate) fn run(job: Job) -> Vec<JobItemOutcome> {
+        let mut queue = JobQueue::default();
+        let id = queue.enqueue(job, 0);
+        for run in queue.start_ready(0) {
+            let report = run.run();
+            queue.finish(id, report, 0);
+        }
+        queue.get(id).unwrap().outcomes().to_vec()
+    }
+
+    /// Every entry of `dir`, sorted.
+    pub(crate) fn listing(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
 #[cfg(test)]
 mod tests;

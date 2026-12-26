@@ -52,33 +52,7 @@ fn make(dir: &Path, inputs: &[PathBuf], options: &CreateOptions) -> PathBuf {
 }
 
 fn unpack(archive: &Path, password: Option<&str>) -> BTreeMap<String, Vec<u8>> {
-    let dir = tempfile::tempdir().unwrap();
-    let run = extract_whole(
-        archive,
-        dir.path(),
-        password,
-        &AtomicBool::new(false),
-        &mut |_| {},
-    )
-    .unwrap();
-    assert_eq!(run.failed(), 0, "{:?}", run.outcomes);
-    let mut found = BTreeMap::new();
-    let mut folders = vec![dir.path().to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-            } else {
-                let name = path.strip_prefix(dir.path()).unwrap();
-                found.insert(
-                    name.to_string_lossy().into_owned(),
-                    fs::read(&path).unwrap(),
-                );
-            }
-        }
-    }
-    found
+    crate::archive_extract::test_support::unpack(archive, password, &AtomicBool::new(false))
 }
 
 fn listing(archive: &Path, password: Option<&str>) -> String {
@@ -282,12 +256,7 @@ fn finish(queue: &mut JobQueue, job: Job) -> crate::jobs::JobId {
 }
 
 fn leftovers(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+    crate::archive_extract::test_support::sorted_dir_names(dir)
 }
 
 #[test]

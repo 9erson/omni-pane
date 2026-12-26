@@ -136,6 +136,25 @@ fn open_image_view(f: &Fixture, path: PathBuf, cx: &mut TestAppContext) -> Entit
         .unwrap()
 }
 
+/// Dispatch `SelectRepresentation(index)` through the shared command runner —
+/// the exact dispatch a rail click performs (activation-before-dispatch).
+fn select_representation(f: &Fixture, index: usize, cx: &mut TestAppContext) {
+    f.window
+        .update(cx, |_, window, cx| {
+            let command =
+                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
+                    crate::viewer_commands::ImageViewCommand::SelectRepresentation(index),
+                ));
+            f.workspace.update(cx, |ws, cx| {
+                let id = ws.state.current();
+                ws.activate(id, window, cx);
+                ws.run(command, window, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 #[cfg(target_os = "macos")]
 fn multi_size_icns_lists_every_size_and_switches_live(cx: &mut TestAppContext) {
@@ -173,20 +192,7 @@ fn multi_size_icns_lists_every_size_and_switches_live(cx: &mut TestAppContext) {
     // Switch to the 128 px size (index 2) through the shared command
     // runner — the exact dispatch a rail click performs
     // (activation-before-dispatch).
-    f.window
-        .update(cx, |_, window, cx| {
-            let command =
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                    crate::viewer_commands::ImageViewCommand::SelectRepresentation(2),
-                ));
-            f.workspace.update(cx, |ws, cx| {
-                let id = ws.state.current();
-                ws.activate(id, window, cx);
-                ws.run(command, window, cx);
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
+    select_representation(&f, 2, cx);
 
     // Dimensions and representation label update live (AC 3); the zoom
     // surface follows the new pixels.
@@ -209,20 +215,7 @@ fn multi_size_icns_lists_every_size_and_switches_live(cx: &mut TestAppContext) {
         .unwrap();
 
     // Switching back to the primary restores the original pixels.
-    f.window
-        .update(cx, |_, window, cx| {
-            let command =
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                    crate::viewer_commands::ImageViewCommand::SelectRepresentation(0),
-                ));
-            f.workspace.update(cx, |ws, cx| {
-                let id = ws.state.current();
-                ws.activate(id, window, cx);
-                ws.run(command, window, cx);
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
+    select_representation(&f, 0, cx);
     f.window
         .update(cx, |_, _, cx| {
             let this = view.read(cx);
@@ -286,20 +279,7 @@ fn multi_entry_ico_enumerates_and_renders_each_entry(cx: &mut TestAppContext) {
         .unwrap();
 
     // The 16 px entry (index 2) renders crisply at its own dimensions.
-    f.window
-        .update(cx, |_, window, cx| {
-            let command =
-                crate::commands::Command::Viewer(crate::viewer_commands::ViewerCommand::Image(
-                    crate::viewer_commands::ImageViewCommand::SelectRepresentation(2),
-                ));
-            f.workspace.update(cx, |ws, cx| {
-                let id = ws.state.current();
-                ws.activate(id, window, cx);
-                ws.run(command, window, cx);
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
+    select_representation(&f, 2, cx);
     f.window
         .update(cx, |_, _, cx| {
             let this = view.read(cx);

@@ -26,6 +26,23 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const UNREADABLE: &str = "Cannot safely rewrite this PDF";
 const PROTECTED: &str = "Protected PDF · its metadata and outline can't be changed";
 
+/// Remove what a cross-reference stream left in the trailer: it would point
+/// into the old file.
+pub(crate) fn drop_xref_stream_keys(trailer: &mut lopdf::Dictionary) {
+    for key in [
+        "Prev",
+        "XRefStm",
+        "Type",
+        "W",
+        "Index",
+        "Length",
+        "Filter",
+        "DecodeParms",
+    ] {
+        trailer.remove(key.as_bytes());
+    }
+}
+
 /// The whole file, within the size these rewrites accept.
 pub fn load_file(path: &Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -52,19 +69,7 @@ fn load(bytes: &[u8]) -> Result<Document, String> {
 /// Serialize, and prove the result reopens with every page.
 fn save(mut doc: Document) -> Result<Vec<u8>, String> {
     let pages = doc.get_pages().len();
-    // Leftovers of a cross-reference stream would point into the old file.
-    for key in [
-        "Prev",
-        "XRefStm",
-        "Type",
-        "W",
-        "Index",
-        "Length",
-        "Filter",
-        "DecodeParms",
-    ] {
-        doc.trailer.remove(key.as_bytes());
-    }
+    drop_xref_stream_keys(&mut doc.trailer);
     let mut out = Vec::new();
     doc.save_to(&mut out).map_err(|_| UNREADABLE)?;
     let reopened = Document::load_mem(&out).map_err(|_| UNREADABLE)?;

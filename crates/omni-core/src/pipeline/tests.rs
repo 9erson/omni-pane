@@ -1,8 +1,9 @@
 use std::io::Read as _;
 
+use super::test_support::{listing, run};
 use super::*;
 use crate::convert::Secret;
-use crate::jobs::{Job, JobItemOutcome, JobQueue};
+use crate::jobs::{JobItemOutcome, JobQueue};
 use crate::presets::{self, PresetLibrary};
 
 fn recipe(steps: Vec<PipelineStep>) -> PipelineRecipe {
@@ -44,25 +45,6 @@ fn plan(steps: Vec<PipelineStep>, paths: &[PathBuf]) -> Result<PipelinePlan, Str
         &sources(paths),
         &ToolCapabilities::default(),
     )
-}
-
-fn run(job: Job) -> Vec<JobItemOutcome> {
-    let mut queue = JobQueue::default();
-    let id = queue.enqueue(job, 0);
-    for run in queue.start_ready(0) {
-        let report = run.run();
-        queue.finish(id, report, 0);
-    }
-    queue.get(id).unwrap().outcomes().to_vec()
-}
-
-fn listing(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
 }
 
 #[test]

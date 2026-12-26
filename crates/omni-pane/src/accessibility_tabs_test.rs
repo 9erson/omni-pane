@@ -1,15 +1,10 @@
 //! What a screen reader finds on the tab strips, split panes and title strip.
 
+use crate::accessibility_tree::Opened;
 use gpui::{AccessibleAction, Focusable as _, Role, TestAppContext};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};
 use crate::commands::Command;
-
-type Opened = (
-    tempfile::TempDir,
-    gpui::WindowHandle<gpui_component::Root>,
-    gpui::Entity<crate::Workspace>,
-);
 
 fn open(names: &[&str], cx: &mut TestAppContext) -> Opened {
     let dir = tempfile::tempdir().unwrap();

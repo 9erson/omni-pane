@@ -2180,11 +2180,6 @@ impl AudioView {
     }
 
     #[cfg(test)]
-    pub(crate) fn edit_buffer_dirty(&self) -> bool {
-        self.edit_buffer.as_ref().is_some_and(AudioBuffer::is_dirty)
-    }
-
-    #[cfg(test)]
     pub(crate) fn edit_status_text(&self) -> Option<String> {
         self.edit_status.clone()
     }
@@ -2404,7 +2399,6 @@ impl AudioView {
         name: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        const STEP_MS: u64 = 5_000;
         let duration = self.duration_ms();
         let seek = |to: fn(u64, Option<&ActionData>) -> Option<u64>| {
             let view = cx.weak_entity();
@@ -2429,14 +2423,14 @@ impl AudioView {
             .aria_numeric_value((self.position_ms / 1000) as f64)
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value((duration / 1000) as f64)
-            .aria_numeric_value_step((STEP_MS / 1000) as f64)
+            .aria_numeric_value_step((SEEK_STEP_MS / 1000) as f64)
             .on_a11y_action(
                 AccessibleAction::Increment,
-                seek(|at, _| Some(at + STEP_MS)),
+                seek(|at, _| Some(at + SEEK_STEP_MS)),
             )
             .on_a11y_action(
                 AccessibleAction::Decrement,
-                seek(|at, _| Some(at.saturating_sub(STEP_MS))),
+                seek(|at, _| Some(at.saturating_sub(SEEK_STEP_MS))),
             )
             .on_a11y_action(
                 AccessibleAction::SetValue,
@@ -3414,15 +3408,7 @@ impl AudioView {
                     .tooltip(play_tip)
                     .on_click(move |_, w, cx| {
                         if let Some(run) = &run_play {
-                            run(
-                                crate::commands::Command::Viewer(
-                                    crate::viewer_commands::ViewerCommand::Audio(
-                                        crate::viewer_commands::AudioCommand::PlayPause,
-                                    ),
-                                ),
-                                w,
-                                cx,
-                            );
+                            run(play_command, w, cx);
                         }
                     }),
             )

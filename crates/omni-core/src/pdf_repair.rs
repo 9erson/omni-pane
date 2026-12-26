@@ -521,18 +521,7 @@ pub fn repair(input: &[u8]) -> Result<Repaired, RepairError> {
             .type_name()
             .is_ok_and(|name| matches!(name, b"ObjStm" | b"XRef"))
     });
-    for key in [
-        "Prev",
-        "XRefStm",
-        "Type",
-        "W",
-        "Index",
-        "Length",
-        "Filter",
-        "DecodeParms",
-    ] {
-        doc.trailer.remove(key.as_bytes());
-    }
+    crate::pdf_metadata::drop_xref_stream_keys(&mut doc.trailer);
     doc.prune_objects();
     doc.renumber_objects();
     let mut bytes = Vec::new();

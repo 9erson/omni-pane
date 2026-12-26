@@ -5,6 +5,7 @@
 //! no choice or radio write at all. `lopdf` writes the value *and* the
 //! appearance here, so every renderer and the flattened copy show it.
 
+use crate::pdf_assembly::resolve;
 use crate::pdf_forms::FormFieldValue;
 use crate::pdf_markup_record::inherited;
 use lopdf::{
@@ -123,10 +124,6 @@ fn dict_mut(doc: &mut Document, id: ObjectId) -> Result<&mut Dictionary, String>
     doc.get_object_mut(id)
         .and_then(Object::as_dict_mut)
         .map_err(|_| UNREADABLE.to_owned())
-}
-
-fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
-    doc.dereference(object).ok().map(|(_, object)| object)
 }
 
 fn references(doc: &Document, object: Option<&Object>) -> Vec<ObjectId> {

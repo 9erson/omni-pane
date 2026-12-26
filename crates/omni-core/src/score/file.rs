@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::jobs::{Collision, ConcurrencyClass, Job, JobKind, JobStage};
+use crate::jobs::{Job, JobKind};
 use crate::pager::archive::is_zip;
 
 /// Largest MusicXML document read, unpacked.
@@ -84,21 +84,12 @@ pub fn is_source(path: &Path, text: &str) -> bool {
 /// Write the score inside a package as `<name>.musicxml` beside it, numbered
 /// when that name is taken. The package stays as it is.
 pub fn extract_job(package: PathBuf) -> Job {
-    Job::new(
+    super::export::sibling_job(
         JobKind::ArchiveExtract,
-        ConcurrencyClass::CpuBounded,
+        package,
         "Extract to .musicxml",
-        vec![package],
-        |ctx, package| {
-            let text = source_of(package)?;
-            ctx.check()?;
-            let wanted = package.with_extension("musicxml");
-            let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file("score.musicxml");
-            std::fs::write(&staged, text).map_err(|e| e.to_string())?;
-            ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
-            Ok(())
-        },
+        None,
+        |_, package, text| Ok((package.with_extension("musicxml"), text.as_bytes().to_vec())),
     )
 }
 

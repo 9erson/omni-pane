@@ -1199,15 +1199,6 @@ impl Session {
         tab.pinned
     }
 
-    /// Promote a tab to permanent (clears the preview flag).
-    pub fn promote_tab(&mut self, id: Id) {
-        if let Some(tab) = self.tabs.get_mut(&id)
-            && tab.preview
-        {
-            tab.preview = false;
-        }
-    }
-
     /// Promote every tab viewing `doc` at once (the editor's edit-time
     /// promotion makes an edited document permanent in every pane showing
     /// it). Returns the promoted tab ids.
@@ -2684,15 +2675,6 @@ mod pin_promote_tests {
         );
         let previews = tabs.iter().filter(|id| s.tabs[id].preview).count();
         assert_eq!(previews, 1, "at most one preview per pane");
-    }
-
-    #[test]
-    fn promote_tab_clears_the_preview_flag() {
-        let mut s = Session::default();
-        let (preview, _) = s.append_to_active(Resource::Editor(11), true);
-        assert!(s.tabs[&preview].preview);
-        s.promote_tab(preview);
-        assert!(!s.tabs[&preview].preview);
     }
 
     #[test]

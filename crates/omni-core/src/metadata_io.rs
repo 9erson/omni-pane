@@ -39,6 +39,34 @@ pub use video::VideoKind;
 
 pub const SCHEMA: &str = "omni-pane.metadata/1";
 
+/// Shared edit-test helpers: children [`edit_tests`] and [`video_tests`]
+/// drive the same stage/read round-trip.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn patch(fields: &[(EditField, &str)]) -> MetadataPatch {
+        let mut patch = MetadataPatch::default();
+        for (field, value) in fields {
+            patch.set(*field, value);
+        }
+        patch
+    }
+
+    pub(crate) fn staged(
+        source: &Path,
+        patch: &MetadataPatch,
+    ) -> Result<(JobStage, PathBuf), String> {
+        let stage = JobStage::beside(source).unwrap();
+        let staged = stage_edited(source, patch, native_image_writer(), &stage)?;
+        Ok((stage, staged))
+    }
+
+    pub(crate) fn read(path: &Path) -> BTreeMap<EditField, String> {
+        read_editable(path, native_image_writer()).unwrap()
+    }
+}
+
 /// Filesystem facts. Names only: a report never records where the file lives.
 #[derive(Clone, Debug, Serialize)]
 pub struct FileFacts {
@@ -197,7 +225,7 @@ const COLUMNS: [(&str, &str); 14] = [
 ];
 
 /// Spreadsheets run a cell that starts like this as a formula.
-fn neutralize(cell: String) -> String {
+pub(crate) fn neutralize(cell: String) -> String {
     if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{cell}")
     } else {

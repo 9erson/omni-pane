@@ -35,6 +35,7 @@ mod sort_test;
 mod tree_selection_test;
 mod view;
 pub(crate) mod volumes;
+use crate::home;
 use crate::icons;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::text_input::SetText as _;
@@ -230,9 +231,6 @@ thread_local! {static CLIP:RefCell<Option<(Vec<PathBuf>,bool)>>=const{RefCell::n
 #[cfg(test)]
 pub(crate) fn clipboard_for_test() -> Option<(Vec<PathBuf>, bool)> {
     CLIP.with_borrow(Clone::clone)
-}
-fn home() -> PathBuf {
-    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 use crate::name;
 
