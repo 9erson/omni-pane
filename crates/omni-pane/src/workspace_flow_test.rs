@@ -309,3 +309,24 @@ fn splitting_keeps_the_left_panes_active_tab_in_view(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn the_tab_menu_shows_keys_beside_each_title_not_the_title_again(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let items = h.update(cx, |ws, w, _| {
+        let id = ws.state.current();
+        let tab = ws.state.tab(id).unwrap().clone();
+        crate::tab_menu::build_tab_menu(&tab, id, true, &mut |command| {
+            crate::commands::resolved_shortcut(*command, w)
+        })
+        .items()
+        .map(|item| (item.label.to_string(), item.shortcut.clone()))
+        .collect::<Vec<_>>()
+    });
+    let keys = |label: &str| items.iter().find(|(l, _)| l == label).unwrap().1.clone();
+    assert_eq!(keys("Close Tab").as_deref(), Some("⌘W"));
+    assert_eq!(keys("Close Others"), None);
+    for (label, shortcut) in &items {
+        assert!(!shortcut.as_deref().unwrap_or_default().contains(label));
+    }
+}

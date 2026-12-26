@@ -83,19 +83,20 @@ pub(crate) fn tab_menu_activates(_command: &Command) -> bool {
 /// Build the per-tab context-menu descriptor for the clicked tab: dynamic
 /// Pin/Unpin label, Rename only for file-backed tabs, a separator, then the
 /// three close actions, in display order. Shortcut hints are resolved by
-/// the injected GPUI-free callback.
+/// the injected GPUI-free callback, which returns the keys alone: the label
+/// is already the item's title.
 pub(crate) fn build_tab_menu(
     tab: &Tab,
     target: Id,
     file_backed: bool,
-    resolve_shortcut: &mut dyn FnMut(&Command, &str) -> Option<String>,
+    resolve_shortcut: &mut dyn FnMut(&Command) -> Option<String>,
 ) -> MenuDescriptor<Command> {
     let mut entries: Vec<MenuEntry<Command>> = Vec::with_capacity(6);
     let pin_label =
         crate::pane_menu::lifecycle_label(&Command::Pin, Some(tab)).unwrap_or("Pin Tab");
     let mut pin_item = MenuItem::pane(
         pin_label.to_owned(),
-        resolve_shortcut(&Command::Pin, pin_label),
+        resolve_shortcut(&Command::Pin),
         Command::PinTab(target),
     );
     pin_item.activates_target = tab_menu_activates(&pin_item.command);
@@ -103,7 +104,7 @@ pub(crate) fn build_tab_menu(
     if file_backed {
         let mut rename_item = MenuItem::pane(
             "Rename".to_owned(),
-            resolve_shortcut(&Command::RenameTab(target), "Rename"),
+            resolve_shortcut(&Command::RenameTab(target)),
             Command::RenameTab(target),
         );
         rename_item.activates_target = false;
@@ -112,7 +113,7 @@ pub(crate) fn build_tab_menu(
     if let Some(label) = crate::command_registry::palette_label(&Command::DuplicateTab) {
         let mut item = MenuItem::pane(
             label.to_owned(),
-            resolve_shortcut(&Command::DuplicateTab, label),
+            resolve_shortcut(&Command::DuplicateTab),
             Command::DuplicateTabAt(target),
         );
         item.activates_target = tab_menu_activates(&item.command);
@@ -125,7 +126,12 @@ pub(crate) fn build_tab_menu(
         ("Close Tabs to the Right", Command::CloseTabsToRight(target)),
     ];
     for (label, command) in closes {
-        let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&command, label), command);
+        // The keymap knows the closing of the current tab, not of this one.
+        let bound = match command {
+            Command::CloseTab(_) => Command::Close,
+            other => other,
+        };
+        let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&bound), command);
         item.activates_target = tab_menu_activates(&item.command);
         entries.push(MenuEntry::Item(item));
     }
@@ -144,7 +150,7 @@ mod tests {
         }
     }
 
-    fn no_shortcut(_: &Command, _: &str) -> Option<String> {
+    fn no_shortcut(_: &Command) -> Option<String> {
         None
     }
 
@@ -322,7 +328,7 @@ mod tests {
     #[test]
     fn shortcut_hints_resolve_into_items() {
         let tab = editor(1);
-        let descriptor = build_tab_menu(&tab, id(1), false, &mut |_, _| Some("⌘W".into()));
+        let descriptor = build_tab_menu(&tab, id(1), false, &mut |_| Some("⌘W".into()));
         assert!(
             descriptor
                 .items()

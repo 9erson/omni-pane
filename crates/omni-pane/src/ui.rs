@@ -506,9 +506,7 @@ impl Workspace {
                                 &tab,
                                 target,
                                 file_backed,
-                                &mut |command, label| {
-                                    Some(commands::shortcut_label(label, *command, w))
-                                },
+                                &mut |command| commands::resolved_shortcut(*command, w),
                             );
                             let point = omni_core::pane_menu::PointerPoint {
                                 x: point_x,
