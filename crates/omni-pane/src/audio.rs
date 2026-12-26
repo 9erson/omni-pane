@@ -4617,3 +4617,6 @@ mod tests {
         assert_eq!(playback.controls[2].command, AudioCommand::ToggleSpectrum);
     }
 }
+
+#[cfg(test)]
+mod perf;

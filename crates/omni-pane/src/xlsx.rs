@@ -5749,3 +5749,6 @@ mod tests {
         assert_eq!(encode(Format::Csv), "02,a,b\n00123,,<x>|\n");
     }
 }
+
+#[cfg(test)]
+mod perf;

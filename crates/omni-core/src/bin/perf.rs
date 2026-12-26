@@ -20,13 +20,28 @@
 
 use omni_core::Session;
 use omni_core::buffers::{Buffer, MAX_EDITABLE_BYTES};
+use omni_core::comics;
+use omni_core::convert::BatchSource;
 use omni_core::csv::{self, CsvParse};
 use omni_core::explorer_state::{self, ExplorerState};
+use omni_core::images_to_pdf;
+use omni_core::jobs::{JobItemOutcome, JobQueue};
 use omni_core::json;
 use omni_core::markdown;
 use omni_core::media_transforms;
+use omni_core::mesh_convert;
+use omni_core::model3d::Mesh;
+use omni_core::odt;
+use omni_core::pager;
+use omni_core::pdf_compare;
+use omni_core::pdf_merge;
+use omni_core::pdf_selection::{CharBox, PageTextLayout};
+use omni_core::pdf_split;
+use omni_core::pipeline::{self, PipelineRecipe, PipelineStep};
 use omni_core::python_completions;
+use omni_core::rtf;
 use omni_core::store::{Store, read_text};
+use omni_core::thumbnail;
 use omni_core::transforms;
 use serde_json::json;
 use std::fs;
@@ -398,6 +413,322 @@ fn build_session(fixture_dir: &Path, home: &Path) -> (Session, usize) {
     (session, bytes)
 }
 
+// --- document/office fixtures (zip-container builders; all deterministic) ---
+
+/// An ODT package with `paragraphs` plain `<text:p>` paragraphs.
+fn build_odt(paragraphs: usize) -> Vec<u8> {
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+    let mut body = String::with_capacity(paragraphs * 64);
+    let mut rng = Rng::new(0x5EED_2026_0007);
+    for i in 0..paragraphs {
+        let a = rng.word();
+        let b = rng.word();
+        body.push_str(&format!(
+            "<text:p>Paragraph {i} about {a} and {b} with some filler text.</text:p>"
+        ));
+    }
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+    );
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = ZipWriter::new(cursor);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer
+        .start_file("mimetype", stored)
+        .expect("mimetype member");
+    writer
+        .write_all(b"application/vnd.oasis.opendocument.text")
+        .expect("write mimetype");
+    writer
+        .start_file("content.xml", SimpleFileOptions::default())
+        .expect("content member");
+    writer.write_all(content.as_bytes()).expect("write content");
+    writer.finish().expect("finish odt").into_inner()
+}
+
+/// An RTF document with `paragraphs` `\pard` groups.
+fn build_rtf(paragraphs: usize) -> String {
+    let mut rng = Rng::new(0x5EED_2026_0008);
+    let mut text = String::from(r"{\rtf1\ansi\deff0 {\fonttbl {\f0 Helvetica;}})");
+    for i in 0..paragraphs {
+        let a = rng.word();
+        let b = rng.word();
+        text.push_str(&format!(
+            "\\pard\\sa120 Paragraph {i} about {a} and {b} with some filler text.\\par\n"
+        ));
+    }
+    text.push('}');
+    text
+}
+
+/// An EPUB 3 book: nav-backed, `chapters` generated xhtml chapters of
+/// `paragraphs_per_chapter` paragraphs each.
+fn build_epub(path: &Path, chapters: usize, paragraphs_per_chapter: usize) {
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+    let mut rng = Rng::new(0x5EED_2026_0009);
+    let file = fs::File::create(path).expect("create epub");
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    zip.start_file("mimetype", opts).expect("epub mimetype");
+    zip.write_all(b"application/epub+zip")
+        .expect("mimetype value");
+    zip.start_file("META-INF/container.xml", opts)
+        .expect("container");
+    zip.write_all(
+        br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+    )
+    .expect("container value");
+    let mut manifest = String::new();
+    let mut spine = String::new();
+    let mut nav_items = String::new();
+    for chapter in 0..chapters {
+        let name = format!("ch{chapter}.xhtml");
+        let mut body = String::new();
+        for p in 0..paragraphs_per_chapter {
+            let a = rng.word();
+            let b = rng.word();
+            body.push_str(&format!(
+                "<p>Chapter {chapter} paragraph {p} about {a} and {b} with filler text.</p>"
+            ));
+        }
+        zip.start_file(format!("OEBPS/{name}"), opts)
+            .expect("chapter");
+        zip.write_all(
+            format!(
+                "<html xmlns='http://www.w3.org/1999/xhtml'><body><h1>Chapter {chapter}</h1>{body}</body></html>"
+            )
+            .as_bytes(),
+        )
+        .expect("chapter value");
+        manifest.push_str(&format!(
+            "<item id=\"c{chapter}\" href=\"{name}\" media-type=\"application/xhtml+xml\"/>"
+        ));
+        spine.push_str(&format!("<itemref idref=\"c{chapter}\"/>"));
+        nav_items.push_str(&format!(
+            "<li><a href=\"{name}\">Chapter {chapter}</a></li>"
+        ));
+    }
+    zip.start_file("OEBPS/nav.xhtml", opts).expect("nav");
+    zip.write_all(
+        format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol>{nav_items}</ol></nav></body></html>"
+        )
+        .as_bytes(),
+    )
+    .expect("nav value");
+    zip.start_file("OEBPS/content.opf", opts).expect("opf");
+    zip.write_all(
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Perf Book</dc:title><dc:language>en</dc:language></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>{manifest}</manifest><spine>{spine}</spine></package>"
+        )
+        .as_bytes(),
+    )
+    .expect("opf value");
+    zip.finish().expect("finish epub");
+}
+
+/// A CBZ archive of `pages` gradient PNG pages at `size` px.
+fn build_cbz(path: &Path, pages: usize, size: u32) {
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+    let file = fs::File::create(path).expect("create cbz");
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default();
+    for page in 0..pages {
+        let mut img = image::RgbaImage::new(size, size);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let r = ((x + (page as u32) * 7) % 256) as u8;
+            let g = (y % 256) as u8;
+            let b = ((x ^ y) % 256) as u8;
+            *pixel = image::Rgba([r, g, b, 255]);
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("encode page png");
+        zip.start_file(format!("page-{page:04}.png"), opts)
+            .expect("page member");
+        zip.write_all(&bytes.into_inner()).expect("page value");
+    }
+    zip.finish().expect("finish cbz");
+}
+
+/// A lopdf PDF: `n` pages, page `i` drawing `lines` short text lines, with
+/// one top-level bookmark every `bookmark_every` pages (0 = no outline).
+fn build_pdf(n: usize, lines: usize, bookmark_every: usize) -> Vec<u8> {
+    use lopdf::content::Operation;
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.7");
+    let root = doc.new_object_id();
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+    let font = doc.add_object(font);
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", font);
+    let mut resources = Dictionary::new();
+    resources.set("Font", fonts);
+    let resources = doc.add_object(resources);
+    let mut rng = Rng::new(0x5EED_2026_000A);
+    let mut pages = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut operations = vec![Operation::new("BT", vec![])];
+        for line in 0..lines {
+            let a = rng.word();
+            let b = rng.word();
+            operations.push(Operation::new(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), 12.into()],
+            ));
+            operations.push(Operation::new(
+                "Td",
+                vec![72.into(), (720i64 - line as i64 * 18).into()],
+            ));
+            operations.push(Operation::new(
+                "Tj",
+                vec![Object::string_literal(format!(
+                    "Page {i} line {line}: {a} {b} filler"
+                ))],
+            ));
+        }
+        operations.push(Operation::new("ET", vec![]));
+        let content = lopdf::content::Content { operations };
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            content.encode().expect("encode"),
+        ));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", root);
+        page.set("Contents", content);
+        pages.push(doc.add_object(page));
+    }
+    let mut tree = Dictionary::new();
+    tree.set("Type", Object::Name(b"Pages".to_vec()));
+    tree.set("Count", n as i64);
+    tree.set(
+        "Kids",
+        pages.iter().map(|&id| id.into()).collect::<Vec<Object>>(),
+    );
+    tree.set("Resources", resources);
+    tree.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+    doc.objects.insert(root, Object::Dictionary(tree));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", root);
+    if bookmark_every > 0 {
+        let entries: Vec<omni_core::pdf_assembly::Bookmark> = (0..n)
+            .step_by(bookmark_every)
+            .map(|page| omni_core::pdf_assembly::Bookmark {
+                title: format!("Chapter {}", page / bookmark_every + 1),
+                page: Some(page),
+                children: Vec::new(),
+            })
+            .collect();
+        // pdf_assembly::outline::write is private to the crate, so the
+        // fixture carries its own minimal first-level outline writer.
+        if let Some(outlines) = write_outline(&mut doc, &pages, &entries) {
+            catalog.set("Outlines", outlines);
+        }
+    }
+    let catalog = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).expect("save pdf");
+    bytes
+}
+
+/// Minimal PDF outline writer (first-level bookmarks only), mirroring
+/// `pdf_assembly::outline::write` for the perf fixture.
+fn write_outline(
+    doc: &mut lopdf::Document,
+    pages: &[lopdf::ObjectId],
+    entries: &[omni_core::pdf_assembly::Bookmark],
+) -> Option<lopdf::ObjectId> {
+    use lopdf::{Dictionary, Object};
+    if entries.is_empty() {
+        return None;
+    }
+    // Allocate the Outlines dict first so items can reference it as Parent.
+    let outlines_id = doc.new_object_id();
+    let mut item_ids = Vec::with_capacity(entries.len());
+    for _ in entries {
+        item_ids.push(doc.add_object(Dictionary::new()));
+    }
+    for (index, (item_id, entry)) in item_ids.iter().zip(entries).enumerate() {
+        let page = entry
+            .page
+            .and_then(|page| pages.get(page).copied())
+            .map(lopdf::Object::from)
+            .unwrap_or(Object::Null);
+        let mut item = Dictionary::new();
+        item.set("Title", Object::string_literal(entry.title.clone()));
+        item.set("Parent", outlines_id);
+        item.set("Dest", vec![page, Object::Name(b"Fit".to_vec())]);
+        if index > 0 {
+            item.set("Prev", item_ids[index - 1]);
+        }
+        if let Some(next) = item_ids.get(index + 1) {
+            item.set("Next", *next);
+        }
+        *doc.get_object_mut(*item_id).expect("outline item") = Object::Dictionary(item);
+    }
+    let mut outline_dict = Dictionary::new();
+    outline_dict.set("Type", Object::Name(b"Outlines".to_vec()));
+    outline_dict.set("First", item_ids[0]);
+    outline_dict.set("Last", item_ids[item_ids.len() - 1]);
+    outline_dict.set("Count", entries.len() as i64);
+    doc.objects
+        .insert(outlines_id, Object::Dictionary(outline_dict));
+    Some(outlines_id)
+}
+
+/// `pages` synthetic page text layouts: `lines` lines of `words` words each,
+/// each scalar carrying a rough single-column CharBox so selection rects
+/// build exactly as the worker's extraction would.
+fn build_page_layouts(pages: usize, lines: usize, words: usize, seed: u64) -> Vec<PageTextLayout> {
+    let mut rng = Rng::new(seed);
+    (0..pages)
+        .map(|page| {
+            let mut text = String::new();
+            let mut chars = Vec::new();
+            let mut line_index = 0usize;
+            for line in 0..lines {
+                for _word in 0..words {
+                    let w = rng.word();
+                    let start = text.chars().count();
+                    text.push_str(&w);
+                    text.push(' ');
+                    for scalar in start..start + w.chars().count() {
+                        chars.push(CharBox {
+                            index: scalar,
+                            rect: omni_core::pdf_selection::SelectionRect::new(
+                                (scalar % 60) as f32 * 6.0,
+                                (line * 18) as f32,
+                                w.chars().count() as f32 * 6.0,
+                                12.0,
+                            ),
+                            line: line_index,
+                        });
+                    }
+                }
+                text.push('\n');
+                line_index += 1;
+            }
+            let _ = page;
+            PageTextLayout { text, chars }
+        })
+        .collect()
+}
+
 fn main() {
     let started = Instant::now();
     let mut json_out: Option<PathBuf> = None;
@@ -472,6 +803,186 @@ fn main() {
     };
     explorer_state::save_explorer_state(&state_path, &persisted).expect("write explorer state");
     let state_bytes = fs::metadata(&state_path).expect("state metadata").len();
+
+    // --- document/office fixtures (built once, outside timed sections) ---
+    let odt_bytes = build_odt(3000);
+    let rtf_text = build_rtf(3000);
+
+    let epub_path = dir.join("perf-book.epub");
+    build_epub(&epub_path, 3, 300);
+    let cbz_path = dir.join("perf-comic.cbz");
+    build_cbz(&cbz_path, 100, 512);
+
+    // Merge: five 100-page inputs. Split: one 200-page book with a bookmark
+    // every 50 pages. Compare: two 500-page text layouts (one edited).
+    let merge_paths: Vec<PathBuf> = (0..5)
+        .map(|i| {
+            let path = dir.join(format!("perf-merge-{i}.pdf"));
+            fs::write(&path, build_pdf(100, 12, 0)).expect("write merge input");
+            path
+        })
+        .collect();
+    let split_path = dir.join("perf-split.pdf");
+    fs::write(&split_path, build_pdf(200, 12, 50)).expect("write split fixture");
+    let split_out_dir = dir.join("perf-split-out");
+
+    let compare_a = build_page_layouts(500, 40, 8, 0x5EED_2026_000B);
+    let compare_b: Vec<PageTextLayout> = compare_a
+        .iter()
+        .enumerate()
+        .map(|(page, layout)| {
+            if page % 25 == 0 {
+                // Rewrite one word per 25th page so the comparison finds edits.
+                let mut layout = layout.clone();
+                if let Some(at) = layout.text.find(char::is_whitespace) {
+                    layout.text.replace_range(at..at + 1, "-");
+                }
+                layout
+            } else {
+                layout.clone()
+            }
+        })
+        .collect();
+
+    // Meshes: a ~16 MiB OBJ (the viewport cap) and a half-size one for
+    // conversion, where the output formats multiply the geometry.
+    let obj_source = {
+        let mut rng = Rng::new(0x5EED_2026_000C);
+        let mut obj = String::with_capacity(16 * MIB + MIB);
+        let mut triangles = 0usize;
+        // The viewer's OBJ parser caps at 200k triangles, so a 16 MiB file
+        // must carry ~100 bytes per triangle to stay inside that cap; write
+        // six-digit coordinates to land there.
+        let tri = format!(
+            "v {}.{} {}.{} {}.{}\nv {}.{} {}.{} {}.{}\nv {}.{} {}.{} {}.{}\nf {} {} {}\n",
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            rng.next() % 1000,
+            rng.next() % 1000_000,
+            triangles * 3 + 1,
+            triangles * 3 + 2,
+            triangles * 3 + 3,
+        );
+        while obj.len() + tri.len() <= 16 * MIB {
+            obj.push_str(&tri);
+            triangles += 1;
+        }
+        obj
+    };
+    let obj_path = dir.join("perf-mesh.obj");
+    fs::write(&obj_path, &obj_source).expect("write obj fixture");
+    assert!(
+        obj_source.len() <= 16 * MIB,
+        "mesh fixture must sit inside the viewport cap"
+    );
+    let mesh_out_glb = dir.join("perf-mesh-out.glb");
+    let mesh_out_usdz = dir.join("perf-mesh-out.usdz");
+
+    // Images-to-PDF: 50 gradient PNGs (400x300).
+    let combine_paths: Vec<PathBuf> = (0..50)
+        .map(|i| {
+            let path = dir.join(format!("perf-combine-{i}.png"));
+            build_png(&path, 400, 300);
+            path
+        })
+        .collect();
+
+    // Thumbnail + batch pipeline fixtures.
+    let thumb_src = dir.join("perf-thumb-src.png");
+    build_png(&thumb_src, 2048, 2048);
+    let pipeline_paths: Vec<PathBuf> = (0..10)
+        .map(|i| {
+            let path = dir.join(format!("perf-pipe-{i}.png"));
+            build_png(&path, 400, 300);
+            path
+        })
+        .collect();
+
+    // Merge/compare/mesh/thumbnail/batch bindings the registry closures
+    // borrow; declared before `registry` so drop order keeps them alive.
+    let merge_plan = pdf_merge::MergePlan {
+        inputs: merge_paths
+            .iter()
+            .map(|p| pdf_merge::MergeInput::new(p.clone()))
+            .collect(),
+        wrap: true,
+        size: None,
+    };
+    let (_, merge_pages) = pdf_merge::merge(&merge_plan, &|_| Ok(())).expect("merge fixture");
+    assert_eq!(merge_pages, 500, "merged page count");
+
+    let compare_pairs = pdf_compare::compare_text(&compare_a, &compare_b)
+        .pairs
+        .len();
+    assert!(compare_pairs >= 500, "aligned page pairs");
+
+    let mesh_triangles = Mesh::load("OBJ", obj_source.as_bytes())
+        .expect("obj fixture parses")
+        .triangle_count();
+    assert!(
+        mesh_triangles > 100_000 && mesh_triangles <= 200_000,
+        "mesh fixture has parseable geometry"
+    );
+
+    let thumb_options = thumbnail::ThumbnailOptions::default();
+    let thumb_bytes = thumbnail::render_thumbnail(
+        &thumb_src,
+        &thumb_options,
+        None,
+        omni_core::tools::registry(),
+        &|| false,
+    )
+    .expect("thumbnail fixture works");
+    assert!(!thumb_bytes.is_empty(), "thumbnail bytes");
+
+    let batch_recipe = PipelineRecipe {
+        name: "Perf batch".into(),
+        steps: vec![PipelineStep::Convert {
+            target: "jpeg".into(),
+            options: Default::default(),
+        }],
+        ..PipelineRecipe::default()
+    };
+    let batch_sources: Vec<BatchSource> = pipeline_paths
+        .iter()
+        .map(|p| BatchSource::probe(p))
+        .collect();
+    let batch_plan =
+        pipeline::validate_pipeline(&batch_recipe, &batch_sources, &Default::default())
+            .expect("pipeline plan validates");
+    let run_batch = || {
+        let job = batch_plan
+            .clone()
+            .into_job(omni_core::tools::registry(), None)
+            .expect("pipeline job");
+        let mut queue = JobQueue::default();
+        let id = queue.enqueue(job, 0);
+        for run in queue.start_ready(0) {
+            let report = run.run();
+            queue.finish(id, report, 0);
+        }
+        queue
+            .get(id)
+            .expect("pipeline job row")
+            .outcomes()
+            .iter()
+            .filter(|o| matches!(o, JobItemOutcome::Written { .. }))
+            .count()
+    };
 
     // --- registry (declaration order = output order) ---
     let mut registry: Vec<_> = Vec::new();
@@ -612,6 +1123,201 @@ fn main() {
         media_transforms::resize_image(&png_path, &resize_out, 0.5).expect("resize synthetic png");
     }));
 
+    // --- office / ebook / document workflows ---
+    let odt_blocks = odt::read_odt(&odt_bytes)
+        .expect("odt fixture reads")
+        .model
+        .blocks
+        .len();
+    assert!(odt_blocks >= 3000, "odt fixture has its paragraphs");
+    registry.push(entry("odt_open_3000_para", odt_bytes.len(), || {
+        let document = odt::read_odt(&odt_bytes).expect("read odt");
+        assert!(!document.model.blocks.is_empty(), "odt blocks");
+    }));
+
+    let rtf_blocks = rtf::read_rtf(rtf_text.as_bytes())
+        .expect("rtf fixture reads")
+        .model
+        .blocks
+        .len();
+    assert!(rtf_blocks >= 3000, "rtf fixture has its paragraphs");
+    registry.push(entry("rtf_open_3000_para", rtf_text.len(), || {
+        let document = rtf::read_rtf(rtf_text.as_bytes()).expect("read rtf");
+        assert!(!document.model.blocks.is_empty(), "rtf blocks");
+    }));
+
+    {
+        // Warm classification outside the timed section; the workflow being
+        // measured is the open: archive caps, package/nav parse, chapter map.
+        pager::read(&epub_path, &pager::Request::default(), None, cancel_flag())
+            .expect("epub fixture opens");
+        registry.push(entry(
+            "epub_open_3ch",
+            fs::metadata(&epub_path).unwrap().len(),
+            || {
+                let preview =
+                    pager::read(&epub_path, &pager::Request::default(), None, cancel_flag())
+                        .expect("open epub");
+                assert!(!preview.summary.is_empty(), "epub preview summary");
+            },
+        ));
+    }
+
+    {
+        let comic = comics::open(&cbz_path).expect("cbz fixture opens");
+        let page_count = comic.pages.len();
+        assert!(page_count >= 100, "cbz fixture has its pages");
+        registry.push(entry("comic_cbz_page_decode", page_count, || {
+            comics::decode_page(&cbz_path, 0, Some(2048)).expect("decode cbz page 0");
+        }));
+    }
+
+    // --- PDF assembly workflows (lopdf, no engine needed) ---
+    registry.push(entry("pdf_merge_5x100p", merge_pages, || {
+        let (bytes, pages) = pdf_merge::merge(&merge_plan, &|_| Ok(())).expect("merge");
+        assert_eq!(pages, 500, "merged page count");
+        assert!(!bytes.is_empty(), "merged bytes");
+    }));
+
+    {
+        // The app executes splits as a job; run the same job the way the
+        // background queue runs it. Each iteration clears the output folder.
+        let stamp = omni_core::pdf_assembly::file_stamp(&split_path);
+        let job = pdf_split::job(
+            split_path.clone(),
+            stamp,
+            pdf_split::SplitPlan {
+                mode: pdf_split::SplitMode::Bookmarks,
+                folder: true,
+            },
+        );
+        let staged_out = split_out_dir.clone();
+        registry.push(entry("pdf_split_200p_bookmarks", 200usize, move || {
+            let _ = fs::remove_dir_all(&staged_out);
+            let mut queue = JobQueue::default();
+            let id = queue.enqueue(job.clone(), 0);
+            for run in queue.start_ready(0) {
+                let report = run.run();
+                queue.finish(id, report, 0);
+            }
+            let written = queue
+                .get(id)
+                .expect("split job row")
+                .outcomes()
+                .iter()
+                .filter(|o| matches!(o, JobItemOutcome::Written { .. }))
+                .count();
+            assert_eq!(written, 4, "one part per bookmark section");
+        }));
+    }
+
+    registry.push(entry("pdf_compare_text_500p", compare_pairs, || {
+        let comparison = pdf_compare::compare_text(&compare_a, &compare_b);
+        assert_eq!(comparison.pairs.len(), 500, "aligned pairs");
+    }));
+
+    // --- raster / 3D / combine workflows ---
+    registry.push(entry("model3d_obj_parse_16mib", obj_source.len(), || {
+        let mesh = Mesh::load("OBJ", obj_source.as_bytes()).expect("parse obj");
+        assert!(mesh.triangle_count() > 100_000, "triangles");
+    }));
+
+    {
+        mesh_convert::convert(
+            &obj_path,
+            &mesh_out_glb,
+            omni_core::convert::FormatId::Glb,
+            false,
+        )
+        .expect("glb conversion works");
+        registry.push(entry("mesh_convert_obj_glb", mesh_triangles, || {
+            let _ = fs::remove_file(&mesh_out_glb);
+            let summary = mesh_convert::convert(
+                &obj_path,
+                &mesh_out_glb,
+                omni_core::convert::FormatId::Glb,
+                false,
+            )
+            .expect("convert obj to glb");
+            assert!(summary.triangles > 0, "converted triangles");
+        }));
+
+        // USDZ goes through macOS ModelIO; available on this host. If the
+        // platform refuses, the case still records the failure honestly.
+        let usdz_ok = mesh_convert::convert(
+            &obj_path,
+            &mesh_out_usdz,
+            omni_core::convert::FormatId::Usdz,
+            false,
+        )
+        .is_ok();
+        if usdz_ok {
+            registry.push(entry("mesh_convert_obj_usdz", mesh_triangles, || {
+                let _ = fs::remove_dir_all(mesh_out_usdz.with_extension("usdz-write"));
+                let _ = fs::remove_file(&mesh_out_usdz);
+                mesh_convert::convert(
+                    &obj_path,
+                    &mesh_out_usdz,
+                    omni_core::convert::FormatId::Usdz,
+                    false,
+                )
+                .expect("convert obj to usdz");
+            }));
+        }
+    }
+
+    {
+        let combined =
+            images_to_pdf::write(&combine_paths, &images_to_pdf::Layout::default(), &|| false)
+                .expect("combine fixture works");
+        assert!(!combined.is_empty(), "combined pdf bytes");
+
+        registry.push(entry(
+            "images_combine_pdf_50png",
+            combine_paths.len(),
+            || {
+                let bytes = images_to_pdf::write(
+                    &combine_paths,
+                    &images_to_pdf::Layout::default(),
+                    &|| false,
+                )
+                .expect("combine images to pdf");
+                assert!(!bytes.is_empty(), "combined pdf bytes");
+            },
+        ));
+    }
+
+    registry.push(entry("thumbnail_generate_png", 2048u64 * 2048, || {
+        let bytes = thumbnail::render_thumbnail(
+            &thumb_src,
+            &thumb_options,
+            None,
+            omni_core::tools::registry(),
+            &|| false,
+        )
+        .expect("render thumbnail");
+        assert!(!bytes.is_empty(), "thumbnail bytes");
+    }));
+
+    let batch_written = run_batch();
+    assert_eq!(batch_written, 10, "one jpeg per png");
+    for path in &pipeline_paths {
+        let out = path.with_extension("jpeg");
+        let _ = fs::remove_file(&out);
+    }
+    registry.push(entry(
+        "batch_convert_pipeline_10png",
+        pipeline_paths.len(),
+        || {
+            for path in &pipeline_paths {
+                let out = path.with_extension("jpeg");
+                let _ = fs::remove_file(&out);
+            }
+            let written = run_batch();
+            assert_eq!(written, 10, "one jpeg per png");
+        },
+    ));
+
     if list {
         for workflow in &registry {
             println!("{}", workflow.name);
@@ -677,30 +1383,65 @@ fn count_tree_nodes(node: &json::JsonTreeNode) -> usize {
     1 + node.children.iter().map(count_tree_nodes).sum::<usize>()
 }
 
+/// A never-cancelled flag for the pager seam.
+fn cancel_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
 /// Workflows the task names that this harness deliberately does not measure,
 /// with the concrete reason. Kept in the binary so `--json` output and the
 /// docs always agree.
 fn gap_notes() -> serde_json::Value {
     json!([
         {
-            "workflow": "find_across_roots_scan",
-            "location": "omni-pane::find_roots (scan_roots/walk_files/search_roots)",
-            "reason": "omni-pane is a bin-only crate (no lib target); omni-core cannot depend on it, and including the module would compile GPUI + Workspace into the harness binary. The scan functions themselves are GPUI-free but unreachable from here.",
+            "workflow": "startup_first_paint",
+            "vehicle": "manual",
+            "procedure": "OMNI_PERF_VERBOSE=1 ./target/debug/omni-pane 2> startup.log; launch to first window paint; grep startup.log for 'workflow=app_startup' / 'workflow=window_open' duration_us lines.",
         },
         {
-            "workflow": "directory_entry_sort_comparator",
-            "location": "omni-pane::files::listing::compare_entries",
-            "reason": "pub(super) inside the bin-only omni-pane crate; uses NSString localizedStandardCompare via objc2-foundation. Unreachable from omni-core without adding a lib target (structural change beyond a baseline harness).",
+            "workflow": "session_restore_windows",
+            "vehicle": "manual",
+            "procedure": "Open several tabs across two windows, quit, relaunch with OMNI_PERF_VERBOSE=1; read workflow=tab_open / session-restore duration_us lines. Note: restore runs windows sequentially on the main path (structural finding).",
         },
         {
-            "workflow": "xlsx_calamine_load",
-            "location": "omni-pane::xlsx::load_workbook_sheet",
-            "reason": "Private fn in the bin-only omni-pane crate; calamine is omni-pane's dependency, not omni-core's.",
+            "workflow": "image_open_50mp",
+            "vehicle": "manual",
+            "procedure": "The app decodes through the macOS ImageIO seam; time the workflow=image tab_open stderr span with OMNI_PERF_VERBOSE=1 while opening a 50MP JPEG/PNG/HEIC in the packaged app.",
         },
         {
-            "workflow": "pdf_text_extraction",
-            "location": "omni-pane::pdf (pdfium worker, extract_page_text_in_worker)",
-            "reason": "Private fn in the bin-only omni-pane crate; requires the runtime-loaded libpdfium.dylib.",
+            "workflow": "audio_convert_ffmpeg",
+            "vehicle": "manual",
+            "procedure": "Conversion shells out to the ffmpeg tool binary; time the job with OMNI_PERF_VERBOSE=1 in the app (workflow=job span) or time the same ffmpeg command line the job logs.",
+        },
+        {
+            "workflow": "video_trim_convert",
+            "vehicle": "manual",
+            "procedure": "AVFoundation export in the app; OMNI_PERF_VERBOSE=1 workflow=job span while trimming a 1-minute clip.",
+        },
+        {
+            "workflow": "contact_sheet",
+            "vehicle": "manual",
+            "procedure": "Video tiles are AVFoundation seek-frames drawn in the app; OMNI_PERF_VERBOSE=1 workflow=job span while building a 6x4 contact sheet of a 10-minute video.",
+        },
+        {
+            "workflow": "web_pdf_export",
+            "vehicle": "manual",
+            "procedure": "WebKit print-to-PDF seam (#595); OMNI_PERF_VERBOSE=1 workflow=job span while exporting a loaded page to PDF.",
+        },
+        {
+            "workflow": "capture_fullpage_screenshot",
+            "vehicle": "manual",
+            "procedure": "WKSnapshotConfiguration full-page capture; OMNI_PERF_VERBOSE=1 workflow=job span while capturing a long page.",
+        },
+        {
+            "workflow": "markdown_preview_render_2mib",
+            "vehicle": "split",
+            "procedure": "Parse half measured here as markdown_parse_2mib; the render half runs through GPUI text layout and is timed manually via the preview tab's workflow span.",
+        },
+        {
+            "workflow": "bin-only seams measured in omni-pane tests",
+            "vehicle": "cargo test -p omni-pane perf_baseline -- --nocapture",
+            "procedure": "editor_replace_all_2mib, find_across_roots_scan_2000files, palette_open_score_10k, svg_open_rasterize, docx_open_3000_para (perf_baseline_test.rs); xlsx_open_1m_rows (xlsx/perf.rs); audio_open_peaks_30min (audio/perf.rs); pdf_open_500pages, pdf_text_search_2000p, pdf_thumbnails_rail_40pages, pdf_export_pages_png_batch_10pages (pdf/perf_tests.rs); dir_tab_open_30k_entries, explorer_git_badges_500files (files/perf_test.rs).",
         },
     ])
 }

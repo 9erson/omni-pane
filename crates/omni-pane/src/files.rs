@@ -24,6 +24,8 @@ mod footer_summary_test;
 mod git_status;
 mod listing;
 mod operations;
+#[cfg(test)]
+mod perf_test;
 pub(crate) mod rename;
 #[cfg(test)]
 mod row_style_test;

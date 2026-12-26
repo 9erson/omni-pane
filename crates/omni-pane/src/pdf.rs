@@ -45,6 +45,8 @@ pub(crate) use pipeline_flatten::pipeline_flattener;
 pub(crate) fn ensure_engine_for_test() -> Result<(), String> {
     ensure_engine().map(drop)
 }
+#[cfg(test)]
+mod perf_tests;
 mod print_source;
 #[cfg(test)]
 mod repair_window_tests;

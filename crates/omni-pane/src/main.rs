@@ -48,6 +48,8 @@ mod device_dispatch_test;
 mod device_import;
 #[cfg(not(test))]
 mod device_native;
+#[cfg(test)]
+mod perf_baseline_test;
 // Test builds leave the native module, and so its frameworks, out.
 #[cfg(test)]
 use objc2_image_capture_core as _;
