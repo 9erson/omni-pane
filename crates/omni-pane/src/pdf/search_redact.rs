@@ -511,7 +511,7 @@ impl PdfView {
                 overlays,
             });
         }
-        let Some(panel) = self.search_panel.take() else {
+        let Some(mut panel) = self.search_panel.take() else {
             return;
         };
         let started = self.apply_page_op(
@@ -537,7 +537,7 @@ impl PdfView {
         queue.marks.retain(|(marks, text)| {
             !reviewed(text) || marks.iter().all(|&m| still_pending(&pending, m))
         });
-        for row in panel.rows {
+        for row in std::mem::take(&mut panel.rows) {
             let entry = (row.hit.marks, row.hit.text);
             if row.ticked {
                 if !queue.marks.contains(&entry) {

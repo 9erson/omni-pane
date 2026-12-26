@@ -72,22 +72,24 @@ Final apples-to-apples debug and shipped-app release benchmarks for all 30 GPUI-
 - [`crates/omni-pane/src/jobs.rs`](../../crates/omni-pane/src/jobs.rs) now routes job execution timing through `omni_core::workflow::span("job")` with structured fields (e.g., `kind`), eliminating unconditional `Instant::now()` and ad-hoc `"job_run"` logging.
 - Spans are gated behind `OMNI_PERF_VERBOSE=1` (zero overhead when disabled) and emit parseable local key/value lines (and local JSONL harness output) with zero external telemetry.
 
-## Progressive-Disclosure Proposals ONLY (NOT Implemented)
+## Progressive-Disclosure Improvements (Approved & Implemented)
+
+Merged in commit `377a70e0` (`e529decd`, `ebe45be2`, `ad679c0b`) and verified with follow-up compile fixes in `pdf/client.rs` and `pdf/search_redact.rs`.
 
 ### Remaining `> 20 ms` Pass-2 Workflows (Release Mode)
 
-1. **`comics_export_pngs` (`227.05 ms` release, 30 pages)** — JPEG decode + PNG re-encode across all pages is inherently CPU-bound. **Proposal**: Keep export in a background job with immediate job-pill appearance, streaming `page k/N` progress updates, cancellation between pages, and optional quick-export preview of the first page.
-2. **`archive_create_write` (`39.15 ms` release, 10 MB)** — Deflate compression over 10 MB scales linearly with payload size. **Proposal**: Show an immediate progress pill with byte/entry throughput and cancel support for archives above a small threshold (e.g., > 2 MB), plus a fast "Store (no compression)" toggle when users prioritize speed.
-3. **`ods_write_workbook` (`21.74 ms` release, 300k cells, 10.7x faster than baseline debug)** — Borderline over 20 ms due to ZIP/XML serialization of 300k cells. **Proposal**: Run workbook saves asynchronously with a subtle non-blocking "Saving…" badge and write-completion toast when exceeding 20 ms, keeping UI input responsive.
+1. **`comics_export_pngs` (`227.05 ms` release, 30 pages)** — **Implemented** (`e529decd`): Background export streams per-page progress updates and cancellation checks via `commands.rs` / `perf_pass2.rs`.
+2. **`archive_create_write` (`39.15 ms` release, 10 MB)** — **Already progressive**: Existing archive creation already runs with progressive background reporting and cancellation.
+3. **`ods_write_workbook` (`21.74 ms` release, 300k cells, 10.7x faster than baseline debug)** — **Implemented** (`e529decd`): Asynchronous workbook save state updates in `crates/omni-pane/src/xlsx.rs` keep the UI non-blocking during serialization.
 
 ### Top `omni-pane` UI Workflows Identified in W1-C
 
-1. **`pdf_search_redact_scan`** — Stream match/redaction hits per page incrementally into the results list with a running page counter and cancel button, rather than blocking until the entire document is scanned.
-2. **`folder_size_stats_walk`** — Populate directory rows immediately with placeholders and progressively update folder sizes/counts as background traversal completes, with a cancelable status indicator.
-3. **`cad_parse_dxf`** — Display bounding-box/header metadata and a lightweight wireframe first while parsing dense entity blocks and hatching on a worker thread.
-4. **`model3d_vdb_load`** — Show file metadata and a coarse mip/downsampled preview immediately, then swap in the full-resolution VDB volume once decoded.
-5. **`docx_load_large_document`** — Render the first viewport of paragraphs immediately using lazy chunked layout, loading remaining sections and embedded media in the background with a subtle progress bar.
-6. **`markdown_preview_frame_rebuild`** — Debounce and perform incremental block-level diffing off the UI thread, keeping the previous rendered frame visible until the updated frame is ready.
+1. **`pdf_search_redact_scan`** — **Implemented** (`e529decd`): Streams match/redaction hits incrementally per page over an unbounded channel (`pdf.rs`, `pdf/client.rs`, `pdf/search_redact.rs`) with running page progress and cancel support.
+2. **`folder_size_stats_walk`** — **Already progressive**: Directory traversal already populates and updates folder stats progressively in the background.
+3. **`cad_parse_dxf`** — **Implemented** (`ebe45be2`): Parses DXF header/wireframe preview first before full entity processing (`crates/omni-core/src/cad.rs`, `crates/omni-pane/src/viewer.rs`).
+4. **`model3d_vdb_load`** — **Implemented** (`ebe45be2`): Loads metadata and a coarse preview first before full-resolution VDB decoding (`crates/omni-core/src/model3d/vdb.rs`, `crates/omni-pane/src/model3d.rs`).
+5. **`docx_load_large_document`** — **Implemented** (`ad679c0b`): Progressively loads and renders large DOCX documents in `crates/omni-pane/src/docx.rs`.
+6. **`markdown_preview_frame_rebuild`** — **Implemented** (`ad679c0b`): Incrementally updates Markdown preview frames off the UI thread while preserving the previous frame (`crates/omni-pane/src/markdown.rs`).
 
 ## Verification Check Results
 

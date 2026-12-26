@@ -327,13 +327,14 @@ impl PdfDocHandle {
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> Option<futures::channel::mpsc::UnboundedReceiver<search_redact::ScanUpdate>> {
         let (reply, updates) = futures::channel::mpsc::unbounded();
-        self.send(WorkerReq::FindRedactions {
-            doc_id: self.id,
-            matcher,
-            cancel,
-            reply,
-        })
-        .then_some(updates)
+        self.worker
+            .send(WorkerReq::FindRedactions {
+                doc_id: self.id,
+                matcher,
+                cancel,
+                reply,
+            })
+            .then_some(updates)
     }
 
     pub(super) fn set_permissions(
