@@ -188,8 +188,8 @@ pub fn document(
         .sum();
     let mut body = String::with_capacity(text_bytes + cells * 12 + 256);
     for (table, widths) in tables.iter().zip(&widths) {
-        let escaped_name = (tables.len() > 1)
-            .then(|| table.name.replace('&', "&amp;").replace('<', "&lt;"));
+        let escaped_name =
+            (tables.len() > 1).then(|| table.name.replace('&', "&amp;").replace('<', "&lt;"));
         let groups = if fit {
             std::iter::once(0..widths.len()).collect()
         } else {

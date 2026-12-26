@@ -138,7 +138,8 @@ pub fn optimize_svg(source: &str, precision: Option<usize>) -> Result<String, St
     }
     let source = strip_doctype(source.trim_start_matches('\u{feff}'));
     let source = source.as_ref();
-    let doc = roxmltree::Document::parse(source).map_err(|e| format!("Unable to parse SVG: {e}"))?;
+    let doc =
+        roxmltree::Document::parse(source).map_err(|e| format!("Unable to parse SVG: {e}"))?;
     let root = doc.root_element();
     if root.tag_name().name() != "svg" {
         return Err("Not an SVG document".into());
@@ -189,15 +190,16 @@ pub fn optimize_svg(source: &str, precision: Option<usize>) -> Result<String, St
                 let drop = child.tag_name().namespace().is_some_and(is_editor)
                     || child.has_tag_name((SVG_NS, "metadata"));
                 if drop {
-                    dropped[cid] = true;
+                    for descendant in child.descendants() {
+                        dropped[descendant.id().get_usize()] = true;
+                    }
                 } else {
                     pending.push((child, keep_space));
                 }
             } else {
                 let raw = &source[child.range()];
-                let drop = child.is_comment()
-                    || child.is_pi()
-                    || (!keep_space && raw.trim().is_empty());
+                let drop =
+                    child.is_comment() || child.is_pi() || (!keep_space && raw.trim().is_empty());
                 if drop {
                     dropped[cid] = true;
                 }
@@ -304,13 +306,11 @@ pub fn optimize_svg(source: &str, precision: Option<usize>) -> Result<String, St
                     if let Some((prefix, _)) = key.split_once(':')
                         && (editor_prefixes.contains(prefix)
                             || (prefix == "xmlns"
-                                && key
-                                    .strip_prefix("xmlns:")
-                                    .is_some_and(|decl| {
-                                        editor_prefixes.contains(decl)
-                                            || (METADATA_PREFIXES.contains(&decl)
-                                                && !used.contains(decl))
-                                    })))
+                                && key.strip_prefix("xmlns:").is_some_and(|decl| {
+                                    editor_prefixes.contains(decl)
+                                        || (METADATA_PREFIXES.contains(&decl)
+                                            && !used.contains(decl))
+                                })))
                     {
                         modified = true;
                         break;
@@ -349,8 +349,13 @@ pub fn optimize_svg(source: &str, precision: Option<usize>) -> Result<String, St
                             let raw_val = &open[attr.value.clone()];
                             let val = unescape_attr(raw_val);
                             rounded_buf.clear();
-                            if round_attr_into(key, val.as_ref(), digits, &mut rounded_buf, &mut num_scratch)
-                                && rounded_buf.len() < val.len()
+                            if round_attr_into(
+                                key,
+                                val.as_ref(),
+                                digits,
+                                &mut rounded_buf,
+                                &mut num_scratch,
+                            ) && rounded_buf.len() < val.len()
                             {
                                 out.push_str(&open[attr.full.start..attr.value.start]);
                                 out.push_str(&rounded_buf);

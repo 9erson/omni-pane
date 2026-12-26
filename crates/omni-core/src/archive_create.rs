@@ -638,7 +638,11 @@ impl Sink {
     }
 }
 
-fn copy_with_buf<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u8]) -> io::Result<()> {
+fn copy_with_buf<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<()> {
     loop {
         let n = match reader.read(buf) {
             Ok(0) => return Ok(()),
@@ -665,7 +669,9 @@ fn build_zip_shard(
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let est_bytes = entries
         .iter()
-        .fold(0u64, |acc, e| acc.saturating_add(e.size).saturating_add(128))
+        .fold(0u64, |acc, e| {
+            acc.saturating_add(e.size).saturating_add(128)
+        })
         .min(64 * 1024 * 1024) as usize;
     let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::with_capacity(est_bytes)));
     let mut skipped = Vec::new();
@@ -757,7 +763,9 @@ fn write_zip_parallel(
         let shards: Vec<Result<ZipShard, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = wave
                 .chunks(chunk_size)
-                .map(|chunk| scope.spawn(move || build_zip_shard(chunk, method, level, follow_symlinks)))
+                .map(|chunk| {
+                    scope.spawn(move || build_zip_shard(chunk, method, level, follow_symlinks))
+                })
                 .collect();
             handles
                 .into_iter()
@@ -812,7 +820,10 @@ pub fn write(
     if let ArchiveFormat::Zip(method @ (ZipMethod::Deflate | ZipMethod::Zstd)) = options.format
         && options.password.is_none()
         && entries.len() >= 16
-        && entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size)) <= 128 * 1024 * 1024
+        && entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
+            <= 128 * 1024 * 1024
     {
         return write_zip_parallel(entries, options, method, staged, cancelled, progress);
     }

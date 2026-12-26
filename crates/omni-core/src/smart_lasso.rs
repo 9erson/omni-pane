@@ -148,7 +148,13 @@ struct Lattice<'a> {
 }
 
 impl<'a> Lattice<'a> {
-    fn new(image: &'a RgbaImage, roi_left: i64, roi_top: i64, roi_right: i64, roi_bottom: i64) -> Self {
+    fn new(
+        image: &'a RgbaImage,
+        roi_left: i64,
+        roi_top: i64,
+        roi_right: i64,
+        roi_bottom: i64,
+    ) -> Self {
         let roi_cols = roi_right - roi_left + 1;
         let roi_rows = roi_bottom - roi_top + 1;
         let count = (roi_cols * roi_rows) as usize;
@@ -294,10 +300,10 @@ impl<'a> Lattice<'a> {
         let roi_left = self.roi_left;
         let roi_top = self.roi_top;
 
-        let gen = scratch.begin();
+        let stamp_gen = scratch.begin();
         let from_idx = self.roi_index(from.0, from.1);
         let to_idx = self.roi_index(to.0, to.1);
-        scratch.stamp[from_idx] = gen;
+        scratch.stamp[from_idx] = stamp_gen;
         scratch.cost[from_idx] = 0;
         scratch.queue.push(Reverse((0u32, from_idx as u32)));
 
@@ -306,7 +312,7 @@ impl<'a> Lattice<'a> {
             if idx == to_idx {
                 break;
             }
-            if scratch.stamp[idx] == gen && reached > scratch.cost[idx] {
+            if scratch.stamp[idx] == stamp_gen && reached > scratch.cost[idx] {
                 continue;
             }
             let ry = idx / roi_cols;
@@ -328,20 +334,20 @@ impl<'a> Lattice<'a> {
                 let cross = ((nx - from.0) as f64 * dy - (ny - from.1) as f64 * dx).abs();
                 let penalty = (cross * inv_len_radius).min(100.0) as u32;
                 let total = reached + 20 + flatness * 4 + penalty;
-                let prev_cost = if scratch.stamp[nidx] == gen {
+                let prev_cost = if scratch.stamp[nidx] == stamp_gen {
                     scratch.cost[nidx]
                 } else {
                     u32::MAX
                 };
                 if total < prev_cost {
-                    scratch.stamp[nidx] = gen;
+                    scratch.stamp[nidx] = stamp_gen;
                     scratch.cost[nidx] = total;
                     scratch.previous[nidx] = idx_u32;
                     scratch.queue.push(Reverse((total, nidx as u32)));
                 }
             }
         }
-        if scratch.stamp[to_idx] != gen {
+        if scratch.stamp[to_idx] != stamp_gen {
             return;
         }
         let start = out.len();

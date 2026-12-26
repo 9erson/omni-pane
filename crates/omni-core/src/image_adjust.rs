@@ -336,7 +336,11 @@ fn unsharp_mask_in_place(image: &mut image::RgbaImage, amount: f32) {
     for y in 0..height {
         let next_y = (y + 1).min(height - 1);
         let next_start = next_y * row_bytes;
-        horizontal_box_sum(&raw[next_start..next_start + row_bytes], width, &mut row_next);
+        horizontal_box_sum(
+            &raw[next_start..next_start + row_bytes],
+            width,
+            &mut row_next,
+        );
 
         let cur_start = y * row_bytes;
         let out_row = &mut raw[cur_start..cur_start + row_bytes];
@@ -402,9 +406,8 @@ impl Histogram {
         self.blue[usize::from(blue)] += 1;
         // Fixed-point Rec. 709 luma (54 + 183 + 19 = 256): exact for grays and
         // matches pure red/green/blue bin rounding without per-pixel float math.
-        let lum =
-            ((54 * u32::from(red) + 183 * u32::from(green) + 19 * u32::from(blue) + 128) >> 8)
-                as usize;
+        let lum = ((54 * u32::from(red) + 183 * u32::from(green) + 19 * u32::from(blue) + 128) >> 8)
+            as usize;
         self.luminance[lum] += 1;
     }
 

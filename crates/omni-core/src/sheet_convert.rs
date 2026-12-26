@@ -69,12 +69,7 @@ pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, endin
     let extra = if quote_all { 3 } else { 1 };
     let estimated: usize = rows
         .iter()
-        .map(|row| {
-            row.iter()
-                .map(|cell| cell.len() + extra)
-                .sum::<usize>()
-                + ending.len()
-        })
+        .map(|row| row.iter().map(|cell| cell.len() + extra).sum::<usize>() + ending.len())
         .sum();
     let mut out = String::with_capacity(estimated);
     for row in rows {

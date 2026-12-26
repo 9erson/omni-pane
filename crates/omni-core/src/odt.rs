@@ -656,7 +656,11 @@ impl<'a> BodyParser<'a> {
     }
 
     /// One paragraph's runs; the list mark comes from the enclosing list.
-    fn paragraph_of(&mut self, node: &roxmltree::Node<'a, '_>, list: Option<ListMark>) -> Paragraph {
+    fn paragraph_of(
+        &mut self,
+        node: &roxmltree::Node<'a, '_>,
+        list: Option<ListMark>,
+    ) -> Paragraph {
         Paragraph {
             runs: self.inline_runs(node),
             list,

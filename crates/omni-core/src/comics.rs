@@ -456,8 +456,9 @@ pub fn export_pngs(
                     handles
                         .into_iter()
                         .map(|h| {
-                            h.join()
-                                .unwrap_or_else(|_| Err(anyhow::anyhow!("PNG export worker panicked")))
+                            h.join().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("PNG export worker panicked"))
+                            })
                         })
                         .collect()
                 });
