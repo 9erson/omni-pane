@@ -305,10 +305,11 @@ mod tests {
             selection_line_spans(&map, Selection { start: 2, end: 9 }),
             vec![(0, 2, 5), (1, 6, 9)]
         );
-        // A selection touching only the empty line yields its empty span.
+        // A selection overlapping the empty line non-degenerately yields its
+        // zero-width span alongside the surrounding lines' spans.
         assert_eq!(
-            selection_line_spans(&map, Selection { start: 12, end: 12 }),
-            Vec::new()
+            selection_line_spans(&map, Selection { start: 8, end: 13 }),
+            vec![(1, 7, 11), (2, 12, 12)]
         );
     }
 

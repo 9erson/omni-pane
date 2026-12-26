@@ -1435,21 +1435,35 @@ mod tests {
     }
 
     #[test]
-    fn every_rotation_round_trips_through_points_and_back() {
-        // The point mapping is an involution per rotation: converting a
-        // point to PDF space, normalizing back through the same mapping,
-        // returns the start. Verify the geometric anchor: the rendered
-        // page's corners map onto the unrotated page's corners.
-        for quarters in 0..4u8 {
-            for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
-                let (px, py) = note_anchor_in_points(x as f32, y as f32, LETTER, quarters)
-                    .expect("finite page box");
-                // The corner must land on one of the box's four corners.
-                let corner = [(0., 0.), (612., 0.), (0., 792.), (612., 792.)]
-                    .iter()
-                    .find(|&&(cx, cy)| (cx - px).abs() < 1e-6 && (cy - py).abs() < 1e-6);
-                assert!(corner.is_some(), "q{quarters} ({x},{y}) → ({px},{py})");
-            }
+    fn every_rotation_maps_corners_exactly() {
+        // Each rotation pins every corner's exact PDF point, so a swapped
+        // or shifted rotation mapping cannot pass.
+        let cases = [
+            // (quarters, (x, y), (px, py))
+            (0u8, (0., 0.), (0., 792.)),
+            (0, (1., 0.), (612., 792.)),
+            (0, (0., 1.), (0., 0.)),
+            (0, (1., 1.), (612., 0.)),
+            (1, (0., 0.), (0., 0.)),
+            (1, (1., 0.), (0., 792.)),
+            (1, (0., 1.), (612., 0.)),
+            (1, (1., 1.), (612., 792.)),
+            (2, (0., 0.), (612., 0.)),
+            (2, (1., 0.), (0., 0.)),
+            (2, (0., 1.), (612., 792.)),
+            (2, (1., 1.), (0., 792.)),
+            (3, (0., 0.), (612., 792.)),
+            (3, (1., 0.), (612., 0.)),
+            (3, (0., 1.), (0., 792.)),
+            (3, (1., 1.), (0., 0.)),
+        ];
+        for (quarters, (x, y), (px, py)) in cases {
+            let got = note_anchor_in_points(x as f32, y as f32, LETTER, quarters)
+                .expect("finite page box");
+            assert!(
+                (got.0 - px).abs() < 1e-6 && (got.1 - py).abs() < 1e-6,
+                "q{quarters} ({x},{y}) → {got:?}, want ({px},{py})"
+            );
         }
     }
 

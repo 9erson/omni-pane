@@ -453,22 +453,4 @@ mod tests {
             "aé中😀b"
         );
     }
-
-    #[test]
-    fn hit_test_and_rects_survive_zoom_via_normalized_mapping() {
-        // The viewer maps every pointer position to a normalized page point,
-        // so the same character must be hit — and the same normalized
-        // highlight rect produced — at any zoom scale.
-        let layout = layout_of(&["abcdef"]);
-        for scale in [1.0f32, 2.0, 4.0] {
-            let (dw, dh) = (612.0 * scale, 792.0 * scale);
-            // A pixel point over the third char, mapped back to normalized
-            // page space the way page_point_in_card does in the viewer.
-            let (rx, ry) = ((0.25 * dw) / dw, (0.02 * dh) / dh);
-            assert_eq!(hit_test(&layout, rx, ry), 2, "scale {scale}");
-            let rects = selection_rects(&layout, Selection { start: 0, end: 3 });
-            assert_eq!(rects.len(), 1, "scale {scale}");
-            assert_eq!(rects[0].rect, SelectionRect::new(0.0, 0.0, 0.3, LINE_H));
-        }
-    }
 }

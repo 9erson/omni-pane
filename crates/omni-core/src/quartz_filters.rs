@@ -389,8 +389,9 @@ mod tests {
         /// the pool keeps sole ownership and drains cleanly.
         fn manager_filter_paths() -> std::collections::BTreeSet<PathBuf> {
             let Some(cls) = objc2::runtime::AnyClass::get(c"QuartzFilterManager") else {
-                // Framework absent: parity holds vacuously on such systems.
-                return available_filters().into_iter().map(|f| f.path).collect();
+                // macOS ships QuartzFilterManager; a missing class must not
+                // turn the parity check into a self-comparison.
+                panic!("QuartzFilterManager class missing on this Mac");
             };
             objc2::rc::autoreleasepool(|_pool| {
                 // SAFETY: borrowed (+0) reads inside the pool; the manager's

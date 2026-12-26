@@ -135,14 +135,14 @@ fn openssl_agrees(bytes: &[u8]) {
     for (cms, content) in signed_parts(bytes) {
         std::fs::write(dir.path().join("sig"), cms).unwrap();
         std::fs::write(dir.path().join("data"), content).unwrap();
-        let Ok(output) = Command::new("openssl")
+        // /usr/bin/openssl ships on macOS; a missing binary is a broken
+        // host, not a legitimate skip.
+        let output = Command::new("openssl")
             .current_dir(dir.path())
             .args(["cms", "-verify", "-binary", "-inform", "DER", "-in", "sig"])
             .args(["-content", "data", "-noverify", "-out", "out"])
             .output()
-        else {
-            return;
-        };
+            .expect("/usr/bin/openssl must exist on macOS");
         assert!(
             output.status.success(),
             "{}",
@@ -353,23 +353,25 @@ fn an_openssl_made_rsa_identity_signs() {
             .output()
             .is_ok_and(|o| o.status.success())
     };
-    if !run(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-keyout",
-        "key",
-        "-out",
-        "cert",
-        "-days",
-        "3650",
-        "-subj",
-        "/CN=Rsa Tester",
-    ]) {
-        return;
-    }
+    // /usr/bin/openssl ships on macOS.
+    assert!(
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "key",
+            "-out",
+            "cert",
+            "-days",
+            "3650",
+            "-subj",
+            "/CN=Rsa Tester",
+        ]),
+        "openssl keygen must succeed on macOS"
+    );
     assert!(run(&[
         "pkcs12",
         "-export",
@@ -406,10 +408,8 @@ fn an_rsa_certificate_under_2048_bits_is_not_offered_for_signing() {
             .args(["-out", "cert", "-days", "30", "-subj", "/CN=Short Key"])
             .args(["-newkey", &format!("rsa:{bits}")])
             .output()
-            .is_ok_and(|o| o.status.success());
-        if !made {
-            return;
-        }
+            .expect("/usr/bin/openssl must exist on macOS");
+        assert!(made.status.success(), "openssl req rsa:{bits} must succeed");
         let der = std::fs::read(dir.path().join("cert")).unwrap();
         assert_eq!(key_algorithm(&der).is_ok(), usable, "{bits}");
     }

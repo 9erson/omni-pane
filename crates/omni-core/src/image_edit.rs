@@ -1999,8 +1999,8 @@ mod tests {
         let mut edits = ImageEdits::default();
         edits.apply(ImageEditOp::RemoveMarkup(3));
         assert!(
-            !edits.is_dirty() || edits.markup_items((100, 100)).is_empty(),
-            "deleting nothing changes nothing"
+            edits.markup_items((100, 100)).is_empty(),
+            "deleting nothing removes nothing"
         );
         // The pixel fold ignores an out-of-range index the same way.
         let pixels = image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]));

@@ -49,10 +49,11 @@ const TEXT: &str = "BT /F1 12 Tf 72 700 Td (It's archived) Tj ET";
 
 #[test]
 fn strips_scripts_embeds_the_font_and_passes_the_checklist() {
-    if system_font("Helvetica").is_none() {
-        eprintln!("skipped: no system Arial");
-        return;
-    }
+    // macOS ships the system Helvetica/Arial mapping; failing to find it
+    // is a broken host, not a legitimate skip.
+    let Some(_) = system_font("Helvetica") else {
+        panic!("system Helvetica (Arial) missing on this Mac");
+    };
     let input = fixture("Helvetica", TEXT);
     assert!(verify(&input).is_err());
     let (out, report) = convert(&input, &|| Ok(())).unwrap();
@@ -73,10 +74,10 @@ fn refuses_what_it_cannot_make_conform() {
         missing.unwrap_err(),
         "Cannot embed Proprietary-Sans: no matching font on this Mac"
     );
-    if system_font("Courier").is_some() {
-        let cmyk = convert(&fixture("Courier", "0 0 0 1 k 0 0 9 9 re f"), &|| Ok(()));
-        assert!(cmyk.unwrap_err().contains("CMYK"));
-    }
+    // macOS ships Courier.
+    assert!(system_font("Courier").is_some(), "system Courier missing");
+    let cmyk = convert(&fixture("Courier", "0 0 0 1 k 0 0 9 9 re f"), &|| Ok(()));
+    assert!(cmyk.unwrap_err().contains("CMYK"));
     assert!(convert(b"%PDF-1.7 /Encrypt", &|| Ok(())).is_err());
 }
 
@@ -97,10 +98,11 @@ fn colorsync_accepts_the_generated_profile() {
 
 #[test]
 fn hidden_annotations_are_removed_not_revealed() {
-    if system_font("Helvetica").is_none() {
-        eprintln!("skipped: no system Arial");
-        return;
-    }
+    // macOS ships the system Helvetica/Arial mapping; failing to find it
+    // is a broken host, not a legitimate skip.
+    let Some(_) = system_font("Helvetica") else {
+        panic!("system Helvetica (Arial) missing on this Mac");
+    };
     let mut doc = Document::load_mem(&fixture("Helvetica", TEXT)).unwrap();
     let page = *doc.get_pages().get(&1).unwrap();
     let appearance = doc.add_object(Stream::new(

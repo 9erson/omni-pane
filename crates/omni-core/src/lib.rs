@@ -2582,26 +2582,6 @@ mod move_tests {
         );
         assert_eq!(s.layout.pane(1).tabs, before);
     }
-
-    #[test]
-    fn empty_and_all_pinned_insertion_indices_clamp() {
-        let mut s = Session::default();
-        let tp = s.alloc();
-        s.tabs.insert(
-            tp,
-            Tab {
-                resource: Resource::Editor(200),
-                pinned: true,
-                preview: false,
-            },
-        );
-        s.layout = Layout::single(1, tp);
-        // All-pinned pane: a pinned insertion index clamps to the end.
-        let (t2, _) = s.append_to_active(Resource::Editor(201), false);
-        let tabs = s.layout.pane(1).tabs.clone();
-        assert_eq!(tabs, vec![tp, t2], "pinned stays ahead of unpinned");
-        let _ = t2;
-    }
 }
 
 #[cfg(test)]

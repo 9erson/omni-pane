@@ -120,6 +120,26 @@ fn copies_pages_in_order_with_their_own_images_and_retargeted_outline() {
 #[test]
 fn refuses_protected_corrupt_and_empty_selections() {
     assert_eq!(Source::load(b"nope").err().unwrap(), UNREADABLE);
+    // A Standard-security-handler trailer (hand-built, like pdf.rs's
+    // locked fixture) is refused before any page is touched.
+    let mut enc = Vec::new();
+    enc.extend_from_slice(b"%PDF-1.4\n");
+    let o1 = enc.len();
+    enc.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let o2 = enc.len();
+    enc.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    let o3 = enc.len();
+    enc.extend_from_slice(
+        b"3 0 obj\n<< /Filter /Standard /V 1 /R 2 /O <000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F> /U <000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F> /P -4 >>\nendobj\n",
+    );
+    let xref = enc.len();
+    enc.extend_from_slice(
+        format!(
+            "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(Source::load(&enc).err().unwrap(), PROTECTED);
     assert!(Assembly::default().finish().is_err());
 }
 

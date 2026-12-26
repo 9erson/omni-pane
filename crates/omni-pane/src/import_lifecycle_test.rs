@@ -215,7 +215,11 @@ fn a_copy_of_an_import_goes_where_the_panel_says(cx: &mut TestAppContext) {
             })
             .collect::<Vec<_>>()
     };
-    *hidden.borrow_mut() = siblings().first().cloned().unwrap_or_default();
+    let found = siblings()
+        .first()
+        .cloned()
+        .expect("an edited sibling was staged");
+    *hidden.borrow_mut() = found;
     cx.simulate_new_path_selection(|_| Some(destination.clone()));
     cx.run_until_parked();
 

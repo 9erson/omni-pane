@@ -520,6 +520,11 @@ mod tests {
         assert!(is_accessible_dir(&dir));
         assert!(!is_accessible_dir(&h.join("missing")));
         assert!(!is_accessible_dir(&h.join("file.txt")));
-        assert!(!is_accessible_dir(&h.join("broken-link")));
+        // A symlink pointing at a path that does not exist is inaccessible.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(h.join("nowhere"), h.join("broken-link")).unwrap();
+            assert!(!is_accessible_dir(&h.join("broken-link")));
+        }
     }
 }

@@ -139,7 +139,10 @@ mod tests {
     #[test]
     fn existing_targets_reveal() {
         let real = file("reveal.txt");
-        assert!(reveal_in_finder(&[target(real, true)]));
+        begin_reveal_capture();
+        assert!(reveal_in_finder(&[target(real.clone(), true)]));
+        // The recorded handoff names the existing target.
+        assert_eq!(take_reveal_capture(), vec![real]);
     }
 
     #[test]

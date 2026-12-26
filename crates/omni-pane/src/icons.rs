@@ -382,15 +382,19 @@ mod tests {
 
     #[test]
     fn canonicalized_home_matches_raw_home_spelling() {
-        // Simulate a differing canonical spelling via a symlinked base is
-        // environment-dependent, so assert both spellings of one path land
-        // in the same variant instead.
-        let h = home();
-        let canon = h.canonicalize().unwrap_or_else(|_| h.clone());
+        // macOS spellings of the same folder genuinely differ when the raw
+        // path is not canonical: env::temp_dir() lives under /var/…, whose
+        // canonical spelling is /private/var/…. Both spellings must land in
+        // the same ExactPath variant.
+        let raw = std::env::temp_dir().join(format!("omni-icons-canon-{}", std::process::id()));
+        std::fs::create_dir_all(&raw).unwrap();
+        let canon = raw.canonicalize().unwrap();
+        assert_ne!(raw, canon, "this environment must spell them differently");
         assert_eq!(
-            icon_key(&canon.join("Desktop"), true, "", &h),
-            icon_key(&h.join("Desktop"), true, "", &h)
+            icon_key(&raw, true, "", &home()),
+            icon_key(&canon, true, "", &home())
         );
+        let _ = std::fs::remove_dir(&raw);
     }
 
     #[test]

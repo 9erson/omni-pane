@@ -1719,7 +1719,11 @@ fn delete_selection_is_one_undoable_step(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn invert_selection_flips_transient_state_without_editing(cx: &mut TestAppContext) {
-    let h = harness(cx, "sel-invert", "a.png", folder);
+    let h = harness(cx, "sel-invert", "a.png", |dir| {
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([200, 30, 40, 255]))
+            .save(dir.join("a.png"))
+            .unwrap();
+    });
     let view = h.view(cx);
     h.run(cx, ImageViewCommand::SelectRectangle);
     h.drag(cx, (5.0, 5.0), (15.0, 15.0));
@@ -1729,10 +1733,22 @@ fn invert_selection_flips_transient_state_without_editing(cx: &mut TestAppContex
         !cx.update(|cx| view.read(cx).is_dirty()),
         "inverting is transient state, not an edit"
     );
-    // Inverted bounds are the whole image; delete now clears the outside.
+    // The inverted selection is the whole image minus the drag rect;
+    // deleting clears everything outside the original rect and keeps it.
     h.run(cx, ImageViewCommand::DeleteSelection);
-    let edits_dirty = cx.update(|cx| view.read(cx).is_dirty());
-    assert!(edits_dirty);
+    assert!(cx.update(|cx| view.read(cx).is_dirty()));
+    h.run(cx, ImageViewCommand::SaveEdits);
+    let saved = image::open(h.dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(
+        saved.get_pixel(8, 8).0,
+        [200, 30, 40, 255],
+        "the original selection area stays opaque"
+    );
+    assert_eq!(
+        saved.get_pixel(0, 0).0[3],
+        0,
+        "pixels outside the original selection are cleared"
+    );
 }
 
 #[gpui::test]

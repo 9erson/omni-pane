@@ -341,18 +341,11 @@ fn convert_sheet_hides_browser_and_video_surfaces_while_open(cx: &mut TestAppCon
         &[("pic.jpg", jpeg_bytes())],
         ToolCapabilities::default(),
     );
-    // Pure visibility predicate used by `Workspace::ensure_visible` for both
-    // native browser and AVKit video views.
-    assert!(omni_core::browser_visibility::browser_visible(
-        false, false, 0
-    ));
+    // The overlay flag drives `Workspace::ensure_visible`, which hides the
+    // native browser and AVKit video views while any sheet or popover is
+    // open; the predicate matrix itself is omni-core's test.
     h.run(cx, Command::Convert);
     assert!(h.workspace.read_with(cx, |ws, _| ws.has_overlay()));
-    assert!(!omni_core::browser_visibility::browser_visible(
-        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
-        false,
-        0
-    ));
     h.window
         .update(cx, |_, window, cx| {
             h.workspace
@@ -360,11 +353,6 @@ fn convert_sheet_hides_browser_and_video_surfaces_while_open(cx: &mut TestAppCon
         })
         .unwrap();
     assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
-    assert!(omni_core::browser_visibility::browser_visible(
-        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
-        false,
-        0
-    ));
 }
 
 #[gpui::test]

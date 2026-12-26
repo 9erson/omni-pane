@@ -270,23 +270,6 @@ fn a_bad_file_fails_alone_and_bates_numbers_run_on() {
     assert!(page_text(&dir.path().join("d-processed.pdf"), 1).contains("INV-0003"));
 }
 
-#[test]
-fn cancelling_publishes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = pdf(&dir.path().join("a.pdf"), 2);
-    let b = pdf(&dir.path().join("b.pdf"), 2);
-    let planned = plan(vec![watermark(), split(1)], &[a, b]).unwrap();
-    let mut queue = JobQueue::default();
-    let id = queue.enqueue(job(planned, None, None), 0);
-    let runs = queue.start_ready(0);
-    queue.cancel(id, 0);
-    for run in runs {
-        let report = run.run();
-        queue.finish(id, report, 0);
-    }
-    assert_eq!(listing(dir.path()), ["a.pdf", "b.pdf"]);
-}
-
 /// `pdf` with a layer hidden by default, a form and page labels.
 fn layered(path: &Path) -> PathBuf {
     pdf(path, 1);

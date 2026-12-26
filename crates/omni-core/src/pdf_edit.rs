@@ -1577,10 +1577,6 @@ mod tests {
         let mut s = session(2);
         s.apply(&PdfEditOp::InsertBlankPage { at: 1 }).unwrap();
         assert_eq!(s.page_count(), 3);
-        assert!(matches!(
-            s.pages()[1].source,
-            PdfPageSource::Blank | PdfPageSource::Original(_)
-        ));
         let blank_at = 1;
         assert!(
             matches!(s.pages()[blank_at].source, PdfPageSource::Blank),
