@@ -514,38 +514,17 @@ pub fn plan_replace_matches(
         return ReplaceDecision::Skipped(SkipReason::Stale);
     }
     let offsets = match_offsets(current_text, query);
-    match apply_replacements(current_text, &offsets, match_len, replacement) {
-        Some(text) => ReplaceDecision::Replaced {
-            count: scanned.len(),
-            text,
-        },
-        None => ReplaceDecision::Skipped(SkipReason::Stale),
-    }
+    stage(current_text, &offsets, match_len, replacement)
 }
 
-/// Decide Replace All for one file: the dirty guard wins, then the stale
-/// guard compares the scan snapshot with the file's current text, and only
-/// a still-matching clean file is staged through [`apply_replacements`].
-pub fn plan_replace(
-    scan_text: &str,
-    current_text: &str,
-    dirty: bool,
-    match_offsets: &[usize],
-    match_len: usize,
-    replacement: &str,
-) -> ReplaceDecision {
-    if dirty {
-        return ReplaceDecision::Skipped(SkipReason::Dirty);
-    }
-    if current_text != scan_text {
-        return ReplaceDecision::Skipped(SkipReason::Stale);
-    }
-    match apply_replacements(scan_text, match_offsets, match_len, replacement) {
+/// Replace at `offsets`; offsets that no longer line up with the text count
+/// as stale.
+fn stage(text: &str, offsets: &[usize], match_len: usize, replacement: &str) -> ReplaceDecision {
+    match apply_replacements(text, offsets, match_len, replacement) {
         Some(text) => ReplaceDecision::Replaced {
-            count: match_offsets.len(),
+            count: offsets.len(),
             text,
         },
-        // The offsets no longer line up with the text; treat as stale.
         None => ReplaceDecision::Skipped(SkipReason::Stale),
     }
 }
@@ -778,14 +757,7 @@ impl FindRootsPanel {
                     } else {
                         let text = workspace.editor_text(doc).unwrap_or_default();
                         let offsets = match_offsets(&text, &query);
-                        let decision = plan_replace(
-                            &text,
-                            &text,
-                            false,
-                            &offsets,
-                            query.text.len(),
-                            &replacement,
-                        );
+                        let decision = stage(&text, &offsets, query.text.len(), &replacement);
                         if let ReplaceDecision::Replaced { text, .. } = &decision {
                             workspace.rewrite_editor_buffer(doc, text.clone(), w, cx);
                         }
@@ -1461,28 +1433,6 @@ mod tests {
         let out = apply_replacements("abcd", &[0, 1], 2, "-").expect("apply");
         assert_eq!(out, "-d");
         assert_eq!(apply_replacements("aaaa", &[0, 1], 3, "-"), None);
-    }
-
-    #[test]
-    fn dirty_files_are_skipped_not_rewritten() {
-        let decision = plan_replace("same", "same", true, &[0], 4, "X");
-        assert_eq!(decision, ReplaceDecision::Skipped(SkipReason::Dirty));
-    }
-
-    #[test]
-    fn stale_and_fresh_files_are_decided_both_ways() {
-        // Text changed since the scan: stale.
-        let stale = plan_replace("scan text", "scan text!", false, &[0], 4, "X");
-        assert_eq!(stale, ReplaceDecision::Skipped(SkipReason::Stale));
-        // Text still matches the scan snapshot: staged.
-        let fresh = plan_replace("scan text", "scan text", false, &[5], 4, "X");
-        assert_eq!(
-            fresh,
-            ReplaceDecision::Replaced {
-                count: 1,
-                text: "scan X".to_string()
-            }
-        );
     }
 
     #[test]

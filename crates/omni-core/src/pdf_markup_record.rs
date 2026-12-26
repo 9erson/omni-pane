@@ -30,9 +30,7 @@ struct Record {
     quarters: u8,
     /// Page objects the markup occupies at the end of the content.
     objects: usize,
-    #[serde(default)]
     shapes: Vec<CanvasShape>,
-    #[serde(default)]
     signatures: Vec<(SignaturePlacement, SignatureContent)>,
 }
 

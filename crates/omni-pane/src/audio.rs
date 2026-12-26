@@ -2269,7 +2269,10 @@ impl AudioView {
         // re-encode in place; CopyOnly formats keep the sibling -copy export.
         let decision = self.edit_decision();
         match decision.capability {
-            EditCapability::InPlaceFfmpeg => return self.save_edits_ffmpeg(cx),
+            EditCapability::InPlaceFfmpeg => {
+                let snapshot = buf.snapshot();
+                return self.save_edits_ffmpeg(snapshot, expected, cx);
+            }
             EditCapability::CopyOnly | EditCapability::Unavailable if self.format != "WAV" => {
                 let reason = decision
                     .reason
@@ -2346,21 +2349,12 @@ impl AudioView {
     /// hook, and the flow owns the conflict guard, the unique no-clobber
     /// publish, the completion-time target re-check and the
     /// watch-stamp observation.
-    fn save_edits_ffmpeg(&mut self, cx: &mut Context<Self>) -> gpui::Task<Result<(), String>> {
-        let Some(buf) = self.edit_buffer.as_ref() else {
-            let reason = "Open the file in Edit before saving".to_owned();
-            return Task::ready(Err(reason));
-        };
-        let Some(expected) = self.edit_baseline else {
-            let reason = "File too large to verify for an in-place save".to_owned();
-            self.edit_status = Some(reason.clone());
-            cx.notify();
-            return Task::ready(Err(reason));
-        };
-        if self.shell.flow.is_saving() {
-            return Task::ready(Err("Save already in progress".into()));
-        }
-        let snapshot = buf.snapshot();
+    fn save_edits_ffmpeg(
+        &mut self,
+        snapshot: AudioBuffer,
+        expected: (crate::file_watch::Stamp, u64),
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<Result<(), String>> {
         let format = self.format.clone();
         let path = self.path.clone();
         let saved_format = format.clone();
