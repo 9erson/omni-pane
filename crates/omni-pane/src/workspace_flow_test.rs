@@ -410,3 +410,54 @@ fn replacing_keeps_a_draft_that_is_not_loaded_yet(cx: &mut TestAppContext) {
         assert!(!ws.has_live_buffer(doc));
     });
 }
+
+/// Type into `path`'s editor, discard, look at the file in a viewer, and
+/// expect Reopen Closed Tab to bring the typed text back.
+fn reopen_a_draft_beside_a_viewer(
+    cx: &mut TestAppContext,
+    name: &str,
+    contents: &str,
+    viewer: omni_core::ViewerKind,
+) {
+    let h = harness(cx);
+    let path = h.file(name, contents);
+    h.update(cx, |ws, w, cx| {
+        let doc = ws.state.create_document(path.clone());
+        ws.add(omni_core::Resource::Editor(doc), false, w, cx);
+    });
+    h.update(cx, |ws, w, cx| {
+        let input = ws.views[&ws.state.current()].as_editor().unwrap().clone();
+        input.update(cx, |input, cx| input.insert("draft", w, cx));
+    });
+    assert!(h.editor(cx).0.contains("draft"));
+    h.run(cx, Command::Close);
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+
+    let resource = omni_core::Resource::Media {
+        path: path.clone(),
+        state: omni_core::MediaState::for_kind(viewer),
+    };
+    h.update(cx, |ws, w, cx| ws.add(resource, false, w, cx));
+    let shown = h.workspace.read_with(cx, |ws, _| ws.state.current());
+    h.run(cx, Command::ReopenClosedTab);
+    assert!(h.editor(cx).0.contains("draft"));
+    h.workspace.read_with(cx, |ws, cx| {
+        assert_ne!(ws.state.current(), shown);
+        assert!(ws.state.tab(shown).is_some(), "the viewer stays open");
+        assert!(ws.dirty(ws.state.current(), cx));
+    });
+}
+
+#[gpui::test]
+fn a_discarded_score_draft_reopens_beside_its_viewer(cx: &mut TestAppContext) {
+    let score = "<?xml version=\"1.0\"?>\n<score-partwise version=\"4.0\"><part-list>\
+        <score-part id=\"P1\"><part-name>A</part-name></score-part></part-list>\
+        <part id=\"P1\"><measure number=\"1\"/></part></score-partwise>\n";
+    reopen_a_draft_beside_a_viewer(cx, "hymn.musicxml", score, omni_core::ViewerKind::Score);
+}
+
+#[gpui::test]
+fn a_discarded_text_draft_reopens_beside_its_viewer(cx: &mut TestAppContext) {
+    reopen_a_draft_beside_a_viewer(cx, "table.csv", "a,b\n1,2\n", omni_core::ViewerKind::Sheet);
+}

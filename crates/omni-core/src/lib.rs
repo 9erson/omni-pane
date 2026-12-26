@@ -1068,6 +1068,21 @@ impl Session {
             .or_else(|| self.tabs.keys().copied().find(shows))
     }
 
+    /// The tab editing the file at `path` as text, if any. A viewer of the
+    /// same file does not count: it cannot hold a draft.
+    pub fn editor_for_path(&self, path: &Path) -> Option<Id> {
+        let edits = |id: &Id| match self.tabs.get(id).map(|tab| &tab.resource) {
+            Some(Resource::Editor(doc)) => {
+                self.docs.get(doc).and_then(|doc| doc.path.as_deref()) == Some(path)
+            }
+            _ => false,
+        };
+        let current = self.layout.pane(self.active).active;
+        Some(current)
+            .filter(edits)
+            .or_else(|| self.tabs.keys().copied().find(edits))
+    }
+
     /// Give a document no tab shows a permanent tab at the end of the active
     /// pane, leaving the active tab as it is.
     pub fn show_document(&mut self, doc: Id) {
@@ -2523,6 +2538,7 @@ mod open_flow_tests {
         assert_ne!(first, second);
         assert_eq!(s.current(), second);
         assert_eq!(s.tab_for_path(Path::new("/tmp/a.png")), Some(second));
+        assert_eq!(s.editor_for_path(Path::new("/tmp/a.png")), None);
         let (big, _) = s.append_to_active(Resource::File("/tmp/big.log".into()), false);
         assert_eq!(s.tab_for_path(Path::new("/tmp/big.log")), Some(big));
         let json = Resource::Media {

@@ -1656,11 +1656,15 @@ impl Workspace {
         // identifies an already-open bundle tab.
         let bundle_pdf = omni_core::bundles::resolve_lpdf_bundle(&path);
         // Already open: activate instead of duplicating; a non-preview open
-        // clears the existing tab's preview flag (model work).
-        if let Some(id) = self
-            .state
-            .tab_for_path(bundle_pdf.as_deref().unwrap_or(&path))
-        {
+        // clears the existing tab's preview flag (model work). A draft needs
+        // an editor, so a viewer of the same file is no place for it.
+        let open = match &recovery {
+            Some(_) => self.state.editor_for_path(&path),
+            None => self
+                .state
+                .tab_for_path(bundle_pdf.as_deref().unwrap_or(&path)),
+        };
+        if let Some(id) = open {
             if !preview {
                 self.state.clear_preview(id);
             }
@@ -2852,7 +2856,12 @@ impl Workspace {
                     // no record, assume the file moved.
                     let baseline = entry.baseline;
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                    if self.state.tab_for_path(&canonical).is_some() {
+                    // A viewer of the file has no draft of its own to lose.
+                    let open = match draft {
+                        Some(_) => self.state.editor_for_path(&canonical),
+                        None => self.state.tab_for_path(&canonical),
+                    };
+                    if let Some(open) = open {
                         if draft.is_some() {
                             self.state.push_closed(omni_core::ClosedTab {
                                 descriptor: ClosedTabDescriptor::File(path.clone()),
@@ -2861,7 +2870,14 @@ impl Workspace {
                             });
                             self.report_toast("Already open — draft kept in Reopen Closed Tab", cx);
                         }
-                        self.open_path(path, false, w, cx);
+                        self.state.clear_preview(open);
+                        self.activate_with_policies(
+                            open,
+                            OpenFocusPolicy::Interactive,
+                            OpenRevealPolicy::Reveal,
+                            w,
+                            cx,
+                        );
                         return;
                     }
                     match classify_reopen_read(&path) {
