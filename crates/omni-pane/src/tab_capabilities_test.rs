@@ -5,11 +5,13 @@
 //! The browser kind is absent: its view hosts a native WebView that the test
 //! window cannot provide.
 
-use gpui::{AppContext, Context, Entity, TestAppContext, Window};
-use gpui_component::{Root, input::EditorState};
-use omni_core::{MediaState, Store, ViewerKind};
+use gpui::{AppContext, Context, TestAppContext, Window};
+use gpui_component::input::EditorState;
+use omni_core::{MediaState, ViewerKind};
 use std::path::{Path, PathBuf};
 
+use crate::Workspace;
+use crate::accessibility_tree::open_workspace;
 use crate::commands::Command;
 use crate::tab_capabilities::ZoomGesture;
 use crate::tab_view::{ErrorTab, TabView};
@@ -18,28 +20,6 @@ use crate::viewer_commands::{
     AudioCommand, DocCommand, ImageViewCommand, PdfCommand, ScoreCommand, SheetCommand,
     ViewerCommand,
 };
-use crate::{Database, Preferences, Workspace};
-
-fn workspace_window(
-    cx: &mut TestAppContext,
-    paths: Vec<PathBuf>,
-) -> (gpui::WindowHandle<Root>, Entity<Workspace>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        crate::commands::install(cx);
-    });
-    let mut workspace = None;
-    let window = cx.add_window(|window, cx| {
-        let entity =
-            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), paths, window, cx));
-        workspace = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    cx.run_until_parked();
-    (window, workspace.expect("workspace captured"))
-}
 
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("omni-capabilities-{tag}-{}", std::process::id()));
@@ -130,7 +110,7 @@ fn kinds_where(
 #[gpui::test]
 fn every_kind_answers_the_capability_queries(cx: &mut TestAppContext) {
     let dir = scratch_dir("kinds");
-    let (window, workspace) = workspace_window(cx, vec![]);
+    let (window, workspace) = open_workspace(vec![], cx);
     window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |_, cx| {
@@ -168,7 +148,7 @@ async fn edit_reaches_the_guards(
     edit: ViewerCommand,
 ) {
     let before = std::fs::read(&path).unwrap();
-    let (window, workspace) = workspace_window(cx, vec![path.clone()]);
+    let (window, workspace) = open_workspace(vec![path.clone()], cx);
     let tab = cx.update(|cx| workspace.read(cx).state.current());
     for &command in setup.iter().chain([&edit]) {
         assert!(
@@ -244,7 +224,7 @@ async fn audio_edits_reach_the_close_and_replacement_guards(cx: &mut TestAppCont
 #[gpui::test]
 fn a_running_command_makes_the_terminal_tab_busy(cx: &mut TestAppContext) {
     let dir = scratch_dir("busy");
-    let (window, workspace) = workspace_window(cx, vec![]);
+    let (window, workspace) = open_workspace(vec![], cx);
     let view = window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |_, cx| {
@@ -269,7 +249,7 @@ fn playback_makes_the_audio_tab_playing_but_not_busy(cx: &mut TestAppContext) {
     let path = dir.join("tone.wav");
     // 60 s, so real-time playback cannot run out mid-test.
     write_tone(&path, 8000 * 60);
-    let (window, workspace) = workspace_window(cx, vec![path]);
+    let (window, workspace) = open_workspace(vec![path], cx);
     let tab = cx.update(|cx| workspace.read(cx).state.current());
     for playing in [true, false] {
         window
@@ -295,7 +275,7 @@ fn playback_makes_the_audio_tab_playing_but_not_busy(cx: &mut TestAppContext) {
 #[gpui::test]
 fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppContext) {
     let dir = scratch_dir("describe");
-    let (window, workspace) = workspace_window(cx, vec![]);
+    let (window, workspace) = open_workspace(vec![], cx);
     let views = window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |_, cx| every_kind(&dir, w, cx))
@@ -347,7 +327,7 @@ fn every_kind_describes_itself_in_the_footer_and_inspector(cx: &mut TestAppConte
 #[gpui::test]
 fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
     let dir = scratch_dir("gestures");
-    let (window, workspace) = workspace_window(cx, vec![]);
+    let (window, workspace) = open_workspace(vec![], cx);
     let views = window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |_, cx| every_kind(&dir, w, cx))
@@ -393,7 +373,7 @@ fn gestures_map_to_the_owning_viewers_zoom_verbs(cx: &mut TestAppContext) {
 fn registry_applicability_agrees_with_the_live_view(cx: &mut TestAppContext) {
     use crate::command_registry::{PALETTE_COMMANDS, command_applies};
     let dir = scratch_dir("applies");
-    let (window, workspace) = workspace_window(cx, vec![]);
+    let (window, workspace) = open_workspace(vec![], cx);
     window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |_, cx| {
@@ -444,7 +424,7 @@ fn model3d_viewer_shares_metadata_with_footer_and_inspector(cx: &mut TestAppCont
     let dir = scratch_dir("model3d");
     let path = dir.join("triangle.obj");
     std::fs::write(&path, "v 0 0 0\nv 3 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
-    let (window, workspace) = workspace_window(cx, vec![path.clone()]);
+    let (window, workspace) = open_workspace(vec![path.clone()], cx);
     window
         .update(cx, |_, w, cx| {
             workspace.update(cx, |workspace, cx| {

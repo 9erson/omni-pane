@@ -2,81 +2,9 @@
 //! Seam: the real `Workspace` window and dispatched keystrokes, so the
 //! registry bindings and the go-to field's key context are exercised.
 
-use gpui::{AppContext, Entity, TestAppContext};
-use omni_core::Store;
-use std::path::PathBuf;
+use gpui::TestAppContext;
 
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
-type RootHandle = gpui::WindowHandle<gpui_component::Root>;
-
-fn workspace_window(
-    cx: &mut TestAppContext,
-    tag: &'static str,
-    contents: &[u8],
-) -> (RootHandle, PathBuf, Entity<Workspace>) {
-    let dir = std::env::temp_dir().join(format!(
-        "omni-sheet-go-to-{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(tag);
-    std::fs::write(&path, contents).unwrap();
-    let path = path.canonicalize().unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| {
-            Workspace::new(
-                1,
-                omni_core::Session::default(),
-                vec![path.clone()],
-                window,
-                cx,
-            )
-        });
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        gpui_component::Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
-    (window, path, workspace)
-}
-
-fn sheet_view(
-    cx: &TestAppContext,
-    workspace: &Entity<Workspace>,
-) -> Entity<crate::xlsx::SheetView> {
-    let id = cx.update(|cx| workspace.read(cx).state.current());
-    cx.update(|cx| {
-        workspace.read(cx).views[&id]
-            .as_sheet()
-            .expect("sheet view")
-            .clone()
-    })
-}
-
-fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    crate::untyped(window)
-        .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
-        })
-        .unwrap();
-    cx.run_until_parked();
-}
+use crate::sheet_test_support::{sheet_view, type_key, workspace_window};
 
 #[gpui::test]
 fn go_to_from_the_palette_keeps_the_field_focused(cx: &mut TestAppContext) {

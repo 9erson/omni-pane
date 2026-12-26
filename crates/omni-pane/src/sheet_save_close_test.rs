@@ -7,139 +7,15 @@
 //! retention, and watcher-decline draft retention, plus the refusal
 //! message parity between the palette and the context menu.
 
-use gpui::{AppContext, Entity, TestAppContext};
-use omni_core::Store;
-use std::path::PathBuf;
+use gpui::{Entity, TestAppContext};
 use std::time::Duration;
 
+use crate::Workspace;
 use crate::commands::Command;
+use crate::sheet_test_support::{
+    RootHandle, focus_and_select, run, sheet_command, sheet_view, type_key, workspace_window,
+};
 use crate::viewer_commands::{SheetCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
-type RootHandle = gpui::WindowHandle<gpui_component::Root>;
-
-fn workspace_window(
-    cx: &mut TestAppContext,
-    tag: &'static str,
-    contents: &[u8],
-) -> (RootHandle, PathBuf, Entity<Workspace>) {
-    let dir = std::env::temp_dir().join(format!(
-        "omni-sheet-save-close-{}-{}-{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(tag);
-    std::fs::write(&path, contents).unwrap();
-    let path = path.canonicalize().unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| {
-            Workspace::new(
-                1,
-                omni_core::Session::default(),
-                vec![path.clone()],
-                window,
-                cx,
-            )
-        });
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        gpui_component::Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
-    (window, path, workspace)
-}
-
-fn run(
-    cx: &mut TestAppContext,
-    window: &RootHandle,
-    workspace: &Entity<Workspace>,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| workspace.run(command, window, cx));
-        })
-        .unwrap();
-    cx.run_until_parked();
-}
-
-fn sheet_command(
-    cx: &mut TestAppContext,
-    window: &RootHandle,
-    workspace: &Entity<Workspace>,
-    cmd: SheetCommand,
-) {
-    run(
-        cx,
-        window,
-        workspace,
-        Command::Viewer(ViewerCommand::Sheet(cmd)),
-    );
-}
-
-/// Focus the sheet surface and put the selection head on `(row, col)` the
-/// way the arrow keys would.
-fn focus_and_select(
-    cx: &mut TestAppContext,
-    window: &RootHandle,
-    workspace: &Entity<Workspace>,
-    row: usize,
-    col: usize,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |ws, cx| {
-                let id = ws.state.current();
-                let sheet = ws.views[&id].as_sheet().expect("sheet view").clone();
-                let focus = sheet.read(cx).grid_focus_for_test();
-                window.focus(&focus, cx);
-            });
-        })
-        .unwrap();
-    for _ in 0..row {
-        sheet_command(cx, window, workspace, SheetCommand::MoveSelection(1, 0));
-    }
-    for _ in 0..col {
-        sheet_command(cx, window, workspace, SheetCommand::MoveSelection(0, 1));
-    }
-}
-
-fn sheet_view(
-    cx: &TestAppContext,
-    workspace: &Entity<Workspace>,
-) -> Entity<crate::xlsx::SheetView> {
-    let id = cx.update(|cx| workspace.read(cx).state.current());
-    cx.update(|cx| {
-        workspace.read(cx).views[&id]
-            .as_sheet()
-            .expect("sheet view")
-            .clone()
-    })
-}
-
-fn type_key(cx: &mut TestAppContext, window: &RootHandle, key: &str) {
-    crate::untyped(window)
-        .update(cx, |_, window, cx| {
-            window.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
-        })
-        .unwrap();
-    cx.run_until_parked();
-}
 
 /// Dispatch a keystroke without draining the executor: the only way a
 /// keystroke can deterministically land *while* a save is in flight (the
