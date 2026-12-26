@@ -306,8 +306,19 @@ fn strip(doc: &mut Document, report: &mut Report) -> Result<(), String> {
 }
 
 /// A PDF text string as Unicode.
-fn text_of(object: &Object) -> Option<String> {
-    let text = decode_text_string(object).ok()?;
+pub(crate) fn text_of(object: &Object) -> Option<String> {
+    // A string cut mid-character keeps what reads, instead of vanishing.
+    let text = decode_text_string(object).ok().or_else(|| {
+        let utf16 = object.as_str().ok()?.strip_prefix(b"\xfe\xff")?;
+        let units = utf16
+            .chunks_exact(2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]));
+        Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or('\u{fffd}'))
+                .collect(),
+        )
+    })?;
     Some(text.trim_end_matches('\0').to_owned())
 }
 

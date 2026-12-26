@@ -135,3 +135,12 @@ fn hidden_annotations_are_removed_not_revealed() {
     let kept = out.get_dictionary(page).unwrap().get(b"Annots").unwrap();
     assert_eq!(kept.as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn a_title_cut_mid_character_keeps_what_reads() {
+    let title = lopdf::Object::String(
+        vec![0xfe, 0xff, 0, b'A', 0xd8, 0x3d],
+        lopdf::StringFormat::Literal,
+    );
+    assert_eq!(super::text_of(&title).as_deref(), Some("A\u{fffd}"));
+}
