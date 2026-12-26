@@ -4995,14 +4995,12 @@ impl SheetView {
             .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn show_tools_for_test(&mut self, cx: &mut Context<Self>) {
         self.panel = Panel::Tools;
         cx.notify();
     }
 
     /// Add a predicate exactly as the Tools panel's Add button does (#526).
-    #[cfg(test)]
     pub(crate) fn add_filter_for_test(
         &mut self,
         col: usize,

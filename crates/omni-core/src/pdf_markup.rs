@@ -260,12 +260,10 @@ pub fn markup_quads_in_points(
     if rects.is_empty() {
         return None;
     }
-    let first = markup_bounds_in_points(rects[0], visible, quarters)?;
-    let mut out = vec![first];
-    for rect in &rects[1..] {
-        out.push(markup_bounds_in_points(*rect, visible, quarters)?);
-    }
-    Some(out)
+    rects
+        .iter()
+        .map(|rect| markup_bounds_in_points(*rect, visible, quarters))
+        .collect()
 }
 
 /// Convert a sticky-note anchor point the same way, as `(x, y)` PDF points.
@@ -1173,9 +1171,8 @@ pub fn smart_shape(ink: &CanvasShape, aspect: f64) -> CanvasShape {
             ink.clone()
         };
     }
-    let corners = simplify(&scaled, size * 0.08);
     // The closing point repeats the first.
-    let mut corners: Vec<(f64, f64)> = corners;
+    let mut corners = simplify(&scaled, size * 0.08);
     if corners.len() > 1 {
         let (a, b) = (corners[0], corners[corners.len() - 1]);
         if (a.0 - b.0).hypot(a.1 - b.1) <= size * 0.2 {

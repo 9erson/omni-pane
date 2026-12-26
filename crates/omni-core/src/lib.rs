@@ -930,10 +930,7 @@ impl Session {
 
     /// Consume the most recently closed tab (the reopen path).
     pub fn pop_closed(&mut self) -> Option<ClosedTab> {
-        self.closed.first().cloned().map(|entry| {
-            self.closed.remove(0);
-            entry
-        })
+        (!self.closed.is_empty()).then(|| self.closed.remove(0))
     }
 
     /// Append a tab to the active pane with preview semantics: an incoming

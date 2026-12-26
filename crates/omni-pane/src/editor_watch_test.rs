@@ -79,10 +79,10 @@ fn buffer_text(workspace: &Entity<Workspace>, doc: Id, cx: &mut TestAppContext) 
     cx.update(|cx| workspace.read(cx).buffers.text(doc).map(str::to_owned))
 }
 
-/// Let the roughly-one-second poll loop run up to `max_ticks` wall-clock
-/// ticks, draining all spawned completions after each, until the document's
-/// buffer text equals `expected`. Timers are real (`gpui::Timer` is smol's),
-/// so this costs about a second per tick.
+/// Let the roughly-one-second poll loop run up to `max_ticks` ticks,
+/// draining all spawned completions after each, until the document's
+/// buffer text equals `expected`. The watcher's timer is a background
+/// executor timer, so `advance_clock` drives it with no real waiting.
 fn wait_for_text(
     cx: &mut TestAppContext,
     workspace: &Entity<Workspace>,
@@ -91,7 +91,6 @@ fn wait_for_text(
     max_ticks: usize,
 ) -> bool {
     for _ in 0..max_ticks {
-        std::thread::sleep(Duration::from_millis(1100));
         cx.executor().advance_clock(Duration::from_millis(1100));
         cx.run_until_parked();
         if buffer_text(workspace, doc, cx).as_deref() == Some(expected) {

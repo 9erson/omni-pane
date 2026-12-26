@@ -732,9 +732,8 @@ fn svg_exports_use_the_unsaved_split_draft(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn image_tabs_watermark_a_new_copy_from_the_sheet(cx: &mut TestAppContext) {
-    let logo = tempfile::tempdir().unwrap();
-    let logo = logo.path().join("logo.png");
-    std::fs::create_dir_all(logo.parent().unwrap()).unwrap();
+    let logo_dir = tempfile::tempdir().unwrap();
+    let logo = logo_dir.path().join("logo.png");
     image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
         .save(&logo)
         .unwrap();

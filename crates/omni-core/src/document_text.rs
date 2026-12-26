@@ -490,11 +490,25 @@ fn for_each_touched_block(
     mut visit: impl FnMut(&mut Block),
 ) {
     let spans = entry_spans(doc);
+    for index in touched_block_indices(&doc.blocks, &spans, range) {
+        visit(&mut doc.blocks[index]);
+    }
+}
+
+/// The indexes of the blocks a byte range touches, shared by the mutable
+/// walk above and the immutable one below, so read-only probes
+/// (`heading_at`, `list_at`, `first_touched`) never clone the document.
+fn touched_block_indices(
+    blocks: &[Block],
+    spans: &[(usize, usize)],
+    range: std::ops::Range<usize>,
+) -> Vec<usize> {
     let total = spans.last().map_or(0, |(_, end)| *end);
     let start = range.start.min(total);
     let end = range.end.min(total).max(start);
     let mut span_index = 0usize;
-    for block in &mut doc.blocks {
+    let mut touched = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
         if block.runs().is_none() {
             span_index += block.entry_count();
             continue;
@@ -503,15 +517,16 @@ fn for_each_touched_block(
             break;
         };
         span_index += 1;
-        let touched = if start == end {
+        let hit = if start == end {
             start >= entry_start && start <= entry_end
         } else {
             start < entry_end && end > entry_start
         };
-        if touched {
-            visit(block);
+        if hit {
+            touched.push(index);
         }
     }
+    touched
 }
 
 /// Sets the heading level of every paragraph touched by the byte range,
@@ -568,9 +583,9 @@ pub fn set_list(doc: &mut Document, range: std::ops::Range<usize>, kind: Option<
 /// First paragraph-like block a range touches.
 fn first_touched(doc: &Document, range: std::ops::Range<usize>) -> Option<Block> {
     let mut first = None;
-    for_each_touched_block(&mut doc.clone(), range, |block| {
-        first.get_or_insert_with(|| block.clone());
-    });
+    for index in touched_block_indices(&doc.blocks, &entry_spans(doc), range) {
+        first.get_or_insert_with(|| doc.blocks[index].clone());
+    }
     first
 }
 
@@ -615,12 +630,12 @@ pub fn toggle_list(doc: &mut Document, range: std::ops::Range<usize>) -> Option<
 /// explicit heading controls report the state they landed on through this.
 pub fn heading_at(doc: &Document, offset: usize) -> Option<Option<u8>> {
     let mut found = None;
-    for_each_touched_block(&mut doc.clone(), offset..offset, |block| {
-        found.get_or_insert_with(|| match block {
+    for index in touched_block_indices(&doc.blocks, &entry_spans(doc), offset..offset) {
+        found.get_or_insert_with(|| match &doc.blocks[index] {
             Block::Heading { level, .. } => Some(*level),
             _ => None,
         });
-    });
+    }
     found
 }
 
@@ -628,12 +643,12 @@ pub fn heading_at(doc: &Document, offset: usize) -> Option<Option<u8>> {
 /// in a list), or `None` when the offset is inside a table or a heading.
 pub fn list_at(doc: &Document, offset: usize) -> Option<Option<ListKind>> {
     let mut found = None;
-    for_each_touched_block(&mut doc.clone(), offset..offset, |block| {
-        found.get_or_insert_with(|| match block {
+    for index in touched_block_indices(&doc.blocks, &entry_spans(doc), offset..offset) {
+        found.get_or_insert_with(|| match &doc.blocks[index] {
             Block::Paragraph(paragraph) => paragraph.list.map(|mark| mark.kind),
             _ => None,
         });
-    });
+    }
     found
 }
 

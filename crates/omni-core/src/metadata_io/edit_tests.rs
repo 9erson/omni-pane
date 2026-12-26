@@ -504,12 +504,8 @@ mod imageio {
                         "{extension}"
                     );
                     assert_eq!(
-                        read(&out).get(&EditField::Copyright),
-                        patch.fields.get(&EditField::Copyright).map(|_| {
-                            static NEW: std::sync::LazyLock<String> =
-                                std::sync::LazyLock::new(|| "(c) New".into());
-                            &*NEW
-                        }),
+                        read(&out).get(&EditField::Copyright).map(String::as_str),
+                        patch.fields.get(&EditField::Copyright).map(|_| "(c) New"),
                         "{extension}"
                     );
                 }

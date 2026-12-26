@@ -108,19 +108,18 @@ fn image(doc: &mut MetadataDocument, path: &Path) -> Result<(), String> {
         doc.fact("width", width);
         doc.fact("height", height);
     }
-    let mut rows = Vec::new();
+    // The first row after a header belongs to that header's group; rows
+    // before any header land in the group opened by the previous line
+    // (the reader's index is one past the header it followed).
+    let mut last_group: Option<usize> = None;
     for (name, value) in crate::metadata_groups::group_rows(&bytes) {
         if value.is_empty() {
             doc.groups.push(super::Group {
                 name,
                 entries: Vec::new(),
             });
-        } else {
-            rows.push((doc.groups.len(), name, value));
-        }
-    }
-    for (group, name, value) in rows {
-        if let Some(group) = group.checked_sub(1).and_then(|i| doc.groups.get_mut(i)) {
+            last_group = Some(doc.groups.len() - 1);
+        } else if let Some(group) = last_group.and_then(|i| doc.groups.get_mut(i)) {
             group.entries.push(super::Entry { name, value });
         }
     }

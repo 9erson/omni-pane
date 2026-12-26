@@ -1498,794 +1498,797 @@ fn pdf_compress_route() -> ConversionRoute {
     }
 }
 
-pub(super) fn all_routes() -> Vec<ConversionRoute> {
-    let mut routes = Vec::new();
-    cad_routes(&mut routes);
-    font_routes(&mut routes);
-    slide_routes(&mut routes);
-    routes.push(pdf_compress_route());
+pub(super) fn all_routes() -> &'static [ConversionRoute] {
+    static ROUTES: std::sync::LazyLock<Vec<ConversionRoute>> = std::sync::LazyLock::new(|| {
+        let mut routes = Vec::new();
+        cad_routes(&mut routes);
+        font_routes(&mut routes);
+        slide_routes(&mut routes);
+        routes.push(pdf_compress_route());
 
-    // --- Image: Tier 1 Built-in Rust (Convert) ---
-    for target in [
-        FormatId::Png,
-        FormatId::Jpeg,
-        FormatId::WebP,
-        FormatId::Bmp,
-        FormatId::Tiff,
-    ] {
-        let id = match target {
-            FormatId::Png => "image.builtin.png",
-            FormatId::Jpeg => "image.builtin.jpeg",
-            FormatId::WebP => "image.builtin.webp",
-            FormatId::Bmp => "image.builtin.bmp",
-            FormatId::Tiff => "image.builtin.tiff",
-            _ => unreachable!(),
-        };
-        routes.push(ConversionRoute {
-            id,
-            sources: RASTER_BUILTIN_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::BuiltIn,
-            required_encoders: &[],
-            schema: image_convert_schema(target, 85),
-            summary: match target {
-                FormatId::WebP => "Lossless or lossy WebP via built-in encoder",
-                FormatId::Jpeg => "JPEG via built-in encoder",
-                FormatId::Png => "Lossless PNG via built-in encoder",
-                FormatId::Bmp => "Uncompressed BMP via built-in encoder",
-                FormatId::Tiff => "TIFF via built-in encoder",
-                _ => "",
-            },
-            provider: RouteProvider::Image { target },
-        });
-    }
+        // --- Image: Tier 1 Built-in Rust (Convert) ---
+        for target in [
+            FormatId::Png,
+            FormatId::Jpeg,
+            FormatId::WebP,
+            FormatId::Bmp,
+            FormatId::Tiff,
+        ] {
+            let id = match target {
+                FormatId::Png => "image.builtin.png",
+                FormatId::Jpeg => "image.builtin.jpeg",
+                FormatId::WebP => "image.builtin.webp",
+                FormatId::Bmp => "image.builtin.bmp",
+                FormatId::Tiff => "image.builtin.tiff",
+                _ => unreachable!(),
+            };
+            routes.push(ConversionRoute {
+                id,
+                sources: RASTER_BUILTIN_SOURCES,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::BuiltIn,
+                required_encoders: &[],
+                schema: image_convert_schema(target, 85),
+                summary: match target {
+                    FormatId::WebP => "Lossless or lossy WebP via built-in encoder",
+                    FormatId::Jpeg => "JPEG via built-in encoder",
+                    FormatId::Png => "Lossless PNG via built-in encoder",
+                    FormatId::Bmp => "Uncompressed BMP via built-in encoder",
+                    FormatId::Tiff => "TIFF via built-in encoder",
+                    _ => "",
+                },
+                provider: RouteProvider::Image { target },
+            });
+        }
 
-    // --- Image: Tier 2 Native macOS decode (HEIC/HEIF/AVIF -> raster) ---
-    for target in [
-        FormatId::Png,
-        FormatId::Jpeg,
-        FormatId::WebP,
-        FormatId::Bmp,
-        FormatId::Tiff,
-    ] {
-        let id = match target {
-            FormatId::Png => "image.macos.png",
-            FormatId::Jpeg => "image.macos.jpeg",
-            FormatId::WebP => "image.macos.webp",
-            FormatId::Bmp => "image.macos.bmp",
-            FormatId::Tiff => "image.macos.tiff",
-            _ => unreachable!(),
-        };
-        routes.push(ConversionRoute {
-            id,
-            sources: RASTER_NATIVE_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::NativeMacOS,
-            required_encoders: &[],
-            schema: image_convert_schema(target, 85),
-            summary: "Decode via macOS ImageIO and re-encode locally",
-            provider: RouteProvider::Image { target },
-        });
-    }
+        // --- Image: Tier 2 Native macOS decode (HEIC/HEIF/AVIF -> raster) ---
+        for target in [
+            FormatId::Png,
+            FormatId::Jpeg,
+            FormatId::WebP,
+            FormatId::Bmp,
+            FormatId::Tiff,
+        ] {
+            let id = match target {
+                FormatId::Png => "image.macos.png",
+                FormatId::Jpeg => "image.macos.jpeg",
+                FormatId::WebP => "image.macos.webp",
+                FormatId::Bmp => "image.macos.bmp",
+                FormatId::Tiff => "image.macos.tiff",
+                _ => unreachable!(),
+            };
+            routes.push(ConversionRoute {
+                id,
+                sources: RASTER_NATIVE_SOURCES,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::NativeMacOS,
+                required_encoders: &[],
+                schema: image_convert_schema(target, 85),
+                summary: "Decode via macOS ImageIO and re-encode locally",
+                provider: RouteProvider::Image { target },
+            });
+        }
 
-    // --- Image: Tier 2 macOS ImageIO encoders (#628) ---
-    for (id, sources, target, summary) in [
-        (
-            "image.imageio.heic",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Heic,
-            "HEIC via macOS ImageIO",
-        ),
-        (
-            "image.imageio.avif",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Avif,
-            "AVIF via macOS ImageIO",
-        ),
-        (
-            "image.imageio.jp2",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Jpeg2000,
-            "JPEG 2000 via macOS ImageIO",
-        ),
-        (
-            "image.imageio.gif",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Gif,
-            "GIF via macOS ImageIO",
-        ),
-        (
-            "image.macos.heic",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Heic,
-            "HEIC via macOS ImageIO",
-        ),
-        (
-            "image.macos.avif",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Avif,
-            "AVIF via macOS ImageIO",
-        ),
-        (
-            "image.macos.jp2",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Jpeg2000,
-            "JPEG 2000 via macOS ImageIO",
-        ),
-        (
-            "image.macos.gif",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Gif,
-            "GIF via macOS ImageIO",
-        ),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::NativeMacOS,
-            required_encoders: &[],
-            schema: image_convert_schema(target, 85),
-            summary,
-            provider: RouteProvider::Image { target },
-        });
-    }
-
-    // --- Image: SVG raster at a chosen size (#628, #630) ---
-    for (id, target) in [
-        ("image.svg.png", FormatId::Png),
-        ("image.svg.jpeg", FormatId::Jpeg),
-        ("image.svg.webp", FormatId::WebP),
-        ("image.svg.tiff", FormatId::Tiff),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources: SVG_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::BuiltIn,
-            required_encoders: &[],
-            schema: svg_raster_schema(target),
-            summary: "Rasterize the SVG locally",
-            provider: RouteProvider::Image { target },
-        });
-    }
-
-    // --- Image: multi-size icon bundles (#629) ---
-    for (id, sources, target, engine) in [
-        (
-            "image.builtin.ico",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Ico,
-            EngineTier::BuiltIn,
-        ),
-        (
-            "image.builtin.icns",
-            RASTER_BUILTIN_SOURCES,
-            FormatId::Icns,
-            EngineTier::BuiltIn,
-        ),
-        (
-            "image.macos.ico",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Ico,
-            EngineTier::NativeMacOS,
-        ),
-        (
-            "image.macos.icns",
-            RASTER_NATIVE_SOURCES,
-            FormatId::Icns,
-            EngineTier::NativeMacOS,
-        ),
-        (
-            "image.svg.ico",
-            SVG_SOURCES,
-            FormatId::Ico,
-            EngineTier::BuiltIn,
-        ),
-        (
-            "image.svg.icns",
-            SVG_SOURCES,
-            FormatId::Icns,
-            EngineTier::BuiltIn,
-        ),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Convert,
-            target,
-            engine,
-            required_encoders: &[],
-            schema: icon_schema(target),
-            summary: "Multi-size icon bundle; non-square images are padded with transparency",
-            provider: RouteProvider::Image { target },
-        });
-    }
-
-    // --- Image: Optimize / Compress (Tier 1 Built-in) ---
-    for target in [FormatId::Jpeg, FormatId::Png, FormatId::WebP] {
-        let (id, summary) = match target {
-            FormatId::Jpeg => (
-                "image.optimize.jpeg",
-                "Re-encode JPEG with chosen quality and optional resize (strips metadata)",
+        // --- Image: Tier 2 macOS ImageIO encoders (#628) ---
+        for (id, sources, target, summary) in [
+            (
+                "image.imageio.heic",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Heic,
+                "HEIC via macOS ImageIO",
             ),
-            FormatId::Png => (
-                "image.optimize.png",
-                "Optimize PNG losslessly or reduce colors (strips metadata)",
+            (
+                "image.imageio.avif",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Avif,
+                "AVIF via macOS ImageIO",
             ),
-            FormatId::WebP => (
-                "image.optimize.webp",
-                "Re-encode lossy or lossless WebP with optional resize (strips metadata)",
+            (
+                "image.imageio.jp2",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Jpeg2000,
+                "JPEG 2000 via macOS ImageIO",
             ),
-            _ => unreachable!(),
-        };
-        routes.push(ConversionRoute {
-            id,
-            sources: match target {
-                FormatId::Jpeg => &[FormatId::Jpeg],
-                FormatId::Png => &[FormatId::Png],
-                FormatId::WebP => &[FormatId::WebP],
-                _ => &[],
-            },
-            operation: OperationKind::Optimize,
-            target,
-            engine: EngineTier::BuiltIn,
-            required_encoders: &[],
-            schema: optimize_schema(target),
-            summary,
-            provider: RouteProvider::Image { target },
-        });
-    }
+            (
+                "image.imageio.gif",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Gif,
+                "GIF via macOS ImageIO",
+            ),
+            (
+                "image.macos.heic",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Heic,
+                "HEIC via macOS ImageIO",
+            ),
+            (
+                "image.macos.avif",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Avif,
+                "AVIF via macOS ImageIO",
+            ),
+            (
+                "image.macos.jp2",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Jpeg2000,
+                "JPEG 2000 via macOS ImageIO",
+            ),
+            (
+                "image.macos.gif",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Gif,
+                "GIF via macOS ImageIO",
+            ),
+        ] {
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::NativeMacOS,
+                required_encoders: &[],
+                schema: image_convert_schema(target, 85),
+                summary,
+                provider: RouteProvider::Image { target },
+            });
+        }
 
-    // --- Image: animated GIF -> WebP (#639); the reverse is the GIF route ---
-    routes.push(ConversionRoute {
-        id: "image.animation.webp",
-        sources: &[FormatId::Gif],
-        operation: OperationKind::Convert,
-        target: FormatId::WebP,
-        engine: EngineTier::BuiltIn,
-        required_encoders: &[],
-        schema: image_convert_schema(FormatId::WebP, 85),
-        summary: "WebP keeping every frame, delay and loop count",
-        provider: RouteProvider::Image {
+        // --- Image: SVG raster at a chosen size (#628, #630) ---
+        for (id, target) in [
+            ("image.svg.png", FormatId::Png),
+            ("image.svg.jpeg", FormatId::Jpeg),
+            ("image.svg.webp", FormatId::WebP),
+            ("image.svg.tiff", FormatId::Tiff),
+        ] {
+            routes.push(ConversionRoute {
+                id,
+                sources: SVG_SOURCES,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::BuiltIn,
+                required_encoders: &[],
+                schema: svg_raster_schema(target),
+                summary: "Rasterize the SVG locally",
+                provider: RouteProvider::Image { target },
+            });
+        }
+
+        // --- Image: multi-size icon bundles (#629) ---
+        for (id, sources, target, engine) in [
+            (
+                "image.builtin.ico",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Ico,
+                EngineTier::BuiltIn,
+            ),
+            (
+                "image.builtin.icns",
+                RASTER_BUILTIN_SOURCES,
+                FormatId::Icns,
+                EngineTier::BuiltIn,
+            ),
+            (
+                "image.macos.ico",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Ico,
+                EngineTier::NativeMacOS,
+            ),
+            (
+                "image.macos.icns",
+                RASTER_NATIVE_SOURCES,
+                FormatId::Icns,
+                EngineTier::NativeMacOS,
+            ),
+            (
+                "image.svg.ico",
+                SVG_SOURCES,
+                FormatId::Ico,
+                EngineTier::BuiltIn,
+            ),
+            (
+                "image.svg.icns",
+                SVG_SOURCES,
+                FormatId::Icns,
+                EngineTier::BuiltIn,
+            ),
+        ] {
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Convert,
+                target,
+                engine,
+                required_encoders: &[],
+                schema: icon_schema(target),
+                summary: "Multi-size icon bundle; non-square images are padded with transparency",
+                provider: RouteProvider::Image { target },
+            });
+        }
+
+        // --- Image: Optimize / Compress (Tier 1 Built-in) ---
+        for target in [FormatId::Jpeg, FormatId::Png, FormatId::WebP] {
+            let (id, summary) = match target {
+                FormatId::Jpeg => (
+                    "image.optimize.jpeg",
+                    "Re-encode JPEG with chosen quality and optional resize (strips metadata)",
+                ),
+                FormatId::Png => (
+                    "image.optimize.png",
+                    "Optimize PNG losslessly or reduce colors (strips metadata)",
+                ),
+                FormatId::WebP => (
+                    "image.optimize.webp",
+                    "Re-encode lossy or lossless WebP with optional resize (strips metadata)",
+                ),
+                _ => unreachable!(),
+            };
+            routes.push(ConversionRoute {
+                id,
+                sources: match target {
+                    FormatId::Jpeg => &[FormatId::Jpeg],
+                    FormatId::Png => &[FormatId::Png],
+                    FormatId::WebP => &[FormatId::WebP],
+                    _ => &[],
+                },
+                operation: OperationKind::Optimize,
+                target,
+                engine: EngineTier::BuiltIn,
+                required_encoders: &[],
+                schema: optimize_schema(target),
+                summary,
+                provider: RouteProvider::Image { target },
+            });
+        }
+
+        // --- Image: animated GIF -> WebP (#639); the reverse is the GIF route ---
+        routes.push(ConversionRoute {
+            id: "image.animation.webp",
+            sources: &[FormatId::Gif],
+            operation: OperationKind::Convert,
             target: FormatId::WebP,
-        },
-    });
-
-    // --- Image: Watermark (#639), each file in its own format ---
-    let watermarkable: [(&str, FormatId, &[FormatId]); 5] = [
-        ("image.watermark.png", FormatId::Png, &[FormatId::Png]),
-        ("image.watermark.jpeg", FormatId::Jpeg, &[FormatId::Jpeg]),
-        ("image.watermark.webp", FormatId::WebP, &[FormatId::WebP]),
-        ("image.watermark.tiff", FormatId::Tiff, &[FormatId::Tiff]),
-        ("image.watermark.heic", FormatId::Heic, &[FormatId::Heic]),
-    ];
-    for (id, target, sources) in watermarkable {
-        routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Watermark,
-            target,
-            engine: if target == FormatId::Heic {
-                EngineTier::NativeMacOS
-            } else {
-                EngineTier::BuiltIn
+            engine: EngineTier::BuiltIn,
+            required_encoders: &[],
+            schema: image_convert_schema(FormatId::WebP, 85),
+            summary: "WebP keeping every frame, delay and loop count",
+            provider: RouteProvider::Image {
+                target: FormatId::WebP,
             },
+        });
+
+        // --- Image: Watermark (#639), each file in its own format ---
+        let watermarkable: [(&str, FormatId, &[FormatId]); 5] = [
+            ("image.watermark.png", FormatId::Png, &[FormatId::Png]),
+            ("image.watermark.jpeg", FormatId::Jpeg, &[FormatId::Jpeg]),
+            ("image.watermark.webp", FormatId::WebP, &[FormatId::WebP]),
+            ("image.watermark.tiff", FormatId::Tiff, &[FormatId::Tiff]),
+            ("image.watermark.heic", FormatId::Heic, &[FormatId::Heic]),
+        ];
+        for (id, target, sources) in watermarkable {
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Watermark,
+                target,
+                engine: if target == FormatId::Heic {
+                    EngineTier::NativeMacOS
+                } else {
+                    EngineTier::BuiltIn
+                },
+                required_encoders: &[],
+                schema: watermark_schema(),
+                summary: "Text or logo burned into a new copy (strips metadata)",
+                provider: RouteProvider::Image { target },
+            });
+        }
+
+        // --- PDF: Watermark (#583), one stamp per page ---
+        routes.push(ConversionRoute {
+            id: "pdf.watermark",
+            sources: &[FormatId::Pdf],
+            operation: OperationKind::Watermark,
+            target: FormatId::Pdf,
+            engine: EngineTier::BuiltIn,
             required_encoders: &[],
             schema: watermark_schema(),
-            summary: "Text or logo burned into a new copy (strips metadata)",
-            provider: RouteProvider::Image { target },
+            summary: "Text or logo stamped on every page of a new copy",
+            provider: RouteProvider::PdfStamp,
         });
-    }
 
-    // --- PDF: Watermark (#583), one stamp per page ---
-    routes.push(ConversionRoute {
-        id: "pdf.watermark",
-        sources: &[FormatId::Pdf],
-        operation: OperationKind::Watermark,
-        target: FormatId::Pdf,
-        engine: EngineTier::BuiltIn,
-        required_encoders: &[],
-        schema: watermark_schema(),
-        summary: "Text or logo stamped on every page of a new copy",
-        provider: RouteProvider::PdfStamp,
-    });
+        vector_routes(&mut routes);
 
-    vector_routes(&mut routes);
-
-    // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---
-    // Ahead of the text routes so a spreadsheet file keeps its cells.
-    super::viewer_routes::add(&mut routes);
-    super::pdf_routes::add(&mut routes);
-    let text_routes: &[(&str, &[FormatId], FormatId, Export, bool, &str)] = &[
-        (
-            "text.md.html",
-            TEXT_MARKDOWN_SOURCES,
-            FormatId::Html,
-            Export::Html,
-            false,
-            "Render Markdown to sandboxed HTML",
-        ),
-        (
-            "text.md.txt",
-            TEXT_MARKDOWN_SOURCES,
-            FormatId::PlainText,
-            Export::Plain,
-            true,
-            "Strip Markdown syntax to plain text",
-        ),
-        (
-            "text.html.txt",
-            TEXT_HTML_SOURCES,
-            FormatId::PlainText,
-            Export::HtmlPlain,
-            true,
-            "Extract plain text from HTML",
-        ),
-        (
-            "text.html.md",
-            TEXT_HTML_SOURCES,
-            FormatId::Markdown,
-            Export::HtmlMarkdown,
-            false,
-            "Convert HTML structure to Markdown",
-        ),
-        (
-            "text.subs.txt",
-            TEXT_SUBTITLE_SOURCES,
-            FormatId::PlainText,
-            Export::Plain,
-            true,
-            "Extract plain transcript from subtitles",
-        ),
-        (
-            "text.json.yaml",
-            TEXT_JSON_SOURCES,
-            FormatId::Yaml,
-            Export::Yaml,
-            false,
-            "Convert JSON to YAML",
-        ),
-        (
-            "text.json.toml",
-            TEXT_JSON_SOURCES,
-            FormatId::Toml,
-            Export::Toml,
-            false,
-            "Convert JSON to TOML",
-        ),
-        (
-            "text.json.jsonl",
-            TEXT_JSON_SOURCES,
-            FormatId::JsonLines,
-            Export::JsonLines,
-            false,
-            "Convert JSON array to JSON Lines",
-        ),
-        (
-            "text.json.csv",
-            TEXT_JSON_SOURCES,
-            FormatId::Csv,
-            Export::Csv,
-            false,
-            "Convert flat JSON array of objects to CSV",
-        ),
-        (
-            "text.json.tsv",
-            TEXT_JSON_SOURCES,
-            FormatId::Tsv,
-            Export::Tsv,
-            false,
-            "Convert flat JSON array of objects to TSV",
-        ),
-        (
-            "text.jsonl.json",
-            TEXT_JSONL_SOURCES,
-            FormatId::Json,
-            Export::Json,
-            false,
-            "Convert JSON Lines to pretty JSON array",
-        ),
-        (
-            "text.jsonl.csv",
-            TEXT_JSONL_SOURCES,
-            FormatId::Csv,
-            Export::Csv,
-            false,
-            "Convert flat JSON Lines records to CSV",
-        ),
-        (
-            "text.jsonl.tsv",
-            TEXT_JSONL_SOURCES,
-            FormatId::Tsv,
-            Export::Tsv,
-            false,
-            "Convert flat JSON Lines records to TSV",
-        ),
-        (
-            "text.yaml.json",
-            TEXT_YAML_SOURCES,
-            FormatId::Json,
-            Export::Json,
-            false,
-            "Convert YAML to pretty JSON",
-        ),
-        (
-            "text.toml.json",
-            TEXT_TOML_SOURCES,
-            FormatId::Json,
-            Export::Json,
-            false,
-            "Convert TOML to pretty JSON",
-        ),
-        (
-            "text.py.ipynb",
-            TEXT_PYTHON_SOURCES,
-            FormatId::Notebook,
-            Export::Notebook,
-            false,
-            "Wrap Python source in a Jupyter notebook cell",
-        ),
-        (
-            "text.plist.binary",
-            TEXT_PLIST_SOURCES,
-            FormatId::Plist,
-            Export::BinaryPlist,
-            false,
-            "Convert XML property list to binary plist",
-        ),
-        (
-            "text.any.md",
-            TEXT_ANY_NON_MD,
-            FormatId::Markdown,
-            Export::Markdown,
-            false,
-            "Wrap source text in a fenced Markdown code block",
-        ),
-    ];
-    for &(id, sources, target, export, allow_encoding, summary) in text_routes {
-        routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::BuiltIn,
-            required_encoders: &[],
-            schema: text_export_schema(allow_encoding),
-            summary,
-            provider: RouteProvider::TextExport { export },
-        });
-    }
-
-    // Text line-ending / encoding normalization as Optimize (same format).
-    for &format in TEXT_ALL_SOURCES {
-        let sources: &'static [FormatId] = match format {
-            FormatId::Markdown => &[FormatId::Markdown],
-            FormatId::Html => &[FormatId::Html],
-            FormatId::PlainText => &[FormatId::PlainText],
-            FormatId::Json => &[FormatId::Json],
-            FormatId::JsonLines => &[FormatId::JsonLines],
-            FormatId::Yaml => &[FormatId::Yaml],
-            FormatId::Toml => &[FormatId::Toml],
-            FormatId::Csv => &[FormatId::Csv],
-            FormatId::Tsv => &[FormatId::Tsv],
-            FormatId::Plist => &[FormatId::Plist],
-            FormatId::Srt => &[FormatId::Srt],
-            FormatId::Vtt => &[FormatId::Vtt],
-            FormatId::Python => &[FormatId::Python],
-            FormatId::Latex => &[FormatId::Latex],
-            FormatId::Rst => &[FormatId::Rst],
-            _ => continue,
-        };
-        let (id, export, summary) = if format == FormatId::Json {
+        // --- Text / Config: Tier 1 Built-in via omni_core::export::Export ---
+        // Ahead of the text routes so a spreadsheet file keeps its cells.
+        super::viewer_routes::add(&mut routes);
+        super::pdf_routes::add(&mut routes);
+        let text_routes: &[(&str, &[FormatId], FormatId, Export, bool, &str)] = &[
             (
-                "text.optimize.json",
+                "text.md.html",
+                TEXT_MARKDOWN_SOURCES,
+                FormatId::Html,
+                Export::Html,
+                false,
+                "Render Markdown to sandboxed HTML",
+            ),
+            (
+                "text.md.txt",
+                TEXT_MARKDOWN_SOURCES,
+                FormatId::PlainText,
+                Export::Plain,
+                true,
+                "Strip Markdown syntax to plain text",
+            ),
+            (
+                "text.html.txt",
+                TEXT_HTML_SOURCES,
+                FormatId::PlainText,
+                Export::HtmlPlain,
+                true,
+                "Extract plain text from HTML",
+            ),
+            (
+                "text.html.md",
+                TEXT_HTML_SOURCES,
+                FormatId::Markdown,
+                Export::HtmlMarkdown,
+                false,
+                "Convert HTML structure to Markdown",
+            ),
+            (
+                "text.subs.txt",
+                TEXT_SUBTITLE_SOURCES,
+                FormatId::PlainText,
+                Export::Plain,
+                true,
+                "Extract plain transcript from subtitles",
+            ),
+            (
+                "text.json.yaml",
+                TEXT_JSON_SOURCES,
+                FormatId::Yaml,
+                Export::Yaml,
+                false,
+                "Convert JSON to YAML",
+            ),
+            (
+                "text.json.toml",
+                TEXT_JSON_SOURCES,
+                FormatId::Toml,
+                Export::Toml,
+                false,
+                "Convert JSON to TOML",
+            ),
+            (
+                "text.json.jsonl",
+                TEXT_JSON_SOURCES,
+                FormatId::JsonLines,
+                Export::JsonLines,
+                false,
+                "Convert JSON array to JSON Lines",
+            ),
+            (
+                "text.json.csv",
+                TEXT_JSON_SOURCES,
+                FormatId::Csv,
+                Export::Csv,
+                false,
+                "Convert flat JSON array of objects to CSV",
+            ),
+            (
+                "text.json.tsv",
+                TEXT_JSON_SOURCES,
+                FormatId::Tsv,
+                Export::Tsv,
+                false,
+                "Convert flat JSON array of objects to TSV",
+            ),
+            (
+                "text.jsonl.json",
+                TEXT_JSONL_SOURCES,
+                FormatId::Json,
                 Export::Json,
-                "Normalize JSON formatting and line endings",
-            )
-        } else {
+                false,
+                "Convert JSON Lines to pretty JSON array",
+            ),
             (
-                "text.optimize.lf",
-                Export::Lf,
-                "Normalize line endings or encoding into a sibling copy",
-            )
-        };
+                "text.jsonl.csv",
+                TEXT_JSONL_SOURCES,
+                FormatId::Csv,
+                Export::Csv,
+                false,
+                "Convert flat JSON Lines records to CSV",
+            ),
+            (
+                "text.jsonl.tsv",
+                TEXT_JSONL_SOURCES,
+                FormatId::Tsv,
+                Export::Tsv,
+                false,
+                "Convert flat JSON Lines records to TSV",
+            ),
+            (
+                "text.yaml.json",
+                TEXT_YAML_SOURCES,
+                FormatId::Json,
+                Export::Json,
+                false,
+                "Convert YAML to pretty JSON",
+            ),
+            (
+                "text.toml.json",
+                TEXT_TOML_SOURCES,
+                FormatId::Json,
+                Export::Json,
+                false,
+                "Convert TOML to pretty JSON",
+            ),
+            (
+                "text.py.ipynb",
+                TEXT_PYTHON_SOURCES,
+                FormatId::Notebook,
+                Export::Notebook,
+                false,
+                "Wrap Python source in a Jupyter notebook cell",
+            ),
+            (
+                "text.plist.binary",
+                TEXT_PLIST_SOURCES,
+                FormatId::Plist,
+                Export::BinaryPlist,
+                false,
+                "Convert XML property list to binary plist",
+            ),
+            (
+                "text.any.md",
+                TEXT_ANY_NON_MD,
+                FormatId::Markdown,
+                Export::Markdown,
+                false,
+                "Wrap source text in a fenced Markdown code block",
+            ),
+        ];
+        for &(id, sources, target, export, allow_encoding, summary) in text_routes {
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::BuiltIn,
+                required_encoders: &[],
+                schema: text_export_schema(allow_encoding),
+                summary,
+                provider: RouteProvider::TextExport { export },
+            });
+        }
+
+        // Text line-ending / encoding normalization as Optimize (same format).
+        for &format in TEXT_ALL_SOURCES {
+            let sources: &'static [FormatId] = match format {
+                FormatId::Markdown => &[FormatId::Markdown],
+                FormatId::Html => &[FormatId::Html],
+                FormatId::PlainText => &[FormatId::PlainText],
+                FormatId::Json => &[FormatId::Json],
+                FormatId::JsonLines => &[FormatId::JsonLines],
+                FormatId::Yaml => &[FormatId::Yaml],
+                FormatId::Toml => &[FormatId::Toml],
+                FormatId::Csv => &[FormatId::Csv],
+                FormatId::Tsv => &[FormatId::Tsv],
+                FormatId::Plist => &[FormatId::Plist],
+                FormatId::Srt => &[FormatId::Srt],
+                FormatId::Vtt => &[FormatId::Vtt],
+                FormatId::Python => &[FormatId::Python],
+                FormatId::Latex => &[FormatId::Latex],
+                FormatId::Rst => &[FormatId::Rst],
+                _ => continue,
+            };
+            let (id, export, summary) = if format == FormatId::Json {
+                (
+                    "text.optimize.json",
+                    Export::Json,
+                    "Normalize JSON formatting and line endings",
+                )
+            } else {
+                (
+                    "text.optimize.lf",
+                    Export::Lf,
+                    "Normalize line endings or encoding into a sibling copy",
+                )
+            };
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Optimize,
+                target: format,
+                engine: EngineTier::BuiltIn,
+                required_encoders: &[],
+                schema: text_export_schema(true),
+                summary,
+                provider: RouteProvider::TextExport { export },
+            });
+        }
+
+        office_routes(&mut routes);
+        table_routes(&mut routes);
+
+        // --- Combine images to PDF (#591) ---
         routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Optimize,
-            target: format,
+            id: "pdf.images.combine",
+            sources: COMBINE_IMAGE_SOURCES,
+            operation: OperationKind::MergeToPdf,
+            target: FormatId::Pdf,
             engine: EngineTier::BuiltIn,
             required_encoders: &[],
-            schema: text_export_schema(true),
-            summary,
-            provider: RouteProvider::TextExport { export },
+            schema: OptionSchema::new(vec![
+                choice(
+                    "page_size",
+                    "Page Size",
+                    "",
+                    &[
+                        ("fit", "Fit to Image"),
+                        ("letter", "US Letter"),
+                        ("a4", "A4"),
+                        ("a3", "A3"),
+                        ("a5", "A5"),
+                    ],
+                ),
+                choice(
+                    "orientation",
+                    "Orientation",
+                    "",
+                    &[
+                        ("auto", "Auto"),
+                        ("portrait", "Portrait"),
+                        ("landscape", "Landscape"),
+                    ],
+                ),
+                choice(
+                    "margins",
+                    "Margins",
+                    "",
+                    &[
+                        ("none", "None"),
+                        ("small", "Small"),
+                        ("medium", "Medium"),
+                        ("large", "Large"),
+                    ],
+                ),
+                choice(
+                    "output",
+                    "Output",
+                    "",
+                    &[("combined", "Combined PDF"), ("each", "One PDF per Image")],
+                ),
+            ]),
+            summary: "Combine images into one PDF, or one PDF each",
+            provider: RouteProvider::ImagesToPdf,
         });
-    }
 
-    office_routes(&mut routes);
-    table_routes(&mut routes);
-
-    // --- Combine images to PDF (#591) ---
-    routes.push(ConversionRoute {
-        id: "pdf.images.combine",
-        sources: COMBINE_IMAGE_SOURCES,
-        operation: OperationKind::MergeToPdf,
-        target: FormatId::Pdf,
-        engine: EngineTier::BuiltIn,
-        required_encoders: &[],
-        schema: OptionSchema::new(vec![
-            choice(
-                "page_size",
-                "Page Size",
-                "",
-                &[
-                    ("fit", "Fit to Image"),
-                    ("letter", "US Letter"),
-                    ("a4", "A4"),
-                    ("a3", "A3"),
-                    ("a5", "A5"),
-                ],
+        // --- Export as PDF through WebKit (#595) ---
+        for (id, sources, viewport, summary) in [
+            (
+                "web.html.pdf",
+                TEXT_HTML_SOURCES,
+                true,
+                "Render the page to a PDF with selectable text, offline",
             ),
-            choice(
-                "orientation",
-                "Orientation",
-                "",
-                &[
-                    ("auto", "Auto"),
-                    ("portrait", "Portrait"),
-                    ("landscape", "Landscape"),
-                ],
+            (
+                "web.md.pdf",
+                TEXT_MARKDOWN_SOURCES,
+                false,
+                "Typeset the Markdown to a PDF with selectable text",
             ),
-            choice(
-                "margins",
-                "Margins",
-                "",
-                &[
-                    ("none", "None"),
-                    ("small", "Small"),
-                    ("medium", "Medium"),
-                    ("large", "Large"),
-                ],
+            (
+                "web.text.pdf",
+                WEB_TEXT_SOURCES,
+                false,
+                "Wrapped monospace PDF with selectable text",
             ),
-            choice(
-                "output",
-                "Output",
-                "",
-                &[("combined", "Combined PDF"), ("each", "One PDF per Image")],
+            (
+                "web.epub.pdf",
+                &[FormatId::Epub],
+                false,
+                "Rich Formatted PDF: the book's headings, styles and pictures",
             ),
-        ]),
-        summary: "Combine images into one PDF, or one PDF each",
-        provider: RouteProvider::ImagesToPdf,
-    });
-
-    // --- Export as PDF through WebKit (#595) ---
-    for (id, sources, viewport, summary) in [
-        (
-            "web.html.pdf",
-            TEXT_HTML_SOURCES,
-            true,
-            "Render the page to a PDF with selectable text, offline",
-        ),
-        (
-            "web.md.pdf",
-            TEXT_MARKDOWN_SOURCES,
-            false,
-            "Typeset the Markdown to a PDF with selectable text",
-        ),
-        (
-            "web.text.pdf",
-            WEB_TEXT_SOURCES,
-            false,
-            "Wrapped monospace PDF with selectable text",
-        ),
-        (
-            "web.epub.pdf",
-            &[FormatId::Epub],
-            false,
-            "Rich Formatted PDF: the book's headings, styles and pictures",
-        ),
-        (
-            "web.fb2.pdf",
-            &[FormatId::Fb2],
-            false,
-            "Rich Formatted PDF: the book's headings, styles and pictures",
-        ),
-    ] {
-        let mut schema = crate::web_pdf::option_schema(viewport);
-        // EPUB also has the built-in text-only paginator.
-        if id == "web.epub.pdf" {
-            schema.fields.push(choice(
-                "layout",
-                "Layout",
-                "",
-                &[("rich", "Rich Formatted"), ("text", "Text Only")],
-            ));
+            (
+                "web.fb2.pdf",
+                &[FormatId::Fb2],
+                false,
+                "Rich Formatted PDF: the book's headings, styles and pictures",
+            ),
+        ] {
+            let mut schema = crate::web_pdf::option_schema(viewport);
+            // EPUB also has the built-in text-only paginator.
+            if id == "web.epub.pdf" {
+                schema.fields.push(choice(
+                    "layout",
+                    "Layout",
+                    "",
+                    &[("rich", "Rich Formatted"), ("text", "Text Only")],
+                ));
+            }
+            routes.push(ConversionRoute {
+                id,
+                sources,
+                operation: OperationKind::Convert,
+                target: FormatId::Pdf,
+                engine: EngineTier::NativeMacOS,
+                required_encoders: &[],
+                schema,
+                summary,
+                provider: RouteProvider::WebPdf,
+            });
         }
-        routes.push(ConversionRoute {
-            id,
-            sources,
-            operation: OperationKind::Convert,
-            target: FormatId::Pdf,
-            engine: EngineTier::NativeMacOS,
-            required_encoders: &[],
-            schema,
-            summary,
-            provider: RouteProvider::WebPdf,
-        });
-    }
 
-    // --- Audio: Tier 3 FFmpeg routes via audio_edit::convert ---
-    let audio_targets: &[(&str, FormatId, AudioTarget, &[&str], &str)] = &[
-        (
-            "audio.ffmpeg.wav",
-            FormatId::Wav,
-            AudioTarget::Wav(16),
-            &[],
-            "Decode to uncompressed PCM WAV via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.flac",
-            FormatId::Flac,
-            AudioTarget::Flac,
-            &["flac"],
-            "Encode lossless FLAC via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.mp3",
-            FormatId::Mp3,
-            AudioTarget::Mp3,
-            &["libmp3lame"],
-            "Encode MP3 via FFmpeg (libmp3lame)",
-        ),
-        (
-            "audio.ffmpeg.m4a",
-            FormatId::M4a,
-            AudioTarget::Aac,
-            &["aac"],
-            "Encode AAC in M4A container via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.opus",
-            FormatId::Opus,
-            AudioTarget::Opus,
-            &["libopus"],
-            "Encode Opus via FFmpeg (libopus)",
-        ),
-        (
-            "audio.ffmpeg.ogg",
-            FormatId::Ogg,
-            AudioTarget::Vorbis,
-            &["libvorbis", "vorbis"],
-            "Encode Vorbis in OGG container via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.aiff",
-            FormatId::Aiff,
-            AudioTarget::Aiff,
-            &["pcm_s16be"],
-            "Encode uncompressed AIFF via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.caf",
-            FormatId::Caf,
-            AudioTarget::Caf,
-            &["pcm_s16le"],
-            "Encode Apple Core Audio Format via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.alac",
-            FormatId::Alac,
-            AudioTarget::Alac,
-            &["alac"],
-            "Encode Apple Lossless in M4A via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.m4r",
-            FormatId::M4r,
-            AudioTarget::M4r,
-            &["aac"],
-            "Encode an iOS ringtone (AAC) via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.wma",
-            FormatId::Wma,
-            AudioTarget::Wma,
-            &["wmav2"],
-            "Encode Windows Media Audio via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.ac3",
-            FormatId::Ac3,
-            AudioTarget::Ac3,
-            &["ac3"],
-            "Encode Dolby Digital (AC-3) via FFmpeg",
-        ),
-        (
-            "audio.ffmpeg.amr",
-            FormatId::Amr,
-            AudioTarget::Amr,
-            &["libopencore_amrnb"],
-            "Encode AMR speech audio via FFmpeg (libopencore_amrnb)",
-        ),
-    ];
-    for &(id, target, audio_target, encoders, summary) in audio_targets {
-        routes.push(ConversionRoute {
-            id,
-            sources: AUDIO_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
-            required_encoders: encoders,
-            schema: audio_schema(target),
-            summary,
-            provider: RouteProvider::Audio {
-                target: audio_target,
-            },
-        });
-    }
-    // Same-format Optimize for lossy audio targets.
-    for &(id, target, audio_target, encoders, summary) in &[
-        (
-            "audio.optimize.mp3",
-            FormatId::Mp3,
-            AudioTarget::Mp3,
-            &["libmp3lame"][..],
-            "Re-encode MP3 with chosen bitrate via FFmpeg",
-        ),
-        (
-            "audio.optimize.m4a",
-            FormatId::M4a,
-            AudioTarget::Aac,
-            &["aac"][..],
-            "Re-encode M4A (AAC) with chosen bitrate via FFmpeg",
-        ),
-        (
-            "audio.optimize.opus",
-            FormatId::Opus,
-            AudioTarget::Opus,
-            &["libopus"][..],
-            "Re-encode Opus with chosen bitrate via FFmpeg",
-        ),
-        (
-            "audio.optimize.ogg",
-            FormatId::Ogg,
-            AudioTarget::Vorbis,
-            &["libvorbis", "vorbis"][..],
-            "Re-encode OGG Vorbis with chosen bitrate via FFmpeg",
-        ),
-    ] {
-        routes.push(ConversionRoute {
-            id,
-            sources: match target {
-                FormatId::Mp3 => &[FormatId::Mp3],
-                FormatId::M4a => &[FormatId::M4a],
-                FormatId::Opus => &[FormatId::Opus],
-                FormatId::Ogg => &[FormatId::Ogg],
-                _ => &[],
-            },
-            operation: OperationKind::Optimize,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
-            required_encoders: encoders,
-            schema: audio_schema(target),
-            summary,
-            provider: RouteProvider::Audio {
-                target: audio_target,
-            },
-        });
-    }
+        // --- Audio: Tier 3 FFmpeg routes via audio_edit::convert ---
+        let audio_targets: &[(&str, FormatId, AudioTarget, &[&str], &str)] = &[
+            (
+                "audio.ffmpeg.wav",
+                FormatId::Wav,
+                AudioTarget::Wav(16),
+                &[],
+                "Decode to uncompressed PCM WAV via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.flac",
+                FormatId::Flac,
+                AudioTarget::Flac,
+                &["flac"],
+                "Encode lossless FLAC via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.mp3",
+                FormatId::Mp3,
+                AudioTarget::Mp3,
+                &["libmp3lame"],
+                "Encode MP3 via FFmpeg (libmp3lame)",
+            ),
+            (
+                "audio.ffmpeg.m4a",
+                FormatId::M4a,
+                AudioTarget::Aac,
+                &["aac"],
+                "Encode AAC in M4A container via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.opus",
+                FormatId::Opus,
+                AudioTarget::Opus,
+                &["libopus"],
+                "Encode Opus via FFmpeg (libopus)",
+            ),
+            (
+                "audio.ffmpeg.ogg",
+                FormatId::Ogg,
+                AudioTarget::Vorbis,
+                &["libvorbis", "vorbis"],
+                "Encode Vorbis in OGG container via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.aiff",
+                FormatId::Aiff,
+                AudioTarget::Aiff,
+                &["pcm_s16be"],
+                "Encode uncompressed AIFF via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.caf",
+                FormatId::Caf,
+                AudioTarget::Caf,
+                &["pcm_s16le"],
+                "Encode Apple Core Audio Format via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.alac",
+                FormatId::Alac,
+                AudioTarget::Alac,
+                &["alac"],
+                "Encode Apple Lossless in M4A via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.m4r",
+                FormatId::M4r,
+                AudioTarget::M4r,
+                &["aac"],
+                "Encode an iOS ringtone (AAC) via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.wma",
+                FormatId::Wma,
+                AudioTarget::Wma,
+                &["wmav2"],
+                "Encode Windows Media Audio via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.ac3",
+                FormatId::Ac3,
+                AudioTarget::Ac3,
+                &["ac3"],
+                "Encode Dolby Digital (AC-3) via FFmpeg",
+            ),
+            (
+                "audio.ffmpeg.amr",
+                FormatId::Amr,
+                AudioTarget::Amr,
+                &["libopencore_amrnb"],
+                "Encode AMR speech audio via FFmpeg (libopencore_amrnb)",
+            ),
+        ];
+        for &(id, target, audio_target, encoders, summary) in audio_targets {
+            routes.push(ConversionRoute {
+                id,
+                sources: AUDIO_SOURCES,
+                operation: OperationKind::Convert,
+                target,
+                engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
+                required_encoders: encoders,
+                schema: audio_schema(target),
+                summary,
+                provider: RouteProvider::Audio {
+                    target: audio_target,
+                },
+            });
+        }
+        // Same-format Optimize for lossy audio targets.
+        for &(id, target, audio_target, encoders, summary) in &[
+            (
+                "audio.optimize.mp3",
+                FormatId::Mp3,
+                AudioTarget::Mp3,
+                &["libmp3lame"][..],
+                "Re-encode MP3 with chosen bitrate via FFmpeg",
+            ),
+            (
+                "audio.optimize.m4a",
+                FormatId::M4a,
+                AudioTarget::Aac,
+                &["aac"][..],
+                "Re-encode M4A (AAC) with chosen bitrate via FFmpeg",
+            ),
+            (
+                "audio.optimize.opus",
+                FormatId::Opus,
+                AudioTarget::Opus,
+                &["libopus"][..],
+                "Re-encode Opus with chosen bitrate via FFmpeg",
+            ),
+            (
+                "audio.optimize.ogg",
+                FormatId::Ogg,
+                AudioTarget::Vorbis,
+                &["libvorbis", "vorbis"][..],
+                "Re-encode OGG Vorbis with chosen bitrate via FFmpeg",
+            ),
+        ] {
+            routes.push(ConversionRoute {
+                id,
+                sources: match target {
+                    FormatId::Mp3 => &[FormatId::Mp3],
+                    FormatId::M4a => &[FormatId::M4a],
+                    FormatId::Opus => &[FormatId::Opus],
+                    FormatId::Ogg => &[FormatId::Ogg],
+                    _ => &[],
+                },
+                operation: OperationKind::Optimize,
+                target,
+                engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
+                required_encoders: encoders,
+                schema: audio_schema(target),
+                summary,
+                provider: RouteProvider::Audio {
+                    target: audio_target,
+                },
+            });
+        }
 
-    routes.extend(crate::video_convert::routes());
+        routes.extend(crate::video_convert::routes());
 
-    routes.extend(archive_routes());
-    // Last, so no book target becomes another format's default.
-    book_routes(&mut routes);
-    routes
+        routes.extend(archive_routes());
+        // Last, so no book target becomes another format's default.
+        book_routes(&mut routes);
+        routes
+    });
+    &ROUTES
 }
 
 /// Pandoc first: at equal tier the first registered engine wins.

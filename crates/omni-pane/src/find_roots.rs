@@ -692,9 +692,16 @@ impl FindRootsPanel {
             Self::start_scan(workspace, cx);
             return;
         }
-        let matches = panel.results.as_ref().unwrap().matches.clone();
-        if let Some(m) = matches.get(panel.selected) {
-            let m = m.clone();
+        // Clone only the selected match: the results borrow must end
+        // before jump_to_match takes the workspace mutably.
+        let selected = panel
+            .results
+            .as_ref()
+            .unwrap()
+            .matches
+            .get(panel.selected)
+            .cloned();
+        if let Some(m) = selected {
             Self::jump_to_match(workspace, &m, w, cx);
         }
     }
@@ -772,40 +779,36 @@ impl FindRootsPanel {
                 Some(doc) if workspace.has_draft(doc) => {
                     ReplaceDecision::Skipped(SkipReason::Dirty)
                 }
-                other => {
-                    let decision = match disk_text(&path) {
-                        Ok(current) => {
-                            let current_stamp = crate::file_watch::Stamp::read(&path);
-                            let unchanged = stamps.iter().any(|(stamp_path, stamp)| {
-                                *stamp_path == path
-                                    && current_stamp.exists
-                                    && !current_stamp.changed_from(stamp)
-                            });
-                            let decision = if unchanged {
-                                plan_replace_matches(
-                                    &current,
-                                    &scanned,
-                                    &query,
-                                    query.text.len(),
-                                    &replacement,
-                                )
-                            } else {
-                                ReplaceDecision::Skipped(SkipReason::Stale)
-                            };
-                            if let ReplaceDecision::Replaced { text, .. } = &decision {
-                                let doc = other.unwrap_or_else(|| {
-                                    workspace.open_document_for_replace(&canonical)
-                                });
-                                workspace.stage_replacement(doc, text.clone(), current);
-                                workspace.show_document(doc);
-                            }
-                            staged_any |= matches!(decision, ReplaceDecision::Replaced { .. });
-                            decision
+                other => match disk_text(&path) {
+                    Ok(current) => {
+                        let current_stamp = crate::file_watch::Stamp::read(&path);
+                        let unchanged = stamps.iter().any(|(stamp_path, stamp)| {
+                            *stamp_path == path
+                                && current_stamp.exists
+                                && !current_stamp.changed_from(stamp)
+                        });
+                        let decision = if unchanged {
+                            plan_replace_matches(
+                                &current,
+                                &scanned,
+                                &query,
+                                query.text.len(),
+                                &replacement,
+                            )
+                        } else {
+                            ReplaceDecision::Skipped(SkipReason::Stale)
+                        };
+                        if let ReplaceDecision::Replaced { text, .. } = &decision {
+                            let doc = other
+                                .unwrap_or_else(|| workspace.open_document_for_replace(&canonical));
+                            workspace.stage_replacement(doc, text.clone(), current);
+                            workspace.show_document(doc);
                         }
-                        Err(_) => ReplaceDecision::Skipped(SkipReason::Stale),
-                    };
-                    decision
-                }
+                        staged_any |= matches!(decision, ReplaceDecision::Replaced { .. });
+                        decision
+                    }
+                    Err(_) => ReplaceDecision::Skipped(SkipReason::Stale),
+                },
             };
             summary.push((path, decision));
         }

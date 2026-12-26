@@ -91,10 +91,11 @@ fn typed_values_come_back_from_the_schema() {
 fn wrong_types_and_unknown_keys_are_reported() {
     let option = builtins().remove(0);
     let schema = registry_routes()
-        .into_iter()
+        .iter()
         .find(|r| r.id == "image.builtin.jpeg")
         .unwrap()
-        .schema;
+        .schema
+        .clone();
     let mut preset = option;
     preset.options = toml::from_str("quality = \"high\"\nqualty = 3").unwrap();
     let loaded = preset.values_for(&schema);

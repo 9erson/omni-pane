@@ -3021,7 +3021,7 @@ impl Workspace {
                         path,
                         w,
                         cx,
-                        move |ctx, source| {
+                        move |ctx, _| {
                             ctx.check()?;
                             let stage = omni_core::jobs::JobStage::beside(&out)
                                 .map_err(|e| e.to_string())?;
@@ -3039,7 +3039,6 @@ impl Workspace {
                                 &out,
                                 omni_core::jobs::Collision::NumberFrom(1),
                             )?;
-                            let _ = source;
                             Ok(format!("Wrote {}", written.display()))
                         },
                     );

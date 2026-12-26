@@ -137,11 +137,10 @@ pub fn render_charset(
     width: u32,
 ) -> Result<RgbaImage, String> {
     let face = face(sfnt, index)?;
-    let shown: Vec<char> = characters
+    let shown: &[char] = characters
         .chunks(CHARSET_PAGE)
         .nth(page)
-        .unwrap_or_default()
-        .to_vec();
+        .unwrap_or_default();
     let cell = (width as f32 - PADDING * 2.0) / COLUMNS as f32;
     let rows = shown.len().div_ceil(COLUMNS).max(1);
     let mut pixmap = canvas(

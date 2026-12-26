@@ -118,31 +118,25 @@ mod tests {
         ("com.adobe.pdf".to_owned(), b"%PDF-1.7\npages".to_vec())
     }
 
-    /// Every test in this module runs against the fixture, never the real
-    /// pasteboard; clear it first so ordering cannot leak state.
-    fn clear_fixture() {
-        pasteboard_fixture(Vec::new());
-    }
-
     #[test]
     fn an_empty_clipboard_offers_no_media() {
-        clear_fixture();
+        pasteboard_fixture(Vec::new());
         assert!(!clipboard_has_media());
         assert!(clipboard_media().is_none());
     }
 
     #[test]
     fn a_png_clipboard_yields_the_png_payload() {
-        clear_fixture();
-        let entry = png_entry();
-        pasteboard_fixture(vec![entry.clone()]);
-        assert_eq!(clipboard_media(), Some((MediaFlavor::Png, entry.1)));
+        pasteboard_fixture(vec![png_entry()]);
+        assert_eq!(
+            clipboard_media(),
+            Some((MediaFlavor::Png, b"\x89PNG\r\n\x1a\npixels".to_vec()))
+        );
         assert!(clipboard_has_media());
     }
 
     #[test]
     fn image_and_pdf_offerings_together_prefer_the_image() {
-        clear_fixture();
         pasteboard_fixture(vec![pdf_entry(), png_entry()]);
         let (flavor, _) = clipboard_media().expect("media");
         assert_eq!(flavor, MediaFlavor::Png);
@@ -150,7 +144,6 @@ mod tests {
 
     #[test]
     fn a_pdf_only_clipboard_yields_the_pdf() {
-        clear_fixture();
         let entry = pdf_entry();
         pasteboard_fixture(vec![entry.clone()]);
         assert_eq!(clipboard_media(), Some((MediaFlavor::Pdf, entry.1)));
@@ -158,7 +151,6 @@ mod tests {
 
     #[test]
     fn corrupted_payload_falls_through_to_a_valid_lower_preference_flavor() {
-        clear_fixture();
         pasteboard_fixture(vec![
             ("public.png".to_owned(), b"not really png".to_vec()),
             pdf_entry(),
@@ -169,7 +161,6 @@ mod tests {
 
     #[test]
     fn gate_checks_advertised_types_without_reading_payloads() {
-        clear_fixture();
         pasteboard_fixture(vec![
             ("public.png".to_owned(), b"junk".to_vec()),
             ("com.adobe.pdf".to_owned(), b"junk".to_vec()),

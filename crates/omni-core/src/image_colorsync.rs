@@ -40,10 +40,8 @@ const INTENT: CGColorRenderingIntent = CGColorRenderingIntent::RenderingIntentRe
 /// fixture profiles (sRGB, Display P3) for the integration tests and to
 /// name the working space when none is embedded.
 pub fn named_space_icc_data(name: &str) -> Option<Vec<u8>> {
-    let space = {
-        let name = CFString::from_str(name);
-        CGColorSpace::with_name(Some(&name))
-    };
+    let name = CFString::from_str(name);
+    let space = CGColorSpace::with_name(Some(&name));
     let data = CGColorSpace::icc_data(space.as_deref())?;
     Some(data.to_vec())
 }
@@ -56,10 +54,8 @@ pub fn srgb_icc_data() -> Option<Vec<u8>> {
 
 /// The sRGB working space as a `CGColorSpace`, for untagged-source drawing.
 pub(crate) fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
-    {
-        let name = CFString::from_str("kCGColorSpaceSRGB");
-        CGColorSpace::with_name(Some(&name))
-    }
+    let name = CFString::from_str("kCGColorSpaceSRGB");
+    CGColorSpace::with_name(Some(&name))
 }
 
 /// Color-match `rgba` (values interpreted in `source`, or sRGB when

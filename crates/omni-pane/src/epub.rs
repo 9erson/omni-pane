@@ -544,10 +544,8 @@ impl EpubView {
             None,
             move |plan, cancelled| {
                 let export = pager::export_book_pdf(&path, plan, &cancelled)?;
-                Ok((
-                    export.bytes.clone(),
-                    omni_core::epub_pdf::export_summary(&export),
-                ))
+                let summary = omni_core::epub_pdf::export_summary(&export);
+                Ok((export.bytes, summary))
             },
             window,
             cx,
@@ -1086,7 +1084,16 @@ impl EpubView {
                     // are line-accurate. Bounds are captured at prepaint so
                     // the pointer handlers can map into (line, byte)
                     // coordinates without re-walking the element tree.
-                    let map = ChapterLineMap::new(text);
+                    // The map already tracks the loaded chapter; rebuild
+                    // only if it is somehow missing.
+                    let rebuilt;
+                    let map = match self.epub_sel_map.as_ref() {
+                        Some(map) => map,
+                        None => {
+                            rebuilt = ChapterLineMap::new(text);
+                            &rebuilt
+                        }
+                    };
                     let mut selected = vec![false; map.line_count()];
                     if self.epub_selection_live()
                         && let Some(sel) = self.epub_sel.selection()
