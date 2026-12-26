@@ -364,6 +364,7 @@ impl ImageView {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
+            .shadow_lg()
             .text_size(px(13.))
             .on_action(
                 cx.listener(|this, _: &Escape, window, cx| this.close_resize_dialog(window, cx)),
@@ -425,32 +426,23 @@ impl ImageView {
                 let error = LiveRegion::new("image-resize-error", error).assertive();
                 div().text_color(cx.theme().danger).child(error)
             }))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-resize-apply",
-                            gpui_component::Size::Small,
-                        )
-                        .primary()
-                        .label("Resize")
-                        .on_press(
-                            cx.listener(|this, _, window, cx| this.apply_resize_dialog(window, cx)),
-                        ),
+            // Spec #778: the dialog action row — Cancel first, the main
+            // action last, right-aligned.
+            .child(crate::ui::action_row(vec![
+                crate::ui::labeled_button("image-resize-cancel", gpui_component::Size::Small)
+                    .label("Cancel")
+                    .on_press(
+                        cx.listener(|this, _, window, cx| this.close_resize_dialog(window, cx)),
                     )
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-resize-cancel",
-                            gpui_component::Size::Small,
-                        )
-                        .label("Cancel")
-                        .on_press(
-                            cx.listener(|this, _, window, cx| this.close_resize_dialog(window, cx)),
-                        ),
-                    ),
-            );
+                    .into_any_element(),
+                crate::ui::labeled_button("image-resize-apply", gpui_component::Size::Small)
+                    .primary()
+                    .label("Resize")
+                    .on_press(
+                        cx.listener(|this, _, window, cx| this.apply_resize_dialog(window, cx)),
+                    )
+                    .into_any_element(),
+            ]));
         Some(
             div()
                 .absolute()

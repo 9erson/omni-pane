@@ -401,6 +401,7 @@ impl ImageView {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
+            .shadow_lg()
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &NextFormat, _, cx| this.step_export_format(1, cx)))
             .on_action(
@@ -531,32 +532,21 @@ impl ImageView {
                         .clone()
                         .unwrap_or_else(|| "Estimating size…".into())
                 )))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-export-confirm",
-                            gpui_component::Size::Small,
-                        )
-                        .primary()
-                        .label("Export…")
-                        .on_press(
-                            cx.listener(|this, _, window, cx| this.confirm_export(window, cx)),
-                        ),
+            // Spec #778: the dialog action row — Cancel first, the main
+            // action last, right-aligned.
+            .child(crate::ui::action_row(vec![
+                crate::ui::labeled_button("image-export-cancel", gpui_component::Size::Small)
+                    .label("Cancel")
+                    .on_press(
+                        cx.listener(|this, _, window, cx| this.close_export_dialog(window, cx)),
                     )
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-export-cancel",
-                            gpui_component::Size::Small,
-                        )
-                        .label("Cancel")
-                        .on_press(
-                            cx.listener(|this, _, window, cx| this.close_export_dialog(window, cx)),
-                        ),
-                    ),
-            );
+                    .into_any_element(),
+                crate::ui::labeled_button("image-export-confirm", gpui_component::Size::Small)
+                    .primary()
+                    .label("Export…")
+                    .on_press(cx.listener(|this, _, window, cx| this.confirm_export(window, cx)))
+                    .into_any_element(),
+            ]));
         Some(
             div()
                 .absolute()
