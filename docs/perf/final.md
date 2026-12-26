@@ -31,7 +31,7 @@ Baseline: [baseline.md](baseline.md) (main @ c0abfe52, debug build, harness `car
 
 ## Build-recipe change
 
-`[profile.dev.package.<name>] opt-level = 3` for `serde_json`, `pulldown-cmark`, `png` in the root Cargo.toml — keeps hot third-party parsers optimized in dev builds (omni-core itself stays debug). Without it markdown/json-tree rows are dominated by opt-level-0 dep code; with it markdown went 123.5 → 42.8 ms and the image row 403 → 256 ms.
+`[profile.dev.package.<name>] opt-level = 3` for `serde_json`, `pulldown-cmark`, `png` in the root Cargo.toml — keeps hot third-party parsers optimized in dev builds (omni-core itself stays debug). Without it markdown/json-tree rows are dominated by opt-level-0 dep code; with it markdown went 123.5 → 42.8 ms and the image row 403 → 256 ms. The wave-3 text/JSON slice added `memchr` (SIMD byte search behind the completions/find/JSON-string scans) and `ryu` (serde_json's float rendering) to the same list.
 
 ## Slices and evidence
 

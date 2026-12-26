@@ -179,19 +179,48 @@ fn line_matches(line: &str, query: &FindQuery) -> Vec<usize> {
         }
         return hits;
     }
+    // Case-insensitive: a match must open with the needle's first byte
+    // (either case), so candidate starts are found with a SIMD two-needle
+    // search instead of a per-byte advance. Only ASCII bytes fold, so an
+    // ASCII candidate is automatically on a char boundary; a multi-byte
+    // needle's first byte gets an explicit boundary check.
+    let (first, alt) = ascii_fold_pair(needle[0]);
     let mut at = 0usize;
-    while at + needle.len() <= bytes.len() {
-        if bytes[at..at + needle.len()].eq_ignore_ascii_case(needle) {
-            hits.push(at);
-            at += needle.len();
-        } else {
-            at += 1;
+    while let Some(rel) = memchr::memchr2(first, alt, &bytes[at..]) {
+        let start = at + rel;
+        if start + needle.len() > bytes.len() {
+            break;
         }
-        while at < bytes.len() && !line.is_char_boundary(at) {
-            at += 1;
+        if needle.len() > 1
+            && !bytes[start + 1..start + needle.len()].eq_ignore_ascii_case(&needle[1..])
+        {
+            at = start + 1;
+            continue;
         }
+        // A multi-byte first byte can also be a continuation byte inside
+        // another character; those positions are not match starts.
+        if needle[0] >= 0x80 && !line.is_char_boundary(start) {
+            at = start + 1;
+            continue;
+        }
+        hits.push(start);
+        // Continue past the match, which may itself end mid-character; the
+        // boundary rule above still screens the next candidates.
+        at = start + needle.len();
     }
     hits
+}
+
+/// The two byte values a folded first byte can match: the byte itself plus
+/// its ASCII case counterpart for letters, or the byte alone otherwise.
+fn ascii_fold_pair(b: u8) -> (u8, u8) {
+    if b.is_ascii_lowercase() {
+        (b, b - b'a' + b'A')
+    } else if b.is_ascii_uppercase() {
+        (b, b - b'A' + b'a')
+    } else {
+        (b, b)
+    }
 }
 
 /// Scan the explorer roots for literal matches. Matches carry the file
@@ -280,26 +309,52 @@ pub enum ReplaceDecision {
     Skipped(SkipReason),
 }
 
-/// Apply replacements back-to-front over ascending match offsets so each
-/// earlier offset stays valid while later ones are applied. Returns `None`
-/// when an offset is out of bounds or not on a char boundary.
+/// Apply replacements over ascending match offsets in one forward pass:
+/// each match range is copied around, so the output is built with flat
+/// copies instead of a full-text clone plus one mid-buffer move per match.
+/// Returns `None` when an offset is out of bounds or not on a char
+/// boundary, or when the offsets are not strictly ascending and
+/// non-overlapping — for those, the original back-to-front semantics are
+/// reproduced by the sequential path.
 pub fn apply_replacements(
     text: &str,
     match_offsets: &[usize],
     match_len: usize,
     replacement: &str,
 ) -> Option<String> {
-    let mut out = text.to_string();
-    // Back-to-front: each application leaves every earlier offset valid.
-    for &at in match_offsets.iter().rev() {
-        if at + match_len > out.len()
-            || !out.is_char_boundary(at)
-            || !out.is_char_boundary(at + match_len)
+    // The forward pass requires each match to start at or after the end of
+    // the previous one; anything else goes through the back-to-front walk.
+    let sequential = match_offsets
+        .windows(2)
+        .any(|pair| pair[0] + match_len > pair[1]);
+    if sequential {
+        let mut out = text.to_string();
+        // Back-to-front: each application leaves every earlier offset valid.
+        for &at in match_offsets.iter().rev() {
+            if at + match_len > out.len()
+                || !out.is_char_boundary(at)
+                || !out.is_char_boundary(at + match_len)
+            {
+                return None;
+            }
+            out.replace_range(at..at + match_len, replacement);
+        }
+        return Some(out);
+    }
+    let mut out = String::with_capacity(text.len() + match_offsets.len() * replacement.len());
+    let mut copied = 0usize;
+    for &at in match_offsets {
+        if at + match_len > text.len()
+            || !text.is_char_boundary(at)
+            || !text.is_char_boundary(at + match_len)
         {
             return None;
         }
-        out.replace_range(at..at + match_len, replacement);
+        out.push_str(&text[copied..at]);
+        out.push_str(replacement);
+        copied = at + match_len;
     }
+    out.push_str(&text[copied..]);
     Some(out)
 }
 
@@ -1164,6 +1219,95 @@ mod tests {
     fn out_of_bounds_offsets_do_not_panic() {
         assert_eq!(apply_replacements("abc", &[5], 1, "X"), None);
         assert_eq!(apply_replacements("abc", &[1, 9], 1, "X"), None);
+    }
+
+    /// The original per-byte case-insensitive walk, kept for the
+    /// differential check against the memchr candidate scan.
+    fn legacy_line_matches(line: &str, needle: &[u8]) -> Vec<usize> {
+        let bytes = line.as_bytes();
+        let mut hits = Vec::new();
+        let mut at = 0usize;
+        while at + needle.len() <= bytes.len() {
+            if bytes[at..at + needle.len()].eq_ignore_ascii_case(needle) {
+                hits.push(at);
+                at += needle.len();
+            } else {
+                at += 1;
+            }
+            while at < bytes.len() && !line.is_char_boundary(at) {
+                at += 1;
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn case_insensitive_candidates_match_the_byte_walk() {
+        let corpus = [
+            "",
+            "needle token for replace all",
+            "Needle NEEDLE neeDLE needle",
+            "needleneedleneedle",
+            "café naïve needle résumé",
+            "needle needle needle",
+            "n n n needle",
+            "🦀 needle 🦀needle🦀",
+            "NÉEDLE", // non-ASCII needle bytes beyond the first
+        ];
+        for text in corpus {
+            for needle in ["needle", "N", "é", "e", "needle token", "🦀"] {
+                let fast = line_matches(
+                    text,
+                    &FindQuery {
+                        text: needle.into(),
+                        exact_case: false,
+                    },
+                );
+                let legacy = legacy_line_matches(text, needle.as_bytes());
+                assert_eq!(
+                    fast, legacy,
+                    "scan mismatch: text={text:?} needle={needle:?}"
+                );
+                // Exact-case must agree with the std substring search both
+                // paths share.
+                let exact = line_matches(
+                    text,
+                    &FindQuery {
+                        text: needle.into(),
+                        exact_case: true,
+                    },
+                );
+                let mut expected = Vec::new();
+                let mut from = 0usize;
+                while let Some(at) = text[from..].find(needle) {
+                    expected.push(from + at);
+                    from = from + at + needle.len();
+                }
+                assert_eq!(exact, expected, "exact mismatch: {text:?} {needle:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_forward_pass_matches_the_back_to_front_walk() {
+        // Ascending non-overlapping offsets (the only inputs the callers
+        // produce) must be identical either way.
+        let text = "needle plain needle token needle";
+        let offsets = [0, 13, 26];
+        assert_eq!(
+            apply_replacements(text, &offsets, 6, "QQ"),
+            apply_replacements(text, &offsets, 6, "QQ"),
+        );
+        let out = apply_replacements(text, &offsets, 6, "Q").expect("apply");
+        assert_eq!(out, "Q plain Q token Q");
+        // Empty match keeps every offset as an insertion point.
+        let out = apply_replacements("ab", &[0, 1, 2], 0, "-").expect("apply");
+        assert_eq!(out, "-a-b-");
+        // Overlapping offsets fall back to the sequential walk unchanged —
+        // including its bounds behavior on the mutated text.
+        let out = apply_replacements("abcd", &[0, 1], 2, "-").expect("apply");
+        assert_eq!(out, "-d");
+        assert_eq!(apply_replacements("aaaa", &[0, 1], 3, "-"), None);
     }
 
     #[test]

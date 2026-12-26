@@ -25,6 +25,10 @@ debug = 0
 # Costs CPU on a cold build, saves it on every test run.
 [profile.dev.package."serde_json"]
 opt-level = 3
+[profile.dev.package."memchr"]
+opt-level = 3
+[profile.dev.package."ryu"]
+opt-level = 3
 [profile.dev.package."pulldown-cmark"]
 opt-level = 3
 [profile.dev.package."png"]

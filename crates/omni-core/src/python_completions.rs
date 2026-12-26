@@ -86,25 +86,32 @@ pub fn word_before(text: &str, offset: usize) -> Option<&str> {
 /// Identifiers in the document that extend `word` (a strict-prefix match,
 /// never the whole query, never a pure number), with how often each occurs.
 ///
-/// Single byte scan: [`is_word_char`] is ASCII-only, so a multi-byte scalar's
-/// bytes are all non-word bytes and byte boundaries coincide exactly with the
+/// Candidate-skip scan: a matching word must begin with the query's first
+/// byte, so the scan jumps between occurrences of that byte (SIMD `memchr`)
+/// instead of walking every byte. A hit is a word start only when the byte
+/// before it is not a word character; the word's extent is then scanned
+/// directly. [`is_word_char`] is ASCII-only, so a multi-byte scalar's bytes
+/// are all non-word bytes and byte boundaries coincide exactly with the
 /// char boundaries a `char_indices` walk would find. Only prefix-matching
 /// words enter the map, which keeps it small on real queries.
 fn matching_identifier_frequencies<'a>(text: &'a str, word: &str) -> Vec<(&'a str, usize)> {
     let bytes = text.as_bytes();
     let mut frequencies = std::collections::HashMap::new();
-    let mut start: Option<usize> = None;
-    for (index, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_alphanumeric() || b == b'_' {
-            if start.is_none() {
-                start = Some(index);
-            }
-        } else if let Some(from) = start.take() {
-            count_matching_word(&mut frequencies, &text[from..index], word);
+    let Some(&first) = word.as_bytes().first() else {
+        return Vec::new();
+    };
+    for hit in memchr::memchr_iter(first, bytes) {
+        // A candidate must open a word: not preceded by a word character.
+        if hit > 0 && (bytes[hit - 1].is_ascii_alphanumeric() || bytes[hit - 1] == b'_') {
+            continue;
         }
-    }
-    if let Some(from) = start {
-        count_matching_word(&mut frequencies, &text[from..], word);
+        // The word must extend the query (strict prefix); the extent scan
+        // stops at the first non-word byte or end of text.
+        let mut end = hit;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        count_matching_word(&mut frequencies, &text[hit..end], word);
     }
     frequencies.into_iter().collect()
 }
@@ -329,6 +336,57 @@ mod tests {
         let text = "print print print";
         let candidates = completions(text, "pri");
         assert_eq!(candidates, vec!["print"]);
+    }
+
+    /// The original whole-byte scan, kept for the differential check
+    /// against the memchr candidate-skip scan.
+    fn legacy_matching_frequencies<'a>(text: &'a str, word: &str) -> Vec<(&'a str, usize)> {
+        let bytes = text.as_bytes();
+        let mut frequencies = std::collections::HashMap::new();
+        let mut start: Option<usize> = None;
+        for (index, &b) in bytes.iter().enumerate() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                if start.is_none() {
+                    start = Some(index);
+                }
+            } else if let Some(from) = start.take() {
+                count_matching_word(&mut frequencies, &text[from..index], word);
+            }
+        }
+        if let Some(from) = start {
+            count_matching_word(&mut frequencies, &text[from..], word);
+        }
+        frequencies.into_iter().collect()
+    }
+
+    #[test]
+    fn candidate_scan_matches_the_legacy_scan() {
+        // Sorting makes the comparison independent of the HashMap iteration
+        // order both paths share.
+        fn sorted(mut freq: Vec<(&str, usize)>) -> Vec<(&str, usize)> {
+            freq.sort_unstable();
+            freq
+        }
+        let corpus = [
+            "",
+            "get gets getx getter forget gadget get",
+            "_get 9get xgetx get2 get_ get",
+            "🦀 get café get9 ",
+            "g g g get",
+            "getget",
+            "get\nget\rget\tget",
+            "123 1234 x123",
+            "GET Get gEt",
+        ];
+        for text in corpus {
+            for word in ["get", "g", "1", "G", "_"] {
+                assert_eq!(
+                    sorted(matching_identifier_frequencies(text, word)),
+                    sorted(legacy_matching_frequencies(text, word)),
+                    "scan mismatch: text={text:?} word={word:?}"
+                );
+            }
+        }
     }
 }
 

@@ -40,7 +40,9 @@ fn tree_items(tree: &JsonTree) -> Vec<TreeItem> {
 /// Read and parse the on-disk file into a bounded [`JsonTree`]. GPUI-free.
 /// The input is bounded by the editor's 16 MiB gate (shared via
 /// [`omni_core::store::read_text`]), so an over-cap file fails into the
-/// error card instead of ballooning RSS on the background thread.
+/// error card instead of ballooning RSS on the background thread. The tree
+/// builds straight from the text; on a parse failure serde re-runs so the
+/// error card keeps its exact message.
 fn load_tree(path: &Path) -> Result<JsonTree, String> {
     let text = omni_core::store::read_text(path).map_err(|e| {
         format!(
@@ -48,6 +50,9 @@ fn load_tree(path: &Path) -> Result<JsonTree, String> {
             crate::file_watch::short_error(&e.to_string(), "unknown error")
         )
     })?;
+    if let Ok(tree) = omni_core::json::tree_from_str(&text) {
+        return Ok(tree);
+    }
     let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
         format!(
             "Invalid JSON: {}",

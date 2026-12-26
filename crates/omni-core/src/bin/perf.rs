@@ -1071,11 +1071,10 @@ fn main() {
         assert!(tree.truncated, "tree fixture spends its full budget");
         let tree_nodes = count_tree_nodes(&tree.root);
         registry.push(entry("json_tree_model_2mib", tree_nodes, || {
-            // Includes the serde parse: the app builds the Value first, then
-            // hands it to the bounded tree builder.
-            let value: serde_json::Value =
-                serde_json::from_str(&json2).expect("parse json fixture");
-            let tree = json::tree_model_with_limit(&value, TREE_NODES);
+            // The app builds the tree straight from the text (json_tree.rs
+            // tree_from_str), with no intermediate serde Value.
+            let tree =
+                json::tree_from_str_with_limit(&json2, TREE_NODES).expect("parse json fixture");
             assert!(tree.truncated, "tree fixture spends its full budget");
         }));
     }

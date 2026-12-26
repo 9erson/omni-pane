@@ -16,6 +16,48 @@ impl TextMetrics {
     /// Compute line, word, character, and byte counts for `text`.
     /// Empty text reports 1 line, 0 words, 0 chars, 0 bytes (matching editors).
     pub fn from_text(text: &str) -> Self {
+        // ASCII fast path: one byte pass computes everything. For ASCII text
+        // a byte is a char, and the ASCII Unicode `White_Space` set is
+        // exactly what `char::is_whitespace` accepts, so the word count is
+        // `split_whitespace`'s count and the char count is the byte count.
+        // An empty text still reports 1 line.
+        if text.is_ascii() {
+            let raw = text.as_bytes();
+            let mut lines = 1usize;
+            let mut words = 0usize;
+            let mut in_word = false;
+            let mut i = 0usize;
+            while i < raw.len() {
+                match raw[i] {
+                    b'\r' => {
+                        lines += 1;
+                        in_word = false;
+                        // A `\r\n` pair is one break: consume the `\n`.
+                        if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'\n' => {
+                        lines += 1;
+                        in_word = false;
+                    }
+                    b' ' | b'\t' | 0x0B | 0x0C => in_word = false,
+                    _ => {
+                        if !in_word {
+                            words += 1;
+                            in_word = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            return Self {
+                lines,
+                words,
+                chars: raw.len(),
+                bytes: raw.len(),
+            };
+        }
         let bytes = text.len();
         let chars = text.chars().count();
         let words = text.split_whitespace().count();
@@ -602,6 +644,76 @@ pub fn format_bytes_verbose(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original three-pass implementation, kept for the differential
+    /// check against the ASCII fast path.
+    fn legacy_metrics(text: &str) -> TextMetrics {
+        let bytes = text.len();
+        let chars = text.chars().count();
+        let words = text.split_whitespace().count();
+        let lines = if text.is_empty() {
+            1
+        } else {
+            let mut count = 1usize;
+            let raw = text.as_bytes();
+            let mut i = 0;
+            while i < raw.len() {
+                if raw[i] == b'\r' {
+                    count += 1;
+                    if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                        i += 1;
+                    }
+                } else if raw[i] == b'\n' {
+                    count += 1;
+                }
+                i += 1;
+            }
+            count
+        };
+        TextMetrics {
+            lines,
+            words,
+            chars,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_the_legacy_metrics() {
+        let corpus = [
+            "",
+            "hello world",
+            "a\r\nb\nc\rd",
+            "  spaced\tout\u{0B}text\u{0C}here  ",
+            "one",
+            "\n",
+            "\r\n\r\n",
+            "word word\tword\n\nword",
+            "trailing space ",
+            " leading\n",
+            "a\r\rb",
+        ];
+        for text in corpus {
+            assert!(text.is_ascii(), "corpus entry must take the fast path");
+            assert_eq!(
+                TextMetrics::from_text(text),
+                legacy_metrics(text),
+                "fast path mismatch: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_fallback_matches_the_legacy_metrics() {
+        for text in ["café résumé\n🚀", "日本語 テキスト\r\n次"] {
+            assert!(!text.is_ascii(), "corpus entry must take the fallback");
+            assert_eq!(
+                TextMetrics::from_text(text),
+                legacy_metrics(text),
+                "fallback mismatch: {text:?}"
+            );
+        }
+    }
 
     #[test]
     fn scores_show_their_position_or_their_size() {

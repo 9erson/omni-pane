@@ -335,26 +335,51 @@ pub fn base64_decode(text: &str, range: Option<(usize, usize)>) -> Result<String
         // group yields exactly three bytes and leaves the bit accumulator
         // empty, so handing a later failure (padding or an invalid byte)
         // to the scalar walk from that quad's start reproduces the original
-        // semantics exactly.
+        // semantics exactly. Groups go out two at a time as one six-byte
+        // write: two triples packed into a `u64`.
         let mut from = bytes.len() - bytes.len() % 4;
-        for (quad_index, quad) in bytes.chunks_exact(4).enumerate() {
+        let full_quads = bytes.len() / 4;
+        let decode_triple = |quad: &[u8]| -> Option<u32> {
             let v0 = BASE64_DECODE[quad[0] as usize];
             let v1 = BASE64_DECODE[quad[1] as usize];
             let v2 = BASE64_DECODE[quad[2] as usize];
             let v3 = BASE64_DECODE[quad[3] as usize];
             // Valid values are 0..=63, so the OR dips below 64 only when
             // all four decoded cleanly.
-            if (v0 | v1 | v2 | v3) < 64 {
-                let triple = (u32::from(v0) << 18)
-                    | (u32::from(v1) << 12)
-                    | (u32::from(v2) << 6)
-                    | u32::from(v3);
-                buffer.push((triple >> 16) as u8);
-                buffer.push((triple >> 8) as u8);
-                buffer.push(triple as u8);
+            ((v0 | v1 | v2 | v3) < 64).then(|| {
+                (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3)
+            })
+        };
+        let mut quad_index = 0usize;
+        while quad_index + 2 <= full_quads {
+            let pair = &bytes[quad_index * 4..quad_index * 4 + 8];
+            match (decode_triple(&pair[..4]), decode_triple(&pair[4..])) {
+                (Some(a), Some(b)) => {
+                    // In big-endian form the packed value's middle six
+                    // bytes are a's three output bytes followed by b's.
+                    let packed = (u64::from(a) << 24) | u64::from(b);
+                    buffer.extend_from_slice(&packed.to_be_bytes()[2..]);
+                    quad_index += 2;
+                }
+                (None, _) => {
+                    from = quad_index * 4;
+                    quad_index = full_quads; // hand the rest to the scalar walk
+                }
+                (first, None) => {
+                    // The first quad was valid and stays emitted; the
+                    // scalar walk re-decodes from the bad quad onward.
+                    buffer.extend_from_slice(&first.unwrap().to_be_bytes()[1..]);
+                    from = (quad_index + 1) * 4;
+                    quad_index = full_quads;
+                }
+            }
+        }
+        if quad_index < full_quads {
+            let quad = &bytes[quad_index * 4..quad_index * 4 + 4];
+            if let Some(triple) = decode_triple(quad) {
+                buffer.extend_from_slice(&triple.to_be_bytes()[1..]);
             } else {
                 from = quad_index * 4;
-                break;
             }
         }
         base64_decode_scalar(input, &mut buffer, from)?;
@@ -598,6 +623,31 @@ mod tests {
             base64_decode("Zg=", None),
             Err(TransformError::Base64Decode)
         );
+    }
+
+    #[test]
+    fn base64_paired_quad_path_matches_the_scalar_walk() {
+        // Every length crosses the pair/tail boundary differently: an even
+        // quad count takes the packed path, an odd one the single-quad
+        // tail.
+        for n in 0..64usize {
+            let plain: String = "abcdefgh123".repeat(n / 11 + 1)[..n].to_string();
+            let encoded = base64_encode(&plain, None);
+            assert_eq!(
+                base64_decode(&encoded, None).unwrap(),
+                plain,
+                "round trip failed at length {n}"
+            );
+        }
+        // An invalid quad mid-way hands the rest to the scalar walk: same
+        // error either way, and a leading-valid pair decodes identically
+        // before the scalar walk re-decodes it.
+        assert_eq!(
+            base64_decode("Zm9vYmFy!unk", None),
+            Err(TransformError::Base64Decode)
+        );
+        assert_eq!(base64_decode("Zm9vYmFy", None).unwrap(), "foobar");
+        assert_eq!(base64_decode("Zm9vYg==", None).unwrap(), "foob");
     }
 
     #[test]

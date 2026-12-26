@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 omni-core = { path = "../omni-core" }
+# SIMD byte search for the literal find/replace engine.
+memchr = "2"
 # GPUI and its component library move together (#676); exact pins.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
