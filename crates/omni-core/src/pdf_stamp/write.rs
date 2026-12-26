@@ -6,24 +6,28 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use super::geometry::PageFrame;
 use crate::pdf_markup_record::inherited;
 
+/// The page's `/CropBox`, `/MediaBox` or other inherited box as
+/// `[left, bottom, right, top]`.
+pub(crate) fn page_box(doc: &Document, page: ObjectId, key: &[u8]) -> Option<[f64; 4]> {
+    let array = inherited(doc, page, key)?.as_array().ok()?;
+    let n: Vec<f64> = array
+        .iter()
+        .filter_map(|v| doc.dereference(v).ok()?.1.as_float().ok())
+        .map(f64::from)
+        .collect();
+    (n.len() == 4).then(|| {
+        [
+            n[0].min(n[2]),
+            n[1].min(n[3]),
+            n[0].max(n[2]),
+            n[1].max(n[3]),
+        ]
+    })
+}
+
 /// The page's visible box (`/CropBox` within `/MediaBox`) and `/Rotate`.
 pub fn frame(doc: &Document, page: ObjectId) -> PageFrame {
-    let boxed = |key: &[u8]| {
-        let array = inherited(doc, page, key)?.as_array().ok()?;
-        let n: Vec<f64> = array
-            .iter()
-            .filter_map(|v| doc.dereference(v).ok()?.1.as_float().ok())
-            .map(f64::from)
-            .collect();
-        (n.len() == 4).then(|| {
-            [
-                n[0].min(n[2]),
-                n[1].min(n[3]),
-                n[0].max(n[2]),
-                n[1].max(n[3]),
-            ]
-        })
-    };
+    let boxed = |key: &[u8]| page_box(doc, page, key);
     let media = boxed(b"MediaBox").unwrap_or([0., 0., 612., 792.]);
     let bounds = boxed(b"CropBox")
         .map(|c| {

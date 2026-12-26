@@ -757,7 +757,7 @@ fn resolve_dict<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Diction
 }
 
 /// A page's effective resources: its own, else the nearest ancestor's.
-fn inherited_resources(doc: &Document, page: ObjectId) -> Dictionary {
+pub(crate) fn inherited_resources(doc: &Document, page: ObjectId) -> Dictionary {
     let mut node = doc.get_dictionary(page).ok();
     for _ in 0..64 {
         let Some(dict) = node else { break };

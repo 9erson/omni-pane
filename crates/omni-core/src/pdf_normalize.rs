@@ -5,6 +5,9 @@ use std::collections::HashSet;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
+use crate::pdf_markup_record::inherited;
+use crate::pdf_stamp::write::frame;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageSize {
     /// The first page of the document, as displayed.
@@ -86,59 +89,19 @@ fn number(doc: &Document, object: &Object) -> Option<f64> {
     object.as_float().ok().map(f64::from)
 }
 
-fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
-    let mut at = page;
-    let mut seen = HashSet::new();
-    while seen.insert(at) {
-        let node = doc.get_dictionary(at).ok()?;
-        if let Ok(value) = node.get(key) {
-            return doc.dereference(value).ok().map(|(_, v)| v);
-        }
-        at = node.get(b"Parent").and_then(Object::as_reference).ok()?;
-    }
-    None
-}
-
-fn rectangle(doc: &Document, object: &Object) -> Option<(f64, f64, f64, f64)> {
-    let v: Vec<f64> = doc
-        .dereference(object)
-        .ok()?
-        .1
-        .as_array()
-        .ok()?
-        .iter()
-        .filter_map(|n| number(doc, n))
-        .collect();
-    let [a, b, c, d] = v[..] else {
-        return None;
-    };
-    Some((a.min(c), b.min(d), a.max(c), b.max(d)))
+fn array(values: impl IntoIterator<Item = f64>) -> Object {
+    Object::Array(values.into_iter().map(|v| (v as f32).into()).collect())
 }
 
 /// The part of a page that shows, and its quarter turns.
 fn visible(doc: &Document, page: ObjectId) -> ((f64, f64, f64, f64), i64) {
-    let boxed = |key| inherited(doc, page, key).and_then(|o| rectangle(doc, o));
-    let media = boxed(b"MediaBox").unwrap_or((0., 0., 612., 792.));
-    let shown = boxed(b"CropBox")
-        .map(|c| {
-            (
-                c.0.max(media.0),
-                c.1.max(media.1),
-                c.2.min(media.2),
-                c.3.min(media.3),
-            )
-        })
-        .filter(|c| c.0 < c.2 && c.1 < c.3)
-        .unwrap_or(media);
+    let [l, b, r, t] = frame(doc, page).bounds;
+    // Truncating, unlike `frame`'s quarters: an invalid -45 stays unturned.
     let turns = inherited(doc, page, b"Rotate")
         .and_then(|o| o.as_i64().ok())
         .unwrap_or(0)
         / 90;
-    (shown, turns)
-}
-
-fn array(values: impl IntoIterator<Item = f64>) -> Object {
-    Object::Array(values.into_iter().map(|v| (v as f32).into()).collect())
+    ((l, b, r, t), turns)
 }
 
 /// Move an annotation's rectangle and point lists with its page.

@@ -8,6 +8,7 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use crate::pdf_extract::load_unprotected;
+use crate::pdf_redact::inherited_resources;
 
 const FAILED: &str = "Cannot separate this PDF's hidden layers";
 
@@ -81,24 +82,6 @@ fn hidden_groups(doc: &Document) -> HashSet<ObjectId> {
     } else {
         references(doc, config, b"OFF").into_iter().collect()
     }
-}
-
-fn inherited_resources(doc: &Document, page: ObjectId) -> Dictionary {
-    let mut node = page;
-    // Bounded against a cyclic page tree.
-    for _ in 0..64 {
-        let Ok(dict) = doc.get_dictionary(node) else {
-            break;
-        };
-        if let Some(found) = entry(doc, dict, b"Resources").and_then(|r| r.as_dict().ok()) {
-            return found.clone();
-        }
-        match dict.get(b"Parent").and_then(Object::as_reference) {
-            Ok(parent) => node = parent,
-            Err(_) => break,
-        }
-    }
-    Dictionary::new()
 }
 
 struct Cleaner {
