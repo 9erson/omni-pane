@@ -239,7 +239,7 @@ impl InspectorPreview {
             } => Self::Card {
                 icon: IconName::Frame,
                 badge: container.clone(),
-                subtitle: join(vec![format_bytes(*file_size), "Playback pending".into()]),
+                subtitle: format_bytes(*file_size),
             },
             TabSummary::Editor { language, metrics } => Self::Card {
                 icon: IconName::File,

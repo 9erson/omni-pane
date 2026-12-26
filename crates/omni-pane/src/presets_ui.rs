@@ -143,8 +143,9 @@ impl Workspace {
         }
         self.preset_manager.reported_error = error.clone();
         if let Some(error) = error {
-            self.report_failure(
+            self.report_private_failure(
                 format!("presets.toml was ignored; built-in presets still work. {error}"),
+                "presets.toml was ignored",
                 cx,
             );
         }

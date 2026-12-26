@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::document_text::SaveVerdict;
 use crate::document_text::{
-    Align, Block, Cell, Document, ListKind, ListMark, Paragraph, Run, RunStyle, Source, merge_runs,
-    parse_color, preserves, storable_text,
+    Align, Block, Cell, Document, Emphasis, ListKind, ListMark, Paragraph, Run, RunStyle, Source,
+    merge_runs, parse_color, preserves, storable_text,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -48,6 +48,9 @@ pub struct OdtDocument {
     /// Source indices of the runs and pictures the document hides. They stay
     /// in the model, so a save keeps them; print output leaves them out.
     pub hidden: std::collections::HashSet<usize>,
+    /// Emphasis named styles add, by the source index of the runs they reach.
+    /// The model leaves it out, so a save never writes it into the text.
+    pub styled: std::collections::HashMap<usize, Emphasis>,
 }
 
 /// Classifies whether a save would honestly preserve the document. Any
@@ -155,14 +158,20 @@ pub(crate) fn styles_of(xml: &str) -> Result<Styles> {
     Ok(read_styles(roxmltree::Document::parse(xml)?.root_element()))
 }
 
-/// `(is paragraph family, style name)` to whether the style hides its text,
-/// if it says, and its parent style.
-type Visibility<'a> = std::collections::HashMap<(bool, &'a str), (Option<bool>, Option<&'a str>)>;
+/// What one style of the package says itself, and its parent style.
+struct NamedStyle<'a> {
+    hidden: Option<bool>,
+    text: TextProps,
+    parent: Option<&'a str>,
+}
 
-fn read_visibility<'a, 'i>(
+/// Every text and paragraph style, by `(is paragraph family, style name)`.
+type NamedStyles<'a> = std::collections::HashMap<(bool, &'a str), NamedStyle<'a>>;
+
+fn read_named_styles<'a, 'i>(
     root: roxmltree::Node<'a, 'i>,
     container: &str,
-    out: &mut Visibility<'a>,
+    out: &mut NamedStyles<'a>,
 ) {
     for styles in root
         .children()
@@ -184,26 +193,69 @@ fn read_visibility<'a, 'i>(
                 .find_map(|n| n.attribute((NS_TEXT, "display")))
                 .map(|display| display == "none");
             let parent = style.attribute((NS_STYLE, "parent-style-name"));
-            out.insert((family == "paragraph", name), (hidden, parent));
+            let text = auto_style_of(style).text;
+            let named = NamedStyle {
+                hidden,
+                text,
+                parent,
+            };
+            out.insert((family == "paragraph", name), named);
         }
     }
 }
 
-/// The first style along the parent chain that says, if any.
-fn hides<'a>(styles: &Visibility<'a>, paragraph: bool, name: Option<&'a str>) -> Option<bool> {
+/// The answer of the first style along the parent chain that has one.
+fn inherited<'a>(
+    styles: &NamedStyles<'a>,
+    paragraph: bool,
+    name: Option<&'a str>,
+    says: impl Fn(&NamedStyle) -> Option<bool>,
+) -> Option<bool> {
     if styles.is_empty() {
         return None;
     }
     let mut name = name?;
     // Bounded, so a cyclic chain ends.
     for _ in 0..32 {
-        let (hidden, parent) = styles.get(&(paragraph, name))?;
-        if hidden.is_some() {
-            return *hidden;
+        let style = styles.get(&(paragraph, name))?;
+        let said = says(style);
+        if said.is_some() {
+            return said;
         }
-        name = (*parent)?;
+        name = style.parent?;
     }
     None
+}
+
+fn hides<'a>(styles: &NamedStyles<'a>, paragraph: bool, name: Option<&'a str>) -> Option<bool> {
+    inherited(styles, paragraph, name, |style| style.hidden)
+}
+
+/// `outer` as the named style and its parents change it.
+fn emphasis<'a>(
+    styles: &NamedStyles<'a>,
+    paragraph: bool,
+    name: Option<&'a str>,
+    outer: Emphasis,
+) -> Emphasis {
+    let on = |says: fn(&TextProps) -> Option<bool>, outer| {
+        inherited(styles, paragraph, name, |style| says(&style.text)).unwrap_or(outer)
+    };
+    Emphasis {
+        bold: on(|text| text.bold, outer.bold),
+        italic: on(|text| text.italic, outer.italic),
+        underline: on(|text| text.underline, outer.underline),
+        strikethrough: on(|text| text.strikethrough, outer.strikethrough),
+    }
+}
+
+fn own_emphasis(style: &RunStyle) -> Emphasis {
+    Emphasis {
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+        strikethrough: style.strikethrough,
+    }
 }
 
 /// Byte offset of every inline frame in its paragraph's text, by the
@@ -225,11 +277,11 @@ fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameO
         "content.xml has no OpenDocument content root"
     );
     let styles = read_styles(root);
-    let mut visibility = Visibility::new();
+    let mut named = NamedStyles::new();
     if let Some(common) = common_doc.as_ref() {
-        read_visibility(common.root_element(), "styles", &mut visibility);
+        read_named_styles(common.root_element(), "styles", &mut named);
     }
-    read_visibility(root, "automatic-styles", &mut visibility);
+    read_named_styles(root, "automatic-styles", &mut named);
     let body = root
         .children()
         .find(|node| node.is_element() && node.has_tag_name((NS_OFFICE, "body")))
@@ -246,9 +298,11 @@ fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameO
         frames: Vec::new(),
         frame_offsets: FrameOffsets::new(),
         truncated: false,
-        visibility,
+        named,
         hiding: false,
         hidden: Default::default(),
+        look: Emphasis::default(),
+        styled: Default::default(),
     };
     parser.walk_body(&text);
     Ok((
@@ -258,6 +312,7 @@ fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameO
             },
             omissions: parser.omissions,
             hidden: parser.hidden,
+            styled: parser.styled,
         },
         parser.frame_offsets,
     ))
@@ -408,10 +463,13 @@ struct BodyParser<'a> {
     frames: Vec<Block>,
     frame_offsets: FrameOffsets,
     truncated: bool,
-    visibility: Visibility<'a>,
+    named: NamedStyles<'a>,
     /// Whether the inline content being read is hidden.
     hiding: bool,
     hidden: std::collections::HashSet<usize>,
+    /// The emphasis of the inline content being read, named styles included.
+    look: Emphasis,
+    styled: std::collections::HashMap<usize, Emphasis>,
 }
 
 impl<'a> BodyParser<'a> {
@@ -687,7 +745,13 @@ impl<'a> BodyParser<'a> {
                     ancestor.has_tag_name((NS_TEXT, "p")) || ancestor.has_tag_name((NS_TEXT, "h"))
                 }) == Some(*node)
         });
-        self.hiding = forced || hides(&self.visibility, true, style_name) == Some(true);
+        self.hiding = forced || hides(&self.named, true, style_name) == Some(true);
+        // The reading view has its own look for headings.
+        self.look = if node.has_tag_name((NS_TEXT, "h")) {
+            own_emphasis(&base)
+        } else {
+            emphasis(&self.named, true, style_name, own_emphasis(&base))
+        };
         let mut runs = Vec::new();
         // Leading white space collapses away like any other run of it.
         let mut space = true;
@@ -711,6 +775,11 @@ impl<'a> BodyParser<'a> {
             && let Some(index) = style.source.index()
         {
             self.hidden.insert(index);
+        }
+        if self.look != own_emphasis(&style)
+            && let Some(index) = style.source.index()
+        {
+            self.styled.insert(index, self.look);
         }
         for child in node.children() {
             if child.is_text() {
@@ -766,9 +835,11 @@ impl<'a> BodyParser<'a> {
                 }
                 let outer = self.hiding;
                 let name = child.attribute((NS_TEXT, "style-name"));
-                self.hiding = hides(&self.visibility, false, name).unwrap_or(outer);
+                self.hiding = hides(&self.named, false, name).unwrap_or(outer);
+                let outer_look = self.look;
+                self.look = emphasis(&self.named, false, name, outer_look);
                 self.inline_into(&child, &inner, runs, space);
-                self.hiding = outer;
+                (self.hiding, self.look) = (outer, outer_look);
             } else if child.has_tag_name((NS_TEXT, "a")) {
                 let mut inner = style.clone();
                 match child.attribute((NS_XLINK, "href")) {
@@ -942,8 +1013,6 @@ pub fn save_odt_guarded(
     validate_model(model)?;
     guard(None)?;
     let file = File::open(path).context("Cannot open the ODT file")?;
-    let permissions = file.metadata()?.permissions();
-    ensure!(!permissions.readonly(), "This ODT document is read-only");
     let mut src = zip::ZipArchive::new(file).context("Not a readable ODT package")?;
     let mimetype = read_member(&mut src, MIMETYPE_XML)?;
     let mimetype = String::from_utf8_lossy(&mimetype).trim().to_owned();
@@ -980,7 +1049,7 @@ pub fn save_odt_guarded(
             }
         }
         let file = writer.finish()?;
-        file.set_permissions(permissions)?;
+        crate::store::prepare_replacement(path, temp)?;
         file.sync_all()?;
         // Verify by re-parsing the staged package before the rename.
         let verified = read_odt(&fs::read(temp)?)?;
@@ -1129,6 +1198,7 @@ mod tests {
             doc,
             OdtDocument {
                 hidden: Default::default(),
+                styled: Default::default(),
                 model: Document {
                     blocks: vec![
                         Block::Heading {
@@ -1939,5 +2009,39 @@ mod tests {
                 assert_eq!(hidden, run.as_text() != "visible", "{}", run.as_text());
             }
         }
+    }
+
+    #[test]
+    fn named_styles_show_emphasis_without_entering_the_model() {
+        let common = r#"<?xml version="1.0"?><office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"><office:styles><style:style style:name="Strong_20_Emphasis" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style><style:style style:name="Emphasis" style:family="text"><style:text-properties fo:font-style="italic"/></style:style><style:style style:name="Heading" style:family="paragraph"><style:text-properties fo:font-weight="bold"/></style:style></office:styles></office:document-styles>"#;
+        let styles = r#"<style:style style:name="T1" style:family="text" style:parent-style-name="Strong_20_Emphasis"><style:text-properties fo:font-style="italic"/></style:style>"#;
+        let body = r#"<text:h text:style-name="Heading" text:outline-level="1">H</text:h><text:p>a<text:span text:style-name="Strong_20_Emphasis">b</text:span><text:span text:style-name="Emphasis">c</text:span><text:span text:style-name="T1">d</text:span></text:p>"#;
+        let package = fixture_with_styles(body, styles, &[(STYLES_XML, common.as_bytes())]);
+        let doc = read_odt(&package).unwrap();
+        assert!(
+            doc.model.blocks[0].runs().unwrap()[0]
+                .style()
+                .source
+                .index()
+                .is_some_and(|i| !doc.styled.contains_key(&i)),
+            "headings keep their look"
+        );
+        let runs = doc.model.blocks[1].runs().unwrap();
+        let shown: Vec<_> = (runs.iter())
+            .map(|run| {
+                let look = run.style().source.index().and_then(|i| doc.styled.get(&i));
+                (run.as_text(), look.map(|look| (look.bold, look.italic)))
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("a", None),
+                ("b", Some((true, false))),
+                ("c", Some((false, true))),
+                ("d", Some((true, true))),
+            ]
+        );
+        assert!(!runs[1].style().bold, "a save must not write it as its own");
     }
 }

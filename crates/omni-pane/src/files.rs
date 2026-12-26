@@ -110,6 +110,8 @@ pub enum FileEvent {
     Navigated(PathBuf),
     Terminal(PathBuf),
     Renamed(PathBuf, PathBuf),
+    /// This item went to the Trash, by a command or by undoing its creation.
+    Removed(PathBuf),
     /// A single item moved to Trash; the shell pushes the clickable
     /// Undo toast. `undo_id` names the undo entry (0 = none).
     Trashed {
@@ -223,6 +225,8 @@ impl Focusable for Files {
         self.focus.clone()
     }
 }
+
+const BUSY: &str = "Another file operation is in progress";
 
 const VOLUME_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -499,6 +503,11 @@ pub struct Files {
     /// selected or the menu is dismissed. Ephemeral; never persisted.
     creation_menu_open: bool,
     edit: Option<(EditKind, PathBuf)>,
+    /// The submitted create or rename still running, with the window its
+    /// field had the keyboard in: a failure opens the field again.
+    submitted: Option<(EditKind, PathBuf, Option<gpui::AnyWindowHandle>)>,
+    /// A created or copied item to select once the listing shows it.
+    select_on_landing: Option<PathBuf>,
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
     favorites: Favorites,
@@ -789,6 +798,8 @@ impl Files {
             creation_menu_open: false,
             pending_row_menu: None,
             edit: None,
+            submitted: None,
+            select_on_landing: None,
             expanded: HashSet::new(),
             roots,
             favorites,
@@ -962,7 +973,9 @@ impl Files {
             return;
         }
         match operations::duplicate(&path) {
-            Ok(to) => self.run(Operation::Copy(path, to), None, cx),
+            Ok(to) => {
+                self.run(Operation::Copy(path, to), None, cx);
+            }
             Err(e) => {
                 self.error = Some(e.to_string());
                 cx.notify();
@@ -1014,22 +1027,25 @@ impl Files {
         id
     }
     /// Rename `path` to `new_name` in its parent directory through the shared
-    /// validation, collision check, and async no-clobber move funnel.
-    pub fn rename_item(&mut self, path: PathBuf, new_name: &str, cx: &mut Context<Self>) {
-        let current = name(&path);
-        match rename::validate_rename(&current, new_name) {
-            rename::RenameValidation::Unchanged => {}
-            rename::RenameValidation::Invalid(msg) => {
-                cx.emit(FileEvent::Error(msg.to_owned()));
+    /// validation, collision check, and async no-clobber move funnel. False
+    /// when the name was refused, which is reported.
+    pub fn rename_item(&mut self, path: PathBuf, new_name: &str, cx: &mut Context<Self>) -> bool {
+        let result = match rename::validate_rename(&name(&path), new_name) {
+            rename::RenameValidation::Unchanged => return true,
+            rename::RenameValidation::Invalid(msg) => Err(msg.to_owned()),
+            rename::RenameValidation::Valid(valid) => rename::check_collision(&path, &valid),
+        };
+        let started = result.and_then(|dest| {
+            if self.run(Operation::Move(path, dest), None, cx) {
+                Ok(())
+            } else {
+                Err(BUSY.to_owned())
             }
-            rename::RenameValidation::Valid(valid) => {
-                let parent = path.parent().unwrap_or(&path);
-                match rename::check_collision(parent, &valid) {
-                    Ok(dest) => self.run(Operation::Move(path, dest), None, cx),
-                    Err(msg) => cx.emit(FileEvent::Error(msg)),
-                }
-            }
+        });
+        if let Err(msg) = &started {
+            cx.emit(FileEvent::Error(msg.clone()));
         }
+        started.is_ok()
     }
     pub fn directory(&self) -> Option<PathBuf> {
         self.history.current().map(Path::to_path_buf)
@@ -1646,6 +1662,12 @@ impl Files {
                 // primary is repaired onto a survivor by the model. An empty
                 // selection has nothing to retain, so the present-path
                 // snapshot (a clone of every entry path) is skipped.
+                if let Some(path) = this.select_on_landing.take() {
+                    let selectable = listing::selectable_paths(&this.rows);
+                    if selectable.contains(&path) {
+                        this.selection.select_single(&path, &selectable);
+                    }
+                }
                 if this.selection.is_empty() {
                     if this.history.current().is_some() {
                         this.selected = None;
@@ -1677,7 +1699,7 @@ impl Files {
                 match intent {
                     Intent::Top => this.scroll.scroll_to_item(0, ScrollStrategy::Top),
                     Intent::CenterSelection | Intent::Keep => {
-                        if let Some(i) = this.index() {
+                        if let Some(i) = this.edit_slot().or_else(|| this.index()) {
                             this.scroll.scroll_to_item(i, ScrollStrategy::Center)
                         } else if intent == Intent::Keep {
                             this.selected = None
@@ -1921,6 +1943,7 @@ impl Files {
         self.reset(cx)
     }
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
         // Every entry into a directory tab here — drill-in, path entry, Up,
         // Back/Forward (#314) — is a user visit of the current folder.
         if let Some(dir) = self.history.current().map(Path::to_path_buf) {
@@ -1963,14 +1986,16 @@ impl Files {
     }
     /// Run `op` asynchronously. `undo_id` names the undo entry to drop on
     /// success (an explicit undo); `None` pushes the inverse as a new
-    /// undoable entry instead.
-    fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) {
+    /// undoable entry instead. False when another operation is in the way.
+    fn run(&mut self, op: Operation, undo_id: Option<u64>, cx: &mut Context<Self>) -> bool {
         let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
-            self.error = Some("Another file operation is in progress".into());
+            self.error = Some(BUSY.into());
             cx.notify();
-            return;
+            return false;
         };
         self.busy = true;
+        // What an earlier operation reported is over.
+        self.error = None;
         // An accepted undo run registers its paths on the process-wide
         // sequencer first, so every operation task dispatched earlier — on
         // this or any other surface — observes the undo and aborts before
@@ -1991,14 +2016,23 @@ impl Files {
         });
         cx.spawn(async move |weak, cx| {
             let (op, result) = work.await;
-            let _ = weak.update(cx, |this, cx| {
+            let reopened = weak.update(cx, |this, cx| {
                 this.busy = false;
+                let submitted = this.submitted.take();
+                let mut reopened = None;
                 match result {
                     Err(e) => {
                         let msg = e.to_string();
                         this.error = Some(msg.clone());
                         if matches!(op, Operation::Move(_, _)) {
                             cx.emit(FileEvent::Error(msg));
+                        }
+                        // The field still holds what was typed.
+                        if let Some((kind, path, window)) = submitted
+                            && this.edit.is_none()
+                        {
+                            this.edit = Some((kind, path));
+                            reopened = window.map(|window| (window, this.input.clone()));
                         }
                     }
                     Ok(inverse) => {
@@ -2024,7 +2058,12 @@ impl Files {
                             cx.emit(FileEvent::Trashed { name, undo_id });
                         }
                         match selection {
-                            Some(sel) => this.selected = Some(sel),
+                            Some(sel) => {
+                                if matches!(op, Operation::Create(..) | Operation::Copy(..)) {
+                                    this.select_on_landing = Some(sel.clone());
+                                }
+                                this.selected = Some(sel);
+                            }
                             // A forward user-initiated trash advances to the
                             // next surviving row so keyboard triage keeps
                             // moving. An undo replay must not: its inverse
@@ -2038,14 +2077,24 @@ impl Files {
                             None => {}
                         }
                         cx.emit(FileEvent::Changed);
-                        this.refresh(cx)
+                        this.refresh(cx);
+                        if let Operation::Create(path, false) = &op {
+                            cx.emit(FileEvent::Open(path.clone(), false));
+                        }
                     }
                 }
-                cx.notify()
+                cx.notify();
+                reopened
             });
+            if let Ok(Some((window, input))) = reopened {
+                let _ = window.update(cx, |_, w, cx| {
+                    input.update(cx, |input, cx| input.focus(w, cx));
+                });
+            }
         })
         .detach();
-        cx.notify()
+        cx.notify();
+        true
     }
     /// Advance selection to the next surviving row after trashing so
     /// keyboard triage keeps cycling through the listing.
@@ -2160,6 +2209,7 @@ impl Files {
                 (Some(p.clone()), false)
             }
             Operation::Trash(p) => {
+                cx.emit(FileEvent::Removed(p.clone()));
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.invalidate_under(p);
                     if let Some(parent) = p.parent() {
@@ -2199,11 +2249,12 @@ impl Files {
             return;
         }
         let Some(guard) = OperationGuard::acquire(cx, false).filter(|_| !self.busy) else {
-            self.error = Some("Another file operation is in progress".into());
+            self.error = Some(BUSY.into());
             cx.notify();
             return;
         };
         self.busy = true;
+        self.error = None;
         let total = ops.len();
         let ticket = operations::sequencer_dispatch();
         let work = cx.background_executor().spawn(async move {
@@ -2718,8 +2769,8 @@ impl Files {
         })
     }
 
-    /// Whether the shared inline input is open and holds keyboard focus, so
-    /// palette dispatch must not pull focus back to the active tab.
+    /// Whether the shared inline input is open and holds keyboard focus.
+    #[cfg(test)]
     pub(crate) fn inline_edit_focused(&self, w: &Window, cx: &App) -> bool {
         self.edit.is_some() && self.input.read(cx).focus_handle(cx).is_focused(w)
     }
@@ -2876,13 +2927,20 @@ impl Files {
         } else {
             PathBuf::from(&value)
         };
+        self.error = None;
+        let window_handle = refocus.then(|| window.window_handle());
         let result = (|| -> anyhow::Result<()> {
             match cmd {
-                NewFile | NewFolder => self.run(
-                    Operation::Create(child(&p, &value)?, cmd == NewFolder),
-                    None,
-                    cx,
-                ),
+                NewFile | NewFolder => {
+                    let path = child(&p, &value)?;
+                    anyhow::ensure!(
+                        std::fs::symlink_metadata(&path).is_err(),
+                        "\"{value}\" already exists"
+                    );
+                    let op = Operation::Create(path, cmd == NewFolder);
+                    anyhow::ensure!(self.run(op, None, cx), BUSY);
+                    self.submitted = Some((cmd, p, window_handle));
+                }
                 Rename => {
                     let current = name(&p);
                     match rename::validate_rename(&current, &value) {
@@ -2892,15 +2950,16 @@ impl Files {
                             anyhow::bail!("{msg}");
                         }
                         rename::RenameValidation::Valid(new_name) => {
-                            let parent = p.parent().unwrap_or(&p);
-                            let dest = match rename::check_collision(parent, &new_name) {
+                            let dest = match rename::check_collision(&p, &new_name) {
                                 Ok(dest) => dest,
                                 Err(msg) => {
                                     cx.emit(FileEvent::Error(msg.clone()));
                                     anyhow::bail!("{msg}");
                                 }
                             };
-                            self.run(Operation::Move(p.clone(), dest), None, cx);
+                            let op = Operation::Move(p.clone(), dest);
+                            anyhow::ensure!(self.run(op, None, cx), BUSY);
+                            self.submitted = Some((cmd, p, window_handle));
                         }
                     }
                 }
@@ -2928,15 +2987,13 @@ impl Files {
         })();
         if let Err(e) = result {
             self.error = Some(e.to_string());
-            if cmd == Rename {
+            // Return keeps the field and its text to correct; clicking away
+            // has put the keyboard elsewhere.
+            if cmd == Rename && !refocus {
                 self.edit = None;
-                if refocus {
-                    window.focus(&self.focus, cx);
-                }
             }
         } else {
             self.edit = None;
-            self.error = None;
             if refocus {
                 window.focus(&self.focus, cx)
             }
@@ -2989,6 +3046,6 @@ impl Files {
             },
             None,
             cx,
-        )
+        );
     }
 }

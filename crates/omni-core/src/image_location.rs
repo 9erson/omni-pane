@@ -260,13 +260,59 @@ fn scrub_iim(stream: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-struct Tiff<'a> {
-    bytes: &'a mut [u8],
-    little: bool,
+pub(crate) struct Tiff<'a> {
+    pub(crate) bytes: &'a mut [u8],
+    pub(crate) little: bool,
 }
 
-impl Tiff<'_> {
-    fn u16(&self, at: usize) -> Result<u16, String> {
+impl<'a> Tiff<'a> {
+    pub(crate) fn new(bytes: &'a mut [u8]) -> Result<Self, String> {
+        let little = match bytes.get(..4) {
+            Some(b"II*\0") => true,
+            Some(b"MM\0*") => false,
+            _ => return Err(PARSE_ERROR.into()),
+        };
+        Ok(Self { bytes, little })
+    }
+
+    /// The offset of each entry in the directory at `ifd`, which lies whole
+    /// within the bytes, next-directory link included.
+    pub(crate) fn entries(&self, ifd: usize) -> Result<Vec<usize>, String> {
+        let count = usize::from(self.u16(ifd)?);
+        let end = ifd + 2 + count * 12;
+        self.u32(end)?;
+        Ok((ifd + 2..end).step_by(12).collect())
+    }
+
+    pub(crate) fn put_u32(&mut self, at: usize, value: u32) -> Result<(), String> {
+        let raw = if self.little {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        };
+        self.bytes
+            .get_mut(at..at + 4)
+            .ok_or(PARSE_ERROR)?
+            .copy_from_slice(&raw);
+        Ok(())
+    }
+
+    /// Make `entry` one SHORT, or one LONG when the value needs it.
+    pub(crate) fn put_number(&mut self, entry: usize, value: u32) -> Result<(), String> {
+        // The type and the value share their words with the tag and padding.
+        let (tag, short) = (u32::from(self.u16(entry)?), value <= 0xFFFF);
+        let kind = if short { 3 } else { 4 };
+        let (head, value) = match (self.little, short) {
+            (true, _) => (tag | kind << 16, value),
+            (false, true) => (tag << 16 | kind, value << 16),
+            (false, false) => (tag << 16 | kind, value),
+        };
+        self.put_u32(entry, head)?;
+        self.put_u32(entry + 4, 1)?;
+        self.put_u32(entry + 8, value)
+    }
+
+    pub(crate) fn u16(&self, at: usize) -> Result<u16, String> {
         let b = self.bytes.get(at..at + 2).ok_or(PARSE_ERROR)?;
         let b = [b[0], b[1]];
         Ok(if self.little {
@@ -276,7 +322,7 @@ impl Tiff<'_> {
         })
     }
 
-    fn u32(&self, at: usize) -> Result<u32, String> {
+    pub(crate) fn u32(&self, at: usize) -> Result<u32, String> {
         let b = self.bytes.get(at..at + 4).ok_or(PARSE_ERROR)?;
         let b = [b[0], b[1], b[2], b[3]];
         Ok(if self.little {
@@ -287,7 +333,7 @@ impl Tiff<'_> {
     }
 
     /// The bytes of one entry's value, inline or out of line.
-    fn value(&self, entry: usize) -> Result<Range<usize>, String> {
+    pub(crate) fn value(&self, entry: usize) -> Result<Range<usize>, String> {
         let size = match self.u16(entry + 2)? {
             3 | 8 => 2,
             4 | 9 | 11 | 13 => 4,
@@ -329,12 +375,7 @@ impl Tiff<'_> {
 /// Scrub a TIFF structure (a whole TIFF file or an EXIF block) in place:
 /// unlink the GPS IFD and GeoTIFF tags and zero what they pointed at.
 fn scrub_tiff(bytes: &mut [u8], depth: u8) -> Result<(), String> {
-    let little = match bytes.get(..4) {
-        Some(b"II*\0") => true,
-        Some(b"MM\0*") => false,
-        _ => return Err(PARSE_ERROR.into()),
-    };
-    let tiff = Tiff { bytes, little };
+    let tiff = Tiff::new(bytes)?;
     let mut queue = vec![tiff.u32(4)? as usize];
     let mut seen = std::collections::HashSet::new();
     let mut doomed: Vec<Range<usize>> = Vec::new();
@@ -419,7 +460,7 @@ fn scrub_tiff(bytes: &mut [u8], depth: u8) -> Result<(), String> {
                 .flat_map(|i| tiff.bytes[ifd + 2 + i * 12..ifd + 14 + i * 12].to_vec())
                 .collect();
             let left = (count - remove.len()) as u16;
-            let (left, next) = if little {
+            let (left, next) = if tiff.little {
                 (left.to_le_bytes(), next.to_le_bytes())
             } else {
                 (left.to_be_bytes(), next.to_be_bytes())

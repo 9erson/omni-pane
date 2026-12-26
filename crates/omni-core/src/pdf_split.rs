@@ -304,7 +304,10 @@ pub fn run(
             });
         }
     }
-    let mut message = format!("Split into {} PDFs", staged.len());
+    let mut message = match staged.len() {
+        1 => "Split into 1 PDF".to_owned(),
+        count => format!("Split into {count} PDFs"),
+    };
     if let Some(notice) = notice {
         message = format!("{message} · {notice}");
     }

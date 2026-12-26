@@ -431,18 +431,22 @@ impl Workspace {
                         .aria_label(commands::tooltip_text("Close Tab", Command::Close, w))
                         .on_a11y_action(AccessibleAction::Click, on_press(cx, close))
                         .relative()
-                        .w(px(16.))
-                        .flex()
-                        .justify_center()
+                        .size(px(16.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when(dirty, |d| {
                             d.child(
                                 div()
                                     .absolute()
+                                    .inset_0()
                                     .flex()
+                                    .items_center()
                                     .justify_center()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("•")
+                                    .child(
+                                        div()
+                                            .size(px(8.))
+                                            .rounded_full()
+                                            .bg(cx.theme().muted_foreground),
+                                    )
                                     .when(dragging_tab.is_none(), |d| {
                                         d.group_hover("tab", |d| d.hidden())
                                     }),
@@ -451,7 +455,9 @@ impl Workspace {
                         .child(
                             div()
                                 .absolute()
+                                .inset_0()
                                 .flex()
+                                .items_center()
                                 .justify_center()
                                 .invisible()
                                 .when(dragging_tab.is_none(), |d| {
@@ -1343,7 +1349,11 @@ impl Render for Workspace {
         // #657: File > Export follows the active window's active tab.
         let exports_changed =
             w.is_window_active() && crate::menu_refresh::refresh_exports(&self.export_rows(w, cx));
-        if targets_changed || recents_changed || print_changed || exports_changed {
+        let find_changed = w.is_window_active()
+            && crate::menu_refresh::refresh_findable(
+                self.editor_tab(self.state.current()).is_some(),
+            );
+        if targets_changed || recents_changed || print_changed || exports_changed || find_changed {
             crate::commands::refresh_native_menus(cx);
         }
         let layout = if self.zen.is_on() {
@@ -2606,6 +2616,9 @@ impl Workspace {
             .gap_1()
             .children(pills)
             .children(self.activity_pills(cx))
+            .on_children_prepainted(|pills, window, cx| {
+                crate::native_overlay::report_pills(&pills, window, cx)
+            })
             .into_any_element()
     }
 

@@ -490,3 +490,94 @@ fn mkv_card_converts_and_streams_reach_the_inspector(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// A playable clip in the active window, with its workspace.
+fn open_clip(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui::WindowHandle<gpui_component::Root>,
+    gpui::Entity<Workspace>,
+    gpui::Entity<super::VideoView>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("clip.mp4");
+    let bytes = include_bytes!("../../../omni-core/src/video_convert/testdata/clip.mp4");
+    std::fs::write(&path, bytes).unwrap();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(
+            Store::open(std::path::Path::new(":memory:")).unwrap(),
+        ));
+        crate::commands::install(cx);
+    });
+    cx.executor().allow_parking();
+    let mut workspace = None;
+    let window = cx.add_window(|w, cx| {
+        let ws = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], w, cx));
+        workspace = Some(ws.clone());
+        gpui_component::Root::new(ws, w, cx)
+    });
+    let workspace = workspace.unwrap();
+    window.update(cx, |_, w, _| w.activate_window()).unwrap();
+    cx.run_until_parked();
+    let video = cx.update(|cx| {
+        let ws = workspace.read(cx);
+        ws.active_view().unwrap().as_video().unwrap().clone()
+    });
+    (dir, window, workspace, video)
+}
+
+#[gpui::test]
+fn a_player_attached_again_is_put_back_in_its_pane(cx: &mut TestAppContext) {
+    let (_dir, window, workspace, video) = open_clip(cx);
+    let placed = |cx: &mut TestAppContext| video.read_with(cx, |v, _| v.host.placed());
+    let pane = placed(cx).expect("the first frame places the player");
+    let run = |cx: &mut TestAppContext, command: Command| {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| ws.run(command, w, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    run(cx, Command::NewTab);
+    assert_eq!(placed(cx), None, "leaving the tab takes the player down");
+    run(cx, Command::PreviousTab);
+    assert_eq!(placed(cx), Some(pane));
+}
+
+#[gpui::test]
+fn the_player_ends_above_a_job_pill_while_it_shows(cx: &mut TestAppContext) {
+    use omni_core::jobs::{ConcurrencyClass, Job, JobKind};
+    let (_dir, window, _, video) = open_clip(cx);
+    let placed = |cx: &mut TestAppContext| video.read_with(cx, |v, _| v.host.placed().unwrap());
+    let pane = placed(cx);
+    let id = cx.update(|cx| {
+        let work = |_: &omni_core::jobs::JobContext, _: &std::path::Path| Ok(());
+        let items = vec!["item".into()];
+        let job = Job::new(
+            JobKind::Convert,
+            ConcurrencyClass::CpuBounded,
+            "Test",
+            items,
+            work,
+        );
+        crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.submit(job, cx))
+    });
+    cx.run_until_parked();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let pill = visual.debug_bounds("job-finished").expect("pill");
+    assert!(pill.top() < pane.bottom(), "the pill lies over the video");
+    let shorter = placed(cx);
+    assert_eq!(
+        (shorter.origin, shorter.size.width),
+        (pane.origin, pane.size.width)
+    );
+    assert!(shorter.bottom() < pill.top());
+    // The room comes back with the pill gone.
+    cx.update(|cx| crate::jobs::JobManager::global(cx).update(cx, |jobs, cx| jobs.dismiss(id, cx)));
+    cx.run_until_parked();
+    assert_eq!(placed(cx), pane);
+}

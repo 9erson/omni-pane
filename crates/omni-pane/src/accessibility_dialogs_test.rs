@@ -276,3 +276,43 @@ fn a_web_page_is_shown_again_once_a_dialog_closes(cx: &mut TestAppContext) {
     press(&opened, cx, "escape");
     assert!(shown(cx));
 }
+
+#[gpui::test]
+fn the_file_finder_has_its_own_title_and_says_when_nothing_matches(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt"], cx);
+    let tree = run(&opened, cx, Command::FindFile);
+    tree.node(Role::Dialog, "Find Workspace File");
+    let tree = press(&opened, cx, "q q z z");
+    assert!(announcements(&tree).contains(&"No matching files".to_owned()));
+}
+
+#[gpui::test]
+fn settings_refuses_a_shortcut_another_command_has(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt"], cx);
+    run(&opened, cx, Command::Settings);
+    opened
+        .1
+        .update(cx, |_, w, cx| {
+            opened.2.update(cx, |ws, cx| {
+                let Some(crate::commands::Overlay::Settings { bindings, .. }) = ws.overlay() else {
+                    panic!("settings are open");
+                };
+                let row = crate::command_registry::rebindable_shortcuts()
+                    .iter()
+                    .position(|(_, command)| *command == Command::Terminal)
+                    .unwrap();
+                let field = bindings[row].clone();
+                use crate::text_input::SetText as _;
+                field.update(cx, |field, cx| field.set_text("cmd-b", w, cx));
+            })
+        })
+        .unwrap();
+    // The search has the keyboard; it finds rows by the name they show.
+    let tree = press(&opened, cx, "n e w space t e r m i n a l");
+    let label = crate::command_registry::palette_label(&Command::Terminal).unwrap();
+    let row = tree.node(
+        Role::Button,
+        &format!("Used by Toggle Explorer for {label}"),
+    );
+    assert!(!row.is_actionable(), "it cannot be applied");
+}

@@ -64,6 +64,10 @@ args=(build --locked -p omni-pane --target-dir target)
 if [[ "$profile" == release ]]
 then
     args+=(--release)
+    # Logged at startup and with a panic. Release only: it is a build input,
+    # so setting it for debug would rebuild the app on every commit.
+    OMNI_PANE_COMMIT=$(git describe --always --dirty --exclude '*')
+    export OMNI_PANE_COMMIT
 fi
 cargo "${args[@]}"
 install -m 755 "target/$profile/omni-pane" "$contents/MacOS/omni-pane"

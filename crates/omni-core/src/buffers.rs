@@ -51,6 +51,190 @@ pub fn caret_after_change(old: &str, new: &str) -> usize {
     new.len() - same_end
 }
 
+/// What may join an undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepKind {
+    /// A run of typed characters: one word and the space after it.
+    Typing,
+    /// The same for characters deleted one at a time.
+    Deleting,
+    /// The file on disk replaced the text.
+    Reload,
+    /// Stands alone.
+    Other,
+}
+
+/// One undo step: the span that changed, not the whole text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Step {
+    /// Byte offset of the change, the same before and after it.
+    at: usize,
+    removed: String,
+    inserted: String,
+    kind: StepKind,
+}
+
+/// Length of the common prefix. Compares blocks first: this runs over the
+/// whole document on every keystroke.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    const BLOCK: usize = 4096;
+    let mut same = 0;
+    for (a, b) in a.chunks_exact(BLOCK).zip(b.chunks_exact(BLOCK)) {
+        if a != b {
+            break;
+        }
+        same += BLOCK;
+    }
+    same + a[same..]
+        .iter()
+        .zip(&b[same..])
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    const BLOCK: usize = 4096;
+    let mut same = 0;
+    for (a, b) in a.rchunks_exact(BLOCK).zip(b.rchunks_exact(BLOCK)) {
+        if a != b {
+            break;
+        }
+        same += BLOCK;
+    }
+    let (a, b) = (&a[..a.len() - same], &b[..b.len() - same]);
+    same + a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// The one span in which `old` and `new` differ: a byte offset shared by
+/// both, then the length replaced in `old` and its replacement's in `new`.
+/// Always on character boundaries. Among equal answers it is the last.
+pub fn changed_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let mut start = common_prefix(old.as_bytes(), new.as_bytes());
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = common_suffix(&old.as_bytes()[start..], &new.as_bytes()[start..]);
+    while !old.is_char_boundary(old.len() - end) || !new.is_char_boundary(new.len() - end) {
+        end -= 1;
+    }
+    (start, old.len() - end - start, new.len() - end - start)
+}
+
+/// The text's only character, if it has exactly one.
+fn single_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// Whether `next`, in reading order right after `last`, still belongs to the
+/// same undo step: a step ends where a new word or line begins.
+fn same_word(last: char, next: char) -> bool {
+    last != '\n' && next != '\n' && (next.is_whitespace() || !last.is_whitespace())
+}
+
+impl Step {
+    fn between(old: &str, new: &str, kind: StepKind) -> Self {
+        let (at, removed, inserted) = changed_span(old, new);
+        Self {
+            at,
+            removed: old[at..at + removed].to_owned(),
+            inserted: new[at..at + inserted].to_owned(),
+            kind,
+        }
+    }
+
+    /// An ordinary edit, which single characters may later join.
+    fn edit(old: &str, new: &str) -> Self {
+        let mut step = Self::between(old, new, StepKind::Other);
+        if single_char(&step.inserted).is_some() {
+            step.kind = StepKind::Typing;
+        } else if step.inserted.is_empty() && single_char(&step.removed).is_some() {
+            step.kind = StepKind::Deleting;
+        }
+        step
+    }
+
+    fn apply(&self, text: &mut String) {
+        text.replace_range(self.at..self.at + self.removed.len(), &self.inserted);
+    }
+
+    fn revert(&self, text: &mut String) {
+        text.replace_range(self.at..self.at + self.inserted.len(), &self.removed);
+    }
+
+    /// Take in the edit `next`, made right after this one, if both are one
+    /// run of typing or deleting. `old` is the text between the two and
+    /// `new` the text after both.
+    fn join(&mut self, next: &Step, old: &str, new: &str) -> bool {
+        match (self.kind, next.kind) {
+            (StepKind::Typing, StepKind::Typing) if next.removed.is_empty() => {
+                // Next to equal characters the diff cannot tell where the
+                // caret was: "l" typed into "hel|lo" reads as either place.
+                let end = self.at + self.inserted.len();
+                let len = next.inserted.len();
+                if end > next.at
+                    || new.as_bytes()[end + len..next.at + len] != old.as_bytes()[end..next.at]
+                    || !new.is_char_boundary(end + len)
+                {
+                    return false;
+                }
+                let typed = &new[end..end + len];
+                let joins = self
+                    .inserted
+                    .chars()
+                    .next_back()
+                    .zip(typed.chars().next())
+                    .is_some_and(|(last, next)| same_word(last, next));
+                if joins {
+                    self.inserted.push_str(typed);
+                }
+                joins
+            }
+            (StepKind::Deleting, StepKind::Deleting) => {
+                let len = next.removed.len();
+                let removed_at = |at: usize| {
+                    at <= next.at
+                        && old.is_char_boundary(at)
+                        && old.is_char_boundary(at + len)
+                        && old.as_bytes()[at..next.at] == old.as_bytes()[at + len..next.at + len]
+                };
+                let (Some(first), Some(last)) = (
+                    self.removed.chars().next(),
+                    self.removed.chars().next_back(),
+                ) else {
+                    return false;
+                };
+                // Backspace takes what stands before the gap.
+                if let Some(at) = self.at.checked_sub(len).filter(|&at| removed_at(at)) {
+                    let taken = &old[at..at + len];
+                    let joins = taken.chars().next().is_some_and(|c| same_word(c, first));
+                    if joins {
+                        self.removed.insert_str(0, taken);
+                        self.at = at;
+                    }
+                    return joins;
+                }
+                // Forward delete takes what stands after it.
+                if removed_at(self.at) {
+                    let taken = &old[self.at..self.at + len];
+                    let joins = taken.chars().next().is_some_and(|c| same_word(last, c));
+                    if joins {
+                        self.removed.push_str(taken);
+                    }
+                    return joins;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 /// In-memory text and undo/redo history for one open document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffer {
@@ -59,9 +243,13 @@ pub struct Buffer {
     saved: String,
     baseline_revision: u64,
     scratch: bool,
+    /// The document's file is gone, so this text is its only copy.
+    file_missing: bool,
     revision: u64,
-    undo: Vec<String>,
-    redo: Vec<String>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The last step is complete: the next edit starts its own.
+    step_closed: bool,
 }
 
 impl Buffer {
@@ -72,9 +260,11 @@ impl Buffer {
             saved,
             baseline_revision: 1,
             scratch,
+            file_missing: false,
             revision: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            step_closed: false,
         }
     }
 
@@ -102,13 +292,20 @@ impl Buffer {
         self.scratch
     }
 
-    /// Whether the buffer differs from its saved baseline.
+    /// Whether the text is not on disk: it differs from its saved baseline,
+    /// or the file that held the baseline is gone.
     pub fn is_dirty(&self) -> bool {
-        self.text != self.saved
+        self.file_missing || self.text != self.saved
     }
 
-    /// Whether closing the tab should prompt to save (differs from baseline, or
-    /// non-empty scratchpad).
+    /// Note whether the document's file is gone. Saving and reloading clear
+    /// it. Returns `false` when nothing changed.
+    pub fn set_file_missing(&mut self, missing: bool) -> bool {
+        std::mem::replace(&mut self.file_missing, missing) != missing
+    }
+
+    /// Whether closing the tab should prompt to save (dirty, or a non-empty
+    /// scratchpad).
     pub fn is_close_dirty(&self) -> bool {
         self.is_dirty() || (self.scratch && !self.text.is_empty())
     }
@@ -122,18 +319,49 @@ impl Buffer {
         }
     }
 
-    /// Replace the buffer text as one undo entry, clearing redo. In-session
-    /// undo history is unbounded; external reloads clear it. Returns `false`
-    /// when `text` is unchanged.
+    /// Replace the buffer text, clearing redo. Characters typed or deleted
+    /// one after another share an undo step per word; any other change is a
+    /// step of its own. History is unbounded within the session and holds
+    /// only what changed. Returns `false` when `text` is unchanged.
     pub fn apply_edit(&mut self, text: String) -> bool {
+        self.edit(text, false)
+    }
+
+    /// Like [`Self::apply_edit`], never sharing the step.
+    pub fn apply_rewrite(&mut self, text: String) -> bool {
+        self.edit(text, true)
+    }
+
+    fn edit(&mut self, text: String, alone: bool) -> bool {
         if self.text == text {
             return false;
         }
-        self.undo.push(std::mem::replace(&mut self.text, text));
+        let mut step = Step::edit(&self.text, &text);
+        if alone {
+            step.kind = StepKind::Other;
+        }
+        let joined = !self.step_closed
+            && self
+                .undo
+                .last_mut()
+                .is_some_and(|last| last.join(&step, &self.text, &text));
+        if !joined {
+            self.undo.push(step);
+        }
+        self.redo.clear();
+        self.set_text(text);
+        self.step_closed = false;
+        true
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.text_changed();
+    }
+
+    fn text_changed(&mut self) {
         self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
         self.revision = self.revision.wrapping_add(1);
-        self.redo.clear();
-        true
     }
 
     pub fn can_undo(&self) -> bool {
@@ -146,40 +374,115 @@ impl Buffer {
 
     /// Step backward one undo entry, returning the restored text if available.
     pub fn undo(&mut self) -> Option<&str> {
-        let previous = self.undo.pop()?;
-        self.revision = self.revision.wrapping_add(1);
-        self.redo.push(std::mem::replace(&mut self.text, previous));
-        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
+        let step = self.undo.pop()?;
+        step.revert(&mut self.text);
+        self.redo.push(step);
+        self.step_closed = true;
+        self.text_changed();
         Some(&self.text)
     }
 
     /// Step forward one redo entry, returning the restored text if available.
     pub fn redo(&mut self) -> Option<&str> {
-        let next = self.redo.pop()?;
-        self.revision = self.revision.wrapping_add(1);
-        self.undo.push(std::mem::replace(&mut self.text, next));
-        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
+        let step = self.redo.pop()?;
+        step.apply(&mut self.text);
+        self.undo.push(step);
+        self.step_closed = true;
+        self.text_changed();
         Some(&self.text)
     }
 
-    /// Replace both text and saved baseline with reloaded disk content and
-    /// clear undo/redo history.
+    /// Replace both text and saved baseline with reloaded disk content. With
+    /// edits or history at stake the reload is one undo step, so what it
+    /// replaced can come back; reloads in a row share that step.
     pub fn apply_reload(&mut self, disk: &str) {
+        let dirty = self.is_dirty();
+        if self.text != disk && (dirty || self.can_undo()) {
+            let mut before = self.text.clone();
+            if !dirty && let Some(last) = self.undo.pop_if(|step| step.kind == StepKind::Reload) {
+                last.revert(&mut before);
+            }
+            if before != disk {
+                self.undo
+                    .push(Step::between(&before, disk, StepKind::Reload));
+            }
+        }
+        self.redo.clear();
+        self.step_closed = true;
         self.baseline_revision += 1;
         self.saved = disk.to_owned();
-        self.revision = self.revision.wrapping_add(1);
-        self.text = disk.to_owned();
-        self.metrics = crate::tab_footer::TextMetrics::from_text(&self.text);
-        self.undo.clear();
-        self.redo.clear();
+        self.file_missing = false;
+        self.set_text(disk.to_owned());
     }
 
     /// Record the current buffer text as saved on disk.
     pub fn mark_saved(&mut self) {
+        self.step_closed = true;
         self.baseline_revision += 1;
         self.saved = self.text.clone();
         self.scratch = false;
+        self.file_missing = false;
     }
+}
+
+/// Keep how the file is encoded through an edit that turned `old` into
+/// `new`: a leading byte order mark stays the first character, and line
+/// feeds put into a CRLF document become CRLF. `caret` is the selection in
+/// `new`; the result is the text to use instead and the selection in it, or
+/// `None` when `new` stands.
+pub fn keep_encoding(
+    old: &str,
+    new: &str,
+    caret: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    const BOM: char = '\u{feff}';
+    let (at, _, len) = changed_span(old, new);
+    let inserted = &new[at..at + len];
+    let mut fixed = String::new();
+    let mut map = caret.clone();
+
+    let mark = old.starts_with(BOM) && !new.starts_with(BOM);
+    if mark {
+        fixed.push(BOM);
+        map = map.start + BOM.len_utf8()..map.end + BOM.len_utf8();
+    }
+    let bare = |i: usize| new.as_bytes()[i] == b'\n' && (i == 0 || new.as_bytes()[i - 1] != b'\r');
+    let ends_crlf = inserted.contains('\n') && (at..at + len).any(bare) && uses_crlf(old);
+    if !mark && !ends_crlf {
+        return None;
+    }
+    fixed.push_str(&new[..at]);
+    for (i, c) in inserted.char_indices().map(|(i, c)| (at + i, c)) {
+        if c == '\n' && ends_crlf && bare(i) {
+            fixed.push('\r');
+            map.start += usize::from(i < caret.start);
+            map.end += usize::from(i < caret.end);
+        }
+        fixed.push(c);
+    }
+    let rest = &new[at + len..];
+    match rest.strip_prefix(BOM).filter(|_| mark) {
+        // The mark that text was put in front of; it now stands first.
+        Some(rest) => {
+            fixed.push_str(rest);
+            let moved = |mapped: usize, original: usize| {
+                if original > at + len {
+                    mapped - BOM.len_utf8()
+                } else {
+                    mapped
+                }
+            };
+            map = moved(map.start, caret.start)..moved(map.end, caret.end);
+        }
+        None => fixed.push_str(rest),
+    }
+    Some((fixed, map))
+}
+
+/// Whether most line ends in `text` are CRLF.
+fn uses_crlf(text: &str) -> bool {
+    let all = text.matches('\n').count();
+    all > 0 && text.matches("\r\n").count() * 2 > all
 }
 
 /// Action the file-watch loop should take after sampling a watched document.
@@ -286,6 +589,12 @@ impl DocumentBuffers {
             .is_some_and(|buffer| buffer.apply_edit(text))
     }
 
+    pub fn apply_rewrite(&mut self, doc: Id, text: String) -> bool {
+        self.entries
+            .get_mut(&doc)
+            .is_some_and(|buffer| buffer.apply_rewrite(text))
+    }
+
     pub fn undo(&mut self, doc: Id) -> Option<&str> {
         self.entries.get_mut(&doc)?.undo()
     }
@@ -300,6 +609,13 @@ impl DocumentBuffers {
         };
         buffer.apply_reload(disk);
         true
+    }
+
+    /// [`Buffer::set_file_missing`]; `false` also without a live buffer.
+    pub fn set_file_missing(&mut self, doc: Id, missing: bool) -> bool {
+        self.entries
+            .get_mut(&doc)
+            .is_some_and(|buffer| buffer.set_file_missing(missing))
     }
 
     pub fn mark_saved(&mut self, doc: Id) -> bool {
@@ -362,8 +678,8 @@ mod tests {
         assert!(!buffers.apply_edit(1, "a".into()));
         assert!(buffers.undo(1).is_none());
 
-        assert!(buffers.apply_edit(1, "ab".into()));
-        assert!(buffers.apply_edit(1, "abc".into()));
+        assert!(buffers.apply_rewrite(1, "ab".into()));
+        assert!(buffers.apply_rewrite(1, "abc".into()));
         assert!(buffers.is_dirty(1));
         assert_eq!(buffers.text(1), Some("abc"));
 
@@ -435,15 +751,185 @@ mod tests {
     }
 
     #[test]
-    fn reload_clears_history_and_resets_baseline() {
-        let mut buffer = Buffer::new("local".into(), "saved".into(), false);
-        assert!(buffer.apply_edit("edited".into()));
-        buffer.apply_reload("disk content");
-        assert_eq!(buffer.text(), "disk content");
-        assert_eq!(buffer.saved(), "disk content");
+    fn a_buffer_whose_file_is_gone_is_unsaved_until_the_file_is_back() {
+        let mut buffer = Buffer::new("hi".into(), "hi".into(), false);
+        assert!(buffer.set_file_missing(true));
+        assert!(!buffer.set_file_missing(true), "no change to report");
+        assert!(buffer.is_dirty() && buffer.is_close_dirty());
+        assert_eq!(buffer.recovery(), Some(("hi".into(), "hi".into())));
+
+        assert!(buffer.set_file_missing(false));
         assert!(!buffer.is_dirty());
-        assert!(buffer.undo().is_none());
-        assert!(buffer.redo().is_none());
+        assert_eq!(buffer.recovery(), None);
+
+        buffer.set_file_missing(true);
+        buffer.mark_saved();
+        assert!(!buffer.is_dirty(), "a save writes the file again");
+    }
+
+    #[test]
+    fn a_file_that_returns_different_can_be_undone_to_the_kept_text() {
+        let mut buffer = Buffer::new("mine".into(), "mine".into(), false);
+        buffer.set_file_missing(true);
+        buffer.apply_reload("theirs");
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.undo(), Some("mine"));
+        assert!(buffer.is_dirty());
+    }
+
+    /// The text after each undo, back to the first.
+    fn undo_all(buffer: &mut Buffer) -> Vec<String> {
+        std::iter::from_fn(|| buffer.undo().map(str::to_owned)).collect()
+    }
+
+    /// Type each character of `typed` at `at` and onwards.
+    fn type_at(buffer: &mut Buffer, mut at: usize, typed: &str) {
+        for c in typed.chars() {
+            let mut text = buffer.text().to_owned();
+            text.insert(at, c);
+            at += c.len_utf8();
+            assert!(buffer.apply_edit(text));
+        }
+    }
+
+    #[test]
+    fn typing_undoes_word_by_word() {
+        let mut buffer = Buffer::new(String::new(), String::new(), true);
+        type_at(&mut buffer, 0, "né two\nx");
+        assert_eq!(undo_all(&mut buffer), ["né two\n", "né two", "né ", ""]);
+        while buffer.redo().is_some() {}
+        assert_eq!(buffer.text(), "né two\nx");
+    }
+
+    #[test]
+    fn typing_next_to_equal_characters_stays_one_step() {
+        let mut buffer = Buffer::new("a lo".into(), "a lo".into(), false);
+        type_at(&mut buffer, 2, "lll");
+        assert_eq!(undo_all(&mut buffer), ["a lo"]);
+    }
+
+    #[test]
+    fn typing_elsewhere_or_after_a_save_starts_a_new_step() {
+        let mut buffer = Buffer::new("one two".into(), "one two".into(), false);
+        type_at(&mut buffer, 3, "x");
+        type_at(&mut buffer, 0, "y");
+        buffer.mark_saved();
+        type_at(&mut buffer, 1, "z");
+        assert_eq!(buffer.undo(), Some("yonex two"));
+        assert!(!buffer.is_dirty());
+        assert_eq!(undo_all(&mut buffer), ["onex two", "one two"]);
+    }
+
+    #[test]
+    fn deleting_undoes_word_by_word_in_both_directions() {
+        let start = "ab cd ef";
+        let mut back = Buffer::new(start.into(), start.into(), false);
+        for keep in (3..start.len()).rev() {
+            assert!(back.apply_edit(start[..keep].into()));
+        }
+        assert_eq!(undo_all(&mut back), ["ab cd ", start]);
+
+        let mut forward = Buffer::new(start.into(), start.into(), false);
+        for gone in 1..=5 {
+            assert!(forward.apply_edit(start[gone..].into()));
+        }
+        assert_eq!(undo_all(&mut forward), ["cd ef", start]);
+    }
+
+    #[test]
+    fn typing_over_a_selection_and_rewrites_undo_whole() {
+        let mut buffer = Buffer::new("old text".into(), "old text".into(), false);
+        assert!(buffer.apply_edit("n text".into()));
+        type_at(&mut buffer, 1, "ew");
+        assert!(buffer.apply_rewrite("new texts".into()));
+        type_at(&mut buffer, 9, "!");
+        assert_eq!(undo_all(&mut buffer), ["new texts", "new text", "old text"]);
+    }
+
+    #[test]
+    fn history_holds_what_changed_rather_than_the_document() {
+        let start = "line of text\n".repeat(80_000);
+        let mut buffer = Buffer::new(start.clone(), start.clone(), false);
+        type_at(&mut buffer, 13, &"word ".repeat(10));
+        let held: usize = buffer
+            .undo
+            .iter()
+            .map(|step| step.removed.len() + step.inserted.len())
+            .sum();
+        assert_eq!((buffer.undo.len(), held), (10, 50));
+        assert_eq!(undo_all(&mut buffer).last(), Some(&start));
+    }
+
+    #[test]
+    fn changed_spans_end_on_character_boundaries() {
+        // é and è share their first byte, é and ĩ their last.
+        assert_eq!(changed_span("aéb", "aèb"), (1, 2, 2));
+        assert_eq!(changed_span("aéb", "aĩb"), (1, 2, 2));
+        assert_eq!(changed_span("aa", "aaa"), (2, 0, 1));
+        assert_eq!(changed_span("same", "same"), (4, 0, 0));
+        let (old, mut new) = ("x".repeat(10_000), "x".repeat(10_000));
+        new.replace_range(5_000..5_001, "yz");
+        assert_eq!(changed_span(&old, &new), (5_000, 1, 2));
+    }
+
+    #[test]
+    fn a_reload_over_edits_can_be_undone() {
+        let mut buffer = Buffer::new("local".into(), "saved".into(), false);
+        buffer.apply_reload("disk");
+        buffer.apply_reload("disk again");
+        assert_eq!(buffer.saved(), "disk again");
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.undo(), Some("local"));
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.redo(), Some("disk again"));
+
+        assert!(buffer.apply_edit("disk again, edited".into()));
+        buffer.apply_reload("later");
+        assert_eq!(
+            undo_all(&mut buffer),
+            ["disk again, edited", "disk again", "local"]
+        );
+    }
+
+    #[test]
+    fn a_reload_with_nothing_at_stake_leaves_nothing_to_undo() {
+        let mut buffer = Buffer::new("same".into(), "same".into(), false);
+        buffer.apply_reload("disk");
+        assert_eq!(buffer.text(), "disk");
+        assert!(!buffer.is_dirty() && !buffer.can_undo() && !buffer.can_redo());
+    }
+
+    #[test]
+    fn line_feeds_put_into_a_crlf_document_become_crlf() {
+        let fix = |old: &str, new: &str, caret: usize| {
+            keep_encoding(old, new, caret..caret).map(|(text, caret)| (text, caret.start))
+        };
+        // Return in the middle of a line, with an indent.
+        assert_eq!(
+            fix("ab\r\n", "a\n  b\r\n", 4),
+            Some(("a\r\n  b\r\n".into(), 5))
+        );
+        // End leaves the caret between the two halves of a line end.
+        assert_eq!(fix("a\r\nb", "a\r\n\nb", 3), Some(("a\r\n\r\nb".into(), 3)));
+        // Pasted lines, one already CRLF.
+        assert_eq!(
+            fix("a\r\n", "a\r\n1\n2\r\n3", 8),
+            Some(("a\r\n1\r\n2\r\n3".into(), 9))
+        );
+        assert_eq!(fix("a\nb", "a\n\nb", 2), None);
+        assert_eq!(fix("ab", "a\nb", 2), None);
+        assert_eq!(fix("a\r\nb", "a\r\nbc", 5), None);
+    }
+
+    #[test]
+    fn a_byte_order_mark_stays_first() {
+        let fix =
+            |new: &str, caret: std::ops::Range<usize>| keep_encoding("\u{feff}ab", new, caret);
+        assert_eq!(fix("x\u{feff}ab", 1..1), Some(("\u{feff}xab".into(), 4..4)));
+        assert_eq!(fix("x\u{feff}ab", 0..6), Some(("\u{feff}xab".into(), 3..6)));
+        // Typing over everything keeps the file's encoding.
+        assert_eq!(fix("x", 1..1), Some(("\u{feff}x".into(), 4..4)));
+        assert_eq!(fix("\u{feff}xab", 4..4), None);
     }
 
     #[test]

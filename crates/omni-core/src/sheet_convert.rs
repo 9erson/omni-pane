@@ -27,6 +27,106 @@ pub fn decode(bytes: &[u8]) -> Result<String> {
     })
 }
 
+/// How a delimited file stores its characters, so that a save writes them
+/// back the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceEncoding {
+    encoding: &'static encoding_rs::Encoding,
+    bom: bool,
+}
+
+pub type Encoding = &'static encoding_rs::Encoding;
+
+impl SourceEncoding {
+    /// What a file that is not Unicode may be read as; the first is assumed.
+    pub const CHOICES: [Encoding; 6] = [
+        encoding_rs::WINDOWS_1252,
+        encoding_rs::MACINTOSH,
+        encoding_rs::WINDOWS_1250,
+        encoding_rs::WINDOWS_1251,
+        encoding_rs::SHIFT_JIS,
+        encoding_rs::GB18030,
+    ];
+
+    /// Read `bytes`, as `chosen` when they are not Unicode. A UTF-8 byte
+    /// order mark stays in the text.
+    pub fn read(bytes: &[u8], chosen: Option<Encoding>) -> Result<(String, Self)> {
+        let of = |encoding, bom| Self { encoding, bom };
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Ok((text.to_owned(), of(encoding_rs::UTF_8, false)));
+        }
+        if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+            return Ok((decode(bytes)?, of(encoding, true)));
+        }
+        ensure!(!bytes.contains(&0), "The file is not text");
+        let encoding = chosen.unwrap_or(Self::CHOICES[0]);
+        let (text, broken) = encoding.decode_without_bom_handling(bytes);
+        ensure!(
+            !broken || chosen.is_some(),
+            "The file is not valid {}",
+            encoding.name()
+        );
+        Ok((text.into_owned(), of(encoding, false)))
+    }
+
+    /// `text` as the file stores it, or why it cannot hold it.
+    pub fn write(self, text: &str) -> Result<Vec<u8>> {
+        let utf16 = |to_bytes: fn(u16) -> [u8; 2]| {
+            (std::iter::once(0xfeff).chain(text.encode_utf16()))
+                .flat_map(to_bytes)
+                .collect()
+        };
+        if self.encoding == encoding_rs::UTF_8 {
+            return Ok(text.as_bytes().to_vec());
+        } else if self.encoding == encoding_rs::UTF_16LE {
+            return Ok(utf16(u16::to_le_bytes));
+        } else if self.encoding == encoding_rs::UTF_16BE {
+            return Ok(utf16(u16::to_be_bytes));
+        }
+        let (bytes, _, missing) = self.encoding.encode(text);
+        if missing {
+            let odd = text
+                .chars()
+                .find(|c| self.encoding.encode(c.encode_utf8(&mut [0; 4])).2);
+            bail!(
+                "{} cannot store “{}” · remove it or export a UTF-8 copy",
+                self.label(),
+                odd.unwrap_or('?')
+            );
+        }
+        Ok(bytes.into_owned())
+    }
+
+    pub fn is_utf8(self) -> bool {
+        self.encoding == encoding_rs::UTF_8
+    }
+
+    /// Whether another of [`Self::CHOICES`] could be meant.
+    pub fn is_guess(self) -> bool {
+        !self.is_utf8() && !self.bom
+    }
+
+    pub fn has_bom(self) -> bool {
+        self.bom
+    }
+
+    pub fn encoding(self) -> Encoding {
+        self.encoding
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.encoding.name() {
+            "windows-1252" => "Latin-1 (Windows-1252)",
+            "macintosh" => "Mac OS Roman",
+            "windows-1250" => "Central European (Windows-1250)",
+            "windows-1251" => "Cyrillic (Windows-1251)",
+            "Shift_JIS" => "Japanese (Shift_JIS)",
+            "gb18030" => "Chinese (GB18030)",
+            name => name,
+        }
+    }
+}
+
 /// A pipe-separated header is not one the sniffer knows.
 fn sniff_pipe(text: &str) -> Option<char> {
     let first = text.lines().next()?;

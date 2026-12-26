@@ -62,6 +62,34 @@ pub fn fuzzy_matches(name: &str, query: &str) -> bool {
     query.to_lowercase().chars().all(|c| chars.any(|n| n == c))
 }
 
+impl PaletteMode {
+    /// What the dialog and its field are called.
+    pub(crate) const fn title(self) -> &'static str {
+        match self {
+            Self::Commands => "Commands",
+            Self::MoveToPane => "Move Tab to Pane",
+            Self::Tabs => "Open Tabs",
+            Self::Lines => "Go to Line",
+            Self::Files => "Find Workspace File",
+            Self::Intervals => "Transpose Score",
+            Self::Parts => "Extract Part",
+        }
+    }
+
+    /// What an empty result list says.
+    const fn empty(self) -> &'static str {
+        match self {
+            Self::Commands => "No matching commands",
+            Self::MoveToPane => "No matching panes",
+            Self::Tabs => "No matching tabs",
+            Self::Lines => "Type a line number",
+            Self::Files => "No matching files",
+            Self::Intervals => "No matching intervals",
+            Self::Parts => "No matching parts",
+        }
+    }
+}
+
 impl Palette {
     /// Open a fresh palette in the given mode; Commands is the default.
     pub fn open(mode: PaletteMode) -> Self {
@@ -702,16 +730,28 @@ pub(crate) fn render_overlay_palette(
                 KeyOutcome::Execute | KeyOutcome::None => {}
             }
         }))
-        .child(Input::new(input).aria_label("Commands"))
+        .child(Input::new(input).aria_label(palette.mode.title()))
         .child(crate::ui::said("palette-highlighted", highlighted, false))
         .child(crate::ui::said(
             "palette-count",
             match count {
+                0 => palette.mode.empty().to_owned(),
                 1 => "1 result".to_owned(),
                 count => format!("{count} results"),
             },
             false,
         ))
+        .when(count == 0, |el| {
+            el.child(
+                div()
+                    .id("palette-empty")
+                    .debug_selector(|| "palette-empty".into())
+                    .px_2()
+                    .py_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(palette.mode.empty()),
+            )
+        })
         .child(
             div()
                 .id("palette-results")

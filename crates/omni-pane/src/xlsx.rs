@@ -3,6 +3,7 @@ use crate::surface_a11y::OnPress as _;
 use crate::surface_a11y::announce;
 use crate::text_input::SetText as _;
 use gpui::Role;
+use omni_core::sheet_convert::{Encoding, SourceEncoding};
 mod hidden;
 mod print;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
@@ -84,6 +85,17 @@ impl SheetCell {
         }
     }
 
+    /// Its number or boolean for JSON; `None` for what stays text.
+    fn json(&self) -> Option<serde_json::Value> {
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        match self.kind {
+            CellKind::Number(n) if n.fract() == 0.0 && n.abs() < EXACT => Some((n as i64).into()),
+            CellKind::Number(n) => serde_json::Number::from_f64(n).map(Into::into),
+            CellKind::Bool(b) => Some(b.into()),
+            _ => None,
+        }
+    }
+
     fn blank() -> Self {
         Self {
             text: String::new(),
@@ -113,6 +125,16 @@ struct Delimited {
     /// inserts and deletes (#529).
     shape: omni_core::csv::CsvShape,
     ragged: usize,
+    /// The file's own bytes, and how they spell `source`.
+    raw: Arc<[u8]>,
+    encoding: SourceEncoding,
+}
+
+/// How to read a delimited file, where the user overrode the guess.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Reading {
+    delimiter: Option<char>,
+    encoding: Option<Encoding>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -157,7 +179,35 @@ pub(crate) struct LoadedSheet {
     pub preview: bool,
 }
 
+/// The column width that shows `chars` characters, padding included.
+fn text_width(chars: usize) -> f64 {
+    chars as f64 * 7.2 + 14.0
+}
+
 impl LoadedSheet {
+    /// Starting widths. A clipped date reads as another date, so columns
+    /// holding dates start wide enough for them.
+    fn column_widths(&self) -> omni_core::sheet_edit::ColumnWidths {
+        const SAMPLE: usize = 1000;
+        let cols = self.cols as usize;
+        let mut widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+        for c in 0..cols {
+            let longest = (self.grid.iter().take(SAMPLE))
+                .filter_map(|row| row.get(c))
+                .filter(|cell| match cell.kind {
+                    CellKind::DateTime | CellKind::Duration => true,
+                    CellKind::Text => omni_core::sheet_edit::is_iso_date(&cell.text),
+                    _ => false,
+                })
+                .map(|cell| cell.text.chars().count())
+                .max();
+            if let Some(width) = longest.map(text_width).filter(|w| *w > COL_WIDTH) {
+                widths.autofit(c, width);
+            }
+        }
+        widths
+    }
+
     fn value<'a>(&'a self, edits: &'a SheetEdits, index: u32, r: usize, c: usize) -> &'a str {
         edits.cell_value(index as usize, r, c, &self.grid[r][c].text)
     }
@@ -813,10 +863,10 @@ pub(crate) fn load_workbook_preview(path: &Path, requested_sheet: u32) -> Option
 }
 
 fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
-    load_with_delimiter(path, requested_sheet, None)
+    load_as(path, requested_sheet, Reading::default())
 }
 
-fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char>) -> LoadOutcome {
+fn load_as(path: &Path, requested_sheet: u32, reading: Reading) -> LoadOutcome {
     let fail = |stamp: Stamp, size: u64, reason: String| LoadOutcome {
         stamp,
         file_size: size,
@@ -847,7 +897,7 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
         omni_core::viewer::spreadsheet_format_from_extension(path),
         Some("CSV") | Some("TSV")
     ) {
-        return load_delimited_sheet(path, stamp, file_size, delimiter);
+        return load_delimited_sheet(path, stamp, file_size, reading);
     }
 
     let mut workbook = match open_workbook_auto(path) {
@@ -1028,15 +1078,19 @@ fn load_delimited_sheet(
     path: &Path,
     stamp: Stamp,
     file_size: u64,
-    delimiter: Option<char>,
+    reading: Reading,
 ) -> LoadOutcome {
     let fail = |reason: String| LoadOutcome {
         stamp,
         file_size,
         result: Err(LoadError::Failed(reason)),
     };
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let read = fs::read(path).map_err(anyhow::Error::from).and_then(|raw| {
+        let (text, encoding) = SourceEncoding::read(&raw, reading.encoding)?;
+        Ok((raw, text, encoding))
+    });
+    let (raw, text, encoding) = match read {
+        Ok(read) => read,
         Err(err) => {
             return fail(crate::file_watch::short_error(
                 &err.to_string(),
@@ -1044,7 +1098,7 @@ fn load_delimited_sheet(
             ));
         }
     };
-    match omni_core::csv::parse_with_delimiter(&text, MAX_SHEET_CELLS, delimiter) {
+    match omni_core::csv::parse_with_delimiter(&text, MAX_SHEET_CELLS, reading.delimiter) {
         omni_core::csv::CsvParse::TooLarge { cells } => LoadOutcome {
             stamp,
             file_size,
@@ -1093,6 +1147,8 @@ fn load_delimited_sheet(
                         preview: false,
                         delimited: Some(Delimited {
                             source: text.into(),
+                            raw: raw.into(),
+                            encoding,
                             delimiter: table.delimiter,
                             ragged: table
                                 .layout
@@ -1358,12 +1414,16 @@ impl ExportData<'_> {
                     let mut record = serde_json::Map::new();
                     for (key, c) in keys.iter().zip(self.cols.clone()) {
                         let v = self.value(r, c);
+                        let cell = &self.sheet.grid[r][c];
+                        let typed = (!options.all_text && v == cell.text)
+                            .then(|| cell.json())
+                            .flatten();
                         record.insert(
                             key.clone(),
-                            if options.nulls && v.is_empty() {
-                                serde_json::Value::Null
-                            } else {
-                                v.into()
+                            match typed {
+                                Some(typed) => typed,
+                                None if options.nulls && v.is_empty() => serde_json::Value::Null,
+                                None => v.into(),
                             },
                         );
                     }
@@ -1717,7 +1777,7 @@ pub struct SheetView {
     sort: Option<(usize, bool)>,
     header: bool,
     formulas: bool,
-    delimiter: Option<char>,
+    reading: Reading,
     /// The go-to-address draft (#531); runtime-only.
     go_to_input: gpui::Entity<gpui_component::input::InputState>,
     query: gpui::Entity<gpui_component::input::InputState>,
@@ -1782,7 +1842,7 @@ impl SheetView {
             sort: None,
             header: false,
             formulas: false,
-            delimiter: None,
+            reading: Reading::default(),
             query,
             go_to_input: cx.new(|cx| {
                 gpui_component::input::InputState::new(window, cx).placeholder("Go to · B412")
@@ -1818,7 +1878,7 @@ impl SheetView {
     pub fn set_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.path != path {
             self.path = path;
-            self.delimiter = None;
+            self.reading = Reading::default();
             self.shell.watch.set_path(self.path.clone());
             self.reload(window, cx);
         }
@@ -1978,10 +2038,13 @@ impl SheetView {
                         "Separator".into(),
                         self.delimiter_label().unwrap_or_default().into(),
                     ),
+                    ("Encoding".into(), data.encoding.label().into()),
                     (
                         "BOM".into(),
                         if data.source.starts_with('\u{feff}') {
                             "UTF-8"
+                        } else if data.encoding.has_bom() {
+                            data.encoding.label()
                         } else {
                             "None"
                         }
@@ -2667,6 +2730,12 @@ impl SheetView {
         })
     }
 
+    /// The encoding of a delimited file that is not UTF-8.
+    fn source_encoding(&self) -> Option<SourceEncoding> {
+        let encoding = self.loaded.as_ref()?.delimited.as_ref()?.encoding;
+        (!encoding.is_utf8()).then_some(encoding)
+    }
+
     pub fn selection_label(&self) -> Option<String> {
         let sheet = self.loaded.as_ref()?;
         let selection = self.selection?;
@@ -2850,7 +2919,16 @@ fn serialize_save(
         .serialize(&data.source, data.delimiter, &data.shape, |r, c| {
             (&loaded.grid[r][c].text, loaded.value(edits, sheet, r, c))
         });
-    Ok(output.into_bytes())
+    let encoding = data.encoding;
+    // Guessed wrong, some encodings do not spell the untouched text the way
+    // the file did; such a save would change what nobody edited.
+    if !encoding.is_utf8() && encoding.write(&data.source).ok().as_deref() != Some(&*data.raw) {
+        return Err(SaveFailure::refused(format!(
+            "The file cannot be written back unchanged as {} · choose another encoding or export a UTF-8 copy",
+            encoding.label()
+        )));
+    }
+    (encoding.write(&output)).map_err(|reason| SaveFailure::refused(reason.to_string()))
 }
 
 /// One pill-worthy reason a save must be refused, in priority order. A
@@ -2993,8 +3071,8 @@ impl SheetView {
 
         let path = self.path.clone();
         let requested = self.sheet;
-        let delimiter = self.delimiter;
-        let try_preview = delimiter.is_none()
+        let reading = self.reading;
+        let try_preview = reading == Reading::default()
             && matches!(
                 path.extension()
                     .and_then(|e| e.to_str())
@@ -3009,7 +3087,7 @@ impl SheetView {
         });
         let work = cx
             .background_executor()
-            .spawn(async move { load_with_delimiter(&path, requested, delimiter) });
+            .spawn(async move { load_as(&path, requested, reading) });
 
         cx.spawn_in(window, async move |weak, cx| {
             if let Some(pw) = preview_work
@@ -3021,8 +3099,7 @@ impl SheetView {
                         return;
                     }
                     this.sheet = active_sheet;
-                    let cols = sheet_data.cols as usize;
-                    this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+                    this.col_widths = sheet_data.column_widths();
                     this.loaded = Some(sheet_data);
                     this.refresh_order();
                     this.shell.load.file_size = preview_outcome.file_size;
@@ -3044,15 +3121,11 @@ impl SheetView {
                     Ok((active_sheet, sheet_data)) => {
                         this.sheet = active_sheet;
                         // Widths reset to defaults on every reopen (#528).
-                        let cols = sheet_data.cols as usize;
-                        this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+                        this.col_widths = sheet_data.column_widths();
                         this.resize_drag = None;
                         this.struct_snapshots.clear();
                         this.pristine = Some(sheet_data.clone());
-                        this.disk_source = sheet_data
-                            .delimited
-                            .as_ref()
-                            .map(|d| d.source.clone().into());
+                        this.disk_source = sheet_data.delimited.as_ref().map(|d| d.raw.clone());
                         this.loaded = Some(sheet_data);
                         this.refresh_order();
                         this.shell.load.error = None;
@@ -3206,7 +3279,7 @@ impl SheetView {
             .map(|r| self.display_value(sheet, r, j).chars().count())
             .max()
             .unwrap_or(0);
-        self.col_widths.autofit(j, longest as f64 * 7.2 + 14.0);
+        self.col_widths.autofit(j, text_width(longest));
         cx.notify();
     }
 
@@ -3870,6 +3943,9 @@ impl TabCapabilities for gpui::Entity<SheetView> {
         if let Some(delimiter) = sheet.delimiter_label() {
             info.prepend(delimiter);
         }
+        if let Some(encoding) = sheet.source_encoding() {
+            info.prepend(encoding.label());
+        }
         if let TabSummary::Sheet {
             rows: Some(rows), ..
         } = summary
@@ -4005,6 +4081,7 @@ enum SheetAction {
     Profile,
     Formula,
     Delimiter,
+    Encoding,
     Undo,
     Redo,
     Paste,
@@ -4134,12 +4211,23 @@ impl SheetView {
                 if self.is_dirty() {
                     self.save_status = Some("Finish edits before changing delimiter".into());
                 } else {
-                    self.delimiter = match self.delimiter {
+                    self.reading.delimiter = match self.reading.delimiter {
                         None => Some(','),
                         Some(',') => Some(';'),
                         Some(';') => Some('\t'),
                         _ => None,
                     };
+                    self.reload(window, cx);
+                }
+            }
+            A::Encoding => {
+                if self.is_dirty() {
+                    self.save_status = Some("Finish edits before changing encoding".into());
+                } else if let Some(current) = self.source_encoding() {
+                    let choices = SourceEncoding::CHOICES;
+                    let at = choices.iter().position(|e| *e == current.encoding());
+                    self.reading.encoding =
+                        Some(choices[at.map_or(0, |at| (at + 1) % choices.len())]);
                     self.reload(window, cx);
                 }
             }
@@ -4154,10 +4242,7 @@ impl SheetView {
                     {
                         // Column-bound view state followed the discarded
                         // structure; start it over with the original one.
-                        self.col_widths = omni_core::sheet_edit::ColumnWidths::new(
-                            pristine.cols as usize,
-                            COL_WIDTH,
-                        );
+                        self.col_widths = pristine.column_widths();
                         self.filters = omni_core::sheet_edit::SheetFilters::new();
                         self.filter_edit = None;
                         self.sort = None;
@@ -4496,7 +4581,7 @@ impl SheetView {
                         "sheet-delimiter",
                         format!(
                             "{} · {sep}",
-                            if self.delimiter.is_some() {
+                            if self.reading.delimiter.is_some() {
                                 "Manual"
                             } else {
                                 "Auto"
@@ -4504,6 +4589,10 @@ impl SheetView {
                         ),
                         A::Delimiter,
                     ));
+                }
+                if let Some(encoding) = self.source_encoding().filter(|e| e.is_guess()) {
+                    let label = format!("Encoding · {}", encoding.label());
+                    tools = tools.child(button("sheet-encoding", label, A::Encoding));
                 }
                 surface = surface.child(tools);
                 // The filter composer (#526): predicates are managed from
@@ -4660,7 +4749,10 @@ impl SheetView {
                             A::Keys,
                         ));
                 }
-                if matches!(e.format, Format::Xlsx | Format::Ods) {
+                if matches!(
+                    e.format,
+                    Format::Xlsx | Format::Ods | Format::Json | Format::Jsonl
+                ) {
                     options = options.child(button(
                         "sheet-types",
                         if e.all_text {
@@ -5516,7 +5608,7 @@ mod tests {
         let path = dir.join("exports.csv");
         fs::write(&path, "Name,Qty\nWidget,4\nGadget,\n").unwrap();
         let stamp = Stamp::default();
-        let outcome = load_delimited_sheet(&path, stamp, 0, None);
+        let outcome = load_delimited_sheet(&path, stamp, 0, Reading::default());
         // The stale sheet index clamps to the single sheet.
         let (sheet, loaded) = match outcome.result {
             Ok((sheet, loaded)) => (sheet, loaded),
@@ -5539,6 +5631,54 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn date_columns_open_wide_enough_for_their_dates() {
+        let mut sheet = manual_loaded(WorkbookContainer::Delimited);
+        sheet.grid = grid_from(&[
+            &["day", "at", "note"],
+            &["2026-12-26", "2026-12-26 18:30:00", "a rather long remark"],
+        ]);
+        (sheet.rows, sheet.cols) = (2, 3);
+        let widths = sheet.column_widths();
+        assert!(widths.width(0) >= text_width(10));
+        assert!(widths.width(1) >= text_width(19));
+        assert_eq!(widths.width(2), COL_WIDTH);
+    }
+
+    #[test]
+    fn a_latin1_csv_opens_and_saves_in_its_own_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kunden.csv");
+        let original = b"Name;Ort\r\nM\xfcller;K\xf6ln\r\nSmith;\x80uro\r\n";
+        fs::write(&path, original).unwrap();
+        let (_, sheet) = load_workbook_sheet(&path, 0).result.unwrap();
+        assert_eq!(sheet.grid[1][0].text, "Müller");
+        assert_eq!(sheet.grid[2][1].text, "€uro");
+
+        let mut edits = SheetEdits::default();
+        edits.set_cell(0, 1, 1, "Köln", "Münster".into());
+        perform_save(&path, &sheet, &edits, 0).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"Name;Ort\r\nM\xfcller;M\xfcnster\r\nSmith;\x80uro\r\n"
+        );
+
+        // A character the encoding lacks refuses instead of switching to UTF-8.
+        fs::write(&path, original).unwrap();
+        edits.set_cell(0, 2, 0, "Smith", "→".into());
+        let refused = perform_save(&path, &sheet, &edits, 0).unwrap_err();
+        assert!(refused.message().contains("cannot store “→”"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mac = Reading {
+            encoding: Some(SourceEncoding::CHOICES[1]),
+            ..Reading::default()
+        };
+        fs::write(&path, b"a,\x8e\n").unwrap();
+        let (_, sheet) = load_as(&path, 0, mac).result.unwrap();
+        assert_eq!(sheet.grid[0][1].text, "é", "the choice wins");
+    }
+
     #[::core::prelude::v1::test]
     fn delimited_text_past_the_cap_shows_the_too_large_card() {
         let dir = std::env::temp_dir().join(format!("omni-sheet-csv-cap-{}", std::process::id()));
@@ -5551,7 +5691,7 @@ mod tests {
             text.push_str("1,2,3\n");
         }
         fs::write(&path, text).unwrap();
-        let outcome = load_delimited_sheet(&path, Stamp::default(), 0, None);
+        let outcome = load_delimited_sheet(&path, Stamp::default(), 0, Reading::default());
         match outcome.result {
             Err(LoadError::TooLarge { cells }) => assert!(cells > MAX_SHEET_CELLS),
             _ => panic!("past the cap must reject"),
@@ -6195,6 +6335,35 @@ mod tests {
             serde_json::json!({"id":"00123","id_2":null,"id_2_2":"<x>|"})
         );
         assert_eq!(encode(Format::Jsonl).lines().count(), 2);
+
+        // Workbook cells keep their type; a number stored as text stays text.
+        let mut typed = manual_loaded(WorkbookContainer::Xlsx);
+        typed.grid = grid_from(&[&["n", "f", "b"], &["4", "0.5", "TRUE"]]);
+        typed.grid[1][0].kind = CellKind::Number(4.0);
+        typed.grid[1][1].kind = CellKind::Number(0.5);
+        typed.grid[1][2].kind = CellKind::Bool(true);
+        let typed = ExportData {
+            sheet: &typed,
+            edits: &edits,
+            index: 0,
+            rows: &[1],
+            cols: 0..3,
+            header: true,
+        };
+        let json = |all_text| {
+            let options = Export {
+                format: Format::Json,
+                all_text,
+                ..Default::default()
+            };
+            serde_json::from_slice::<serde_json::Value>(&typed.encode(options, false).unwrap())
+                .unwrap()
+        };
+        assert_eq!(json(false), serde_json::json!([{"n":4,"f":0.5,"b":true}]));
+        assert_eq!(
+            json(true),
+            serde_json::json!([{"n":"4","f":"0.5","b":"TRUE"}])
+        );
         assert!(encode(Format::Html).contains("&lt;x&gt;"));
         assert!(encode(Format::Markdown).contains("&lt;x&gt;\\|"));
         assert_eq!(encode(Format::Csv), "02,a,b\n00123,,<x>|\n");

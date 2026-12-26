@@ -479,10 +479,11 @@ fn inject_color_profile(
     bytes
 }
 
-/// Encode edited pixels in `format` with session DPI override, ICC color
-/// profile tag, and pending keyword edits. Shared by `save_edits` and
+/// Encode edited pixels in `format` with `source`'s metadata, session DPI
+/// override, ICC color profile tag, and pending keyword edits. Shared by `save_edits` and
 /// `save_copy` so both paths preserve identical metadata.
 fn encode_edited_bytes(
+    source: &Path,
     edited: RgbaImage,
     format: &str,
     edits: &ImageEdits,
@@ -491,6 +492,8 @@ fn encode_edited_bytes(
     words_changed: bool,
 ) -> Result<Vec<u8>, crate::save_flow::SaveFailure> {
     let bytes = encode_image_bytes(edited, format)?;
+    let original = fs::read(source).map_err(crate::save_flow::SaveFailure::io)?;
+    let bytes = omni_core::image_carry::carry_metadata(&original, bytes, edits.dpi_override());
     let bytes = match edits.dpi_override() {
         // A resolution-only edit rides along in the bytes when
         // the format can carry it; otherwise the pixels already
@@ -3114,6 +3117,7 @@ impl ImageView {
                     .map_err(crate::save_flow::SaveFailure::failed)?;
                 let edited = edits.apply_to_pixels(source, 1.0);
                 encode_edited_bytes(
+                    &path,
                     edited,
                     &format,
                     &edits,
@@ -3134,6 +3138,30 @@ impl ImageView {
                 }
             },
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dimensions_for_test(&self) -> (u32, u32) {
+        self.dimensions.expect("probed")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_pane_for_test(&mut self, cx: &mut Context<Self>) {
+        self.viewport_bounds = Default::default();
+        cx.notify();
+    }
+
+    /// The decoded canvas picture's size and its first pixel as RGB.
+    #[cfg(test)]
+    pub(crate) fn canvas_for_test(&self, cx: &mut Context<Self>) -> Option<((u32, u32), [u8; 3])> {
+        let image = self
+            .cache
+            .update(cx, |cache, _| cache.poll_loaded())?
+            .ok()?;
+        let size = image.size(0);
+        let bgra = image.as_bytes(0)?;
+        let size = (size.width.0 as u32, size.height.0 as u32);
+        Some((size, [bgra[2], bgra[1], bgra[0]]))
     }
 
     /// Adopt a completed in-place save: the written pixels are the new
@@ -3160,12 +3188,23 @@ impl ImageView {
         }
         self.edits.mark_saved();
         self.adopt_saved_metadata(&outcome.bytes);
+        self.dpi = omni_core::presentation::dpi_from_bytes(&outcome.bytes);
         self.crop = None;
+        // The written pixels are upright: turning them by the old EXIF
+        // orientation again would show them sideways.
+        self.exif.orientation = 1;
+        self.resize_debounce = None;
         if let Some(saved) = saved {
             self.dimensions = Some(saved);
+            self.is_large = saved.0 > LARGE_IMAGE_LIMIT || saved.1 > LARGE_IMAGE_LIMIT;
+            // Makes the next render decode a downscaled preview again.
+            self.downscale_target = (0, 0);
         }
         self.edit_notice = Some("Saved".into());
-        self.cache.update(cx, |cache, cx| cache.clear(None, cx));
+        self.cache.update(cx, |cache, cx| {
+            cache.set_orientation(1);
+            cache.clear(None, cx);
+        });
         if let Some(old) = self.large_image.take() {
             cx.drop_image(old, None);
         }
@@ -3243,6 +3282,7 @@ impl ImageView {
                 let edited = edits.apply_to_pixels(source, 1.0);
                 omni_core::media_transforms::plan_export(&dest, edited.dimensions())?;
                 let bytes = encode_edited_bytes(
+                    source_path,
                     edited,
                     &out_format,
                     &edits,
@@ -4463,6 +4503,9 @@ impl Focusable for ImageView {
 impl Render for ImageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_cache_result(cx);
+        if self.probed && self.large_image.is_none() && self.resize_debounce.is_none() {
+            self.schedule_large_rescale(window, cx);
+        }
         // #462: the 100% unit follows the live scale definition and the
         // screen's own metrics; SVG has no image pixels to scale.
         self.display_unit = if self.is_vector() {
@@ -4512,7 +4555,10 @@ impl Render for ImageView {
                             this.schedule_large_rescale(window, cx);
                             this.schedule_svg_rescale(window, cx);
                         }
-                        cx.notify();
+                        // This frame was laid out for the old bounds, and GPUI
+                        // drops a notify made while it is drawing.
+                        let view = cx.entity_id();
+                        cx.defer(move |cx| cx.notify(view));
                     }
                 });
             },
@@ -4585,6 +4631,7 @@ impl Render for ImageView {
                 let (x, y, dw, dh) = self.zoom.displayed_rect(iw, ih, vw, vh);
                 img(render_img)
                     .id(("viewer-large-img", self.shell.watch.generation()))
+                    .debug_selector(|| "viewer-large-img".into())
                     .object_fit(ObjectFit::Fill)
                     .absolute()
                     .left(px(x as f32))

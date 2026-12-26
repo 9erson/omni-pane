@@ -18,6 +18,7 @@ use gpui_component::{
     input::{InputEvent, InputState},
     kbd::Kbd,
 };
+use omni_core::settings::SettingsError;
 use omni_core::{Direction, Id, Resource, Settings, image_export::ExportSettings};
 use serde::Deserialize;
 
@@ -128,6 +129,14 @@ pub(super) enum Command {
     RenameTab(Id),
     /// #288: close the baked-in target tab (context-menu Close).
     CloseTab(Id),
+    /// Close the window, asking first when that costs anything.
+    CloseWindow,
+    /// Send the window to the Dock.
+    Minimize,
+    HideApp,
+    HideOthers,
+    ShowAllApps,
+    About,
     /// #215 tab-strip gesture: promote the baked-in preview tab to a
     /// permanent tab in place (double-click on a preview tab). A no-op on
     /// permanent and pinned tabs.
@@ -597,7 +606,7 @@ impl Overlay {
     /// The title the dialog shows and is named by.
     pub(crate) fn title(&self) -> &'static str {
         match self {
-            Overlay::Palette { .. } => "Commands",
+            Overlay::Palette { palette, .. } => palette.mode.title(),
             Overlay::Settings { .. } => "Settings",
             Overlay::Shortcuts { .. } => "Keyboard Shortcuts",
             Overlay::FindRoots { .. } => "Find & Replace Across Roots",
@@ -615,9 +624,6 @@ impl Overlay {
             Overlay::Archive(_) => "Create Archive",
         }
     }
-}
-pub(super) fn parse_settings(s: &str) -> anyhow::Result<Settings> {
-    Settings::parse(s)
 }
 
 /// The override-sensitive bindings of the last install: `(key, context,
@@ -779,10 +785,8 @@ impl SettingsWatch {
         }
     }
 
-    /// Settings to publish once changed content has held for two polls.
-    /// Invalid files are skipped, and the app's own writes parse to what is
-    /// already published, so neither can loop.
-    pub(crate) fn poll(&mut self, content: String, current: &Settings) -> Option<Settings> {
+    /// What changed content parses to, once it has held for two polls.
+    pub(crate) fn poll(&mut self, content: String) -> Option<Result<Settings, SettingsError>> {
         if content == self.seen {
             self.pending = None;
             return None;
@@ -792,20 +796,46 @@ impl SettingsWatch {
             return None;
         }
         self.seen = self.pending.take()?;
-        parse_settings(&self.seen)
-            .ok()
-            .filter(|settings| settings != current)
+        Some(Settings::parse_or_explain(&self.seen))
     }
 }
 
-/// Apply a polled settings file when it changed. Returns false on no change.
+/// Why `settings.toml` is not in effect, until it is valid again.
+#[derive(Default)]
+pub(crate) struct SettingsProblem(pub(crate) Option<SettingsError>);
+impl gpui::Global for SettingsProblem {}
+
+fn set_settings_problem(problem: Option<SettingsError>, cx: &mut App) {
+    if cx.default_global::<SettingsProblem>().0 != problem {
+        cx.set_global(SettingsProblem(problem));
+    }
+}
+
+/// Apply a polled settings file when it changed. An invalid one leaves the
+/// settings in effect and is reported. Returns whether settings changed.
 pub(crate) fn reload_settings(watch: &mut SettingsWatch, cx: &mut App) -> bool {
     let Ok(content) = std::fs::read_to_string(settings_file()) else {
         return false;
     };
-    let Some(settings) = watch.poll(content, &cx.global::<Preferences>().0) else {
-        return false;
+    let settings = match watch.poll(content) {
+        None => return false,
+        Some(Err(problem)) => {
+            omni_core::observability::warn(
+                "omni_pane::commands",
+                "settings_load_error",
+                format!("Cannot load the edited settings.toml: {problem}"),
+                None,
+            );
+            set_settings_problem(Some(problem), cx);
+            return false;
+        }
+        Some(Ok(settings)) => settings,
     };
+    set_settings_problem(None, cx);
+    // The app's own writes parse to what is already published.
+    if settings == cx.global::<Preferences>().0 {
+        return false;
+    }
     publish_preferences(settings, cx);
     true
 }
@@ -840,6 +870,9 @@ pub(super) fn install(cx: &mut App) {
         if action.command == Command::Quit {
             // Quits with no window open too.
             cx.defer(crate::quit::request);
+            return;
+        }
+        if run_app_command(action.command, cx) {
             return;
         }
         let Some(window) = cx.active_window() else {
@@ -881,6 +914,30 @@ pub(super) fn install(cx: &mut App) {
         });
     });
 }
+
+/// The app menu's commands, which need no window. False for any other.
+fn run_app_command(command: Command, cx: &mut App) -> bool {
+    match command {
+        Command::HideApp => cx.hide(),
+        Command::HideOthers => cx.hide_other_apps(),
+        Command::ShowAllApps => cx.unhide_other_apps(),
+        // The panel takes the keyboard from the window, which AppKit reports
+        // at once, so it opens with no GPUI update running.
+        Command::About => cx.spawn(async |_| show_about_panel()).detach(),
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn show_about_panel() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        objc2_app_kit::NSApplication::sharedApplication(mtm).orderFrontStandardAboutPanel(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show_about_panel() {}
 
 /// The action of a menu item that does not apply right now. Nothing ever
 /// handles it, which is what makes AppKit gray the item out: GPUI enables a
@@ -1414,7 +1471,7 @@ impl Workspace {
             // #620: guard against quitting silently while background jobs run.
             // Every window has a say, and this one is borrowed here.
             Command::Quit => cx.defer(crate::quit::request),
-            Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
+            Command::SaveAs => self.save(self.state.current(), true, false, w, cx).detach(),
             Command::FolderManifest(json) => {
                 let Some(files) = self
                     .views
@@ -1558,7 +1615,7 @@ impl Workspace {
                                 return;
                             }
                             if action == RunAction::SaveAndRun {
-                                this.save(current, false, false, w, cx);
+                                this.save(current, false, false, w, cx).detach();
                             }
                             this.run_python_now(path, w, cx);
                         });
@@ -1655,7 +1712,20 @@ impl Workspace {
                     self.changed(cx);
                 }
             }
-            Command::Close => self.close(self.state.current(), w, cx),
+            Command::Close => {
+                let current = self.state.current();
+                // Closing it would only open another empty tab.
+                if self.state.tabs().len() == 1 && self.scratch_tab(current, cx) {
+                    self.close_window(w, cx);
+                } else {
+                    self.close(current, w, cx);
+                }
+            }
+            Command::CloseWindow => self.close_window(w, cx),
+            Command::Minimize => w.minimize_window(),
+            Command::HideApp | Command::HideOthers | Command::ShowAllApps | Command::About => {
+                run_app_command(cmd, cx);
+            }
             // #288 per-tab context-menu payloads: act on the baked-in target
             // tab, never on (and never changing) the pane's selection.
             Command::PinTab(id) => {
@@ -1713,7 +1783,9 @@ impl Workspace {
                 // second prompt.
                 self.close_many(targets, w, cx);
             }
-            Command::Save => self.save(self.state.current(), false, false, w, cx),
+            Command::Save => self
+                .save(self.state.current(), false, false, w, cx)
+                .detach(),
             // OS-integrated Edit verbs: with an audio tab in Edit mode focused
             // (outside inline tag inputs), they act on the audio edit buffer
             // through the unified AudioCommand registry (#371); otherwise they
@@ -2492,7 +2564,11 @@ impl Workspace {
                         {
                             match result {
                                 Ok(passed) => this.report_toast(passed, cx),
-                                Err(e) => this.report_failure(e.to_string(), cx),
+                                Err(e) => this.report_private_failure(
+                                    e.to_string(),
+                                    "JSON schema validation failed",
+                                    cx,
+                                ),
                             }
                         }
                     });
@@ -2873,7 +2949,9 @@ impl Workspace {
                         // shared save funnel: TabView::save_edits → the
                         // image session's conflict-checked in-place save.
                         ImageViewCommand::SaveEdits => {
-                            return self.save(self.state.current(), false, false, w, cx);
+                            self.save(self.state.current(), false, false, w, cx)
+                                .detach();
+                            return;
                         }
                         _ => {}
                     }
@@ -2898,7 +2976,8 @@ impl Workspace {
                             | ViewerCommand::Sheet(crate::viewer_commands::SheetCommand::SaveEdits)
                     )
                 {
-                    return self.save(current, false, false, w, cx);
+                    self.save(current, false, false, w, cx).detach();
+                    return;
                 }
                 if viewer_command
                     == crate::viewer_commands::ViewerCommand::Audio(
@@ -3484,24 +3563,48 @@ impl Workspace {
         })
         .detach();
     }
-    pub(crate) fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
-        let result = (|| -> anyhow::Result<()> {
-            let path = settings_file();
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, toml::to_string_pretty(&settings)?)?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            omni_core::observability::error(
-                "omni_pane::commands",
-                "settings_save_error",
-                format!("Could not save settings: {error:#}"),
-                None,
-            );
-            return;
+    /// Toast a settings file that is not in effect, now and when one appears.
+    pub(crate) fn watch_settings_problem(&mut self, cx: &mut Context<Self>) {
+        cx.default_global::<SettingsProblem>();
+        cx.observe_global::<SettingsProblem>(Self::report_settings_problem)
+            .detach();
+        self.report_settings_problem(cx);
+    }
+
+    fn report_settings_problem(&mut self, cx: &mut Context<Self>) {
+        if let Some(problem) = &cx.global::<SettingsProblem>().0 {
+            let text = |problem: &str| {
+                format!("settings.toml was ignored: {problem}. Your file is unchanged.")
+            };
+            // The key's name comes from the file, so it is not logged.
+            let logged = text(&problem.to_string());
+            self.report_private_failure(text(&problem.for_user()), &logged, cx);
         }
+    }
+
+    /// Save, then publish: a failed save is reported and changes nothing.
+    pub(crate) fn update_preferences(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        match settings.save(&settings_file()) {
+            Ok(None) => {}
+            Ok(Some(kept)) => self.report_failure(
+                format!(
+                    "settings.toml was invalid, so it was kept as {} and a new one saved",
+                    crate::name(&kept)
+                ),
+                cx,
+            ),
+            Err(error) => {
+                omni_core::observability::error(
+                    "omni_pane::commands",
+                    "settings_save_error",
+                    format!("Could not save settings: {error:#}"),
+                    None,
+                );
+                self.report_failure(format!("Could not save settings: {error:#}"), cx);
+                return;
+            }
+        }
+        set_settings_problem(None, cx);
         publish_preferences(settings, cx);
         cx.notify();
     }
@@ -3511,6 +3614,8 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The palette's own input until the command moves focus.
+        let mut before = w.focused(cx);
         if matches!(cmd, Command::File(_)) {
             self.run(cmd, w, cx);
             self.overlay = None;
@@ -3529,15 +3634,21 @@ impl Workspace {
                     Some(focus) => w.focus(&focus, cx),
                     None => self.focus_current(w, cx),
                 }
+                before = w.focused(cx);
             }
             self.run_with_targets(cmd, targets, w, cx);
         }
         if self.overlay.is_none() {
             self.palette_files_focus = None;
             self.palette_prior_focus = None;
-            // An inline create/rename input opened by the command keeps
-            // keyboard focus.
-            if !matches!(cmd, Command::Quit) && !self.inline_edit_focused(w, cx) {
+            // Focus the command moved (the Explorer, the find bar, the
+            // toolbar, an inline name field) stays where it put it.
+            let after = w.focused(cx);
+            if after.is_some() && after != before {
+                // Web pages and videos come out from behind the overlay.
+                self.ensure_visible(w, cx);
+                self.changed(cx);
+            } else if !matches!(cmd, Command::Quit) {
                 self.focus_current(w, cx);
             }
         }

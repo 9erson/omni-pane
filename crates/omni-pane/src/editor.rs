@@ -6,7 +6,9 @@ use crate::tab_view::ErrorTab;
 use crate::text_input::{
     DEFAULT_INDENT, PendingScroll, SetText as _, editor_state, fit_tabs, restore_position,
 };
-use gpui::{App, AppContext, Context, Entity, EntityInputHandler, Window, point, px};
+use gpui::{
+    App, AppContext, Context, Entity, EntityInputHandler, PromptLevel, Task, Window, point, px,
+};
 use gpui_component::input::{EditorState, InputEvent};
 use omni_core::buffers::Buffer;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
@@ -88,6 +90,27 @@ impl TabCapabilities for gpui::Entity<EditorState> {
     }
 }
 
+/// One attempt to write an editor's document to disk.
+struct EditorSave {
+    tab: Id,
+    doc: Id,
+    path: PathBuf,
+    /// Close the tab once the text is written.
+    close: bool,
+    agreed: Agreed,
+    /// The user agreed to overwrite a read-only file.
+    read_only: bool,
+}
+
+/// What on disk the save may replace.
+enum Agreed {
+    /// The version the document was read from or last saved as.
+    Baseline,
+    /// The version the user was told about and chose to replace.
+    Version(Vec<u8>),
+    Anything,
+}
+
 impl Workspace {
     /// The editor language id for the document's current path: the single
     /// path-derived derivation in the codebase, reading omni-core's
@@ -138,7 +161,9 @@ impl Workspace {
     ) -> TabView {
         if !self.buffers.contains(doc) {
             let document = &self.state.docs()[&doc];
+            let mut missing = false;
             let (text, saved) = if let Some(recovery) = document.recovery.clone() {
+                missing = document.path.as_ref().is_some_and(|path| !path.exists());
                 recovery
             } else {
                 let disk = match &document.path {
@@ -155,8 +180,9 @@ impl Workspace {
                 };
                 (disk.clone(), disk)
             };
-            self.buffers
-                .insert(doc, Buffer::new(text, saved, document.path.is_none()));
+            let mut buffer = Buffer::new(text, saved, document.path.is_none());
+            buffer.set_file_missing(missing);
+            self.buffers.insert(doc, buffer);
             self.watch_document(doc, w, cx);
         }
         let text = self.buffers.text(doc).unwrap_or_default().to_owned();
@@ -192,8 +218,13 @@ impl Workspace {
                 EditorPosition::Restoring(PendingScroll::new(view.scroll_x, view.scroll_y)),
             );
         }
+        input.update(cx, step_over_mark);
         // Cursor and selection changes do not emit InputEvent::Change.
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        cx.observe(&input, |_, input, cx| {
+            input.update(cx, step_over_mark);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe_in(&input, w, move |this, source, event: &InputEvent, w, cx| {
             // Re-derive Python-ness from the document's current path so Save
             // As refreshes gating on live views without rebuilding them.
@@ -211,7 +242,7 @@ impl Workspace {
                 return;
             }
             source.update(cx, |input, cx| fit_tabs(input, indent, cx));
-            let text = source.read(cx).value().to_string();
+            let text = this.keep_file_encoding(doc, source, w, cx);
             if !this.buffers.apply_edit(doc, text.clone()) {
                 return;
             }
@@ -230,6 +261,39 @@ impl Workspace {
         TabView::Editor(input)
     }
 
+    /// The view's text after an edit, corrected in the view first where the
+    /// edit broke the file's CRLF line ends or byte order mark. The buffer
+    /// then takes the corrected text as the one edit.
+    fn keep_file_encoding(
+        &self,
+        doc: Id,
+        source: &Entity<EditorState>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let text = source.read(cx).value().to_string();
+        let Some(old) = self.buffers.text(doc) else {
+            return text;
+        };
+        source.update(cx, |input, cx| {
+            // Touching the text would end an input method's composition.
+            if input.marked_text_range(w, cx).is_some() {
+                return text;
+            }
+            let selection = input.selected_range();
+            let Some((fixed, selection)) = omni_core::buffers::keep_encoding(old, &text, selection)
+            else {
+                return text;
+            };
+            let (at, removed, inserted) = omni_core::buffers::changed_span(&text, &fixed);
+            let start = text[..at].encode_utf16().count();
+            let end = start + text[at..at + removed].encode_utf16().count();
+            input.replace_text_in_range(Some(start..end), &fixed[at..at + inserted], w, cx);
+            input.set_selected_range(selection, cx);
+            fixed
+        })
+    }
+
     /// Replace a document's buffer text as ONE logical edit: a single undo
     /// entry (one undo reverts the whole rewrite), redo cleared, all editor
     /// views for the document synced through the same set_editor_values path
@@ -244,7 +308,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.buffers.apply_edit(doc, text.clone()) {
+        if !self.buffers.apply_rewrite(doc, text.clone()) {
             return false;
         }
         self.state.promote_document(doc);
@@ -311,14 +375,11 @@ impl Workspace {
         self.buffers
             .get(doc)
             .map(Buffer::is_close_dirty)
-            .unwrap_or_else(|| {
-                self.state.docs()[&doc]
-                    .recovery
-                    .as_ref()
-                    .is_some_and(|(text, saved)| text != saved)
-            })
+            .unwrap_or_else(|| self.state.docs()[&doc].has_unsaved_recovery())
     }
 
+    /// The task ends once the save, and any Save panel or question it led to,
+    /// is over. Dropping it abandons the save, so detach it if not awaited.
     pub(super) fn save(
         &mut self,
         tab: Id,
@@ -326,9 +387,9 @@ impl Workspace {
         close: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<()> {
         let Some(entry) = self.state.tab(tab) else {
-            return;
+            return Task::ready(());
         };
         // #460: an unsaved clipboard import has no user-owned path yet, so
         // every save — ⌘S, ⌘⇧S, or a close-prompt Save — is Save As: the
@@ -337,14 +398,14 @@ impl Workspace {
         // recorded) runs against the promoted path.
         if self.is_import(tab) {
             self.save_import_as(tab, close, w, cx);
-            return;
+            return Task::ready(());
         }
         let doc = match entry.resource {
             Resource::Editor(doc) => doc,
             _ => {
                 if !save_as && let Some(task) = self.views.get(&tab).and_then(|v| v.save_edits(cx))
                 {
-                    cx.spawn_in(w, async move |weak, cx| {
+                    return cx.spawn_in(w, async move |weak, cx| {
                         let result = task.await;
                         let _ = weak.update_in(cx, |this, w, cx| match result {
                             Ok(()) => {
@@ -358,10 +419,9 @@ impl Workspace {
                                 this.report_failure(error, cx);
                             }
                         });
-                    })
-                    .detach();
+                    });
                 }
-                return;
+                return Task::ready(());
             }
         };
         let path = self.state.docs()[&doc].path.clone();
@@ -379,46 +439,119 @@ impl Workspace {
             );
             cx.spawn_in(w, async move |weak, cx| {
                 if let Ok(Ok(Some(path))) = answer.await {
-                    let _ = weak.update_in(cx, |this, w, cx| {
-                        this.write_editor(tab, doc, path, true, close, w, cx)
+                    let written = weak.update_in(cx, |this, w, cx| {
+                        // Saving under its own name replaces the version the
+                        // document knows. For any other, the panel asked.
+                        let own = this.doc_path(doc).filter(|own| {
+                            *own == path
+                                || own
+                                    .canonicalize()
+                                    .is_ok_and(|own| path.canonicalize().is_ok_and(|p| p == own))
+                        });
+                        let (path, agreed) = match own {
+                            Some(own) => (own.to_owned(), Agreed::Baseline),
+                            None => (path, Agreed::Anything),
+                        };
+                        this.write_editor(
+                            EditorSave {
+                                tab,
+                                doc,
+                                path,
+                                close,
+                                agreed,
+                                read_only: false,
+                            },
+                            w,
+                            cx,
+                        )
                     });
+                    if let Ok(written) = written {
+                        written.await;
+                    }
                 }
             })
-            .detach();
         } else if let Some(path) = path {
-            self.write_editor(tab, doc, path, false, close, w, cx);
+            self.write_editor(
+                EditorSave {
+                    tab,
+                    doc,
+                    path,
+                    close,
+                    agreed: Agreed::Baseline,
+                    read_only: false,
+                },
+                w,
+                cx,
+            )
+        } else {
+            Task::ready(())
         }
     }
 
-    fn write_editor(
+    /// Write a scratch to the path its Save panel gave, then close its tab.
+    pub(super) fn save_scratch_and_close(
         &mut self,
         tab: Id,
         doc: Id,
         path: PathBuf,
-        save_as: bool,
-        close: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let same_path = self.state.docs()[&doc].path.as_ref() == Some(&path);
-        if save_as && !same_path {
-            // Save As pointing the editor at a new path is a user-initiated
-            // open and records — canonicalized so the entry matches walked
-            // paths (macOS /tmp vs /private/tmp).
-            self.state
-                .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
-        }
-        let Some(buffer) = self.buffers.get(doc) else {
-            return;
+    ) -> Task<()> {
+        self.write_editor(
+            EditorSave {
+                tab,
+                doc,
+                path,
+                close: true,
+                // The panel asked about an existing file.
+                agreed: Agreed::Anything,
+                read_only: false,
+            },
+            w,
+            cx,
+        )
+    }
+
+    fn write_editor(
+        &mut self,
+        save: EditorSave,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        use omni_core::{Replace, SaveRefusal};
+
+        let Some(buffer) = self.buffers.get(save.doc) else {
+            return Task::ready(());
         };
-        let expected = if !save_as || same_path {
-            Some(buffer.saved())
-        } else {
-            None
+        let replace = match &save.agreed {
+            Agreed::Baseline => Replace::Version(buffer.saved().as_bytes()),
+            Agreed::Version(disk) => Replace::Version(disk),
+            Agreed::Anything => Replace::Anything,
         };
-        let save_result = omni_core::save_text(&path, expected, buffer.text());
-        match save_result {
+        let result = omni_core::save_text(&save.path, replace, save.read_only, buffer.text());
+        let result = match result.map_err(|error| error.downcast::<SaveRefusal>()) {
+            Err(Ok(refusal)) => {
+                return self.ask_to_replace(save, refusal, w, cx);
+            }
+            Err(Err(error)) => Err(error),
+            Ok(()) => Ok(()),
+        };
+        let EditorSave {
+            tab,
+            doc,
+            path,
+            close,
+            ..
+        } = save;
+        match result {
             Ok(()) => {
+                if self.doc_path(doc) != Some(&path) {
+                    // Save As pointing the editor at a new path is a
+                    // user-initiated open and records — canonicalized so the
+                    // entry matches walked paths (macOS /tmp vs /private/tmp).
+                    self.state
+                        .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
+                }
                 self.buffers.mark_saved(doc);
                 self.state.mark_doc_saved(doc, path);
                 // The document became a different file type: re-derive
@@ -457,6 +590,81 @@ impl Workspace {
                 }
                 self.report_failure(message, cx);
             }
+        }
+        Task::ready(())
+    }
+
+    /// Ask before a save replaces what the user has not agreed to replace.
+    fn ask_to_replace(
+        &mut self,
+        mut save: EditorSave,
+        refusal: omni_core::SaveRefusal,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        use omni_core::SaveRefusal;
+
+        if self.editor_prompt {
+            return Task::ready(());
+        }
+        let (name, path) = (crate::name(&save.path), save.path.display());
+        let (title, detail, replace) = match &refusal {
+            SaveRefusal::Changed(_) => (
+                format!("“{name}” changed on disk"),
+                format!(
+                    "{path} was changed outside this editor. Replacing it discards those changes."
+                ),
+                "Replace",
+            ),
+            SaveRefusal::ReadOnly => (
+                format!("“{name}” is read-only"),
+                format!("{path} is protected against changes. Overwrite it anyway?"),
+                "Overwrite",
+            ),
+        };
+        match refusal {
+            SaveRefusal::Changed(disk) => save.agreed = Agreed::Version(disk),
+            SaveRefusal::ReadOnly => save.read_only = true,
+        }
+        self.activate_document(save.doc, w, cx);
+        self.editor_prompt = true;
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[replace, "Save As", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(w, async move |weak, cx| {
+            let choice = answer.await;
+            let next = weak.update_in(cx, |this, w, cx| {
+                this.editor_prompt = false;
+                match choice {
+                    Ok(0) => this.write_editor(save, w, cx),
+                    Ok(1) => this.save(save.tab, true, save.close, w, cx),
+                    _ => Task::ready(()),
+                }
+            });
+            if let Ok(next) = next {
+                next.await;
+            }
+        })
+    }
+
+    /// Bring a tab of the document to the front, so that a question about it
+    /// is asked over its text.
+    fn activate_document(&mut self, doc: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let shows = |tab: &Tab| tab.resource == Resource::Editor(doc);
+        if self.state.tab(self.state.current()).is_some_and(shows) {
+            return;
+        }
+        let tab = self
+            .state
+            .tabs()
+            .iter()
+            .find_map(|(&id, tab)| shows(tab).then_some(id));
+        if let Some(tab) = tab {
+            self.activate(tab, w, cx);
         }
     }
 
@@ -598,6 +806,16 @@ pub(super) fn view_of(input: &EditorState) -> EditorView {
         cursor: input.cursor() as u64,
         scroll_x: scroll.x.into(),
         scroll_y: scroll.y.into(),
+    }
+}
+
+/// Keep the caret from standing before a byte order mark: it cannot be seen,
+/// and what is typed there would come before it.
+fn step_over_mark(input: &mut EditorState, cx: &mut Context<EditorState>) {
+    const BOM: char = '\u{feff}';
+    if input.selected_range() == (0..0) && input.text().chars().next() == Some(BOM) {
+        let after = BOM.len_utf8();
+        input.set_selected_range(after..after, cx);
     }
 }
 

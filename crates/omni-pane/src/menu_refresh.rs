@@ -100,11 +100,24 @@ pub(crate) fn refresh_printable(printable: bool) -> bool {
     PRINTABLE.swap(printable, std::sync::atomic::Ordering::Relaxed) != printable
 }
 
-/// Whether a menu bar item applies right now. Only Print is gated; every
-/// other verb refuses at dispatch.
+/// Whether the active tab is a text editor, as last rendered.
+static FINDABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when the Edit menu's find rows changed state and the native
+/// menu bar must be re-installed.
+pub(crate) fn refresh_findable(findable: bool) -> bool {
+    FINDABLE.swap(findable, std::sync::atomic::Ordering::Relaxed) != findable
+}
+
+/// Whether a menu bar item applies right now. Print and the editor's find
+/// rows are gated; every other verb refuses at dispatch.
 pub(crate) fn enabled(command: &crate::commands::Command) -> bool {
-    !matches!(command, crate::commands::Command::Print)
-        || PRINTABLE.load(std::sync::atomic::Ordering::Relaxed)
+    use crate::commands::Command;
+    match command {
+        Command::Print => PRINTABLE.load(std::sync::atomic::Ordering::Relaxed),
+        Command::EditorFind(_) => FINDABLE.load(std::sync::atomic::Ordering::Relaxed),
+        _ => true,
+    }
 }
 
 /// A File > Export row: registry label and command.

@@ -1780,7 +1780,7 @@ pub fn file_route(path: &Path) -> FileRoute {
     if extension_is(path, "ai") && head.as_deref().is_some_and(|b| !b.starts_with(b"%PDF")) {
         return FileRoute::Paged;
     }
-    let kind = detect_kind_from_bytes(path, head.as_deref());
+    let kind = detect_kind_with_head(path, head.as_deref());
     // Comic archives open as pages, not as an archive listing (#635).
     if crate::comics::comic_label(path).is_some() {
         return FileRoute::Viewer(ViewerKind::Image);
@@ -1825,7 +1825,58 @@ pub fn file_route(path: &Path) -> FileRoute {
 
 pub fn detect_kind(path: &Path) -> Option<ViewerKind> {
     let head = read_magic_head(path).ok()?;
-    detect_kind_from_bytes(path, head.as_deref())
+    detect_kind_with_head(path, head.as_deref())
+}
+
+/// [`detect_kind_from_bytes`], asking a ZIP named like an Office or
+/// OpenDocument file for its member list first. Writers order members freely
+/// (openpyxl puts `[Content_Types].xml` last), so the head alone cannot tell.
+fn detect_kind_with_head(path: &Path, head: Option<&[u8]>) -> Option<ViewerKind> {
+    let kind = detect_kind_from_bytes(path, head);
+    let named = spreadsheet_format_from_extension(path).is_some()
+        || doc_format_from_extension(path).is_some()
+        || crate::slides::is_package_path(path);
+    if named
+        && matches!(
+            kind,
+            None | Some(ViewerKind::Sheet | ViewerKind::Doc | ViewerKind::Slides)
+        )
+        && head.is_some_and(|b| b.starts_with(b"PK\x03\x04"))
+    {
+        return package_kind(path).or(kind);
+    }
+    kind
+}
+
+/// What a ZIP package holds, from its central directory. `None` for a plain
+/// archive or one that cannot be read.
+fn package_kind(path: &Path) -> Option<ViewerKind> {
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(File::open(path).ok()?)).ok()?;
+    // Main parts have conventional names; the folder is what every writer keeps.
+    if zip.index_for_name("[Content_Types].xml").is_some() {
+        let holds = |folder: &str| zip.file_names().any(|name| name.starts_with(folder));
+        if holds("xl/") {
+            return Some(ViewerKind::Sheet);
+        }
+        if holds("word/") {
+            return Some(ViewerKind::Doc);
+        }
+        if holds("ppt/") {
+            return Some(ViewerKind::Slides);
+        }
+    }
+    let mut mime = String::new();
+    zip.by_name("mimetype")
+        .ok()?
+        .take(128)
+        .read_to_string(&mut mime)
+        .ok()?;
+    match mime.trim() {
+        "application/vnd.oasis.opendocument.spreadsheet" => Some(ViewerKind::Sheet),
+        crate::odt::ODT_MIMETYPE => Some(ViewerKind::Doc),
+        "application/vnd.oasis.opendocument.presentation" => Some(ViewerKind::Slides),
+        _ => None,
+    }
 }
 
 /// Byte cap for directory-tab content sniffing: magic signatures and text
@@ -3415,6 +3466,68 @@ mod tests {
             assert_eq!(file_route(&path), route);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn office_packages_open_whatever_order_their_members_are_in() {
+        use std::io::{Cursor, Write};
+        let dir = tempfile::tempdir().unwrap();
+        // Incompressible, so the telling members lie far past the sniffed head.
+        let mut seed = 1u32;
+        let filler: Vec<u8> = (0..20_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let write = |name: &str, members: &[(&str, &[u8])]| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            for (member, data) in members {
+                zip.start_file(*member, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(data).unwrap();
+            }
+            let path = dir.path().join(name);
+            std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+            path
+        };
+        let types: (&str, &[u8]) = ("[Content_Types].xml", b"<Types/>");
+        for (name, part, kind) in [
+            ("openpyxl.xlsx", "xl/workbook.xml", ViewerKind::Sheet),
+            ("late.docx", "word/document.xml", ViewerKind::Doc),
+            ("late.pptx", "ppt/presentation.xml", ViewerKind::Slides),
+            // Content wins over a wrong Office extension.
+            ("sheet.docx", "xl/workbook.xml", ViewerKind::Sheet),
+        ] {
+            let path = write(
+                name,
+                &[("docProps/app.xml", &filler), (part, b"<x/>"), types],
+            );
+            assert_eq!(detect_kind(&path), Some(kind), "{name}");
+            assert_eq!(file_route(&path), FileRoute::Viewer(kind), "{name}");
+        }
+        for (name, mime, kind) in [
+            (
+                "late.ods",
+                "application/vnd.oasis.opendocument.spreadsheet",
+                ViewerKind::Sheet,
+            ),
+            ("late.odt", crate::odt::ODT_MIMETYPE, ViewerKind::Doc),
+            (
+                "late.odp",
+                "application/vnd.oasis.opendocument.presentation",
+                ViewerKind::Slides,
+            ),
+        ] {
+            let path = write(
+                name,
+                &[("content.xml", &filler), ("mimetype", mime.as_bytes())],
+            );
+            assert_eq!(file_route(&path), FileRoute::Viewer(kind), "{name}");
+        }
+        // A plain archive under a spreadsheet name still lists its files.
+        let plain = write("plain.xlsx", &[("notes.txt", b"hello")]);
+        assert_eq!(file_route(&plain), FileRoute::Paged);
     }
 
     #[test]

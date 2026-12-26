@@ -445,9 +445,13 @@ impl Files {
             input.set_text(value, w, cx);
             input.focus(w, cx)
         });
+        // A field out of view is not drawn, and keys sent to it are lost.
+        if let Some(slot) = self.edit_slot() {
+            self.scroll.scroll_to_item(slot, ScrollStrategy::Center);
+        }
         // #372: Rename renders inline inside the target row instead
-        // of the top-bar input strip, so scroll that row into view. #406:
-        // the stem starts selected, so typing keeps the extension.
+        // of the top-bar input strip. #406: the stem starts selected, so
+        // typing keeps the extension.
         if kind == EditKind::Rename {
             let slot = inline_rename_slot(
                 self.edit.as_ref(),
@@ -456,9 +460,6 @@ impl Files {
                 &self.rows,
             );
             let is_dir = slot.is_some_and(|i| self.rows[i].folder);
-            if let Some(i) = slot {
-                self.scroll.scroll_to_item(i, ScrollStrategy::Center);
-            }
             self.input.update(cx, |input, cx| {
                 rename::select_stem(input, &rename_value, is_dir, cx)
             });
@@ -1088,6 +1089,17 @@ pub(crate) fn inline_rename_slot(
 }
 
 impl Files {
+    /// The list position of the name field, when a row holds it.
+    pub(super) fn edit_slot(&self) -> Option<usize> {
+        let edit = self.edit.as_ref();
+        let is_tree = self.history.current().is_none();
+        inline_new_folder_slot(edit, is_tree, &self.rows)
+            .map(|(slot, _)| slot)
+            .or_else(|| {
+                inline_rename_slot(edit, self.selected_section, self.selected_band, &self.rows)
+            })
+    }
+
     fn inline_new_folder_row(&self, depth: usize, _cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("inline-new-folder")
@@ -1319,12 +1331,12 @@ impl Files {
                     .unwrap_or_else(|| cx.theme().accent);
                 (
                     "Remove from Favorites",
-                    Icon::new(IconName::Star).text_color(star_fg),
+                    Icon::new(IconName::StarFill).text_color(star_fg),
                 )
             } else {
                 (
                     "Add to Favorites",
-                    Icon::new(IconName::StarOff).text_color(token_hsla(style.secondary_fg)),
+                    Icon::new(IconName::Star).text_color(token_hsla(style.secondary_fg)),
                 )
             };
             let tooltip = |text: &'static str| {
@@ -3421,7 +3433,9 @@ impl Render for Files {
                         let _ = weak.update(cx, |this, cx| {
                             if this.width != bounds.size.width {
                                 this.width = bounds.size.width;
-                                cx.notify()
+                                // GPUI drops a notify made while drawing.
+                                let view = cx.entity_id();
+                                cx.defer(move |cx| cx.notify(view));
                             }
                         });
                     },

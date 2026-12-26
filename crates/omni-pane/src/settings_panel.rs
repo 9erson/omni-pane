@@ -724,6 +724,7 @@ pub(crate) fn render_overlay_settings(
     };
     let settings = this.settings();
     let query = search.read(cx).value().to_lowercase();
+    let bound = crate::command_registry::bound_keys(&settings.shortcuts);
     div()
         .w(px(500.))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
@@ -1022,21 +1023,31 @@ pub(crate) fn render_overlay_settings(
                 .iter()
                 .zip(bindings.iter())
                 .enumerate()
-                .filter_map(|(index, ((_, command), input))| {
-                    let name = format!("{command:?}");
-                    if !name.to_lowercase().contains(&query.replace(' ', "")) {
+                .filter_map(|(index, ((default, command), input))| {
+                    use crate::command_registry::shortcut_owner;
+                    let key = format!("{command:?}");
+                    let name = crate::shortcuts_sheet::command_name(command);
+                    if ![&key, &name]
+                        .iter()
+                        .any(|text| text.to_lowercase().contains(&query))
+                    {
                         return None;
                     }
                     let value = input.read(cx).value().to_string();
                     let valid = crate::commands::valid_shortcut(&value);
-                    let action = if valid {
-                        "Apply"
+                    let wanted = if value.is_empty() { default } else { &*value };
+                    // Two commands on one key leave the first with none.
+                    let owner = shortcut_owner(wanted, command, &bound);
+                    let action = if let Some(owner) = &owner {
+                        format!("Used by {}", crate::shortcuts_sheet::command_name(owner))
+                    } else if valid {
+                        "Apply".to_owned()
                     } else if value.is_empty() {
-                        "Use default"
+                        "Use default".to_owned()
                     } else {
-                        "Invalid shortcut"
+                        "Invalid shortcut".to_owned()
                     };
-                    let invalid = !valid && !value.is_empty();
+                    let invalid = owner.is_some() || (!valid && !value.is_empty());
                     Some(
                         div()
                             .id(("apply-shortcut", index))
@@ -1050,22 +1061,22 @@ pub(crate) fn render_overlay_settings(
                             } else {
                                 name.clone()
                             }))
-                            .child(action)
+                            .child(action.clone())
                             .when(invalid, |el| {
                                 el.child(crate::ui::said(
                                     ("shortcut-error", index),
-                                    format!("Invalid shortcut for {name}"),
+                                    format!("{name}: {action}"),
                                     true,
                                 ))
                             })
-                            .when(valid || value.is_empty(), |el| {
+                            .when(!invalid, |el| {
                                 el.map(|el| {
                                     crate::ui::pressable(el, cx, move |this, _, cx| {
                                         let mut settings = this.settings().clone();
                                         if value.is_empty() {
-                                            settings.shortcuts.remove(&name);
+                                            settings.shortcuts.remove(&key);
                                         } else {
-                                            settings.shortcuts.insert(name.clone(), value.clone());
+                                            settings.shortcuts.insert(key.clone(), value.clone());
                                         }
                                         this.update_preferences(settings, cx);
                                     })

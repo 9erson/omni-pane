@@ -242,6 +242,7 @@ pub(crate) fn replace_checked(
     let private = JobStage::beside(source).map_err(|e| e.to_string())?;
     let staged = stage(&private)?;
     let bytes = std::fs::metadata(&staged).map_err(|e| e.to_string())?.len();
+    omni_core::store::prepare_replacement(source, &staged).map_err(|e| e.to_string())?;
     check()?;
     revision.check(source)?;
     std::fs::rename(&staged, source).map_err(|e| format!("Save failed: {e}"))?;

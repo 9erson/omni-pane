@@ -233,6 +233,8 @@ pub enum NavigationFailureOutcome {
 #[derive(Debug, Default)]
 pub struct BrowserTabNav {
     loaded_url: String,
+    /// The page on screen, which a download leaves in place.
+    committed_url: String,
     active_search: Option<ActiveSearch>,
     /// The most recent search after its display was released; remembered so
     /// Back/Forward onto the results page re-attaches the preserved query.
@@ -277,8 +279,7 @@ impl BrowserTabNav {
         }
     }
 
-    /// Whether a navigation failure for `url` still has a pending fallback
-    /// armed; the WebKit failure probe uses this to skip resolved loads.
+    /// Whether a load failure would still be answered with the fallback.
     pub fn is_pending_fallback(&self) -> bool {
         self.pending_fallback.is_some()
     }
@@ -301,6 +302,14 @@ impl BrowserTabNav {
         }
     }
 
+    /// The address gave no page: it became a download, or its load was not
+    /// allowed. Nothing failed, so nothing is searched for, and the tab is
+    /// back at the page it still shows.
+    pub fn no_page(&mut self) {
+        self.pending_fallback = None;
+        self.loaded_url = self.committed_url.clone();
+    }
+
     /// Record an address-bar search submission; preserves the trimmed input.
     pub fn begin_search(&mut self, input: &str, search_url: String) {
         let active = ActiveSearch {
@@ -317,6 +326,7 @@ impl BrowserTabNav {
     pub fn page_loaded(&mut self, url: String) -> PageLoadOutcome {
         // A committed load is a genuine navigation; #221 arming clears.
         self.pending_fallback = None;
+        self.committed_url = url.clone();
         let candidates = [self.active_search.as_ref(), self.detached_search.as_ref()];
         let matched = candidates
             .into_iter()
@@ -382,5 +392,22 @@ mod local_load_tests {
                 query: "/nope.html".into()
             }
         );
+    }
+
+    #[test]
+    fn a_download_is_never_searched_and_keeps_the_page() {
+        let mut nav = BrowserTabNav::new();
+        nav.page_loaded("https://example.com/".into());
+        let file = "https://example.com/private/a.bin?token=1";
+        nav.submit_navigate(file, file.into());
+        nav.no_page();
+        assert_eq!(
+            nav.navigation_failed(),
+            NavigationFailureOutcome::NoPendingFallback
+        );
+        assert_eq!(nav.persisted_url(), "https://example.com/");
+        // The next address still has its fallback.
+        nav.submit_navigate("nowhere.invalid", "https://nowhere.invalid/".into());
+        assert!(nav.is_pending_fallback());
     }
 }

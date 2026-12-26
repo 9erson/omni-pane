@@ -206,3 +206,109 @@ impl gpui::Render for EmptySpaceHost {
         gpui::div().size_full().child(self.files.clone())
     }
 }
+
+/// Pick `label` in `⌘K` with the keyboard, then type a letter.
+fn pick_then_type(
+    window: gpui::WindowHandle<gpui_component::Root>,
+    label: &str,
+    cx: &mut TestAppContext,
+) {
+    cx.simulate_keystrokes(window.into(), "cmd-k");
+    cx.simulate_input(window.into(), label);
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    cx.simulate_input(window.into(), "z");
+    cx.run_until_parked();
+}
+
+/// Focus a command moved stays there: the palette sent it back to the editor,
+/// where the next keys changed the document.
+#[gpui::test]
+fn palette_commands_that_move_focus_keep_it(cx: &mut TestAppContext) {
+    let (window, workspace, txt) = setup_workspace(cx);
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.open_path(txt.clone(), false, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let text = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, cx| {
+            let (input, _) = ws.editor_tab(ws.state.current()).unwrap();
+            input.read(cx).value().to_string()
+        })
+    };
+    let explorer_focused = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.read(cx).explorer_focus(cx).is_focused(w)
+            })
+            .unwrap()
+    };
+
+    pick_then_type(window, "Toggle Explorer", cx);
+    assert!(explorer_focused(cx), "Toggle Explorer");
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_current(w, cx))
+        })
+        .unwrap();
+    pick_then_type(window, "Focus Explorer", cx);
+    assert!(explorer_focused(cx), "Focus Explorer");
+    assert_eq!(text(cx), "hello");
+
+    let find = crate::command_registry::palette_label(&crate::commands::Command::EditorFind(
+        crate::editor_find::FindVerb::Open,
+    ))
+    .unwrap();
+    pick_then_type(window, find, cx);
+    assert_eq!(text(cx), "hello");
+    let query = workspace.read_with(cx, |ws, cx| {
+        let bar = &ws.find_bars[&ws.state.current()];
+        bar.query.read(cx).value().to_string()
+    });
+    assert_eq!(query, "z", "typing goes to the find field");
+
+    // A command that leaves focus alone still returns it to the editor.
+    pick_then_type(window, "Toggle Inspector", cx);
+    assert!(text(cx).contains('z'));
+}
+
+/// A file moved to the Trash closes its clean tabs and keeps the Explorer's
+/// keyboard; unsaved edits keep their tab.
+#[gpui::test]
+fn trashing_a_file_closes_only_its_clean_tabs(cx: &mut TestAppContext) {
+    let (window, workspace, txt) = setup_workspace(cx);
+    let edited = txt.with_file_name("edited.txt");
+    std::fs::write(&edited, "old").unwrap();
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_path(edited.clone(), false, w, cx);
+                let (_, doc) = ws.editor_tab(ws.state.current()).unwrap();
+                ws.rewrite_editor_buffer(doc, "new".into(), w, cx);
+                ws.open_path(txt.clone(), true, w, cx);
+                ws.run(crate::commands::Command::FocusExplorer, w, cx);
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let removed = |path: &PathBuf, cx: &mut TestAppContext| {
+        let path = path.clone();
+        workspace.update(cx, |ws, cx| {
+            ws.sidebar()
+                .update(cx, |_, cx| cx.emit(files::FileEvent::Removed(path)))
+        });
+        cx.run_until_parked();
+    };
+    removed(&txt, cx);
+    removed(&edited, cx);
+    window
+        .update(cx, |_, w, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.state.tab_for_path(&txt), None);
+            assert!(ws.state.tab_for_path(&edited).is_some());
+            assert!(ws.explorer_focus(cx).is_focused(w));
+        })
+        .unwrap();
+}

@@ -279,18 +279,71 @@ fn removed_overrides_restore_component_keys_and_beat_editor_defaults(cx: &mut Te
 }
 
 #[test]
-fn external_settings_edits_debounce_and_skip_invalid_or_unchanged_files() {
-    let current = omni_core::Settings::default();
+fn external_settings_edits_debounce() {
     let mut watch = crate::commands::SettingsWatch::new(String::new());
-    let mut poll = |text: &str| watch.poll(text.to_owned(), &current);
+    let mut poll = |text: &str| watch.poll(text.to_owned());
     assert_eq!(poll("font_size = 20"), None, "first sighting waits");
-    assert_eq!(poll("font_size = 20").map(|s| s.font_size), Some(20));
+    let settings = poll("font_size = 20").unwrap().unwrap();
+    assert_eq!(settings.font_size, 20);
     assert_eq!(poll("font_size = 20"), None);
     assert_eq!(poll("font_size = ???"), None);
-    assert_eq!(poll("font_size = ???"), None, "invalid files are skipped");
-    let own = toml::to_string_pretty(&current).unwrap();
-    assert_eq!(poll(&own), None);
-    assert_eq!(poll(&own), None, "the app's own write changes nothing");
+    assert!(poll("font_size = ???").unwrap().is_err());
+    assert_eq!(poll("font_size = ???"), None, "reported once");
+}
+
+/// A syntax error made while the app runs is reported, changes nothing, and
+/// survives the next preference change in a copy.
+#[gpui::test]
+fn an_invalid_settings_edit_is_reported_and_kept(cx: &mut TestAppContext) {
+    let (_, workspace, missing) = setup(cx);
+    let file = missing.with_file_name("settings.toml");
+    crate::set_test_settings_file(file.clone());
+    let mut watch = crate::commands::SettingsWatch::new(String::new());
+    let mut edit = |text: &str, cx: &mut TestAppContext| {
+        std::fs::write(&file, text).unwrap();
+        cx.update(|cx| {
+            crate::commands::reload_settings(&mut watch, cx);
+            crate::commands::reload_settings(&mut watch, cx);
+        });
+        cx.run_until_parked();
+    };
+    let size = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Preferences>().0.font_size);
+    let told = |text: &str, cx: &mut TestAppContext| {
+        let toasts = cx.update(|cx| toasts(&workspace, cx));
+        toasts.iter().filter(|toast| toast.contains(text)).count()
+    };
+    edit("font_size = 20", cx);
+    edit("colour = 1", cx);
+    assert_eq!(told("unknown key “colour”", cx), 1);
+    edit("font_size = 20", cx);
+    edit("font_size = 21\nbroken", cx);
+    assert_eq!(size(cx), 20);
+    assert_eq!(
+        told("settings.toml was ignored: TOML parse error at line 2", cx),
+        1
+    );
+
+    let change = |cx: &mut TestAppContext| {
+        workspace.update(cx, |ws, cx| {
+            let mut settings = ws.settings().clone();
+            settings.font_size += 2;
+            ws.update_preferences(settings, cx);
+        });
+        cx.run_until_parked();
+    };
+    change(cx);
+    assert_eq!(size(cx), 22);
+    assert_eq!(told("kept as settings.invalid.toml", cx), 1);
+    let kept = std::fs::read_to_string(file.with_file_name("settings.invalid.toml"));
+    assert_eq!(kept.unwrap(), "font_size = 21\nbroken");
+
+    // A folder in the file's place makes the save fail.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    change(cx);
+    assert_eq!(size(cx), 22);
+    assert_eq!(told("Could not save settings", cx), 1);
+    crate::clear_test_settings_file();
 }
 
 /// Open With → Other… opens its picker only after the dispatching update has
@@ -332,4 +385,126 @@ fn open_with_other_presents_the_picker_after_the_command(cx: &mut TestAppContext
         reported.iter().any(|t| t.contains("Open With failed")),
         "{reported:?}"
     );
+}
+
+/// ⌘W on a window's one empty tab closes the window; it used to swap that tab
+/// for another. ⇧⌘W closes the window whatever it shows.
+#[gpui::test]
+fn the_keyboard_closes_a_window(cx: &mut TestAppContext) {
+    let press =
+        |window: gpui::WindowHandle<gpui_component::Root>, key: &str, cx: &mut TestAppContext| {
+            cx.simulate_keystrokes(window.into(), key);
+            cx.run_until_parked();
+        };
+    let (window, workspace, _) = setup(cx);
+    press(window, "cmd-t", cx);
+    press(window, "cmd-w", cx);
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.state.tabs().len()),
+        1,
+        "with two tabs only one goes"
+    );
+    press(window, "cmd-w", cx);
+    assert!(cx.windows().is_empty());
+
+    let (window, workspace, _) = setup(cx);
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                let (_, doc) = ws.editor_tab(ws.state.current()).unwrap();
+                ws.rewrite_editor_buffer(doc, "typed".into(), w, cx);
+            })
+        })
+        .unwrap();
+    press(window, "cmd-shift-w", cx);
+    assert!(cx.has_pending_prompt(), "unsaved text is asked about");
+    cx.simulate_prompt_answer("Close");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+/// Two sheets cannot share a window: the next close prompt waits for the Save
+/// panel, which stands over the scratch it saves.
+#[gpui::test]
+fn close_others_waits_for_each_save_panel(cx: &mut TestAppContext) {
+    let (window, workspace, missing) = setup(cx);
+    let mut scratches = Vec::new();
+    for text in ["first", "second"] {
+        window
+            .update(cx, |_, w, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.run(Command::NewTab, w, cx);
+                    let tab = ws.state.current();
+                    let (_, doc) = ws.editor_tab(tab).unwrap();
+                    ws.rewrite_editor_buffer(doc, text.into(), w, cx);
+                    scratches.push(tab);
+                })
+            })
+            .unwrap();
+    }
+    let kept = window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::NewTab, w, cx);
+                let kept = ws.state.current();
+                ws.run(Command::CloseOthers(kept), w, cx);
+                kept
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let current = |cx: &mut TestAppContext| workspace.read_with(cx, |ws, _| ws.state.current());
+
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    assert!(!cx.has_pending_prompt(), "one sheet at a time");
+    assert_eq!(current(cx), scratches[0], "the scratch being saved shows");
+    let saved = missing.with_file_name("saved-first.txt");
+    let chosen = saved.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "first");
+    assert_eq!(current(cx), kept);
+
+    assert!(cx.has_pending_prompt(), "then the next one asks");
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    workspace.read_with(cx, |ws, _| {
+        assert!(ws.state.tab(scratches[0]).is_none());
+        assert!(
+            ws.state.tab(scratches[1]).is_some(),
+            "a cancelled save keeps its tab"
+        );
+    });
+}
+
+#[test]
+fn a_shortcut_names_the_command_that_has_it() {
+    use crate::command_registry::{bound_keys, rebindable_shortcuts, shortcut_owner};
+    let mut overrides = std::collections::BTreeMap::new();
+    let defaults = bound_keys(&overrides);
+    for (key, command) in &defaults {
+        assert_eq!(shortcut_owner(key, command, &defaults), None, "{key}");
+    }
+    let owner =
+        |key: &str, bound: &[(String, Command)]| shortcut_owner(key, &Command::DuplicateTab, bound);
+    assert_eq!(owner("cmd-b", &defaults), Some(Command::Explorer));
+    assert_eq!(owner("shift-cmd-s", &defaults), Some(Command::SaveAs));
+    assert_eq!(owner("cmd-alt-y", &defaults), None);
+    assert_eq!(owner("", &defaults), None);
+    // Moving a command frees its default and takes its new key.
+    overrides.insert("Explorer".into(), "cmd-alt-y".into());
+    let moved = bound_keys(&overrides);
+    assert_eq!(owner("cmd-b", &moved), None);
+    assert_eq!(owner("cmd-alt-y", &moved), Some(Command::Explorer));
+
+    for (_, command) in rebindable_shortcuts() {
+        let name = crate::shortcuts_sheet::command_name(&command);
+        let several_words = name.chars().skip(1).any(char::is_uppercase);
+        let internal = name == format!("{command:?}") && several_words;
+        assert!(!internal, "{name} is listed");
+    }
 }

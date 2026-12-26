@@ -31,7 +31,6 @@ pub fn save_rtf_guarded(
     ensure!(fs::symlink_metadata(path)?.is_file(), "Not a regular file");
     guard(None)?;
     let file = File::open(path)?;
-    let permissions = file.metadata()?.permissions();
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     let original = read_rtf(&bytes)?;
@@ -41,11 +40,10 @@ pub fn save_rtf_guarded(
     if !is_dirty(&original, model) {
         return Ok(original);
     }
-    ensure!(!permissions.readonly(), "This RTF document is read-only");
     let encoded = write_rtf(model)?;
     let mut stage = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     stage.write_all(encoded.as_bytes())?;
-    stage.as_file().set_permissions(permissions)?;
+    crate::store::prepare_replacement(path, stage.path())?;
     stage.as_file().sync_all()?;
     let verified = read_rtf(&fs::read(stage.path())?)?;
     ensure!(

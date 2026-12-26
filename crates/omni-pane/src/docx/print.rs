@@ -184,6 +184,7 @@ fn shown(blocks: &[Block], vanished: &HashSet<usize>, pictures: &HashSet<usize>)
 /// image blocks, so each goes back after as many text blocks as preceded it.
 fn draft_blocks(doc: &DocxDocument, draft: &DocumentDraft, pictures: &Pictures) -> Vec<Block> {
     let mut blocks = doc_document_from_model(doc.format, draft.document(), pictures).blocks;
+    doc.styled.show(&mut blocks);
     if blocks.iter().any(|b| matches!(b, Block::Image { .. })) {
         return blocks;
     }

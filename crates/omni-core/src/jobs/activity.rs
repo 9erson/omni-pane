@@ -247,7 +247,18 @@ mod tests {
         let id = run.id();
         let _report = run.run();
         queue.poll_progress();
-        assert_eq!(labels(&queue), ["Converting 2/2 50% · b.heic · 1 more"]);
+        // Items run concurrently, so either one's begin can be the last to
+        // write the step label; only the count, the fraction and the queue
+        // are deterministic.
+        let shown = labels(&queue).remove(0);
+        assert!(
+            [
+                "Converting 2/2 50% · a.heic · 1 more",
+                "Converting 2/2 50% · b.heic · 1 more"
+            ]
+            .contains(&shown.as_str()),
+            "{shown}"
+        );
         queue.cancel(id, 1);
         let pill = queue.pills().remove(0);
         assert!(pill.active && pill.cancelling);
@@ -355,6 +366,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(detail.contains("will be discarded"));
+        assert!(detail.contains("will be lost"));
     }
 }

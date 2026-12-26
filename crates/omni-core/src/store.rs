@@ -1,10 +1,10 @@
 use crate::{Session, buffers, observability, workflow};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -91,7 +91,22 @@ impl Store {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS windows(id INTEGER PRIMARY KEY, session TEXT NOT NULL)",
         )?;
+        Self::reclaim_space(&db);
         Ok(db)
+    }
+
+    /// Give back the room large drafts took once they are gone; SQLite never
+    /// shrinks its file by itself. A failure only leaves the file large.
+    fn reclaim_space(db: &Connection) {
+        const WORTHWHILE: i64 = 1024 * 1024;
+        let free = db.query_row(
+            "SELECT freelist_count * page_size FROM pragma_freelist_count, pragma_page_size",
+            [],
+            |row| row.get::<_, i64>(0),
+        );
+        if free.is_ok_and(|bytes| bytes > WORTHWHILE) {
+            let _ = db.execute_batch("VACUUM");
+        }
     }
 
     /// Move an unusable database file aside — rename, never delete — so a
@@ -351,40 +366,198 @@ pub fn read_text(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// Compare against the exact version opened by the editor. Publish only a
-/// complete, synced file, using a no-clobber link for new destinations.
-pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> {
+/// What a text save may replace.
+#[derive(Clone, Copy, Debug)]
+pub enum Replace<'a> {
+    /// Only a file holding exactly these bytes.
+    Version(&'a [u8]),
+    /// Whatever is there, because the user already agreed to replace it.
+    Anything,
+}
+
+/// A save that needs the user's word before it can go ahead. The file on
+/// disk is untouched.
+#[derive(Debug)]
+pub enum SaveRefusal {
+    /// The file no longer holds the expected version; these are its bytes.
+    Changed(Vec<u8>),
+    ReadOnly,
+}
+
+impl std::fmt::Display for SaveRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Changed(_) => "File changed on disk",
+            Self::ReadOnly => "File is read-only",
+        })
+    }
+}
+
+impl std::error::Error for SaveRefusal {}
+
+/// Write `text` to `path`, publishing only a complete, synced file. A file
+/// that is missing is created, and one that appears meanwhile is never
+/// replaced. A replaced file keeps its permissions and extended attributes,
+/// and a link keeps pointing at the file that is written. Refuses with a
+/// [`SaveRefusal`] what needs the user's consent.
+pub fn save_text(
+    path: &Path,
+    replace: Replace<'_>,
+    allow_read_only: bool,
+    text: &str,
+) -> Result<()> {
     let _t = workflow::span("save_text");
     static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let file_name = format!(
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            fs::canonicalize(path).context("The file this link points to is missing")?
+        }
+        _ => path.to_owned(),
+    };
+    let current = match fs::metadata(&target) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(meta) = &current {
+        ensure!(meta.is_file(), "Not a regular file");
+        if !allow_read_only && is_read_only(&target, meta) {
+            return Err(SaveRefusal::ReadOnly.into());
+        }
+    }
+    let temp = target.with_file_name(format!(
         ".omni-pane-{}-{}.tmp",
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
-    );
-    let temp = path.with_file_name(file_name);
+    ));
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp)?;
+        .open(&temp)
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => anyhow::anyhow!("Its folder no longer exists"),
+            _ => error.into(),
+        })?;
     let result = (|| -> Result<()> {
-        out.write_all(text.as_bytes())?;
-        if expected.is_some() {
-            out.set_permissions(fs::metadata(path)?.permissions())?;
+        if let Some(meta) = &current {
+            take_attributes(&target, &temp, meta)?;
         }
+        out.write_all(text.as_bytes())?;
         out.sync_all()?;
-        if let Some(baseline) = expected {
-            if fs::symlink_metadata(path)?.is_symlink() || fs::read(path)? != baseline.as_bytes() {
-                bail!("File changed on disk. Save As to keep both versions.");
-            }
-            fs::rename(&temp, path)?;
+        let exists = match replace {
+            Replace::Anything => fs::symlink_metadata(&target).is_ok(),
+            Replace::Version(expected) => match fs::read(&target) {
+                Ok(disk) if disk == expected => true,
+                Ok(disk) => return Err(SaveRefusal::Changed(disk).into()),
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        if exists {
+            fs::rename(&temp, &target)?;
         } else {
-            fs::hard_link(&temp, path)
-                .context("Cannot create file without replacing an existing path")?;
+            publish_new(&temp, &target)?;
         }
         Ok(())
     })();
     let _ = fs::remove_file(temp);
     result
+}
+
+/// Whether `path` is a file the user must agree to overwrite because it is
+/// protected against changes.
+pub fn asks_before_overwrite(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && is_read_only(path, &meta))
+}
+
+/// Whether the user would have to unlock the file to change it.
+fn is_read_only(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.permissions().readonly() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: a valid NUL-terminated path.
+            unsafe { libc::access(path.as_ptr(), libc::W_OK) != 0 }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Make `staged` ready to replace `target`: it takes over the permissions,
+/// access list and extended attributes, Finder tags and comments among them.
+/// Every in-place save calls this before its rename.
+pub fn prepare_replacement(target: &Path, staged: &Path) -> std::io::Result<()> {
+    take_attributes(target, staged, &fs::metadata(target)?)
+}
+
+fn take_attributes(target: &Path, staged: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    // Attributes first: a read-only file refuses them.
+    if let Err(error) = copy_extended_attributes(target, staged) {
+        observability::warn(
+            "omni_core::store",
+            "save_attributes_lost",
+            format!("Saving without the file's extended attributes: {error}"),
+            Some(serde_json::json!({ "path": target.display().to_string() })),
+        );
+    }
+    fs::set_permissions(staged, meta.permissions())
+}
+
+/// Give `staged` the extended attributes and access list of `source`.
+pub fn copy_extended_attributes(source: &Path, staged: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (from, to) = (path(source)?, path(staged)?);
+        // SAFETY: both are valid NUL-terminated paths and no state is passed.
+        let status = unsafe {
+            libc::copyfile(
+                from.as_ptr(),
+                to.as_ptr(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_XATTR | libc::COPYFILE_ACL,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (source, staged);
+    Ok(())
+}
+
+const PATH_TAKEN: &str = "Another file just appeared at this path";
+
+/// Move a finished file to a path that must still be free.
+fn publish_new(temp: &Path, target: &Path) -> Result<()> {
+    match fs::hard_link(temp, target) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error).context(PATH_TAKEN),
+        // exFAT and many network volumes have no hard links.
+        Err(_) => publish_new_without_links(temp, target),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Claim the name with an empty file, then rename over the claim.
+fn publish_new_without_links(temp: &Path, target: &Path) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .context(PATH_TAKEN)?;
+    fs::rename(temp, target).inspect_err(|_| {
+        let _ = fs::remove_file(target);
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -655,5 +828,161 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, id);
+    }
+
+    #[test]
+    fn the_database_gives_back_the_room_of_a_large_draft() {
+        let dir = TempDir::new();
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        let id = store
+            .insert(&drafted(&"x".repeat(4 * 1024 * 1024)))
+            .unwrap();
+        store.save(id, &Session::default()).unwrap();
+        drop(store);
+        assert!(fs::metadata(dir.path().join("sessions.db")).unwrap().len() > 4 * 1024 * 1024);
+
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        assert!(fs::metadata(dir.path().join("sessions.db")).unwrap().len() < 1024 * 1024);
+        assert_eq!(store.load().unwrap(), vec![(id, Session::default())]);
+    }
+
+    fn refusal(result: Result<()>) -> SaveRefusal {
+        result.unwrap_err().downcast().expect("a refusal")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The names in `dir`, to prove no staging file is left behind.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_unseen_version_is_refused_until_the_user_accepts_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, "theirs").unwrap();
+        let refused = refusal(save_text(&file, Replace::Version(b"base"), false, "mine"));
+        let SaveRefusal::Changed(disk) = refused else {
+            panic!("expected a conflict, got {refused:?}");
+        };
+        assert_eq!(read_text(&file).unwrap(), "theirs");
+
+        // Agreeing covers the version that was shown, not a later one.
+        fs::write(&file, "theirs again").unwrap();
+        assert!(matches!(
+            refusal(save_text(&file, Replace::Version(&disk), false, "mine")),
+            SaveRefusal::Changed(_)
+        ));
+        fs::write(&file, "theirs").unwrap();
+        save_text(&file, Replace::Version(&disk), false, "mine").unwrap();
+        assert_eq!(read_text(&file).unwrap(), "mine");
+        assert_eq!(names(dir.path()), ["a.txt"]);
+    }
+
+    #[test]
+    fn save_as_replaces_an_existing_file_and_creates_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old.txt"), dir.path().join("new.txt"));
+        fs::write(&old, "before").unwrap();
+        for file in [&old, &new] {
+            save_text(file, Replace::Anything, false, "after").unwrap();
+            assert_eq!(read_text(file).unwrap(), "after");
+        }
+        assert_eq!(names(dir.path()), ["new.txt", "old.txt"]);
+    }
+
+    #[test]
+    fn a_deleted_file_is_written_back_to_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gone.txt");
+        save_text(&file, Replace::Version(b"base"), false, "kept").unwrap();
+        assert_eq!(read_text(&file).unwrap(), "kept");
+
+        let orphan = dir.path().join("no-folder/gone.txt");
+        let error = save_text(&orphan, Replace::Version(b"base"), false, "kept").unwrap_err();
+        assert_eq!(error.to_string(), "Its folder no longer exists");
+    }
+
+    #[test]
+    fn publishing_without_hard_links_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, target) = (dir.path().join("temp"), dir.path().join("target"));
+        fs::write(&temp, "whole").unwrap();
+        publish_new_without_links(&temp, &target).unwrap();
+        assert_eq!(read_text(&target).unwrap(), "whole");
+
+        fs::write(&temp, "other").unwrap();
+        assert!(publish_new_without_links(&temp, &target).is_err());
+        assert!(publish_new(&temp, &target).is_err());
+        assert_eq!(read_text(&target).unwrap(), "whole");
+    }
+
+    #[test]
+    fn a_read_only_file_needs_consent_and_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("locked.txt");
+        fs::write(&file, "one").unwrap();
+        set_mode(&file, 0o444);
+        for replace in [Replace::Version(b"one"), Replace::Anything] {
+            assert!(matches!(
+                refusal(save_text(&file, replace, false, "two")),
+                SaveRefusal::ReadOnly
+            ));
+        }
+        assert_eq!(read_text(&file).unwrap(), "one");
+        save_text(&file, Replace::Version(b"one"), true, "two").unwrap();
+        assert_eq!(read_text(&file).unwrap(), "two");
+        assert_eq!(mode(&file), 0o444);
+    }
+
+    #[test]
+    fn saving_through_a_link_writes_the_file_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("real.txt"), dir.path().join("link.txt"));
+        fs::write(&file, "one").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        save_text(&link, Replace::Version(b"one"), false, "two").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "two");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_save_keeps_finder_tags_custom_attributes_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tagged.txt");
+        fs::write(&file, "one").unwrap();
+        let xattr = |args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let tags = "com.apple.metadata:_kMDItemUserTags";
+        xattr(&["-w", tags, "red"]);
+        xattr(&["-w", "com.example.note", "keep me"]);
+        set_mode(&file, 0o640);
+        save_text(&file, Replace::Version(b"one"), false, "two").unwrap();
+        assert_eq!(xattr(&["-p", tags]).trim(), "red");
+        assert_eq!(xattr(&["-p", "com.example.note"]).trim(), "keep me");
+        assert_eq!(mode(&file), 0o640);
+        assert_eq!(read_text(&file).unwrap(), "two");
     }
 }

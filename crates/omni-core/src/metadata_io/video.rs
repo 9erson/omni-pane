@@ -318,25 +318,7 @@ pub(super) fn stage(
 /// Give the new file the permissions and Finder attributes of the old one.
 fn keep_attributes(source: &Path, staged: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("Unable to keep the file's attributes: {e}");
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        let path =
-            |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|e| e.to_string());
-        let (from, to) = (path(source)?, path(staged)?);
-        // SAFETY: both are valid NUL-terminated paths and no state is passed.
-        let status = unsafe {
-            libc::copyfile(
-                from.as_ptr(),
-                to.as_ptr(),
-                std::ptr::null_mut(),
-                libc::COPYFILE_XATTR,
-            )
-        };
-        if status != 0 {
-            return Err(fail(std::io::Error::last_os_error()));
-        }
-    }
+    crate::store::copy_extended_attributes(source, staged).map_err(fail)?;
     let permissions = fs::metadata(source).map_err(fail)?.permissions();
     fs::set_permissions(staged, permissions).map_err(fail)
 }

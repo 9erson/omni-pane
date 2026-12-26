@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, IntoElement, Render, Subscription, Window,
-    canvas, div, prelude::*,
+    App, Context, FocusHandle, Focusable, IntoElement, Render, Subscription, Window, canvas, div,
+    prelude::*,
 };
 use omni_core::{
     MediaState, Resource,
@@ -63,9 +63,6 @@ pub struct VideoView {
     /// truncated file): the surface swaps to the shared playback-failure
     /// card and the native view is torn down.
     playback_failed: Option<String>,
-    /// Last bounds seen by the paint probe, so the native view's frame is
-    /// only pushed (and the view only notified) when they change.
-    last_bounds: Option<Bounds<gpui::Pixels>>,
     /// Window activation/deactivation edges re-run the policy even though
     /// the workspace sync never fires for them.
     _activation: Option<Subscription>,
@@ -98,7 +95,6 @@ impl VideoView {
             pane_visible: true,
             obscured: false,
             playback_failed: None,
-            last_bounds: None,
             _activation: Some(activation),
             trim: (None, None),
         };
@@ -285,7 +281,6 @@ impl VideoView {
         // beginning once the fresh probe settles.
         self.host.detach();
         self.playback_failed = None;
-        self.last_bounds = None;
         self.probed = false;
         // Markers belong to the content they were set on.
         self.trim = (None, None);
@@ -600,19 +595,9 @@ impl Render for VideoView {
             // backdrop and tracks the pane bounds through the paint probe.
             let weak = cx.weak_entity();
             let probe = canvas(
-                move |bounds, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.last_bounds != Some(bounds) {
-                            this.last_bounds = Some(bounds);
-                            this.host.set_frame_window((
-                                bounds.origin.x.to_f64(),
-                                bounds.origin.y.to_f64(),
-                                bounds.size.width.to_f64(),
-                                bounds.size.height.to_f64(),
-                            ));
-                            cx.notify();
-                        }
-                    });
+                move |bounds, window, cx| {
+                    let bounds = crate::native_overlay::clear_of_pills(bounds, window, cx);
+                    let _ = weak.update(cx, |this, _| this.host.place(bounds));
                 },
                 |_, _, _, _| {},
             )
@@ -770,6 +755,9 @@ mod native {
         /// The `AVPlayer` handed to the view.
         player: Option<Retained<AnyObject>>,
         monitor: Option<Retained<AnyObject>>,
+        /// Where this view was last put. It belongs to the view: a player
+        /// attached again starts out of sight, whatever the tab showed before.
+        placed: Option<gpui::Bounds<gpui::Pixels>>,
     }
 
     impl NativeVideoHost {
@@ -778,6 +766,7 @@ mod native {
                 view: None,
                 player: None,
                 monitor: None,
+                placed: None,
             }
         }
 
@@ -789,6 +778,7 @@ mod native {
                 view: None,
                 player: Some(player),
                 monitor: None,
+                placed: None,
             }
         }
 
@@ -934,6 +924,7 @@ mod native {
         /// Tear the native surface down: pause the player (removing the
         /// view alone would let audio keep playing) and remove the view.
         pub(super) fn detach(&mut self) {
+            self.placed = None;
             if let Some(token) = self.monitor.take() {
                 // SAFETY: this is the matching local monitor token, removed once.
                 unsafe { objc2_app_kit::NSEvent::removeMonitor(&token) };
@@ -1038,16 +1029,34 @@ mod native {
             }
         }
 
-        /// Push the pane bounds (top-left-origin window coordinates, GPUI
-        /// points) onto the native view, tracking pane resize and split.
-        pub(super) fn set_frame_window(&self, bounds: (f64, f64, f64, f64)) {
+        /// Put the native view over `bounds` of the window, tracking pane
+        /// resize and split. Does nothing while it is already there.
+        pub(super) fn place(&mut self, bounds: gpui::Bounds<gpui::Pixels>) {
+            if self.player.is_none() || self.placed == Some(bounds) {
+                return;
+            }
+            self.placed = Some(bounds);
             let Some(view) = &self.view else {
                 return;
             };
             let Some(window) = view.window() else {
                 return;
             };
-            set_frame_in_window(view, &window, bounds);
+            set_frame_in_window(
+                view,
+                &window,
+                (
+                    bounds.origin.x.to_f64(),
+                    bounds.origin.y.to_f64(),
+                    bounds.size.width.to_f64(),
+                    bounds.size.height.to_f64(),
+                ),
+            );
+        }
+
+        #[cfg(test)]
+        pub(super) fn placed(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+            self.placed
         }
     }
 
@@ -1101,6 +1110,7 @@ mod native {
                 player,
                 view: None,
                 monitor: None,
+                placed: None,
             };
             host.toggle_play();
             host.seek_by_seconds(10.0);
@@ -1168,6 +1178,6 @@ mod native {
         pub(super) fn poll_failure(&self) -> Option<String> {
             None
         }
-        pub(super) fn set_frame_window(&self, _: (f64, f64, f64, f64)) {}
+        pub(super) fn place(&mut self, _: gpui::Bounds<gpui::Pixels>) {}
     }
 }

@@ -259,7 +259,7 @@ pub(crate) fn publish(
     let result = (|| -> Result<(), SaveFailure> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {
-                std::fs::set_permissions(&tmp, meta.permissions()).map_err(SaveFailure::io)?;
+                omni_core::store::prepare_replacement(path, &tmp).map_err(SaveFailure::io)?;
             }
             Ok(_) => {
                 return Err(SaveFailure::io("Cannot replace a link or non-regular file"));
@@ -335,6 +335,26 @@ mod tests {
             exists: true,
             fingerprint: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_viewer_save_keeps_extended_attributes() {
+        let dir = temp_dir("attributes");
+        let path = dir.join("tagged.bin");
+        fs::write(&path, "one").unwrap();
+        let xattr = |args: &[&str]| {
+            std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(&path)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        xattr(&["-w", "com.example.note", "keep me"]);
+        publish(&path, b"two", None, None).unwrap();
+        assert_eq!(xattr(&["-p", "com.example.note"]), b"keep me\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The dispatch sequence around a publish, minus GPUI: begin the flow,

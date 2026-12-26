@@ -257,3 +257,58 @@ fn staging_reads_the_source_only_and_refuses_bad_input() {
     assert!(is_taggable(Path::new("x.AIFF")));
     assert!(!is_taggable(Path::new("x.caf")));
 }
+
+#[test]
+fn new_audio_takes_over_the_tags_and_cover_of_the_file_it_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in FIXTURES {
+        let source = place(dir.path(), name, bytes);
+        apply(&source, &full_patch(png()));
+        let encoded = place(dir.path(), &format!("new-{name}"), bytes);
+        carry_tags(&source, &encoded).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let kept = read(&encoded).unwrap();
+        assert_eq!(kept, read(&source).unwrap(), "{name}");
+        assert_eq!(kept.fields[&Field::Title], "Título", "{name}");
+        assert_eq!(kept.cover, Some(png()), "{name}");
+        assert_eq!(
+            payload(name, &fs::read(&encoded).unwrap()),
+            payload(name, bytes),
+            "{name}: audio untouched"
+        );
+    }
+}
+
+#[test]
+fn notes_about_the_old_encoding_are_not_carried() {
+    use lofty::id3::v2::{CommentFrame, Frame, FrameId, TextInformationFrame};
+    use lofty::{TextEncoding, tag::Accessor as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (name, bytes) = FIXTURES[0];
+    let source = place(dir.path(), name, bytes);
+    let mut tag = Id3v2Tag::default();
+    tag.set_title("Kept".into());
+    tag.insert(Frame::Text(TextInformationFrame::new(
+        FrameId::Valid("TLEN".into()),
+        TextEncoding::UTF8,
+        "200",
+    )));
+    tag.insert(Frame::Comment(CommentFrame::new(
+        TextEncoding::UTF8,
+        *b"eng",
+        "iTunSMPB",
+        " 00000000 00000210",
+    )));
+    let mut file =
+        MpegFile::read_from(&mut File::open(&source).unwrap(), ParseOptions::new()).unwrap();
+    file.set_id3v2(tag);
+    file.save_to_path(&source, WriteOptions::default()).unwrap();
+    let held = |path: &Path| {
+        let bytes = fs::read(path).unwrap();
+        [&b"TLEN"[..], b"iTunSMPB"].map(|note| memchr::memmem::find(&bytes, note).is_some())
+    };
+    assert_eq!(held(&source), [true, true]);
+    let encoded = place(dir.path(), "new.mp3", bytes);
+    carry_tags(&source, &encoded).unwrap();
+    assert_eq!(held(&encoded), [false, false]);
+    assert_eq!(read(&encoded).unwrap().fields[&Field::Title], "Kept");
+}

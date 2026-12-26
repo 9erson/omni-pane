@@ -477,6 +477,12 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     spec("Duplicate Tab", Command::DuplicateTab, CommandScope::Always),
     spec("Close Tab", Command::Close, CommandScope::Always),
+    spec("Close Window", Command::CloseWindow, CommandScope::Always),
+    spec("Minimize Window", Command::Minimize, CommandScope::Always),
+    spec("Hide Omni Pane", Command::HideApp, CommandScope::Always),
+    spec("Hide Other Apps", Command::HideOthers, CommandScope::Always),
+    spec("Show All Apps", Command::ShowAllApps, CommandScope::Always),
+    spec("About Omni Pane", Command::About, CommandScope::Always),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec(
         "Close Other Tabs",
@@ -3531,6 +3537,10 @@ pub(crate) const GLOBAL_SHORTCUTS: &[(&'static str, Command, bool)] = &[
     ("cmd-shift-f", Command::FindAcrossRoots, false),
     ("cmd-t", Command::NewTab, false),
     ("cmd-w", Command::Close, false),
+    ("cmd-shift-w", Command::CloseWindow, true),
+    ("cmd-m", Command::Minimize, true),
+    ("cmd-h", Command::HideApp, true),
+    ("cmd-alt-h", Command::HideOthers, true),
     ("cmd-s", Command::Save, false),
     // OS-integrated Edit verbs: defaults so the native Edit menu shows key
     // equivalents; the editor's own input-context bindings for the same keys
@@ -3623,9 +3633,9 @@ pub(crate) const EDITOR_SHORTCUTS: &[(&str, Command)] = &[
     ("cmd-shift-=", Command::IncreaseEditorFontSize),
     ("cmd--", Command::DecreaseEditorFontSize),
     ("cmd-0", Command::ResetEditorFontSize),
+    ("cmd-g", find(FindVerb::Next)),
+    ("cmd-shift-g", find(FindVerb::Previous)),
     // No default binding: listed so Settings can bind them.
-    ("", find(FindVerb::Next)),
-    ("", find(FindVerb::Previous)),
     ("", find(FindVerb::Replace)),
     ("", find(FindVerb::ReplaceAll)),
 ];
@@ -3646,6 +3656,51 @@ pub(crate) fn editor_keys(
         }
     }
     keys
+}
+
+/// Every key in effect that Settings can rebind, with its command.
+pub(crate) fn bound_keys(
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, Command)> {
+    let custom = |command: &Command| {
+        overrides
+            .get(&format!("{command:?}"))
+            .filter(|key| crate::commands::valid_shortcut(key))
+            .cloned()
+    };
+    let globals = GLOBAL_SHORTCUTS
+        .iter()
+        .map(|&(key, command, _)| (custom(&command).unwrap_or_else(|| key.to_owned()), command));
+    let unbound = UNBOUND_SHORTCUTS
+        .iter()
+        .filter_map(|&command| Some((custom(&command)?, command)));
+    globals
+        .chain(unbound)
+        .chain(editor_keys(overrides))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+/// The command other than `command` that `key` already runs, however either
+/// one spells its modifiers.
+pub(crate) fn shortcut_owner(
+    key: &str,
+    command: &Command,
+    bound: &[(String, Command)],
+) -> Option<Command> {
+    let parse = |key: &str| -> Option<Vec<_>> {
+        key.split_whitespace()
+            .map(|part| {
+                let stroke = crate::commands::parse_keystroke(part).ok()?;
+                Some((stroke.modifiers, stroke.key))
+            })
+            .collect()
+    };
+    let wanted = parse(key).filter(|strokes| !strokes.is_empty())?;
+    bound
+        .iter()
+        .find(|(taken, owner)| owner != command && parse(taken).as_ref() == Some(&wanted))
+        .map(|&(_, owner)| owner)
 }
 
 /// Every row the Settings shortcut editor offers: `(default_key, command)`.

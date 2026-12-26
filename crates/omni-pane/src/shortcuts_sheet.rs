@@ -413,6 +413,15 @@ const fn epub_export(command: EpubCommand) -> Command {
     Command::Viewer(ViewerCommand::Epub(command))
 }
 
+/// The name a command goes by in lists of shortcuts.
+pub(crate) fn command_name(command: &Command) -> String {
+    match command {
+        Command::Palette => "Command Palette".to_owned(),
+        Command::SelectAll => "Select All".to_owned(),
+        _ => palette_label(command).map_or_else(|| format!("{command:?}"), str::to_owned),
+    }
+}
+
 /// Action label for a viewer context-binding command: the palette label when
 /// one exists, otherwise a per-variant name for registry-only verbs.
 fn viewer_action_label(command: &Command) -> Option<String> {
@@ -483,9 +492,7 @@ pub(crate) fn build_cheatsheet(overrides: &BTreeMap<String, String>) -> Vec<Shor
             .get(&name)
             .filter(|key| crate::commands::valid_shortcut(key))
             .map_or(default, String::as_str);
-        let action = palette_label(&command)
-            .map(str::to_owned)
-            .unwrap_or_else(|| name.clone());
+        let action = command_name(&command);
         push_entry(&mut sections, categorize(&command), action, key);
     }
     for &command in UNBOUND_SHORTCUTS {
@@ -913,9 +920,7 @@ mod tests {
             }
         }
         for &(default, command, _) in GLOBAL_SHORTCUTS {
-            let action = palette_label(&command)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{command:?}"));
+            let action = command_name(&command);
             assert_eq!(
                 rows.iter()
                     .filter(|(a, k)| *a == action && *k == default)

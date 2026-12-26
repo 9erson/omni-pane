@@ -113,11 +113,11 @@ fn saving_a_reopened_draft_refuses_when_the_file_changed_meanwhile(cx: &mut Test
     );
     h.workspace.read_with(cx, |ws, cx| {
         assert!(ws.dirty(ws.state.current(), cx), "the draft stays unsaved");
-        assert_eq!(
-            ws.toasts.toasts().last().unwrap().text,
-            "Cannot save note.txt: File changed on disk. Save As to keep both versions."
-        );
     });
+    assert_eq!(
+        cx.pending_prompt().expect("a prompt").0,
+        "“note.txt” changed on disk"
+    );
 }
 
 #[gpui::test]
@@ -247,15 +247,15 @@ fn undo_and_redo_put_the_caret_where_the_text_changed(cx: &mut TestAppContext) {
     let h = harness(cx);
     let path = h.file("note.txt", "one\ntwo\n");
     h.open(cx, &path);
-    h.keys(cx, "a b c");
-    assert_eq!(h.editor(cx), ("abcone\ntwo\n".into(), 3));
+    h.keys(cx, "a b space c d");
+    assert_eq!(h.editor(cx), ("ab cdone\ntwo\n".into(), 5));
     h.keys(cx, "cmd-z");
-    assert_eq!(h.editor(cx), ("abone\ntwo\n".into(), 2));
+    assert_eq!(h.editor(cx), ("ab one\ntwo\n".into(), 3));
     // The caret moved away; undo still returns to the change.
     h.keys(cx, "down cmd-z");
-    assert_eq!(h.editor(cx), ("aone\ntwo\n".into(), 1));
+    assert_eq!(h.editor(cx), ("one\ntwo\n".into(), 0));
     h.keys(cx, "cmd-shift-z");
-    assert_eq!(h.editor(cx), ("abone\ntwo\n".into(), 2));
+    assert_eq!(h.editor(cx), ("ab one\ntwo\n".into(), 3));
 }
 
 #[gpui::test]

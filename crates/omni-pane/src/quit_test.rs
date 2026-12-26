@@ -107,13 +107,13 @@ fn quitting_asks_before_discarding_a_cell_edit(cx: &mut TestAppContext) {
 
     h.run(cx, Command::Quit);
     let (_, detail) = cx.pending_prompt().expect("quit prompt");
-    assert!(detail.contains("will be discarded"), "{detail}");
+    assert!(detail.contains("will be lost"), "{detail}");
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert!(!approved());
 
     h.run(cx, Command::Quit);
-    cx.simulate_prompt_answer("Quit");
+    cx.simulate_prompt_answer("Discard");
     cx.run_until_parked();
     assert!(approved());
 }
@@ -154,7 +154,7 @@ fn quitting_asks_for_edits_in_another_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     h.run(cx, Command::Quit);
     let (_, detail) = cx.pending_prompt().expect("quit prompt");
-    assert!(detail.contains("will be discarded"), "{detail}");
+    assert!(detail.contains("will be lost"), "{detail}");
 }
 
 #[gpui::test]
@@ -173,6 +173,100 @@ fn closing_and_quitting_warn_about_the_same_edits(cx: &mut TestAppContext) {
     h.run(cx, Command::Quit);
     let (_, quitting) = cx.pending_prompt().expect("quit prompt");
     assert_eq!(closing, quitting);
+}
+
+impl Harness {
+    fn close_window(&self, cx: &mut TestAppContext) {
+        self.window
+            .update(cx, |_, w, cx| {
+                self.workspace.update(cx, |ws, cx| ws.close_window(w, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn edited(cx: &mut TestAppContext) -> Self {
+        let h = open(cx, "a.csv", b"Name,Qty\nWidget,4\n");
+        h.type_into_cell(cx);
+        h.key(cx, "enter");
+        h
+    }
+
+    fn on_disk(&self) -> Vec<u8> {
+        std::fs::read(self.dir.path().join("a.csv")).unwrap()
+    }
+
+    fn set_read_only(&self, read_only: bool) {
+        let path = self.dir.path().join("a.csv");
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+}
+
+#[gpui::test]
+fn closing_a_window_can_save_its_viewer_edits(cx: &mut TestAppContext) {
+    let h = Harness::edited(cx);
+    h.close_window(cx);
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert_eq!(h.on_disk(), b"a,Qty\nWidget,4\n");
+    assert!(cx.windows().is_empty(), "the window closed once saved");
+}
+
+#[gpui::test]
+fn a_failed_save_keeps_the_window_and_its_edits(cx: &mut TestAppContext) {
+    let h = Harness::edited(cx);
+    let path = h.dir.path().join("a.csv");
+    std::fs::write(&path, b"changed elsewhere\n").unwrap();
+    h.close_window(cx);
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert_eq!(h.on_disk(), b"changed elsewhere\n");
+    assert_eq!(cx.windows().len(), 1);
+    assert!(
+        h.workspace
+            .read_with(cx, |ws, cx| ws.exit_risk(cx).discarded)
+    );
+
+    h.run(cx, Command::Quit);
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert!(!approved(), "a quit stops as well");
+}
+
+#[gpui::test]
+fn quitting_can_save_every_windows_edits(cx: &mut TestAppContext) {
+    let h = Harness::edited(cx);
+    h.run(cx, Command::Quit);
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert_eq!(h.on_disk(), b"a,Qty\nWidget,4\n");
+    assert!(approved());
+}
+
+#[gpui::test]
+fn a_viewer_save_asks_before_overwriting_a_read_only_file(cx: &mut TestAppContext) {
+    let h = Harness::edited(cx);
+    h.set_read_only(true);
+    h.run(cx, Command::Save);
+    let (title, _) = cx.pending_prompt().expect("read-only prompt");
+    assert_eq!(title, "“a.csv” is read-only");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(h.on_disk(), b"Name,Qty\nWidget,4\n");
+    assert!(
+        h.workspace
+            .read_with(cx, |ws, cx| ws.exit_risk(cx).discarded)
+    );
+
+    h.run(cx, Command::Save);
+    cx.simulate_prompt_answer("Overwrite");
+    cx.run_until_parked();
+    assert_eq!(h.on_disk(), b"a,Qty\nWidget,4\n");
+    let mode = std::fs::metadata(h.dir.path().join("a.csv")).unwrap();
+    assert!(mode.permissions().readonly(), "it stays read-only");
+    h.set_read_only(false);
 }
 
 /// Dock → Quit reaches the app only through the delegate.
@@ -207,7 +301,7 @@ fn macos_asking_to_terminate_meets_the_same_prompt(cx: &mut TestAppContext) {
     assert_eq!(terminate(), TERMINATE_CANCEL);
     cx.run_until_parked();
     assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer("Quit");
+    cx.simulate_prompt_answer("Discard");
     cx.run_until_parked();
     assert_eq!(terminate(), TERMINATE_NOW);
     APP.set(None);

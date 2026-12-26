@@ -156,6 +156,15 @@ fn each_side_reports_its_own_failure_and_a_locked_one_unlocks(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn the_tab_names_both_documents(cx: &mut TestAppContext) {
+    let Some((h, _)) = open(cx, &text_pdf(&["one"]), &text_pdf(&["two"])) else {
+        return;
+    };
+    let title = h.with(cx, |ws, _, cx| ws.title(ws.state.current(), cx));
+    assert_eq!(title, "a.pdf ↔ b.pdf");
+}
+
+#[gpui::test]
 fn compare_verbs_are_offered_where_they_apply(cx: &mut TestAppContext) {
     let h = harness(cx, &["start.png"], None);
     for name in ["a.pdf", "b.pdf", "c.pdf"] {

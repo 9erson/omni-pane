@@ -1220,3 +1220,44 @@ fn the_control_row_pickers_match_the_registry_rows() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn document_saves_ask_for_read_only_files_and_keep_finder_tags(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+    for format in ["docx", "odt", "rtf"] {
+        let fixture = Fixture::editing(cx, format, &["First"]);
+        let xattr = |args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/xattr")
+                .args(args)
+                .arg(&fixture.path)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        xattr(&["-w", TAGS, "red"]);
+        let view = fixture.view(cx);
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                let focus = view.read(cx).edit_focus(cx).expect("an editor");
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        cx.simulate_input(fixture.window.into(), "New ");
+        cx.run_until_parked();
+        assert!(fixture.dirty(cx), "{format}");
+        let mode = std::fs::Permissions::from_mode(0o444);
+        std::fs::set_permissions(&fixture.path, mode).unwrap();
+
+        fixture.command(cx, Command::Save);
+        assert!(cx.has_pending_prompt(), "{format} asks");
+        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        assert!(!fixture.dirty(cx), "{format} saved");
+        assert_eq!(xattr(&["-p", TAGS]).trim(), "red", "{format}");
+        let saved = std::fs::metadata(&fixture.path).unwrap();
+        assert_eq!(saved.permissions().mode() & 0o777, 0o444, "{format}");
+    }
+}

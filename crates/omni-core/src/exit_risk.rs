@@ -34,7 +34,7 @@ impl ExitRisk {
         }
         if self.discarded {
             sentences.push(
-                "Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded.",
+                "Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be lost unless you save them.",
             );
         }
         if self.running {
@@ -60,7 +60,7 @@ mod tests {
         assert!(
             edits
                 .detail()
-                .contains("PDF, or 3D edits will be discarded")
+                .contains("PDF, or 3D edits will be lost unless you save")
         );
         assert!(!edits.detail().contains("recovered"));
         let both = edits.merge(ExitRisk {

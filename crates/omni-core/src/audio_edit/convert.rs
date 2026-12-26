@@ -357,10 +357,47 @@ pub struct Conversion {
     pub range_ms: Option<(u64, u64)>,
 }
 
+/// Encode `edited` as `target` for a save over `original`, whose tags and
+/// cover art the result keeps.
+pub fn encode_in_place(
+    original: &Path,
+    edited: &Path,
+    target: Target,
+    stage: &Stage,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
+    let job = Conversion {
+        target,
+        stream: 0,
+        solo: None,
+        range_ms: None,
+    };
+    if target == Target::Caf {
+        // The tag library has no CAF support; FFmpeg copies its text values.
+        return job.run(edited, Some(original), stage, cancelled);
+    }
+    let encoded = job.run(edited, None, stage, cancelled)?;
+    crate::audio_tags::carry_tags(original, &encoded).map_err(|reason| {
+        anyhow::anyhow!("{reason}. Export a copy to keep the original as it is.")
+    })?;
+    Ok(encoded)
+}
+
 impl Conversion {
     pub fn execute(
         &self,
         source: &Path,
+        stage: &Stage,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf> {
+        self.run(source, None, stage, cancelled)
+    }
+
+    /// `tags` names a second file whose metadata the output takes.
+    fn run(
+        &self,
+        source: &Path,
+        tags: Option<&Path>,
         stage: &Stage,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
@@ -378,6 +415,10 @@ impl Conversion {
         cmd.args(["-format_whitelist", INPUT_FORMATS])
             .args(["-n", "-xerror", "-i"])
             .arg(source.canonicalize()?);
+        if let Some(tags) = tags {
+            cmd.args(["-format_whitelist", INPUT_FORMATS, "-i"])
+                .arg(tags.canonicalize()?);
+        }
         if self.target == Target::Artwork {
             cmd.args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"]);
         } else {
@@ -407,11 +448,16 @@ impl Conversion {
                 _ => bail!("Unsupported audio conversion"),
             };
             cmd.args(["-c:a", encoder]);
+            if encoder == "vorbis" {
+                // FFmpeg's own encoder; it takes stereo only.
+                cmd.args(["-strict", "experimental"]);
+            }
             if self.target == Target::RemuxM4a {
                 cmd.args(["-bsf:a", "aac_adtstoasc"]);
             }
         }
-        cmd.args(["-map_metadata", "-1", "-map_chapters", "-1"]);
+        let metadata = if tags.is_some() { "1" } else { "-1" };
+        cmd.args(["-map_metadata", metadata, "-map_chapters", "-1"]);
         cmd.args(["-bitexact", "-fs"])
             .arg(limit.to_string())
             .arg(&output);
@@ -478,6 +524,57 @@ mod tests {
             );
         }
         assert_eq!(fs::read(input).unwrap(), wav);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with every in-place encoder"]
+    fn an_in_place_encode_keeps_the_original_tags() {
+        let root = Stage::new(&std::env::temp_dir()).unwrap();
+        let wav = crate::audio_edit::AudioBuffer::new(48000, 2, vec![0.1; 24000])
+            .encode_wav_pcm16()
+            .unwrap();
+        let edited = root.write("edited.wav", &wav).unwrap();
+        for target in [
+            Target::Mp3,
+            Target::Flac,
+            Target::Aac,
+            Target::Vorbis,
+            Target::Opus,
+            Target::Aiff,
+            Target::Caf,
+        ] {
+            let stage = Stage::new(root.0.path()).unwrap();
+            let original = root.output(&format!("original.{}", target.extension()));
+            let mut command = std::process::Command::new("ffmpeg");
+            command.args(["-v", "error", "-y", "-i"]).arg(&edited);
+            if target == Target::Vorbis {
+                // Homebrew's FFmpeg has only the experimental encoder.
+                command.args(["-c:a", vorbis_encoder(), "-strict", "experimental"]);
+            }
+            if target == Target::Aiff {
+                command.args(["-write_id3v2", "1"]);
+            }
+            let status = command
+                .args(["-metadata", "title=Kept Title"])
+                .arg(&original)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{target:?}");
+            let out = encode_in_place(&original, &edited, target, &stage, &|| false)
+                .unwrap_or_else(|e| panic!("{target:?}: {e}"));
+            let report = probe(&out, &|| false).unwrap();
+            let title = ["format", "streams"].iter().find_map(|part| {
+                let holder = if *part == "format" {
+                    &report[part]
+                } else {
+                    &report[part][0]
+                };
+                let tags = holder["tags"].as_object()?;
+                let (_, value) = tags.iter().find(|(k, _)| k.eq_ignore_ascii_case("title"))?;
+                value.as_str().map(str::to_owned)
+            });
+            assert_eq!(title.as_deref(), Some("Kept Title"), "{target:?}");
+        }
     }
 
     fn ffmpeg() -> Encoders {

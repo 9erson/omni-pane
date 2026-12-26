@@ -11,6 +11,7 @@
 //! bar's structure is testable without GPUI.
 
 use crate::commands::Command;
+use crate::editor_find::FindVerb;
 
 /// OS-integrated edit role for an item: AppKit routes Cut/Copy/Paste/
 /// SelectAll to the standard `cut:`/`copy:`/`paste:`/`selectAll:` selectors
@@ -97,8 +98,14 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
     MenuBarMenu {
         label: "Omni Pane",
         items: &[
+            cmd("About Omni Pane", Command::About),
+            SEP,
             cmd("Settings…", Command::Settings),
             MenuEntry::Services,
+            SEP,
+            cmd("Hide Omni Pane", Command::HideApp),
+            cmd("Hide Others", Command::HideOthers),
+            cmd("Show All", Command::ShowAllApps),
             SEP,
             cmd("Quit Omni Pane", Command::Quit),
         ],
@@ -150,6 +157,7 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             cmd("Share…", Command::Share),
             SEP,
             cmd("Close Tab", Command::Close),
+            cmd("Close Window", Command::CloseWindow),
             cmd("Reopen Closed Tab", Command::ReopenClosedTab),
         ],
     },
@@ -164,6 +172,9 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
             edit("Paste", Command::Paste, OsEdit::Paste),
             edit("Select All", Command::SelectAll, OsEdit::SelectAll),
             SEP,
+            cmd("Find…", Command::EditorFind(FindVerb::Open)),
+            cmd("Find Next", Command::EditorFind(FindVerb::Next)),
+            cmd("Find Previous", Command::EditorFind(FindVerb::Previous)),
             cmd("Find & Replace Across Roots…", Command::FindAcrossRoots),
             // #464: local speech, in the standard macOS Edit > Speech spot.
             SEP,
@@ -213,6 +224,8 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
     MenuBarMenu {
         label: "Window",
         items: &[
+            cmd("Minimize", Command::Minimize),
+            SEP,
             cmd("Next Tab", Command::NextTab),
             cmd("Previous Tab", Command::PreviousTab),
             cmd("Swap Panes", Command::SwapPanes),
@@ -265,7 +278,17 @@ mod tests {
     #[test]
     fn app_menu_holds_settings_services_and_quit() {
         let app = &menus()[0];
-        assert_eq!(labels(app), vec!["Settings…", "Quit Omni Pane"]);
+        assert_eq!(
+            labels(app),
+            vec![
+                "About Omni Pane",
+                "Settings…",
+                "Hide Omni Pane",
+                "Hide Others",
+                "Show All",
+                "Quit Omni Pane"
+            ]
+        );
         assert!(app.items.contains(&MenuEntry::Services));
         assert!(app.items.iter().any(|e| matches!(
             e,
@@ -303,6 +326,7 @@ mod tests {
                 "Open in Default Browser",
                 "Share…",
                 "Close Tab",
+                "Close Window",
                 "Reopen Closed Tab",
             ]
         );
@@ -443,7 +467,7 @@ mod tests {
         for (label, command, os) in expected {
             assert_eq!(seen.next(), Some((label, command, Some(os))));
         }
-        // Everything else in the Edit menu: a separator, the cross-root
+        // Everything else in the Edit menu: a separator, the editor find rows, the cross-root
         // search entry, then the #464 speech rows in the standard
         // Edit > Speech spot.
         assert!(matches!(
@@ -489,7 +513,13 @@ mod tests {
             .expect("Window");
         assert_eq!(
             labels(window),
-            vec!["Next Tab", "Previous Tab", "Swap Panes", "Equalize Splits"]
+            vec![
+                "Minimize",
+                "Next Tab",
+                "Previous Tab",
+                "Swap Panes",
+                "Equalize Splits"
+            ]
         );
     }
 

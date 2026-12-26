@@ -285,6 +285,7 @@ impl PdfView {
                     )
                     .child(
                         crate::ui::labeled_button("pdf-merge-cancel", gpui_component::Size::Small)
+                            .debug_selector(|| "pdf-merge-cancel".into())
                             .label("Cancel")
                             .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
                     ),

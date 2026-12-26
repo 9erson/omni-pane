@@ -82,7 +82,7 @@ pub(crate) fn tab_menu_activates(_command: &Command) -> bool {
 
 /// Build the per-tab context-menu descriptor for the clicked tab: dynamic
 /// Pin/Unpin label, Rename only for file-backed tabs, a separator, then the
-/// three close actions, in display order. Shortcut hints are resolved by
+/// three close actions and Reopen Closed Tab, in display order. Shortcut hints are resolved by
 /// the injected GPUI-free callback, which returns the keys alone: the label
 /// is already the item's title.
 pub(crate) fn build_tab_menu(
@@ -132,6 +132,12 @@ pub(crate) fn build_tab_menu(
             other => other,
         };
         let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&bound), command);
+        item.activates_target = tab_menu_activates(&item.command);
+        entries.push(MenuEntry::Item(item));
+    }
+    if let Some(label) = crate::command_registry::palette_label(&Command::ReopenClosedTab) {
+        let command = Command::ReopenClosedTab;
+        let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&command), command);
         item.activates_target = tab_menu_activates(&item.command);
         entries.push(MenuEntry::Item(item));
     }
@@ -253,7 +259,8 @@ mod tests {
                 "Duplicate Tab",
                 "Close Tab",
                 "Close Others",
-                "Close Tabs to the Right"
+                "Close Tabs to the Right",
+                "Reopen Closed Tab"
             ]
         );
         // The separator sits between the pin/rename group and the closes.
@@ -278,7 +285,8 @@ mod tests {
                 "Duplicate Tab",
                 "Close Tab",
                 "Close Others",
-                "Close Tabs to the Right"
+                "Close Tabs to the Right",
+                "Reopen Closed Tab"
             ]
         );
         // The separator separates Rename from the close group.
@@ -295,7 +303,7 @@ mod tests {
         let labels: Vec<_> = pinned.items().map(|i| i.label.as_str()).collect();
         assert_eq!(labels[0], "Unpin Tab");
         assert!(!labels.iter().any(|l| *l == "Pin Tab"));
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
     }
 
     #[test]
@@ -316,6 +324,7 @@ mod tests {
                 | Command::CloseTab(target)
                 | Command::CloseOthers(target)
                 | Command::CloseTabsToRight(target) => assert_eq!(target, 5),
+                Command::ReopenClosedTab => {}
                 other => panic!("tab menu carries non-targeted command {other:?}"),
             }
         }

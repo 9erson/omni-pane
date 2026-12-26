@@ -59,6 +59,17 @@ pub enum Align {
     Justify,
 }
 
+/// Emphasis text shows, named styles included. It belongs to the reading view
+/// only: the model holds what the text sets itself, which is all a save
+/// writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Emphasis {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+}
+
 /// Active inline formatting carried on a text run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunStyle {

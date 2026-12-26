@@ -268,3 +268,24 @@ fn a_redacted_save_that_cannot_publish_keeps_marks_and_history(cx: &mut TestAppC
     assert!(!holds(&fs::read(&h.path).unwrap(), "078-05-1120"));
     assert!(h.read(|view| !view.can_undo()), "nothing leads back");
 }
+
+#[gpui::test]
+fn the_page_bar_stays_off_the_panels_below_the_pages(cx: &mut TestAppContext) {
+    let Some(mut h) = Harness::open(cx, "hud-panels", &fixture(None)) else {
+        return;
+    };
+    search(&mut h, &[0]);
+    h.update(|view, window, cx| view.apply_pdf_command(PdfCommand::NextPage, window, cx));
+    let bar = h.cx.debug_bounds("pdf-hud-pill").expect("page bar");
+    let close = h.cx.debug_bounds("pdf-redact-close").expect("Close");
+    assert!(bar.bottom() < close.top(), "{bar:?} over {close:?}");
+
+    h.update(|view, window, cx| {
+        view.close_search_redact(window, cx);
+        view.apply_pdf_command(PdfCommand::MergePdfs, window, cx);
+        view.apply_pdf_command(PdfCommand::NextPage, window, cx);
+    });
+    let bar = h.cx.debug_bounds("pdf-hud-pill").expect("page bar");
+    let cancel = h.cx.debug_bounds("pdf-merge-cancel").expect("Cancel");
+    assert!(bar.bottom() < cancel.top(), "{bar:?} over {cancel:?}");
+}

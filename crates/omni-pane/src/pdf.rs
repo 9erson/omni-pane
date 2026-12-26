@@ -7938,6 +7938,7 @@ impl PdfView {
 
         let mut pill = div()
             .id("pdf-hud-pill")
+            .debug_selector(|| "pdf-hud-pill".into())
             .occlude()
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hud_hover = *hovered;
@@ -8441,12 +8442,19 @@ impl Render for PdfView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .relative()
+                    .overflow_hidden()
                     .when_some(
                         self.rail.filter(|_| self.session.doc().is_some()),
                         |el, rail| el.child(self.render_rail(rail, window, cx)),
                     )
                     .children(spoken_page.map(|page| announce("pdf-page-announcement", page)))
-                    .child(page_area),
+                    .child(page_area)
+                    // Inside the page row, so a panel below never sits under it.
+                    .when(
+                        self.permission_dialog.is_none() && self.crop.is_none(),
+                        |el| el.child(self.render_hud_overlay(window, cx)),
+                    ),
             )
             .when(self.crop.is_some(), |el| el.child(self.crop_bar(cx)))
             .when_some(self.permission_dialog.as_ref(), |el, dialog| {
@@ -8467,10 +8475,6 @@ impl Render for PdfView {
             .when(self.redaction_confirm.is_some(), |el| {
                 el.child(self.redaction_confirm_panel(cx))
             })
-            .when(
-                self.permission_dialog.is_none() && self.crop.is_none(),
-                |el| el.child(self.render_hud_overlay(window, cx)),
-            )
             .when_some(signature_panel, |el, panel| el.child(panel))
             .children(self.loupe_lens(window, cx));
 

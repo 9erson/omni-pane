@@ -1181,3 +1181,24 @@ fn a_batch_engine_pick_applies_to_every_file(cx: &mut TestAppContext) {
         })
         .unwrap();
 }
+
+/// The default window is 1040 × 720; the dialog must show its buttons there
+/// however many options and notes the route has.
+#[gpui::test]
+fn the_buttons_stay_in_view_at_the_default_window_size(cx: &mut TestAppContext) {
+    let h = harness(cx, &[("a.png", png_bytes())], ToolCapabilities::default());
+    h.run(cx, Command::Convert);
+    let mut visual = VisualTestContext::from_window(h.window.into(), cx);
+    for height in [720., 420.] {
+        visual.simulate_resize(gpui::size(gpui::px(1040.), gpui::px(height)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let run = visual.debug_bounds("convert-buttons").expect("the buttons");
+        assert!(run.size.height > gpui::px(10.));
+        assert!(
+            run.bottom() <= gpui::px(height * 0.85 + 40.),
+            "{height}: {run:?}"
+        );
+        let body = visual.debug_bounds("convert-body").expect("the form");
+        assert!(body.bottom() <= run.top(), "{height}: {body:?} {run:?}");
+    }
+}

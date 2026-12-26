@@ -101,7 +101,8 @@ struct WebViewElement(Entity<WebView>);
 
 impl Element for WebViewElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    /// Where the native view was put.
+    type PrepaintState = Bounds<Pixels>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -132,12 +133,13 @@ impl Element for WebViewElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Bounds<Pixels> {
+        let bounds = crate::native_overlay::clear_of_pills(bounds, window, cx);
         let host = self.0.read(cx);
         if !host.visible {
-            return;
+            return bounds;
         }
         host.webview
             .set_bounds(Rect {
@@ -153,15 +155,16 @@ impl Element for WebViewElement {
                 .into(),
             })
             .unwrap();
+        bounds
     }
 
     fn paint(
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut (),
-        _: &mut (),
+        &mut bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
     ) {

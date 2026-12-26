@@ -1,5 +1,6 @@
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs};
 use crate::text_input::SetText as _;
+use crate::web_delegate::{LoadStop, PageDelegate};
 use crate::webview::WebView;
 use gpui::Role;
 use gpui::{
@@ -13,7 +14,10 @@ use gpui_component::{
 };
 use objc2::rc::Retained;
 use omni_core::active_search::{BrowserTabNav, NavigationFailureOutcome, PageLoadOutcome};
+use omni_core::downloads::Downloads;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
+use std::cell::RefCell;
+use std::rc::Rc;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 pub struct NewTab(pub String);
@@ -34,10 +38,11 @@ enum Message {
     Url(String, bool),
     Title(String),
     NewTab(String),
-    Download(String),
-    /// #221: the post-load probe found the WebKit provisional navigation
-    /// never committed for the armed submission.
-    NavigationFailed,
+    DownloadStarted(String),
+    Downloaded(String),
+    DownloadFailed(String),
+    /// A load ended without a page.
+    Stopped(LoadStop),
 }
 
 pub struct Browser {
@@ -45,7 +50,7 @@ pub struct Browser {
     web: Option<Entity<WebView>>,
     _context: WebContext,
     _events: Task<()>,
-    probe_tx: smol::channel::Sender<Message>,
+    _delegate: Option<Retained<PageDelegate>>,
     nav: BrowserTabNav,
     title: String,
     loading: bool,
@@ -108,8 +113,19 @@ impl Browser {
                         }
                         Message::Title(title) => this.title = title,
                         Message::NewTab(url) => cx.emit(NewTab(url)),
-                        Message::Download(status) => this.download = Some(status),
-                        Message::NavigationFailed => this.resolve_navigation_failure(window, cx),
+                        Message::DownloadStarted(name) => {
+                            // A retry replaces the last attempt's failure.
+                            this.error = None;
+                            this.download = Some(format!("Downloading {name}…"));
+                        }
+                        Message::Downloaded(name) => {
+                            this.download = Some(format!("Downloaded {name}"));
+                        }
+                        Message::DownloadFailed(reason) => this.download_failed(reason),
+                        Message::Stopped(LoadStop::Failed) => {
+                            this.resolve_navigation_failure(window, cx)
+                        }
+                        Message::Stopped(LoadStop::NoPage) => this.no_page(window, cx),
                     }
                     cx.notify();
                 });
@@ -129,9 +145,11 @@ impl Browser {
         let tab_tx = tx.clone();
         let download_tx = tx.clone();
         let completed_tx = tx.clone();
+        let downloads = Rc::new(RefCell::new(Downloads::default()));
+        let running = downloads.clone();
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_navigation_handler(move |url| allowed_url(&url))
-            .with_download_started_handler(move |_, destination| {
+            .with_download_started_handler(move |url, destination| {
                 let Some(marker) = objc2::MainThreadMarker::new() else {
                     return false;
                 };
@@ -145,20 +163,33 @@ impl Browser {
                     return false;
                 };
                 let path = std::path::PathBuf::from(path.to_string());
-                if !path.is_absolute() || std::fs::symlink_metadata(&path).is_ok() {
-                    return false;
+                let name = crate::name(&path);
+                // Bound first: the borrow must end before the match.
+                let started = running.borrow_mut().start(&url, &path);
+                match started {
+                    Ok(target) => {
+                        *destination = target;
+                        let _ = download_tx.try_send(Message::DownloadStarted(name));
+                        true
+                    }
+                    Err(error) => {
+                        let reason = format!("Couldn't download {name}: {error}.");
+                        let _ = download_tx.try_send(Message::DownloadFailed(reason));
+                        false
+                    }
                 }
-                *destination = path;
-                let _ = download_tx.try_send(Message::Download(format!("Downloading {name}…")));
-                true
             })
             .with_download_completed_handler(move |url, _, success| {
-                let status = if success {
-                    "Download completed"
-                } else {
-                    "Download failed"
-                };
-                let _ = completed_tx.try_send(Message::Download(format!("{status}: {url}")));
+                let finished = downloads.borrow_mut().finish(&url, success);
+                for download in finished {
+                    let name = crate::name(&download.destination);
+                    let _ = completed_tx.try_send(match download.result {
+                        Ok(()) => Message::Downloaded(name),
+                        Err(reason) => {
+                            Message::DownloadFailed(format!("Couldn't download {name}: {reason}."))
+                        }
+                    });
+                }
             })
             .with_on_page_load_handler(move |event, url| {
                 let _ = nav.try_send(Message::Url(
@@ -183,6 +214,11 @@ impl Browser {
                 .build_as_child(window)
                 .map_err(|err| err.to_string())
         };
+        let delegate = built.as_ref().ok().and_then(|web| {
+            PageDelegate::install(web, move |stop| {
+                let _ = tx.try_send(Message::Stopped(stop));
+            })
+        });
         let (web, error) = match built {
             Ok(web) => (Some(cx.new(|cx| WebView::new(web, window, cx))), None),
             Err(err) => (None, Some(err)),
@@ -192,7 +228,7 @@ impl Browser {
             web,
             _context: context,
             _events: events,
-            probe_tx: tx.clone(),
+            _delegate: delegate,
             nav: BrowserTabNav::new(),
             title: String::new(),
             loading: false,
@@ -208,6 +244,13 @@ impl Browser {
         }
         this
     }
+    /// Say so at once, in place of the progress line.
+    fn download_failed(&mut self, reason: String) {
+        omni_core::observability::warn("omni_pane::browser", "download_failed", &reason, None);
+        self.download = None;
+        self.error = Some(reason);
+    }
+
     fn submit_address(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         match omni_core::address_bar::classify_address_bar_input(value) {
             omni_core::address_bar::AddressBarInput::Noop => {}
@@ -226,7 +269,6 @@ impl Browser {
                     self.resolve_navigation_failure(window, cx);
                 } else {
                     self.navigate(&target, Some(url), window, cx);
-                    self.schedule_failure_probe(target, cx);
                 }
             }
             omni_core::address_bar::AddressBarInput::Search(url) => {
@@ -235,36 +277,12 @@ impl Browser {
             }
         }
     }
-    /// #221: after the load window, verify WebKit actually committed the
-    /// armed navigation. lb-wry surfaces no `didFailProvisionalNavigation`
-    /// callback, so a failed provisional navigation is detected by asking the
-    /// live page for its URL: if it never became the target, the navigation
-    /// failed and the fallback resolves it. A committed load has already
-    /// cleared the arming, so the probe is skipped.
-    fn schedule_failure_probe(&mut self, target: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(3))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.nav.is_pending_fallback() {
-                    return;
-                }
-                let Some(web) = &this.web else { return };
-                let probe_tx = this.probe_tx.clone();
-                let _ = web.read(cx).raw().evaluate_script_with_callback(
-                    "window.location.href",
-                    move |result| {
-                        // The result is a JSON string literal; unwrap quotes.
-                        let actual = result.trim().trim_matches('"');
-                        if actual != target.as_str() {
-                            let _ = probe_tx.try_send(Message::NavigationFailed);
-                        }
-                    },
-                );
-            });
-        })
-        .detach();
+    /// A download, or a refused address, leaves the tab on its page.
+    fn no_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav.no_page();
+        let shown = self.nav.display_url();
+        self.address
+            .update(cx, |input, cx| input.set_text(shown, window, cx));
     }
 
     /// #221: resolve a reported WebKit navigation failure through the
@@ -687,6 +705,34 @@ mod tests {
             })
         });
         assert!(announced(cx, "Couldn't reach the address."));
+    }
+
+    #[gpui::test]
+    fn a_download_address_is_not_searched_for(cx: &mut TestAppContext) {
+        let (_, browser, cx) = browser_tab(cx);
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| {
+                browser.nav.page_loaded(URL.into());
+                browser.submit_address("https://example.com/a.bin", window, cx);
+                browser.no_page(window, cx);
+                browser.resolve_navigation_failure(window, cx);
+                let said = browser.error.clone().unwrap_or_default();
+                assert!(!said.contains("Searching"), "{said}");
+                assert_eq!(browser.address.read(cx).value(), URL);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_download_is_announced(cx: &mut TestAppContext) {
+        let (_, browser, cx) = browser_tab(cx);
+        browser.update(cx, |browser, cx| {
+            browser.download = Some("Downloading a.pdf…".into());
+            browser.download_failed("Couldn't download a.pdf: no space left.".into());
+            assert_eq!(browser.download, None);
+            cx.notify();
+        });
+        assert!(announced(cx, "Couldn't download a.pdf"));
     }
 
     #[test]

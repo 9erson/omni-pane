@@ -547,6 +547,15 @@ pub(crate) struct FindRootsPanel {
     pub(crate) summary: Option<Vec<(PathBuf, ReplaceDecision)>>,
 }
 
+/// What the event log keeps about a scan. Never the search text: it is
+/// private, and a later search of the home folder would find it in the log.
+fn scan_summary(outcome: &ScanOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "roots": outcome.roots_searched,
+        "matches": outcome.matches.len(),
+    })
+}
+
 /// Group a flat match stream into consecutive per-file buckets, preserving
 /// order. Shared by the results render and Replace All's staging loop.
 pub(crate) fn group_matches<T: Clone>(
@@ -644,7 +653,6 @@ impl FindRootsPanel {
             panel.selected = 0;
         }
         cx.notify();
-        let pattern = query.text.clone();
         let work = cx
             .background_executor()
             .spawn(async move { scan_roots(&roots, &live, &query, &ScanLimits::default()) });
@@ -654,11 +662,7 @@ impl FindRootsPanel {
                 "omni_pane::find_roots",
                 "scan_summary",
                 "Cross-root scan finished",
-                Some(serde_json::json!({
-                    "pattern": pattern,
-                    "roots": outcome.roots_searched,
-                    "matches": outcome.matches.len(),
-                })),
+                Some(scan_summary(&outcome)),
             );
             let _ = weak.update(cx, |this, cx| {
                 if let Some(crate::commands::Overlay::FindRoots(panel)) = this.overlay_mut() {
@@ -819,7 +823,10 @@ impl FindRootsPanel {
         match &self.results {
             _ if self.searching => "Searching…".to_owned(),
             Some(outcome) if outcome.matches.is_empty() => empty_scan_message(outcome).to_string(),
-            Some(outcome) => format!("{} matches", outcome.matches.len()),
+            Some(outcome) => match outcome.matches.len() {
+                1 => "1 match".to_owned(),
+                count => format!("{count} matches"),
+            },
             None => "Type a query and press Enter to search".to_owned(),
         }
     }
@@ -1580,6 +1587,25 @@ mod tests {
             empty_scan_message(&outcome),
             "No results — the walk stopped early at a cap, so some folders were never searched"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_logged_scan_does_not_contain_what_was_searched() {
+        let root = temp_tree("log");
+        fs::write(root.join("a.txt"), "needle").unwrap();
+        let query = FindQuery {
+            text: "needle".into(),
+            exact_case: false,
+        };
+        let outcome = scan_roots(
+            &[root.clone()],
+            &Default::default(),
+            &query,
+            &ScanLimits::default(),
+        );
+        assert_eq!(outcome.matches.len(), 1);
+        assert!(!scan_summary(&outcome).to_string().contains("needle"));
         fs::remove_dir_all(&root).ok();
     }
 

@@ -41,6 +41,25 @@ pub(crate) struct FindBar {
     _subscription: Subscription,
 }
 
+/// The window's last search, which ⌘G repeats once the bar is closed.
+pub(crate) struct LastFind {
+    query: FindQuery,
+    /// The bar closed on this match, with the editor selection it left. The
+    /// search goes on from the match until the selection moves.
+    closed_at: Option<(Id, Range<usize>, usize)>,
+}
+
+/// The match after `from`'s end, or before its start, wrapping around.
+fn step_match(matches: &[usize], from: Range<usize>, len: usize, forward: bool) -> Option<usize> {
+    if forward {
+        let next = matches.iter().find(|&&at| at >= from.end);
+        next.or(matches.first()).copied()
+    } else {
+        let previous = matches.iter().rfind(|&&at| at + len <= from.start);
+        previous.or(matches.last()).copied()
+    }
+}
+
 impl FindBar {
     pub(crate) fn status(&self) -> String {
         if self.matches.is_empty() {
@@ -99,7 +118,7 @@ impl Workspace {
         match verb {
             FindVerb::Open => self.open_find(tab, w, cx),
             FindVerb::Next | FindVerb::Previous if !self.find_bars.contains_key(&tab) => {
-                self.open_find(tab, w, cx)
+                self.repeat_find(tab, verb == FindVerb::Next, w, cx)
             }
             FindVerb::Next | FindVerb::Previous => {
                 if let Some(bar) = self.find_bars.get_mut(&tab)
@@ -127,12 +146,54 @@ impl Workspace {
             }
             FindVerb::Close => {
                 if let Some(bar) = self.find_bars.remove(&tab) {
+                    if let Some(last) = &mut self.last_find
+                        && last.query.text == bar.seen.0
+                        && let Some(&at) = bar.matches.get(bar.current)
+                    {
+                        let selection = input.read(cx).selected_range();
+                        last.closed_at = Some((tab, selection, at));
+                    }
                     bar.highlights.remove(cx);
                     input.update(cx, |input, cx| input.focus(w, cx));
                     cx.notify();
                 }
             }
         }
+    }
+
+    /// Select the last search's next or previous match without the bar. With
+    /// nothing to repeat, or no match here, the bar opens and says so.
+    fn repeat_find(&mut self, tab: Id, forward: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, doc)) = self.editor_tab(tab) else {
+            return;
+        };
+        let Some(last) = &self.last_find else {
+            return self.open_find(tab, w, cx);
+        };
+        let len = last.query.text.len();
+        let selection = input.read(cx).selected_range();
+        let from = match &last.closed_at {
+            Some((closed, left, at)) if *closed == tab && *left == selection => *at..*at + len,
+            _ => selection,
+        };
+        let matches = match_offsets(self.buffers.text(doc).unwrap_or_default(), &last.query);
+        let Some(at) = step_match(&matches, from, len, forward) else {
+            let (text, exact_case) = (last.query.text.clone(), last.query.exact_case);
+            self.open_find(tab, w, cx);
+            if let Some(bar) = self.find_bars.get_mut(&tab) {
+                bar.exact_case = exact_case;
+                let query = bar.query.clone();
+                query.update(cx, |field, cx| field.set_text(text, w, cx));
+                self.refresh_find(tab, None, true, cx);
+            }
+            return;
+        };
+        input.update(cx, |input, cx| {
+            input.set_selected_range(at..at + len, cx);
+            reveal_offset(input, at + len, cx);
+            input.focus(w, cx);
+        });
+        cx.notify();
     }
 
     /// Open (or refocus) the tab's find bar, seeding it from a one-line
@@ -237,6 +298,16 @@ impl Workspace {
         };
         let query = bar.query.read(cx).value().to_string();
         let text = self.buffers.text(doc).unwrap_or_default();
+        // Only what the user did in a bar is a search, not a buffer edit.
+        if reveal && !query.is_empty() {
+            self.last_find = Some(LastFind {
+                query: FindQuery {
+                    text: query.clone(),
+                    exact_case: bar.exact_case,
+                },
+                closed_at: None,
+            });
+        }
         if bar.recompute(query, text, anchor) {
             self.show_find_match(tab, reveal, cx);
         }

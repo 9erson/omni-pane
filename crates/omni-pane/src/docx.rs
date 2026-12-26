@@ -21,7 +21,7 @@ use gpui_component::{
     menu::{ContextMenuExt, PopupMenu},
 };
 use omni_core::document_draft::DocumentDraft;
-use omni_core::document_text::{self, Align, Document as SharedDocument, Source};
+use omni_core::document_text::{self, Align, Document as SharedDocument, Emphasis, Source};
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::xml_tree::escape;
 use omni_core::{
@@ -163,6 +163,8 @@ pub(crate) struct DocxDocument {
     /// Run sources the document hides (ordinals of `w:r` elements for Word);
     /// print output omits them.
     pub(crate) vanished: HashSet<usize>,
+    /// What named styles add to the blocks; `model` leaves it out.
+    styled: StyleLooks,
     /// Hidden pictures, by their order among the image blocks (ODT; Word
     /// hidden pictures never become blocks).
     pub(crate) vanished_pictures: HashSet<usize>,
@@ -182,6 +184,45 @@ pub(crate) struct DocxDocument {
     review_pending: bool,
     /// Why the document cannot be saved in place, naming what would drop.
     pub(crate) save_refusal: Option<String>,
+}
+
+/// Formatting that comes from named styles, by source ordinal. The reading
+/// view, print and exports show it. Editing and saving work on the model,
+/// which holds only what a paragraph or run sets itself.
+#[derive(Clone, Debug, Default)]
+struct StyleLooks {
+    runs: HashMap<usize, Emphasis>,
+    lists: HashMap<usize, (ListKind, u8, u64)>,
+}
+
+impl StyleLooks {
+    fn show(&self, blocks: &mut [Block]) {
+        if self.runs.is_empty() && self.lists.is_empty() {
+            return;
+        }
+        let show = |p: &mut Paragraph| {
+            if p.list.is_none() && p.heading.is_none() {
+                p.list = (p.source.index()).and_then(|i| self.lists.get(&i).copied());
+            }
+            for run in &mut p.runs {
+                if let Some(look) = run.source.index().and_then(|i| self.runs.get(&i)) {
+                    run.bold |= look.bold;
+                    run.italic |= look.italic;
+                    run.underline |= look.underline;
+                    run.strikethrough |= look.strikethrough;
+                }
+            }
+        };
+        for block in blocks {
+            match block {
+                Block::Paragraph(p) => show(p),
+                Block::Table { rows, .. } => (rows.iter_mut().flatten())
+                    .flat_map(|cell| &mut cell.paragraphs)
+                    .for_each(show),
+                Block::Image { .. } => {}
+            }
+        }
+    }
 }
 
 type Pictures = std::collections::BTreeMap<String, usize>;
@@ -333,20 +374,47 @@ struct StyleDef {
     name: Option<String>,
     outline: Option<u8>,
     vanish: Option<bool>,
+    emphasis: OwnEmphasis,
+    /// The list its paragraphs belong to, and their level there.
+    num_id: Option<u32>,
+    level: Option<u8>,
     based_on: Option<String>,
 }
 
-/// Whether `style`, or the style it is based on, hides its text.
-fn style_vanish(style: Option<&str>, styles: &HashMap<String, StyleDef>) -> Option<bool> {
+/// The emphasis one run or style sets itself.
+#[derive(Clone, Copy, Debug, Default)]
+struct OwnEmphasis {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    strikethrough: Option<bool>,
+}
+
+/// What `style`, or else the nearest style it is based on, says.
+fn style_says<T>(
+    style: Option<&str>,
+    styles: &HashMap<String, StyleDef>,
+    says: impl Fn(&StyleDef) -> Option<T>,
+) -> Option<T> {
     let mut style = styles.get(style?)?;
     // Bounded against a cycle.
     for _ in 0..16 {
-        if style.vanish.is_some() {
-            return style.vanish;
+        let said = says(style);
+        if said.is_some() {
+            return said;
         }
         style = styles.get(style.based_on.as_deref()?)?;
     }
     None
+}
+
+/// The level Word's own "List Bullet 3" and "List Number 3" stand for. Each
+/// has a separate list that starts at level 0.
+fn list_style_level(name: &str) -> Option<u8> {
+    let name = name.to_ascii_lowercase();
+    let rest = (name.strip_prefix("list bullet ")).or_else(|| name.strip_prefix("list number "))?;
+    let nth = rest.trim().parse::<u8>().ok()?;
+    (2..=5).contains(&nth).then(|| nth - 1)
 }
 
 fn resolve_heading(style_id: &str, styles: &HashMap<String, StyleDef>) -> Option<Heading> {
@@ -460,6 +528,8 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
     let mut name: Option<String> = None;
     let mut outline: Option<u8> = None;
     let (mut vanish, mut based_on) = (None, None);
+    let mut emphasis = OwnEmphasis::default();
+    let (mut num_id, mut level) = (None, None);
     while let Ok(event) = reader.read_event() {
         match event {
             Event::Start(ref start) | Event::Empty(ref start) => match local_name(start).as_ref() {
@@ -468,8 +538,26 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                     name = None;
                     outline = None;
                     (vanish, based_on) = (None, None);
+                    emphasis = OwnEmphasis::default();
+                    (num_id, level) = (None, None);
                 }
                 b"vanish" => vanish = Some(is_on(attr(decoder, start, b"val").as_deref())),
+                b"b" => emphasis.bold = Some(is_on(attr(decoder, start, b"val").as_deref())),
+                b"i" => emphasis.italic = Some(is_on(attr(decoder, start, b"val").as_deref())),
+                b"u" => {
+                    let kind = attr(decoder, start, b"val");
+                    emphasis.underline =
+                        Some(is_on(kind.as_deref()) && kind.as_deref() != Some("none"));
+                }
+                b"strike" | b"dstrike" => {
+                    emphasis.strikethrough = Some(is_on(attr(decoder, start, b"val").as_deref()));
+                }
+                b"numId" => {
+                    num_id = attr(decoder, start, b"val").and_then(|v| v.trim().parse().ok());
+                }
+                b"ilvl" => {
+                    level = attr(decoder, start, b"val").and_then(|v| v.trim().parse().ok());
+                }
                 b"basedOn" => based_on = attr(decoder, start, b"val"),
                 b"name" => {
                     name = attr(decoder, start, b"val");
@@ -489,6 +577,9 @@ fn parse_styles(xml: &[u8]) -> HashMap<String, StyleDef> {
                             name: name.take(),
                             outline: outline.take(),
                             vanish: vanish.take(),
+                            emphasis,
+                            num_id: num_id.take(),
+                            level: level.take(),
                             based_on: based_on.take(),
                         },
                     );
@@ -993,6 +1084,8 @@ struct Parser {
     run: Option<Run>,
     /// The current run's own `w:vanish`, and its character style.
     run_vanish: (Option<bool>, Option<String>),
+    /// The emphasis the current run sets itself.
+    run_emphasis: OwnEmphasis,
     seen: Seen,
     table_source: Source,
     /// External http(s) target for runs inside the current w:hyperlink.
@@ -1025,6 +1118,7 @@ impl Parser {
                 heading_styles: Default::default(),
                 review: Review::default(),
                 vanished: Default::default(),
+                styled: Default::default(),
                 vanished_pictures: Default::default(),
                 pictures: Default::default(),
                 images: Vec::new(),
@@ -1045,6 +1139,7 @@ impl Parser {
             para: None,
             run: None,
             run_vanish: (None, None),
+            run_emphasis: OwnEmphasis::default(),
             seen: Seen::default(),
             table_source: Source::default(),
             pending_hyperlink: None,
@@ -1078,13 +1173,59 @@ impl Parser {
         }
         let (own, style) = &self.run_vanish;
         let paragraph = self.para.as_ref().and_then(|p| p.style.as_deref());
-        own.or_else(|| style_vanish(style.as_deref(), &self.styles))
-            .or_else(|| style_vanish(paragraph, &self.styles))
+        own.or_else(|| style_says(style.as_deref(), &self.styles, |s| s.vanish))
+            .or_else(|| style_says(paragraph, &self.styles, |s| s.vanish))
             .unwrap_or(false)
+    }
+
+    /// The current run's emphasis with its character style and its
+    /// paragraph's style. The reading view has its own look for headings.
+    fn run_look(&self) -> Emphasis {
+        let character = self.run_vanish.1.as_deref();
+        let paragraph = (self.para.as_ref().and_then(|p| p.style.as_deref()))
+            .filter(|style| resolve_heading(style, &self.styles).is_none());
+        let on = |says: fn(&OwnEmphasis) -> Option<bool>| {
+            says(&self.run_emphasis)
+                .or_else(|| style_says(character, &self.styles, |s| says(&s.emphasis)))
+                .or_else(|| style_says(paragraph, &self.styles, |s| says(&s.emphasis)))
+                .unwrap_or(false)
+        };
+        Emphasis {
+            bold: on(|e| e.bold),
+            italic: on(|e| e.italic),
+            underline: on(|e| e.underline),
+            strikethrough: on(|e| e.strikethrough),
+        }
+    }
+
+    /// The list and level the paragraph's style puts it in.
+    fn style_list(&self, style: &str) -> Option<(u32, u8)> {
+        let styles = &self.styles;
+        let num_id = style_says(Some(style), styles, |s| s.num_id).filter(|id| *id != 0)?;
+        let level = style_says(Some(style), styles, |s| s.level).filter(|level| *level != 0);
+        let named = || {
+            style_says(Some(style), styles, |s| {
+                list_style_level(s.name.as_deref()?)
+            })
+        };
+        Some((num_id, level.or_else(named).unwrap_or(0)))
+    }
+
+    fn list_mark(&mut self, num_id: u32, level: u8) -> (ListKind, u8, u64) {
+        let level = level.min(MAX_LIST_LEVEL);
+        match self.numbering.format(num_id, level) {
+            NumFmt::Bullet => (ListKind::Bullet, level, 0),
+            NumFmt::Ordered => (
+                ListKind::Ordered,
+                level,
+                self.counters.next_number(num_id, level),
+            ),
+        }
     }
 
     fn finish_run(&mut self) {
         let hidden = self.run_hidden();
+        let look = self.run_look();
         let Some(run) = self.run.take() else {
             return;
         };
@@ -1093,6 +1234,17 @@ impl Parser {
         }
         if hidden && let Some(index) = run.source.index() {
             self.doc.vanished.insert(index);
+        }
+        let own = Emphasis {
+            bold: run.bold,
+            italic: run.italic,
+            underline: run.underline,
+            strikethrough: run.strikethrough,
+        };
+        if look != own
+            && let Some(index) = run.source.index()
+        {
+            self.doc.styled.runs.insert(index, look);
         }
         if let Some(para) = self.para.as_mut() {
             para.runs.push(run);
@@ -1111,18 +1263,17 @@ impl Parser {
             .style
             .as_deref()
             .and_then(|style| resolve_heading(style, &self.styles));
-        let list = draft.num_id.filter(|_| !draft.in_cell).map(|num_id| {
-            let level = draft.level.min(MAX_LIST_LEVEL);
-            let kind = match self.numbering.format(num_id, level) {
-                NumFmt::Bullet => ListKind::Bullet,
-                NumFmt::Ordered => ListKind::Ordered,
-            };
-            let number = match kind {
-                ListKind::Ordered => self.counters.next_number(num_id, level),
-                ListKind::Bullet => 0,
-            };
-            (kind, level, number)
-        });
+        let list = (draft.num_id.filter(|_| !draft.in_cell))
+            .map(|num_id| self.list_mark(num_id, draft.level));
+        if draft.num_id.is_none()
+            && !draft.in_cell
+            && heading.is_none()
+            && let Some((num_id, level)) = draft.style.as_deref().and_then(|s| self.style_list(s))
+            && let Some(index) = draft.source.index()
+        {
+            let mark = self.list_mark(num_id, level);
+            self.doc.styled.lists.insert(index, mark);
+        }
         let paragraph = Paragraph {
             runs: draft.runs,
             heading,
@@ -1223,6 +1374,7 @@ impl Parser {
             }
             b"r" if !empty => {
                 self.run_vanish = (None, None);
+                self.run_emphasis = OwnEmphasis::default();
                 self.run = Some(Run {
                     text: String::new(),
                     bold: false,
@@ -1251,12 +1403,14 @@ impl Parser {
                 let on = is_on(attr(decoder, start, b"val").as_deref());
                 if let Some(run) = self.run.as_mut() {
                     run.bold = on;
+                    self.run_emphasis.bold = Some(on);
                 }
             }
             b"i" => {
                 let on = is_on(attr(decoder, start, b"val").as_deref());
                 if let Some(run) = self.run.as_mut() {
                     run.italic = on;
+                    self.run_emphasis.italic = Some(on);
                 }
             }
             b"u" => {
@@ -1264,12 +1418,14 @@ impl Parser {
                 let on = is_on(kind.as_deref()) && kind.as_deref() != Some("none");
                 if let Some(run) = self.run.as_mut() {
                     run.underline = on;
+                    self.run_emphasis.underline = Some(on);
                 }
             }
             b"strike" | b"dstrike" => {
                 let on = is_on(attr(decoder, start, b"val").as_deref());
                 if let Some(run) = self.run.as_mut() {
                     run.strikethrough = on;
+                    self.run_emphasis.strikethrough = Some(on);
                 }
             }
             b"sz" => {
@@ -1584,6 +1740,8 @@ fn parse_docx_body(
     let mut doc = parser.doc;
     doc.heading_styles = heading_styles(&parser.styles);
     doc.collect_text();
+    // After the model is taken, which must not learn this.
+    doc.styled.show(&mut doc.blocks);
     Ok(doc)
 }
 
@@ -1910,6 +2068,8 @@ fn doc_document_from_odt(odt: omni_core::odt::OdtDocument, pictures: &Pictures) 
         .map(|(order, _)| order)
         .collect();
     doc.vanished = odt.hidden.clone();
+    doc.styled.runs = odt.styled.clone();
+    doc.styled.show(&mut doc.blocks);
     (doc.mode, doc.save_refusal) = match omni_core::odt::save_verdict(&odt) {
         omni_core::odt::SaveVerdict::Editable => (EditMode::Styled, None),
         omni_core::odt::SaveVerdict::CopyOnly { reason } => (EditMode::CopyOnly, Some(reason)),
@@ -2018,6 +2178,7 @@ fn doc_document_from_model(
         heading_styles: Default::default(),
         review: Review::default(),
         vanished: Default::default(),
+        styled: Default::default(),
         vanished_pictures: Default::default(),
         pictures: pictures.clone(),
         images: Vec::new(),
@@ -5218,6 +5379,74 @@ mod tests {
         assert_eq!(para_text(paras[11]), "line one\nline two");
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn style_based_lists_and_emphasis_show_without_entering_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styled.docx");
+        let para = |style: &str, runs: &str| {
+            format!(r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>{runs}</w:p>"#)
+        };
+        let run =
+            |props: &str, text: &str| format!("<w:r><w:rPr>{props}</w:rPr><w:t>{text}</w:t></w:r>");
+        let document = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}{}{}{}{}</w:body></w:document>"#,
+            para("ListBullet", &run("", "bullet")),
+            para("ListBullet2", &run("", "nested")),
+            para("ListNumber", &run("", "one")),
+            para("ListNumber", &run("", "two")),
+            para(
+                "Loud",
+                &(run("", "loud")
+                    + &run(r#"<w:b w:val="0"/>"#, "calm")
+                    + &run(r#"<w:rStyle w:val="Emphasis"/>"#, "both"))
+            ),
+        );
+        let styles = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:type="paragraph" w:styleId="ListBullet"><w:name w:val="List Bullet"/><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="ListBullet2"><w:name w:val="List Bullet 2"/><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="NumberBase"><w:name w:val="Base"/><w:pPr><w:numPr><w:numId w:val="4"/></w:numPr></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="ListNumber"><w:name w:val="List Number"/><w:basedOn w:val="NumberBase"/></w:style>
+<w:style w:type="paragraph" w:styleId="Loud"><w:name w:val="Loud"/><w:rPr><w:b/></w:rPr></w:style>
+<w:style w:type="character" w:styleId="Emphasis"><w:name w:val="Emphasis"/><w:rPr><w:i/></w:rPr></w:style>
+</w:styles>"#;
+        build_docx(
+            &path,
+            &[
+                ("[Content_Types].xml", content_types()),
+                ("_rels/.rels", root_rels()),
+                ("word/document.xml", document.as_bytes()),
+                ("word/_rels/document.xml.rels", document_rels()),
+                ("word/numbering.xml", numbering_xml()),
+                ("word/styles.xml", styles),
+            ],
+        );
+        let (doc, revision) = load_docx(&path).unwrap();
+        let paras = body_paragraphs(&doc);
+        let lists: Vec<_> = paras.iter().map(|p| p.list).collect();
+        assert_eq!(
+            lists,
+            [
+                Some((ListKind::Bullet, 0, 0)),
+                Some((ListKind::Bullet, 1, 0)),
+                Some((ListKind::Ordered, 0, 1)),
+                Some((ListKind::Ordered, 0, 2)),
+                None,
+            ]
+        );
+        let looks: Vec<_> = paras[4].runs.iter().map(|r| (r.bold, r.italic)).collect();
+        assert_eq!(looks, [(true, false), (false, false), (true, true)]);
+
+        // Editing one word saves without writing any of it into the text.
+        let mut draft = doc.model.clone();
+        document_text::replace_range(&mut draft, 0..6, "marker").unwrap();
+        let (saved, _) = crate::docx_edit::save_docx_atomic(&path, revision, &doc, &draft).unwrap();
+        let body = &saved.raw["word/document.xml"];
+        assert!(body.contains("marker") && !body.contains("numPr"), "{body}");
+        assert_eq!(body.matches("<w:b ").count(), 1, "{body}");
+        assert!(!body.contains("<w:i/>"), "{body}");
+        assert_eq!(body_paragraphs(&saved)[0].list, lists[0]);
     }
 
     #[::core::prelude::v1::test]

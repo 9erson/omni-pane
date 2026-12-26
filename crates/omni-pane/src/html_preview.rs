@@ -127,6 +127,8 @@ pub(crate) struct HtmlSurface {
     followed: Rc<Cell<bool>>,
     /// A redirect of the page's own already opened a browser tab.
     redirected: bool,
+    /// Shows the page's JavaScript dialogs.
+    _delegate: Option<objc2::rc::Retained<crate::web_delegate::PageDelegate>>,
     _events: Task<()>,
 }
 
@@ -172,7 +174,9 @@ impl HtmlSurface {
             })
             .build_as_child(window)
             .map_err(|err| err.to_string())?;
+        let delegate = crate::web_delegate::PageDelegate::install(&web, |_| {});
         Ok(Self {
+            _delegate: delegate,
             web: cx.new(|cx| WebView::new(web, window, cx)),
             applied: 0,
             granted: false,

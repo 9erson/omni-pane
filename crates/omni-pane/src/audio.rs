@@ -1377,10 +1377,12 @@ impl AudioView {
             }
             rows.push((
                 "Edit".into(),
-                self.meta
-                    .edit_refusal
-                    .clone()
-                    .unwrap_or_else(|| "PCM/float WAV".into()),
+                self.native_edit_refusal().unwrap_or_else(|| {
+                    match self.edit_decision().capability {
+                        EditCapability::InPlaceNative => "PCM/float WAV".into(),
+                        _ => self.capability_label(),
+                    }
+                }),
             ));
             if self.meta.streams > 0 {
                 rows.push((
@@ -2158,6 +2160,13 @@ impl AudioView {
         )
     }
 
+    /// Why a WAV file cannot be edited sample by sample. Other formats save
+    /// through FFmpeg or as a copy, which [`Self::capability_label`] says.
+    fn native_edit_refusal(&self) -> Option<String> {
+        let native = self.edit_decision().capability == EditCapability::InPlaceNative;
+        self.meta.edit_refusal.clone().filter(|_| native)
+    }
+
     /// Header badge text for the mode bar (#370).
     fn capability_label(&self) -> String {
         let decision = self.edit_decision();
@@ -2328,7 +2337,7 @@ impl AudioView {
                 let edited_wav = snapshot
                     .encode_wav_pcm16()
                     .map_err(|e| SaveFailure::failed(e.to_string()))?;
-                ffmpeg_transcode(&format, &edited_wav, verify.as_ref())
+                ffmpeg_transcode(&path, &format, &edited_wav, verify.as_ref())
             },
             move |this, _cx, result| {
                 this.finish_save(result, format!("Saved {saved_format} in place"))
@@ -3301,7 +3310,7 @@ impl AudioView {
             .child(self.render_selection_bar(cx))
             .child(self.render_analysis(cx))
             .child(controls)
-            .when_some(self.meta.edit_refusal.clone(), |el, reason| {
+            .when_some(self.native_edit_refusal(), |el, reason| {
                 el.child(
                     div()
                         .text_size(px(12.))
@@ -3877,9 +3886,10 @@ fn build_buffer_player(
 /// stamp-and-fingerprint verification *before* the encode and hands the
 /// same hook to the flow, which re-runs it immediately before the rename;
 /// the transcode itself stages the edited samples as a private WAV,
-/// transcodes through the whitelisted local FFmpeg into the same container,
-/// and returns the encoded bytes for the flow's atomic publish.
+/// transcodes through the whitelisted local FFmpeg into the same container
+/// with the tags and cover art of `original`, and returns the encoded bytes for the flow's atomic publish.
 fn ffmpeg_transcode(
+    original: &Path,
     format: &str,
     edited_wav: &[u8],
     verify: &(impl Fn() -> Result<(), SaveFailure> + ?Sized),
@@ -3890,14 +3900,8 @@ fn ffmpeg_transcode(
     let input = stage
         .write("edited.wav", edited_wav)
         .map_err(|e| SaveFailure::failed(e.to_string()))?;
-    let job = Conversion {
-        target: ffmpeg_target(format),
-        stream: 0,
-        solo: None,
-        range_ms: None,
-    };
-    let staged = job
-        .execute(&input, &stage, &|| false)
+    let target = ffmpeg_target(format);
+    let staged = convert::encode_in_place(original, &input, target, &stage, &|| false)
         .map_err(|e| SaveFailure::failed(e.to_string()))?;
     let bytes = fs::read(&staged).map_err(|e| SaveFailure::failed(e.to_string()))?;
     drop(stage);
@@ -4141,7 +4145,7 @@ mod tests {
             baseline,
             "File changed on disk. Export a copy to keep both versions.",
         );
-        let err = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap_err();
+        let err = ffmpeg_transcode(&flac, "FLAC", &edited_wav, verify.as_ref()).unwrap_err();
         let message = err.message();
         assert!(message.contains("changed on disk"), "{message}");
         assert_eq!(fs::read(&flac).unwrap(), b"external edit");
@@ -4158,7 +4162,7 @@ mod tests {
         // A clean save publishes the edited, FLAC-encoded samples atomically
         // through the flow: the serializer transcodes, the flow re-runs the
         // verification immediately before the rename.
-        let bytes = ffmpeg_transcode("FLAC", &edited_wav, verify.as_ref()).unwrap();
+        let bytes = ffmpeg_transcode(&flac, "FLAC", &edited_wav, verify.as_ref()).unwrap();
         let (stamp, published) =
             crate::save_flow::publish_bytes(&flac, bytes, Some(restored.0), Some(&*verify))
                 .unwrap();

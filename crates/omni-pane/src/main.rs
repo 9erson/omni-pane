@@ -82,6 +82,8 @@ mod editor_find_test;
 #[cfg(test)]
 mod editor_pin_test;
 #[cfg(test)]
+mod editor_save_test;
+#[cfg(test)]
 mod editor_token_test;
 #[cfg(test)]
 mod editor_view_test;
@@ -206,6 +208,7 @@ mod metadata_sheet_test;
 mod model3d;
 mod native_accessibility;
 mod native_menu;
+mod native_overlay;
 mod offer;
 mod open_with;
 mod palette;
@@ -328,6 +331,7 @@ mod viewer_shell;
 #[cfg(test)]
 mod viewer_tooltip_test;
 mod web_capture;
+mod web_delegate;
 mod web_pdf;
 mod webview;
 mod workspace;
@@ -436,11 +440,14 @@ struct Workspace {
     focus_before_overlay: Option<(gpui::FocusHandle, omni_core::Id)>,
     settings: Settings,
     pending: Option<Task<()>>,
+    /// A question about one editor's file is on screen; others wait.
+    editor_prompt: bool,
     previews: HashMap<Id, live_preview::Preview>,
     /// The pages of tabs whose score is an editor document (#671).
     scores: HashMap<Id, Entity<score::ScoreView>>,
     /// Open editor find bars by tab. Runtime-only.
     find_bars: HashMap<Id, editor_find::FindBar>,
+    last_find: Option<editor_find::LastFind>,
     /// Skippable auto-inserted closers by editor tab (#507).
     auto_pairs: HashMap<Id, omni_core::auto_pair::AutoPairs>,
     /// Columns the Tab key indents by, by editor tab.
@@ -636,6 +643,9 @@ impl gpui::AssetSource for AppAssets {
     }
 }
 
+/// Set by `scripts/package-macos.sh` for release bundles.
+const COMMIT: Option<&str> = option_env!("OMNI_PANE_COMMIT");
+
 fn main() {
     // Engraving workers (#666) are this executable; they never open a window.
     if score_engine::run_worker() {
@@ -663,39 +673,9 @@ fn main() {
         quit::attach(cx);
         gpui_component::init(cx);
         Theme::sync_system_appearance(None, cx);
-        // A settings failure resets to defaults; say so on stderr because
-        // this runs before the logger (and its configured sinks) exists.
-        let settings = match fs::read_to_string(settings_file()) {
-            Ok(s) => match commands::parse_settings(&s) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    omni_core::observability::warn(
-                        "omni_pane::main",
-                        "settings_load_error",
-                        format!("Cannot parse settings.toml; using defaults: {error}"),
-                        Some(serde_json::json!({
-                            "source": "parse",
-                            "error": error.to_string(),
-                        })),
-                    );
-                    Default::default()
-                }
-            },
-            // A missing settings.toml is the normal first-run shape; other
-            // read failures are worth surfacing.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
-            Err(error) => {
-                omni_core::observability::warn(
-                    "omni_pane::main",
-                    "settings_load_error",
-                    format!("Cannot read settings.toml; using defaults: {error}"),
-                    Some(serde_json::json!({
-                        "source": "read",
-                        "error": error.to_string(),
-                    })),
-                );
-                Default::default()
-            }
+        let (settings, settings_problem) = match Settings::load(&settings_file()) {
+            Ok(settings) => (settings, None),
+            Err(error) => (Default::default(), Some(error)),
         };
         // #460: an unsaved import's only copy must outlive a quit.
         omni_core::clipboard_import::set_staging_dir(support().join("Unsaved Imports"));
@@ -706,6 +686,15 @@ fn main() {
             file_path: Some(support().join("logs/omni-pane.jsonl")),
             max_bytes: omni_core::observability::DEFAULT_MAX_LOG_BYTES,
         });
+        // Logged only now: the settings configure the logger.
+        if let Some(error) = &settings_problem {
+            omni_core::observability::warn(
+                "omni_pane::main",
+                "settings_load_error",
+                format!("Cannot load settings.toml; using defaults: {error}"),
+                None,
+            );
+        }
         // A trace-level settings log also switches on workflow timing
         // spans, so users chasing a slow flow need no env var.
         if settings.log_level == omni_core::observability::LogLevel::Trace {
@@ -719,6 +708,7 @@ fn main() {
             Some(serde_json::json!({
                 "log_level": settings.log_level.as_str(),
                 "version": env!("CARGO_PKG_VERSION"),
+                "commit": COMMIT,
                 "executable": std::env::current_exe()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),
@@ -727,9 +717,10 @@ fn main() {
         );
         // Log panics to the local JSONL before the previous hook runs, so a
         // crash leaves a trace in the same file as every other event instead
-        // of existing only on stderr. The logger's emit is try-lock based, so
-        // a poisoned/held sink during a panic cannot deadlock the hook; the
-        // chained hook preserves the platform's own crash reporting.
+        // of existing only on stderr. Emitting waits for the logger's locks;
+        // no logging code panics while it holds them, so the hook cannot wait
+        // on its own thread. The chained hook preserves the platform's own
+        // crash reporting.
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
@@ -743,18 +734,15 @@ fn main() {
                 .location()
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_else(|| "unknown".to_string());
-            let thread = std::thread::current()
-                .name()
-                .unwrap_or("<unnamed>")
-                .to_string();
             omni_core::observability::error(
                 "omni_pane::panic",
                 "panic",
                 message,
-                Some(serde_json::json!({
-                    "location": location,
-                    "thread": thread,
-                })),
+                Some(omni_core::observability::panic_fields(
+                    env!("CARGO_PKG_VERSION"),
+                    COMMIT,
+                    &location,
+                )),
             );
             previous_hook(info);
         }));
@@ -781,6 +769,7 @@ fn main() {
         });
         cx.set_global(Database(db));
         cx.set_global(Preferences(settings));
+        cx.set_global(commands::SettingsProblem(settings_problem));
         let current = cx.global::<Preferences>().0.clone();
         settings_panel::apply(&current, cx);
         cx.observe_global::<Preferences>(|cx| {

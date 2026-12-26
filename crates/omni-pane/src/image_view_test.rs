@@ -1427,6 +1427,91 @@ fn save_edits_writes_the_oriented_pixels_in_place(cx: &mut TestAppContext) {
     );
 }
 
+/// A 40 × 20 JPEG, left half red and right half blue, that EXIF turns upright
+/// to 20 × 40, with a camera name and 300 dpi.
+fn sideways_jpeg(path: &Path) {
+    use exif::{Field, In, Rational, Tag, Value, experimental::Writer};
+    use image::ImageEncoder as _;
+    let whole = |n| Value::Rational(vec![Rational::from((n, 1))]);
+    let fields = [
+        (Tag::Make, Value::Ascii(vec![b"Omni Camera".to_vec()])),
+        (Tag::Orientation, Value::Short(vec![6])),
+        (Tag::XResolution, whole(300)),
+        (Tag::YResolution, whole(300)),
+        (Tag::ResolutionUnit, Value::Short(vec![2])),
+    ]
+    .map(|(tag, value)| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value,
+    });
+    let mut writer = Writer::new();
+    fields.iter().for_each(|field| writer.push_field(field));
+    let mut exif = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif, false).unwrap();
+    let pixels = image::RgbImage::from_fn(40, 20, |x, _| {
+        image::Rgb(if x < 20 { [220, 20, 20] } else { [20, 20, 220] })
+    });
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+    encoder.set_exif_metadata(exif.into_inner()).unwrap();
+    encoder.encode_image(&pixels).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[gpui::test]
+fn saving_a_turned_photo_shows_the_file_as_it_now_is(cx: &mut TestAppContext) {
+    let h = harness(cx, "exif-save", "a.jpg", |dir| {
+        sideways_jpeg(&dir.join("a.jpg"))
+    });
+    let view = h.view(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.dimensions_for_test()), (20, 40));
+    h.run(cx, ImageViewCommand::RotateViewCw);
+    h.run(cx, ImageViewCommand::SaveEdits);
+    let saved = std::fs::read(h.dir.join("a.jpg")).unwrap();
+    let file = image::load_from_memory(&saved).unwrap().into_rgb8();
+    assert_eq!(file.dimensions(), (40, 20));
+    assert_eq!(
+        omni_core::media_transforms::exif_orientation(&h.dir.join("a.jpg")),
+        1
+    );
+    // The canvas shows those same pixels, not turned a second time.
+    assert_eq!(view.read_with(cx, |v, _| v.dimensions_for_test()), (40, 20));
+    let (size, first) = view
+        .update(cx, |v, cx| v.canvas_for_test(cx))
+        .expect("the saved picture is decoded");
+    assert_eq!(size, (40, 20));
+    let corner = file.get_pixel(0, 0).0;
+    assert!(
+        first.iter().zip(corner).all(|(a, b)| a.abs_diff(b) < 12),
+        "{first:?} vs {corner:?}"
+    );
+    // The camera data and resolution are still there.
+    let camera = memchr(&saved, b"Omni Camera");
+    assert!(camera, "EXIF is kept");
+    assert_eq!(omni_core::presentation::dpi_from_bytes(&saved), Some(300.));
+}
+
+fn memchr(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+#[gpui::test]
+fn a_loaded_picture_fits_its_pane_on_first_show_without_input(cx: &mut TestAppContext) {
+    let h = harness(cx, "first-show", "a.ico", |dir| {
+        png(&dir.join("a.ico"), 64, 64)
+    });
+    let view = h.view(cx);
+    // As when it finished loading in a background tab: no pane measured yet.
+    view.update(cx, |v, cx| v.forget_pane_for_test(cx));
+    cx.run_until_parked();
+    let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+    let painted = visual.debug_bounds("viewer-large-img").expect("painted");
+    let centre = view.read_with(&visual, |v, _| v.markup_test_screen_point((0.5, 0.5)));
+    assert_eq!(painted.center(), centre);
+    assert!(painted.size.width > gpui::px(1.));
+}
+
 #[gpui::test]
 fn animated_and_apng_sources_refuse_in_place_saves(cx: &mut TestAppContext) {
     let h = harness(cx, "edit-refuse", "clip.gif", |dir| {

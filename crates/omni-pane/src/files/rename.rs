@@ -59,14 +59,35 @@ pub(crate) fn select_stem(
     input.set_selected_range(stem, cx);
 }
 
-/// Check for an existing sibling file, folder, or symlink before issuing the
-/// atomic no-clobber move syscall.
-pub(crate) fn check_collision(parent: &Path, new_name: &str) -> Result<PathBuf, String> {
+/// Where renaming `source` to `new_name` puts it, refusing a name another
+/// file, folder or symlink beside it already has. The move itself is atomic
+/// and never replaces anything.
+pub(crate) fn check_collision(source: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let parent = source.parent().unwrap_or(source);
     let dest = parent.join(new_name);
-    if std::fs::symlink_metadata(&dest).is_ok() {
+    if std::fs::symlink_metadata(&dest).is_ok() && !finds_itself(source, &dest) {
         return Err(format!("\"{new_name}\" already exists"));
     }
     Ok(dest)
+}
+
+/// On a volume that ignores case, `Note.txt` finds `note.txt` itself. A hard
+/// link is the same file under a name of its own, which the folder lists.
+fn finds_itself(source: &Path, dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    let listed = || {
+        let entries = std::fs::read_dir(dest.parent()?).ok()?;
+        Some(
+            entries
+                .flatten()
+                .any(|entry| Some(entry.file_name().as_os_str()) == dest.file_name()),
+        )
+    };
+    id(source).is_some() && id(source) == id(dest) && listed() == Some(false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,12 +171,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("taken.txt"), "x").unwrap();
 
-        let err = check_collision(&dir, "taken.txt").unwrap_err();
+        let source = dir.join("note.txt");
+        std::fs::write(&source, "y").unwrap();
+        let err = check_collision(&source, "taken.txt").unwrap_err();
         assert!(err.contains("taken.txt"), "unexpected message: {err}");
         assert_eq!(
-            check_collision(&dir, "free.txt").unwrap(),
+            check_collision(&source, "free.txt").unwrap(),
             dir.join("free.txt")
         );
+        assert_eq!(
+            check_collision(&source, "Note.txt").unwrap(),
+            dir.join("Note.txt"),
+            "a file does not collide with itself"
+        );
+        std::fs::hard_link(&source, dir.join("linked.txt")).unwrap();
+        assert!(check_collision(&source, "linked.txt").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

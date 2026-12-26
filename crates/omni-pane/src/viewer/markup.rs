@@ -114,6 +114,9 @@ pub(crate) struct MarkupDrag {
     pub(crate) preview: MarkupItem,
 }
 
+/// What a new callout says until it is edited.
+const CALLOUT_TEXT: &str = "Text";
+
 /// The inline editor of a freshly placed text callout: which item it
 /// writes into and the input entity.
 pub(crate) struct CalloutEditor {
@@ -459,7 +462,7 @@ impl ImageView {
             Some(MarkupTool::Text) => draft
                 .geometry()
                 .and_then(|geometry| item_box(&geometry))
-                .and_then(|rect| MarkupItem::text(color, rect, "Text")),
+                .and_then(|rect| MarkupItem::text(color, rect, CALLOUT_TEXT)),
             _ => draft.shape(color).map(MarkupItem::Shape),
         };
         let Some(item) = item
@@ -511,6 +514,10 @@ impl ImageView {
         input.update(cx, |input, cx| {
             input.set_text(&current, window, cx);
             input.focus(window, cx);
+            // Typing replaces the stand-in words of a new callout.
+            if current == CALLOUT_TEXT {
+                input.select_all(window, cx);
+            }
         });
         // Enter commits the typed text; a blur (clicking elsewhere or
         // Esc through the input) commits too — the words stay placed.
@@ -1226,6 +1233,12 @@ impl ImageView {
 
     pub(crate) fn markup_test_callout_open(&self) -> bool {
         self.markup.callout.is_some()
+    }
+
+    /// What the callout editor holds and which part of it is selected.
+    pub(crate) fn markup_test_callout_text(&self, cx: &gpui::App) -> (String, String) {
+        let input = self.markup.callout.as_ref().expect("editor").input.read(cx);
+        (input.value().into(), input.selected_value().into())
     }
 
     /// Where the normalized image point `rel` sits in the window.

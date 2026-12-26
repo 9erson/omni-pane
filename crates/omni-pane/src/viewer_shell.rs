@@ -401,6 +401,33 @@ pub(crate) fn render_error_card<V: 'static>(
         .into_any_element()
 }
 
+/// Ask, over the window showing `view`, whether a save may replace the
+/// read-only file at `path`. Without a window there is nobody to agree.
+async fn agrees_to_overwrite(
+    view: gpui::EntityId,
+    path: &std::path::Path,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    let answer = cx.update(|cx| {
+        cx.with_window(view, |window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Warning,
+                &format!("“{}” is read-only", crate::name(path)),
+                Some(&format!(
+                    "{} is protected against changes. Overwrite it anyway?",
+                    path.display()
+                )),
+                &["Overwrite", "Cancel"],
+                cx,
+            )
+        })
+    });
+    match answer {
+        Some(answer) => matches!(answer.await, Ok(0)),
+        None => false,
+    }
+}
+
 impl ViewerShell {
     /// Bridge from a GPUI listener context (`&mut App`) to the dispatch
     /// callback, for the error card's fixed buttons.
@@ -488,13 +515,14 @@ impl ViewerShell {
     /// returning: `start` hands the work over (to the PDF worker's thread)
     /// and returns the reply to wait for, so the UI thread never blocks.
     /// It runs only once the saving flag is taken, so a refused second
-    /// save never reaches the writer.
+    /// save never reaches the writer. Every in-place save passes here, so
+    /// this is where a read-only file asks before it is overwritten.
     pub(crate) fn run_save_reply<V: 'static, T: 'static, F>(
         &mut self,
         cx: &mut Context<V>,
         shell_mut: impl Fn(&mut V) -> &mut ViewerShell + Copy + 'static,
         plan: crate::save_flow::SavePlan,
-        start: impl FnOnce(&mut Context<V>) -> F,
+        start: impl FnOnce(&mut Context<V>) -> F + 'static,
         complete: impl FnOnce(
             &mut V,
             &mut Context<V>,
@@ -511,11 +539,28 @@ impl ViewerShell {
         }
         cx.notify();
         let target = self.watch.target();
-        let reply = start(cx);
+        let path = self.watch.path().to_path_buf();
+        let reply = if omni_core::store::asks_before_overwrite(&path) {
+            Err(start)
+        } else {
+            Ok(start(cx))
+        };
         let stale = plan.stale.clone();
         let closed = plan.closed.clone();
         cx.spawn(async move |weak, cx| {
-            let result = reply.await;
+            let result = match reply {
+                Ok(reply) => reply.await,
+                Err(start) if agrees_to_overwrite(weak.entity_id(), &path, cx).await => {
+                    match weak.update(cx, |_, cx| start(cx)) {
+                        Ok(reply) => reply.await,
+                        Err(_) => return Err(closed),
+                    }
+                }
+                Err(_) => Err(crate::save_flow::SaveFailure::refused(format!(
+                    "Not saved: “{}” is read-only",
+                    crate::name(&path)
+                ))),
+            };
             weak.update(cx, |this, cx| {
                 let judged = {
                     let shell = shell_mut(this);
@@ -660,7 +705,8 @@ mod tests {
 
     /// Start a save whose writer answers when the test says so.
     fn save_later(saver: &gpui::Entity<Saver>, cx: &mut gpui::TestAppContext) -> Option<Reply> {
-        let mut sender = None;
+        let sent = std::rc::Rc::new(std::cell::Cell::new(None));
+        let sender = sent.clone();
         saver.update(cx, |saver, cx| {
             let plan =
                 crate::save_flow::SavePlan::new("busy".into(), "moved".into(), "closed".into());
@@ -670,9 +716,9 @@ mod tests {
                     cx,
                     |saver: &mut Saver| &mut saver.shell,
                     plan,
-                    |_| {
+                    move |_| {
                         let (reply, rx) = futures::channel::oneshot::channel();
-                        sender = Some(reply);
+                        sender.set(Some(reply));
                         async move {
                             rx.await.unwrap_or_else(|_| {
                                 Err(crate::save_flow::SaveFailure::failed("gone"))
@@ -693,7 +739,7 @@ mod tests {
                 .detach();
         });
         cx.run_until_parked();
-        sender
+        sent.take()
     }
 
     /// #694: a save that waits for a worker's reply stays the only save

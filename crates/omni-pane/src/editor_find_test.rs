@@ -354,3 +354,58 @@ fn restoring_a_view_takes_no_focus_and_does_not_chase_the_cursor(cx: &mut TestAp
         })
         .unwrap();
 }
+
+#[gpui::test]
+fn cmd_g_and_shift_cmd_g_cycle_from_the_field_and_the_editor(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("cat cat cat\n", cx);
+    keys(&window, "cmd-f c a t cmd-g", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("2 of 3"));
+    keys(&window, "cmd-shift-g", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("1 of 3"));
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_current(w, cx))
+        })
+        .unwrap();
+    keys(&window, "cmd-shift-g", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("3 of 3"));
+}
+
+#[gpui::test]
+fn cmd_g_repeats_the_last_search_after_the_bar_closes(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("cat dog cat dog cat\n", cx);
+    let selected = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |ws, cx| {
+            let (input, _) = ws.editor_tab(tab).unwrap();
+            input.read(cx).selected_range()
+        })
+    };
+    // Goes on from the match the bar was closed on.
+    keys(&window, "cmd-f c a t cmd-g escape cmd-g", cx);
+    assert_eq!(status(&workspace, tab, cx), None, "the bar stays closed");
+    assert_eq!(selected(cx), 16..19);
+    keys(&window, "cmd-g", cx);
+    assert_eq!(selected(cx), 0..3, "wraps");
+    keys(&window, "cmd-shift-g cmd-shift-g", cx);
+    assert_eq!(selected(cx), 8..11);
+
+    // A moved caret is where the search goes on from.
+    workspace.update(cx, |ws, cx| {
+        let (input, _) = ws.editor_tab(tab).unwrap();
+        input.update(cx, |input, cx| input.set_selected_range(1..1, cx));
+    });
+    keys(&window, "cmd-g", cx);
+    assert_eq!(selected(cx), 8..11);
+}
+
+#[gpui::test]
+fn cmd_g_opens_the_bar_when_there_is_nothing_to_repeat(cx: &mut TestAppContext) {
+    let (window, workspace, tab, _) = setup("cat\n", cx);
+    keys(&window, "cmd-g", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("0 of 0"));
+    keys(&window, "d o g escape cmd-g", cx);
+    assert_eq!(status(&workspace, tab, cx).as_deref(), Some("0 of 0"));
+    workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.find_bars[&tab].query.read(cx).value(), "dog");
+    });
+}

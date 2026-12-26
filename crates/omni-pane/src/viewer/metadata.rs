@@ -10,7 +10,7 @@ use crate::media_inspector::{InspectorMedia, KeywordHost, KeywordState, publish_
 use crate::save_flow::{SaveFailure, SavePlan};
 use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{Context, Entity, PromptLevel, Task, Window};
-use omni_core::image_keywords::write_keywords;
+use omni_core::image_keywords::{read_keywords, write_keywords};
 use omni_core::image_location::remove_location;
 use omni_core::media_transforms::CropRect;
 use std::path::{Path, PathBuf};
@@ -51,15 +51,15 @@ pub(super) fn inspector_media(
     })
 }
 
-/// The bytes of a pixel save with the listed keywords put back, since the
-/// encoder writes no metadata. A format that can't hold them only fails the
+/// The bytes of a pixel save holding exactly the listed keywords. The source's
+/// own already came over with its metadata, unless the format changed. A format that can't hold them only fails the
 /// save when the keywords themselves are what changed.
 pub(super) fn with_keywords(
     bytes: Vec<u8>,
     words: &[String],
     changed: bool,
 ) -> Result<Vec<u8>, SaveFailure> {
-    if words.is_empty() {
+    if !changed && (words.is_empty() || read_keywords(&bytes) == words) {
         return Ok(bytes);
     }
     match write_keywords(&bytes, words) {

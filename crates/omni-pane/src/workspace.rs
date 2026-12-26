@@ -402,9 +402,11 @@ impl Workspace {
             focus_before_overlay: None,
             settings: cx.global::<Preferences>().0.clone(),
             pending: None,
+            editor_prompt: false,
             previews: HashMap::new(),
             scores: HashMap::new(),
             find_bars: HashMap::new(),
+            last_find: None,
             auto_pairs: HashMap::new(),
             editor_positions: HashMap::new(),
             editor_indents: HashMap::new(),
@@ -481,6 +483,7 @@ impl Workspace {
         this.ensure_visible(w, cx);
         this.focus_current(w, cx);
         this.watch_preset_errors(cx);
+        this.watch_settings_problem(cx);
         this.open_paths(paths, w, cx);
         this
     }
@@ -519,6 +522,7 @@ impl Workspace {
                         }
                     }
                 }
+                FileEvent::Removed(path) => this.close_removed(path, w, cx),
                 FileEvent::Trashed { name, undo_id } => {
                     // Single-item Trash pushes the clickable Undo pill with
                     // its own 6-second lifetime; no separate undo bar.
@@ -878,16 +882,22 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::files::rename::{InlineEditOutcome, inline_edit_transition};
+        use crate::files::rename::{InlineEditEvent, InlineEditOutcome, inline_edit_transition};
         let Some(rename) = self.inline_rename.take() else {
             return;
         };
         match inline_edit_transition(event) {
             InlineEditOutcome::Submit => {
                 let candidate = rename.input.read(cx).value().to_string();
-                let path = rename.path;
-                self.explorer
-                    .update(cx, |files, cx| files.rename_item(path, &candidate, cx));
+                let renamed = self.explorer.update(cx, |files, cx| {
+                    files.rename_item(rename.path.clone(), &candidate, cx)
+                });
+                // Return keeps a refused name to correct.
+                if !renamed && event == InlineEditEvent::CommitEnter {
+                    self.inline_rename = Some(rename);
+                    cx.notify();
+                    return;
+                }
             }
             InlineEditOutcome::CloseRevert => {}
             InlineEditOutcome::Editing => {
@@ -1243,8 +1253,7 @@ impl Workspace {
     pub(super) fn has_draft(&self, doc: Id) -> bool {
         self.state
             .doc(doc)
-            .and_then(|doc| doc.recovery.as_ref())
-            .is_some_and(|(text, saved)| text != saved)
+            .is_some_and(omni_core::Document::has_unsaved_recovery)
     }
 
     pub(super) fn show_document(&mut self, doc: Id) {
@@ -1461,7 +1470,7 @@ impl Workspace {
             .detach();
             return;
         }
-        self.save(doomed, false, false, w, cx);
+        self.save(doomed, false, false, w, cx).detach();
         if !self.dirty(doomed, cx) {
             self.finish_close(doomed, w, cx);
             self.run_pending_open(pending, w, cx);
@@ -1530,7 +1539,7 @@ impl Workspace {
     }
 
     /// An empty, unmodified, unpinned scratch editor shown by exactly one tab.
-    fn scratch_tab(&self, id: Id, cx: &App) -> bool {
+    pub(super) fn scratch_tab(&self, id: Id, cx: &App) -> bool {
         matches!(&self.state.tabs()[&id], Tab {
             resource: Resource::Editor(doc),
             pinned: false,
@@ -1805,18 +1814,6 @@ impl Workspace {
         })
     }
 
-    /// Whether an inline create/rename/move input holds keyboard focus.
-    pub(super) fn inline_edit_focused(&self, w: &Window, cx: &App) -> bool {
-        let directory = self
-            .views
-            .get(&self.state.current())
-            .and_then(|v| v.as_directory());
-        directory
-            .into_iter()
-            .chain(std::iter::once(&self.explorer))
-            .any(|files| files.read(cx).inline_edit_focused(w, cx))
-    }
-
     /// Gather the live copy-path inputs and run the GPUI-free resolver.
     pub(super) fn resolve_copy_targets(&self, w: &Window, cx: &App) -> Vec<PathBuf> {
         let focused = self
@@ -1924,6 +1921,13 @@ impl Workspace {
     }
 
     pub(super) fn title(&self, id: Id, cx: &App) -> String {
+        if let Some(Resource::Media {
+            path,
+            state: MediaState::Compare { other },
+        }) = self.state.tab(id).map(|tab| &tab.resource)
+        {
+            return format!("{} ↔ {}", name(path), name(other));
+        }
         if let Some(p) = self.path(id) {
             return name(p);
         }
@@ -2058,7 +2062,8 @@ impl Workspace {
         let transformed = match transform(&text, range) {
             Ok(transformed) => transformed,
             Err(error) => {
-                self.report_failure(format!("{success} failed: {error}"), cx);
+                let logged = format!("{success} failed");
+                self.report_private_failure(format!("{logged}: {error}"), &logged, cx);
                 return;
             }
         };
@@ -2138,8 +2143,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// [`Self::report_toast`] for a failure that needs attention.
+    /// [`Self::report_toast`] for a failure that needs attention. Its first
+    /// line is logged; [`Self::report_private_failure`] is for text that
+    /// quotes a document there.
     pub(super) fn report_failure(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let text = text.into();
+        let logged = omni_core::observability::first_line(&text);
+        self.report_private_failure(text, &logged, cx);
+    }
+
+    /// [`Self::report_failure`], logging `logged` in place of the text.
+    pub(super) fn report_private_failure(
+        &mut self,
+        text: impl Into<String>,
+        logged: &str,
+        cx: &mut Context<Self>,
+    ) {
+        omni_core::observability::error("omni_pane::workspace", "failure_toast", logged, None);
         self.toasts.push_failure(text, crate::epoch_ms());
         self.arm_toast_expiry(omni_core::ToastStack::LIFETIME_MS, cx);
         cx.notify();
@@ -2266,7 +2286,7 @@ impl Workspace {
                         return;
                     }
                     match choice {
-                        0 if dirty => this.save(id, false, true, w, cx),
+                        0 if dirty => this.save_then_close(id, w, cx).detach(),
                         0 | 2 => this.finish_close(id, w, cx),
                         _ => {}
                     }
@@ -2276,6 +2296,55 @@ impl Workspace {
         } else {
             self.finish_close(id, w, cx)
         }
+    }
+
+    /// Save `id` for a close prompt and close it once saved. The task ends
+    /// when any Save panel or overwrite question is answered, so a next
+    /// prompt never joins it.
+    fn save_then_close(
+        &mut self,
+        id: Id,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
+        let scratch = match self.state.tab(id).map(|tab| &tab.resource) {
+            Some(&Resource::Editor(doc)) => {
+                self.path(id).is_none().then(|| (doc, self.title(id, cx)))
+            }
+            _ => None,
+        };
+        if scratch.is_none() && !self.is_import(id) {
+            return self.save(id, false, true, w, cx);
+        }
+        // The panel covers a tab the user can see, whichever was in front.
+        let before = self.state.current();
+        if before != id {
+            self.activate(id, w, cx);
+        }
+        let saved = match scratch {
+            Some((doc, title)) => {
+                let answer = cx.prompt_for_new_path(&home(), Some(&title));
+                cx.spawn_in(w, async move |weak, cx| {
+                    if let Ok(Ok(Some(path))) = answer.await {
+                        let written = weak.update_in(cx, |this, w, cx| {
+                            this.save_scratch_and_close(id, doc, path, w, cx)
+                        });
+                        if let Ok(written) = written {
+                            written.await;
+                        }
+                    }
+                })
+            }
+            None => self.save_import(id, true, w, cx),
+        };
+        cx.spawn_in(w, async move |weak, cx| {
+            saved.await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if before != id && this.state.tab(before).is_some() {
+                    this.activate(before, w, cx);
+                }
+            });
+        })
     }
 
     /// Batch close for Close Others / Close Tabs to the Right. Clean
@@ -2328,16 +2397,18 @@ impl Workspace {
                     return;
                 };
                 let Ok(choice) = answer.await else { return };
-                let _ = weak.update_in(cx, |this, w, cx| {
-                    if this.state.tab(id).is_none() {
-                        return;
-                    }
+                let saving = weak.update_in(cx, |this, w, cx| {
+                    this.state.tab(id)?;
                     match choice {
-                        0 if dirty => this.save(id, false, true, w, cx),
+                        0 if dirty => return Some(this.save_then_close(id, w, cx)),
                         0 | 2 => this.finish_close(id, w, cx),
                         _ => {}
                     }
+                    None
                 });
+                if let Ok(Some(saving)) = saving {
+                    saving.await;
+                }
             }
         })
         .detach();
@@ -2358,6 +2429,36 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_unfocused(id, w, cx);
+        self.focus_current(w, cx);
+    }
+
+    /// Close the tabs on a file the Explorer moved to the Trash, except those
+    /// holding unsaved work. A file list keeps the keyboard.
+    fn close_removed(&mut self, removed: &Path, w: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<Id> = self
+            .state
+            .tabs()
+            .iter()
+            .filter(|(_, tab)| !matches!(tab.resource, Resource::Directory(_)))
+            .map(|(&id, _)| id)
+            .filter(|&id| self.path(id).is_some_and(|path| path.starts_with(removed)))
+            .filter(|&id| !self.dirty(id, cx))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.close_unfocused(id, w, cx);
+        }
+        if self.focused_files(w, cx).is_some() {
+            self.ensure_visible(w, cx);
+        } else {
+            self.focus_current(w, cx);
+        }
+    }
+
+    fn close_unfocused(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
         let mut _t = omni_core::workflow::span("tab_close");
         // #462: closing any tab in the deck leaves the slideshow, so the
         // restored layout never shows a stale presentation.
@@ -2374,7 +2475,6 @@ impl Workspace {
             self.capture_closed(id, cx);
         }
         self.remove(id);
-        self.focus_current(w, cx);
         self.persist(cx);
         if let Some(staged) = staged {
             self.release_staged(&staged);
@@ -2683,11 +2783,21 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_import(tab, close, w, cx).detach();
+    }
+
+    fn save_import(
+        &mut self,
+        tab: Id,
+        close: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
         let Some(entry) = self.state.tab(tab) else {
-            return;
+            return gpui::Task::ready(());
         };
         let Resource::Media { path, state } = entry.resource.clone() else {
-            return;
+            return gpui::Task::ready(());
         };
         let directory = home();
         let suggested = path
@@ -2730,7 +2840,6 @@ impl Workspace {
                 }
             });
         })
-        .detach();
     }
 
     /// The Save As promotion itself, once the edited document is safely at
@@ -2969,27 +3078,106 @@ impl Workspace {
         crate::speech::stop_speaking();
         self.persist(cx);
         let risk = self.exit_risk(cx);
-        if risk.any() {
-            let response = w.prompt(
-                PromptLevel::Warning,
-                "Close this window?",
-                Some(&risk.detail()),
-                &["Close", "Cancel"],
-                cx,
-            );
-            cx.spawn_in(w, async move |weak, cx| {
-                if let Ok(0) = response.await {
-                    let _ = weak.update_in(cx, |this, w, cx| {
-                        this.persist(cx);
-                        w.remove_window();
-                    });
-                }
-            })
-            .detach();
-        } else {
-            let _ = cx.global::<Database>().0.forget(self.id);
-            w.remove_window()
+        if !risk.any() {
+            self.leave_window(w, cx);
+            return;
         }
+        // Nothing brings viewer edits back, so the default answer saves them.
+        let (title, answers): (_, &[&str]) = if risk.discarded {
+            (
+                "Save changes before closing this window?",
+                &["Save", "Cancel", "Discard"],
+            )
+        } else {
+            ("Close this window?", &["Close", "Cancel"])
+        };
+        let response = w.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(&risk.detail()),
+            answers,
+            cx,
+        );
+        cx.spawn_in(w, async move |weak, cx| {
+            match response.await {
+                Ok(0) if risk.discarded => {
+                    let Ok(saved) = weak.update_in(cx, |this, w, cx| this.save_viewers(w, cx))
+                    else {
+                        return;
+                    };
+                    if !saved.await {
+                        return;
+                    }
+                }
+                Ok(0) => {}
+                Ok(2) => {}
+                _ => return,
+            }
+            let _ = weak.update_in(cx, |this, w, cx| this.leave_window(w, cx));
+        })
+        .detach();
+    }
+
+    /// Close the window for good, keeping its session only while that holds
+    /// something the next launch should bring back.
+    fn leave_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.persist(cx);
+        if !self.exit_risk(cx).any() {
+            let _ = cx.global::<Database>().0.forget(self.id);
+        }
+        w.remove_window();
+    }
+
+    /// Save every viewer's edits, one after the other. Answers `false`, with
+    /// that tab in front and the reason shown, as soon as one stays unsaved.
+    pub(crate) fn save_viewers(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<bool> {
+        let mut dirty: Vec<Id> = (self.views.iter())
+            .filter(|(id, view)| {
+                let editor = (self.state.tab(**id))
+                    .is_none_or(|tab| matches!(tab.resource, Resource::Editor(_)));
+                !editor && view.is_dirty(cx)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        dirty.sort_unstable();
+        cx.spawn_in(w, async move |weak, cx| {
+            for id in dirty {
+                let Ok(save) = weak.update(cx, |this, cx| {
+                    // A save of the same view may have covered it meanwhile.
+                    (this.views.get(&id))
+                        .filter(|view| view.is_dirty(cx))
+                        .and_then(|view| view.save_edits(cx))
+                }) else {
+                    return false;
+                };
+                let Some(save) = save else { continue };
+                let result = save.await;
+                let saved = weak.update_in(cx, |this, w, cx| {
+                    let dirty = this.views.get(&id).is_some_and(|view| view.is_dirty(cx));
+                    if result.is_ok() && !dirty {
+                        this.changed(cx);
+                        return true;
+                    }
+                    if this.state.tab(id).is_some() {
+                        this.activate(id, w, cx);
+                    }
+                    let reason = result.err();
+                    this.report_failure(
+                        reason.unwrap_or_else(|| "Newer edits kept open".into()),
+                        cx,
+                    );
+                    false
+                });
+                if !matches!(saved, Ok(true)) {
+                    return false;
+                }
+            }
+            true
+        })
     }
 }
 

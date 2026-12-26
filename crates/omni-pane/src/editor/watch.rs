@@ -85,13 +85,25 @@ impl Workspace {
                     let disk = match text {
                         Ok(text) => text,
                         Err(error) => {
-                            this.report_failure(
+                            let message = if stamp.exists {
                                 format!(
                                     "Cannot read {}: {error}. Your edits are preserved.",
                                     path.display()
-                                ),
-                                cx,
-                            );
+                                )
+                            } else {
+                                // The buffer is now the only copy. After a
+                                // rename the old path means nothing.
+                                if this.doc_path(doc) == Some(&path)
+                                    && this.buffers.set_file_missing(doc, true)
+                                {
+                                    this.changed(cx);
+                                }
+                                format!(
+                                    "{} was moved or deleted. Its text is still here: save to write the file again.",
+                                    path.display()
+                                )
+                            };
+                            this.report_failure(message, cx);
                             cx.notify();
                             return None;
                         }
@@ -104,19 +116,38 @@ impl Workspace {
                         this.changed(cx);
                         return None;
                     }
-                    match reload.decide(disk != baseline) {
+                    let consistent = reload.is_consistent();
+                    let decision = reload.decide(disk != baseline);
+                    // The file is back. A silent reload clears this itself,
+                    // after keeping the text it replaces for undo.
+                    if consistent
+                        && decision != ReloadDecision::SilentReload
+                        && this.buffers.set_file_missing(doc, false)
+                    {
+                        this.changed(cx);
+                    }
+                    match decision {
                         ReloadDecision::Ignore => Some(None),
                         ReloadDecision::SilentReload => {
                             this.apply_watched_reload(doc, disk, w, cx);
                             None
                         }
+                        // One question at a time; ask again on the next look.
+                        ReloadDecision::Prompt
+                            if this.editor_prompt || crate::quit::shows_sheet(w) =>
+                        {
+                            Some(None)
+                        }
                         ReloadDecision::Prompt => {
+                            this.activate_document(doc, w, cx);
+                            this.editor_prompt = true;
                             let answer = w.prompt(
                                 PromptLevel::Warning,
-                                "File changed on disk",
-                                Some(
-                                    "Keep your edits, reload the file, or save your edits elsewhere?",
-                                ),
+                                &format!("“{}” changed on disk", crate::name(&path)),
+                                Some(&format!(
+                                    "{} was changed outside this editor, and you have unsaved edits. Keep your edits, reload the file, or save your edits elsewhere? Undo brings your edits back after a reload.",
+                                    path.display()
+                                )),
                                 &["Keep", "Reload", "Save As"],
                                 cx,
                             );
@@ -130,7 +161,9 @@ impl Workspace {
                     observed = None;
                     continue;
                 };
-                let Ok(choice) = answer.await else { continue };
+                let choice = answer.await;
+                let _ = weak.update(cx, |this, _| this.editor_prompt = false);
+                let Ok(choice) = choice else { continue };
                 if choice == 2 {
                     let _ = weak.update_in(cx, |this, w, cx| {
                         if this.state.doc(doc).and_then(|d| d.path.as_ref()) != Some(&path) {
@@ -139,7 +172,7 @@ impl Workspace {
                         if let Some(tab) = this.state.tabs().iter().find_map(|(&id, tab)| {
                             (tab.resource == Resource::Editor(doc)).then_some(id)
                         }) {
-                            this.save(tab, true, false, w, cx);
+                            this.save(tab, true, false, w, cx).detach();
                         }
                     });
                     continue;

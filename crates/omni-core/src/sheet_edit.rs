@@ -800,6 +800,11 @@ fn parse_finite_f64(trimmed: &str) -> Option<f64> {
     trimmed.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
+/// Whether `value` is an ISO-8601 date or timestamp, the form dates show in.
+pub fn is_iso_date(value: &str) -> bool {
+    parse_iso_date(value).is_some()
+}
+
 /// Parse an ISO-8601 timestamp into its `(y, m, d, h, min, s)` components.
 /// Accepts `YYYY-MM-DD`, optionally followed by `T` or a single space and
 /// `HH:MM` / `HH:MM:SS` (fractional seconds and a trailing `Z` are

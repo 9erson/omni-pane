@@ -163,6 +163,15 @@ fn escape_returns_to_the_text_and_a_click_does_not_take_the_keyboard(cx: &mut Te
     keys(&h, cx, "escape");
     assert!(editing(cx));
 
+    keys(&h, cx, "cmd-k");
+    cx.simulate_input(h.window.into(), "Focus Toolbar");
+    keys(&h, cx, "enter");
+    assert!(!editing(cx), "the palette leaves it on the toolbar");
+    keys(&h, cx, "right");
+    assert_ne!(current(&h, cx, tab), Some(UNDO));
+    keys(&h, cx, "escape");
+    assert!(editing(cx));
+
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
     let undo = visual
         .debug_bounds(Box::leak(format!("toolbar-Undo-{tab}").into_boxed_str()))

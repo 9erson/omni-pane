@@ -689,6 +689,7 @@ impl PdfView {
                     )
                     .child(
                         crate::ui::labeled_button("pdf-redact-close", gpui_component::Size::Small)
+                            .debug_selector(|| "pdf-redact-close".into())
                             .label("Close")
                             .on_press(
                                 cx.listener(|this, _, w, cx| this.close_search_redact(w, cx)),

@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, App, AsyncApp, PromptLevel, Window};
+use gpui::{AnyWindowHandle, App, AsyncApp, Entity, PromptLevel, Window};
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::sel;
 use omni_core::exit_risk::ExitRisk;
@@ -45,7 +45,7 @@ impl Asking {
 
 /// Whether a sheet is attached to the window. AppKit shows one at a time, and
 /// a second one asked for meanwhile can raise or never be answered.
-fn shows_sheet(w: &Window) -> bool {
+pub(crate) fn shows_sheet(w: &Window) -> bool {
     // GPUI test windows panic on raw window access.
     #[cfg(test)]
     {
@@ -61,6 +61,108 @@ fn shows_sheet(w: &Window) -> bool {
 const TERMINATE_CANCEL: usize = 0;
 const TERMINATE_NOW: usize = 1;
 
+/// What a quit asks.
+#[derive(Clone, Copy, PartialEq)]
+enum Question {
+    /// Save the viewers' edits, stop, or lose them.
+    Save,
+    /// Quit all the same, or stop.
+    Leave,
+}
+
+struct Prompt {
+    question: Question,
+    window: AnyWindowHandle,
+    title: String,
+    detail: String,
+    answers: [&'static str; 3],
+}
+
+impl Prompt {
+    /// What still has to be asked; `None` when nothing is at stake. Once the
+    /// user has `answered` for the open windows, only running jobs are left.
+    fn due(answered: bool, cx: &mut App) -> Option<Self> {
+        let mut risk = ExitRisk::default();
+        let mut asking = None;
+        let active = cx.active_window();
+        for handle in cx.windows() {
+            let Ok(Some(own)) = handle.update(cx, |_, w, cx| window_risk(w, cx)) else {
+                continue;
+            };
+            risk = risk.merge(own);
+            if asking.is_none() || active == Some(handle) {
+                asking = Some(handle);
+            }
+        }
+        if answered {
+            risk = ExitRisk::default();
+        }
+        let active_count = JobManager::global(cx).read(cx).active_count();
+        let window = asking.filter(|_| risk.any() || active_count > 0)?;
+        let (question, title, detail, answers) = if risk.discarded {
+            let title = "Save changes before quitting?".to_owned();
+            let answers = ["Save", "Cancel", "Discard"];
+            (Question::Save, title, risk.detail(), answers)
+        } else if active_count > 0 {
+            let (title, detail) = omni_core::jobs::quit_prompt_copy(active_count, risk);
+            (
+                Question::Leave,
+                title,
+                detail,
+                ["Wait", "Cancel Jobs & Quit", ""],
+            )
+        } else {
+            let title = "Quit Omni Pane?".to_owned();
+            (
+                Question::Leave,
+                title,
+                risk.detail(),
+                ["Cancel", "Quit", ""],
+            )
+        };
+        Some(Self {
+            question,
+            window,
+            title,
+            detail,
+            answers,
+        })
+    }
+
+    /// Put the question up. `None` while another sheet holds the window.
+    fn ask(
+        &self,
+        behind_sheet: bool,
+        cx: &mut App,
+    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
+        let answers = match self.question {
+            Question::Save => &self.answers[..],
+            Question::Leave => &self.answers[..2],
+        };
+        let response = self
+            .window
+            .update(cx, |_, w, cx| {
+                w.activate_window();
+                (behind_sheet || !shows_sheet(w)).then(|| {
+                    w.prompt(
+                        PromptLevel::Warning,
+                        &self.title,
+                        Some(&self.detail),
+                        answers,
+                        cx,
+                    )
+                })
+            })
+            .ok()
+            .flatten()?;
+        ASKING.set(Some(Asking {
+            window: self.window,
+            since: Instant::now(),
+        }));
+        Some(response)
+    }
+}
+
 /// Quit, asking first when that would lose edits, stop a running terminal or
 /// cancel background jobs. Call with no window borrowed.
 pub(crate) fn request(cx: &mut App) {
@@ -68,52 +170,43 @@ pub(crate) fn request(cx: &mut App) {
     if jobs.read(cx).quit_pending && !ASKING.get().is_some_and(|asking| asking.lost(cx)) {
         return;
     }
-    let mut risk = ExitRisk::default();
-    let mut asking = None;
-    let active = cx.active_window();
-    for handle in cx.windows() {
-        let Ok(Some(own)) = handle.update(cx, |_, w, cx| window_risk(w, cx)) else {
-            continue;
-        };
-        risk = risk.merge(own);
-        if asking.is_none() || active == Some(handle) {
-            asking = Some(handle);
-        }
-    }
-    let active_count = jobs.read(cx).active_count();
-    let Some(window) = asking.filter(|_| risk.any() || active_count > 0) else {
+    let Some(mut prompt) = Prompt::due(false, cx) else {
         approve(cx);
         return;
     };
-    let (title, detail, confirm) = if active_count > 0 {
-        let (title, detail) = omni_core::jobs::quit_prompt_copy(active_count, risk);
-        (title, detail, ["Wait", "Cancel Jobs & Quit"])
-    } else {
-        let title = "Quit Omni Pane?".to_owned();
-        (title, risk.detail(), ["Cancel", "Quit"])
-    };
-    let Ok(Some(response)) = window.update(cx, |_, w, cx| {
-        w.activate_window();
-        // The question already there comes first; the user can quit again
-        // once it is answered.
-        (!shows_sheet(w))
-            .then(|| w.prompt(PromptLevel::Warning, &title, Some(&detail), &confirm, cx))
-    }) else {
+    // A question already there comes first; the user can quit again once it
+    // is answered.
+    let Some(mut response) = prompt.ask(false, cx) else {
         return;
     };
-    ASKING.set(Some(Asking {
-        window,
-        since: Instant::now(),
-    }));
     jobs.update(cx, |jobs, _| jobs.quit_pending = true);
     // App-scoped: closing the asking window must not abandon the quit after
     // jobs were cancelled. Each window persists in `on_app_quit`.
     cx.spawn(async move |cx| {
-        let answer = response.await;
-        ASKING.set(None);
-        if !matches!(answer, Ok(1)) {
-            let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
-            return;
+        loop {
+            let answer = response.await;
+            ASKING.set(None);
+            let go = match (prompt.question, answer) {
+                (Question::Save, Ok(0)) => save_all(cx).await,
+                (Question::Save, Ok(2)) | (Question::Leave, Ok(1)) => true,
+                _ => false,
+            };
+            if !go {
+                let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
+                return;
+            }
+            if prompt.question == Question::Leave {
+                break;
+            }
+            // Jobs still running need their own answer.
+            let Some(next) = cx.update(|cx| Prompt::due(true, cx)) else {
+                break;
+            };
+            let Some(asked) = cx.update(|cx| next.ask(true, cx)) else {
+                let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
+                return;
+            };
+            (prompt, response) = (next, asked);
         }
         let _ = jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
         const POLL_MS: u64 = 25;
@@ -130,6 +223,22 @@ pub(crate) fn request(cx: &mut App) {
     .detach();
 }
 
+/// Save the viewers of every window; `false` as soon as one stays unsaved,
+/// with its window in front.
+async fn save_all(cx: &mut AsyncApp) -> bool {
+    for window in cx.update(|cx| cx.windows()) {
+        let saving = window.update(cx, |_, w, cx| {
+            Some(workspace(w, cx)?.update(cx, |ws, cx| ws.save_viewers(w, cx)))
+        });
+        let Ok(Some(saving)) = saving else { continue };
+        if !saving.await {
+            let _ = window.update(cx, |_, w, _| w.activate_window());
+            return false;
+        }
+    }
+    true
+}
+
 fn approve(cx: &mut App) {
     APPROVED.set(true);
     cx.quit();
@@ -141,10 +250,13 @@ pub(crate) fn approved() -> bool {
     APPROVED.get()
 }
 
-fn window_risk(w: &mut Window, cx: &mut App) -> Option<ExitRisk> {
+fn workspace(w: &mut Window, cx: &mut App) -> Option<Entity<Workspace>> {
     let root = w.root::<gpui_component::Root>().flatten()?;
-    let workspace = root.read(cx).view().clone().downcast::<Workspace>().ok()?;
-    Some(workspace.read(cx).exit_risk(cx))
+    root.read(cx).view().clone().downcast::<Workspace>().ok()
+}
+
+fn window_risk(w: &mut Window, cx: &mut App) -> Option<ExitRisk> {
+    Some(workspace(w, cx)?.read(cx).exit_risk(cx))
 }
 
 /// Dock → Quit and logout ask AppKit to terminate without going through a

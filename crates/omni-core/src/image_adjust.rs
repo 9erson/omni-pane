@@ -602,10 +602,12 @@ impl Histogram {
         self.red[usize::from(red)] += 1;
         self.green[usize::from(green)] += 1;
         self.blue[usize::from(blue)] += 1;
-        // Fixed-point Rec. 709 luma (54 + 183 + 19 = 256): exact for grays and
-        // matches pure red/green/blue bin rounding without per-pixel float math.
-        let lum = ((54 * u32::from(red) + 183 * u32::from(green) + 19 * u32::from(blue) + 128) >> 8)
-            as usize;
+        // 16-bit fixed-point Rec. 709 luma (13933 + 46871 + 4732 = 65536):
+        // exact for grays, and close enough to round like the real weights
+        // without per-pixel float math.
+        let lum =
+            ((13933 * u32::from(red) + 46871 * u32::from(green) + 4732 * u32::from(blue) + 32768)
+                >> 16) as usize;
         self.luminance[lum] += 1;
     }
 

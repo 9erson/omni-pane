@@ -324,10 +324,50 @@ pub fn info(target: &str, event: &str, message: impl Into<String>, fields: Optio
     log(LogLevel::Info, target, event, message, fields);
 }
 
+/// A message shown to the user, cut to what may be logged. Parser errors go
+/// on to quote the file after their first line.
+pub fn first_line(message: &str) -> String {
+    let line = message.lines().next().unwrap_or_default();
+    line.chars().take(300).collect()
+}
+
+/// The fields of a `panic` event: enough to match it to a build, a run and
+/// the macOS crash report.
+pub fn panic_fields(version: &str, commit: Option<&str>, location: &str) -> Value {
+    serde_json::json!({
+        "version": version,
+        "commit": commit,
+        "pid": std::process::id(),
+        "location": location,
+        "thread": std::thread::current().name().unwrap_or("<unnamed>"),
+        "backtrace": std::backtrace::Backtrace::force_capture().to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_logged_message_drops_the_quoted_file() {
+        let error = crate::Settings::parse("pdf_author = \"private\" x").unwrap_err();
+        let shown = format!("presets.toml was ignored: {error}");
+        assert!(shown.contains("private"));
+        let logged = first_line(&shown);
+        assert!(logged.contains("line 1") && !logged.contains("private"));
+        assert_eq!(first_line(&"é".repeat(400)).chars().count(), 300);
+    }
+
+    #[test]
+    fn a_panic_event_names_the_build_the_run_and_the_stack() {
+        let fields = panic_fields("1.2.3", Some("abc1234"), "src/a.rs:1:2");
+        assert_eq!(fields["version"], "1.2.3");
+        assert_eq!(fields["commit"], "abc1234");
+        assert_eq!(fields["pid"], std::process::id());
+        let backtrace = fields["backtrace"].as_str().unwrap();
+        assert!(backtrace.contains("a_panic_event_names"), "{backtrace}");
+    }
 
     #[test]
     fn level_filtering_follows_severity_order() {

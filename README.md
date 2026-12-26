@@ -51,6 +51,7 @@ Press <kbd>⌘K</kbd> to find any command, or <kbd>⌘/</kbd> for the live Keybo
 | <kbd>⌥⌘C</kbd> / <kbd>⇧⌥⌘C</kbd> | Copy path / Copy POSIX-quoted path |
 | <kbd>⌘J</kbd> / <kbd>⇧⌘B</kbd> | Open a terminal / browser |
 | <kbd>⌘T</kbd> / <kbd>⌘W</kbd> | Create / close a tab |
+| <kbd>⇧⌘W</kbd> / <kbd>⌘M</kbd> / <kbd>⌘H</kbd> | Close the window / minimize it / hide the app |
 | <kbd>⌘N</kbd> | Open a window |
 | <kbd>⌘O</kbd> / <kbd>⌘S</kbd> / <kbd>⇧⌘S</kbd> | Open / save / save as |
 | <kbd>⌘,</kbd> | Change editor settings |

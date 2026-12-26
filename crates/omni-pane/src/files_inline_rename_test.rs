@@ -476,3 +476,151 @@ fn only_the_selected_band_edits_when_a_favorite_shows_in_both(cx: &mut TestAppCo
     );
     let _ = window;
 }
+
+fn error(files: &Entity<files::Files>, cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| files.read(cx).nav_state_for_test().3)
+}
+
+/// Start creating in `folder` as the menus do.
+fn start_creating(
+    files: &Entity<files::Files>,
+    window: &gpui::WindowHandle<Root>,
+    cx: &mut TestAppContext,
+    command: crate::commands::Command,
+    folder: &Path,
+) {
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| f.run_verb(command, folder.to_path_buf(), w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// A name row scrolled out of view was not drawn, so nothing typed reached it
+/// and Escape did not end it.
+#[gpui::test]
+fn new_folder_scrolls_its_name_row_into_view(cx: &mut TestAppContext) {
+    let root = temp_tree("new-folder-scroll", 200);
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+    // Leave the list at its end.
+    start_rename(&files, &window, cx, &root.join("filler-199.txt"));
+    draw_window(&window, cx);
+    type_keys(&window, cx, &["escape"]);
+    draw_window(&window, cx);
+    assert!(scroll_offset(&files, cx) > 1000.0);
+
+    start_creating(
+        &files,
+        &window,
+        cx,
+        crate::commands::Command::NewFolder,
+        &root,
+    );
+    draw_window(&window, cx);
+    draw_window(&window, cx);
+    assert!(scroll_offset(&files, cx) < 100.0);
+    cx.simulate_input(window.into(), "made");
+    assert_eq!(draft(&files, cx), "made");
+    type_keys(&window, cx, &["escape"]);
+    assert_eq!(edit(&files, cx), None);
+}
+
+#[gpui::test]
+fn a_rename_that_only_changes_case_succeeds(cx: &mut TestAppContext) {
+    let root = temp_tree("case", 0);
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+    start_rename(&files, &window, cx, &root.join("note.txt"));
+    window
+        .update(cx, |_, w, cx| {
+            files.update(cx, |f, cx| f.submit_for_test("Note.txt", true, w, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(error(&files, cx), None);
+    let names: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["Note.txt"]);
+}
+
+/// A refused name stays in the field, and its error ends with the next
+/// operation that works.
+#[gpui::test]
+fn a_refused_rename_keeps_the_name_until_it_is_corrected(cx: &mut TestAppContext) {
+    let root = temp_tree("refused", 1);
+    let file = root.join("note.txt");
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+    start_rename(&files, &window, cx, &file);
+    draw_window(&window, cx);
+    cx.simulate_input(window.into(), "filler-000");
+    type_keys(&window, cx, &["enter"]);
+    assert!(error(&files, cx).unwrap().contains("already exists"));
+    assert_eq!(edit(&files, cx), Some((EditKind::Rename, file.clone())));
+    assert_eq!(draft(&files, cx), "filler-000.txt");
+    assert_eq!(focused(&files, &window, cx), (true, false));
+
+    // Escape, then an operation that works: no error is left behind.
+    type_keys(&window, cx, &["escape"]);
+    assert!(error(&files, cx).is_some());
+    cx.update(|cx| files.update(cx, |f, cx| f.duplicate(file.clone(), cx)));
+    cx.run_until_parked();
+    assert!(root.join("note copy.txt").exists());
+    assert_eq!(error(&files, cx), None);
+}
+
+/// The file system's own refusal arrives after the field has closed.
+#[gpui::test]
+fn a_rename_the_disk_refuses_opens_the_field_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = temp_tree("denied", 0);
+    let file = root.join("note.txt");
+    let (window, files) = files_window(Rc::default(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+    start_rename(&files, &window, cx, &file);
+    draw_window(&window, cx);
+    cx.simulate_input(window.into(), "typed");
+    let mode = |mode| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    type_keys(&window, cx, &["enter"]);
+    mode(0o755);
+    assert!(error(&files, cx).is_some());
+    assert_eq!(edit(&files, cx), Some((EditKind::Rename, file)));
+    assert_eq!(draft(&files, cx), "typed.txt");
+    assert_eq!(focused(&files, &window, cx), (true, false));
+}
+
+#[gpui::test]
+fn a_new_file_is_selected_and_opened(cx: &mut TestAppContext) {
+    let root = temp_tree("new-file", 1);
+    let rec: Rc<RefCell<Recorder>> = Rc::default();
+    let (window, files) = files_window(rec.clone(), vec![root.clone()], None, cx);
+    expand_root(&files, cx, &root);
+    // Another row is selected first.
+    let y = tree_row_y(&files, cx, &root.join("note.txt"));
+    draw_window(&window, cx);
+    click_at(&window, cx, 100., y, gpui::MouseButton::Left);
+    start_creating(
+        &files,
+        &window,
+        cx,
+        crate::commands::Command::NewFile,
+        &root,
+    );
+    draw_window(&window, cx);
+    cx.simulate_input(window.into(), "made.txt");
+    type_keys(&window, cx, &["enter"]);
+    let made = root.join("made.txt");
+    assert!(made.exists());
+    assert_eq!(
+        cx.update(|cx| files.read(cx).selected_paths()),
+        vec![made.clone()]
+    );
+    assert!(rec.borrow().opens.contains(&(made, false)));
+}

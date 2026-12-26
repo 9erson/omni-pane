@@ -1866,7 +1866,7 @@ impl Workspace {
 pub(crate) fn render_overlay_convert(
     _this: &Workspace,
     overlay: &Overlay,
-    _w: &Window,
+    w: &Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
     let Overlay::Convert(sheet) = overlay else {
@@ -2057,41 +2057,10 @@ pub(crate) fn render_overlay_convert(
     });
     let fidelity_notes = chain.map(chain::notes).or(fidelity_notes);
 
-    div()
-        .w(px(520.))
+    let content = div()
         .flex()
         .flex_col()
         .gap_3()
-        .text_size(px(13.))
-        .id("sheet")
-        .role(gpui::Role::Group)
-        .aria_label(overlay.title())
-        .when_some(batch, |el, batch| el.track_focus(&batch.focus))
-        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
-            match event.keystroke.key.as_str() {
-                "escape" => {
-                    this.convert_sheet_cancel(w, cx);
-                    cx.stop_propagation();
-                }
-                "enter" if !presets::naming(this.overlay.as_ref(), w, cx) => {
-                    this.convert_sheet_run(w, cx);
-                    cx.stop_propagation();
-                }
-                "down" => {
-                    if this.convert_target_stepping_allowed(w, cx) {
-                        this.convert_step_target(1, w, cx);
-                        cx.stop_propagation();
-                    }
-                }
-                "up" => {
-                    if this.convert_target_stepping_allowed(w, cx) {
-                        this.convert_step_target(-1, w, cx);
-                        cx.stop_propagation();
-                    }
-                }
-                _ => {}
-            }
-        }))
         .child(
             div()
                 .flex()
@@ -2203,45 +2172,94 @@ pub(crate) fn render_overlay_convert(
                             .child(name),
                     ),
             )
-        })
+        });
+    // The buttons stay in view however long the form is.
+    let footer = div()
+        .debug_selector(|| "convert-buttons".into())
+        .flex_shrink_0()
+        .flex()
+        .justify_end()
+        .gap_2()
+        .child(
+            crate::ui::labeled_button("convert-cancel", gpui_component::Size::Small)
+                .tab_index(900)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.convert_sheet_cancel(w, cx);
+                })),
+        )
+        .child(
+            crate::ui::labeled_button("convert-run", gpui_component::Size::Small)
+                .primary()
+                .tab_index(901)
+                .label(if chain.is_some() {
+                    "Run Pipeline"
+                } else if sheet.operation == OperationKind::Optimize {
+                    "Optimize"
+                } else if sheet.operation == OperationKind::Thumbnail {
+                    "Generate"
+                } else if sheet.operation == OperationKind::ContactSheet {
+                    "Create"
+                } else if sheet.operation == OperationKind::Watermark {
+                    "Watermark"
+                } else {
+                    "Convert"
+                })
+                .on_press_unless(
+                    !can_run,
+                    cx.listener(|this, _, w, cx| {
+                        this.convert_sheet_run(w, cx);
+                    }),
+                ),
+        );
+    // The dialog takes 85% of the window, title and padding included.
+    let room = (w.viewport_size().height * 0.85 - px(64.)).max(px(120.));
+
+    div()
+        .w(px(520.))
+        .max_h(room)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_size(px(13.))
+        .id("sheet")
+        .role(gpui::Role::Group)
+        .aria_label(overlay.title())
+        .when_some(batch, |el, batch| el.track_focus(&batch.focus))
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, w, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    this.convert_sheet_cancel(w, cx);
+                    cx.stop_propagation();
+                }
+                "enter" if !presets::naming(this.overlay.as_ref(), w, cx) => {
+                    this.convert_sheet_run(w, cx);
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    if this.convert_target_stepping_allowed(w, cx) {
+                        this.convert_step_target(1, w, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "up" => {
+                    if this.convert_target_stepping_allowed(w, cx) {
+                        this.convert_step_target(-1, w, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            }
+        }))
         .child(
             div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    crate::ui::labeled_button("convert-cancel", gpui_component::Size::Small)
-                        .tab_index(900)
-                        .label("Cancel")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.convert_sheet_cancel(w, cx);
-                        })),
-                )
-                .child(
-                    crate::ui::labeled_button("convert-run", gpui_component::Size::Small)
-                        .primary()
-                        .tab_index(901)
-                        .label(if chain.is_some() {
-                            "Run Pipeline"
-                        } else if sheet.operation == OperationKind::Optimize {
-                            "Optimize"
-                        } else if sheet.operation == OperationKind::Thumbnail {
-                            "Generate"
-                        } else if sheet.operation == OperationKind::ContactSheet {
-                            "Create"
-                        } else if sheet.operation == OperationKind::Watermark {
-                            "Watermark"
-                        } else {
-                            "Convert"
-                        })
-                        .on_press_unless(
-                            !can_run,
-                            cx.listener(|this, _, w, cx| {
-                                this.convert_sheet_run(w, cx);
-                            }),
-                        ),
-                ),
+                .id("convert-body")
+                .debug_selector(|| "convert-body".into())
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(content),
         )
+        .child(footer)
         .into_any_element()
 }
 

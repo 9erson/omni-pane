@@ -202,8 +202,7 @@ pub enum TabSummary {
         glyphs: Option<u16>,
         file_size: u64,
     },
-    /// Video container tab (#407): the footer identifies the container
-    /// while playback is still unwired.
+    /// Video container tab (#407).
     Video {
         /// Detected container label (`MP4`, `MOV`, `M4V`, `MKV`, `WebM`).
         container: String,

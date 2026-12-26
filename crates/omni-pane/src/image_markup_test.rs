@@ -464,3 +464,31 @@ fn double_clicking_a_callout_leaves_its_editor_focused(cx: &mut TestAppContext) 
         })
     });
 }
+
+#[gpui::test]
+fn typing_in_a_new_callout_replaces_its_placeholder(cx: &mut TestAppContext) {
+    let h = harness(cx, "callout-placeholder");
+    let view = h.view(cx);
+    h.run(cx, ImageViewCommand::MarkupText);
+    let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let at = |rel| view.read_with(&visual, |view, _| view.markup_test_screen_point(rel));
+    let (from, to) = (at((0.2, 0.2)), at((0.8, 0.8)));
+    visual.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+    let held = view.read_with(&visual, |view, cx| view.markup_test_callout_text(cx));
+    assert_eq!(held, ("Text".to_owned(), "Text".to_owned()));
+    visual.simulate_input("hello");
+    let held = view.read_with(&visual, |view, cx| view.markup_test_callout_text(cx));
+    assert_eq!(held.0, "hello");
+    // Editing words someone wrote keeps them.
+    visual.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.commit_callout(window, cx);
+            view.markup_test_open_callout(0, window, cx);
+        })
+    });
+    let held = view.read_with(&visual, |view, cx| view.markup_test_callout_text(cx));
+    assert_eq!(held, ("hello".to_owned(), String::new()));
+}

@@ -30,6 +30,7 @@ pub mod dir_history_menu;
 pub mod directory_columns;
 pub mod document_draft;
 pub mod document_text;
+pub mod downloads;
 pub mod ebook_convert;
 pub mod engraving_assets;
 pub mod epub_pdf;
@@ -51,6 +52,7 @@ pub mod fonts;
 pub mod html;
 pub mod icon_bundle;
 pub mod image_adjust;
+pub mod image_carry;
 pub mod image_color;
 pub mod image_colorsync;
 mod image_container;
@@ -180,7 +182,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-pub use store::{Store, read_text, save_text};
+pub use store::{Replace, SaveRefusal, Store, read_text, save_text};
 pub use ui_state::{Toast, ToastAction, ToastStack, ZenSidebar};
 pub use viewer::{MediaState, ViewerKind, ZoomState};
 
@@ -244,6 +246,16 @@ pub struct Document {
         deserialize_with = "lenient_view"
     )]
     pub view: Option<EditorView>,
+}
+
+impl Document {
+    /// Whether the session kept text that is not on disk. A file's text equal
+    /// to its baseline is kept only when the file was gone.
+    pub fn has_unsaved_recovery(&self) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|(text, saved)| text != saved || self.path.is_some())
+    }
 }
 
 /// A saved cursor byte offset and scroll offset (pixels, zero or negative).
@@ -1823,17 +1835,6 @@ mod tests {
         assert_eq!(store.load()?, vec![(id, session)]);
         drop(store);
         fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-    #[test]
-    fn never_overwrite_unseen_edits() -> Result<()> {
-        let file = std::env::temp_dir().join(format!("omni-save-{}", std::process::id()));
-        save_text(&file, None, "one")?;
-        assert!(save_text(&file, None, "two").is_err());
-        save_text(&file, Some("one"), "two")?;
-        assert!(save_text(&file, Some("one"), "lost").is_err());
-        assert_eq!(read_text(&file)?, "two");
-        fs::remove_file(file)?;
         Ok(())
     }
     #[test]

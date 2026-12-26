@@ -472,6 +472,16 @@ fn write_webp(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
         .find(|(kind, _)| kind == b"XMP ")
         .map(|(_, r)| &bytes[r.clone()]);
     let packet = packet_with(existing, keywords)?;
+    webp_with(bytes, &[(*b"XMP ", packet)])
+}
+
+/// `bytes` with its `EXIF` and `XMP ` chunks replaced by those in `metadata`;
+/// a kind that is not given stays as it was.
+pub(crate) fn webp_with(bytes: &[u8], metadata: &[([u8; 4], Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let chunks = webp_chunks(bytes)?;
+    let flags = metadata.iter().fold(0, |flags, (kind, _)| {
+        flags | if kind == b"EXIF" { 0x08 } else { 0x04 }
+    });
     let chunk = |kind: &[u8; 4], data: &[u8]| {
         let mut out = kind.to_vec();
         out.extend((data.len() as u32).to_le_bytes());
@@ -483,13 +493,13 @@ fn write_webp(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
     };
     let mut body = b"WEBP".to_vec();
     if !chunks.iter().any(|(kind, _)| kind == b"VP8X") {
-        // A simple file needs the extended header before it can hold XMP.
+        // A simple file needs the extended header before it can hold metadata.
         use image::ImageDecoder as _;
         let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
             .map_err(|_| PARSE_ERROR)?;
         let (width, height) = decoder.dimensions();
         let mut header = [0u8; 10];
-        header[0] = 0x04
+        header[0] = flags
             | if decoder.color_type().has_alpha() {
                 0x10
             } else {
@@ -500,16 +510,18 @@ fn write_webp(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
         body.extend(chunk(b"VP8X", &header));
     }
     for (kind, range) in &chunks {
-        if kind == b"XMP " {
+        if metadata.iter().any(|(new, _)| new == kind) {
             continue;
         }
         let mut data = bytes[range.clone()].to_vec();
         if kind == b"VP8X" && !data.is_empty() {
-            data[0] |= 0x04;
+            data[0] |= flags;
         }
         body.extend(chunk(kind, &data));
     }
-    body.extend(chunk(b"XMP ", &packet));
+    for (kind, data) in metadata {
+        body.extend(chunk(kind, data));
+    }
     let mut out = b"RIFF".to_vec();
     out.extend((body.len() as u32).to_le_bytes());
     out.extend(body);

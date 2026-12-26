@@ -16,7 +16,7 @@ use lofty::{
     flac::FlacFile,
     id3::v2::{Id3v2Tag, Id3v2Version},
     iff::{aiff::AiffFile, wav::WavFile},
-    mp4::Mp4File,
+    mp4::{AtomIdent, Mp4File},
     mpeg::MpegFile,
     ogg::{OggPictureStorage, OpusFile, VorbisFile},
     picture::{MimeType, Picture, PictureInformation, PictureType},
@@ -493,6 +493,41 @@ impl Container {
         options
     }
 
+    /// Drop the values that describe the encoded stream, not the recording: its
+    /// length, and iTunes' count of the samples to skip at either end.
+    fn forget_encoding(&mut self) {
+        const GAPLESS: &str = "iTunSMPB";
+        fn without<T>(native: T) -> T
+        where
+            T: SplitTag,
+            T::Remainder: MergeTag<Merged = T>,
+        {
+            let (remainder, mut tag) = native.split_tag();
+            tag.retain(|item| item.key() != ItemKey::Length && item.description() != GAPLESS);
+            remainder.merge_tag(tag)
+        }
+        match self {
+            Self::Mp3(f) => {
+                if let Some(tag) = f.remove_id3v2() {
+                    f.set_id3v2(without(tag));
+                }
+            }
+            Self::Aiff(f) => {
+                if let Some(tag) = f.remove_id3v2() {
+                    f.set_id3v2(without(tag));
+                }
+            }
+            Self::Mp4(f) => {
+                if let Some(ilst) = f.ilst_mut() {
+                    ilst.retain(|atom| {
+                        !matches!(atom.ident(), AtomIdent::Freeform { name, .. } if name == GAPLESS)
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn save(&self, file: &mut File, options: WriteOptions) -> Result<(), String> {
         match self {
             Self::Mp3(f) => f.save_to(file, options),
@@ -549,6 +584,26 @@ pub fn stage_tagged(source: &Path, patch: &TagPatch, stage: &JobStage) -> Result
         return Err("This format could not store the cover art; nothing was written".into());
     }
     Ok(staged)
+}
+
+/// Put the tags and cover art of `source` on `encoded`, new audio in the same
+/// format, and check they read back. Notes about the old encoding stay out.
+pub fn carry_tags(source: &Path, encoded: &Path) -> Result<(), String> {
+    let mut container = Container::open(source)?;
+    let options = container.apply(&TagPatch::default());
+    container.forget_encoding();
+    let expected = container.tags();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(encoded)
+        .map_err(|e| format!("Unable to write tags: {e}"))?;
+    container.save(&mut file, options)?;
+    drop(file);
+    if read(encoded)? != expected {
+        return Err("Unable to keep the file's tags".into());
+    }
+    Ok(())
 }
 
 /// Where `Save Copy` asks to publish; the publisher numbers past anything there.

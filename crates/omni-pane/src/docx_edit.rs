@@ -138,8 +138,6 @@ pub fn save_docx_atomic(
     let guard = || expected.check(path).map_err(anyhow::Error::msg);
     guard()?;
     let file = File::open(path)?;
-    let permissions = file.metadata()?.permissions();
-    ensure!(!permissions.readonly(), "This Word document is read-only");
     let mut src = ZipArchive::new(file)?;
     ensure!(
         basis.mode != EditMode::CopyOnly && !protected_package(&mut src),
@@ -171,7 +169,7 @@ pub fn save_docx_atomic(
             writer.write_all(part.as_bytes())?;
         }
         let file = writer.finish()?;
-        file.set_permissions(permissions)?;
+        omni_core::store::prepare_replacement(path, temp)?;
         file.sync_all()?;
         let (doc, revision) = crate::docx::load_docx(temp).map_err(anyhow::Error::msg)?;
         ensure!(

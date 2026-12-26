@@ -303,7 +303,7 @@ impl<'a> Node<'a> {
         self.actions().any(|name| name == format!("{action:?}"))
     }
 
-    fn is_actionable(&self) -> bool {
+    pub(crate) fn is_actionable(&self) -> bool {
         self.actions().next().is_some()
     }
 
