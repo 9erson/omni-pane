@@ -426,12 +426,11 @@ impl JobQueue {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Budget, BudgetGuard, Collision, ConcurrencyClass, JobStage};
+    use super::super::{Collision, ConcurrencyClass, JobStage};
     use super::*;
     use ConcurrencyClass::{CpuBounded, HeavyExclusive, LightweightIo};
     use std::fs;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const POLICY: SchedulerPolicy = SchedulerPolicy {
         lightweight_io: 4,
@@ -679,53 +678,6 @@ mod tests {
         assert_eq!(record.state(), JobState::Failed);
         assert_eq!(record.summary().failed, 2);
         assert!(queue.active().is_empty());
-    }
-
-    #[test]
-    fn budgets_stop_items_and_oversized_output() {
-        let (dir, items) = copy_fixture(&["a", "b", "c"]);
-        let mut queue = queue();
-        let elapsed = Arc::new(AtomicU64::new(0));
-        let clock = elapsed.clone();
-        let id = queue.enqueue(
-            Job::new(
-                JobKind::Convert,
-                CpuBounded,
-                "Copy",
-                items,
-                move |ctx, source| {
-                    let result = copy_work(ctx, source);
-                    elapsed.fetch_add(6, Ordering::Relaxed);
-                    result
-                },
-            ),
-            0,
-        );
-        let run = queue.start_ready(0).remove(0);
-        let limits = Budget {
-            max_duration: Some(Duration::from_secs(10)),
-            max_output_bytes: Some(1),
-            max_items: None,
-        };
-        let guard = BudgetGuard::with_clock(limits, move || {
-            Duration::from_secs(clock.load(Ordering::Relaxed))
-        });
-        queue.finish(id, run.run_with(guard), 1);
-        let messages: Vec<_> = queue.get(id).unwrap().outcomes()[1..]
-            .iter()
-            .map(|outcome| match outcome {
-                JobItemOutcome::Failed { message, .. } => message.as_str(),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            messages,
-            [
-                "Exceeded the 1-byte output limit",
-                "Exceeded the 10 s time limit"
-            ]
-        );
-        assert_eq!(names(dir.path()), ["a", "a.out", "b", "c"]);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the source items and one closure run per item. [`JobQueue`] owns every
 //! job's lifecycle and decides what may start; each [`JobRun`] it hands out is
 //! executed on any background thread and its [`JobReport`] handed back.
-//! Inside the closure, [`JobContext`] gives cancellation, budgets, progress
+//! Inside the closure, [`JobContext`] gives cancellation, progress
 //! and no-clobber publication. Nothing here persists.
 
 mod activity;
@@ -15,7 +15,7 @@ mod run;
 mod stage;
 
 pub use activity::{JobAnnouncement, JobPill, format_elapsed, quit_prompt_copy};
-pub use guard::{Budget, BudgetExceeded, BudgetGuard, CancelToken};
+pub use guard::CancelToken;
 pub use queue::{JobQueue, JobRecord};
 pub use run::{JobContext, JobReport, JobRun};
 pub use stage::{Collision, JobStage, publish_no_clobber, sanitize_name};
@@ -247,7 +247,6 @@ pub struct Job {
     class: ConcurrencyClass,
     title: String,
     items: Vec<PathBuf>,
-    budget: Budget,
     guard_sources: bool,
     work: Work,
 }
@@ -266,15 +265,9 @@ impl Job {
             class,
             title: title.into(),
             items,
-            budget: Budget::default(),
             guard_sources: false,
             work: Arc::new(work),
         }
-    }
-
-    pub fn with_budget(mut self, budget: Budget) -> Self {
-        self.budget = budget;
-        self
     }
 
     /// Refuse to publish an item whose source changed on disk after the job

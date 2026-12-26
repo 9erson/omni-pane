@@ -953,28 +953,6 @@ pub fn center_square_rect(width: u32, height: u32) -> Option<CropRect> {
     })
 }
 
-/// Plan a free-form crop of `source`: writable raster sources under the
-/// 50-megapixel cap, into a never-overwriting `-cropped` sibling.
-pub fn plan_crop(source: &Path) -> Result<PathBuf, String> {
-    let format = source_format_for(source)
-        .filter(|format| !format.is_native_decode_only())
-        .ok_or("Crop requires a writable raster source")?;
-    if source_dimensions(source).is_some_and(|(w, h)| exceeds_pixel_cap(u64::from(w), u64::from(h)))
-    {
-        return Err("Image exceeds the 50-megapixel transform limit; not transformed".into());
-    }
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("Invalid file name")?;
-    let name = format!("{stem}-cropped.{}", format.extension());
-    Ok(avoid_collision(
-        source.parent().unwrap_or(Path::new("")),
-        name,
-        source,
-    ))
-}
-
 /// Crop `rect` from `rgba`, refusing zero-sized or out-of-bounds rectangles.
 pub fn crop_rgba(rgba: &image::RgbaImage, rect: CropRect) -> Result<image::RgbaImage, String> {
     if rect.width == 0 || rect.height == 0 {
@@ -1000,21 +978,6 @@ pub fn crop_rgba(rgba: &image::RgbaImage, rect: CropRect) -> Result<image::RgbaI
         ));
     }
     Ok(image::imageops::crop_imm(rgba, rect.x, rect.y, rect.width, rect.height).to_image())
-}
-
-/// Crop `rect` from the upright pixels of `source` into a never-overwriting
-/// sibling `output` in the source's own format. Never touches the source file.
-pub fn crop_image(source: &Path, output: &Path, rect: CropRect) -> Result<(), String> {
-    let format = source_format_for(source).ok_or("unsupported raster source")?;
-    if format.is_native_decode_only() {
-        return Err(format!(
-            "Crop requires a writable raster format; convert {format:?} first"
-        ));
-    }
-    let decoded = decode_raster(source)?;
-    let oriented = oriented_rgba(decoded, exif_orientation(source));
-    let cropped = crop_rgba(&oriented, rect)?;
-    encode_raster(cropped, output, format)
 }
 
 /// Crop the largest centered square from `source` into `output`.
@@ -1211,79 +1174,6 @@ pub fn encode_png(rgba: image::RgbaImage) -> Result<Vec<u8>, String> {
     Ok(bytes.into_inner())
 }
 
-/// Whether a resize of `format` honors an encoding quality. JPEG only: the
-/// WebP encoder is lossless and the other formats have no lossy mode.
-pub fn resize_quality_applies(format: SourceImageFormat) -> bool {
-    format == SourceImageFormat::Jpeg
-}
-
-/// The other dimension that keeps `original`'s aspect ratio when one edited
-/// dimension becomes `edited`; `edited_width` names which one was typed.
-pub fn aspect_locked(original: (u32, u32), edited: u32, edited_width: bool) -> u32 {
-    let (from, to) = if edited_width {
-        (original.0, original.1)
-    } else {
-        (original.1, original.0)
-    };
-    let scaled = f64::from(edited) * f64::from(to) / f64::from(from.max(1));
-    scaled.round().clamp(1.0, f64::from(u32::MAX)) as u32
-}
-
-/// A custom-size resize that passed the refusals, ready to run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResizePlan {
-    pub output: PathBuf,
-    pub width: u32,
-    pub height: u32,
-    pub quality: u8,
-}
-
-/// Plan a resize of `source` to exactly `width` x `height`: writable raster
-/// sources only, non-zero target, the 50-megapixel cap on both ends, and a
-/// never-overwriting `-resized-WxH` sibling in the source's own format.
-pub fn plan_resize(
-    source: &Path,
-    width: u32,
-    height: u32,
-    quality: u8,
-) -> Result<ResizePlan, String> {
-    let format = source_format_for(source)
-        .filter(|format| !format.is_native_decode_only())
-        .ok_or("Resize requires a writable raster source")?;
-    if width == 0 || height == 0 {
-        return Err("Width and height must be at least 1 px".into());
-    }
-    let too_big = |w: u32, h: u32| exceeds_pixel_cap(u64::from(w), u64::from(h));
-    if source_dimensions(source).is_some_and(|(w, h)| too_big(w, h)) || too_big(width, height) {
-        return Err("Image exceeds the 50-megapixel transform limit; not transformed".into());
-    }
-    let stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or("Invalid file name")?;
-    let name = format!("{stem}-resized-{width}x{height}.{}", format.extension());
-    Ok(ResizePlan {
-        output: avoid_collision(source.parent().unwrap_or(Path::new("")), name, source),
-        width,
-        height,
-        quality: quality.clamp(1, 100),
-    })
-}
-
-/// Run a [`ResizePlan`]: upright pixels, exact target size, exclusive create.
-pub fn apply_resize(source: &Path, plan: &ResizePlan) -> Result<String, String> {
-    let format = source_format_for(source).ok_or("unsupported raster source")?;
-    let oriented = decode_upright(source)?;
-    let resized = resize_rgba(oriented, plan.width, plan.height);
-    let quality = if resize_quality_applies(format) {
-        plan.quality
-    } else {
-        DEFAULT_JPEG_QUALITY
-    };
-    write_rgba_exclusive(resized, &plan.output, encoder_format(format)?, quality)?;
-    Ok(format!("Wrote {}", plan.output.display()))
-}
-
 /// The encoder an export destination asks for, by its extension, refusing an
 /// occupied path: the save panel never gets to overwrite anything.
 pub fn plan_export(
@@ -1314,13 +1204,6 @@ pub fn plan_export(
         ));
     }
     Ok(format)
-}
-
-/// Encode `rgba` to `destination` under [`plan_export`]'s rules.
-pub fn export_rgba(rgba: image::RgbaImage, destination: &Path) -> Result<String, String> {
-    let format = plan_export(destination, rgba.dimensions())?;
-    write_rgba_exclusive(rgba, destination, format, DEFAULT_JPEG_QUALITY)?;
-    Ok(format!("Wrote {}", destination.display()))
 }
 
 fn decode_raster(source: &Path) -> Result<image::DynamicImage, String> {
@@ -2285,22 +2168,14 @@ mod tests {
             assert_eq!(p.0, [0, 255, 0, 255]);
         }
 
-        // Out-of-bounds crop fails cleanly without writing.
-        let bad = dir.join("bad-crop.png");
-        assert!(
-            crop_image(
-                &source,
-                &bad,
-                CropRect {
-                    x: 4,
-                    y: 0,
-                    width: 4,
-                    height: 2,
-                }
-            )
-            .is_err()
-        );
-        assert!(!bad.exists());
+        // Out-of-bounds crop fails cleanly.
+        let rect = CropRect {
+            x: 4,
+            y: 0,
+            width: 4,
+            height: 2,
+        };
+        assert!(crop_rgba(&image::RgbaImage::new(6, 2), rect).is_err());
         assert_eq!(hash_bytes(&source), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2447,57 +2322,8 @@ mod clipboard_tests {
 }
 
 #[cfg(test)]
-mod resize_tests {
+mod text_copy_tests {
     use super::*;
-
-    fn jpeg(dir: &Path, width: u32, height: u32) -> PathBuf {
-        let path = dir.join("p.jpg");
-        image::RgbImage::from_fn(width, height, |x, y| {
-            image::Rgb([(x * 7) as u8, (y * 11) as u8, ((x + y) * 3) as u8])
-        })
-        .save(&path)
-        .unwrap();
-        path
-    }
-
-    #[test]
-    fn custom_size_writes_a_fresh_sibling_and_keeps_the_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = jpeg(dir.path(), 64, 48);
-        let before = std::fs::read(&source).unwrap();
-        let plan = plan_resize(&source, 30, 20, 90).unwrap();
-        assert_eq!(plan.output, dir.path().join("p-resized-30x20.jpg"));
-        apply_resize(&source, &plan).unwrap();
-        assert_eq!(source_dimensions(&plan.output), Some((30, 20)));
-        assert_eq!(std::fs::read(&source).unwrap(), before);
-
-        let again = plan_resize(&source, 30, 20, 10).unwrap();
-        assert_eq!(again.output, dir.path().join("p-resized-30x20-1.jpg"));
-        apply_resize(&source, &again).unwrap();
-        let size = |p: &Path| std::fs::metadata(p).unwrap().len();
-        assert!(size(&again.output) < size(&plan.output), "quality applies");
-        // A raced second run of the same plan refuses instead of clobbering.
-        assert!(apply_resize(&source, &again).is_err());
-    }
-
-    #[test]
-    fn refusals_name_the_cap_and_zero_sizes() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = jpeg(dir.path(), 8, 8);
-        let too_big = plan_resize(&source, 10_000, 6_000, 75).unwrap_err();
-        assert!(too_big.contains("50-megapixel"), "{too_big}");
-        assert!(plan_resize(&source, 0, 8, 75).is_err());
-    }
-
-    #[test]
-    fn quality_is_for_lossy_targets_and_aspect_locks_both_ways() {
-        assert!(resize_quality_applies(SourceImageFormat::Jpeg));
-        assert!(!resize_quality_applies(SourceImageFormat::WebP));
-        assert!(!resize_quality_applies(SourceImageFormat::Png));
-        assert_eq!(aspect_locked((4000, 3000), 800, true), 600);
-        assert_eq!(aspect_locked((4000, 3000), 600, false), 800);
-        assert_eq!(aspect_locked((1000, 1), 2, true), 1);
-    }
 
     #[test]
     fn text_copy_writes_a_never_overwriting_sibling_with_the_same_extension() {
@@ -2539,11 +2365,8 @@ mod export_tests {
         assert!(cap.contains("50-megapixel"), "{cap}");
 
         std::fs::write(at("taken.png"), "keep me").unwrap();
-        let rgba = image::RgbaImage::new(2, 2);
-        assert!(export_rgba(rgba.clone(), &at("taken.png")).is_err());
+        assert!(plan_export(&at("taken.png"), (2, 2)).is_err());
         assert_eq!(std::fs::read_to_string(at("taken.png")).unwrap(), "keep me");
-        export_rgba(rgba, &at("new.png")).unwrap();
-        assert_eq!(source_dimensions(&at("new.png")), Some((2, 2)));
     }
 }
 
