@@ -784,3 +784,53 @@ fn html_outline_jumps_the_cursor_and_entity_commands_transform(cx: &mut TestAppC
     run(cx, &window, &workspace, Command::HtmlEntityEncode);
     assert!(text(cx).starts_with("&lt;h1&gt;A&lt;/h1&gt;"));
 }
+
+/// #733: the wrap control follows Edit and Split on tabs with a view switch,
+/// hides in Preview, survives the switch, and ⌘K agrees with the toolbar.
+#[gpui::test]
+fn wrap_shows_in_edit_and_split_and_survives_view_switches(cx: &mut TestAppContext) {
+    let (window, _path, workspace) = workspace_window(cx, "wrap-notes.md", |p| {
+        std::fs::write(p, "# Hello\n\nbody").unwrap();
+    });
+    let gate_allows = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| {
+                let ws = workspace.read(cx);
+                ws.command_gate_for(ws.state.current(), window, cx)
+                    .allows(&Command::ToggleWordWrap)
+            })
+            .unwrap()
+    };
+    let wrap_on = |cx: &mut TestAppContext| {
+        descriptor_of(&window, &workspace, cx)
+            .expect("markdown toolbar")
+            .is_on(Command::ToggleWordWrap)
+    };
+
+    // Preview: neither the toolbar nor ⌘K offers the control.
+    assert!(!gate_allows(cx), "preview hides the control");
+    assert!(
+        !descriptor_of(&window, &workspace, cx)
+            .unwrap()
+            .commands()
+            .contains(&Command::ToggleWordWrap)
+    );
+
+    // Edit: shown and on; toggling records the tab's own choice.
+    run(cx, &window, &workspace, Command::EditMarkdownSource);
+    assert!(gate_allows(cx), "edit offers the control");
+    assert!(wrap_on(cx), "new tabs start wrapped");
+    run(cx, &window, &workspace, Command::ToggleWordWrap);
+    assert!(!wrap_on(cx), "the toggle reports off");
+
+    // Split shows it too, still off; Preview keeps hiding it.
+    run(cx, &window, &workspace, Command::SplitMarkdown);
+    assert!(gate_allows(cx));
+    assert!(!wrap_on(cx));
+    run(cx, &window, &workspace, Command::PreviewMarkdown);
+    assert!(!gate_allows(cx));
+
+    // Back in Edit, the tab's choice survived the switches.
+    run(cx, &window, &workspace, Command::EditMarkdownSource);
+    assert!(!wrap_on(cx), "the tab keeps its own wrapping");
+}

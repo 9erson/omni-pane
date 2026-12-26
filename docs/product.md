@@ -270,7 +270,7 @@ A save never replaces, unasked, a version of the file you have not seen. When a 
 
 Undo and Redo in editors work by word: characters typed or deleted in a row share a step until the next word, a new line, a save or a change elsewhere. Return and pasted lines follow the line ends of a CRLF file, and text typed at the start of a file with a byte order mark goes after the mark.
 
-Editors also offer Toggle Word Wrap, which saves the same preference as the Settings row.
+Editors also offer Toggle Word Wrap in the toolbar, backed by the same command ⌘K and any assigned shortcut run. Wrapping is per-tab runtime state: every editor tab starts wrapped, the button (and the ⌘K row) affects only its own tab, toggling never changes the text or the undo history, and the choice is forgotten when the tab closes — nothing about wrapping is saved to settings, the session or recovery data. Markdown, HTML and MusicXML tabs show the control in Edit and Split only, and scratch tabs carry it too.
 
 ## Find and replace, and editor behavior
 

@@ -540,7 +540,7 @@ fn palette_undo_and_redo_reach_the_editor(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn palette_toggle_word_wrap_writes_the_preference_first(cx: &mut TestAppContext) {
+fn palette_toggle_word_wrap_flips_its_own_tab_only(cx: &mut TestAppContext) {
     let f = setup(cx);
     let settings_path = f.root.join("settings.toml");
     crate::set_test_settings_file(settings_path.clone());
@@ -553,20 +553,50 @@ fn palette_toggle_word_wrap_writes_the_preference_first(cx: &mut TestAppContext)
         .unwrap();
     cx.run_until_parked();
     assert!(has_row(&palette_labels(&f, cx), "Toggle Word Wrap"));
-    let wrap = |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Preferences>().0.wrap);
-    let window_wrap = |cx: &mut TestAppContext| cx.update(|cx| f.workspace.read(cx).settings.wrap);
-    let before = wrap(cx);
+
+    // A duplicate gives a second tab on the same file. Every tab starts
+    // wrapped, and each keeps its own runtime state.
+    f.window
+        .update(cx, |_, window, cx| {
+            f.workspace
+                .update(cx, |ws, cx| ws.run(Command::DuplicateTab, window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tabs = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = f.workspace.read(cx);
+            let mut tabs: Vec<_> = ws
+                .state
+                .tabs()
+                .iter()
+                .filter(|(_, tab)| matches!(tab.resource, omni_core::Resource::Editor(_)))
+                .map(|(&id, _)| id)
+                .collect();
+            tabs.sort();
+            tabs
+        })
+    };
+    let [first, second] = tabs(cx)[..] else {
+        panic!("two editor tabs");
+    };
+    let wrapped = |cx: &mut TestAppContext, tab: omni_core::Id| {
+        cx.update(|cx| f.workspace.read(cx).tab_wrapped(tab))
+    };
+    assert!(
+        wrapped(cx, first) && wrapped(cx, second),
+        "both start wrapped"
+    );
 
     run_from_palette(&f, Command::ToggleWordWrap, cx);
-    assert_eq!(wrap(cx), !before);
-    assert_eq!(window_wrap(cx), !before, "the observer syncs the window");
-    let saved = std::fs::read_to_string(&settings_path).expect("settings written");
-    assert!(saved.contains(&format!("wrap = {}", !before)));
+    assert!(!wrapped(cx, second), "the active tab unwrapped");
+    assert!(wrapped(cx, first), "the other tab keeps its own state");
 
-    // A failed write leaves the preference unchanged.
-    crate::set_test_settings_file(f.a.join("settings.toml"));
     run_from_palette(&f, Command::ToggleWordWrap, cx);
-    assert_eq!(wrap(cx), !before);
+    assert!(wrapped(cx, second), "toggling again wraps it back");
+
+    // Nothing about wrapping is written anywhere.
+    assert!(!settings_path.exists(), "no settings file");
     crate::clear_test_settings_file();
 }
 

@@ -40,7 +40,15 @@ pub(super) const TRANSFORM: Group = Group {
     ],
 };
 
+/// #733: the one wrap control every text toolbar carries. A toggle whose
+/// on-state comes from the tab's own runtime wrap state; on tabs with a view
+/// switch it shows in Edit and Split only.
+pub(super) const WRAP: Place = tool(Command::ToggleWordWrap, IconName::TextWrap)
+    .toggle()
+    .edit_only();
+
 const TOOLS: &[Place] = &[
+    WRAP,
     tool(Command::RunPythonScript, IconName::Play),
     tool(Command::FormatJson, IconName::Braces),
     tool(Command::MinifyJson, IconName::Minimize2),
@@ -59,6 +67,7 @@ pub(crate) static TEXT: ToolbarDecl = ToolbarDecl {
 
 pub(crate) static MARKDOWN: ToolbarDecl = ToolbarDecl {
     tools: &[
+        WRAP,
         tool(Command::ToggleMarkdownOutline, IconName::TableOfContents).toggle(),
         tool(Command::ToggleMarkdownFollow, IconName::Link2).toggle(),
     ],
@@ -71,7 +80,10 @@ pub(crate) static MARKDOWN: ToolbarDecl = ToolbarDecl {
 };
 
 pub(crate) static HTML: ToolbarDecl = ToolbarDecl {
-    tools: &[tool(Command::ToggleHtmlOutline, IconName::TableOfContents).toggle()],
+    tools: &[
+        WRAP,
+        tool(Command::ToggleHtmlOutline, IconName::TableOfContents).toggle(),
+    ],
     views: &source_views(
         Command::PreviewHtml,
         Command::EditHtmlSource,
@@ -125,6 +137,10 @@ pub(super) fn live(workspace: &Workspace, tab: Id, cx: &gpui::App) -> Option<Too
     }
     let preview = workspace.preview_only(tab);
     let mut active = Vec::new();
+    // #733: the tab's own runtime wrap state drives the toggle's on-state.
+    if workspace.tab_wrapped(tab) {
+        active.push(Command::ToggleWordWrap);
+    }
     let mut rows = Vec::new();
     let (decl, split) = if let Some((_, split)) = workspace.score_mode(tab) {
         if let Some(score) = workspace.score_view(tab) {

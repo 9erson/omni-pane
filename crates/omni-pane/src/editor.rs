@@ -194,6 +194,7 @@ impl Workspace {
         // indent this view was built with.
         let indent = if python { 4 } else { DEFAULT_INDENT };
         self.editor_indents.insert(tab, indent);
+        let wrapped = self.tab_wrapped(tab);
         let input = cx.new(|cx| {
             // The language application itself (highlighter + provider) goes
             // through apply_language below.
@@ -201,7 +202,8 @@ impl Workspace {
                 // #502: the app find bar replaces the component's panel.
                 .searchable(false)
                 .line_number(settings.line_numbers)
-                .soft_wrap(settings.wrap);
+                // #733: wrapping is per-tab runtime state, on by default.
+                .soft_wrap(wrapped);
             input.set_text(text, w, cx);
             fit_tabs(&mut input, indent, cx);
             input
@@ -673,7 +675,8 @@ impl Workspace {
             if let Some(input) = view.as_editor() {
                 input.update(cx, |input, cx| {
                     input.set_line_number(self.settings.line_numbers, w, cx);
-                    input.set_soft_wrap(self.settings.wrap, w, cx);
+                    // #733: other editor settings never touch wrapping — it
+                    // is each tab's own runtime state.
                 });
             }
         }

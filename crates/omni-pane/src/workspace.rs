@@ -410,6 +410,7 @@ impl Workspace {
             auto_pairs: HashMap::new(),
             editor_positions: HashMap::new(),
             editor_indents: HashMap::new(),
+            tab_wrap: HashMap::new(),
             visible: vec![],
             drag_target: None,
             drag_ui: Default::default(),
@@ -1125,6 +1126,9 @@ impl Workspace {
             self.auto_pairs.remove(&tab);
             self.editor_positions.remove(&tab);
             self.editor_indents.remove(&tab);
+            // The tab's wrap choice is runtime state; closing forgets it, so
+            // a reopened tab starts wrapped again (#733).
+            self.tab_wrap.remove(&tab);
             self.toolbar_nav.borrow_mut().remove(&tab);
         }
         for doc in verdict.orphaned_docs {
@@ -2073,6 +2077,13 @@ impl Workspace {
         }
         self.rewrite_editor_buffer(doc, transformed, w, cx);
         self.report_toast(success, cx);
+    }
+
+    /// Whether `tab`'s editor wraps long lines (#733). Wrapping is runtime
+    /// state of a tab that starts on, so a tab without an entry wraps, and
+    /// nothing about it is ever persisted.
+    pub(crate) fn tab_wrapped(&self, tab: Id) -> bool {
+        self.tab_wrap.get(&tab).copied().unwrap_or(true)
     }
 
     /// The JSON gate languages for `doc`: the pathed derivation, except

@@ -740,26 +740,8 @@ pub(crate) fn render_overlay_settings(
         .gap_2()
         .children(render_appearance_section(settings, &query, cx))
         .children(render_logging_section(settings, &query, cx))
-        .when("wrap".contains(&query), |el| {
-            el.child(
-                div()
-                    .id("settings-wrap")
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Wrap")
-                    .aria_toggled(crate::ui::toggled(settings.wrap))
-                    .child(format!(
-                        "Wrap: {}",
-                        if settings.wrap { "On" } else { "Off" }
-                    ))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.wrap = !settings.wrap;
-                            this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
+        // #733: the global Wrap row is gone — wrapping is per-tab now, and
+        // the control lives in each text editor's toolbar.
         .when("line numbers".contains(&query), |el| {
             el.child(
                 div()

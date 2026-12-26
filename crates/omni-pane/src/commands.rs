@@ -233,8 +233,10 @@ pub(super) enum Command {
     /// and every directory tab across all open windows via the shared
     /// preferences observer. Bound globally to ⌘., always applicable.
     ToggleHiddenFiles,
-    /// Flips the saved editor `wrap` preference (#501), the same one the
-    /// Settings row writes. No default binding.
+    /// Flips whether the active tab's editor wraps long lines (#733): one
+    /// command for the toolbar tool, ⌘K and any assigned shortcut. Runtime
+    /// per-tab state only — nothing is written to settings, session or
+    /// recovery data. No default binding.
     ToggleWordWrap,
     /// Shows or hides the toolbar in every window (#717) through the saved
     /// `show_toolbar` preference. No default binding.
@@ -1958,11 +1960,17 @@ impl Workspace {
                 self.update_preferences(settings, cx);
             }
             Command::ToggleWordWrap => {
-                // Write-before-publish, as for Toggle Hidden Files: the
-                // preferences observers re-wrap editors in every window.
-                let mut settings = cx.global::<Preferences>().0.clone();
-                settings.wrap = !settings.wrap;
-                self.update_preferences(settings, cx);
+                // #733: wrapping is per-tab runtime state, never written
+                // anywhere. The flip changes only how this tab's editor is
+                // drawn — no text, no undo entry, no dirty flag — and every
+                // other tab keeps its own choice.
+                let tab = self.state.current();
+                let wrapped = !self.tab_wrapped(tab);
+                self.tab_wrap.insert(tab, wrapped);
+                if let Some(input) = self.views.get(&tab).and_then(|v| v.as_editor()) {
+                    input.update(cx, |input, cx| input.set_soft_wrap(wrapped, w, cx));
+                }
+                self.changed(cx);
             }
             Command::ToggleToolbar => {
                 let mut settings = cx.global::<Preferences>().0.clone();
@@ -4070,6 +4078,9 @@ impl CommandGate<'_> {
             }
             && (*command != Command::ToggleMarkdownOutline || self.md_toolbar.has_outline)
             && (*command != Command::ToggleMarkdownFollow || self.md_toolbar.split)
+            // #733: ⌘K offers the wrap control exactly when the toolbar
+            // does — not while a Markdown, HTML or score tab previews.
+            && (*command != Command::ToggleWordWrap || !self.workspace.preview_only(self.current))
             && (*command != Command::FocusToolbar
                 || self.workspace.has_toolbar(self.current, self.cx))
             && (*command != Command::ToggleHtmlOutline

@@ -54,6 +54,8 @@ fn menu(h: &Harness, cx: &mut TestAppContext, tab: Id, id: &str) -> MenuDescript
 const MORE: Stop = Stop::Group("more");
 const TRANSFORM: Stop = Stop::Group("transform");
 const UNDO: Stop = Stop::Tool(Command::Undo);
+/// #733: the wrap control sits between Redo and the groups.
+const WRAP: Stop = Stop::Tool(Command::ToggleWordWrap);
 
 #[gpui::test]
 fn a_narrow_pane_moves_tools_into_the_more_menu_and_back(cx: &mut TestAppContext) {
@@ -132,7 +134,7 @@ fn arrow_keys_move_along_the_bar_and_return_presses(cx: &mut TestAppContext) {
     h.run(cx, Command::FocusToolbar);
     assert_eq!(current(&h, cx, tab), Some(UNDO));
     keys(&h, cx, "right right");
-    assert_eq!(current(&h, cx, tab), Some(TRANSFORM));
+    assert_eq!(current(&h, cx, tab), Some(WRAP));
     keys(&h, cx, "end");
     assert_eq!(current(&h, cx, tab), Some(Stop::View(2)));
     keys(&h, cx, "right");
