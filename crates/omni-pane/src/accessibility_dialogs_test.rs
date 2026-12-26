@@ -100,7 +100,17 @@ fn settings_and_the_shortcut_sheet_are_modal_dialogs(cx: &mut TestAppContext) {
 fn settings_report_values_state_and_headings(cx: &mut TestAppContext) {
     let opened = open(&["a.txt"], cx);
     let tree = run(&opened, cx, Command::Settings);
-    for heading in ["Appearance", "Log level", "Shortcuts"] {
+    // Spec #774: the rows group under one heading per section.
+    for heading in [
+        "Appearance",
+        "Editor",
+        "Explorer",
+        "Viewers",
+        "PDF",
+        "3D",
+        "Logging",
+        "Shortcuts",
+    ] {
         tree.node(Role::Heading, heading);
     }
     // #733: the removed Wrap row is gone from Settings; wrapping is a
@@ -332,4 +342,31 @@ fn the_shortcuts_sheet_hears_its_empty_state_once(cx: &mut TestAppContext) {
         .filter(|node| node.name().as_deref() == Some("No matching shortcuts"))
         .count();
     assert_eq!(heard, 1, "{}", dialog.outline());
+}
+
+/// Spec #774: searching Settings shows the matching group's rows and hides
+/// the headings of groups with no match.
+#[gpui::test]
+fn settings_search_hides_groups_without_a_match(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt"], cx);
+    run(&opened, cx, Command::Settings);
+    let tree = press(&opened, cx, "h i d d e n");
+    tree.node(Role::Heading, "Explorer");
+    tree.node(Role::CheckBox, "Show hidden files");
+    assert!(
+        tree.find(Role::Heading, "Editor").is_none()
+            && tree.find(Role::Heading, "Appearance").is_none()
+            && tree.find(Role::Heading, "3D").is_none(),
+        "groups without a match hide their heading:\n{}",
+        tree.outline()
+    );
+    let opened = open(&["a.txt"], cx);
+    run(&opened, cx, Command::Settings);
+    let tree = press(&opened, cx, "z z z z z");
+    assert!(
+        tree.find(Role::Heading, "Editor").is_none()
+            && tree.find(Role::Heading, "Logging").is_none(),
+        "no match hides every group heading:\n{}",
+        tree.outline()
+    );
 }

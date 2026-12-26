@@ -1,6 +1,9 @@
+use crate::Workspace;
 use gpui::{App, Context, FontWeight, KeyDownEvent, Window, div, prelude::*, px, relative, rgb};
+use gpui_base::A11yDisabledExt as _;
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Sizable, Theme, ThemeConfig, ThemeMode, tooltip::Tooltip};
+use omni_core::model3d::Renderer;
 use omni_core::observability::LogLevel;
 use omni_core::{Appearance, DarkTheme, LightTheme, Settings};
 use std::rc::Rc;
@@ -602,14 +605,6 @@ pub(crate) fn render_logging_section(
     query: &str,
     cx: &mut Context<Workspace>,
 ) -> Option<gpui::AnyElement> {
-    let show = query.is_empty()
-        || ["log", "logging", "level", "observability"]
-            .iter()
-            .any(|kw| kw.contains(query));
-    if !show {
-        return None;
-    }
-
     let segmented = div()
         .flex()
         .items_center()
@@ -651,26 +646,15 @@ pub(crate) fn render_logging_section(
                 }),
         );
 
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                heading("settings-log-level", "Log level")
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(segmented)
-            .into_any_element(),
+    settings_section(
+        "settings-logging",
+        "Logging",
+        &["log", "logging", "level", "observability"],
+        query,
+        vec![settings_row("settings-row-log-level", "Log level", segmented).into_any_element()],
     )
 }
 
-use crate::Workspace;
-use gpui_base::A11yDisabledExt as _;
-
-/// A Settings group's heading, drawn as its caller styles it.
 pub(crate) fn heading(
     id: impl Into<gpui::ElementId>,
     text: &'static str,
@@ -692,18 +676,192 @@ pub(crate) const SETTINGS_PDF_AUTHOR_ROW_ID: &str = "settings-pdf-author";
 /// The Settings Contacts-AutoFill row's element id (#446).
 pub(crate) const SETTINGS_PDF_AUTOFILL_ROW_ID: &str = "settings-pdf-autofill";
 
-pub(crate) fn pdf_autofill_row_label(enabled: bool) -> String {
-    format!(
-        "PDF form AutoFill from local Contacts: {}",
-        if enabled { "On" } else { "Off" }
+/// One Settings row (spec #774): the label on the left, the control on the
+/// right.
+fn settings_row(
+    label_id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    control: impl gpui::IntoElement,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .child(gpui::Text::new(label_id.into(), label.into())),
+        )
+        .child(control)
+}
+
+/// The one switch-style control for on/off settings (spec #774): a pill
+/// with a knob that carries the row's checkbox role, name and state.
+fn settings_switch(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    on: bool,
+    cx: &gpui::Context<Workspace>,
+    toggle: impl Fn(&mut Workspace, &mut gpui::Window, &mut Context<Workspace>) + Clone + 'static,
+) -> impl gpui::IntoElement {
+    div()
+        .id(id.into())
+        .role(gpui::Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(crate::ui::toggled(on))
+        .w(px(34.))
+        .h(px(20.))
+        .rounded_full()
+        .p(px(2.))
+        .flex()
+        .flex_shrink_0()
+        .when(on, |el| el.bg(cx.theme().accent).justify_end())
+        .when(!on, |el| el.bg(cx.theme().border).justify_start())
+        .child(div().size(px(16.)).rounded_full().bg(cx.theme().background))
+        .map(|el| crate::ui::pressable(el, cx, toggle))
+}
+
+/// The pressable control a value-stepping row shows its current value in
+/// (spec #774): it keeps the row's button name and spoken value.
+fn settings_value(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    value: &str,
+    cx: &gpui::Context<Workspace>,
+    step: impl Fn(&mut Workspace, &mut gpui::Window, &mut Context<Workspace>) + Clone + 'static,
+) -> impl gpui::IntoElement {
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .aria_value(value.to_owned())
+        .px_2()
+        .py(px(2.))
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted)
+        .child(gpui::text!(value))
+        .map(|el| crate::ui::pressable(el, cx, step))
+}
+
+/// One Settings group (spec #774): its heading with the rows under it. The
+/// heading hides when neither the title nor any row keyword matches.
+fn settings_section(
+    id: impl Into<gpui::ElementId>,
+    title: &'static str,
+    keywords: &[&str],
+    query: &str,
+    rows: Vec<gpui::AnyElement>,
+) -> Option<gpui::AnyElement> {
+    let show = query.is_empty() || keywords.iter().any(|kw| kw.contains(query));
+    if !show {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                heading(id, title)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .children(rows)
+            .into_any_element(),
     )
 }
 
-pub(crate) fn hidden_files_row_label(show_hidden_files: bool) -> String {
-    format!(
-        "Show hidden files: {}",
-        if show_hidden_files { "On" } else { "Off" }
+/// The camera preset's label and the next one the starting view steps to.
+fn model3d_camera_label(settings: &Settings) -> &'static str {
+    use omni_core::model3d::CameraPreset::*;
+    match settings.model3d.camera {
+        Default | Front => "Isometric",
+        Back => "Front",
+        Left => "Back",
+        Right => "Left",
+        Top => "Right",
+        Bottom => "Top",
+    }
+}
+
+fn next_camera(current: omni_core::model3d::CameraPreset) -> omni_core::model3d::CameraPreset {
+    use omni_core::model3d::CameraPreset::*;
+    match current {
+        Default => Front,
+        Front => Back,
+        Back => Left,
+        Left => Right,
+        Right => Top,
+        Top => Bottom,
+        Bottom => Default,
+    }
+}
+
+/// The Editor group's font-size row: label left, the steppers and the
+/// current size on the right (spec #774).
+fn font_size_row(settings: &Settings, cx: &mut Context<Workspace>) -> gpui::AnyElement {
+    let smaller = |el: gpui::Stateful<gpui::Div>| {
+        el.tooltip(|window, cx| {
+            // #303: concise labels in the shared tooltip format; these
+            // steppers have no command surface, so no shortcut is resolved.
+            Tooltip::new(crate::tooltip::format_tooltip("Decrease Font Size", None))
+                .build(window, cx)
+        })
+    };
+    settings_row(
+        "settings-row-font-size",
+        "Font size",
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("font-smaller")
+                    .role(gpui::Role::Button)
+                    .aria_label("Decrease Font Size")
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted)
+                    .child("−")
+                    .map(|el| {
+                        crate::ui::pressable(smaller(el), cx, |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.font_size = settings.zoomed_font_size(-1);
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
+            )
+            .child(gpui::Text::new(
+                "settings-font-size".into(),
+                format!("Font size: {}", settings.font_size).into(),
+            ))
+            .child(
+                div()
+                    .id("font-larger")
+                    .role(gpui::Role::Button)
+                    .aria_label("Increase Font Size")
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted)
+                    .child("+")
+                    .map(|el| {
+                        crate::ui::pressable(el, cx, |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.font_size = settings.zoomed_font_size(1);
+                            this.update_preferences(settings, cx);
+                        })
+                    }),
+            ),
     )
+    .into_any_element()
 }
 
 pub(crate) fn render_overlay_settings(
@@ -737,264 +895,194 @@ pub(crate) fn render_overlay_settings(
         .flex_col()
         .gap_2()
         .children(render_appearance_section(settings, &query, cx))
-        .children(render_logging_section(settings, &query, cx))
-        // #733: the global Wrap row is gone — wrapping is per-tab now, and
-        // the control lives in each text editor's toolbar.
-        .when("line numbers".contains(&query), |el| {
-            el.child(
-                div()
-                    .id("settings-lines")
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Line numbers")
-                    .aria_toggled(crate::ui::toggled(settings.line_numbers))
-                    .child(format!(
-                        "Line numbers: {}",
-                        if settings.line_numbers { "On" } else { "Off" }
-                    ))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
+        // Spec #774: the rows group under headings, labels sit on the left
+        // and controls on the right, on/off settings use one switch and
+        // value-steppers show the value in a pressable control.
+        .children(settings_section(
+            "settings-editor",
+            "Editor",
+            &["line numbers", "font size"],
+            &query,
+            vec![
+                                    settings_row(
+                        "settings-row-line-numbers",
+                        "Line numbers",                    settings_switch(
+                        "settings-lines",
+                        "Line numbers",
+                        settings.line_numbers,
+                        cx,
+                        |this, _, cx| {
                             let mut settings = this.settings().clone();
                             settings.line_numbers = !settings.line_numbers;
                             this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
-        .when("show hidden files".contains(&query), |el| {
-            el.child(
-                div()
-                    .id(SETTINGS_HIDDEN_FILES_ROW_ID)
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("Show hidden files")
-                    .aria_toggled(crate::ui::toggled(settings.show_hidden_files))
-                    .child(hidden_files_row_label(settings.show_hidden_files))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.show_hidden_files = !settings.show_hidden_files;
-                            this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
-        .when("3d camera view".contains(&query), |el| {
-            use omni_core::model3d::CameraPreset::*;
-            let (label, next) = match settings.model3d.camera {
-                Default => ("Isometric", Front),
-                Front => ("Front", Back),
-                Back => ("Back", Left),
-                Left => ("Left", Right),
-                Right => ("Right", Top),
-                Top => ("Top", Bottom),
-                Bottom => ("Bottom", Default),
-            };
-            el.child(
-                div()
-                    .id("settings-3d-camera")
-                    .role(gpui::Role::Button)
-                    .aria_label("3D starting view")
-                    .aria_value(label)
-                    .child(format!("3D starting view · {label}"))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.model3d.camera = next;
-                            this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
-        .when(
-            "3d renderer scenekit realitykit openusd storm ray traced software shaded wireframe"
-                .contains(&query),
-            |el| {
-                use omni_core::model3d::Renderer;
-                let current = settings.model3d.renderer();
-                // The next renderer this Mac can run, in menu order.
-                let at = Renderer::ALL.iter().position(|r| *r == current);
-                let next = Renderer::ALL
-                    .into_iter()
-                    .cycle()
-                    .skip(at.unwrap_or(0) + 1)
-                    .find(|r| r.available())
-                    .unwrap_or_default();
-                el.child(
-                    div()
-                        .id("settings-3d-renderer")
-                        .role(gpui::Role::Button)
-                        .aria_label("3D default renderer")
-                        .aria_value(current.label())
-                        .child(format!("3D default renderer · {}", current.label()))
-                        .map(|el| {
-                            crate::ui::pressable(el, cx, move |this, _, cx| {
-                                let mut settings = this.settings().clone();
-                                settings.model3d.set_renderer(next);
-                                this.update_preferences(settings, cx);
-                            })
-                        }),
+                        },
+                    ),
                 )
-            },
-        )
-        .when("3d render double-sided".contains(&query), |el| {
-            let label = if settings.model3d.double_sided {
-                "On"
-            } else {
-                "Off"
-            };
-            el.child(
-                div()
-                    .id("settings-3d-sides")
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("3D render double-sided by default")
-                    .aria_toggled(crate::ui::toggled(settings.model3d.double_sided))
-                    .child(format!("3D render double-sided by default · {label}"))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
-                            let mut settings = this.settings().clone();
-                            settings.model3d.double_sided = !settings.model3d.double_sided;
-                            this.update_preferences(settings, cx);
-                        })
-                    }),
+                .into_any_element(),
+                font_size_row(settings, cx),
+            ],
+        ))
+        .children(settings_section(
+            "settings-explorer",
+            "Explorer",
+            &["hidden files", "show hidden"],
+            &query,
+            vec![                settings_row(
+                    "settings-row-show-hidden-files",
+                    "Show hidden files",                settings_switch(
+                    SETTINGS_HIDDEN_FILES_ROW_ID,
+                    "Show hidden files",
+                    settings.show_hidden_files,
+                    cx,
+                    |this, _, cx| {
+                        let mut settings = this.settings().clone();
+                        settings.show_hidden_files = !settings.show_hidden_files;
+                        this.update_preferences(settings, cx);
+                    },
+                ),
             )
-        })
-        // Viewer Canvas Background (#462): the neutral tone behind images
-        // and PDF pages; System follows the theme.
-        .when("viewer canvas background".contains(&query), |el| {
-            let current = settings.canvas_background;
-            let next = current.cycle();
-            el.child(
-                div()
-                    .id("settings-canvas-background")
-                    .role(gpui::Role::Button)
-                    .aria_label("Viewer canvas background")
-                    .aria_value(current.label())
-                    .child(format!("Viewer canvas background · {}", current.label()))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
+            .into_any_element()],
+        ))
+        .children(settings_section(
+            "settings-viewers",
+            "Viewers",
+            &["viewer canvas background", "100 scale definition actual size dpi printout"],
+            &query,
+            vec![
+                                    settings_row(
+                        "settings-row-viewer-canvas-background",
+                        "Viewer canvas background",                    settings_value(
+                        "settings-canvas-background",
+                        "Viewer canvas background",
+                        settings.canvas_background.label(),
+                        cx,
+                        |this, _, cx| {
                             let mut settings = this.settings().clone();
-                            settings.canvas_background = next;
+                            settings.canvas_background = settings.canvas_background.cycle();
                             this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
-        // 100% Scale Definition (#462): what Actual Size means.
-        .when(
-            "100 scale definition actual size dpi printout".contains(&query),
-            |el| {
-                let current = settings.actual_size;
-                let next = current.cycle();
-                el.child(
-                    div()
-                        .id("settings-actual-size")
-                        .role(gpui::Role::Button)
-                        .aria_label("100% scale definition")
-                        .aria_value(current.label())
-                        .child(format!("100% scale definition · {}", current.label()))
-                        .map(|el| {
-                            crate::ui::pressable(el, cx, move |this, _, cx| {
-                                let mut settings = this.settings().clone();
-                                settings.actual_size = next;
-                                this.update_preferences(settings, cx);
-                            })
-                        }),
+                        },
+                    ),
                 )
-            },
-        )
-        // The default annotation author (#442): applied to newly created
-        // PDF highlights and sticky notes; empty means unattributed.
-        .when("author".contains(&query), |el| {
-            el.child(
-                div()
-                    .id(SETTINGS_PDF_AUTHOR_ROW_ID)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("PDF annotation author")
-                    .child(
-                        div().flex_1().min_w_0().child(
+                .into_any_element(),
+                                    settings_row(
+                        "settings-row-100-scale-definition",
+                        "100% scale definition",                    settings_value(
+                        "settings-actual-size",
+                        "100% scale definition",
+                        settings.actual_size.label(),
+                        cx,
+                        |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.actual_size = settings.actual_size.cycle();
+                            this.update_preferences(settings, cx);
+                        },
+                    ),
+                )
+                .into_any_element(),
+            ],
+        ))
+        .children(settings_section(
+            "settings-pdf",
+            "PDF",
+            &["author", "autofill contacts"],
+            &query,
+            vec![
+                                    settings_row(
+                        "settings-row-pdf-annotation-author",
+                        "PDF annotation author",                    div()
+                        .id(SETTINGS_PDF_AUTHOR_ROW_ID)
+                        .w(px(220.))
+                        .flex_shrink_0()
+                        .child(
                             Input::new(pdf_author)
                                 .small()
                                 .aria_label("PDF annotation author"),
                         ),
-                    ),
-            )
-        })
-        // Opt-in local Contacts AutoFill (#446): off by default; turning it
-        // on still asks for per-session consent before Contacts is read.
-        .when("autofill contacts".contains(&query), |el| {
-            el.child(
-                div()
-                    .id(SETTINGS_PDF_AUTOFILL_ROW_ID)
-                    .role(gpui::Role::CheckBox)
-                    .aria_label("PDF form AutoFill from local Contacts")
-                    .aria_toggled(crate::ui::toggled(settings.pdf_contacts_autofill))
-                    .child(pdf_autofill_row_label(settings.pdf_contacts_autofill))
-                    .map(|el| {
-                        crate::ui::pressable(el, cx, move |this, _, cx| {
+                )
+                .into_any_element(),
+                                    settings_row(
+                        "settings-row-pdf-form-autofill-from-local-contacts",
+                        "PDF form AutoFill from local Contacts",                    settings_switch(
+                        SETTINGS_PDF_AUTOFILL_ROW_ID,
+                        "PDF form AutoFill from local Contacts",
+                        settings.pdf_contacts_autofill,
+                        cx,
+                        |this, _, cx| {
                             let mut settings = this.settings().clone();
                             settings.pdf_contacts_autofill = !settings.pdf_contacts_autofill;
                             this.update_preferences(settings, cx);
-                        })
-                    }),
-            )
-        })
-        .when("font size".contains(&query), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("font-smaller")
-                            .role(gpui::Role::Button)
-                            .aria_label("Decrease Font Size")
-                            .child("−")
-                            .map(|el| {
-                                crate::ui::pressable(el, cx, move |this, _, cx| {
-                                    let mut settings = this.settings().clone();
-                                    settings.font_size = settings.zoomed_font_size(-1);
-                                    this.update_preferences(settings, cx);
-                                })
-                            })
-                            .tooltip(|window, cx| {
-                                // #303: concise labels in the shared tooltip format;
-                                // these steppers have no command surface, so no
-                                // shortcut is resolved.
-                                Tooltip::new(crate::tooltip::format_tooltip(
-                                    "Decrease Font Size",
-                                    None,
-                                ))
-                                .build(window, cx)
-                            }),
-                    )
-                    .child(gpui::Text::new(
-                        "settings-font-size".into(),
-                        format!("Font size: {}", settings.font_size).into(),
-                    ))
-                    .child(
-                        div()
-                            .id("font-larger")
-                            .role(gpui::Role::Button)
-                            .aria_label("Increase Font Size")
-                            .child("+")
-                            .map(|el| {
-                                crate::ui::pressable(el, cx, move |this, _, cx| {
-                                    let mut settings = this.settings().clone();
-                                    settings.font_size = settings.zoomed_font_size(1);
-                                    this.update_preferences(settings, cx);
-                                })
-                            })
-                            .tooltip(|window, cx| {
-                                Tooltip::new(crate::tooltip::format_tooltip(
-                                    "Increase Font Size",
-                                    None,
-                                ))
-                                .build(window, cx)
-                            }),
+                        },
                     ),
-            )
-        })
+                )
+                .into_any_element(),
+            ],
+        ))
+        .children(settings_section(
+            "settings-3d",
+            "3D",
+            &[
+                "3d camera view",
+                "3d renderer scenekit realitykit openusd storm ray traced software shaded wireframe",
+                "3d render double-sided",
+            ],
+            &query,
+            vec![
+                                    settings_row(
+                        "settings-row-3d-starting-view",
+                        "3D starting view",                    settings_value(
+                        "settings-3d-camera",
+                        "3D starting view",
+                        model3d_camera_label(settings),
+                        cx,
+                        |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.camera = next_camera(settings.model3d.camera);
+                            this.update_preferences(settings, cx);
+                        },
+                    ),
+                )
+                .into_any_element(),
+                                    settings_row(
+                        "settings-row-3d-default-renderer",
+                        "3D default renderer",                    settings_value(
+                        "settings-3d-renderer",
+                        "3D default renderer",
+                        settings.model3d.renderer().label(),
+                        cx,
+                        |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            let current = settings.model3d.renderer();
+                            let at = Renderer::ALL.iter().position(|r| *r == current);
+                            let next = Renderer::ALL
+                                .into_iter()
+                                .cycle()
+                                .skip(at.unwrap_or(0) + 1)
+                                .find(|r| r.available())
+                                .unwrap_or_default();
+                            settings.model3d.set_renderer(next);
+                            this.update_preferences(settings, cx);
+                        },
+                    ),
+                )
+                .into_any_element(),
+                                    settings_row(
+                        "settings-row-3d-render-double-sided-by-default",
+                        "3D render double-sided by default",                    settings_switch(
+                        "settings-3d-sides",
+                        "3D render double-sided by default",
+                        settings.model3d.double_sided,
+                        cx,
+                        |this, _, cx| {
+                            let mut settings = this.settings().clone();
+                            settings.model3d.double_sided = !settings.model3d.double_sided;
+                            this.update_preferences(settings, cx);
+                        },
+                    ),
+                )
+                .into_any_element(),
+            ],
+        ))
+        .children(render_logging_section(settings, &query, cx))
         .children(crate::engines::render_section(&query, cx))
         .children(crate::presets_ui::render_section(this, &query, cx))
         .child(heading("settings-shortcuts", "Shortcuts"))
