@@ -2180,19 +2180,17 @@ impl Workspace {
                     return;
                 }
                 let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
-                {
-                    crate::open_with::pick_and_launch(
-                        files.clone(),
-                        w,
-                        cx,
-                        move |this, outcome, cx| {
-                            if outcome == crate::open_with::PickerOutcome::Failed {
-                                this.report_failure(crate::open_with::failure_message(&files), cx);
-                                cx.notify();
-                            }
-                        },
-                    );
-                }
+                crate::open_with::pick_and_launch(
+                    files.clone(),
+                    w,
+                    cx,
+                    move |this, outcome, cx| {
+                        if outcome == crate::open_with::PickerOutcome::Failed {
+                            this.report_failure(crate::open_with::failure_message(&files), cx);
+                            cx.notify();
+                        }
+                    },
+                );
             }
             Command::OpenWithApp(index) => {
                 // #325/#336: launch every resolved target — each an
@@ -2208,26 +2206,22 @@ impl Workspace {
                     return;
                 }
                 let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
-                {
-                    // The bundle comes from the same cached rows the menu
-                    // rendered, so the item the user clicked is the app that
-                    // launches; a stale index (rebuilt rows) is a quiet no-op.
-                    let app = crate::menu_refresh::cached_rows()
-                        .into_iter()
-                        .enumerate()
-                        .find_map(|(i, row)| match row {
-                            crate::open_with::SubmenuItem::App { app, .. } if i == index => {
-                                Some(app.bundle_path)
-                            }
-                            _ => None,
-                        });
-                    let Some(app) = app else { return };
-                    if !crate::open_with::launch_with_app(&app, &files) {
-                        self.report_failure(crate::open_with::failure_message(&files), cx);
-                    }
+                // The bundle comes from the same cached rows the menu
+                // rendered, so the item the user clicked is the app that
+                // launches; a stale index (rebuilt rows) is a quiet no-op.
+                let app = crate::menu_refresh::cached_rows()
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, row)| match row {
+                        crate::open_with::SubmenuItem::App { app, .. } if i == index => {
+                            Some(app.bundle_path)
+                        }
+                        _ => None,
+                    });
+                let Some(app) = app else { return };
+                if !crate::open_with::launch_with_app(&app, &files) {
+                    self.report_failure(crate::open_with::failure_message(&files), cx);
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = index;
             }
             Command::EditMarkdownSource
             | Command::PreviewMarkdown

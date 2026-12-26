@@ -353,4 +353,16 @@ mod tests {
         // Degenerate timelines never report handles.
         assert_eq!(AudioSelection::hit_handle(5., 0., 0., 0, 0, 0), None);
     }
+
+    #[test]
+    fn a_press_grabs_a_handle_only_on_an_active_selection() {
+        let press =
+            |active, x| AudioSelection::press_kind(active, x, 10., 1000., 2_000, 8_000, 10_000);
+        assert_eq!(press(false, 210.), Some(PressKind::Sweep));
+        assert_eq!(
+            press(true, 210.),
+            Some(PressKind::DragHandle(Handle::Start))
+        );
+        assert_eq!(press(true, 510.), Some(PressKind::Sweep));
+    }
 }

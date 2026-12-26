@@ -73,7 +73,7 @@ pub fn parse_finder_comment(bytes: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Read-only Finder tags and comment for `path` . Returns empty on
+/// Read-only Finder tags and comment for `path`. Returns empty on
 /// missing attributes or malformed data.
 pub fn read_finder_xattrs(path: &Path) -> (Vec<String>, Option<String>) {
     const TAGS_ATTR: &[u8] = b"com.apple.metadata:_kMDItemUserTags\0";
