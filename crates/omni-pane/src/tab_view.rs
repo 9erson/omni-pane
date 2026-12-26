@@ -804,6 +804,13 @@ impl TabView {
     }
 
     /// The spreadsheet view, for #417 windowed tests and dispatch seams.
+    pub(super) fn as_image(&self) -> Option<&Entity<ImageView>> {
+        match self {
+            Self::Image(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn as_doc(&self) -> Option<&Entity<DocxView>> {
         match self {
             Self::Doc(view) => Some(view),

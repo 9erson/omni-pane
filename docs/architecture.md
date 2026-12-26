@@ -439,7 +439,7 @@ Spreadsheet saves are lossless-only: `SheetView::save_edits` refuses (with an ex
 
 ## Tab footer and inspector preview cards
 
-Tab footer and inspector preview cards consume the typed `omni_core::tab_footer::TabSummary` descriptor emitted by `TabView::summary` instead of scraping display metadata strings.
+Tab footer and inspector preview cards consume the typed `omni_core::tab_footer::TabSummary` descriptor emitted by `TabView::summary` instead of scraping display metadata strings. An image's card draws through the viewer's own image cache, so it follows a save or an outside change; GPUI's global cache is keyed by path and would keep the old picture.
 
 ## Spreadsheets: CSV/TSV grid
 

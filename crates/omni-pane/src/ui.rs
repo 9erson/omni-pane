@@ -1660,7 +1660,20 @@ impl Render for Workspace {
                                         .items_center()
                                         .justify_center()
                                         .child(gpui::StyledImage::object_fit(
-                                            gpui::img(path).w_full().h_full(),
+                                            // The viewer's own copy: GPUI's
+                                            // is keyed by path alone, so it
+                                            // would outlive a save.
+                                            match self
+                                                .views
+                                                .get(&current_id)
+                                                .and_then(|view| view.as_image())
+                                            {
+                                                Some(view) => gpui::img(path)
+                                                    .image_cache(view.read(cx).image_cache()),
+                                                None => gpui::img(path),
+                                            }
+                                            .w_full()
+                                            .h_full(),
                                             gpui::ObjectFit::Contain,
                                         )),
                                 )

@@ -2408,6 +2408,11 @@ impl ImageView {
         self.svg_preview_image.as_ref()
     }
 
+    /// The decoded file, dropped whenever it is saved or reloaded.
+    pub(super) fn image_cache(&self) -> &Entity<BoundedTabImageCache> {
+        &self.cache
+    }
+
     /// Safe Inspector preview (#378): a loaded SVG tab hands its already
     /// rasterized `Arc<RenderImage>` through so the Inspector never invokes
     /// GPUI's unguarded image loader on SVG files. While loading or in an

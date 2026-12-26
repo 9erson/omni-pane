@@ -2460,3 +2460,22 @@ fn dragging_instant_alpha_adjusts_the_tolerance(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| view.read(cx).selection_bounds()), None);
 }
+
+/// GPUI's global image cache is keyed by path alone, so a preview drawn
+/// through it would keep showing the picture from before a save.
+#[gpui::test]
+fn the_inspector_preview_never_uses_the_global_image_cache(cx: &mut TestAppContext) {
+    let h = harness(cx, "inspector", "a.png", |dir| {
+        png(&dir.join("a.png"), 8, 4)
+    });
+    if !h.workspace.read_with(cx, |ws, _| ws.state.inspector()) {
+        h.run_window(cx, Command::Inspector);
+    }
+    for _ in 0..3 {
+        let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        visual.run_until_parked();
+    }
+    let source = gpui::ImageSource::from(h.dir.join("a.png"));
+    cx.update(|cx| assert!(!source.is_asset_cached(cx)));
+}
