@@ -69,25 +69,44 @@ pub(crate) fn keyboard_moves() -> Receiver<()> {
     moves
 }
 
+thread_local! {
+    /// The window classes that report to [`keyboard_moves`], each with the
+    /// `makeFirstResponder:` it had before.
+    static HOOKED: RefCell<Vec<(&'static AnyClass, MakeFirstResponder)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 /// Have the window's class report first responder changes to
 /// [`keyboard_moves`].
 ///
-/// The method goes on the class, unlike those [`extend`] gives a view. AppKit
-/// observes a window from the moment it exists, and key-value observing files
-/// each observer under the window's class: give the window another class and
-/// its `dealloc` throws for want of the observers it means to remove.
+/// The method is replaced on the class, unlike those [`extend`] gives a view.
+/// AppKit observes a window from the moment it exists, and key-value observing
+/// files each observer under the window's class: give the window another class
+/// and its `dealloc` throws for want of the observers it means to remove.
+/// GPUI's window classes have a `makeFirstResponder:` of their own, so adding
+/// one would do nothing; it is kept and called.
 fn hear_keyboard_moves(window: &NSWindow) {
+    let selector = sel!(makeFirstResponder:);
     let hook: MakeFirstResponder = make_first_responder;
     // `-class` rather than `AnyObject::class`, which would answer with the
     // class key-value observing puts on top.
-    // SAFETY: the encoding matches `make_first_responder` and the signature
-    // AppKit declares. A class that already has the method keeps it.
+    let class: &'static AnyClass = unsafe { msg_send![window, class] };
+    debug_assert!(!std::ptr::eq(class, NSWindow::class()), "not AppKit's own");
+    let original = class
+        .instance_method(selector)
+        .expect("every window has this method")
+        .implementation();
+    if original as usize == hook as usize {
+        return;
+    }
+    // SAFETY: both implementations have the encoding and the signature AppKit
+    // declares for this selector.
     unsafe {
-        let class: &AnyClass = msg_send![window, class];
-        debug_assert!(!std::ptr::eq(class, NSWindow::class()), "not AppKit's own");
-        objc2::ffi::class_addMethod(
+        let original = std::mem::transmute::<Imp, MakeFirstResponder>(original);
+        HOOKED.with_borrow_mut(|all| all.push((class, original)));
+        objc2::ffi::class_replaceMethod(
             std::ptr::from_ref(class).cast_mut(),
-            sel!(makeFirstResponder:),
+            selector,
             std::mem::transmute::<MakeFirstResponder, Imp>(hook),
             c"B@:@".as_ptr(),
         );
@@ -110,17 +129,18 @@ unsafe extern "C-unwind" fn make_first_responder(
     responder: *mut AnyObject,
 ) -> Bool {
     // SAFETY: AppKit sends this to a live window.
-    let window = unsafe { &*window };
-    let hook: MakeFirstResponder = make_first_responder;
-    // The nearest class above this method, which subclasses inherit.
-    let next = std::iter::successors(Some(window.class()), |class| class.superclass())
-        .find(|class| {
-            class
-                .instance_method(selector)
-                .is_none_or(|method| method.implementation() as usize != hook as usize)
+    let class = unsafe { &*window }.class();
+    // Key-value observing may have put a class on top of the hooked one.
+    let original = HOOKED.with_borrow(|all| {
+        std::iter::successors(Some(class), |class| class.superclass()).find_map(|class| {
+            all.iter()
+                .find(|(hooked, _)| std::ptr::eq(*hooked, class))
+                .map(|(_, original)| *original)
         })
-        .unwrap_or(NSWindow::class());
-    let moved = unsafe { msg_send![super(window, next), makeFirstResponder: responder] };
+    });
+    let original = original.expect("only hooked classes have this method");
+    // SAFETY: this is what the class would have run with the same arguments.
+    let moved = unsafe { original(window, selector, responder) };
     KEYBOARD_MOVED.with_borrow_mut(|all| {
         all.retain(|moved| !moved.is_closed());
         for moved in all {

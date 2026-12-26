@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use gpui::accesskit::{
     ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Rect, Role, Tree, TreeId,
     TreeUpdate,
@@ -5,7 +7,9 @@ use gpui::accesskit::{
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
-use objc2_app_kit::{NSBackingStoreType, NSTextView, NSView, NSWindow, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSBackingStoreType, NSResponder, NSTextView, NSView, NSWindow, NSWindowStyleMask,
+};
 use objc2_foundation::{
     NSArray, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSPoint,
     NSRect, NSSize, NSString,
@@ -91,12 +95,25 @@ fn is_painted(found: *mut AnyObject) -> bool {
     unsafe { found.as_ref() }.is_some_and(|found| found.class().name() == c"AccessKitNode")
 }
 
-// GPUI's windows have a class of their own too.
+thread_local! {
+    /// How often the window's own `makeFirstResponder:` ran.
+    static OWN_METHOD_RAN: Cell<usize> = const { Cell::new(0) };
+}
+
+// GPUI's windows have a class of their own too, with this method on it.
 objc2::define_class!(
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
     #[name = "EmbeddingTestWindow"]
     struct TestWindow;
+
+    impl TestWindow {
+        #[unsafe(method(makeFirstResponder:))]
+        fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
+            OWN_METHOD_RAN.set(OWN_METHOD_RAN.get() + 1);
+            unsafe { msg_send![super(self), makeFirstResponder: responder] }
+        }
+    }
 );
 
 pub(crate) fn embedded_views(mtm: MainThreadMarker) {
@@ -147,8 +164,14 @@ pub(crate) fn embedded_views(mtm: MainThreadMarker) {
     let video = text_view("video", rect(0., 200., 100., 100.), mtm);
     host.addSubview(&web);
     host.addSubview(&video);
+    OWN_METHOD_RAN.set(0);
     assert!(window.makeFirstResponder(Some(&web)));
     assert!(moves.try_recv().is_ok(), "the keyboard moved to the page");
+    assert_eq!(
+        OWN_METHOD_RAN.get(),
+        1,
+        "the window's own method still runs"
+    );
     assert!(super::has_keyboard(&web) && !super::has_keyboard(&video));
     assert!(window.makeFirstResponder(None));
     assert!(moves.try_recv().is_ok() && !super::has_keyboard(&web));
