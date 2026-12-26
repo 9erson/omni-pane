@@ -54,23 +54,87 @@ pub fn read_table(text: &str, delimiter: Option<char>) -> Result<Rows> {
     Ok(rows)
 }
 
-fn needs_quoting(cell: &str, delimiter: char, delim_byte: Option<u8>) -> bool {
-    if let Some(d) = delim_byte {
-        cell.as_bytes()
-            .iter()
-            .any(|&b| b == d || b == b'"' || b == b'\n' || b == b'\r')
-    } else {
-        cell.contains([delimiter, '"', '\n', '\r'])
+#[inline]
+fn build_quote_table(delim: u8) -> [bool; 256] {
+    let mut table = [false; 256];
+    table[delim as usize] = true;
+    table[b'"' as usize] = true;
+    table[b'\n' as usize] = true;
+    table[b'\r' as usize] = true;
+    table
+}
+
+#[inline]
+fn write_quoted_tail(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            out.extend_from_slice(&bytes[start..i + 1]);
+            out.push(b'"');
+            start = i + 1;
+        }
     }
+    out.extend_from_slice(&bytes[start..]);
+}
+
+#[inline]
+fn write_quoted_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    write_quoted_tail(out, bytes);
+    out.push(b'"');
 }
 
 pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, ending: &str) -> String {
     let delim_byte = delimiter.is_ascii().then_some(delimiter as u8);
-    let extra = if quote_all { 3 } else { 1 };
+    let extra = if quote_all { 3 } else { 2 };
     let estimated: usize = rows
         .iter()
         .map(|row| row.iter().map(|cell| cell.len() + extra).sum::<usize>() + ending.len())
         .sum();
+    let ending_bytes = ending.as_bytes();
+    if let Some(d) = delim_byte {
+        let quote_table = build_quote_table(d);
+        let mut out: Vec<u8> = Vec::with_capacity(estimated);
+        for row in rows {
+            // A lone empty cell would otherwise read back as a blank line.
+            let lone_empty = row.len() == 1 && row[0].is_empty();
+            if quote_all || lone_empty {
+                for (i, cell) in row.iter().enumerate() {
+                    if i > 0 {
+                        out.push(d);
+                    }
+                    write_quoted_bytes(&mut out, cell.as_bytes());
+                }
+            } else {
+                for (i, cell) in row.iter().enumerate() {
+                    if i > 0 {
+                        out.push(d);
+                    }
+                    let bytes = cell.as_bytes();
+                    let mut special = None;
+                    for (j, &b) in bytes.iter().enumerate() {
+                        if quote_table[b as usize] {
+                            special = Some((j, b));
+                            break;
+                        }
+                    }
+                    if let Some((j, b)) = special {
+                        out.push(b'"');
+                        out.extend_from_slice(&bytes[..j + 1]);
+                        if b == b'"' {
+                            out.push(b'"');
+                        }
+                        write_quoted_tail(&mut out, &bytes[j + 1..]);
+                        out.push(b'"');
+                    } else {
+                        out.extend_from_slice(bytes);
+                    }
+                }
+            }
+            out.extend_from_slice(ending_bytes);
+        }
+        return String::from_utf8(out).expect("delimited table output is valid UTF-8");
+    }
     let mut out = String::with_capacity(estimated);
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -80,7 +144,7 @@ pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, endin
             // A lone empty cell would otherwise read back as a blank line.
             if quote_all
                 || (row.len() == 1 && cell.is_empty())
-                || needs_quoting(cell, delimiter, delim_byte)
+                || cell.contains([delimiter, '"', '\n', '\r'])
             {
                 out.push('"');
                 let mut rest = cell.as_str();
