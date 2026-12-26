@@ -259,3 +259,21 @@ fn undo_and_redo_put_the_caret_where_the_text_changed(cx: &mut TestAppContext) {
     h.keys(cx, "cmd-shift-z");
     assert_eq!(h.editor(cx), ("abone\ntwo\n".into(), 2));
 }
+
+#[gpui::test]
+fn opening_an_open_image_again_activates_its_tab(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let image = h.file("a.png", "");
+    image::RgbImage::new(8, 4).save(&image).unwrap();
+    let note = h.file("note.txt", "note");
+    let tabs = |cx: &mut TestAppContext| h.workspace.read_with(cx, |ws, _| ws.state.tabs().len());
+    h.open(cx, &image);
+    let shown = h.workspace.read_with(cx, |ws, _| ws.state.current());
+    h.open(cx, &note);
+    let before = tabs(cx);
+    h.open(cx, &image);
+    assert_eq!(tabs(cx), before);
+    assert_eq!(h.workspace.read_with(cx, |ws, _| ws.state.current()), shown);
+    h.run(cx, Command::DuplicateTab);
+    assert_eq!(tabs(cx), before + 1, "asking for a second tab still works");
+}

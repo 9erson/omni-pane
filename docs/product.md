@@ -40,6 +40,8 @@ File > Open Recent lists up to ten recently opened files, newest first, leaving 
 
 ## Export menu, tabs, shortcuts and reopening
 
+Opening a file that is already open, from Finder, the Explorer or a dialog, goes to its tab, whether an editor or a viewer shows it. Duplicate Tab is how to get a second one.
+
 File > Export is a submenu of the separate-output exports the active tab offers right now, with the command palette's names, order and shortcuts.
 
 It currently lists the image exports: Export…, Export as PDF…, Export Current Page, Export All Pages, Export Current Frame as PNG and Convert to PNG, JPEG and WebP, as they apply, plus Export SVG as Vector PDF… on SVG; and the PDF exports: current page and all pages as PNG, page range as PDF, PNG, JPEG or WebP, a multi-page TIFF, extracted embedded images, the document body as Markdown, an archival PDF/A-2b copy, the body as DOCX, tables as XLSX or CSV, a rotated PDF copy, text as TXT and annotations as Markdown; the Word exports (extract text, Markdown, HTML, tables CSV, media ZIP, Save Simplified Copy); and an EPUB book as PDF, text or Markdown or its chapter as text or Markdown.

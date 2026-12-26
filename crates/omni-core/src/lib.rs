@@ -1046,14 +1046,26 @@ impl Session {
         Ok((id, replaced))
     }
 
-    /// The tab currently viewing `path`, if any (editors compare paths).
+    /// The tab showing the file at `path`, if any, in an editor or a viewer.
+    /// The current tab wins, so opening a file shown twice stays put. A JSON
+    /// tree is a second look at a file, not the file, and folders open as
+    /// often as asked.
     pub fn tab_for_path(&self, path: &Path) -> Option<Id> {
-        self.tabs
-            .iter()
-            .find(|(_, t)| {
-                matches!(&t.resource, Resource::Editor(d) if self.docs.get(d).and_then(|doc| doc.path.as_deref()) == Some(path))
-            })
-            .map(|(id, _)| *id)
+        let shows = |id: &Id| match self.tabs.get(id).map(|tab| &tab.resource) {
+            Some(Resource::Editor(doc)) => {
+                self.docs.get(doc).and_then(|doc| doc.path.as_deref()) == Some(path)
+            }
+            Some(Resource::Media {
+                state: MediaState::Json {},
+                ..
+            }) => false,
+            Some(Resource::Media { path: shown, .. } | Resource::File(shown)) => shown == path,
+            _ => false,
+        };
+        let current = self.layout.pane(self.active).active;
+        Some(current)
+            .filter(shows)
+            .or_else(|| self.tabs.keys().copied().find(shows))
     }
 
     /// Clear the preview flag on `id` (a non-preview open of an open file).
@@ -2485,6 +2497,31 @@ mod open_flow_tests {
         assert_eq!(found, Some(tab), "the same path finds the same tab");
         s.clear_preview(tab);
         assert!(!s.tabs[&tab].preview);
+    }
+
+    #[test]
+    fn tab_for_path_finds_viewers_and_prefers_the_current_duplicate() {
+        let mut s = Session::default();
+        let image = |path: &str| Resource::Media {
+            path: PathBuf::from(path),
+            state: MediaState::for_kind(ViewerKind::Image),
+        };
+        let (first, _) = s.append_to_active(image("/tmp/a.png"), false);
+        assert_eq!(s.tab_for_path(Path::new("/tmp/a.png")), Some(first));
+        let second = s.duplicate_tab(first, image("/tmp/a.png")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(s.current(), second);
+        assert_eq!(s.tab_for_path(Path::new("/tmp/a.png")), Some(second));
+        let (big, _) = s.append_to_active(Resource::File("/tmp/big.log".into()), false);
+        assert_eq!(s.tab_for_path(Path::new("/tmp/big.log")), Some(big));
+        let json = Resource::Media {
+            path: PathBuf::from("/tmp/a.json"),
+            state: MediaState::Json {},
+        };
+        s.append_to_active(json, false);
+        assert_eq!(s.tab_for_path(Path::new("/tmp/a.json")), None);
+        s.append_to_active(Resource::Directory("/tmp".into()), false);
+        assert_eq!(s.tab_for_path(Path::new("/tmp")), None);
     }
 
     #[test]
