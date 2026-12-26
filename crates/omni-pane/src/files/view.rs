@@ -2820,6 +2820,7 @@ impl Files {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
+            .shadow_lg()
             .child(
                 div()
                     .truncate()
@@ -2840,25 +2841,22 @@ impl Files {
                     .child(LiveRegion::new("add-folder-error-text", err.clone()).assertive()),
             );
         }
-        card.child(
-            div()
-                .flex()
-                .gap_1()
-                .child(
-                    crate::ui::labeled_button("add-folder-add", gpui_component::Size::Small)
-                        .primary()
-                        .label("Add")
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            let value = this.add_input.read(cx).value().to_string();
-                            this.submit_add_dialog(&value, w, cx);
-                        })),
-                )
-                .child(
-                    crate::ui::labeled_button("add-folder-cancel", gpui_component::Size::Small)
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx))),
-                ),
-        )
+        // Spec #778: the dialog action row — Cancel first, the main action
+        // last, right-aligned.
+        card.child(crate::ui::action_row(vec![
+            crate::ui::labeled_button("add-folder-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, w, cx| this.cancel_add_dialog(w, cx)))
+                .into_any_element(),
+            crate::ui::labeled_button("add-folder-add", gpui_component::Size::Small)
+                .primary()
+                .label("Add")
+                .on_click(cx.listener(|this, _, w, cx| {
+                    let value = this.add_input.read(cx).value().to_string();
+                    this.submit_add_dialog(&value, w, cx);
+                }))
+                .into_any_element(),
+        ]))
         .into_any_element()
     }
 

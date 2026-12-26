@@ -477,6 +477,7 @@ impl ImageView {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().popover)
+            .shadow_lg()
             .text_size(px(13.))
             .child(
                 div()
@@ -519,33 +520,24 @@ impl ImageView {
                         .on_press(cx.listener(|this, _, window, cx| this.adjust_reset(window, cx))),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-adjust-apply",
-                            gpui_component::Size::Small,
-                        )
-                        .primary()
-                        .label("Apply")
-                        .on_press_unless(
-                            panel.draft.is_neutral(),
-                            cx.listener(|this, _, window, cx| this.adjust_apply(window, cx)),
-                        ),
+            // Spec #778: the dialog action row — Cancel first, the main
+            // action last, right-aligned.
+            .child(crate::ui::action_row(vec![
+                crate::ui::labeled_button("image-adjust-cancel", gpui_component::Size::Small)
+                    .label("Cancel")
+                    .on_press(
+                        cx.listener(|this, _, window, cx| this.close_adjust_panel(window, cx)),
                     )
-                    .child(
-                        crate::ui::labeled_button(
-                            "image-adjust-cancel",
-                            gpui_component::Size::Small,
-                        )
-                        .label("Cancel")
-                        .on_press(
-                            cx.listener(|this, _, window, cx| this.close_adjust_panel(window, cx)),
-                        ),
-                    ),
-            );
+                    .into_any_element(),
+                crate::ui::labeled_button("image-adjust-apply", gpui_component::Size::Small)
+                    .primary()
+                    .label("Apply")
+                    .on_press_unless(
+                        panel.draft.is_neutral(),
+                        cx.listener(|this, _, window, cx| this.adjust_apply(window, cx)),
+                    )
+                    .into_any_element(),
+            ]));
         Some(
             div()
                 .absolute()
