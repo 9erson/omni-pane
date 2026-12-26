@@ -252,7 +252,13 @@ pub fn load(path: &Path) -> Result<RgbaImage, String> {
     if source_format_for(path).is_some_and(SourceImageFormat::is_native_decode_only) {
         return Ok(decode_native_image(path, None)?.into_rgba8());
     }
-    let (w, h) = image::image_dimensions(path).unwrap_or_default();
+    // By content, as decoding goes: a misnamed file must not skip the cap.
+    let (w, h) = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
     if exceeds_pixel_cap(w.into(), h.into()) {
         return Err(crate::image_encode::TOO_LARGE.into());
     }

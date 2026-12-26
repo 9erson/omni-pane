@@ -271,10 +271,7 @@ pub fn png_set_icc_profile(bytes: &[u8], name: &str, profile: &[u8]) -> Option<V
     std::io::Write::write_all(&mut encoder, profile).ok()?;
     data.extend(encoder.finish().ok()?);
 
-    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
-    chunk.extend_from_slice(b"iCCP");
-    chunk.extend_from_slice(&data);
-    chunk.extend_from_slice(&crc32fast::hash(&data).to_be_bytes());
+    let chunk = crate::image_container::png_chunk(b"iCCP", &data);
 
     let ihdr_end = 8 + 12 + 13; // signature + IHDR chunk
     let mut out = Vec::with_capacity(bytes.len() + chunk.len());
@@ -621,6 +618,18 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Jpeg)
             .unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn the_written_iccp_chunk_has_a_valid_crc() {
+        let bytes = png_with_icc(&mluc_profile("Display P3"));
+        let (chunks, _) = crate::image_container::png_chunks(&bytes).unwrap();
+        for chunk in chunks {
+            assert_eq!(
+                crate::image_container::png_chunk(&chunk.kind, &bytes[chunk.data]),
+                bytes[chunk.whole]
+            );
+        }
     }
 
     // --- header + description parsing ---

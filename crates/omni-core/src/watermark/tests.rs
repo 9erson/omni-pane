@@ -192,3 +192,20 @@ fn every_watermarkable_format_gets_a_marked_copy_and_keeps_its_original() {
         assert_eq!(std::fs::read(&item.source).unwrap(), original);
     }
 }
+
+#[test]
+fn a_misnamed_oversized_image_is_refused_by_the_pixel_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    // A PNG header declaring 10000x10000, under a JPEG name.
+    let path = dir.path().join("huge.jpg");
+    let mut ihdr = Vec::new();
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend(10_000u32.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend(crate::image_container::png_chunk(b"IHDR", &ihdr));
+    bytes.extend(crate::image_container::png_chunk(b"IDAT", &[]));
+    bytes.extend(crate::image_container::png_chunk(b"IEND", &[]));
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(load(&path).unwrap_err(), crate::image_encode::TOO_LARGE);
+}

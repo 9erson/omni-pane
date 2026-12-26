@@ -332,7 +332,7 @@ fn xlsx<R: Read + Seek>(
                     insert(
                         &mut hidden.cols,
                         min - 1,
-                        (max + 1).saturating_sub(min),
+                        max.saturating_add(1).saturating_sub(min),
                         &cols,
                     );
                 }
@@ -421,6 +421,34 @@ mod tests {
         assert_eq!(hidden.cols, BTreeSet::from([1, 2]));
         assert_eq!(hidden.rows, BTreeSet::from([3, 4]));
         assert_eq!(read(&path, "Missing", 0..5, 0..5), None);
+    }
+
+    #[test]
+    fn xlsx_column_span_ending_at_u32_max_does_not_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, xml) in [
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheet name="S" r:id="rId1"/></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="sheet.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/sheet.xml",
+                r#"<worksheet><col min="2" max="4294967295" hidden="1"/></worksheet>"#,
+            ),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let hidden = read(&path, "S", 0..3, 0..4).unwrap();
+        assert_eq!(hidden.cols, BTreeSet::from([1, 2, 3]));
     }
 
     #[test]

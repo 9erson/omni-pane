@@ -1244,10 +1244,7 @@ pub fn png_set_dpi(bytes: &[u8], dpi: u32) -> Option<Vec<u8>> {
     data.extend_from_slice(&meters.to_be_bytes());
     data.extend_from_slice(&meters.to_be_bytes());
     data.push(1); // unit: meter
-    let mut phys = 9u32.to_be_bytes().to_vec(); // length: 9 data bytes
-    phys.extend_from_slice(b"pHYs");
-    phys.extend_from_slice(&data);
-    phys.extend_from_slice(&crc32fast::hash(&data).to_be_bytes());
+    let phys = crate::image_container::png_chunk(b"pHYs", &data);
     let ihdr_end = 8 + 12 + 13; // signature + IHDR chunk
     let mut out = Vec::with_capacity(bytes.len() + phys.len());
     out.extend_from_slice(&bytes[..ihdr_end]);
@@ -1983,6 +1980,13 @@ mod tests {
         // now says 144 dpi ≈ 5669 px/m.
         let decoded = image::load_from_memory(&injected).unwrap();
         assert_eq!(decoded.dimensions(), (4, 4));
+        let (chunks, _) = crate::image_container::png_chunks(&injected).unwrap();
+        for chunk in chunks {
+            assert_eq!(
+                crate::image_container::png_chunk(&chunk.kind, &injected[chunk.data]),
+                injected[chunk.whole]
+            );
+        }
         let find_phys = |haystack: &[u8]| haystack.windows(4).position(|w| w == b"pHYs");
         let at = find_phys(&injected).unwrap();
         let meters = u32::from_be_bytes(injected[at + 4..at + 8].try_into().unwrap());

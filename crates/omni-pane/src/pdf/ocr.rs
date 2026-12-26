@@ -97,7 +97,11 @@ impl Review {
             }
         }
         let skipped = self.pages.len() - self.scans.len();
-        let mut parts = vec![format!("{} pages recognized", self.scans.len())];
+        let pages = match self.scans.len() {
+            1 => "1 page".into(),
+            n => format!("{n} pages"),
+        };
+        let mut parts = vec![format!("{pages} recognized")];
         if skipped > 0 {
             parts.push(format!("{skipped} with existing text skipped"));
         }
@@ -447,10 +451,15 @@ mod tests {
         };
         assert_eq!(
             review.summary(&[]),
-            "1 pages recognized · 1 with existing text skipped · 85% mean confidence · \
+            "1 page recognized · 1 with existing text skipped · 85% mean confidence · \
              Auto-Detect · Detected French"
         );
         assert_eq!(review.scans[0].text(), "un\ncafé");
+        let two = Review {
+            scans: vec![scan(&[("un", 0.75)]), scan(&[("deux", 0.95)])],
+            ..review
+        };
+        assert!(two.summary(&[]).starts_with("2 pages recognized · "));
     }
 
     #[::core::prelude::v1::test]
