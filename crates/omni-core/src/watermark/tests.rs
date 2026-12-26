@@ -209,3 +209,22 @@ fn a_misnamed_oversized_image_is_refused_by_the_pixel_cap() {
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(load(&path).unwrap_err(), crate::image_encode::TOO_LARGE);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_icns_only_the_system_decodes_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("icon.icns");
+    let mut png = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(128, 128, Rgba([9, 9, 9, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let mut bytes = b"icns".to_vec();
+    bytes.extend((png.len() as u32 + 16).to_be_bytes());
+    bytes.extend(b"ic07");
+    bytes.extend((png.len() as u32 + 8).to_be_bytes());
+    bytes.extend(png);
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(load(&path).unwrap().dimensions(), (128, 128));
+}

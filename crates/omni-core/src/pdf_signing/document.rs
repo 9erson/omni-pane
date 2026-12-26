@@ -5,8 +5,8 @@ use super::{Integrity, SignatureReport, Signer, Transport, cms};
 use crate::pdf_markup::markup_bounds_in_points;
 use der::DateTime;
 use lopdf::{
-    Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat,
-    decode_text_string, dictionary, text_string,
+    Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat, dictionary,
+    text_string,
 };
 use std::time::SystemTime;
 
@@ -372,7 +372,7 @@ struct Found {
 
 fn decoded(object: Option<&Object>) -> String {
     object
-        .and_then(|object| decode_text_string(object).ok())
+        .and_then(crate::pdf_archive::text_of)
         .unwrap_or_default()
 }
 

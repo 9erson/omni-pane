@@ -253,16 +253,21 @@ pub fn load(path: &Path) -> Result<RgbaImage, String> {
         return Ok(decode_native_image(path, None)?.into_rgba8());
     }
     // By content, as decoding goes: a misnamed file must not skip the cap.
-    let (w, h) = image::ImageReader::open(path)
+    let header = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?
-        .into_dimensions()
-        .map_err(|e| e.to_string())?;
-    if exceeds_pixel_cap(w.into(), h.into()) {
+        .into_dimensions();
+    if header.is_ok_and(|(w, h)| exceeds_pixel_cap(w.into(), h.into())) {
         return Err(crate::image_encode::TOO_LARGE.into());
     }
-    decode_upright(path)
+    // ICNS, JPEG 2000, PSD and the like have no header `image` reads; the
+    // system decodes them, so cap what comes back.
+    let decoded = decode_upright(path)?;
+    if exceeds_pixel_cap(decoded.width().into(), decoded.height().into()) {
+        return Err(crate::image_encode::TOO_LARGE.into());
+    }
+    Ok(decoded)
 }
 
 /// `mark` turned clockwise about its centre, grown to hold the corners.
