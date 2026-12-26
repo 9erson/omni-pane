@@ -1870,7 +1870,9 @@ font_size = 16
     #[test]
     fn settings_theme_roundtrip() -> Result<()> {
         let settings = Settings {
-            wrap: true,
+            // #733: wrap is read-only legacy — it never serializes, so a
+            // round trip always lands on the default.
+            wrap: false,
             line_numbers: false,
             font_size: 15,
             appearance: Appearance::Dark,
