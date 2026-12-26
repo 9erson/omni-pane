@@ -602,3 +602,46 @@ fn undo_still_restores_the_trashed_item_after_the_advance(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&aside);
 }
+
+/// The doomed path can render in two bands (a favourite plus the workspace
+/// tree). Clicking the *other* band's copy while the deletion runs is a
+/// real choice: the advance must not clobber it with the neighbour.
+#[gpui::test]
+fn a_mid_flight_click_on_the_same_path_in_another_band_is_kept(cx: &mut TestAppContext) {
+    let dir = flat_tree("band");
+    let aside = aside_dir("band");
+    let (window, files, _recorder) = sidebar_window(
+        "band",
+        vec![dir.clone()],
+        |files| files.set_trash_aside_for_test(aside.clone()),
+        cx,
+    );
+    let b = dir.join("b.txt");
+    window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |files, cx| {
+                files.expand_for_test(dir.clone(), cx);
+                // The favourite row gives b.txt a second, selectable copy.
+                files.toggle_favorite(&b, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Select b.txt in the workspace tree, then delete it.
+    click_select(&window, &files, &b, cx);
+    let release = gated_trash(&window, &files, &b, cx);
+    // While the deletion runs, the user clicks the favourite band's copy.
+    window
+        .update(cx, |_, _, cx| {
+            files.update(cx, |files, cx| files.select(&b, RowSection::Favorite, cx));
+        })
+        .unwrap();
+    release.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        selected(&files, cx),
+        Some(b),
+        "the mid-flight click on the favourite copy wins over the advance"
+    );
+}
