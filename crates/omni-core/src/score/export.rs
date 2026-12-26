@@ -81,7 +81,14 @@ pub(super) fn sibling_job(
             let (wanted, bytes) = convert(ctx, source, &text)?;
             ctx.check()?;
             let stage = JobStage::beside(&wanted).map_err(|e| e.to_string())?;
-            let staged = stage.file("score");
+            // Keep the destination's extension on the staged file, so a
+            // crash leftover still reads as the format it holds.
+            let mut name = std::ffi::OsString::from("score");
+            if let Some(ext) = wanted.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            let staged = stage.file(&name.to_string_lossy());
             std::fs::write(&staged, bytes).map_err(|e| e.to_string())?;
             ctx.publish(&staged, &wanted, Collision::NumberFrom(1))?;
             Ok(())
