@@ -54,18 +54,6 @@ pub struct LogConfig {
     pub max_bytes: u64,
 }
 
-impl Default for LogConfig {
-    fn default() -> Self {
-        Self {
-            level: LogLevel::Info,
-            log_to_file: true,
-            log_to_stderr: true,
-            file_path: None,
-            max_bytes: DEFAULT_MAX_LOG_BYTES,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LogEvent {
     pub ts_ms: u64,
@@ -222,14 +210,6 @@ impl Logger {
             config: Mutex::new(config),
             file: Mutex::new(sink),
         }
-    }
-
-    /// Snapshot of the current config (level included).
-    pub fn config(&self) -> LogConfig {
-        self.config
-            .lock()
-            .map(|config| config.clone())
-            .unwrap_or_default()
     }
 
     /// Change the live level filter; takes effect on the next event.
@@ -475,10 +455,8 @@ mod tests {
             max_bytes: DEFAULT_MAX_LOG_BYTES,
         });
         logger.emit(&LogEvent::new(LogLevel::Debug, "t", "a", "first", None));
-        assert_eq!(logger.config().level, LogLevel::Debug);
 
         logger.set_level(LogLevel::Warn);
-        assert_eq!(logger.config().level, LogLevel::Warn);
         logger.emit(&LogEvent::new(LogLevel::Debug, "t", "b", "hidden", None));
         logger.emit(&LogEvent::new(LogLevel::Info, "t", "c", "hidden too", None));
         logger.emit(&LogEvent::new(LogLevel::Warn, "t", "d", "shown", None));

@@ -435,17 +435,7 @@ fn inject_resolution(bytes: Vec<u8>, format: &str, dpi: u32) -> Result<Vec<u8>, 
 /// - otherwise, when the file carried an embedded profile, the normalized
 ///   pixels are tagged sRGB honestly (the original tag described values
 ///   that no longer exist; re-embedding it would lie).
-#[cfg(test)]
-pub(crate) fn inject_color_profile_for_test(
-    bytes: Vec<u8>,
-    format: &str,
-    edits: &omni_core::image_edit::ImageEdits,
-    embedded: Option<&(String, Vec<u8>)>,
-) -> Vec<u8> {
-    inject_color_profile(bytes, format, edits, embedded)
-}
-
-fn inject_color_profile(
+pub(crate) fn inject_color_profile(
     bytes: Vec<u8>,
     format: &str,
     edits: &omni_core::image_edit::ImageEdits,

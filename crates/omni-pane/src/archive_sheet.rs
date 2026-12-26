@@ -150,7 +150,6 @@ fn choice(
         .aria_selected(selected)
         .selected(selected)
         .when(selected, |b| b.primary())
-        .debug_selector(move || format!("archive-{}-{label}", id.0))
         .on_press(cx.listener(move |this, _, _, cx| this.archive_sheet_set(&change, cx)))
 }
 
@@ -235,7 +234,6 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
         many => format!("{} items selected", many.len()),
     };
     div()
-        .debug_selector(|| "archive-sheet".into())
         .w(px(440.))
         .flex()
         .flex_col()

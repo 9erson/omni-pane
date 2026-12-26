@@ -447,27 +447,6 @@ pub fn render_scene(
 }
 
 impl Mesh {
-    /// Transparent RGBA. Use reciprocal distance for depth in perspective.
-    pub fn render(
-        &self,
-        camera: Camera,
-        double_sided: bool,
-        wire: bool,
-        size: usize,
-    ) -> Result<Vec<u8>, &'static str> {
-        render_scene(
-            &[SceneMesh {
-                mesh: self,
-                tint: None,
-            }],
-            &[],
-            camera,
-            double_sided,
-            wire,
-            size,
-        )
-    }
-
     /// #458 surface probe: intersect the ray under a frame pixel with the
     /// loaded triangles, nearest hit wins. Bounded by the mesh's own
     /// triangle cap; doubles as the annotation anchor and orbit pick.
@@ -535,6 +514,25 @@ fn lighting([a, b, c]: [Point; 3], sign: f32, tint: Option<[u8; 4]>) -> [u8; 4] 
 
 #[cfg(test)]
 mod tests {
+    /// Single-mesh frame over the shared [`render_scene`] — the one-mesh
+    /// convenience the old `Mesh::render` offered, kept only for tests.
+    fn render_mesh(
+        mesh: &Mesh,
+        camera: Camera,
+        double_sided: bool,
+        wire: bool,
+        size: usize,
+    ) -> Result<Vec<u8>, &'static str> {
+        render_scene(
+            &[SceneMesh { mesh, tint: None }],
+            &[],
+            camera,
+            double_sided,
+            wire,
+            size,
+        )
+    }
+
     use super::*;
 
     #[test]
@@ -554,7 +552,7 @@ mod tests {
     fn backfaces_and_wireframe_change_center_coverage() {
         let mesh = Mesh::load("OBJ", b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3").unwrap();
         let center = |preset, double, wire| {
-            let frame = mesh.render(Camera::new(preset), double, wire, 64).unwrap();
+            let frame = render_mesh(&mesh, Camera::new(preset), double, wire, 64).unwrap();
             frame[(32 * 64 + 32) * 4 + 3]
         };
         assert_eq!(center(CameraPreset::Front, false, false), 255);
@@ -568,9 +566,8 @@ mod tests {
         let vertices = "v -1 -1 1\nv 1 -1 1\nv 0 1 1\nv -1 -1 -1\nv 1 -1 0\nv 0 1 0\n";
         let center = |faces: &str| {
             let mesh = Mesh::load("OBJ", format!("{vertices}{faces}").as_bytes()).unwrap();
-            let image = mesh
-                .render(Camera::new(CameraPreset::Front), false, false, 64)
-                .unwrap();
+            let image =
+                render_mesh(&mesh, Camera::new(CameraPreset::Front), false, false, 64).unwrap();
             image[(32 * 64 + 32) * 4]
         };
         assert_ne!(center("f 1 2 3"), center("f 4 5 6"));
@@ -582,7 +579,7 @@ mod tests {
     fn probe_resolves_the_surface_under_a_rendered_pixel() {
         let mesh = Mesh::load("OBJ", b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3").unwrap();
         let camera = Camera::new(CameraPreset::Front);
-        let frame = mesh.render(camera, false, false, 64).unwrap();
+        let frame = render_mesh(&mesh, camera, false, false, 64).unwrap();
         assert_eq!(
             frame[(32 * 64 + 32) * 4 + 3],
             255,
@@ -652,7 +649,7 @@ mod tests {
             let (x, y, h) = found.expect("some pixel resolves after pan and zoom");
             assert!(h.normal.iter().all(|n| n.is_finite()));
             // The frame pixel at that coordinate is actually covered.
-            let frame = mesh.render(moved, false, false, 64).unwrap();
+            let frame = render_mesh(&mesh, moved, false, false, 64).unwrap();
             assert_eq!(frame[(y * 64 + x) * 4 + 3], 255, "probe matches render");
         }
     }

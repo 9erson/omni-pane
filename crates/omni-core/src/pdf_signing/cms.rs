@@ -505,7 +505,7 @@ fn request_token(transport: &Transport<'_>, signature: &[u8]) -> Result<Vec<u8>,
 
 /// A timestamp token over `request`'s imprint and nonce, signed by `signer`:
 /// what an authority would answer. Used to test the exchange offline.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn tsa_token(signer: &dyn Signer, request: &[u8], time: &str) -> Result<Vec<u8>, String> {
     let fail = |_| BUILD.to_owned();
     let fields = values(request)?;
@@ -559,7 +559,7 @@ pub fn tsa_token(signer: &dyn Signer, request: &[u8], time: &str) -> Result<Vec<
 }
 
 /// Wrap a token in a granted `TimeStampResp`, for the same tests.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn timestamp_reply(token: &[u8]) -> Vec<u8> {
     sequence(&[sequence(&[tlv(0x02, &[0])]), token.to_vec()])
 }

@@ -405,7 +405,7 @@ fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
                 let inputs = {
                     let schema = sheet.schema.clone();
                     let values = sheet.values.clone();
-                    crate::convert_sheet::build_field_inputs_for_test(&schema, &values, window, cx)
+                    crate::convert_sheet::build_field_inputs(&schema, &values, window, cx)
                 };
                 let Some(Overlay::Convert(sheet)) = ws.overlay_mut() else {
                     panic!("expected ConvertSheet");

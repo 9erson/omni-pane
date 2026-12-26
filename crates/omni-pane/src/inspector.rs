@@ -46,17 +46,6 @@ impl InspectorSections {
     }
 }
 
-/// #309: GPUI-free Inspector target resolution. The ephemeral Get Info
-/// inspected-path override wins when set; once cleared, the Inspector
-/// falls back cleanly to the active tab's path.
-#[cfg(test)]
-pub(crate) fn inspector_target<'a>(
-    inspected_override: Option<&'a Path>,
-    active_tab_path: Option<&'a Path>,
-) -> Option<&'a Path> {
-    inspected_override.or(active_tab_path)
-}
-
 /// #513: GPUI-free descriptor for the Inspector quick-actions row
 /// (Show in Finder, Quick Look, Trash). Hidden for pathless scratchpads and
 /// while a multi-selection summary replaces single-target content; disabled
@@ -691,23 +680,6 @@ mod sections_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #309: GPUI-free target resolution — the ephemeral Get Info override
-    /// wins; once cleared, resolution falls back cleanly to the active tab.
-    #[test]
-    fn target_resolution_prefers_the_override_over_the_active_tab() {
-        let o = Path::new("/tmp/selected.txt");
-        let a = Path::new("/tmp/active.md");
-        assert_eq!(inspector_target(Some(o), Some(a)), Some(o));
-        assert_eq!(inspector_target(Some(o), None), Some(o));
-    }
-
-    #[test]
-    fn target_resolution_falls_back_to_the_active_tab_once_cleared() {
-        let a = Path::new("/tmp/active.md");
-        assert_eq!(inspector_target(None, Some(a)), Some(a));
-        assert_eq!(inspector_target(None, None), None);
-    }
 
     fn entry(is_dir: bool, bytes: Option<u64>) -> SummaryEntry {
         SummaryEntry { is_dir, bytes }

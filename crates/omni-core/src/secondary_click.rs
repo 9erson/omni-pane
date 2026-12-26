@@ -26,10 +26,12 @@ pub struct PointerModifiers {
 }
 
 impl PointerModifiers {
-    pub fn none() -> Self {
+    #[cfg(test)]
+    fn none() -> Self {
         Self::default()
     }
-    pub fn control() -> Self {
+    #[cfg(test)]
+    fn control() -> Self {
         Self {
             control: true,
             ..Self::default()
