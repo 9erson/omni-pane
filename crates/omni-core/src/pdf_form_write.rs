@@ -6,6 +6,7 @@
 //! appearance here, so every renderer and the flattened copy show it.
 
 use crate::pdf_forms::FormFieldValue;
+use crate::pdf_markup_record::inherited;
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream, decode_text_string, dictionary, text_string,
 };
@@ -126,18 +127,6 @@ fn dict_mut(doc: &mut Document, id: ObjectId) -> Result<&mut Dictionary, String>
 
 fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
     doc.dereference(object).ok().map(|(_, object)| object)
-}
-
-/// `key` on the field or the nearest ancestor that carries it.
-fn inherited<'a>(doc: &'a Document, id: ObjectId, key: &[u8]) -> Option<&'a Object> {
-    let mut current = dict(doc, id)?;
-    for _ in 0..16 {
-        if let Ok(value) = current.get(key) {
-            return resolve(doc, value);
-        }
-        current = dict(doc, current.get(b"Parent").ok()?.as_reference().ok()?)?;
-    }
-    None
 }
 
 fn references(doc: &Document, object: Option<&Object>) -> Vec<ObjectId> {

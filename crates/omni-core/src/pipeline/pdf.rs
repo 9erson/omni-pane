@@ -7,6 +7,7 @@ use std::path::Path;
 use lopdf::{Document, ObjectId, Stream, dictionary};
 
 use crate::convert::FormatId;
+use crate::images_to_pdf::image_dictionary;
 use crate::media_transforms::{
     SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, exif_orientation,
     source_format_for, strip_jpeg_metadata_lossless,
@@ -123,7 +124,8 @@ fn image_page(doc: &mut Document, path: &Path, pages_id: ObjectId) -> Result<Obj
         .flatten();
     let (width, height, image) = match jpeg {
         Some((w, h, space, bytes)) => {
-            let dict = image_dictionary(w, h, space, Some("DCTDecode"));
+            let mut dict = image_dictionary(w, h, space);
+            dict.set("Filter", "DCTDecode");
             (w, h, Stream::new(dict, bytes).with_compression(false))
         }
         None => {
@@ -139,7 +141,7 @@ fn image_page(doc: &mut Document, path: &Path, pages_id: ObjectId) -> Result<Obj
             let (w, h) = rgba.dimensions();
             let rgb = crate::image_export::flatten(rgba, [255, 255, 255]);
             let pixels: Vec<u8> = rgb.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            let mut stream = Stream::new(image_dictionary(w, h, "DeviceRGB", None), pixels);
+            let mut stream = Stream::new(image_dictionary(w, h, "DeviceRGB"), pixels);
             stream.compress().map_err(|e| e.to_string())?;
             (w, h, stream)
         }
@@ -154,24 +156,4 @@ fn image_page(doc: &mut Document, path: &Path, pages_id: ObjectId) -> Result<Obj
         "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image } },
         "Contents" => content,
     }))
-}
-
-fn image_dictionary(
-    width: u32,
-    height: u32,
-    space: &str,
-    filter: Option<&str>,
-) -> lopdf::Dictionary {
-    let mut dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => width,
-        "Height" => height,
-        "BitsPerComponent" => 8,
-        "ColorSpace" => space,
-    };
-    if let Some(filter) = filter {
-        dict.set("Filter", filter);
-    }
-    dict
 }

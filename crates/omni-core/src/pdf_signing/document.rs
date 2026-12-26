@@ -3,6 +3,8 @@
 
 use super::{Integrity, SignatureReport, Signer, Transport, cms};
 use crate::pdf_markup::markup_bounds_in_points;
+use crate::pdf_markup_record::inherited;
+use crate::pdf_stamp::write::page_box;
 use der::DateTime;
 use lopdf::{
     Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat, dictionary,
@@ -32,22 +34,6 @@ pub struct SignOptions {
     pub time: SystemTime,
 }
 
-fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
-    let mut node = doc.get_dictionary(page).ok()?;
-    for _ in 0..64 {
-        if let Ok(value) = node.get(key) {
-            return doc.dereference(value).ok().map(|(_, v)| v);
-        }
-        node = doc
-            .dereference(node.get(b"Parent").ok()?)
-            .ok()?
-            .1
-            .as_dict()
-            .ok()?;
-    }
-    None
-}
-
 /// The widget rectangle and appearance for a visible signature.
 fn appearance(
     doc: &Document,
@@ -56,24 +42,11 @@ fn appearance(
     lines: &[String],
 ) -> Result<([f64; 4], Stream), String> {
     let bad = || "Cannot place the signature on that page".to_owned();
-    let boxed = |key: &[u8]| {
-        let values = inherited(doc, page, key)?.as_array().ok()?;
-        let n: Vec<f64> = values
-            .iter()
-            .filter_map(|v| doc.dereference(v).ok()?.1.as_float().ok().map(f64::from))
-            .collect();
-        (n.len() == 4).then(|| {
-            (
-                n[0].min(n[2]),
-                n[1].min(n[3]),
-                n[0].max(n[2]),
-                n[1].max(n[3]),
-            )
-        })
-    };
-    let visible = boxed(b"CropBox")
-        .or_else(|| boxed(b"MediaBox"))
+    // Deliberately not `frame`: no clip to the media box, and no box is an error.
+    let [l, b, r, t] = page_box(doc, page, b"CropBox")
+        .or_else(|| page_box(doc, page, b"MediaBox"))
         .ok_or_else(bad)?;
+    let visible = (l, b, r, t);
     let turns = inherited(doc, page, b"Rotate")
         .and_then(|r| r.as_i64().ok())
         .unwrap_or(0)

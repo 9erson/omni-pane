@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::jobs::{JobContext, JobItemOutcome, JobStage};
+use crate::pdf_markup_record::inherited;
 
 pub const PROTECTED: &str = "Protected PDF is view only";
 pub const NO_IMAGES: &str = "No embedded images found on these pages";
@@ -99,19 +100,6 @@ fn as_dict<'a>(doc: &'a Document) -> impl Fn(&'a Object) -> Option<&'a Dictionar
         Object::Stream(stream) => Some(&stream.dict),
         _ => None,
     }
-}
-
-/// A page attribute, looked up through the page tree.
-pub(crate) fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
-    let mut id = page;
-    for _ in 0..32 {
-        let dict = doc.get_dictionary(id).ok()?;
-        if let Ok(value) = dict.get(key) {
-            return Some(value);
-        }
-        id = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
-    }
-    None
 }
 
 struct Walk<'a, 'f> {

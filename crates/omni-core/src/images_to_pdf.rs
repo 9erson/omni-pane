@@ -195,7 +195,7 @@ struct Picture {
     size: (f64, f64),
 }
 
-fn image_dictionary(width: u32, height: u32, space: &str) -> lopdf::Dictionary {
+pub(crate) fn image_dictionary(width: u32, height: u32, space: &str) -> lopdf::Dictionary {
     dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
