@@ -63,16 +63,7 @@ impl Favorites {
     /// Atomically save to `path`: temp file + rename in the same directory,
     /// so a failed save never leaves a partial favorites file.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let mut temp = dir.join(
-            path.file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("favorites")),
-        );
-        temp.set_extension("tmp");
-        std::fs::write(&temp, self.to_json()?)?;
-        std::fs::rename(&temp, path)?;
-        Ok(())
+        crate::explorer_state::save_atomic(path, "favorites", &self.to_json()?)
     }
 
     /// Insertion-order position of `path` under canonicalized matching.

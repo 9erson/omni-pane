@@ -236,6 +236,30 @@ impl ConflictDecisions {
     }
 }
 
+/// Open `archive` within the on-disk cap, returning it rewound along with
+/// the recognized leading bytes.
+fn open_sniffed(archive: &Path) -> Result<(fs::File, Vec<u8>)> {
+    let mut source = fs::File::open(archive)?;
+    let packed = source.metadata()?.len();
+    ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
+    source.rewind()?;
+    let mut head = vec![0u8; 512];
+    let read = source.read(&mut head)?;
+    head.truncate(read);
+    ensure!(listing::recognized(&head), "Not a supported archive");
+    source.rewind()?;
+    Ok((source, head))
+}
+
+/// The one synthetic member of a plain compressed stream.
+fn stream_member_name(archive: &Path) -> String {
+    archive
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("payload")
+        .to_owned()
+}
+
 /// The names among `selection` (empty: every regular, safe member) that
 /// already exist under `destination` (#415). A header-only scan: nothing is
 /// written and the destination is never created. Encrypted members are
@@ -247,15 +271,7 @@ pub fn collisions(
     selection: &[String],
     password: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut source = fs::File::open(archive)?;
-    let packed = source.metadata()?.len();
-    ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
-    source.rewind()?;
-    let mut head = vec![0u8; 512];
-    let read = source.read(&mut head)?;
-    head.truncate(read);
-    ensure!(listing::recognized(&head), "Not a supported archive");
-    source.rewind()?;
+    let (mut source, head) = open_sniffed(archive)?;
 
     let selected = if selection.is_empty() {
         None
@@ -341,11 +357,7 @@ pub fn collisions(
                 .chain(decoder.take(DEFAULT_EXPANDED + listing::TAR_OVERHEAD));
             scan_tar(tar::Archive::new(bounded), &mut consider)?;
         } else {
-            let name = archive
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("payload")
-                .to_owned();
+            let name = stream_member_name(archive);
             consider(&name, true, false);
         }
     }
@@ -1054,15 +1066,7 @@ fn run_stamped(
     progress: &mut dyn FnMut(usize),
     stamps: Option<Vec<(String, Stamp)>>,
 ) -> Result<Extraction> {
-    let mut source = fs::File::open(archive)?;
-    let packed = source.metadata()?.len();
-    ensure!(packed <= listing::PACKED, "Archive exceeds 128 MiB on disk");
-    source.rewind()?;
-    let mut head = vec![0u8; 512];
-    let read = source.read(&mut head)?;
-    head.truncate(read);
-    ensure!(listing::recognized(&head), "Not a supported archive");
-    source.rewind()?;
+    let (source, head) = open_sniffed(archive)?;
 
     let pending = if selection.is_empty() {
         None
@@ -1166,11 +1170,7 @@ fn run_stamped(
         } else {
             // Plain compressed stream: one synthetic member named after the
             // archive stem, so outcomes and the written file agree.
-            let name = archive
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("payload")
-                .to_owned();
+            let name = stream_member_name(archive);
             if runner.cancelled.load(Ordering::Relaxed) {
                 runner.out.cancelled = true;
             } else if runner
