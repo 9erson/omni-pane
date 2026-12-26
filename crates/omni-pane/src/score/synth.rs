@@ -22,7 +22,7 @@ use omni_core::score::{Performance, Sequencer, Sound};
 use std::num::NonZero;
 use std::ptr::{NonNull, null_mut};
 use std::sync::{
-    Arc, Mutex, MutexGuard, PoisonError,
+    Arc, Mutex, MutexGuard, PoisonError, TryLockError,
     atomic::{AtomicBool, Ordering},
     mpsc::{SyncSender, sync_channel},
 };
@@ -98,12 +98,23 @@ pub(super) fn connect(deck: Arc<Deck>) -> Result<(), String> {
     Ok(())
 }
 
-/// Held while an instance starts or goes. macOS aborts the process when the
-/// two overlap (#685), and a closed score is disposed of on its own thread.
+/// Held while an instance starts or goes, and while one is sent a message.
+/// macOS aborts the process when setting one up overlaps the disposal of
+/// another (#685) or a `MusicDeviceMIDIEvent`, and a closed score is disposed
+/// of on its own thread. The audio thread only tries it, and never waits.
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn lifecycle() -> MutexGuard<'static, ()> {
     LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The lock if nobody holds it, without waiting.
+fn try_lifecycle() -> Option<MutexGuard<'static, ()>> {
+    match LIFECYCLE.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// One instance of the system synthesizer, which has sixteen channels.
@@ -182,8 +193,15 @@ impl Synth {
     }
 
     /// Send a MIDI message that takes effect `after` frames into the next
-    /// block.
-    fn send(&mut self, status: u32, channel: u8, data: (u8, u8), after: usize) {
+    /// block. Takes the [`LIFECYCLE`] guard the message must be sent under.
+    fn send(
+        &mut self,
+        _alone: &MutexGuard<'static, ()>,
+        status: u32,
+        channel: u8,
+        data: (u8, u8),
+        after: usize,
+    ) {
         let status = status | u32::from(channel);
         let (first, second) = (u32::from(data.0), u32::from(data.1));
         // SAFETY: the unit is live. A message it refuses is a missing note.
@@ -340,6 +358,7 @@ struct Player {
     block: [f32; BLOCK * 2],
     /// Samples of `block` handed out.
     used: usize,
+    /// Due in this block, or held over while [`LIFECYCLE`] was taken.
     sounds: Vec<(f64, Sound)>,
 }
 
@@ -350,8 +369,11 @@ impl Player {
         let mut synths = (0..channels.synths)
             .map(|_| Synth::new(rate))
             .collect::<Result<Vec<_>, _>>()?;
-        for ((synth, channel), program) in channels.programs {
-            synths[synth].send(PROGRAM, channel, (program, 0), 0);
+        {
+            let alone = lifecycle();
+            for ((synth, channel), program) in channels.programs {
+                synths[synth].send(&alone, PROGRAM, channel, (program, 0), 0);
+            }
         }
         Ok(Self {
             deck,
@@ -382,6 +404,30 @@ impl Player {
         } else {
             self.idle += BLOCK;
         }
+        self.send_due(rate);
+        let mut one = [[0.; BLOCK]; 2];
+        for synth in &mut self.synths {
+            if synth.render(self.frame, &mut one) {
+                for (frame, sum) in self.block.chunks_exact_mut(2).enumerate() {
+                    sum[0] += one[0][frame];
+                    sum[1] += one[1][frame];
+                }
+            }
+        }
+        self.frame += BLOCK as u64;
+    }
+
+    /// Hand the synthesizers what is due. While another thread sets one up or
+    /// disposes of one, the messages wait for a later block instead.
+    fn send_due(&mut self, rate: f64) {
+        if self.sounds.is_empty() {
+            return;
+        }
+        let Some(alone) = try_lifecycle() else {
+            // Late ones sound at once.
+            self.sounds.iter_mut().for_each(|(after, _)| *after = 0.);
+            return;
+        };
         for (after, sound) in self.sounds.drain(..) {
             let after = ((after * rate / 1000.) as usize).min(BLOCK - 1);
             let (part, status, data) = match sound {
@@ -399,19 +445,9 @@ impl Player {
                 None => Some((0, PERCUSSION)),
             };
             if let Some((synth, channel)) = place {
-                self.synths[synth].send(status, channel, data, after);
+                self.synths[synth].send(&alone, status, channel, data, after);
             }
         }
-        let mut one = [[0.; BLOCK]; 2];
-        for synth in &mut self.synths {
-            if synth.render(self.frame, &mut one) {
-                for (frame, sum) in self.block.chunks_exact_mut(2).enumerate() {
-                    sum[0] += one[0][frame];
-                    sum[1] += one[1][frame];
-                }
-            }
-        }
-        self.frame += BLOCK as u64;
     }
 
     fn sample(&mut self) -> Option<f32> {
@@ -462,6 +498,13 @@ mod tests {
     use omni_core::score::{Instrument, PlayedNote};
 
     const RATE: u32 = 44_100;
+
+    /// One test at a time: a synthesizer starting in another test would hold
+    /// this one's notes back, and these listen for them on time.
+    fn serial() -> MutexGuard<'static, ()> {
+        static SERIAL: Mutex<()> = Mutex::new(());
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// A flute's note from 500 ms to 1000 ms, then a drum's at 1500 ms.
     fn deck(instruments: Vec<Instrument>) -> Arc<Deck> {
@@ -515,6 +558,7 @@ mod tests {
 
     #[test]
     fn notes_sound_at_their_time_and_pitch_and_only_while_playing() {
+        let _serial = serial();
         let deck = deck(flute_and_drums());
         let mut source = ScoreSource::new(deck.clone(), RATE).unwrap();
         assert_eq!(loudness(&listen(&mut source, 200)), 0., "paused");
@@ -539,6 +583,7 @@ mod tests {
 
     #[test]
     fn a_muted_part_is_silent_and_the_count_in_is_heard() {
+        let _serial = serial();
         let deck = deck(flute_and_drums());
         let mut source = ScoreSource::new(deck.clone(), RATE).unwrap();
         {
@@ -555,6 +600,7 @@ mod tests {
 
     #[test]
     fn a_closed_deck_ends_its_sound() {
+        let _serial = serial();
         let deck = deck(flute_and_drums());
         let mut source = ScoreSource::new(deck.clone(), RATE).unwrap();
         deck.lock().play();
@@ -581,6 +627,7 @@ mod tests {
 
     #[test]
     fn parts_without_notes_get_no_synthesizer() {
+        let _serial = serial();
         // Listed parts, of which the first and last have notes.
         let deck = deck(vec![Instrument::default(); 400]);
         let source = ScoreSource::new(deck, RATE).unwrap();
@@ -608,14 +655,32 @@ mod tests {
         assert_eq!(given.programs.len(), MAX_SYNTHS * PITCHED);
     }
 
+    /// Starting one, disposing of one and sending to one all take the lock.
+    #[test]
+    fn notes_due_while_a_synthesizer_starts_are_sent_after_it() {
+        let _serial = serial();
+        let deck = deck(flute_and_drums());
+        let mut source = ScoreSource::new(deck.clone(), RATE).unwrap();
+        deck.lock().seek(500.);
+        deck.lock().play();
+        let starting = lifecycle();
+        assert_eq!(loudness(&listen(&mut source, 100)), 0.);
+        assert!(!source.player.as_ref().unwrap().sounds.is_empty());
+        drop(starting);
+        assert!(loudness(&listen(&mut source, 200)) > 0.005);
+    }
+
     /// macOS aborts the process when these overlap (#685).
     #[test]
     fn synthesizers_come_and_go_on_several_threads() {
+        let _serial = serial();
         std::thread::scope(|scope| {
             for _ in 0..6 {
                 scope.spawn(|| {
                     for _ in 0..25 {
-                        drop(Synth::new(RATE).unwrap());
+                        // Sends each part its instrument as it starts.
+                        let parts = deck(flute_and_drums());
+                        drop(ScoreSource::new(parts, RATE).unwrap());
                     }
                 });
             }
@@ -625,6 +690,7 @@ mod tests {
     /// The mixer drops a source that ended on the audio thread.
     #[test]
     fn the_audio_thread_never_frees_the_deck() {
+        let _serial = serial();
         let deck = deck(flute_and_drums());
         let (freed, told) = std::sync::mpsc::channel();
         deck.freed.set(freed).unwrap();
@@ -643,6 +709,7 @@ mod tests {
 
     #[test]
     fn every_pitched_part_has_a_channel_of_its_own() {
+        let _serial = serial();
         let mut instruments = vec![Instrument::default(); 32];
         instruments[3].percussion = true;
         let places: Vec<_> = channels(&all_playing(instruments.clone()))
@@ -672,6 +739,7 @@ mod tests {
     #[test]
     #[ignore = "opens the audio output device"]
     fn the_output_device_drives_the_deck() {
+        let _serial = serial();
         let deck = deck(flute_and_drums());
         {
             let mut sequencer = deck.lock();
