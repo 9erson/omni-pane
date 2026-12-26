@@ -534,14 +534,21 @@ pub fn rename(path: &Path, id: &str, name: &str) -> Result<()> {
     })
 }
 
+/// Trim and validate `recipe` before it is stored; its name may only match
+/// the recipe with the id `except`.
+fn check_recipe(file: &PresetFile, recipe: &mut PipelineRecipe, except: &str) -> Result<()> {
+    recipe.name = checked_name(&recipe.name)?;
+    ensure!(!recipe.steps.is_empty(), "Add at least one step");
+    if file.recipe_name_taken(&recipe.name, except) {
+        bail!("A recipe named “{}” already exists", recipe.name);
+    }
+    Ok(())
+}
+
 /// Save a new pipeline recipe, returning its id. An existing name is refused.
 pub fn add_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
     edit(path, |file| {
-        recipe.name = checked_name(&recipe.name)?;
-        ensure!(!recipe.steps.is_empty(), "Add at least one step");
-        if file.recipe_name_taken(&recipe.name, "") {
-            bail!("A recipe named “{}” already exists", recipe.name);
-        }
+        check_recipe(file, &mut recipe, "")?;
         recipe.id = file.fresh_id(&recipe.name);
         recipe.builtin = false;
         let id = recipe.id.clone();
@@ -560,13 +567,9 @@ pub fn save_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
         return add_recipe(path, recipe);
     }
     edit(path, |file| {
-        recipe.name = checked_name(&recipe.name)?;
-        ensure!(!recipe.steps.is_empty(), "Add at least one step");
-        if file.recipe_name_taken(&recipe.name, &recipe.id) {
-            bail!("A recipe named “{}” already exists", recipe.name);
-        }
-        recipe.builtin = false;
         let id = recipe.id.clone();
+        check_recipe(file, &mut recipe, &id)?;
+        recipe.builtin = false;
         if let Some(saved) = file.pipelines.iter_mut().find(|saved| saved.id == id) {
             *saved = recipe;
         }

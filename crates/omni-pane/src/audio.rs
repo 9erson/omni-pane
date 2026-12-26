@@ -1,6 +1,6 @@
 use super::{Command, name};
 use crate::file_watch::Stamp;
-use crate::save_flow::{SaveFailure, SavePlan};
+use crate::save_flow::{SaveFailure, SaveOutcome, SavePlan};
 use crate::surface_a11y::spoken_time;
 use crate::tab_capabilities::{Activity, TabCapabilities, TabEdits, ViewerVerbs, ZoomGesture};
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
@@ -2266,24 +2266,34 @@ impl AudioView {
                 }
                 Ok(bytes)
             },
-            |this, _cx, result| match result {
-                Ok(outcome) => {
-                    this.shell.load.file_size = outcome.stamp.len;
-                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
-                    if let Some(buf) = this.edit_buffer.as_mut() {
-                        buf.clear_dirty();
-                    }
-                    this.refresh_after_save = !this.editing;
-                    this.edit_status = Some("Saved WAV".into());
-                    Ok(())
-                }
-                Err(failure) => {
-                    let reason = save_failure_reason(failure);
-                    this.edit_status = Some(format!("Save failed · {reason}"));
-                    Err(reason)
-                }
-            },
+            |this, _cx, result| this.finish_save(result, "Saved WAV".into()),
         )
+    }
+
+    /// The completion of both in-place saves: adopt what was written as the
+    /// new baseline, or report why nothing was.
+    fn finish_save(
+        &mut self,
+        result: Result<SaveOutcome, SaveFailure>,
+        saved_status: String,
+    ) -> Result<(), String> {
+        match result {
+            Ok(outcome) => {
+                self.shell.load.file_size = outcome.stamp.len;
+                self.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
+                if let Some(buf) = self.edit_buffer.as_mut() {
+                    buf.clear_dirty();
+                }
+                self.refresh_after_save = !self.editing;
+                self.edit_status = Some(saved_status);
+                Ok(())
+            }
+            Err(failure) => {
+                let reason = save_failure_reason(failure);
+                self.edit_status = Some(format!("Save failed · {reason}"));
+                Err(reason)
+            }
+        }
     }
 
     /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
@@ -2325,22 +2335,8 @@ impl AudioView {
                     .map_err(|e| SaveFailure::failed(e.to_string()))?;
                 ffmpeg_transcode(&format, &edited_wav, verify.as_ref())
             },
-            move |this, _cx, result| match result {
-                Ok(outcome) => {
-                    this.shell.load.file_size = outcome.stamp.len;
-                    this.edit_baseline = Some((outcome.stamp, fingerprint(&outcome.bytes)));
-                    if let Some(buf) = this.edit_buffer.as_mut() {
-                        buf.clear_dirty();
-                    }
-                    this.refresh_after_save = !this.editing;
-                    this.edit_status = Some(format!("Saved {saved_format} in place"));
-                    Ok(())
-                }
-                Err(failure) => {
-                    let reason = save_failure_reason(failure);
-                    this.edit_status = Some(format!("Save failed · {reason}"));
-                    Err(reason)
-                }
+            move |this, _cx, result| {
+                this.finish_save(result, format!("Saved {saved_format} in place"))
             },
         )
     }

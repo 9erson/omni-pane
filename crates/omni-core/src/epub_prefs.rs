@@ -241,16 +241,7 @@ pub fn load_reader_prefs(path: &Path) -> ReaderPreferences {
 /// same directory, then rename over the destination. A failed save never
 /// leaves a partial sidecar — the previous file stays intact.
 pub fn save_reader_prefs(path: &Path, prefs: &ReaderPreferences) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut temp = dir.join(
-        path.file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("prefs")),
-    );
-    temp.set_extension("tmp");
-    std::fs::write(&temp, serde_json::to_vec(prefs)?)?;
-    std::fs::rename(&temp, path)?;
-    Ok(())
+    crate::explorer_state::save_atomic(path, "prefs", &serde_json::to_vec(prefs)?)
 }
 
 #[cfg(test)]

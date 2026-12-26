@@ -68,14 +68,21 @@ pub fn load_explorer_state(path: &Path) -> ExplorerState {
 /// directory, then rename over the destination. A failed save never leaves a
 /// partial state file.
 pub fn save_explorer_state(path: &Path, state: &ExplorerState) -> std::io::Result<()> {
+    save_atomic(path, "state", &serde_json::to_vec(state)?)
+}
+
+/// Write `bytes` to a `.tmp` file beside `path`, then rename it over `path`,
+/// creating the folder first. `fallback` names the temp file when `path` has
+/// no file name.
+pub(crate) fn save_atomic(path: &Path, fallback: &str, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut temp = dir.join(
         path.file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("state")),
+            .unwrap_or_else(|| std::ffi::OsStr::new(fallback)),
     );
     temp.set_extension("tmp");
-    std::fs::write(&temp, serde_json::to_vec(state)?)?;
+    std::fs::write(&temp, bytes)?;
     std::fs::rename(&temp, path)?;
     Ok(())
 }
