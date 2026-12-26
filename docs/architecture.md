@@ -471,6 +471,8 @@ Project-wide find & replace is anchored by `omni-pane::find_roots`, which hosts 
 
 `omni-pane::commands` opens the panel as the window's `FindRoots` overlay (⌘⇧F or the palette; results grouped by file, keyboard- or click-activated); a jump opens the result in the active pane with the file finder's preview semantics and places the editor cursor exactly on the match, and Replace All stages per file through the engine's descending-offset math with dirty and stale guards — one undo entry per rewritten buffer, a disk-baseline buffer for unopened files, and nothing written until the ordinary explicit save runs.
 
+## Session tabs, layout, recents and Zen focus
+
 Tab lifecycle is a Session responsibility: the pure model owns tab records, documents, the layout tree and the active pointers, and exposes intent-named methods (open, insert/activate/append-with-preview, cascading close with plain verdicts, split, move, pin sort, promote) whose mutations keep the invariants by construction; the app shell renders views, applies returned verdicts (dropping views and releasing buffers), and keeps prompts and live-buffer judgments; persist-time validation remains the backstop on store insert and save.
 
 The layout model also carries the pane navigation and arrangement primitives the shell's focus and arrangement commands build on: directional neighbor lookup that climbs to the nearest axis-matching ancestor split, cyclic next/previous over the reading order, wholesale sibling swap, and leaf-count-weighted equalize — each observed and pinned through the model's public surface.
@@ -483,9 +485,13 @@ Text transforms are model work in `omni_core::transforms` (pure, GPUI-free, besi
 
 Section collapse state (Preview, Outline, Metadata) lives in `InspectorSections` on the window's Workspace: default expanded, chevron-toggled, runtime-only and never persisted; a windowed dispatch/collapse test (`inspector_dispatch_test.rs`) pins the defaults. The JSON command gate gains a content-sniff admission for untitled scratchpads (first non-whitespace character `{` or `[`), including Show JSON Tree.
 
+### Closed tabs and draft recovery
+
 Beside it sits the closed-tab stack: ten most-recent-first entries persisted with the session, pushed at the shell's post-consent close funnel, each carrying the removed tab's resource descriptor — file path, scratch number, media path with its persisted viewer state, directory, browser URL or terminal working directory — plus optional draft text for discarded-dirty editors (over one mebibyte dropped on load, over-long stacks trimmed, never rejecting the session). Reopen consumes the front entry and rebuilds through the ordinary insertion path, recreating native resources fresh — a new PTY at the saved directory, a new isolated web view at the saved URL, viewer views from their persisted state — without replaying anything the old tab was doing.
 
 A file-backed entry whose file is genuinely missing still reports and drops so the walk reaches older entries, but a file that exists yet cannot be read as text (over the editor cap, non-UTF-8 or binary content, permissions) is not treated as gone — a GPUI-free `classify_reopen_read` separates the two: a discarded-dirty draft is restored alone as recovery-protected unsaved content, and a draftless entry is rebuilt through the ordinary open with the entry pushed back and reported, so an unreadable file never destroys a kept draft; a reopen of a file already open in another tab activates it in place, pushing a draft-carrying entry back with an `Already open — draft kept` pill.
+
+## Explorer git status badges
 
 The file explorer names changed files with git status dots from `omni-pane::files::git_status`, a GPUI-free module that resolves each browsed root's work tree, runs the read-only NUL-delimited porcelain v1 status query once per work tree (`rev-parse --show-toplevel` and `status --porcelain=v1 -z --untracked-files=all` are its only subprocess calls, both read-only), and maps absolute file paths to a single Modified or Untracked badge, degrading silently to no statuses outside repositories or without git.
 
