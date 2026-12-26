@@ -7,3 +7,10 @@ Keep model logic testable without GPUI. Route shortcuts, palette actions and con
 Run `cargo fmt --all -- --check`, `cargo test -p omni-core` and `cargo check -p omni-pane` for Rust changes. Exercise affected UI flows on macOS. For bundle changes run `scripts/package-macos.sh check` and verify a packaged launch. Keep plist versions aligned with the workspace version.
 
 Update the relevant docs when behavior changes. Mark [roadmap](docs/roadmap.md) checks complete only with evidence. Report skipped checks and remaining gaps.
+
+## Keeping compute low
+
+- Run a cargo command once and keep its output: `cargo test -p omni-pane > target/test.log 2>&1`, then search the log. Do not re-run it to see other lines.
+- While iterating, pass a test filter (`cargo test -p omni-pane pdf::compare`). Run the full suite once, before handing back.
+- Run one cargo build or test at a time on a machine, parallel agents included. Each already uses every core, and a test build peaks at several gigabytes of RAM.
+- When a build runs in the background, wait for its completion notice instead of polling with `sleep`.
