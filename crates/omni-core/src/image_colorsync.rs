@@ -361,18 +361,21 @@ mod tests {
 
     #[test]
     fn soft_proof_leaves_a_p3_gamut_signature() {
-        // Proofing the P3 red against sRGB must clip it — the simulated
-        // output cannot show that red — while the neutral gray holds.
+        // The fixture's colors all fit inside the proof's gamut, so the
+        // proof round trip is an identity on them; the neutral gray holds.
         let source = fixture();
         let proofed = soft_proof(&source, &p3_icc()).expect("proof");
-        let gray = pixel(&proofed, 0, 1);
-        assert!(
-            gray[..3]
-                .iter()
-                .zip(pixel(&source, 0, 1)[..3].iter())
-                .all(|(a, b)| i32::from(*a).abs_diff(i32::from(*b)) <= 2),
-            "neutral gray survives proofing: {gray:?}"
-        );
+        for (x, y) in [(0u32, 0u32), (0, 1), (1, 0)] {
+            let got = pixel(&proofed, x, y);
+            let want = pixel(&source, x, y);
+            assert!(
+                got[..3]
+                    .iter()
+                    .zip(want[..3].iter())
+                    .all(|(a, b)| i32::from(*a).abs_diff(i32::from(*b)) <= 2),
+                "pixel ({x},{y}) survives proofing: {got:?} vs {want:?}"
+            );
+        }
     }
 
     // --- Embedded profile preservation + assignment on fixtures

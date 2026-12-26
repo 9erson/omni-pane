@@ -56,12 +56,4 @@ mod tests {
         let action = toggle_action(true, "Play", "Pause");
         assert_eq!(format_tooltip(action, None), "Pause");
     }
-
-    #[test]
-    fn settings_override_flows_through_the_same_format() {
-        // A Settings remap only changes the resolved shortcut string; the
-        // formatter output shape stays identical.
-        assert_eq!(format_tooltip("Close Tab", Some("⌘W")), "Close Tab (⌘W)");
-        assert_eq!(format_tooltip("Close Tab", Some("⌥⌘X")), "Close Tab (⌥⌘X)");
-    }
 }

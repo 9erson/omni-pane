@@ -688,15 +688,17 @@ fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) 
     );
     assert!(saved.blocks[1].runs().unwrap()[0].style().bold);
 
-    // Reopen shows the saved state.
+    // Reopen lands on a live document view (draft() panics otherwise),
+    // and the file it reopens carries the saved state.
     f.command(cx, Command::Close);
     f.command(cx, Command::ReopenClosedTab);
-    let reopened = f.on_disk();
+    f.draft(cx);
+    let on_disk = f.on_disk();
     assert_eq!(
-        omni_core::document_text::plain_text(&reopened),
+        omni_core::document_text::plain_text(&on_disk),
         "Title\n\nplain Café\n\ntwox"
     );
-    assert!(reopened.blocks[1].runs().unwrap()[0].style().bold);
+    assert!(on_disk.blocks[1].runs().unwrap()[0].style().bold);
 }
 
 #[gpui::test]

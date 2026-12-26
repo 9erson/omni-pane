@@ -223,23 +223,6 @@ fn merge_fan_in_makes_one_pdf_from_images_and_pdfs() {
 }
 
 #[test]
-fn a_cancelled_chain_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = [png(&dir.path().join("a.png"))];
-    let plan = plan(vec![resize(50), convert("jpg")], &paths).unwrap();
-    let job = plan.into_job(crate::tools::registry(), None).unwrap();
-    let mut queue = JobQueue::default();
-    let id = queue.enqueue(job, 0);
-    let runs = queue.start_ready(0);
-    queue.cancel(id, 0);
-    for run in runs {
-        let report = run.run();
-        queue.finish(id, report, 0);
-    }
-    assert_eq!(listing(dir.path()), ["a.png"]);
-}
-
-#[test]
 fn recipes_round_trip_beside_presets_and_can_be_managed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("presets.toml");

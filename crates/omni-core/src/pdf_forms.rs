@@ -653,6 +653,7 @@ mod tests {
         email_field.name = "Spouse Name".into();
         name_field.name = "Guardian Name".into();
         assert!(suggestions_for_field(&name_field, &contact).is_empty());
+        assert!(suggestions_for_field(&email_field, &contact).is_empty());
 
         // Unclassifiable fields never see suggestions at all.
         let date_field = field(

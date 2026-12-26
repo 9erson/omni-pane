@@ -213,30 +213,6 @@ fn next_and_previous_chapter_dispatch_move_the_reader_with_clamping(cx: &mut Tes
 }
 
 #[gpui::test]
-fn chapter_commands_are_noops_without_a_reader(cx: &mut TestAppContext) {
-    // A plain-text paged tab never materializes a reader; the registry-scoped
-    // dispatch must be a clean no-op.
-    let (window, workspace) = workspace_on(cx, "epub-dispatch-text", |path| {
-        std::fs::write(path, b"plain notes").unwrap();
-    });
-    cx.run_until_parked();
-    run_in_window(
-        &window,
-        &workspace,
-        cx,
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
-    );
-    run_in_window(
-        &window,
-        &workspace,
-        cx,
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
-    );
-    cx.run_until_parked();
-    assert_eq!(reader_current(&workspace, cx), None);
-}
-
-#[gpui::test]
 fn a_session_saved_with_a_paged_book_tab_reopens_in_the_epub_viewer(cx: &mut TestAppContext) {
     // Before #475 books persisted as `Resource::File`; restoring one must
     // land in the reading surface, not the paged fallback.

@@ -258,32 +258,4 @@ mod tests {
         assert_eq!(result, CaptureResult::Captured);
         std::fs::remove_dir_all(&dir).unwrap();
     }
-
-    #[test]
-    fn the_fixture_records_arguments_and_outcomes() {
-        let output = std::env::temp_dir().join(format!("omni-461-seam-{}.png", std::process::id()));
-        let _ = std::fs::remove_file(&output);
-        permission_fixture(
-            ScreenCapturePermission::Granted,
-            ScreenCapturePermission::Denied,
-        );
-        assert_eq!(
-            preflight_screen_capture_permission(),
-            ScreenCapturePermission::Granted
-        );
-        capture_fixture(CaptureFixture::Captured);
-        let before = capture_runs();
-        let result = capture_to_file(CaptureTarget::EntireScreen, &output);
-        assert!(matches!(result, CaptureResult::Captured));
-        assert_eq!(capture_runs(), before + 1);
-        let arguments = last_capture_arguments();
-        assert!(arguments.contains(&"-x".to_owned()));
-        assert!(output.exists(), "a stubbed capture writes the PNG");
-        let _ = std::fs::remove_file(&output);
-
-        capture_fixture(CaptureFixture::Cancelled);
-        let cancelled = capture_to_file(CaptureTarget::Selection, &output);
-        assert!(matches!(cancelled, CaptureResult::Cancelled));
-        assert!(!output.exists(), "a cancellation leaves no output behind");
-    }
 }

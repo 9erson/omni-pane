@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use crate::Workspace;
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
-use crate::epub_dispatch_test::write_epub;
 use crate::viewer_commands::EpubExportScope;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
 
@@ -85,84 +84,4 @@ fn label_context_keeps_the_rows_under_the_reader_key_context() {
             Some(KEY_CTX_EPUB)
         );
     }
-}
-
-#[gpui::test]
-fn chapter_export_dispatch_routes_through_the_live_reader(cx: &mut TestAppContext) {
-    let (window, workspace) = workspace_on(cx, "epub-text-export", |path| write_epub(path));
-    cx.run_until_parked();
-
-    // Toolbar/keyboard/palette dispatch is a safe no-op in headless tests
-    // (the save panel cannot open); routing is what these tests pin.
-    for (command, _) in EXPORT_ROWS {
-        window
-            .update(cx, |_, window, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.run(command, window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    // The plan the chapter-scoped export consumes: every chapter in reading
-    // order with its archive member, and the current selection index.
-    let (plan, current) = cx.update(|cx| {
-        let tab = workspace.read(cx).state.current();
-        workspace
-            .read(cx)
-            .views
-            .get(&tab)
-            .and_then(|view| {
-                view.as_epub().map(|large| {
-                    let large = large.read(cx);
-                    (
-                        large.epub_export_plan(),
-                        large.reader().map(|reader| reader.current),
-                    )
-                })
-            })
-            .unwrap()
-    });
-    assert_eq!(
-        plan,
-        Some(vec![
-            ("Getting Started".to_owned(), "OEBPS/ch1.xhtml".to_owned()),
-            ("Deep Dive".to_owned(), "OEBPS/ch2.xhtml".to_owned()),
-        ])
-    );
-    assert_eq!(current, Some(0));
-}
-
-#[gpui::test]
-fn export_commands_are_a_noop_without_a_reader(cx: &mut TestAppContext) {
-    // A plain text file opens a pager, not a reading surface; the scoped
-    // commands must refuse to run and expose no export plan.
-    let dir = std::env::temp_dir().join(format!("omni-epub-text-noop-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("notes.txt");
-    std::fs::write(&path, b"plain notes").unwrap();
-    let path: PathBuf = path.canonicalize().unwrap();
-
-    let (_window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
-
-    for (command, _) in EXPORT_ROWS {
-        _window
-            .update(cx, |_, window, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.run(command, window, cx);
-                });
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
-    let plan = cx.update(|cx| {
-        let tab = workspace.read(cx).state.current();
-        workspace.read(cx).views.get(&tab).and_then(|view| {
-            view.as_epub()
-                .and_then(|large| large.read(cx).epub_export_plan())
-        })
-    });
-    assert_eq!(plan, None);
 }

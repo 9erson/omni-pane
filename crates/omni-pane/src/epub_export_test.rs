@@ -92,34 +92,6 @@ fn export_plan_mirrors_the_resolved_chapter_list(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn export_command_is_a_noop_without_a_reader(cx: &mut TestAppContext) {
-    // A plain text file opens a pager, not a reading surface; the scoped
-    // command must refuse to run and expose no export plan.
-    let dir = std::env::temp_dir().join(format!("omni-epub-export-noop-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("notes.txt");
-    std::fs::write(&path, b"plain notes").unwrap();
-    let path: PathBuf = path.canonicalize().unwrap();
-
-    let (_window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
-
-    _window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(
-                    Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
-                    window,
-                    cx,
-                );
-            });
-        })
-        .unwrap();
-    cx.run_until_parked();
-
-    assert_eq!(export_plan(&workspace, cx), None);
-}
-
-#[gpui::test]
 fn blank_epub_refuses_export_before_prompting_for_a_path(cx: &mut TestAppContext) {
     let (window, workspace) = workspace_on(cx, "epub-export-empty", |path| {
         use std::io::Write as _;

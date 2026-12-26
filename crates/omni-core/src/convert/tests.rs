@@ -66,16 +66,6 @@ fn resolve_route_needs_macos_for_heic() {
 
 #[test]
 fn missing_and_broken_optional_tools_are_named_honestly() {
-    struct BrokenLibreOfficeAndMissingPandoc;
-    impl ToolProbe for BrokenLibreOfficeAndMissingPandoc {
-        fn locate(&self, binary: &str) -> Option<PathBuf> {
-            (binary == "soffice").then(|| PathBuf::from("/opt/homebrew/bin/soffice"))
-        }
-        fn query(&self, _: ToolId, _: &Path, _: &[&str]) -> Option<String> {
-            None
-        }
-    }
-
     let empty_caps = ToolCapabilities::default();
     let md = SourceInfo::new(FormatId::Markdown);
     let docx = resolve_route(
@@ -119,7 +109,8 @@ fn missing_and_broken_optional_tools_are_named_honestly() {
     )
     .unwrap();
     assert!(ogg.availability.is_available());
-    let _ = ToolCapabilities::discover(&BrokenLibreOfficeAndMissingPandoc);
+    // Broken-vs-missing engine detection itself is covered by the
+    // tools::tests::discovery_reports_ready_broken_and_missing_engines test.
 }
 
 #[test]

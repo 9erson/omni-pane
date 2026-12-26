@@ -738,13 +738,55 @@ mod tests {
 
     #[test]
     fn aux_kind_labels_and_types_cover_every_member() {
-        for kind in ImageAuxKind::ALL {
-            assert!(kind.imageio_type().starts_with("kCGImageAuxiliaryDataType"));
+        // The ImageIO constants must match Apple's CGImageAuxiliaryDataType
+        // names exactly — a swapped or truncated suffix would silently read
+        // the wrong auxiliary data.
+        for (kind, imageio_type) in [
+            (ImageAuxKind::Depth, "kCGImageAuxiliaryDataTypeDepth"),
+            (
+                ImageAuxKind::Disparity,
+                "kCGImageAuxiliaryDataTypeDisparity",
+            ),
+            (
+                ImageAuxKind::PortraitEffectsMatte,
+                "kCGImageAuxiliaryDataTypePortraitEffectsMatte",
+            ),
+            (
+                ImageAuxKind::SemanticSegmentationSkinMatte,
+                "kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte",
+            ),
+            (
+                ImageAuxKind::SemanticSegmentationHairMatte,
+                "kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte",
+            ),
+            (
+                ImageAuxKind::SemanticSegmentationTeethMatte,
+                "kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte",
+            ),
+            (
+                ImageAuxKind::SemanticSegmentationGlassesMatte,
+                "kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte",
+            ),
+            (
+                ImageAuxKind::SemanticSegmentationSkyMatte,
+                "kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte",
+            ),
+            (
+                ImageAuxKind::HDRGainMap,
+                "kCGImageAuxiliaryDataTypeHDRGainMap",
+            ),
+            (
+                ImageAuxKind::ISOGainMap,
+                "kCGImageAuxiliaryDataTypeISOGainMap",
+            ),
+        ] {
+            assert_eq!(kind.imageio_type(), imageio_type);
             assert!(!kind.label().is_empty());
-            let rep = ImageRepresentation::auxiliary(*kind, 640, 480);
+            let rep = ImageRepresentation::auxiliary(kind, 640, 480);
             assert!(rep.label().contains(kind.label()));
-            assert_eq!(rep.slot, ImageRepSlot::Auxiliary(*kind));
+            assert_eq!(rep.slot, ImageRepSlot::Auxiliary(kind));
         }
+        assert_eq!(ImageAuxKind::ALL.len(), 10, "every member is pinned");
     }
 }
 

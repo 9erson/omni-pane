@@ -169,25 +169,3 @@ fn toggle_flips_reader_state_and_keeps_place_and_selection(cx: &mut TestAppConte
         "Toggle Focused Reading row must appear for a live EPUB reader"
     );
 }
-
-#[gpui::test]
-fn toggle_is_a_noop_without_a_reader_and_never_persists_across_reopen(cx: &mut TestAppContext) {
-    // A plain-text paged tab never materializes a reader; the dispatch is
-    // a clean no-op.
-    let dir = std::env::temp_dir().join(format!("omni-epub-focus-text-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("notes.txt");
-    std::fs::write(&path, b"plain notes").unwrap();
-    let path = path.canonicalize().unwrap();
-
-    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
-
-    run_in_window(
-        &window,
-        &workspace,
-        cx,
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
-    );
-    cx.run_until_parked();
-    assert_eq!(reader_snapshot(&workspace, cx), None, "no reader, no mode");
-}

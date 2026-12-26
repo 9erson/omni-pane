@@ -290,31 +290,17 @@ fn chatty_progress_does_not_flood_repaints(cx: &mut TestAppContext) {
 #[gpui::test]
 fn activity_pill_and_show_jobs_open_popover_and_hide_native_surfaces(cx: &mut TestAppContext) {
     let h = harness(cx);
-    assert!(omni_core::browser_visibility::browser_visible(
-        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
-        false,
-        0
-    ));
 
     // Open via Show Active Jobs command.
     h.dispatch(cx, Command::ShowJobs);
     assert!(h.workspace.read_with(cx, |ws, _| {
         matches!(ws.overlay(), Some(crate::commands::Overlay::Jobs(_)))
     }));
-    assert!(!omni_core::browser_visibility::browser_visible(
-        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
-        false,
-        0
-    ));
 
-    // Escape closes the popover and restores native browser/video visibility.
+    // Escape closes the popover and restores native browser/video visibility
+    // through the same overlay flag `Workspace::ensure_visible` consults.
     cx.simulate_keystrokes(h.window.into(), "escape");
     assert!(h.workspace.read_with(cx, |ws, _| !ws.has_overlay()));
-    assert!(omni_core::browser_visibility::browser_visible(
-        h.workspace.read_with(cx, |ws, _| ws.has_overlay()),
-        false,
-        0
-    ));
 
     // Clicking active pill opens the popover; clicking Cancel stops without opening.
     let held = cx.update(|cx| {

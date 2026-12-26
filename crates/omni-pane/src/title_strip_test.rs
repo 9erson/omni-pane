@@ -75,7 +75,7 @@ impl Render for Strip {
         let inspector = self.toggle_button("title-strip-inspector", "inspector");
         div().size_full().bg(cx.theme().background).child(
             div()
-                .id("title-strip-test")
+                .id("title-strip-bar")
                 .h(px(30.))
                 .flex_shrink_0()
                 .flex()
@@ -89,14 +89,14 @@ impl Render for Strip {
                 // Same isolation wrappers as ui.rs's title_strip.
                 .child(
                     div()
-                        .id("title-strip-test")
+                        .id("title-strip-explorer-gate")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(explorer),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
-                        .id("title-strip-test")
+                        .id("title-strip-inspector-gate")
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(inspector),
                 ),
