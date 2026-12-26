@@ -296,7 +296,7 @@ The column header row, row-number gutter and first column stay pinned while pann
 
 ## Settings, privacy and sessions
 
-Quitting asks before it costs anything: unsaved text, unsaved viewer edits (which cannot be recovered), a running terminal or a background job in any window brings up one prompt. `⌘Q`, the menu, `⌘K`, Dock → Quit and logging out all ask the same question, and it names what closing the window would name. With nothing at stake the app quits at once.
+Quitting asks before it costs anything: unsaved text, unsaved viewer edits (which cannot be recovered), a running terminal or a background job in any window brings up one prompt. `⌘Q`, the menu, `⌘K`, Dock → Quit and logging out all ask the same question, and it names what closing the window would name. With nothing at stake the app quits at once. While that window already asks something else, such as whether to save, quitting brings the question forward instead of adding another.
 
 Settings and sessions stay local. Open Settings with `⌘,` to configure local preferences, including appearance (`System` following macOS, `Light`, or `Dark`) and light/dark theme presets. In `System`, Settings shows both light and dark theme rows; in `Light` or `Dark`, it shows only the matching preview row while remembering both selections. Appearance and theme changes apply live across open windows. Settings also holds a local PDF annotation author (default empty): newly created highlights and sticky notes carry that name, and nothing leaves the machine.
 

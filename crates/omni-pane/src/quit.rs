@@ -2,7 +2,7 @@
 //! logout) all end in [`request`], which asks once for every window.
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, App, AsyncApp, PromptLevel, Window};
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
@@ -17,7 +17,45 @@ thread_local! {
     static APPROVED: Cell<bool> = const { Cell::new(false) };
     /// What [`should_terminate`] reaches the app through.
     static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
+    static ASKING: Cell<Option<Asking>> = const { Cell::new(None) };
     static WINDOWS: RefCell<Vec<AnyWindowHandle>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A quit prompt nobody answered, and since when.
+#[derive(Clone, Copy)]
+struct Asking {
+    window: AnyWindowHandle,
+    since: Instant,
+}
+
+/// AppKit puts the sheet up a moment after the prompt is asked for.
+const SHEET_DELAY: Duration = Duration::from_secs(1);
+
+impl Asking {
+    /// Whether the user can no longer answer: the sheet is gone, or never
+    /// came up, and no reply arrived.
+    fn lost(self, cx: &mut App) -> bool {
+        self.since.elapsed() > SHEET_DELAY
+            && !self
+                .window
+                .update(cx, |_, w, _| shows_sheet(w))
+                .unwrap_or(false)
+    }
+}
+
+/// Whether a sheet is attached to the window. AppKit shows one at a time, and
+/// a second one asked for meanwhile can raise or never be answered.
+fn shows_sheet(w: &Window) -> bool {
+    // GPUI test windows panic on raw window access.
+    #[cfg(test)]
+    {
+        let _ = w;
+        tests::SHEET.get()
+    }
+    #[cfg(not(test))]
+    crate::ui::native_window_view(w)
+        .and_then(|view| view.window())
+        .is_some_and(|window| window.attachedSheet().is_some())
 }
 
 const TERMINATE_CANCEL: usize = 0;
@@ -27,7 +65,7 @@ const TERMINATE_NOW: usize = 1;
 /// cancel background jobs. Call with no window borrowed.
 pub(crate) fn request(cx: &mut App) {
     let jobs = JobManager::global(cx);
-    if jobs.read(cx).quit_pending {
+    if jobs.read(cx).quit_pending && !ASKING.get().is_some_and(|asking| asking.lost(cx)) {
         return;
     }
     let mut risk = ExitRisk::default();
@@ -54,17 +92,26 @@ pub(crate) fn request(cx: &mut App) {
         let title = "Quit Omni Pane?".to_owned();
         (title, risk.detail(), ["Cancel", "Quit"])
     };
-    let Ok(response) = window.update(cx, |_, w, cx| {
+    let Ok(Some(response)) = window.update(cx, |_, w, cx| {
         w.activate_window();
-        w.prompt(PromptLevel::Warning, &title, Some(&detail), &confirm, cx)
+        // The question already there comes first; the user can quit again
+        // once it is answered.
+        (!shows_sheet(w))
+            .then(|| w.prompt(PromptLevel::Warning, &title, Some(&detail), &confirm, cx))
     }) else {
         return;
     };
+    ASKING.set(Some(Asking {
+        window,
+        since: Instant::now(),
+    }));
     jobs.update(cx, |jobs, _| jobs.quit_pending = true);
     // App-scoped: closing the asking window must not abandon the quit after
     // jobs were cancelled. Each window persists in `on_app_quit`.
     cx.spawn(async move |cx| {
-        if !matches!(response.await, Ok(1)) {
+        let answer = response.await;
+        ASKING.set(None);
+        if !matches!(answer, Ok(1)) {
             let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
             return;
         }

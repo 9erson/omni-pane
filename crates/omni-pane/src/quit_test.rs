@@ -9,6 +9,11 @@ use crate::commands::Command;
 use crate::viewer_commands::{ImageViewCommand, SheetCommand, ViewerCommand};
 use crate::{Database, Preferences};
 
+thread_local! {
+    /// Stands in for a sheet AppKit has put up.
+    pub(super) static SHEET: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Harness {
     window: gpui::WindowHandle<gpui_component::Root>,
     workspace: Entity<Workspace>,
@@ -206,4 +211,51 @@ fn macos_asking_to_terminate_meets_the_same_prompt(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(terminate(), TERMINATE_NOW);
     APP.set(None);
+}
+
+#[gpui::test]
+fn quitting_does_not_stack_a_prompt_on_another_sheet(cx: &mut TestAppContext) {
+    let h = open(cx, "a.csv", b"Name,Qty\nWidget,4\n");
+    h.type_into_cell(cx);
+    h.key(cx, "enter");
+
+    SHEET.set(true);
+    h.run(cx, Command::Quit);
+    assert!(!cx.has_pending_prompt() && !approved());
+
+    SHEET.set(false);
+    h.run(cx, Command::Quit);
+    assert!(cx.has_pending_prompt(), "the next quit asks again");
+}
+
+#[gpui::test]
+fn a_quit_prompt_that_vanished_does_not_block_the_next(cx: &mut TestAppContext) {
+    let h = open(cx, "a.csv", b"Name,Qty\nWidget,4\n");
+    h.type_into_cell(cx);
+    h.key(cx, "enter");
+    let prompts = |cx: &mut TestAppContext| {
+        let mut count = 0;
+        while cx.has_pending_prompt() {
+            cx.simulate_prompt_answer("Cancel");
+            count += 1;
+        }
+        cx.run_until_parked();
+        count
+    };
+    h.run(cx, Command::Quit);
+    h.run(cx, Command::Quit);
+    assert_eq!(prompts(cx), 1, "a prompt that is coming up is waited for");
+
+    let age = || {
+        let mut asking = ASKING.get().unwrap();
+        asking.since -= 2 * SHEET_DELAY;
+        ASKING.set(Some(asking));
+    };
+    h.run(cx, Command::Quit);
+    age();
+    SHEET.set(true);
+    h.run(cx, Command::Quit);
+    SHEET.set(false);
+    h.run(cx, Command::Quit);
+    assert_eq!(prompts(cx), 2, "asked again only once the sheet was gone");
 }
