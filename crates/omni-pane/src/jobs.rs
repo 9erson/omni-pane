@@ -188,15 +188,12 @@ impl JobManager {
                 .map(|record| record.kind())
                 .map(|kind| kind.slug())
                 .unwrap_or("unknown");
-            let started = std::time::Instant::now();
             let work = cx.background_executor().spawn(async move {
-                let result = run.run();
-                omni_core::workflow::emit_duration(
-                    "job_run",
-                    started.elapsed().as_micros(),
-                    &[("kind", kind)],
-                );
-                result
+                let mut _span = omni_core::workflow::span("job");
+                if let Some(span) = _span.as_mut() {
+                    span.set_field("kind", kind);
+                }
+                run.run()
             });
             cx.spawn(async move |this, cx| {
                 let report = work.await;
