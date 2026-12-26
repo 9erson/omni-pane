@@ -535,6 +535,14 @@ pub struct Files {
     /// The sidebar section of the selected row; tells apart the copies of a
     /// shared expanded folder.
     selected_band: SidebarSection,
+    /// Ordered rows to advance the selection to once the selected item's
+    /// forward trash succeeds (#769), worked out from the rows and section
+    /// the selection rendered in when the deletion was requested. A watcher
+    /// refresh that lands first may already have pruned the deleted row and
+    /// emptied the selection, so the rows at completion are no longer
+    /// trusted to contain the anchor. `None` unless the deletion of the
+    /// selected row is in flight; cleared when its completion runs.
+    pending_trash_advance: Option<Vec<(PathBuf, bool)>>,
     /// Pure multi-selection state for directory tabs (#327): the selected
     /// set plus a fixed anchor and primary row. `selected` mirrors the
     /// primary so every single-path consumer keeps working.
@@ -546,6 +554,19 @@ pub struct Files {
     /// GPUI update (which aborts through menu-item validation re-entry) nor
     /// while the button is still held. Ephemeral; cleared when presented.
     pending_row_menu: Option<(PathBuf, bool, gpui::Point<gpui::Pixels>)>,
+    /// Windowed-test seams (#769): `trash_aside_for_test` redirects
+    /// `Files::trash` to a plain no-clobber move into that directory — the
+    /// identical completion plumbing as a Trash without writing the real
+    /// `~/.Trash`; `op_gate_armed`/`op_gate_release` hold a dispatched
+    /// operation's completion until the test releases it, so a watcher
+    /// refresh can land between the filesystem work and the completion
+    /// update — the order that used to strand the selection.
+    #[cfg(test)]
+    trash_aside_for_test: Option<PathBuf>,
+    #[cfg(test)]
+    op_gate_armed: bool,
+    #[cfg(test)]
+    op_gate_release: Option<smol::channel::Sender<()>>,
     scroll: UniformListScrollHandle,
     /// Converted GPUI images for finished icon keys, bounded by the same
     /// capacity as the bitmap cache (#263).
@@ -797,6 +818,12 @@ impl Files {
             add_dialog: None,
             creation_menu_open: false,
             pending_row_menu: None,
+            #[cfg(test)]
+            trash_aside_for_test: None,
+            #[cfg(test)]
+            op_gate_armed: false,
+            #[cfg(test)]
+            op_gate_release: None,
             edit: None,
             submitted: None,
             select_on_landing: None,
@@ -810,6 +837,7 @@ impl Files {
             volume_poll: None,
             selected_section: RowSection::Entry,
             selected_band: SidebarSection::Workspace,
+            pending_trash_advance: None,
             selection: omni_core::selection_model::SelectionModel::default(),
             history: DirHistory::new(directory.clone()),
             // #354: every new surface — Explorer sidebar, new directory tab,
@@ -954,14 +982,63 @@ impl Files {
             })
             .collect()
     }
+    /// #769 windowed-test seams. See the field docs on `trash_aside_for_test`
+    /// and `op_gate_armed`.
+    #[cfg(test)]
+    pub(crate) fn set_trash_aside_for_test(&mut self, dir: PathBuf) {
+        self.trash_aside_for_test = Some(dir);
+    }
+    #[cfg(test)]
+    pub(crate) fn arm_op_gate_for_test(&mut self) {
+        self.op_gate_armed = true;
+    }
+    #[cfg(test)]
+    pub(crate) fn op_gate_release_for_test(&mut self) -> Option<smol::channel::Sender<()>> {
+        self.op_gate_release.take()
+    }
+    /// The watcher drain's cache invalidation, for tests that replay its
+    /// refresh deterministically.
+    #[cfg(test)]
+    pub(crate) fn invalidate_cache_for_test(&self, path: &Path) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.invalidate(path);
+            if let Some(parent) = path.parent() {
+                cache.invalidate(parent);
+            }
+        }
+    }
     /// Move `path` to the Trash through the shared async operation runner
     /// (busy guard, undo entry, `FileEvent::Changed`, refresh, selection clear).
     pub fn trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.is_fixed(&path) {
             return;
         }
-        if let Some(op) = operations::resolve_trash(Some(&path)) {
-            self.run(op, None, cx);
+        // #769: the neighbour is worked out now, from the rows and the
+        // section the selected row renders in — not when the Trash
+        // finishes, where a watcher refresh may already have pruned the
+        // deleted row. Only the deletion of the selected row advances; an
+        // unselected target (the Inspector's Trash row) leaves the
+        // selection alone.
+        let armed = if self.selected.as_deref() == Some(path.as_path()) {
+            Some(self.trash_advance_candidates(&[path.clone()]))
+        } else {
+            None
+        };
+        // #769 windowed-test seam: a Trash whose filesystem step is a plain
+        // move into the aside directory, so tests never write the real
+        // `~/.Trash`. The completion plumbing is identical.
+        #[cfg(test)]
+        if let Some(aside) = &self.trash_aside_for_test {
+            let op = Operation::TrashAside(path.clone(), aside.join(name(&path)));
+            if self.run(op, None, cx) {
+                self.pending_trash_advance = armed;
+            }
+            return;
+        }
+        if let Some(op) = operations::resolve_trash(Some(&path))
+            && self.run(op, None, cx)
+        {
+            self.pending_trash_advance = armed;
         }
     }
     /// Duplicate `path` in place with copy-style naming (#294): the shared
@@ -2004,6 +2081,19 @@ impl Files {
             operations::sequencer_note_undo(&op.touched_paths());
         }
         let ticket = operations::sequencer_dispatch();
+        // #769 windowed-test gate: when armed, this operation's completion
+        // waits on a channel after the filesystem work, so a test can land
+        // a watcher refresh first — the order that used to strand the
+        // selection. One-shot; inert in production builds.
+        #[cfg(test)]
+        let gate = if self.op_gate_armed {
+            self.op_gate_armed = false;
+            let (release, wait) = smol::channel::bounded::<()>(1);
+            self.op_gate_release = Some(release);
+            Some(wait)
+        } else {
+            None
+        };
         let work = cx.background_executor().spawn(async move {
             let _guard = guard;
             let result = {
@@ -2012,12 +2102,22 @@ impl Files {
                 // by an undo"); the inner one is the operation itself.
                 operations::sequencer_exclusive(ticket, &touched, || op.run()).and_then(|r| r)
             };
+            // Held after the filesystem work so a refresh can land before
+            // the completion update (test gate only).
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
             (op, result)
         });
         cx.spawn(async move |weak, cx| {
             let (op, result) = work.await;
             let reopened = weak.update(cx, |this, cx| {
                 this.busy = false;
+                // The request-time advance candidates (#769) belong to this
+                // operation, whatever its outcome: a failed or superseded
+                // run leaves the selection alone.
+                let pending_advance = this.pending_trash_advance.take();
                 let submitted = this.submitted.take();
                 let mut reopened = None;
                 match result {
@@ -2048,8 +2148,15 @@ impl Files {
                         }
                         let (selection, trashed) = this.apply_op_effects(&op, cx);
                         let mut trashed_paths = Vec::new();
-                        if let Operation::Trash(p) = &op {
-                            trashed_paths.push(p.clone());
+                        match &op {
+                            Operation::Trash(p) => trashed_paths.push(p.clone()),
+                            // The test-only Trash stand-in emits the same
+                            // forward-trash event.
+                            #[cfg(test)]
+                            Operation::TrashAside(p, _) => trashed_paths.push(p.clone()),
+                            _ => {}
+                        }
+                        if let Some(p) = trashed_paths.last() {
                             let name = p
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
@@ -2069,9 +2176,12 @@ impl Files {
                             // moving. An undo replay must not: its inverse
                             // steps are Trash ops (undoing a create/duplicate
                             // trashes the created item), and advancing there
-                            // would clobber the live multi-selection.
+                            // would clobber the live multi-selection. The
+                            // advance resolves the candidates captured at
+                            // request time (#769), so a refresh that landed
+                            // first cannot strand the selection.
                             None if trashed && undo_id.is_none() => {
-                                this.advance_after_trash(&trashed_paths, cx)
+                                this.advance_after_trash(pending_advance, &trashed_paths, cx)
                             }
                             None if trashed => this.selected = None,
                             None => {}
@@ -2097,23 +2207,39 @@ impl Files {
         true
     }
     /// Advance selection to the next surviving row after trashing so
-    /// keyboard triage keeps cycling through the listing.
-    fn advance_after_trash(&mut self, trashed_paths: &[PathBuf], cx: &mut Context<Self>) {
-        let nav_rows: Vec<omni_core::explorer_keyboard::NavRow> = self
-            .rows
-            .iter()
-            .map(|r| omni_core::explorer_keyboard::NavRow {
-                path: r.path.clone(),
-                folder: r.folder,
-                depth: r.depth,
-                selectable: listing::is_entry(r),
-            })
-            .collect();
-        match omni_core::explorer_keyboard::next_selection_after_trash(&nav_rows, trashed_paths) {
+    /// keyboard triage keeps cycling through the listing. `pending` carries
+    /// the candidates worked out when the deletion was requested (#769),
+    /// from the rows and section the selected row rendered in then; a
+    /// watcher refresh landing first may already have pruned the deleted
+    /// row and emptied the selection, so the rows here are not trusted to
+    /// contain the anchor. The batch trash (multi-selection) still anchors
+    /// on the trashed rows as they render now.
+    fn advance_after_trash(
+        &mut self,
+        pending: Option<Vec<(PathBuf, bool)>>,
+        trashed_paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        let candidates = pending.unwrap_or_else(|| {
+            let nav_rows = self.nav_rows();
+            match omni_core::explorer_keyboard::next_selection_after_trash(&nav_rows, trashed_paths)
+            {
+                Some(c) => vec![c],
+                None => Vec::new(),
+            }
+        });
+        // A row chosen while the deletion ran wins; a selection emptied by
+        // the refresh does not count as a new choice.
+        if let Some(chosen) = self.selected.as_ref()
+            && !trashed_paths.iter().any(|p| p == chosen)
+        {
+            return;
+        }
+        let listed = listing::selectable_paths(&self.rows);
+        match candidates.into_iter().find(|(p, _)| listed.contains(p)) {
             Some((path, is_folder)) => {
-                let selectable = listing::selectable_paths(&self.rows);
                 self.selected = Some(path.clone());
-                self.selection.select_single(&path, &selectable);
+                self.selection.select_single(&path, &listed);
                 // The survivor is rendered in `self.rows` here, so re-sync
                 // the single mirror's section synchronously — a band-crossing
                 // trash must not render the advanced row unselected until the
@@ -2128,6 +2254,67 @@ impl Files {
                 self.selection.clear();
             }
         }
+    }
+
+    /// The rendered rows as pure navigation rows for the explorer keyboard
+    /// model.
+    fn nav_rows(&self) -> Vec<omni_core::explorer_keyboard::NavRow> {
+        self.rows
+            .iter()
+            .map(|r| omni_core::explorer_keyboard::NavRow {
+                path: r.path.clone(),
+                folder: r.folder,
+                depth: r.depth,
+                selectable: listing::is_entry(r),
+            })
+            .collect()
+    }
+
+    /// The ordered rows to advance to when `trashed` — always the selected
+    /// row for a single delete — goes to the Trash (#769): the selectable
+    /// rows after it, then the rows before it, nearest first, all within
+    /// the band the deleted row renders in, so a last-row deletion never
+    /// falls onto a Location and a path rendered twice (favorite and
+    /// workspace root) advances within the band it was selected in. The
+    /// candidates exclude the deleted path and everything beneath it, so an
+    /// expanded folder's children never receive the selection.
+    fn trash_advance_candidates(&self, trashed: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+        let Some(path) = trashed.first() else {
+            return Vec::new();
+        };
+        let Some(anchor) = self.row_index(path) else {
+            return Vec::new();
+        };
+        let band = self.rows[anchor].band;
+        let mut band_rows = Vec::new();
+        let mut band_anchor = None;
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.band == band {
+                if i == anchor {
+                    band_anchor = Some(band_rows.len());
+                }
+                band_rows.push(r);
+            }
+        }
+        let Some(band_anchor) = band_anchor else {
+            return Vec::new();
+        };
+        let nav_rows: Vec<omni_core::explorer_keyboard::NavRow> = band_rows
+            .iter()
+            .map(|r| omni_core::explorer_keyboard::NavRow {
+                path: r.path.clone(),
+                folder: r.folder,
+                depth: r.depth,
+                selectable: listing::is_entry(r),
+            })
+            .collect();
+        omni_core::explorer_keyboard::trash_advance_candidates(&nav_rows, band_anchor, trashed)
+            .into_iter()
+            .map(|i| {
+                let r = band_rows[i];
+                (r.path.clone(), r.folder)
+            })
+            .collect()
     }
 
     /// Post-success state effects shared by single operations (`run`) and
@@ -2213,6 +2400,22 @@ impl Files {
                 if let Ok(mut cache) = self.cache.lock() {
                     cache.invalidate_under(p);
                     if let Some(parent) = p.parent() {
+                        cache.invalidate(parent);
+                    }
+                }
+                self.invalidate_folder_counts([p.as_path()].into_iter().chain(p.parent()));
+                (None, true)
+            }
+            // The test-only Trash stand-in applies the identical effects.
+            #[cfg(test)]
+            Operation::TrashAside(p, aside) => {
+                cx.emit(FileEvent::Removed(p.clone()));
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.invalidate_under(p);
+                    if let Some(parent) = p.parent() {
+                        cache.invalidate(parent);
+                    }
+                    if let Some(parent) = aside.parent() {
                         cache.invalidate(parent);
                     }
                 }
@@ -2316,7 +2519,7 @@ impl Files {
                     };
                     let undo_id = this.undo.last().map(|(id, _)| *id).unwrap_or(0);
                     cx.emit(FileEvent::Trashed { name, undo_id });
-                    this.advance_after_trash(&trashed_paths, cx);
+                    this.advance_after_trash(None, &trashed_paths, cx);
                 } else if let Some(sel) = selection {
                     this.selected = Some(sel);
                 }

@@ -66,6 +66,13 @@ pub(super) enum Operation {
     Copy(PathBuf, PathBuf),
     Move(PathBuf, PathBuf),
     Trash(PathBuf),
+    /// Test-only stand-in for [`Operation::Trash`] (#769): a plain
+    /// no-clobber move of the item into a test-owned aside directory, so a
+    /// windowed test exercises the identical completion plumbing — row
+    /// removal, forward-trash event, undo entry — without ever writing the
+    /// real `~/.Trash`.
+    #[cfg(test)]
+    TrashAside(PathBuf, PathBuf),
     /// #333: a compound entry — sub-steps run in order (the reverse of the
     /// forward order), so undoing a batch replays each inverse in order.
     Batch(Vec<Operation>),
@@ -140,6 +147,8 @@ impl Operation {
     pub(super) fn touched_paths(&self) -> Vec<PathBuf> {
         match self {
             Self::Create(p, _) | Self::Trash(p) => vec![p.clone()],
+            #[cfg(test)]
+            Self::TrashAside(p, aside) => vec![p.clone(), aside.clone()],
             Self::Copy(from, to) | Self::Move(from, to) => vec![from.clone(), to.clone()],
             Self::Batch(steps) => steps.iter().flat_map(|s| s.touched_paths()).collect(),
         }
@@ -367,6 +376,8 @@ impl Operation {
     pub fn source(&self) -> &Path {
         match self {
             Self::Create(p, _) | Self::Copy(p, _) | Self::Move(p, _) | Self::Trash(p) => p,
+            #[cfg(test)]
+            Self::TrashAside(p, _) => p,
             Self::Batch(steps) => steps.first().map(|s| s.source()).unwrap_or(Path::new("")),
         }
     }
@@ -422,6 +433,17 @@ impl Operation {
                     return Ok(None);
                 };
                 Move(target, p.clone())
+            }
+            #[cfg(test)]
+            TrashAside(p, aside) => {
+                let a = CString::new(p.as_os_str().as_bytes())?;
+                let b = CString::new(aside.as_os_str().as_bytes())?;
+                // Both paths remain NUL-terminated for the call. Never
+                // replace an existing item — the same contract as `Move`.
+                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } != 0 {
+                    return Err(move_error(std::io::Error::last_os_error()));
+                }
+                Move(aside.clone(), p.clone())
             }
             Batch(steps) => {
                 // Undo replays the collected inverses in order; a step that
