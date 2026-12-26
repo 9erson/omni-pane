@@ -11,32 +11,71 @@ use omni_core::pdf_redact_patterns::{
     Builtin, Hit, Leak, MAX_HITS, Matcher, verify_redacted_bytes,
 };
 
-/// What one search of the whole document found.
-pub(super) struct Found {
-    hits: Vec<(u32, Hit)>,
-    /// Pages without a text layer: scans are never searched.
-    blank: usize,
+/// Progress update streamed from the PDF worker as each page is scanned.
+pub(super) enum ScanUpdate {
+    Progress {
+        hits: Vec<(u32, Hit)>,
+        scanned: usize,
+        total: usize,
+    },
+    Done {
+        /// Pages without a text layer: scans are never searched.
+        blank: usize,
+    },
+    Error(String),
+    Cancelled,
 }
 
-pub(super) fn find_in_worker(doc: &PdfDocument<'_>, matcher: &Matcher) -> Result<Found, String> {
-    let mut found = Found {
-        hits: Vec::new(),
-        blank: 0,
-    };
+pub(super) fn find_in_worker(
+    doc: &PdfDocument<'_>,
+    matcher: &Matcher,
+    cancel: &std::sync::atomic::AtomicBool,
+    tx: &futures::channel::mpsc::UnboundedSender<ScanUpdate>,
+) {
+    let total = usize::from(doc.pages().len());
+    let mut blank = 0usize;
+    let mut total_hits = 0usize;
     for page in 0..u32::from(doc.pages().len()) {
-        let layout = extract_page_text_in_worker(doc, page)
-            .ok_or_else(|| format!("Page {} can't be searched completely", page + 1))?;
-        if layout.text.trim().is_empty() {
-            found.blank += 1;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.unbounded_send(ScanUpdate::Cancelled);
+            return;
         }
-        found
-            .hits
-            .extend(matcher.find(&layout)?.into_iter().map(|hit| (page, hit)));
-        if found.hits.len() > MAX_HITS {
-            return Err("Too many matches · narrow the search".into());
+        let Some(layout) = extract_page_text_in_worker(doc, page) else {
+            let _ = tx.unbounded_send(ScanUpdate::Error(format!(
+                "Page {} can't be searched completely",
+                page + 1
+            )));
+            return;
+        };
+        if layout.text.trim().is_empty() {
+            blank += 1;
+        }
+        let page_hits = match matcher.find(&layout) {
+            Ok(hits) => hits.into_iter().map(|hit| (page, hit)).collect::<Vec<_>>(),
+            Err(reason) => {
+                let _ = tx.unbounded_send(ScanUpdate::Error(reason));
+                return;
+            }
+        };
+        total_hits += page_hits.len();
+        if total_hits > MAX_HITS {
+            let _ = tx.unbounded_send(ScanUpdate::Error(
+                "Too many matches · narrow the search".into(),
+            ));
+            return;
+        }
+        if tx
+            .unbounded_send(ScanUpdate::Progress {
+                hits: page_hits,
+                scanned: page as usize + 1,
+                total,
+            })
+            .is_err()
+        {
+            return;
         }
     }
-    Ok(found)
+    let _ = tx.unbounded_send(ScanUpdate::Done { blank });
 }
 
 /// What a confirmed redacted save must prove, and where it reports.
@@ -143,6 +182,15 @@ pub(super) struct SearchPanel {
     message: Option<String>,
     /// Answers from an earlier search are dropped.
     request: u64,
+    /// Set when a new search replaces this one or when the panel is dropped.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for SearchPanel {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Where the text of each queued mark is remembered until it is written.
@@ -222,6 +270,7 @@ impl PdfView {
             searching: false,
             message: None,
             request: 0,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         cx.notify();
     }
@@ -252,61 +301,120 @@ impl PdfView {
         let custom = panel.custom.read(cx).value().to_string();
         panel.rows.clear();
         panel.request += 1;
+        panel
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        panel.cancel = Arc::clone(&cancel);
         let request = panel.request;
         let matcher = match Matcher::new(&builtins, custom.trim(), panel.regex) {
             Ok(matcher) => matcher,
             Err(reason) => {
+                panel.searching = false;
                 panel.message = Some(reason);
                 cx.notify();
                 return;
             }
         };
-        let reply = doc.find_redactions(matcher);
+        let Some(mut updates) = doc.find_redactions(matcher, cancel) else {
+            panel.searching = false;
+            panel.message = Some(client::ENGINE_STOPPED.to_owned());
+            cx.notify();
+            return;
+        };
         panel.pages = pages;
         panel.searching = true;
         panel.message = None;
         cx.notify();
         cx.spawn(async move |weak, cx| {
-            let result = reply.await;
-            let _ = weak.update(cx, |this, cx| {
-                let Some(panel) = &mut this.search_panel else {
-                    return;
-                };
-                if panel.request != request {
-                    return;
+            use futures::StreamExt as _;
+            let mut finished = false;
+            while let Some(first) = updates.next().await {
+                let mut batch = vec![first];
+                while let Ok(Some(next)) = updates.try_next() {
+                    batch.push(next);
                 }
-                panel.searching = false;
-                match result {
-                    Ok(found) => {
-                        let mut message = match found.hits.len() {
-                            0 => "No matches".to_owned(),
-                            1 => "1 match".to_owned(),
-                            n => format!("{n} matches"),
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        let Some(panel) = &mut this.search_panel else {
+                            return false;
                         };
-                        if found.blank > 0 {
-                            message.push_str(&format!(
-                                " · {} without searchable text (scans are not searched)",
-                                match found.blank {
-                                    1 => "1 page".to_owned(),
-                                    n => format!("{n} pages"),
-                                }
-                            ));
+                        if panel.request != request {
+                            return false;
                         }
-                        panel.message = Some(message);
-                        panel.rows = found
-                            .hits
-                            .into_iter()
-                            .map(|(page, hit)| Row {
-                                page,
-                                hit,
-                                ticked: true,
-                            })
-                            .collect();
-                    }
-                    Err(reason) => panel.message = Some(reason),
+                        for update in batch {
+                            match update {
+                                ScanUpdate::Progress {
+                                    hits,
+                                    scanned,
+                                    total,
+                                } => {
+                                    panel.rows.extend(hits.into_iter().map(|(page, hit)| Row {
+                                        page,
+                                        hit,
+                                        ticked: true,
+                                    }));
+                                    let count = panel.rows.len();
+                                    let matches = match count {
+                                        0 => "0 matches".to_owned(),
+                                        1 => "1 match".to_owned(),
+                                        n => format!("{n} matches"),
+                                    };
+                                    panel.message = Some(format!(
+                                        "Scanning page {scanned}/{total} — {matches}…"
+                                    ));
+                                }
+                                ScanUpdate::Done { blank } => {
+                                    panel.searching = false;
+                                    let mut message = match panel.rows.len() {
+                                        0 => "No matches".to_owned(),
+                                        1 => "1 match".to_owned(),
+                                        n => format!("{n} matches"),
+                                    };
+                                    if blank > 0 {
+                                        message.push_str(&format!(
+                                            " · {} without searchable text (scans are not searched)",
+                                            match blank {
+                                                1 => "1 page".to_owned(),
+                                                n => format!("{n} pages"),
+                                            }
+                                        ));
+                                    }
+                                    panel.message = Some(message);
+                                    finished = true;
+                                }
+                                ScanUpdate::Error(reason) => {
+                                    panel.searching = false;
+                                    panel.message = Some(reason);
+                                    finished = true;
+                                }
+                                ScanUpdate::Cancelled => {
+                                    panel.searching = false;
+                                    finished = true;
+                                }
+                            }
+                        }
+                        cx.notify();
+                        !finished
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
                 }
-                cx.notify();
-            });
+            }
+            if !finished {
+                let _ = weak.update(cx, |this, cx| {
+                    let Some(panel) = &mut this.search_panel else {
+                        return;
+                    };
+                    if panel.request != request {
+                        return;
+                    }
+                    panel.searching = false;
+                    panel.message = Some(client::ENGINE_STOPPED.to_owned());
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

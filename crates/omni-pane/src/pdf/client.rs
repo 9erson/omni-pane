@@ -324,12 +324,16 @@ impl PdfDocHandle {
     pub(super) fn find_redactions(
         &self,
         matcher: omni_core::pdf_redact_patterns::Matcher,
-    ) -> Reply<Result<search_redact::Found, String>> {
-        self.worker.call(|reply| WorkerReq::FindRedactions {
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<search_redact::ScanUpdate>> {
+        let (reply, updates) = futures::channel::mpsc::unbounded();
+        self.send(WorkerReq::FindRedactions {
             doc_id: self.id,
             matcher,
+            cancel,
             reply,
         })
+        .then_some(updates)
     }
 
     pub(super) fn set_permissions(

@@ -2757,6 +2757,8 @@ impl SheetView {
         .with_reverify(Arc::new(move || {
             source_reverify(&verify_path, source.as_deref())
         }));
+        self.save_status = Some("Saving…".into());
+        cx.notify();
         self.shell.run_save(
             cx,
             |this| &mut this.shell,

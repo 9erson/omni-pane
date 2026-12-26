@@ -2780,7 +2780,14 @@ impl Workspace {
                                             folder,
                                             &stem.to_string_lossy(),
                                             current,
-                                            &mut |_, _| ctx.check().map_err(anyhow::Error::msg),
+                                            &mut |done, total| {
+                                                ctx.step(format!(
+                                                    "Exporting page {}/{total}",
+                                                    (done + 1).min(total)
+                                                ));
+                                                ctx.fraction(done as f32 / total.max(1) as f32);
+                                                ctx.check().map_err(anyhow::Error::msg)
+                                            },
                                         )
                                         .map_err(|e| format!("{e:#}"))?
                                     } else {

@@ -1216,7 +1216,11 @@ fn main() {
             "meta": {
                 "harness": "crates/omni-core/src/bin/perf_pass2.rs",
                 "git_sha": sha,
-                "build_profile": "debug (workspace hot-dep opt-level=3)",
+                "build_profile": if cfg!(debug_assertions) {
+                    "debug (workspace hot-dep opt-level=3)"
+                } else {
+                    "release"
+                },
                 "warmup": WARMUP,
                 "samples": samples,
                 "unit": "ms",

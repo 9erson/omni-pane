@@ -528,7 +528,8 @@ enum WorkerReq {
     FindRedactions {
         doc_id: u64,
         matcher: omni_core::pdf_redact_patterns::Matcher,
-        reply: oneshot::Sender<Result<search_redact::Found, String>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        reply: futures::channel::mpsc::UnboundedSender<search_redact::ScanUpdate>,
     },
     SetPermissions {
         doc_id: u64,
@@ -1160,14 +1161,16 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
             WorkerReq::FindRedactions {
                 doc_id,
                 matcher,
+                cancel,
                 reply,
-            } => {
-                let result = docs
-                    .get(&doc_id)
-                    .ok_or_else(|| "PDF document closed".to_owned())
-                    .and_then(|doc| search_redact::find_in_worker(doc, &matcher));
-                let _ = reply.send(result);
-            }
+            } => match docs.get(&doc_id) {
+                Some(doc) => search_redact::find_in_worker(doc, &matcher, &cancel, &reply),
+                None => {
+                    let _ = reply.unbounded_send(search_redact::ScanUpdate::Error(
+                        "PDF document closed".to_owned(),
+                    ));
+                }
+            },
             WorkerReq::Serialize { doc_id, reply } => {
                 let result = docs
                     .get(&doc_id)
