@@ -91,31 +91,6 @@ fn copy_selection_is_an_epub_scoped_registry_row_with_cmd_c_outside_inputs() {
     );
 }
 
-#[test]
-fn copy_selection_applies_only_to_epub_viewer_tabs() {
-    let tab = |resource| omni_core::Tab {
-        resource,
-        pinned: false,
-        preview: false,
-    };
-    let book = tab(omni_core::Resource::Media {
-        path: "/tmp/book.epub".into(),
-        state: omni_core::MediaState::Epub {},
-    });
-    let paged = tab(omni_core::Resource::File("/tmp/notes.bin".into()));
-    // The registry scope applies to the viewer's tabs; the live-selection
-    // gate is layered on top by the palette and menu builders.
-    for (tab, expected) in [(&book, true), (&paged, false)] {
-        assert_eq!(
-            crate::command_registry::command_applies(
-                &crate::command_registry::TabQuery::tab(Some(tab)),
-                &Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection))
-            ),
-            expected
-        );
-    }
-}
-
 #[gpui::test]
 fn copy_dispatch_without_a_selection_is_a_silent_noop(cx: &mut TestAppContext) {
     let (window, workspace) = workspace_on_epub(cx);

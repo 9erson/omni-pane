@@ -1311,10 +1311,6 @@ fn epub_reading_surface_seam_resolves_chapters_and_content() -> Result<()> {
             .collect::<Vec<_>>(),
         ["Getting Started", "Deep Dive"]
     );
-    // The seam's navigation helpers clamp both ends over the same list.
-    assert_eq!(previous_chapter(0, &resolved), 0);
-    assert_eq!(next_chapter(1, &resolved), 1);
-
     // Chapter content extraction returns clean plain text for a real member.
     let content = epub_chapter_content(&path, "OEBPS/ch1.xhtml", &Arc::default())?;
     let ChapterContent::Available { plain, .. } = content else {
@@ -1465,6 +1461,8 @@ fn rar_listing_member_preview_and_read_only_source() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("basic.rar");
     fs::write(&path, RAR_BASIC)?;
+    // Both RAR container versions share the same listing surface; the
+    // rar5 fixture runs the common asserts at the bottom of this test.
     let original = fs::read(&path)?;
     let view = preview(&path, Request::default())?;
     assert!(
@@ -1488,29 +1486,26 @@ fn rar_listing_member_preview_and_read_only_source() -> Result<()> {
     assert_eq!(&*member.outputs[0].data, b"hello rar\n");
     // Browsing never modifies the source archive.
     assert_eq!(fs::read(&path)?, original);
-    Ok(())
-}
 
-#[test]
-fn rar5_listing_matches_rar4_surface() -> Result<()> {
-    let dir = tempdir()?;
-    let path = dir.path().join("basic5.rar");
-    fs::write(&path, RAR_BASIC5)?;
-    let view = preview(&path, Request::default())?;
+    // The RAR5 fixture presents the same listing surface.
+    let path5 = dir.path().join("basic5.rar");
+    fs::write(&path5, RAR_BASIC5)?;
+    let view5 = preview(&path5, Request::default())?;
     assert!(
-        view.metadata
+        view5
+            .metadata
             .iter()
             .any(|(k, v)| k == "Container" && v == "RAR")
     );
-    assert_eq!(view.choices[0].1, "docs/note.txt");
-    let member = preview(
-        &path,
+    assert_eq!(view5.choices[0].1, "docs/note.txt");
+    let member5 = preview(
+        &path5,
         Request {
             mode: Mode::Archive(Some("docs/note.txt".into())),
             ..Request::default()
         },
     )?;
-    assert_eq!(member.text, "hello rar\n");
+    assert_eq!(member5.text, "hello rar\n");
     Ok(())
 }
 

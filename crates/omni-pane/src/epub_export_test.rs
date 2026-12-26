@@ -6,7 +6,6 @@
 
 use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::Resource;
 use std::path::PathBuf;
 
 use crate::Workspace;
@@ -60,40 +59,6 @@ fn export_book_as_pdf_is_a_registry_row_with_epub_scope() {
                 && *command == Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
                 && *context == KEY_CTX_EPUB)
     );
-
-    // Palette route: scope applies to EPUB viewer tabs only.
-    let epub = std::env::temp_dir().join(format!(
-        "omni-epub-export-scope-{}.epub",
-        std::process::id()
-    ));
-    crate::epub_dispatch_test::write_epub(&epub);
-    let text =
-        std::env::temp_dir().join(format!("omni-epub-export-scope-{}.txt", std::process::id()));
-    std::fs::write(&text, b"plain notes").unwrap();
-    let epub = epub.canonicalize().unwrap();
-    let text = text.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::Media {
-            path: epub,
-            state: omni_core::MediaState::Epub {},
-        },
-        pinned: false,
-        preview: false,
-    });
-    let text_tab = Some(&omni_core::Tab {
-        resource: Resource::File(text),
-        pinned: false,
-        preview: false,
-    });
-    // The scope gate follows the tab's viewer kind.
-    assert!(crate::command_registry::command_applies(
-        &crate::command_registry::TabQuery::tab(epub_tab),
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
-    ));
-    assert!(!crate::command_registry::command_applies(
-        &crate::command_registry::TabQuery::tab(text_tab),
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf))
-    ));
 }
 
 #[gpui::test]

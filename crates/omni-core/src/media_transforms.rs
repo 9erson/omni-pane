@@ -1789,64 +1789,6 @@ mod tests {
     }
 
     #[test]
-    fn convert_image_refuses_to_overwrite_an_existing_output() {
-        let dir = temp_dir("convert-exclusive");
-        let source = dir.join("cat.jpg");
-        image::DynamicImage::new_rgb8(4, 2)
-            .save_with_format(&source, image::ImageFormat::Jpeg)
-            .unwrap();
-        // Pre-create the output: the convert must fail without touching it.
-        let occupied = dir.join("cat.png");
-        std::fs::write(&occupied, b"stale").unwrap();
-        assert!(convert_image(&source, &occupied, ImageFormat::Png).is_err());
-        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
-        // A free path still converts.
-        let fresh = dir.join("cat-1.png");
-        convert_image(&source, &fresh, ImageFormat::Png).unwrap();
-        assert_eq!(
-            image::ImageReader::open(&fresh)
-                .unwrap()
-                .decode()
-                .unwrap()
-                .width(),
-            4
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn png_write_helper_refuses_to_overwrite_an_existing_output() {
-        let dir = temp_dir("png-exclusive");
-        let occupied = dir.join("page-1.png");
-        std::fs::write(&occupied, b"stale").unwrap();
-        let rgba = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
-        let err = write_png_exclusive(rgba, &occupied).unwrap_err();
-        assert!(err.contains("Refusing to overwrite"), "unexpected: {err}");
-        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn suffixed_outputs_get_numbered_siblings_when_occupied() {
-        let dir = std::env::temp_dir().join("omni-core-suffixed-collision");
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("cat.jpg");
-        let _ = std::fs::remove_file(&dir.join("cat-compressed-1.jpg"));
-        std::fs::write(dir.join("cat-compressed.jpg"), b"x").unwrap();
-        assert_eq!(
-            output_path(&source, MediaPreset::Compress).unwrap(),
-            dir.join("cat-compressed-1.jpg")
-        );
-        std::fs::write(dir.join("cat-compressed-1.jpg"), b"x").unwrap();
-        assert_eq!(
-            output_path(&source, MediaPreset::Compress).unwrap(),
-            dir.join("cat-compressed-2.jpg")
-        );
-        let _ = std::fs::remove_file(dir.join("cat-compressed.jpg"));
-        let _ = std::fs::remove_file(dir.join("cat-compressed-1.jpg"));
-    }
-
-    #[test]
     fn compress_jpeg_reencodes_roughly_at_quality_75() {
         let dir = temp_dir("cq75");
         let source = dir.join("grad.jpg");

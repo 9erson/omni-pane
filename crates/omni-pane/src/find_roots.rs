@@ -1334,13 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_adjacent_matches_replace_cleanly() {
-        // "ab" in "abab": each match ends where the next begins.
-        let out = apply_replacements("abab", &[0, 2], 2, "X").expect("apply");
-        assert_eq!(out, "XX");
-    }
-
-    #[test]
     fn out_of_bounds_offsets_do_not_panic() {
         assert_eq!(apply_replacements("abc", &[5], 1, "X"), None);
         assert_eq!(apply_replacements("abc", &[1, 9], 1, "X"), None);

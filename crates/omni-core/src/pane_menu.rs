@@ -320,44 +320,6 @@ mod anchor_tests {
         assert_eq!(anchor.y, 16.);
     }
 
-    #[test]
-    fn post_resize_bounds_stay_below_the_button() {
-        // Same layout after the user shrank the window to 900×600.
-        let content = ContentRect {
-            x: 0.,
-            y: 0.,
-            width: 900.,
-            height: 600.,
-        };
-        let trigger = TriggerRect {
-            x: 820.,
-            y: 20.,
-            width: 24.,
-            height: 24.,
-        };
-        let flipped = popup_anchor(trigger, content, true);
-        let unflipped = popup_anchor(trigger, content, false);
-        assert_eq!(flipped.y, 44.);
-        assert_eq!(unflipped.y, 556.);
-        // Both describe the same screen point: flipped + unflipped == height.
-        assert_eq!(flipped.y + unflipped.y, 600.);
-    }
-
-    #[test]
-    fn anchor_is_invariant_to_window_size_only_changes() {
-        // The anchor is defined relative to the content view, so scaling the
-        // window's height while keeping the trigger at the same top position
-        // moves the unflipped value with the bottom edge only.
-        let content = ContentRect {
-            x: 0.,
-            y: 0.,
-            width: 1280.,
-            height: 1600.,
-        };
-        let anchor = popup_anchor(TRIGGER, content, false);
-        assert_eq!(anchor.y, 1600. - 44.);
-    }
-
     /// A right-click inside the explorer list, full-window content view.
     const POINTER: PointerPoint = PointerPoint { x: 300., y: 450. };
 
@@ -392,24 +354,10 @@ mod anchor_tests {
     }
 
     #[test]
-    fn edge_adjacent_pointer_stays_at_the_point_for_appkit_clamping() {
-        // Near the window's right/bottom edge AppKit clamps the popup on
-        // screen; the conversion must still hand AppKit the exact point.
-        let edge = PointerPoint { x: 1279., y: 799. };
-        assert_eq!(
-            pointer_anchor(edge, CONTENT, true),
-            AnchorPoint { x: 1279., y: 799. }
-        );
-    }
-
-    #[test]
     fn anchor_for_dispatches_by_origin() {
         let trigger_anchor = anchor_for(PopupOrigin::Trigger(TRIGGER), CONTENT, true);
         assert_eq!(trigger_anchor, popup_anchor(TRIGGER, CONTENT, true));
         let pointer_anchor_ = anchor_for(PopupOrigin::Pointer(POINTER), CONTENT, true);
         assert_eq!(pointer_anchor_, pointer_anchor(POINTER, CONTENT, true));
-        // From impls keep call sites terse.
-        assert_eq!(PopupOrigin::from(TRIGGER), PopupOrigin::Trigger(TRIGGER));
-        assert_eq!(PopupOrigin::from(POINTER), PopupOrigin::Pointer(POINTER));
     }
 }

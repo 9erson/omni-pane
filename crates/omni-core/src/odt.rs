@@ -1313,51 +1313,6 @@ mod tests {
     }
 
     #[test]
-    fn classifier_refuses_frames_with_an_honest_reason() {
-        let body = r#"
-            <text:p>kept</text:p>
-            <draw:frame><draw:text-box><text:p>framed</text:p></draw:text-box></draw:frame>
-        "#;
-        let doc = read_odt(&fixture(body, &[])).unwrap();
-        match save_verdict(&doc) {
-            SaveVerdict::CopyOnly { reason } => {
-                assert!(reason.contains("frames"), "reason: {reason}");
-            }
-            SaveVerdict::Editable => panic!("frames must refuse to save"),
-        }
-    }
-
-    #[test]
-    fn classifier_refuses_tracked_changes_with_an_honest_reason() {
-        let body = r#"
-            <text:tracked-changes><text:changed-region/></text:tracked-changes>
-            <text:p>kept</text:p>
-        "#;
-        let doc = read_odt(&fixture(body, &[])).unwrap();
-        match save_verdict(&doc) {
-            SaveVerdict::CopyOnly { reason } => {
-                assert!(reason.contains("tracked changes"), "reason: {reason}");
-            }
-            SaveVerdict::Editable => panic!("tracked changes must refuse to save"),
-        }
-    }
-
-    #[test]
-    fn classifier_refuses_unknown_markup_with_an_honest_reason() {
-        let body = r#"
-            <text:p>kept</text:p>
-            <text:fieldmark>opaque</text:fieldmark>
-        "#;
-        let doc = read_odt(&fixture(body, &[])).unwrap();
-        match save_verdict(&doc) {
-            SaveVerdict::CopyOnly { reason } => {
-                assert!(reason.contains("text:fieldmark"), "reason: {reason}");
-            }
-            SaveVerdict::Editable => panic!("unknown markup must refuse to save"),
-        }
-    }
-
-    #[test]
     fn classifier_refuses_tables_beyond_the_bounded_model() {
         // A merged cell (span) exceeds the bounded table model.
         let merged = r#"

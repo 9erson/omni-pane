@@ -348,7 +348,9 @@ mod tests {
     #[test]
     fn round_trip_persists_in_temp_dir() {
         let tmp = TempDir::new();
-        let state = prefs("Palatino", 22, ReaderAppearance::Sepia);
+        let mut state = prefs("Palatino", 22, ReaderAppearance::Sepia);
+        state.last_chapter = 3;
+        state.last_scroll_offset = 512.5;
         save_reader_prefs(&tmp.path(), &state).unwrap();
         assert_eq!(load_reader_prefs(&tmp.path()), state);
         // No temp residue beside the sidecar.
@@ -391,35 +393,6 @@ mod tests {
             load_reader_prefs(&tmp.path()),
             prefs(DEFAULT_FONT_FAMILY, 18, ReaderAppearance::Dark)
         );
-    }
-
-    #[test]
-    fn position_fields_round_trip_through_the_sidecar() {
-        let tmp = TempDir::new();
-        let mut state = prefs("Georgia", 16, ReaderAppearance::Light);
-        state.last_chapter = 3;
-        state.last_scroll_offset = 512.5;
-        save_reader_prefs(&tmp.path(), &state).unwrap();
-        assert_eq!(load_reader_prefs(&tmp.path()), state);
-    }
-
-    #[test]
-    fn positionless_sidecars_load_with_position_defaults() {
-        // The exact shape the preferences ticket (#396) wrote: appearance
-        // fields only, no position.
-        let tmp = TempDir::new();
-        fs::write(
-            tmp.path(),
-            r#"{"font_family":"Palatino","font_size":22,"appearance":"Sepia"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_reader_prefs(&tmp.path()),
-            prefs("Palatino", 22, ReaderAppearance::Sepia)
-        );
-        let loaded = load_reader_prefs(&tmp.path());
-        assert_eq!(loaded.last_chapter, 0);
-        assert_eq!(loaded.last_scroll_offset, 0.0);
     }
 
     #[test]

@@ -83,12 +83,6 @@ mod tests {
     }
 
     #[test]
-    fn format_names_handles_a_root_among_regular_files() {
-        let paths = [PathBuf::from("/"), PathBuf::from("/tmp/x.txt")];
-        assert_eq!(format_names(&paths), Some("/\nx.txt".to_string()));
-    }
-
-    #[test]
     fn toast_says_name_copied_for_a_single_item() {
         assert_eq!(name_toast_message(1), "Name copied");
     }

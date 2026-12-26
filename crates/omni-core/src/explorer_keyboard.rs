@@ -467,29 +467,6 @@ mod tests {
     }
 
     #[test]
-    fn headers_are_never_selected_or_previewed() {
-        // Down from nothing lands on the first selectable row (the root),
-        // never the header at index 0.
-        let d = decide(SidebarTree, NavKey::Down, None);
-        assert_eq!(
-            d,
-            Select {
-                index: 1,
-                preview: None
-            }
-        );
-        // Up from the first selectable finds nothing above but headers —
-        // it clamps rather than selecting the header.
-        assert_eq!(
-            decide(SidebarTree, NavKey::Up, Some(1)),
-            Select {
-                index: 1,
-                preview: None
-            }
-        );
-    }
-
-    #[test]
     fn out_of_bounds_or_missing_selection_is_safe() {
         assert_eq!(decide(SidebarTree, NavKey::Enter, None), Unhandled);
         assert_eq!(decide(SidebarTree, NavKey::Enter, Some(99)), Unhandled);

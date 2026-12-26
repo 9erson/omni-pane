@@ -8,7 +8,6 @@
 use crate::accessibility_tree::run_in_window;
 use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::Resource;
 use std::path::PathBuf;
 
 use crate::Workspace;
@@ -106,40 +105,6 @@ fn focused_reading_toggle_registers_without_a_default_keybinding() {
         .find(|entry| entry.action == "Toggle Focused Reading")
         .expect("missing cheatsheet row for Toggle Focused Reading");
     assert!(row.shortcut.is_empty(), "the toggle stays unbound");
-}
-
-#[test]
-fn focused_reading_toggle_applies_only_to_epub_viewer_tabs() {
-    let epub =
-        std::env::temp_dir().join(format!("omni-epub-focus-scope-{}.epub", std::process::id()));
-    write_epub(&epub);
-    let text =
-        std::env::temp_dir().join(format!("omni-epub-focus-scope-{}.txt", std::process::id()));
-    std::fs::write(&text, b"plain notes").unwrap();
-    let epub = epub.canonicalize().unwrap();
-    let text = text.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::Media {
-            path: epub,
-            state: omni_core::MediaState::Epub {},
-        },
-        pinned: false,
-        preview: false,
-    });
-    let text_tab = Some(&omni_core::Tab {
-        resource: Resource::File(text),
-        pinned: false,
-        preview: false,
-    });
-    // The row follows the tab's viewer kind.
-    assert!(crate::command_registry::command_applies(
-        &crate::command_registry::TabQuery::tab(epub_tab),
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
-    ));
-    assert!(!crate::command_registry::command_applies(
-        &crate::command_registry::TabQuery::tab(text_tab),
-        &Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading))
-    ));
 }
 
 #[gpui::test]

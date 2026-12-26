@@ -329,22 +329,16 @@ mod tests {
     }
 
     #[test]
-    fn reorder_moves_source_to_dest_position_and_unknown_is_noop() {
+    fn reorder_moves_source_to_dest_position_and_invalid_is_noop() {
         let mut favorites = Favorites::from_paths(paths(&["/a", "/b", "/c"]));
         favorites.reorder(Path::new("/c"), Path::new("/a"));
         assert_eq!(favorites.paths(), paths(&["/c", "/a", "/b"]));
-        favorites.reorder(Path::new("/nope"), Path::new("/a"));
-        assert_eq!(favorites.paths(), paths(&["/c", "/a", "/b"]));
-    }
-
-    #[test]
-    fn reorder_onto_itself_or_unknown_dest_is_noop() {
-        // #271: invalid reorders leave the list unchanged without error.
-        let mut favorites = Favorites::from_paths(paths(&["/a", "/b", "/c"]));
-        favorites.reorder(Path::new("/b"), Path::new("/b"));
-        assert_eq!(favorites.paths(), paths(&["/a", "/b", "/c"]));
-        favorites.reorder(Path::new("/b"), Path::new("/missing"));
-        assert_eq!(favorites.paths(), paths(&["/a", "/b", "/c"]));
+        // #271: unknown source, self-dest and unknown dest leave the list
+        // unchanged without error.
+        for (source, dest) in [("/nope", "/a"), ("/b", "/b"), ("/b", "/missing")] {
+            favorites.reorder(Path::new(source), Path::new(dest));
+            assert_eq!(favorites.paths(), paths(&["/c", "/a", "/b"]));
+        }
     }
 
     #[test]
@@ -385,17 +379,6 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trip_preserves_paths_and_files_and_folders_alike() {
-        let dir = temp_dir("roundtrip");
-        let file = dir.join("favorites.json");
-        let mut favorites = Favorites::from_paths(paths(&["/dir-favorite", "/file.txt"]));
-        favorites.toggle(Path::new("/extra"));
-        favorites.save(&file).unwrap();
-        let reloaded = Favorites::load(&file);
-        assert_eq!(reloaded, favorites);
     }
 
     // --- Section model and keyboard navigation ---

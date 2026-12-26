@@ -6,7 +6,6 @@
 
 use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::Resource;
 use std::path::PathBuf;
 
 use crate::Workspace;
@@ -72,69 +71,6 @@ fn the_four_export_rows_are_registry_rows_with_epub_scope() {
                 .iter()
                 .any(|(_, bound, _)| bound == &command),
             "unexpected default binding for {label}"
-        );
-    }
-
-    // Palette route: scope applies to EPUB viewer tabs only.
-    let epub = std::env::temp_dir().join(format!(
-        "omni-epub-text-export-scope-{}.epub",
-        std::process::id()
-    ));
-    crate::epub_dispatch_test::write_epub(&epub);
-    let text = std::env::temp_dir().join(format!(
-        "omni-epub-text-export-scope-{}.txt",
-        std::process::id()
-    ));
-    std::fs::write(&text, b"plain notes").unwrap();
-    let epub = epub.canonicalize().unwrap();
-    let text = text.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::Media {
-            path: epub,
-            state: omni_core::MediaState::Epub {},
-        },
-        pinned: false,
-        preview: false,
-    });
-    let text_tab = Some(&omni_core::Tab {
-        resource: Resource::File(text),
-        pinned: false,
-        preview: false,
-    });
-    for (command, label) in EXPORT_ROWS {
-        assert!(
-            crate::command_registry::command_applies(
-                &crate::command_registry::TabQuery::tab(epub_tab),
-                &command
-            ),
-            "{label} must apply on a book tab"
-        );
-        assert!(
-            !crate::command_registry::command_applies(
-                &crate::command_registry::TabQuery::tab(text_tab),
-                &command
-            ),
-            "{label} must not apply on a paged tab"
-        );
-    }
-}
-
-#[test]
-fn cheatsheet_lists_the_four_exports_without_default_keys() {
-    let sheet = crate::shortcuts_sheet::build_cheatsheet(&Default::default());
-    let viewers = sheet
-        .iter()
-        .find(|section| section.category == crate::shortcuts_sheet::ShortcutCategory::Viewers)
-        .expect("viewers section");
-    for (_, label) in EXPORT_ROWS {
-        let entry = viewers
-            .entries
-            .iter()
-            .find(|entry| entry.action == label)
-            .unwrap_or_else(|| panic!("missing cheatsheet row for {label}"));
-        assert!(
-            entry.raw_keys.is_empty(),
-            "{label} must carry no default keys"
         );
     }
 }

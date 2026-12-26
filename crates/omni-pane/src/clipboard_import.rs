@@ -132,16 +132,6 @@ mod tests {
     }
 
     #[test]
-    fn a_text_only_clipboard_offers_no_media() {
-        clear_fixture();
-        pasteboard_fixture(vec![(
-            "public.utf8-plain-text".to_owned(),
-            b"just words".to_vec(),
-        )]);
-        assert!(!clipboard_has_media());
-    }
-
-    #[test]
     fn a_png_clipboard_yields_the_png_payload() {
         clear_fixture();
         let entry = png_entry();

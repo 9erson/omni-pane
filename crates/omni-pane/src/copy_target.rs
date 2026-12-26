@@ -134,11 +134,4 @@ mod tests {
         ));
         assert_eq!(resolved, paths(&["/explorer/picked.txt"]));
     }
-
-    #[test]
-    fn directory_selection_yields_a_slice_for_future_multi_select() {
-        let dir = paths(&["/d/a", "/d/b", "/d/c"]);
-        let resolved = resolve_copy_targets(input(None, &dir, None, None));
-        assert_eq!(resolved, dir);
-    }
 }

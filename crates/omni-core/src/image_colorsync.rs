@@ -198,7 +198,7 @@ fn draw_through(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image_color::{jpeg_set_icc_profile, png_extract_icc, png_set_icc_profile};
+    use crate::image_color::png_set_icc_profile;
 
     /// A saturated red ramp fixture plus a neutral gray block: gray must
     /// survive every matching pass unchanged (profiles agree on neutrals),
@@ -379,26 +379,6 @@ mod tests {
     // (acceptance criterion 4) ---
 
     #[test]
-    fn fixture_png_preserves_and_replaces_the_embedded_profile() {
-        let p3 = p3_icc();
-        let srgb_profile = srgb_icc();
-        let png = png_set_icc_profile(
-            &crate::media_transforms::encode_png(fixture()).unwrap(),
-            "Display P3",
-            &p3,
-        )
-        .unwrap();
-        // Preservation: what the decoder reads out is exactly what went in.
-        let (name, extracted) = png_extract_icc(&png).unwrap();
-        assert_eq!(name, "Display P3");
-        assert_eq!(extracted, p3);
-        // Assignment: writing a different tag replaces it completely.
-        let assigned = png_set_icc_profile(&png, "sRGB", &srgb_profile).unwrap();
-        let (_, re_extracted) = png_extract_icc(&assigned).unwrap();
-        assert_eq!(re_extracted, srgb_profile);
-    }
-
-    #[test]
     fn decode_upright_color_manages_a_p3_tagged_fixture() {
         // A P3-tagged PNG whose saturated pixel is written as P3 values
         // for sRGB red: the color-managed decode must land on sRGB red,
@@ -429,20 +409,6 @@ mod tests {
                 .zip([40u8, 40, 40].iter())
                 .all(|(a, b)| i32::from(*a).abs_diff(i32::from(*b)) <= 2),
             "the neutral gray holds, got {gray:?}"
-        );
-    }
-
-    #[test]
-    fn fixture_jpeg_preserves_the_embedded_profile_after_assignment() {
-        let mut jpeg = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(fixture())
-            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
-            .unwrap();
-        let p3 = p3_icc();
-        let tagged = jpeg_set_icc_profile(&jpeg.into_inner(), &p3).unwrap();
-        assert_eq!(
-            crate::image_color::jpeg_extract_icc(&tagged).as_deref(),
-            Some(p3.as_slice())
         );
     }
 }

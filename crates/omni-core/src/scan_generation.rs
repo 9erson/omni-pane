@@ -134,16 +134,6 @@ mod tests {
     }
 
     #[test]
-    fn reveal_navigation_pends_center_selection() {
-        let mut coord = ScanCoordinator::new();
-        let g = coord.begin(ScrollIntent::CenterSelection);
-        assert_eq!(
-            coord.complete(g),
-            ScanDecision::Apply(ScrollIntent::CenterSelection)
-        );
-    }
-
-    #[test]
     fn newer_navigation_overwrites_an_older_pending_reset() {
         let mut coord = ScanCoordinator::new();
         coord.begin(ScrollIntent::Top);

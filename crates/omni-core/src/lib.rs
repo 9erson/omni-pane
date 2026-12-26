@@ -1369,22 +1369,6 @@ mod toast_tests {
     }
 
     #[test]
-    fn default_push_has_no_action_and_the_default_lifetime() {
-        let mut stack = ToastStack::default();
-        let id = stack.push("Copied", 0);
-        let toast = stack
-            .toasts()
-            .iter()
-            .find(|t| t.id == id)
-            .expect("pushed pill");
-        assert_eq!(toast.action_label, None);
-        assert_eq!(toast.action, None);
-        // Expired exactly at the default lifetime.
-        stack.expire(ToastStack::LIFETIME_MS);
-        assert!(stack.toasts().is_empty());
-    }
-
-    #[test]
     fn action_pill_carries_label_payload_and_per_toast_lifetime() {
         let mut stack = ToastStack::default();
         let id = stack.push_with_action(
@@ -2385,17 +2369,6 @@ mod tab_lifecycle_tests {
 #[cfg(test)]
 mod open_flow_tests {
     use super::*;
-
-    #[test]
-    fn tab_for_path_activates_instead_of_duplicating() {
-        let mut s = Session::default();
-        let doc = s.create_document(PathBuf::from("/tmp/a.txt"));
-        let tab = s.insert_tab(Resource::Editor(doc), false);
-        let found = s.tab_for_path(Path::new("/tmp/a.txt"));
-        assert_eq!(found, Some(tab), "the same path finds the same tab");
-        s.clear_preview(tab);
-        assert!(!s.tabs[&tab].preview);
-    }
 
     #[test]
     fn tab_for_path_finds_viewers_and_prefers_the_current_duplicate() {

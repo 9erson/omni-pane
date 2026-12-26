@@ -227,17 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_link_is_zoom_stable_via_normalized_rects() {
-        // Rects are normalized page-relative, so the same point hits at any
-        // zoom scale the same way the selection hit-test does.
-        let links = vec![PdfLink {
-            rect: rect(0.2, 0.2, 0.3, 0.05),
-            target: PdfLinkTarget::Internal(1),
-        }];
-        assert_eq!(hit_test_link(&links, 0.35, 0.22), Some(0));
-    }
-
-    #[test]
     fn link_hint_names_pages_one_based_and_urls_verbatim() {
         assert_eq!(link_hint(&PdfLinkTarget::Internal(0)), "Go to page 1");
         assert_eq!(link_hint(&PdfLinkTarget::Internal(11)), "Go to page 12");

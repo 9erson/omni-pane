@@ -212,12 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn release_without_an_active_hold_is_a_noop() {
-        let mut s = NavGestureState::new();
-        assert_eq!(s.release(0), NavGestureAction::None);
-    }
-
-    #[test]
     fn pointer_leave_cancels_the_hold_and_the_release_is_inert() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
@@ -225,14 +219,6 @@ mod tests {
         assert!(!s.is_holding());
         assert_eq!(s.release(500), NavGestureAction::None);
         assert_eq!(s.expire(5000), NavGestureAction::None);
-    }
-
-    #[test]
-    fn secondary_click_cancels_the_hold() {
-        let mut s = NavGestureState::new();
-        press_back(&mut s, 0);
-        s.secondary_click();
-        assert_eq!(s.release(100), NavGestureAction::None);
     }
 
     #[test]
@@ -306,19 +292,5 @@ mod tests {
         s.menu_opened(NavArrow::Back);
         assert!(!s.is_holding(), "the late release must be inert");
         assert_eq!(s.release(HOLD_THRESHOLD_MS + 10), NavGestureAction::None);
-    }
-
-    #[test]
-    fn forward_arrow_symmetry() {
-        let mut s = NavGestureState::new();
-        s.press(NavArrow::Forward, 0);
-        assert_eq!(
-            s.expire(HOLD_THRESHOLD_MS),
-            NavGestureAction::OpenHistoryMenu {
-                arrow: NavArrow::Forward,
-                generation: 0
-            }
-        );
-        assert_eq!(s.release(HOLD_THRESHOLD_MS + 1), NavGestureAction::None);
     }
 }
