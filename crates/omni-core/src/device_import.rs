@@ -392,19 +392,9 @@ mod tests {
     }
 
     #[test]
-    fn classification_treats_exit_one_without_output_as_a_cancellation() {
-        // The user pressed Esc in the interactive modes: exit 1, no file —
-        // no stray tab and no error pill must follow.
-        let missing = temp_output("omni-461-classify-cancel.png");
-        let _ = std::fs::remove_file(&missing);
-        assert!(matches!(
-            classify_capture(1, &missing),
-            CaptureResult::Cancelled
-        ));
-    }
-
-    #[test]
     fn classification_refuses_junk_or_missing_output() {
+        // Exit 1 with no output is the user's Esc: a cancellation, not an
+        // error pill; exit 0 with no output (or junk bytes) fails.
         let missing = temp_output("omni-461-classify-missing.png");
         let _ = std::fs::remove_file(&missing);
         assert!(matches!(

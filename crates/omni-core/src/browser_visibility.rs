@@ -48,48 +48,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_visible_without_obstructions() {
-        assert!(browser_visible(false, false, 0));
-    }
-
-    #[test]
-    fn overlay_hides_browser() {
-        assert!(!browser_visible(true, false, 0));
-    }
-
-    #[test]
-    fn drag_hides_browser() {
-        assert!(!browser_visible(false, true, 0));
-    }
-
-    #[test]
-    fn open_popover_hides_browser() {
-        assert!(!browser_visible(false, false, 1));
-    }
-
-    #[test]
-    fn any_combination_of_obstructions_hides_browser() {
-        assert!(!browser_visible(true, true, 2));
+    fn browser_visible_follows_the_obstruction_truth_table() {
+        for (overlay, drag, popovers, visible) in [
+            (false, false, 0, true),
+            (true, false, 0, false),
+            (false, true, 0, false),
+            (false, false, 1, false),
+            (true, true, 2, false),
+        ] {
+            assert_eq!(
+                browser_visible(overlay, drag, popovers),
+                visible,
+                "overlay={overlay} drag={drag} popovers={popovers}"
+            );
+        }
     }
 
     #[test]
     fn counter_opens_and_closes_in_balance() {
         let mut counter = PopoverCounter::default();
+        assert_eq!(counter.open_count(), 0);
+        assert!(!counter.has_open());
         assert_eq!(counter.open(), 1);
         assert!(counter.has_open());
         assert_eq!(counter.open(), 2);
         assert_eq!(counter.close(), 1);
         assert_eq!(counter.close(), 0);
         assert!(!counter.has_open());
-    }
-
-    #[test]
-    fn counter_does_not_underflow_on_repeated_closes() {
-        let mut counter = PopoverCounter::default();
-        for _ in 0..5 {
-            counter.close();
-        }
-        assert_eq!(counter.open_count(), 0);
     }
 
     #[test]
@@ -104,12 +89,5 @@ mod tests {
         counter.close(); // stray
         assert_eq!(counter.open_count(), 0);
         assert!(browser_visible(false, false, counter.open_count()));
-    }
-
-    #[test]
-    fn counter_starts_empty() {
-        let counter = PopoverCounter::default();
-        assert_eq!(counter.open_count(), 0);
-        assert!(!counter.has_open());
     }
 }

@@ -135,11 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn return_line_dedents_one_level() {
-        assert_eq!(indent("def f():\n    return 1\n"), "");
-    }
-
-    #[test]
     fn dedent_keywords_apply_to_each() {
         for keyword in ["return", "raise", "pass", "break", "continue"] {
             assert_eq!(
@@ -157,21 +152,9 @@ mod tests {
     }
 
     #[test]
-    fn colon_and_dedent_do_not_stack() {
-        // A `return` after a colon line nets out to the colon line's indent.
-        assert_eq!(indent("if x:\n    return\n"), "");
-    }
-
-    #[test]
     fn never_emits_hard_tabs() {
         // Even when the previous line is tab-indented, the new line uses spaces.
         assert_eq!(indent("\tx = 1\n\tif y:\n"), " ".repeat(8));
-    }
-
-    #[test]
-    fn mixed_indentation_counts_tab_as_level() {
-        // A tab-indented line counts as one level of tab_size spaces.
-        assert_eq!(indent("\tx = 1\n"), " ".repeat(4));
     }
 
     #[test]

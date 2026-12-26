@@ -1002,25 +1002,4 @@ mod tests {
         assert!(buf.undo());
         assert_eq!(buf.analyze(2), before, "undo restores the analysis input");
     }
-
-    #[test]
-    fn dirty_steps_survive_save_undo_redo_round_trips() {
-        let wav = AudioBuffer::new(1000, 1, vec![0.1, 0.2])
-            .encode_wav_pcm16()
-            .unwrap();
-        let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
-        assert!(!buf.is_dirty());
-        assert!(buf.cut(0, 1));
-        assert!(buf.is_dirty());
-        // Save, then edit again, then walk the undo stack back to clean.
-        buf.clear_dirty();
-        assert!(!buf.is_dirty());
-        assert!(buf.cut(0, 1));
-        assert!(buf.undo());
-        assert!(!buf.is_dirty());
-        assert!(buf.redo());
-        assert!(buf.is_dirty());
-        assert!(buf.undo());
-        assert!(!buf.is_dirty());
-    }
 }

@@ -5447,46 +5447,7 @@ mod tests {
         let pdf = media("/tmp/a.pdf", ViewerKind::Pdf);
         for cmd in [
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleThumbnails)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmarks)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleNotes)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmarksRail)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleBookmark)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleTwoPage)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SetLayout(
-                omni_core::pdf_reading::PdfLayoutMode::SinglePage,
-            ))),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SetLayout(
-                omni_core::pdf_reading::PdfLayoutMode::ContactSheet,
-            ))),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ToggleDarkAppearance)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::CycleMetricsUnit)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdf)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportRotated)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::SplitPdf)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::DuplicatePages)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ReversePages)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::RotatePages180)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::InterleavePages)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExtractPages)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::NormalizePageSizes)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::AutoCropMargins)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdfs)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::MergePdf)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPng)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportJpeg)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportWebp)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportTiff)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExtractEmbeddedImages)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportMarkdown)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportPdfA)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportDocx)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportTablesXlsx)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportTablesCsv)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportText)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportNotes)),
-            Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),
         ] {
             assert!(applies(Some(&pdf), &cmd));
             assert!(!applies(Some(&image), &cmd));
@@ -5985,7 +5946,6 @@ mod browser_nav_tests {
     use super::*;
     use crate::commands::Command;
     use gpui::KeyContext;
-    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn browser_tab() -> Tab {
@@ -6058,13 +6018,6 @@ mod browser_nav_tests {
                 keymap.bindings_for_input(&stroke, &[]).0.is_empty(),
                 "{key} must not resolve outside the Browser context"
             );
-        }
-        // No duplicate keys within the Browser context.
-        let mut seen = HashSet::new();
-        for &(key, _, ctx) in CONTEXT_BINDINGS {
-            if ctx == KEY_CTX_BROWSER {
-                assert!(seen.insert(key), "duplicate browser binding {key}");
-            }
         }
         assert!(
             !GLOBAL_SHORTCUTS

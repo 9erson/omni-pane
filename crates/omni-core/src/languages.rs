@@ -174,26 +174,13 @@ mod tests {
         assert_eq!(current_language(Some(Path::new("a.markdown"))), "markdown");
         assert_eq!(current_language(Some(Path::new("a.json"))), "json");
         assert_eq!(current_language(Some(Path::new("a.SH"))), "bash");
-        // Unknown extensions pass through unchanged, case included.
+        // Unknown extensions pass through unchanged, case included;
+        // only the final suffix decides.
         assert_eq!(current_language(Some(Path::new("a.mdown"))), "mdown");
         assert_eq!(current_language(Some(Path::new("a.TXT"))), "TXT");
+        assert_eq!(current_language(Some(Path::new("dir.PYI.bak"))), "bak");
         // Extension-less and path-less documents resolve to plain text.
         assert_eq!(current_language(Some(Path::new("README"))), "text");
         assert_eq!(current_language(None), "text");
-    }
-
-    #[test]
-    fn unknown_extensions_pass_through() {
-        assert_eq!(extension_language("txt"), "txt");
-        assert_eq!(extension_language("mdown"), "mdown");
-    }
-
-    #[test]
-    fn python_paths_resolve_through_the_accessor() {
-        assert_eq!(current_language(Some(Path::new("scratch.py"))), "python");
-        assert_eq!(current_language(Some(Path::new("types.pyi"))), "python");
-        assert_eq!(current_language(Some(Path::new("notes.txt"))), "txt");
-        assert_eq!(current_language(Some(Path::new("noext"))), "text");
-        assert_eq!(current_language(Some(Path::new("dir.PYI.bak"))), "bak");
     }
 }

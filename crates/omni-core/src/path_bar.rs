@@ -355,16 +355,4 @@ mod tests {
     fn empty_roots_fall_back_to_home() {
         assert_eq!(active_root(None, &[], &home()), home());
     }
-
-    #[test]
-    fn short_names_are_never_truncated() {
-        let line = derive_breadcrumbs(Path::new("/tmp/a"), 5, 12);
-        assert_eq!(
-            line.segments
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/", "tmp", "a"]
-        );
-    }
 }

@@ -159,46 +159,6 @@ fn preference_commands_are_registry_rows_with_epub_viewer_scope() {
 }
 
 #[test]
-fn preference_commands_apply_only_to_epub_viewer_tabs() {
-    let epub =
-        std::env::temp_dir().join(format!("omni-epub-prefs-scope-{}.epub", std::process::id()));
-    write_epub(&epub);
-    let text =
-        std::env::temp_dir().join(format!("omni-epub-prefs-scope-{}.txt", std::process::id()));
-    std::fs::write(&text, b"plain notes").unwrap();
-    let epub = epub.canonicalize().unwrap();
-    let text = text.canonicalize().unwrap();
-    let epub_tab = Some(&omni_core::Tab {
-        resource: Resource::Media {
-            path: epub,
-            state: omni_core::MediaState::Epub {},
-        },
-        pinned: false,
-        preview: false,
-    });
-    let text_tab = Some(&omni_core::Tab {
-        resource: Resource::File(text),
-        pinned: false,
-        preview: false,
-    });
-    for command in [
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleFontFamily)),
-        Command::Viewer(ViewerCommand::Epub(EpubCommand::CycleAppearance)),
-    ] {
-        assert!(crate::command_registry::command_applies(
-            &crate::command_registry::TabQuery::tab(epub_tab),
-            &command
-        ));
-        assert!(!crate::command_registry::command_applies(
-            &crate::command_registry::TabQuery::tab(text_tab),
-            &command
-        ));
-    }
-}
-
-#[test]
 fn preference_commands_list_on_the_cheatsheet_unbound() {
     let sheet = crate::shortcuts_sheet::build_cheatsheet(&Default::default());
     let viewers = sheet

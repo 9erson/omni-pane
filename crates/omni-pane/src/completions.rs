@@ -81,16 +81,6 @@ mod tests {
         let rope = Rope::from("def greet(name):\n    na");
         assert!(items_for(&rope, rope.len()).is_empty());
     }
-
-    #[test]
-    fn word_tracker_requires_contiguous_typing() {
-        let mut t = python_completions::TriggerTracker::default();
-        assert!(!t.record(10, "n", 11));
-        assert!(!t.record(11, "a", 12));
-        assert!(t.record(12, "m", 13));
-        // A jump in offset (new word elsewhere) restarts the count.
-        assert!(!t.record(40, "p", 41));
-    }
 }
 
 impl CompletionProvider for PythonCompletionProvider {

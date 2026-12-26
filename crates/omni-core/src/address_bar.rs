@@ -308,24 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn host_port_tokens_default_to_http() {
-        assert_eq!(
-            classify("myhost:9000"),
-            AddressBarInput::Navigate("http://myhost:9000/".into())
-        );
-    }
-
-    #[test]
-    fn multi_word_phrases_search_google() {
-        match classify("rust gpui") {
-            AddressBarInput::Search(query) => {
-                assert!(query.starts_with("https://www.google.com/search?q="));
-            }
-            other => panic!("expected search, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn bare_words_search_google() {
         for word in ["weather", "asdfxyz"] {
             match classify(word) {

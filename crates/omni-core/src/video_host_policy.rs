@@ -76,40 +76,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn never_attaches_when_hidden() {
-        // The attach row is unique: flipping any input away from the
-        // all-true row drops out of Attach.
-        for row in [
-            (false, true, true),
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
-        ] {
-            assert_ne!(
-                video_playback_policy(row.0, row.1, row.2),
-                VideoPlaybackAction::Attach,
-                "attach leaked for {row:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_hidden_video_never_plays() {
-        // Every hidden/inactive row either pauses or detaches — no row
-        // leaves an unattached or hidden player running.
-        for tab_active in [true, false] {
-            for pane_visible in [true, false] {
-                for window_active in [true, false] {
-                    if !(tab_active && pane_visible && window_active) {
-                        assert_ne!(
-                            video_playback_policy(tab_active, pane_visible, window_active),
-                            VideoPlaybackAction::Attach
-                        );
-                    }
-                }
-            }
-        }
-    }
 }

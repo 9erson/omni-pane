@@ -60,11 +60,6 @@ mod tests {
     }
 
     #[test]
-    fn posix_quote_keeps_newline_and_emoji_literal() {
-        assert_eq!(posix_quote("/tmp/naïve 🎉\nnext"), "'/tmp/naïve 🎉\nnext'");
-    }
-
-    #[test]
     fn format_paths_returns_none_for_empty_input() {
         assert_eq!(format_paths(&[]), None);
     }

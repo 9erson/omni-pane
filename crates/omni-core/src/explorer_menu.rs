@@ -1138,24 +1138,6 @@ mod tests {
     }
 
     #[test]
-    fn multi_selection_disables_rename_and_quick_look_but_keeps_them_visible() {
-        let mut t = target();
-        t.selection_count = 3;
-        let d = build_explorer_menu_default(&t, Default::default(), false, &[]);
-        for action in [ExplorerMenuAction::Rename, ExplorerMenuAction::QuickLook] {
-            let item = d.items().find(|i| i.command == action).unwrap();
-            assert!(!item.enabled, "{action:?}");
-        }
-        // Copy Path still applies to a multi-selection.
-        assert!(
-            d.items()
-                .find(|i| i.command == ExplorerMenuAction::CopyPath)
-                .unwrap()
-                .enabled
-        );
-    }
-
-    #[test]
     fn resolver_overrides_default_hints() {
         let d = build_explorer_menu(
             &target(),
@@ -1349,6 +1331,9 @@ mod tests {
         for action in [ExplorerMenuAction::Rename, ExplorerMenuAction::QuickLook] {
             assert!(enabled(&d, action), "{action:?}");
         }
+        // Copy Path still applies to a multi-selection.
+        let d = multi(&[target(), target(), target()]);
+        assert!(enabled(&d, ExplorerMenuAction::CopyPath));
     }
 
     #[test]

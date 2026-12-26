@@ -337,14 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn resolver_falls_to_home_when_downloads_missing() {
-        let h = home();
-        let r = resolve_initial_explorer_roots(&[], &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r, roots(&[h.clone()]));
-        assert_eq!(r, roots(&[h]));
-    }
-
-    #[test]
     fn accessible_last_folder_wins() {
         let h = home();
         let last = h.join("last");

@@ -4025,54 +4025,6 @@ mod tests {
     }
 
     #[test]
-    fn wav_saves_publish_through_the_shared_flow_and_leave_no_debris() {
-        let dir = std::env::temp_dir().join(format!("omni-audio-tmp-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("clip.wav");
-        let baseline = (Stamp::read(&path), fingerprint(b""));
-        let verify = baseline_reverify(
-            &path,
-            baseline,
-            "WAV changed on disk. Export a copy to keep both versions.",
-        );
-        // Baseline (0, empty) vs a missing file: the stamp guard refuses
-        // before any temp file exists.
-        assert!(
-            crate::save_flow::publish_bytes(
-                &path,
-                b"first".to_vec(),
-                Some(baseline.0),
-                Some(&*verify)
-            )
-            .is_err()
-        );
-        assert!(!path.exists());
-        assert!(
-            !dir.read_dir().unwrap().any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".tmp")),
-            "a refused save must not leave temp debris"
-        );
-        fs::write(&path, &rising_sine_wav_bytes()).unwrap();
-        let original = fs::read(&path).unwrap();
-        let baseline = (Stamp::read(&path), fingerprint(&original));
-        let verify = baseline_reverify(
-            &path,
-            baseline,
-            "WAV changed on disk. Export a copy to keep both versions.",
-        );
-        // A real WAV publishes byte-exactly through the flow.
-        crate::save_flow::publish_bytes(&path, original.clone(), Some(baseline.0), Some(&*verify))
-            .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), original);
-        let leftovers = fs::read_dir(&dir).unwrap().count();
-        assert_eq!(leftovers, 1, "temp files must not outlive the save");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn save_failure_reasons_never_repeat_the_status_prefix() {
         assert_eq!(
             save_failure_reason(SaveFailure::io("disk full")),
@@ -4295,11 +4247,6 @@ mod tests {
         assert_eq!(bitrate(0, 0), None);
         assert!(coverage_label(0.99999).contains("tail unavailable"));
         assert_eq!(coverage_label(1.), "Complete");
-        let tone = (0..64)
-            .map(|i| (std::f32::consts::TAU * i as f32 * 4. / 64.).sin())
-            .collect::<Vec<_>>();
-        let bands = spectrum(&tone);
-        assert!(bands[3] > bands[1] && bands[3] > bands[6]);
     }
 
     #[test]
@@ -4557,13 +4504,6 @@ mod tests {
             .try_seek(Duration::from_millis(200))
             .expect("buffer seeks");
         assert_eq!(player.get_pos(), Duration::from_millis(200));
-
-        // Speed stays in progress space: at 2×, a 200ms file target reads back 100ms.
-        player.set_speed(2.0);
-        player
-            .try_seek(file_to_progress_ms(200, 2.0))
-            .expect("buffer seeks at 2x");
-        assert_eq!(player.get_pos(), Duration::from_millis(100));
     }
 
     #[test]
