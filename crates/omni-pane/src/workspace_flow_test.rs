@@ -461,3 +461,32 @@ fn a_discarded_score_draft_reopens_beside_its_viewer(cx: &mut TestAppContext) {
 fn a_discarded_text_draft_reopens_beside_its_viewer(cx: &mut TestAppContext) {
     reopen_a_draft_beside_a_viewer(cx, "table.csv", "a,b\n1,2\n", omni_core::ViewerKind::Sheet);
 }
+
+#[gpui::test]
+fn pinning_and_unpinning_keep_the_active_tab_in_view(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    for i in 0..16 {
+        let path = h.file(&format!("a-long-document-name-{i}.txt"), "x");
+        h.open(cx, &path);
+    }
+    let assert_in_view = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            visual.run_until_parked();
+        }
+        h.workspace.read_with(cx, |ws, _| {
+            let (tab, strip) = ws.painted_tab(ws.state.active(), ws.state.current());
+            assert!(
+                tab.left() >= strip.left() - gpui::px(1.)
+                    && tab.right() <= strip.right() + gpui::px(1.),
+                "{tab:?} outside {strip:?}"
+            );
+        });
+    };
+    assert_in_view(cx);
+    h.run(cx, Command::Pin);
+    assert_in_view(cx);
+    h.run(cx, Command::Pin);
+    assert_in_view(cx);
+}

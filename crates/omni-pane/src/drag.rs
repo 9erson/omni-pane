@@ -627,6 +627,13 @@ impl Workspace {
         self.drag_ui.borrow_mut().revealed_active.remove(&pane);
     }
 
+    /// The pane's active tab changed places: bring it into view once its new
+    /// place is painted. The last paint's bounds are of the old one.
+    pub(super) fn forget_tab_frames(&self, pane: Id) {
+        self.forget_revealed(pane);
+        self.drag_ui.borrow_mut().tab_frames.remove(&pane);
+    }
+
     /// The painted bounds of `tab` and of the strip it is in.
     #[cfg(test)]
     pub(super) fn painted_tab(&self, pane: Id, tab: Id) -> (Bounds<Pixels>, Bounds<Pixels>) {

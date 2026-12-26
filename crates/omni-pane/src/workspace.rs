@@ -1995,7 +1995,26 @@ impl Workspace {
     }
 
     pub(super) fn sort_pins(&mut self) {
+        let places = |state: &Session| -> Vec<(Id, Option<usize>)> {
+            state
+                .layout()
+                .panes()
+                .iter()
+                .map(|pane| {
+                    (
+                        pane.id,
+                        pane.tabs.iter().position(|&tab| tab == pane.active),
+                    )
+                })
+                .collect()
+        };
+        let before = places(&self.state);
         self.state.sort_tabs_pin_aware();
+        for (before, after) in before.into_iter().zip(places(&self.state)) {
+            if before != after {
+                self.forget_tab_frames(after.0);
+            }
+        }
     }
 
     /// Activate a pane by its own id — the intent-named pane-level path
