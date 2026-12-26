@@ -588,340 +588,96 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (page, tail, shapes, signatures, contents, redactions, overlays) = match &op {
-            PdfEditOp::AddShape { page, shape } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = shapes.clone();
-                next.push(shape.clone());
-                (
-                    *page as u32,
-                    tail,
-                    next,
-                    signatures,
-                    contents,
-                    redactions,
-                    overlays,
-                )
-            }
-            PdfEditOp::EditShape { page, index, shape } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = shapes.clone();
-                if *index < next.len() {
-                    next[*index] = shape.clone();
+        let page = match &op {
+            PdfEditOp::AddShape { page, .. }
+            | PdfEditOp::EditShape { page, .. }
+            | PdfEditOp::DeleteShape { page, .. }
+            | PdfEditOp::AddSignature { page, .. }
+            | PdfEditOp::EditSignature { page, .. }
+            | PdfEditOp::DeleteSignature { page, .. }
+            | PdfEditOp::AddRedaction { page, .. }
+            | PdfEditOp::DeleteRedaction { page, .. }
+            | PdfEditOp::AddFormOverlays { page, .. }
+            | PdfEditOp::SetFormOverlayText { page, .. }
+            | PdfEditOp::DeleteFormOverlay { page, .. } => *page,
+            _ => return,
+        };
+        let mut shapes = self.shape_list(page);
+        let mut signatures = self.signature_list(page);
+        let mut redactions = self.redaction_list(page);
+        let mut overlays = self.overlay_list(page);
+        // Counted before the op: what the page holds now.
+        let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
+        match &op {
+            PdfEditOp::AddShape { shape, .. } => shapes.push(shape.clone()),
+            PdfEditOp::EditShape { index, shape, .. } => {
+                if let Some(slot) = shapes.get_mut(*index) {
+                    *slot = shape.clone();
                 }
-                (
-                    *page as u32,
-                    tail,
-                    next,
-                    signatures,
-                    contents,
-                    redactions,
-                    overlays,
-                )
             }
-            PdfEditOp::DeleteShape { page, index } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = shapes.clone();
-                if *index < next.len() {
-                    next.remove(*index);
+            PdfEditOp::DeleteShape { index, .. } => {
+                if *index < shapes.len() {
+                    shapes.remove(*index);
                 }
-                (
-                    *page as u32,
-                    tail,
-                    next,
-                    signatures,
-                    contents,
-                    redactions,
-                    overlays,
-                )
             }
-            PdfEditOp::AddSignature { page, placement } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = signatures.clone();
-                next.push(placement.clone());
-                let contents = match self.signature_contents_for(&next) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let overlays = self.overlay_list(*page);
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    next,
-                    contents,
-                    redactions,
-                    overlays,
-                )
-            }
+            PdfEditOp::AddSignature { placement, .. } => signatures.push(placement.clone()),
             PdfEditOp::EditSignature {
-                page,
-                index,
-                placement,
+                index, placement, ..
             } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = signatures.clone();
-                if *index < next.len() {
-                    next[*index] = placement.clone();
+                if let Some(slot) = signatures.get_mut(*index) {
+                    *slot = placement.clone();
                 }
-                let contents = match self.signature_contents_for(&next) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let overlays = self.overlay_list(*page);
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    next,
-                    contents,
-                    redactions,
-                    overlays,
-                )
             }
-            PdfEditOp::DeleteSignature { page, index } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let overlays = self.overlay_list(*page);
-                let tail = shapes.len() + signatures.len() + redactions.len() + overlays.len();
-                let mut next = signatures.clone();
-                if *index < next.len() {
-                    next.remove(*index);
+            PdfEditOp::DeleteSignature { index, .. } => {
+                if *index < signatures.len() {
+                    signatures.remove(*index);
                 }
-                let contents = match self.signature_contents_for(&next) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let overlays = self.overlay_list(*page);
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    next,
-                    contents,
-                    redactions,
-                    overlays,
-                )
             }
-            PdfEditOp::AddRedaction { page, marks } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let overlays = self.overlay_list(*page);
-                let tail = shapes.len()
-                    + signatures.len()
-                    + self.redaction_list(*page).len()
-                    + overlays.len();
-                let mut next = self.redaction_list(*page);
+            PdfEditOp::AddRedaction { marks, .. } => {
                 // Mirrors the session: duplicates add no box.
                 for mark in marks {
-                    if !next.contains(mark) {
-                        next.push(*mark);
+                    if !redactions.contains(mark) {
+                        redactions.push(*mark);
                     }
                 }
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    signatures,
-                    contents,
-                    next,
-                    overlays,
-                )
             }
-            PdfEditOp::DeleteRedaction { page, index } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let overlays = self.overlay_list(*page);
-                let tail = shapes.len()
-                    + signatures.len()
-                    + self.redaction_list(*page).len()
-                    + overlays.len();
-                let mut next = self.redaction_list(*page);
-                if *index < next.len() {
-                    next.remove(*index);
+            PdfEditOp::DeleteRedaction { index, .. } => {
+                if *index < redactions.len() {
+                    redactions.remove(*index);
                 }
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    signatures,
-                    contents,
-                    next,
-                    overlays,
-                )
             }
             // Flat-form overlay ops (#446) join the same baked tail: the
             // worker redraws the whole region in one staged write.
             PdfEditOp::AddFormOverlays {
-                page,
-                overlays: placed,
+                overlays: placed, ..
             } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len()
-                    + signatures.len()
-                    + redactions.len()
-                    + self.overlay_list(*page).len();
-                let mut next = self.overlay_list(*page);
                 for overlay in placed {
-                    if !next.contains(overlay) {
-                        next.push(overlay.clone());
+                    if !overlays.contains(overlay) {
+                        overlays.push(overlay.clone());
                     }
                 }
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    signatures,
-                    contents,
-                    redactions,
-                    next,
-                )
             }
-            PdfEditOp::SetFormOverlayText { page, index, text } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len()
-                    + signatures.len()
-                    + redactions.len()
-                    + self.overlay_list(*page).len();
-                let mut next = self.overlay_list(*page);
-                if *index < next.len() {
-                    next[*index].text = text.clone();
+            PdfEditOp::SetFormOverlayText { index, text, .. } => {
+                if let Some(overlay) = overlays.get_mut(*index) {
+                    overlay.text = text.clone();
                 }
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    signatures,
-                    contents,
-                    redactions,
-                    next,
-                )
             }
-            PdfEditOp::DeleteFormOverlay { page, index } => {
-                let shapes = self.shape_list(*page);
-                let signatures = self.signature_list(*page);
-                let redactions = self.redaction_list(*page);
-                let contents = match self.signature_contents_for(&signatures) {
-                    Ok(contents) => contents,
-                    Err(reason) => {
-                        self.edit_status = Some(reason);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let tail = shapes.len()
-                    + signatures.len()
-                    + redactions.len()
-                    + self.overlay_list(*page).len();
-                let mut next = self.overlay_list(*page);
-                if *index < next.len() {
-                    next.remove(*index);
+            PdfEditOp::DeleteFormOverlay { index, .. } => {
+                if *index < overlays.len() {
+                    overlays.remove(*index);
                 }
-                (
-                    *page as u32,
-                    tail,
-                    shapes,
-                    signatures,
-                    contents,
-                    redactions,
-                    next,
-                )
             }
-            _ => return,
+            _ => {}
+        }
+        let contents = match self.signature_contents_for(&signatures) {
+            Ok(contents) => contents,
+            Err(reason) => {
+                self.edit_status = Some(reason);
+                cx.notify();
+                return;
+            }
         };
+        let page = page as u32;
         // Text boxes and loupes are more than one object each.
         let baked = self.shape_list(page as usize);
         let (width, height) = self
