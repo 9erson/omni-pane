@@ -17,10 +17,6 @@ use lopdf::{
     text_string,
 };
 
-/// Resolves a base font name (such as `Helvetica-Bold`) to a TrueType file and
-/// the family it stands for.
-pub type FontResolver<'a> = dyn Fn(&str) -> Option<(String, Vec<u8>)> + 'a;
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub actions: usize,
@@ -456,7 +452,6 @@ fn output_intent(doc: &mut Document) -> Result<(), String> {
 /// The archival copy of `input`, already verified.
 pub fn convert(
     input: &[u8],
-    fonts: &FontResolver<'_>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<u8>, Report), String> {
     let mut doc = crate::pdf_extract::load_unprotected(input)?;
@@ -467,7 +462,7 @@ pub fn convert(
     check()?;
     strip(&mut doc, &mut report)?;
     check()?;
-    report.fonts = fonts::embed(&mut doc, fonts)?;
+    report.fonts = fonts::embed(&mut doc)?;
     check()?;
     metadata(&mut doc)?;
     output_intent(&mut doc)?;

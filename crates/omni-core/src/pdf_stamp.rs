@@ -14,7 +14,7 @@ pub(crate) mod write;
 mod tests;
 
 pub use font::{FontChoice, FontFamily};
-pub use geometry::{PageFrame, Placed, place};
+pub use geometry::{PageFrame, place};
 pub use headers::{HeaderFooter, ZONES, bates_job, bates_starts, expand};
 pub use labels::{LabelStyle, PageLabelRange, read as read_page_labels, validate};
 pub use watermark::{ImageWidth, Layer, Mark, Watermark};

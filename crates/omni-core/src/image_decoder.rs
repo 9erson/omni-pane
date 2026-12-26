@@ -1,91 +1,13 @@
-//! Injectable in-process image decode seam (#430): classification and routing
+//! In-process image decode seam (#430): classification and routing
 //! stay pure and GPUI-free in [`crate::viewer`]; actual pixel decode and
 //! metadata probing for formats the `image` crate cannot parse go through this
-//! seam. The macOS default implementation is Apple ImageIO in-process — no
-//! `sips` subprocess, no temporary PNG staging files. Tests inject a fake
-//! decoder to exercise error paths without any macOS calls.
-
-use crate::image_reps::{ImageAuxKind, ImageRepresentation};
-use crate::media_transforms::NativeImageInfo;
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+//! seam: Apple ImageIO in-process — no `sips` subprocess, no temporary PNG
+//! staging files.
 
 /// Platform pixel decoder for container formats routed by
 /// [`crate::viewer::is_imageio_decode_format`]: the HEIC/HEIF/AVIF family,
 /// Camera RAW subtypes, JPEG XL, JPEG 2000, OpenEXR, Radiance HDR, MPO, and
-/// Apple Raw JPEG.
-pub trait ImageDecodeSeam: Send + Sync {
-    /// Probe dimensions and color metadata without decoding full pixels.
-    /// Returns `None` when the file cannot be read or probed.
-    fn probe(&self, path: &Path) -> Option<NativeImageInfo>;
-
-    /// Decode pixels into a `DynamicImage` with container orientation already
-    /// applied (upright). When `max_dim` is `Some(n)`, the longest edge is
-    /// bounded to `n` pixels via decode-time downscaling so oversized images
-    /// never materialize a full-resolution buffer. Never modifies the source.
-    fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String>;
-
-    /// Enumerate the embedded representations of a seam-format container
-    /// (#434): per-frame entries for multi-image icon containers (ICNS/ICO)
-    /// and auxiliary members (depth, mattes, gain maps) for HEIC/HEIF/AVIF
-    /// photos. Single-image files without auxiliary data return an empty
-    /// list so the viewer stays quiet. Header-only probing; no pixel decode.
-    fn frame_representations(&self, _path: &Path, _format: &str) -> Vec<ImageRepresentation> {
-        Vec::new()
-    }
-
-    /// Decode one container frame by index (#434). Defaults to the primary
-    /// decode, so injected test fakes only override what they exercise.
-    fn decode_frame(
-        &self,
-        path: &Path,
-        _index: usize,
-        max_dim: Option<u32>,
-    ) -> Result<image::DynamicImage, String> {
-        self.decode(path, max_dim)
-    }
-
-    /// Frame delays and loop count of a HEIF/AVIF image sequence. `None`
-    /// for stills and multi-image bursts, which carry no delays.
-    fn sequence_timing(&self, _path: &Path) -> Option<crate::animation::SequenceTiming> {
-        None
-    }
-
-    /// Decode one auxiliary representation's pixels (#434) into a displayable
-    /// grayscale image. Errors cleanly when the container lacks the member.
-    fn decode_auxiliary(
-        &self,
-        _path: &Path,
-        _kind: ImageAuxKind,
-        _max_dim: Option<u32>,
-    ) -> Result<image::DynamicImage, String> {
-        Err("This container carries no auxiliary image data".to_owned())
-    }
-}
-
-static OVERRIDE: RwLock<Option<Arc<dyn ImageDecodeSeam>>> = RwLock::new(None);
-
-/// Install (or remove, with `None`) a decoder that takes precedence over the
-/// platform default. Used by tests to inject a fake; production leaves the
-/// platform default in place.
-pub fn set_image_decoder(decoder: Option<Arc<dyn ImageDecodeSeam>>) {
-    *OVERRIDE.write().expect("decoder override lock") = decoder;
-}
-
-/// The active decode seam: the injected override when one is set, otherwise
-/// the platform default (macOS ImageIO; `None` elsewhere).
-pub fn image_decoder() -> Option<Arc<dyn ImageDecodeSeam>> {
-    if let Some(decoder) = OVERRIDE.read().expect("decoder override lock").clone() {
-        return Some(decoder);
-    }
-    platform_decoder()
-}
-
-fn platform_decoder() -> Option<Arc<dyn ImageDecodeSeam>> {
-    Some(Arc::new(ImageIODecoder))
-}
-
-/// macOS ImageIO implementation of [`ImageDecodeSeam`]: metadata comes from
+/// Apple Raw JPEG. Metadata comes from
 /// `CGImageSourceCopyPropertiesAtIndex` (header-only, no pixel decode) and
 /// pixels from `CGImageSourceCreateThumbnailAtIndex`, which performs the
 /// decode-time downscale in one pass and bakes EXIF orientation into the
@@ -103,7 +25,7 @@ mod imageio {
         CGColorSpace::with_name(Some(&name))
     }
 
-    use super::{ImageDecodeSeam, ImageIODecoder};
+    use super::ImageIODecoder;
     use crate::image_reps::{ImageAuxKind, ImageRepresentation, auxiliary_grayscale};
     use crate::media_transforms::NativeImageInfo;
     use objc2_core_foundation::{
@@ -374,8 +296,10 @@ mod imageio {
         }
         decoded
     }
-    impl ImageDecodeSeam for ImageIODecoder {
-        fn probe(&self, path: &Path) -> Option<NativeImageInfo> {
+    impl ImageIODecoder {
+        /// Probe dimensions and color metadata without decoding full pixels.
+        /// Returns `None` when the file cannot be read or probed.
+        pub fn probe(&self, path: &Path) -> Option<NativeImageInfo> {
             let source = source_for(path)?;
             // Header-only metadata: no pixel decode happens here.
             let props = unsafe { source.properties_at_index(0, None) }?;
@@ -398,11 +322,21 @@ mod imageio {
             })
         }
 
-        fn decode(&self, path: &Path, max_dim: Option<u32>) -> Result<image::DynamicImage, String> {
+        /// Decode pixels into a `DynamicImage` with container orientation already
+        /// applied (upright). When `max_dim` is `Some(n)`, the longest edge is
+        /// bounded to `n` pixels via decode-time downscaling so oversized images
+        /// never materialize a full-resolution buffer. Never modifies the source.
+        pub fn decode(
+            &self,
+            path: &Path,
+            max_dim: Option<u32>,
+        ) -> Result<image::DynamicImage, String> {
             self.decode_frame(path, 0, max_dim)
         }
 
-        fn sequence_timing(&self, path: &Path) -> Option<crate::animation::SequenceTiming> {
+        /// Frame delays and loop count of a HEIF/AVIF image sequence. `None`
+        /// for stills and multi-image bursts, which carry no delays.
+        pub fn sequence_timing(&self, path: &Path) -> Option<crate::animation::SequenceTiming> {
             let source = source_for(path)?;
             let count = unsafe { source.count() };
             if count < 2 {
@@ -450,7 +384,12 @@ mod imageio {
             })
         }
 
-        fn frame_representations(&self, path: &Path, format: &str) -> Vec<ImageRepresentation> {
+        /// Enumerate the embedded representations of a seam-format container
+        /// (#434): per-frame entries for multi-image icon containers (ICNS/ICO)
+        /// and auxiliary members (depth, mattes, gain maps) for HEIC/HEIF/AVIF
+        /// photos. Single-image files without auxiliary data return an empty
+        /// list so the viewer stays quiet. Header-only probing; no pixel decode.
+        pub fn frame_representations(&self, path: &Path, format: &str) -> Vec<ImageRepresentation> {
             let Some(source) = source_for(path) else {
                 return Vec::new();
             };
@@ -533,7 +472,8 @@ mod imageio {
             reps
         }
 
-        fn decode_frame(
+        /// Decode one container frame by index (#434).
+        pub fn decode_frame(
             &self,
             path: &Path,
             index: usize,
@@ -630,7 +570,9 @@ mod imageio {
             Ok(image::DynamicImage::ImageRgba8(rgba))
         }
 
-        fn decode_auxiliary(
+        /// Decode one auxiliary representation's pixels (#434) into a displayable
+        /// grayscale image. Errors cleanly when the container lacks the member.
+        pub fn decode_auxiliary(
             &self,
             path: &Path,
             kind: ImageAuxKind,
@@ -682,116 +624,8 @@ mod imageio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_transforms::{decode_native_image, probe_native_image_info};
-    use std::sync::Mutex;
-
-    /// Serializes every test that swaps the global decoder override.
-    static OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
-
-    struct FakeDecoder {
-        probe: Option<NativeImageInfo>,
-        result: Result<image::DynamicImage, String>,
-        decode_calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl ImageDecodeSeam for FakeDecoder {
-        fn probe(&self, _path: &Path) -> Option<NativeImageInfo> {
-            self.probe.clone()
-        }
-
-        fn decode(
-            &self,
-            _path: &Path,
-            _max_dim: Option<u32>,
-        ) -> Result<image::DynamicImage, String> {
-            self.decode_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.result.clone()
-        }
-    }
-
-    fn fake(
-        probe: Option<NativeImageInfo>,
-        result: Result<image::DynamicImage, String>,
-    ) -> Arc<FakeDecoder> {
-        Arc::new(FakeDecoder {
-            probe,
-            result,
-            decode_calls: std::sync::atomic::AtomicUsize::new(0),
-        })
-    }
-
-    fn native_info(width: u32, height: u32) -> NativeImageInfo {
-        NativeImageInfo {
-            width,
-            height,
-            color_space: Some("RGB".into()),
-            bits_per_sample: Some(8),
-            has_alpha: Some(false),
-            profile: None,
-        }
-    }
-
-    #[test]
-    fn injected_decoder_drives_probe_and_decode() {
-        let _guard = OVERRIDE_LOCK.lock().unwrap();
-        let fake = fake(
-            Some(native_info(4032, 3024)),
-            Ok(image::DynamicImage::new_rgba8(4, 3)),
-        );
-        set_image_decoder(Some(fake.clone()));
-        let path = Path::new("/tmp/whatever.heic");
-
-        let probed = probe_native_image_info(path);
-        assert_eq!(probed, Some(native_info(4032, 3024)));
-
-        let decoded = decode_native_image(path, Some(1024)).expect("fake success");
-        assert_eq!(image::GenericImageView::dimensions(&decoded), (4, 3));
-        assert_eq!(
-            fake.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "decode_native_image must route through the seam"
-        );
-
-        set_image_decoder(None);
-        assert_eq!(
-            fake.decode_calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "restored default must not reuse the fake"
-        );
-    }
-
-    #[test]
-    fn seam_decode_errors_surface_from_media_transforms() {
-        let _guard = OVERRIDE_LOCK.lock().unwrap();
-        let fake = fake(None, Err("corrupt container".into()));
-        set_image_decoder(Some(fake));
-        let err = decode_native_image(Path::new("/tmp/broken.nef"), None)
-            .expect_err("fake error must propagate");
-        assert!(err.contains("corrupt container"), "unexpected: {err}");
-        assert!(
-            probe_native_image_info(Path::new("/tmp/broken.nef")).is_none(),
-            "fake probe miss must surface as None"
-        );
-        set_image_decoder(None);
-    }
-
-    #[test]
-    fn missing_seam_decodes_refuse_cleanly() {
-        let _guard = OVERRIDE_LOCK.lock().unwrap();
-        set_image_decoder(None);
-        // On macOS the platform default is always present, so this only
-        // asserts a clean refusal on non-macOS targets.
-        #[cfg(not(target_os = "macos"))]
-        {
-            let err = decode_native_image(Path::new("/tmp/x.heic"), None).unwrap_err();
-            assert!(err.contains("unavailable"), "unexpected: {err}");
-        }
-        #[cfg(target_os = "macos")]
-        {
-            assert!(image_decoder().is_some());
-        }
-    }
+    use crate::image_reps::ImageAuxKind;
+    use std::path::Path;
 
     /// macOS integration: the real ImageIO seam decodes generated fixtures
     /// in-process — PNG (RGBA), JPEG, and TIFF (a RAW-family container) — with
@@ -1398,7 +1232,7 @@ mod tests {
 #[test]
 fn tiff_pages_preserve_document_order_and_compression() {
     let pages = ImageIODecoder.frame_representations(
-        Path::new(concat!(
+        std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/pages.tiff"
         )),

@@ -11,7 +11,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::Store;
 use omni_core::explorer_menu::{
-    ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+    ExplorerMenuAction, ExplorerMenuFlags, ExplorerTarget, build_explorer_menu,
 };
 use omni_core::metadata_io::{EditField, Shared, StripScope, native_image_writer, read_editable};
 
@@ -302,7 +302,6 @@ fn menus_offer_editing_by_format() {
             ..Default::default()
         };
         build_explorer_menu(
-            ExplorerSurface::Sidebar,
             &target,
             flags,
             false,

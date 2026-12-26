@@ -78,32 +78,6 @@ pub fn resolve_creation_target(
     resolve_add_folder_target(selected, roots, home)
 }
 
-/// The `+` button's menu-open highlight state (#274). Closed by default;
-/// highlighted exactly while the native popup is open; cleared the moment
-/// an item is selected or the menu is dismissed, so the control never
-/// appears stuck. Ephemeral: never persisted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CreationMenuHighlight {
-    open: bool,
-}
-
-impl CreationMenuHighlight {
-    /// Whether the `+` button should show its active styling.
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// The menu opened: highlight the `+` button.
-    pub fn open(&mut self) {
-        self.open = true;
-    }
-
-    /// An item was selected or the menu was dismissed: clear the highlight.
-    pub fn close(&mut self) {
-        self.open = false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,20 +139,5 @@ mod tests {
         // No selection: first root, else home.
         assert_eq!(resolve_creation_target(None, &[root.clone()], home), root);
         assert_eq!(resolve_creation_target(None, &[], home), home);
-    }
-
-    #[test]
-    fn highlight_transitions_open_and_clear() {
-        // Closed by default.
-        let mut hl = CreationMenuHighlight::default();
-        assert!(!hl.is_open());
-        // Opening highlights; selection or dismissal clears.
-        hl.open();
-        assert!(hl.is_open());
-        hl.close();
-        assert!(!hl.is_open());
-        hl.open();
-        hl.close();
-        assert!(!hl.is_open());
     }
 }

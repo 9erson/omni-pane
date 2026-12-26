@@ -117,7 +117,7 @@ fn image_page(doc: &mut Document, path: &Path, pages_id: ObjectId) -> Result<Obj
                 _ => return None,
             };
             let (w, h) = decoder.dimensions();
-            let (clean, _) = strip_jpeg_metadata_lossless(&bytes).ok()?;
+            let clean = strip_jpeg_metadata_lossless(&bytes).ok()?;
             Some((w, h, space, clean))
         })
         .flatten();

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
-use super::{FontResolver, name_of, resolve};
+use super::{name_of, resolve};
 
 /// Fonts whose glyphs `StandardEncoding` places above ASCII, and the two ASCII
 /// codes where it differs from `WinAnsiEncoding`.
@@ -202,11 +202,7 @@ fn encoding(doc: &Document, font: &Dictionary) -> Result<Codes, String> {
 }
 
 /// Swap one named-only font for an embedded TrueType face.
-fn replace(
-    doc: &mut Document,
-    id: ObjectId,
-    resolver: &FontResolver<'_>,
-) -> Result<String, String> {
+fn replace(doc: &mut Document, id: ObjectId) -> Result<String, String> {
     let font = doc.get_dictionary(id).map_err(|e| e.to_string())?.clone();
     let base =
         String::from_utf8_lossy(name_of(&font, b"BaseFont").unwrap_or(b"unnamed")).into_owned();
@@ -225,7 +221,7 @@ fn replace(
     if symbolic || base.contains("Symbol") || base.contains("Dingbats") {
         return Err(fail("it is a symbol font"));
     }
-    let (family, bytes) = resolver(&base).ok_or_else(|| fail("no matching font on this Mac"))?;
+    let (family, bytes) = system_font(&base).ok_or_else(|| fail("no matching font on this Mac"))?;
     let face =
         ttf_parser::Face::parse(&bytes, 0).map_err(|_| fail("the system font is unreadable"))?;
     // fsType 2: the licence forbids embedding.
@@ -326,10 +322,7 @@ fn replace(
 }
 
 /// Embed every font that needs it, or name all that cannot be.
-pub(super) fn embed(
-    doc: &mut Document,
-    resolver: &FontResolver<'_>,
-) -> Result<Vec<String>, String> {
+pub(super) fn embed(doc: &mut Document) -> Result<Vec<String>, String> {
     let missing: Vec<ObjectId> = doc
         .objects
         .iter()
@@ -340,7 +333,7 @@ pub(super) fn embed(
         .collect();
     let (mut done, mut failures) = (Vec::new(), Vec::new());
     for id in missing {
-        match replace(doc, id, resolver) {
+        match replace(doc, id) {
             Ok(name) => done.push(name),
             Err(reason) => failures.push(reason),
         }

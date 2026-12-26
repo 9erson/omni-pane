@@ -714,13 +714,8 @@ pub enum OperationKind {
     Resize,
     Watermark,
     MergeToPdf,
-    ArchiveCreate,
-    ArchiveExtract,
-    CaptureWebsite,
     Thumbnail,
     ContactSheet,
-    MetadataRead,
-    MetadataWrite,
     Trim,
     Subtitles,
     /// Pull embedded images out of a PDF (#587).
@@ -737,13 +732,8 @@ impl OperationKind {
             Self::Resize => "Resize",
             Self::Watermark => "Watermark",
             Self::MergeToPdf => "Merge to PDF",
-            Self::ArchiveCreate => "Create Archive",
-            Self::ArchiveExtract => "Extract Archive",
-            Self::CaptureWebsite => "Capture Website",
             Self::Thumbnail => "Thumbnail",
             Self::ContactSheet => "Contact Sheet",
-            Self::MetadataRead => "Read Metadata",
-            Self::MetadataWrite => "Write Metadata",
             Self::Trim => "Trim",
             Self::Subtitles => "Subtitles",
             Self::ExtractImages => "Extract Images",
@@ -782,23 +772,10 @@ impl EngineTier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineAvailability {
     Available,
-    MissingTool {
-        tool: ToolId,
-        reason: String,
-    },
-    BrokenTool {
-        tool: ToolId,
-        path: PathBuf,
-        reason: String,
-    },
-    MissingEncoder {
-        tool: ToolId,
-        encoder: &'static str,
-        reason: String,
-    },
-    PlatformUnavailable {
-        reason: String,
-    },
+    MissingTool { reason: String },
+    BrokenTool { reason: String },
+    MissingEncoder { reason: String },
+    PlatformUnavailable { reason: String },
 }
 
 impl EngineAvailability {
@@ -824,7 +801,6 @@ pub struct SourceInfo {
     pub path: Option<PathBuf>,
     pub has_alpha: bool,
     pub is_animated: bool,
-    pub page_count: Option<usize>,
     pub dimensions: Option<(u32, u32)>,
     pub is_json_text: bool,
     /// Video length from the container header, when known.
@@ -840,7 +816,6 @@ impl SourceInfo {
             path: None,
             has_alpha: false,
             is_animated: false,
-            page_count: None,
             dimensions: None,
             is_json_text: format == FormatId::Json,
             duration_ms: None,
@@ -1124,7 +1099,6 @@ impl ConversionRoute {
                 ) && !matches!(caps.detection(ToolId::Ghostscript), Detection::Ready(_)) =>
             {
                 EngineAvailability::MissingTool {
-                    tool: ToolId::Ghostscript,
                     reason: format!(
                         "Requires Ghostscript and {} (Ghostscript is missing)",
                         tool.name()
@@ -1133,12 +1107,9 @@ impl ConversionRoute {
             }
             EngineTier::OptionalCli(tool) => match caps.detection(tool) {
                 Detection::Missing => EngineAvailability::MissingTool {
-                    tool,
                     reason: format!("Requires {} (not installed)", tool.name()),
                 },
                 Detection::Broken(path) => EngineAvailability::BrokenTool {
-                    tool,
-                    path: path.clone(),
                     reason: format!(
                         "Requires {} (found at {}, but does not run)",
                         tool.name(),
@@ -1156,8 +1127,6 @@ impl ConversionRoute {
                     } else {
                         let encoder = self.required_encoders[0];
                         EngineAvailability::MissingEncoder {
-                            tool,
-                            encoder,
                             reason: format!(
                                 "{} is missing required encoder '{encoder}'",
                                 tool.name()

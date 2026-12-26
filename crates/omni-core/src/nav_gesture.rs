@@ -32,9 +32,6 @@ pub enum NavGestureAction {
     /// Hold expired: open the arrow's history menu. The hold is now
     /// menu-consumed; its release must not navigate.
     OpenHistoryMenu { arrow: NavArrow, generation: u64 },
-    /// A cancel path (leave, blur, drop, secondary click, mutual
-    /// exclusion) ended the hold; nothing should happen.
-    Cancelled { arrow: NavArrow, generation: u64 },
 }
 
 #[derive(Debug)]
@@ -60,13 +57,9 @@ impl NavGestureState {
         Self::default()
     }
 
-    /// A press on `arrow`. Presses on disabled arrows are inert: no hold
-    /// starts and nothing else changes. A press while another hold is
+    /// A press on an enabled `arrow`. A press while another hold is
     /// active cancels it first (mutual exclusion) — one pointer, one hold.
-    pub fn press(&mut self, arrow: NavArrow, enabled: bool, now_ms: u64) -> NavGestureAction {
-        if !enabled {
-            return NavGestureAction::None;
-        }
+    pub fn press(&mut self, arrow: NavArrow, now_ms: u64) {
         // Mutual exclusion: one pointer, one hold. The displaced hold is
         // dropped silently — the caller already sees the new press.
         self.active.take();
@@ -78,7 +71,6 @@ impl NavGestureState {
             pressed_at_ms: now_ms,
             expired: false,
         });
-        NavGestureAction::None
     }
 
     /// A release of the pressed button. Early release steps once; a
@@ -120,35 +112,26 @@ impl NavGestureState {
 
     /// Pointer left the arrow, the window lost focus, or the press dropped
     /// elsewhere: cancel any in-flight hold.
-    pub fn cancel(&mut self) -> NavGestureAction {
-        match self.active.take() {
-            Some(hold) => NavGestureAction::Cancelled {
-                arrow: hold.arrow,
-                generation: hold.generation,
-            },
-            None => NavGestureAction::None,
-        }
+    pub fn cancel(&mut self) {
+        self.active = None;
     }
 
     /// A secondary click (right button or Control-left) landed: cancels an
     /// in-flight hold exactly like [`Self::cancel`].
-    pub fn secondary_click(&mut self) -> NavGestureAction {
-        self.cancel()
+    pub fn secondary_click(&mut self) {
+        self.cancel();
     }
 
     /// The host opened one arrow's history menu. Cancels any in-flight
     /// hold on the *opposite* arrow and clears a same-arrow expired hold
     /// so its late release is inert.
-    pub fn menu_opened(&mut self, arrow: NavArrow) -> NavGestureAction {
-        match &self.active {
-            Some(hold) if hold.arrow != arrow => self.cancel(),
-            // A same-arrow expired hold is menu-consumed already: clear it
-            // silently so the late release is inert.
-            Some(hold) if hold.expired => {
-                self.active = None;
-                NavGestureAction::None
-            }
-            _ => NavGestureAction::None,
+    pub fn menu_opened(&mut self, arrow: NavArrow) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|hold| hold.arrow != arrow || hold.expired)
+        {
+            self.active = None;
         }
     }
 
@@ -169,14 +152,14 @@ impl NavGestureState {
 mod tests {
     use super::*;
 
-    fn press_back(s: &mut NavGestureState, now: u64) -> NavGestureAction {
-        s.press(NavArrow::Back, true, now)
+    fn press_back(s: &mut NavGestureState, now: u64) {
+        s.press(NavArrow::Back, now);
     }
 
     #[test]
     fn early_release_is_a_single_step() {
         let mut s = NavGestureState::new();
-        assert_eq!(press_back(&mut s, 100), NavGestureAction::None);
+        press_back(&mut s, 100);
         assert_eq!(
             s.release(100 + HOLD_THRESHOLD_MS - 1),
             NavGestureAction::Step {
@@ -229,19 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_arrow_presses_are_completely_inert() {
-        let mut s = NavGestureState::new();
-        assert_eq!(
-            s.press(NavArrow::Forward, false, 10),
-            NavGestureAction::None
-        );
-        assert!(!s.is_holding(), "no hold starts on a disabled arrow");
-        assert_eq!(s.release(4000), NavGestureAction::None);
-        assert_eq!(s.expire(4000), NavGestureAction::None);
-        assert_eq!(s.cancel(), NavGestureAction::None);
-    }
-
-    #[test]
     fn release_without_an_active_hold_is_a_noop() {
         let mut s = NavGestureState::new();
         assert_eq!(s.release(0), NavGestureAction::None);
@@ -251,13 +221,7 @@ mod tests {
     fn pointer_leave_cancels_the_hold_and_the_release_is_inert() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
-        assert_eq!(
-            s.cancel(),
-            NavGestureAction::Cancelled {
-                arrow: NavArrow::Back,
-                generation: 0
-            }
-        );
+        s.cancel();
         assert!(!s.is_holding());
         assert_eq!(s.release(500), NavGestureAction::None);
         assert_eq!(s.expire(5000), NavGestureAction::None);
@@ -267,27 +231,24 @@ mod tests {
     fn secondary_click_cancels_the_hold() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
-        assert!(matches!(
-            s.secondary_click(),
-            NavGestureAction::Cancelled { .. }
-        ));
+        s.secondary_click();
         assert_eq!(s.release(100), NavGestureAction::None);
     }
 
     #[test]
     fn cancel_with_no_hold_is_a_noop() {
         let mut s = NavGestureState::new();
-        assert_eq!(s.cancel(), NavGestureAction::None);
+        s.cancel();
         press_back(&mut s, 0);
         s.cancel();
-        assert_eq!(s.cancel(), NavGestureAction::None);
+        s.cancel();
     }
 
     #[test]
     fn pressing_the_opposite_arrow_cancels_the_first_hold() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
-        assert_eq!(s.press(NavArrow::Forward, true, 50), NavGestureAction::None);
+        s.press(NavArrow::Forward, 50);
         // The Back hold is gone; the only live hold is the Forward one
         // with a fresh generation, so its release steps Forward.
         assert_eq!(
@@ -320,10 +281,7 @@ mod tests {
     fn opening_a_menu_cancels_the_opposite_arrows_hold() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
-        assert!(matches!(
-            s.menu_opened(NavArrow::Forward),
-            NavGestureAction::Cancelled { .. }
-        ));
+        s.menu_opened(NavArrow::Forward);
         assert!(!s.is_holding());
         assert_eq!(s.release(5000), NavGestureAction::None);
     }
@@ -332,7 +290,7 @@ mod tests {
     fn opening_the_same_arrows_menu_leaves_an_unexpired_hold_alone() {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
-        assert_eq!(s.menu_opened(NavArrow::Back), NavGestureAction::None);
+        s.menu_opened(NavArrow::Back);
         // The hold is still live: an early release still steps.
         assert!(matches!(s.release(100), NavGestureAction::Step { .. }));
     }
@@ -345,7 +303,7 @@ mod tests {
             s.expire(HOLD_THRESHOLD_MS),
             NavGestureAction::OpenHistoryMenu { .. }
         ));
-        assert_eq!(s.menu_opened(NavArrow::Back), NavGestureAction::None);
+        s.menu_opened(NavArrow::Back);
         assert!(!s.is_holding(), "the late release must be inert");
         assert_eq!(s.release(HOLD_THRESHOLD_MS + 10), NavGestureAction::None);
     }
@@ -353,7 +311,7 @@ mod tests {
     #[test]
     fn forward_arrow_symmetry() {
         let mut s = NavGestureState::new();
-        assert_eq!(s.press(NavArrow::Forward, true, 0), NavGestureAction::None);
+        s.press(NavArrow::Forward, 0);
         assert_eq!(
             s.expire(HOLD_THRESHOLD_MS),
             NavGestureAction::OpenHistoryMenu {

@@ -78,14 +78,15 @@ pub struct RunStyle {
 
 /// Inline content of one paragraph.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Run {
-    Span { text: String, style: RunStyle },
+pub struct Run {
+    pub text: String,
+    pub style: RunStyle,
 }
 
 impl Run {
     /// Construct an unstyled text run.
     pub fn plain(text: impl Into<String>) -> Self {
-        Self::Span {
+        Self {
             text: text.into(),
             style: RunStyle::default(),
         }
@@ -93,15 +94,11 @@ impl Run {
 
     /// Extract visible text.
     pub fn as_text(&self) -> &str {
-        match self {
-            Self::Span { text, .. } => text,
-        }
+        &self.text
     }
 
     pub fn style(&self) -> &RunStyle {
-        match self {
-            Self::Span { style, .. } => style,
-        }
+        &self.style
     }
 }
 
@@ -341,13 +338,13 @@ fn split_runs_at(runs: &mut Vec<Run>, at: usize) {
     for index in 0..runs.len() {
         let len = runs[index].as_text().len();
         if at > offset && at < offset + len {
-            let Run::Span { text, style } = runs[index].clone();
+            let Run { text, style } = runs[index].clone();
             let cut = at - offset;
-            let right = Run::Span {
+            let right = Run {
                 text: text[cut..].to_string(),
                 style: style.clone(),
             };
-            runs[index] = Run::Span {
+            runs[index] = Run {
                 text: text[..cut].to_string(),
                 style,
             };
@@ -365,14 +362,11 @@ fn split_runs_at(runs: &mut Vec<Run>, at: usize) {
 pub(crate) fn merge_runs(runs: &mut Vec<Run>) {
     let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
     for run in runs.drain(..) {
-        let same_style = match (&merged.last(), &run) {
-            (Some(Run::Span { style: prev, .. }), Run::Span { style, .. }) => {
-                prev == style && prev.source.same(style.source)
-            }
-            _ => false,
-        };
-        if same_style && let Some(Run::Span { text: prev, .. }) = merged.last_mut() {
-            prev.push_str(run.as_text());
+        let same_style = merged.last().is_some_and(|last| {
+            last.style == run.style && last.style.source.same(run.style.source)
+        });
+        if same_style && let Some(last) = merged.last_mut() {
+            last.text.push_str(&run.text);
         } else {
             merged.push(run);
         }
@@ -432,9 +426,7 @@ fn toggle_flag(
             if seg_start >= seg_end {
                 continue;
             }
-            let style = match run {
-                Run::Span { style, .. } => style,
-            };
+            let style = &run.style;
             let (missing, has_text) = needs_flag(
                 &text[seg_start - run_start..seg_end - run_start],
                 style,
@@ -471,7 +463,7 @@ fn toggle_flag(
             let len = run.as_text().len();
             if offset >= local_start
                 && offset + len <= local_end
-                && let Run::Span { style, .. } = run
+                && let Run { style, .. } = run
             {
                 set(style, turn_on);
             }
@@ -755,7 +747,7 @@ fn splice_runs(runs: &mut Vec<Run>, range: std::ops::Range<usize>, text: &str) {
     if !text.is_empty() {
         runs.insert(
             at,
-            Run::Span {
+            Run {
                 text: text.to_owned(),
                 style,
             },
@@ -972,7 +964,7 @@ fn replace_entry_range(
         length <= kept
     });
     if !middle.is_empty() {
-        runs.push(Run::Span {
+        runs.push(Run {
             text: middle.clone(),
             style,
         });
@@ -1062,7 +1054,7 @@ fn replace_entry_range(
 fn with_runs(shell: &Block, mut runs: Vec<Run>) -> Block {
     let own = shell.runs().unwrap_or_default();
     let align = own.iter().find_map(|run| run.style().align);
-    for Run::Span { style, .. } in &mut runs {
+    for Run { style, .. } in &mut runs {
         style.align = align;
     }
     let mut block = shell.clone();
@@ -1454,7 +1446,7 @@ mod tests {
     }
 
     fn bold_span(text: &str) -> Run {
-        Run::Span {
+        Run {
             text: text.into(),
             style: bold(),
         }
@@ -1482,7 +1474,7 @@ mod tests {
             para_runs(&doc),
             &[
                 Run::plain("pla"),
-                Run::Span {
+                Run {
                     text: "in bold".into(),
                     style: bold()
                 },
@@ -1538,7 +1530,7 @@ mod tests {
         let mut doc = Document {
             blocks: vec![para(vec![
                 Run::plain("keep "),
-                Run::Span {
+                Run {
                     text: "italic".into(),
                     style: italic.clone(),
                 },
@@ -1552,7 +1544,7 @@ mod tests {
         assert_eq!(
             para_runs(&doc),
             &[
-                Run::Span {
+                Run {
                     text: "keep".into(),
                     style: italic.clone()
                 },
@@ -1757,7 +1749,7 @@ mod tests {
                 para_runs(&doc),
                 &[
                     Run::plain("naïve "),
-                    Run::Span {
+                    Run {
                         text: "text".into(),
                         style: on
                     }
@@ -1819,7 +1811,7 @@ mod tests {
             blocks: vec![para(vec![
                 Run::plain("a "),
                 bold_span("bold"),
-                Run::Span {
+                Run {
                     text: "link".into(),
                     style: link.clone(),
                 },
@@ -1833,7 +1825,7 @@ mod tests {
             &[
                 Run::plain("the "),
                 bold_span("bolder"),
-                Run::Span {
+                Run {
                     text: "link".into(),
                     style: link
                 },

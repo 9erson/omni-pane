@@ -110,22 +110,6 @@ pub enum ScreenCapturePermission {
     Denied,
 }
 
-/// The gate a Take Screenshot command must pass before any capture runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureGate {
-    Ready,
-    PermissionRequired,
-}
-
-/// The pure half of permission gating: only a denied preflight requires
-/// the (single, on-invocation) system request.
-pub fn capture_gate(permission: ScreenCapturePermission) -> CaptureGate {
-    match permission {
-        ScreenCapturePermission::Granted => CaptureGate::Ready,
-        ScreenCapturePermission::Denied => CaptureGate::PermissionRequired,
-    }
-}
-
 /// The transient pill a still-denied permission raises: names both the
 /// permission and where to grant it.
 pub fn capture_permission_pill() -> &'static str {
@@ -448,18 +432,6 @@ mod tests {
         std::fs::write(&junk, b"not a png").unwrap();
         assert!(matches!(classify_capture(0, &junk), CaptureResult::Failed));
         std::fs::remove_file(&junk).unwrap();
-    }
-
-    #[test]
-    fn the_permission_gate_requites_only_denied_preflight() {
-        assert!(matches!(
-            capture_gate(ScreenCapturePermission::Granted),
-            CaptureGate::Ready
-        ));
-        assert!(matches!(
-            capture_gate(ScreenCapturePermission::Denied),
-            CaptureGate::PermissionRequired
-        ));
     }
 
     #[test]

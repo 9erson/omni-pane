@@ -50,8 +50,6 @@ pub enum RowClickOutcome {
     /// Nothing to do beyond the unconditional select+focus the row already
     /// performs on mouse-down.
     None,
-    /// Select the row (and refresh focus/Inspector); no navigation or open.
-    SelectOnly,
     /// Directory tab: drill into this folder through the same navigation
     /// transition keyboard Return uses (history, recents, selection reset).
     NavigateFolder,
@@ -105,7 +103,7 @@ pub fn row_click_outcome(
                     RowSurface::SidebarTree => RowClickOutcome::ExpandNavigateTree,
                 }
             } else {
-                RowClickOutcome::SelectOnly
+                RowClickOutcome::None
             }
         }
         (RowKind::Folder, ClickPhase::ClickComplete) => RowClickOutcome::None,
@@ -176,7 +174,7 @@ mod tests {
     fn folder_single_click_selects_only_and_never_navigates() {
         assert_eq!(
             row_click_outcome(DirectoryTab, Folder, MouseDown, 1, RowModifiers::default()),
-            RowClickOutcome::SelectOnly
+            RowClickOutcome::None
         );
         assert_eq!(
             row_click_outcome(
@@ -190,7 +188,7 @@ mod tests {
         );
         assert_eq!(
             row_click_outcome(SidebarTree, Folder, MouseDown, 1, RowModifiers::default()),
-            RowClickOutcome::SelectOnly
+            RowClickOutcome::None
         );
     }
 
@@ -276,11 +274,11 @@ mod tests {
         ] {
             assert_eq!(
                 row_click_outcome(DirectoryTab, Folder, MouseDown, 2, mods),
-                RowClickOutcome::SelectOnly
+                RowClickOutcome::None
             );
             assert_eq!(
                 row_click_outcome(SidebarTree, Folder, MouseDown, 2, mods),
-                RowClickOutcome::SelectOnly
+                RowClickOutcome::None
             );
             assert_eq!(
                 row_click_outcome(DirectoryTab, File, MouseDown, 2, mods),

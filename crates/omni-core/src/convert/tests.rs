@@ -16,63 +16,52 @@ fn ffmpeg_with(audio_encoders: &[&str]) -> ToolCapabilities {
 
 #[test]
 fn resolve_route_prefers_tier_1_over_tier_3_and_respects_explicit_preference() {
-    let source = SourceInfo::new(FormatId::Png).with_alpha(true);
-    let caps = ffmpeg_with(&["libmp3lame"]);
+    let source = SourceInfo::new(FormatId::Docx);
+    let caps = ToolCapabilities::with([(
+        ToolId::Pandoc,
+        Tool {
+            path: "/opt/homebrew/bin/pandoc".into(),
+            ..Tool::default()
+        },
+    )]);
 
-    // Both BuiltIn (Tier 1) and FFmpeg (Tier 3) exist for PNG -> JPEG; Tier 1 wins.
+    // Both BuiltIn (Tier 1) and Pandoc (Tier 3) exist for DOCX -> HTML; Tier 1 wins.
     let resolved =
-        resolve_route(&source, OperationKind::Convert, FormatId::Jpeg, None, &caps).unwrap();
+        resolve_route(&source, OperationKind::Convert, FormatId::Html, None, &caps).unwrap();
     assert_eq!(resolved.route.engine, EngineTier::BuiltIn);
     assert_eq!(resolved.availability, EngineAvailability::Available);
 
-    // Explicit Tier 3 request selects FFmpeg.
+    // Explicit Tier 3 request selects Pandoc.
+    let pandoc = EngineTier::OptionalCli(ToolId::Pandoc);
     let explicit = resolve_route(
         &source,
         OperationKind::Convert,
-        FormatId::Jpeg,
-        Some(EngineTier::OptionalCli(ToolId::Ffmpeg)),
+        FormatId::Html,
+        Some(pandoc),
         &caps,
     )
     .unwrap();
-    assert_eq!(
-        explicit.route.engine,
-        EngineTier::OptionalCli(ToolId::Ffmpeg)
-    );
+    assert_eq!(explicit.route.engine, pandoc);
 }
 
 #[test]
-fn resolve_route_prefers_tier_2_macos_and_falls_back_to_tier_3_off_macos() {
+fn resolve_route_needs_macos_for_heic() {
     let source = SourceInfo::new(FormatId::Heic);
     let caps = ffmpeg_with(&[]);
-
-    // On macOS, Tier 2 NativeMacOS wins over Tier 3 FFmpeg.
-    let on_mac = resolve_route_with_platform(
-        &source,
-        OperationKind::Convert,
-        FormatId::Png,
-        None,
-        &caps,
-        true,
-    )
-    .unwrap();
-    assert_eq!(on_mac.route.engine, EngineTier::NativeMacOS);
-    assert!(on_mac.availability.is_available());
-
-    // Off macOS, Tier 2 is unavailable so available Tier 3 FFmpeg wins.
-    let off_mac = resolve_route_with_platform(
-        &source,
-        OperationKind::Convert,
-        FormatId::Png,
-        None,
-        &caps,
-        false,
-    )
-    .unwrap();
-    assert_eq!(
-        off_mac.route.engine,
-        EngineTier::OptionalCli(ToolId::Ffmpeg)
-    );
-    assert!(off_mac.availability.is_available());
+    let resolve = |macos| {
+        resolve_route_with_platform(
+            &source,
+            OperationKind::Convert,
+            FormatId::Png,
+            None,
+            &caps,
+            macos,
+        )
+        .unwrap()
+    };
+    assert_eq!(resolve(true).route.engine, EngineTier::NativeMacOS);
+    assert!(resolve(true).availability.is_available());
+    assert!(!resolve(false).availability.is_available());
 }
 
 #[test]

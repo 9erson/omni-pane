@@ -99,7 +99,6 @@ fn anchors_and_mosaic_stay_where_asked() {
             Placement::Anchor(anchor),
             30.,
         )[0]
-        .center
     };
     assert_eq!(at(Anchor::TopLeft), (80., 760.));
     assert_eq!(at(Anchor::Center), (300., 400.));
@@ -112,7 +111,7 @@ fn anchors_and_mosaic_stay_where_asked() {
         0.,
     );
     assert!(tiles.len() > 20);
-    assert!(tiles.iter().all(|t| t.center.0 > -50. && t.center.0 < 650.));
+    assert!(tiles.iter().all(|t| t.0 > -50. && t.0 < 650.));
 }
 
 #[test]

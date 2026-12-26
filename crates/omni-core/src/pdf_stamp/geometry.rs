@@ -43,13 +43,6 @@ impl PageFrame {
     }
 }
 
-/// Where one repeat of a mark sits.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Placed {
-    /// Centre of the mark, visual coordinates.
-    pub center: (f64, f64),
-}
-
 /// The box a `size` mark covers once turned `degrees`.
 fn turned((w, h): (f64, f64), degrees: f64) -> (f64, f64) {
     let (sin, cos) = degrees.to_radians().sin_cos();
@@ -64,7 +57,7 @@ pub fn place(
     degrees: f64,
     placement: Placement,
     margin: f64,
-) -> Vec<Placed> {
+) -> Vec<(f64, f64)> {
     let (width, height) = turned(size, degrees);
     match placement {
         Placement::Anchor(anchor) => {
@@ -77,7 +70,7 @@ pub fn place(
             let x = along(index % 3, page.0, width);
             // Rows run top to bottom; visual y runs bottom to top.
             let y = along(2 - index / 3, page.1, height);
-            vec![Placed { center: (x, y) }]
+            vec![(x, y)]
         }
         Placement::Tile { spacing } => {
             let step = (
@@ -91,7 +84,7 @@ pub fn place(
                 let mut x = shift - step.0 + width / 2.;
                 while x - width / 2. < page.0 && placed.len() < MAX_TILES {
                     if x + width / 2. > 0. {
-                        placed.push(Placed { center: (x, y) });
+                        placed.push((x, y));
                     }
                     x += step.0;
                 }

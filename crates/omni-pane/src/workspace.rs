@@ -2234,13 +2234,9 @@ impl Workspace {
         let verdict = self.state.close_tab(id);
         // The shell does only what only it can: drop the removed tab's view
         // and release orphaned buffers.
-        let active_pane = verdict.active_pane;
-        let active_tab = verdict.active_tab;
         self.apply_removed_verdict(Some(id), verdict);
         // Zen survives pane closes: the collapse retargets the window's
         // active pane at render time.
-        let _ = active_pane;
-        let _ = active_tab;
     }
 
     /// True when closing `id` would discard unsaved content: it is the
@@ -2474,11 +2470,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use omni_core::device_import::{CaptureGate, capture_gate, capture_permission_pill};
-        let gate = capture_gate(crate::device_import::preflight_screen_capture_permission());
-        if gate == CaptureGate::PermissionRequired
+        use omni_core::device_import::{ScreenCapturePermission, capture_permission_pill};
+        if crate::device_import::preflight_screen_capture_permission()
+            == ScreenCapturePermission::Denied
             && crate::device_import::request_screen_capture_permission()
-                == omni_core::device_import::ScreenCapturePermission::Denied
+                == ScreenCapturePermission::Denied
         {
             self.report_toast(capture_permission_pill(), cx);
             return;

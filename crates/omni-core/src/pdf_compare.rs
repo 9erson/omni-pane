@@ -401,7 +401,6 @@ pub struct OverlayStyle {
     pub blend: f32,
     /// Fade what did not change nearly away.
     pub diffs_only: bool,
-    pub tolerance: u8,
 }
 
 impl Default for OverlayStyle {
@@ -409,7 +408,6 @@ impl Default for OverlayStyle {
         Self {
             blend: 0.5,
             diffs_only: false,
-            tolerance: PIXEL_TOLERANCE,
         }
     }
 }
@@ -602,7 +600,7 @@ pub fn overlay(a: &RgbaImage, b: &RgbaImage, style: OverlayStyle) -> Overlay {
     let weight_a_q8 = ((2. * (1. - style.blend)).clamp(0., 1.) * 256.).round() as u32;
     let weight_b_q8 = ((2. * style.blend).clamp(0., 1.) * 256.).round() as u32;
     let kept_q8 = if style.diffs_only { 20u32 } else { 102u32 };
-    let tol = style.tolerance;
+    let tol = PIXEL_TOLERANCE;
     let params = OverlayParams {
         a_raw: a.as_raw(),
         aw,

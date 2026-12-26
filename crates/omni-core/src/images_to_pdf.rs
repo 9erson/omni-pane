@@ -230,7 +230,7 @@ fn passthrough(path: &Path) -> Option<Picture> {
     let (w, h) = (f64::from(width), f64::from(height));
     // Location and camera data must not travel inside the PDF. Orientation
     // and profile were read above.
-    let (bytes, _) = crate::media_transforms::strip_jpeg_metadata_lossless(&bytes).ok()?;
+    let bytes = crate::media_transforms::strip_jpeg_metadata_lossless(&bytes).ok()?;
     let mut dict = image_dictionary(width, height, space);
     dict.set("Filter", "DCTDecode");
     Some(Picture {

@@ -996,8 +996,7 @@ fn main() {
         archive_pdf_bytes.len(),
         || {
             let (out, _report) =
-                pdf_archive::convert(&archive_pdf_bytes, &pdf_archive::system_font, &|| Ok(()))
-                    .expect("pdf/a convert");
+                pdf_archive::convert(&archive_pdf_bytes, &|| Ok(())).expect("pdf/a convert");
             assert!(!out.is_empty());
         },
     ));
@@ -1159,7 +1158,7 @@ fn main() {
         if let Some(first) = model.blocks.first_mut()
             && let Some(runs) = first.runs_mut()
             && let Some(run) = runs.first_mut()
-            && let document_text::Run::Span { text, .. } = run
+            && let document_text::Run { text, .. } = run
         {
             text.push_str(" (patched)");
         }

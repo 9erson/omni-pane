@@ -122,9 +122,7 @@ fn a_jpeg_keeps_its_scan_loses_its_metadata_and_is_turned_by_its_matrix() {
     let (size, content, image) = &pages[0];
     assert_eq!(*size, (20.0, 40.0));
     let original = std::fs::read(&path).unwrap();
-    let (clean, removed) =
-        crate::media_transforms::strip_jpeg_metadata_lossless(&original).unwrap();
-    assert_eq!(removed, 1);
+    let clean = crate::media_transforms::strip_jpeg_metadata_lossless(&original).unwrap();
     assert_eq!(image.content, clean);
     assert!(!image.content.windows(4).any(|w| w == b"Exif"));
     assert_eq!(

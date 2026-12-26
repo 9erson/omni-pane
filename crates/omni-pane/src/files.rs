@@ -69,15 +69,13 @@ use omni_core::add_folder::{
     ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
     submit_add_folder,
 };
-use omni_core::creation_menu::{
-    CreationAction, CreationMenuHighlight, build_creation_menu, resolve_creation_target,
-};
+use omni_core::creation_menu::{CreationAction, build_creation_menu, resolve_creation_target};
 use omni_core::dir_history::DirHistory;
 use omni_core::dir_history_menu::{back_menu, forward_menu};
 use omni_core::directory_columns::{ColumnSort, DirectoryColumn, DirectoryColumnLayout};
 use omni_core::explorer_state::{
     is_accessible_dir, load_explorer_state, record_visit, resolve_fallback_folder,
-    resolve_initial_explorer_state, rewrite_moved_folder, save_explorer_state,
+    resolve_initial_explorer_roots, rewrite_moved_folder, save_explorer_state,
 };
 use omni_core::favorites::{Favorites, RowSection};
 use omni_core::image_view::{FolderStep, folder_neighbor};
@@ -501,7 +499,7 @@ pub struct Files {
     /// The `+` button's creation-menu-open highlight (#274): highlighted
     /// while the native popup is open, cleared the moment an item is
     /// selected or the menu is dismissed. Ephemeral; never persisted.
-    creation_menu: CreationMenuHighlight,
+    creation_menu_open: bool,
     edit: Option<(EditKind, PathBuf)>,
     roots: Vec<PathBuf>,
     /// Favorited files and folders with local JSON persistence (#269).
@@ -779,7 +777,7 @@ impl Files {
         // The expansion set starts empty in every case, so construction
         // never reads a directory's contents.
         let roots = if directory.is_none() {
-            resolve_initial_explorer_state(&roots, &persisted, &home(), &is_accessible_dir).roots
+            resolve_initial_explorer_roots(&roots, &persisted, &home(), &is_accessible_dir)
         } else {
             roots
         };
@@ -790,7 +788,7 @@ impl Files {
             path_edit: None,
             add_input,
             add_dialog: None,
-            creation_menu: CreationMenuHighlight::default(),
+            creation_menu_open: false,
             pending_row_menu: None,
             edit: None,
             expanded: HashSet::new(),
@@ -1117,11 +1115,11 @@ impl Files {
     /// and the inline edit the last New File / New Folder dispatch opened.
     #[cfg(test)]
     pub(crate) fn creation_menu_state_for_test(&self) -> (bool, Option<(EditKind, PathBuf)>) {
-        (self.creation_menu.is_open(), self.edit.clone())
+        (self.creation_menu_open, self.edit.clone())
     }
     #[cfg(test)]
     pub(crate) fn creation_menu_close_for_test(&mut self, cx: &mut Context<Self>) {
-        self.creation_menu.close();
+        self.creation_menu_open = false;
         cx.notify();
     }
     /// Windowed-test seam for the disabled navigation controls (#279): the
@@ -2446,7 +2444,7 @@ impl Files {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.creation_menu.open();
+        self.creation_menu_open = true;
         cx.notify();
         let descriptor = build_creation_menu();
         #[cfg(target_os = "macos")]
@@ -2456,7 +2454,7 @@ impl Files {
             // pending PTY pump poll during the tracking loop aborts on
             // `AsyncApp::update_entity` otherwise (#337 class).
             let Some(window_ns) = crate::ui::native_window_view(w).and_then(|v| v.window()) else {
-                self.creation_menu.close();
+                self.creation_menu_open = false;
                 cx.notify();
                 return;
             };
@@ -2467,7 +2465,7 @@ impl Files {
                 w,
                 cx,
                 move |this, action, w, cx| {
-                    this.creation_menu.close();
+                    this.creation_menu_open = false;
                     cx.notify();
                     if let Some(action) = action {
                         this.run_creation_action(action, w, cx);
@@ -2491,7 +2489,7 @@ impl Files {
                     menu = menu.item(PopupMenuItem::new(item.label.clone()).on_click(
                         move |_, w, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.creation_menu.close();
+                                this.creation_menu_open = false;
                                 cx.notify();
                                 this.run_creation_action(action, w, cx);
                             });
@@ -2505,7 +2503,7 @@ impl Files {
                 move |this, _, _: &DismissEvent, cx| {
                     this.ctrl_menu = None;
                     this.ctrl_menu_dismiss = None;
-                    this.creation_menu.close();
+                    this.creation_menu_open = false;
                     cx.notify();
                 }
             }));
@@ -2517,7 +2515,7 @@ impl Files {
     /// Whether the `+` creation menu is currently open (#274): drives the
     /// button's active highlight styling.
     pub(crate) fn creation_menu_open(&self) -> bool {
-        self.creation_menu.is_open()
+        self.creation_menu_open
     }
 
     /// A left press landed on an enabled back/forward arrow (#283): start a
@@ -2533,7 +2531,7 @@ impl Files {
     ) {
         self.nav_clock += 1;
         let now = self.nav_clock;
-        self.nav_gesture.press(arrow, true, now);
+        self.nav_gesture.press(arrow, now);
         let generation = self.nav_gesture.active_generation();
         cx.spawn_in(w, async move |weak, cx| {
             cx.background_executor()

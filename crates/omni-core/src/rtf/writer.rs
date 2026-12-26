@@ -130,7 +130,7 @@ fn runs(out: &mut String, runs: &[Run], colors: &mut Vec<[u8; 3]>) -> Result<()>
             Align::Justify => r"\qj",
         });
     }
-    for Run::Span { text, style } in runs {
+    for Run { text, style } in runs {
         if let Some(url) = &style.link {
             ensure!(
                 link_target(&format!("HYPERLINK \"{url}\"")).as_ref() == Some(url)

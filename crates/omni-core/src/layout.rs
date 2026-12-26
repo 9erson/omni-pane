@@ -132,19 +132,6 @@ impl Layout {
         }
     }
 
-    pub fn move_tab(&mut self, tab: Id, dest: Id, before: Option<Id>) {
-        if before == Some(tab) {
-            return;
-        }
-        let dest_tabs = &self.pane(dest).tabs;
-        let index = before
-            .and_then(|id| dest_tabs.iter().position(|t| *t == id))
-            .unwrap_or(dest_tabs.len());
-        self.move_tab_clamped(tab, dest, index);
-    }
-}
-
-impl Layout {
     /// Move `tab` into `dest` at the pre-clamped insertion index. Same-pane
     /// moves first strip the tab, then re-insert at the index (the index
     /// shifts down by one when the strip is before the tab's old slot).
@@ -490,9 +477,9 @@ mod tests {
             tree.panes().iter().map(|p| p.id).collect::<Vec<_>>(),
             [1, 3, 2]
         );
-        tree.move_tab(10, 3, None);
+        tree.move_tab_clamped(10, 3, usize::MAX);
         assert_eq!(tree.pane(3).tabs, [30, 10]);
-        tree.move_tab(10, 3, Some(30));
+        tree.move_tab_clamped(10, 3, 0);
         assert_eq!(tree.pane(3).tabs, [10, 30]);
         assert!(!tree.remove(10));
         assert_eq!(tree.pane(3).active, 30);

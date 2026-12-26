@@ -145,7 +145,7 @@ fn rejected_source_or_unverifiable_draft_never_replaces_the_file() {
     // No RTF paragraph can have two simultaneous alignments.
     let runs = draft.blocks[0].runs_mut().unwrap();
     for (text, align) in [("a", Align::Right), ("b", Align::Center)] {
-        runs.push(Run::Span {
+        runs.push(Run {
             text: text.into(),
             style: RunStyle {
                 align: Some(align),

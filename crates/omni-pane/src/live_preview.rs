@@ -378,7 +378,7 @@ impl Workspace {
             return;
         }
         if kind == Kind::Markdown && matches!(self.views.get(&tab), Some(TabView::Markdown(_))) {
-            if self.state.swap_markdown_tab(tab, false).is_none() {
+            if self.state.swap_markdown_tab(tab).is_none() {
                 return;
             }
             self.views.remove(&tab);

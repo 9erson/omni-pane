@@ -20,16 +20,11 @@ use std::path::{Path, PathBuf};
 /// description the Inspector and profile picker show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IccProfile {
-    /// Total profile byte size claimed by the header. The parse refuses
-    /// bytes shorter than this or than the fixed header.
-    pub size: u32,
     /// The four-character device class, e.g. `mntr` (display) or `prtr`
     /// (printer).
     pub device_class: [u8; 4],
     /// The four-character data color space, e.g. `RGB `, `GRAY`, `CMYK`.
     pub data_color_space: [u8; 4],
-    /// The profile connection space, e.g. `XYZ ` or `Lab `.
-    pub pcs: [u8; 4],
     /// The description tag's human-readable name (`desc` or `mluc` tag).
     pub description: Option<String>,
 }
@@ -51,10 +46,8 @@ impl IccProfile {
         }
         let quad = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
         let mut profile = Self {
-            size,
             device_class: quad(12),
             data_color_space: quad(16),
-            pcs: quad(20),
             description: None,
         };
         profile.description = profile_description(bytes);
@@ -439,8 +432,6 @@ pub fn decode_color_managed(path: &Path, rgba: image::RgbaImage) -> image::RgbaI
 pub struct LocalProfile {
     pub path: PathBuf,
     pub name: String,
-    /// The parsed header, when the file holds a valid profile.
-    pub profile: Option<IccProfile>,
 }
 
 /// The directories this build picks ICC profiles from: the machine-wide
@@ -485,11 +476,7 @@ pub fn list_profiles(dirs: &[PathBuf]) -> Vec<LocalProfile> {
                     .map(|stem| stem.to_string_lossy().to_string())
                     .unwrap_or_else(|| "Profile".to_owned())
             });
-            profiles.push(LocalProfile {
-                path,
-                name,
-                profile: Some(profile),
-            });
+            profiles.push(LocalProfile { path, name });
         }
     }
     profiles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -741,8 +728,6 @@ mod tests {
         let found = list_profiles(&[dir.path().to_path_buf()]);
         let names: Vec<_> = found.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha P3", "Beta Profile"]);
-        // Only the two real profiles appear; the garbage and the .txt skip.
-        assert!(found.iter().all(|p| p.profile.is_some()));
     }
 
     #[test]

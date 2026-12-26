@@ -55,7 +55,7 @@ fn strips_scripts_embeds_the_font_and_passes_the_checklist() {
     }
     let input = fixture("Helvetica", TEXT);
     assert!(verify(&input).is_err());
-    let (out, report) = convert(&input, &system_font, &|| Ok(())).unwrap();
+    let (out, report) = convert(&input, &|| Ok(())).unwrap();
     assert_eq!(verify(&out), Ok(()));
     assert_eq!(report.annotations, 1);
     assert!(report.actions >= 2, "{report:?}");
@@ -68,20 +68,16 @@ fn strips_scripts_embeds_the_font_and_passes_the_checklist() {
 
 #[test]
 fn refuses_what_it_cannot_make_conform() {
-    let missing = convert(&fixture("Proprietary-Sans", TEXT), &system_font, &|| Ok(()));
+    let missing = convert(&fixture("Proprietary-Sans", TEXT), &|| Ok(()));
     assert_eq!(
         missing.unwrap_err(),
         "Cannot embed Proprietary-Sans: no matching font on this Mac"
     );
     if system_font("Courier").is_some() {
-        let cmyk = convert(
-            &fixture("Courier", "0 0 0 1 k 0 0 9 9 re f"),
-            &system_font,
-            &|| Ok(()),
-        );
+        let cmyk = convert(&fixture("Courier", "0 0 0 1 k 0 0 9 9 re f"), &|| Ok(()));
         assert!(cmyk.unwrap_err().contains("CMYK"));
     }
-    assert!(convert(b"%PDF-1.7 /Encrypt", &system_font, &|| Ok(())).is_err());
+    assert!(convert(b"%PDF-1.7 /Encrypt", &|| Ok(())).is_err());
 }
 
 #[cfg(target_os = "macos")]
@@ -127,7 +123,7 @@ fn hidden_annotations_are_removed_not_revealed() {
     let mut input = Vec::new();
     doc.save_to(&mut input).unwrap();
 
-    let (out, report) = convert(&input, &system_font, &|| Ok(())).unwrap();
+    let (out, report) = convert(&input, &|| Ok(())).unwrap();
     assert_eq!(report.hidden, 2, "{report:?}");
     assert!(report.message().contains("Removed 2 hidden annotations"));
     let out = Document::load_mem(&out).unwrap();

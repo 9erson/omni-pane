@@ -31,7 +31,7 @@ use omni_core::directory_columns::{
     DirectoryColumn, DragSnapshot, HORIZONTAL_CHROME, ResolvedColumn,
 };
 use omni_core::explorer_menu::{
-    ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+    ExplorerMenuAction, ExplorerMenuFlags, ExplorerTarget, build_explorer_menu,
     build_explorer_menu_multi,
 };
 use omni_core::explorer_row_style::{
@@ -2110,11 +2110,6 @@ impl Files {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let surface = if self.history.current().is_none() {
-            ExplorerSurface::Sidebar
-        } else {
-            ExplorerSurface::DirectoryTab
-        };
         // #332: a secondary click inside the selection preserves it, so the
         // descriptor receives the whole ordered slice with per-item
         // metadata; an unselected row was already collapsed to itself by
@@ -2167,13 +2162,10 @@ impl Files {
                 && ordered.iter().all(|path| crate::audio_join::is_audio(path)),
             ..self.explorer_menu_flags()
         };
-        let descriptor = build_explorer_menu_multi(
-            surface,
-            &targets,
-            flags,
-            &open_with_apps,
-            &mut |action, hint| explorer_menu_hint(action, hint, w),
-        );
+        let descriptor =
+            build_explorer_menu_multi(&targets, flags, &open_with_apps, &mut |action, hint| {
+                explorer_menu_hint(action, hint, w)
+            });
         self.present_explorer_menu(descriptor, p, at, w, cx);
     }
 
@@ -2204,7 +2196,6 @@ impl Files {
         let paths = self.selected_paths();
         let delete_or_duplicate = !paths.iter().any(|p| self.is_fixed(p));
         let descriptor = build_explorer_menu_multi(
-            ExplorerSurface::Sidebar,
             &self.explorer_targets(&paths),
             self.explorer_menu_flags(),
             &[],
@@ -2239,13 +2230,6 @@ impl Files {
         ExplorerMenuFlags {
             clipboard_occupied: CLIP.with_borrow(|c| c.is_some()),
             undo_available: !self.undo.is_empty(),
-            // #307: Copy Name is live; enablement follows the selection.
-            copy_name_available: true,
-            // #309: Get Info is live — it opens and binds the Inspector.
-            get_info_available: true,
-            // #308: Open With is live — a single existing file launches in
-            // its default external application through the external-open seam.
-            open_with_available: true,
             ..Default::default()
         }
     }
@@ -2268,14 +2252,8 @@ impl Files {
     /// presentation is identical to the row menu.
     fn open_background_menu(&mut self, at: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
         let dir = self.background_target();
-        let surface = if self.history.current().is_none() {
-            ExplorerSurface::Sidebar
-        } else {
-            ExplorerSurface::DirectoryTab
-        };
         let target = ExplorerTarget::for_path(&dir, true, self.roots.contains(&dir), false);
         let descriptor = build_explorer_menu(
-            surface,
             &target,
             self.explorer_menu_flags(),
             true,

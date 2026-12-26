@@ -103,30 +103,19 @@ impl SelectionModel {
 
     /// Start a new selection at the character nearest page-relative point
     /// (`x`, `y`), dropping any previous selection and fixing the anchor.
-    pub fn begin(&mut self, layout: &PageTextLayout, x: f32, y: f32) -> Selection {
+    pub fn begin(&mut self, layout: &PageTextLayout, x: f32, y: f32) {
         let index = hit_test(layout, x, y);
         self.anchor = Some(index);
         self.head = Some(index);
-        Selection {
-            start: index,
-            end: index,
-        }
     }
 
     /// Move the selection head to the character nearest (`x`, `y`), keeping
     /// the anchor fixed at where the selection started. Extending a collapsed
     /// selection past its anchor starts covering characters.
-    pub fn extend(&mut self, layout: &PageTextLayout, x: f32, y: f32) -> Selection {
+    pub fn extend(&mut self, layout: &PageTextLayout, x: f32, y: f32) {
         let index = hit_test(layout, x, y);
-        if self.anchor.is_none() {
-            self.begin(layout, x, y);
-        } else {
-            self.head = Some(index);
-        }
-        self.selection().unwrap_or(Selection {
-            start: index,
-            end: index,
-        })
+        self.anchor.get_or_insert(index);
+        self.head = Some(index);
     }
 
     /// Clear the selection.
