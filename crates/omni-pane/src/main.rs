@@ -329,6 +329,8 @@ mod web_capture;
 mod web_pdf;
 mod webview;
 mod workspace;
+#[cfg(test)]
+mod workspace_flow_test;
 mod xlsx;
 
 use browser::Browser;

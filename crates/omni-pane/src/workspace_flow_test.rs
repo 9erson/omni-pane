@@ -1,0 +1,169 @@
+//! Windowed regression tests for flows that cross the workspace: closing and
+//! reopening, renaming, undoing and re-opening files.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui_component::Root;
+use omni_core::{Session, Store};
+
+use crate::commands::Command;
+use crate::{Database, Preferences, Workspace};
+
+struct Harness {
+    window: gpui::WindowHandle<Root>,
+    workspace: Entity<Workspace>,
+    dir: tempfile::TempDir,
+}
+
+fn harness(cx: &mut TestAppContext) -> Harness {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.set_global(Preferences(Default::default()));
+        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
+        crate::commands::install(cx);
+        let id = cx.global::<Database>().0.insert(&Session::default());
+        assert_eq!(id.unwrap(), 1, "the window's session row");
+    });
+    let mut opened = None;
+    let window = cx.add_window(|window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![], window, cx));
+        opened = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    Harness {
+        window,
+        workspace: opened.unwrap(),
+        dir: tempfile::tempdir().unwrap(),
+    }
+}
+
+impl Harness {
+    fn update<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Workspace, &mut gpui::Window, &mut gpui::Context<Workspace>) -> R,
+    ) -> R {
+        let result = self
+            .window
+            .update(cx, |_, w, cx| {
+                self.workspace.update(cx, |ws, cx| f(ws, w, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        result
+    }
+
+    fn run(&self, cx: &mut TestAppContext, command: Command) {
+        self.update(cx, |ws, w, cx| ws.run(command, w, cx));
+    }
+
+    fn file(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.dir.path().canonicalize().unwrap().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn open(&self, cx: &mut TestAppContext, path: &Path) {
+        self.update(cx, |ws, w, cx| {
+            ws.open_paths(vec![path.to_path_buf()], w, cx)
+        });
+    }
+
+    fn keys(&self, cx: &mut TestAppContext, keys: &str) {
+        let mut visual = gpui::VisualTestContext::from_window(self.window.into(), cx);
+        visual.update(|w, cx| w.draw(cx).clear(cx));
+        for key in keys.split(' ') {
+            visual.update(|w, cx| {
+                w.dispatch_keystroke(crate::commands::parse_keystroke(key).unwrap(), cx);
+            });
+            visual.run_until_parked();
+        }
+    }
+
+    /// The active editor's text and caret.
+    fn editor(&self, cx: &mut TestAppContext) -> (String, usize) {
+        self.workspace.read_with(cx, |ws, cx| {
+            let input = ws.views[&ws.state.current()].as_editor().expect("editor");
+            let input = input.read(cx);
+            (input.value().to_string(), input.cursor())
+        })
+    }
+}
+
+#[gpui::test]
+fn saving_a_reopened_draft_refuses_when_the_file_changed_meanwhile(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "original\n");
+    h.open(cx, &path);
+    h.keys(cx, "x");
+    h.run(cx, Command::Close);
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+
+    std::fs::write(&path, "changed elsewhere\n").unwrap();
+    h.run(cx, Command::ReopenClosedTab);
+    assert_eq!(h.editor(cx).0, "xoriginal\n");
+    h.run(cx, Command::Save);
+
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "changed elsewhere\n"
+    );
+    h.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.dirty(ws.state.current(), cx), "the draft stays unsaved");
+        let toasts = ws.toasts.toasts();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.text.contains("File changed on disk")),
+        );
+    });
+}
+
+#[gpui::test]
+fn saving_a_reopened_draft_works_when_the_file_did_not_change(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "original\n");
+    h.open(cx, &path);
+    h.keys(cx, "x");
+    h.run(cx, Command::Close);
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    h.run(cx, Command::ReopenClosedTab);
+    h.run(cx, Command::Save);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xoriginal\n");
+}
+
+/// Session restore keeps its own baseline beside each draft.
+#[gpui::test]
+fn a_restored_session_draft_also_refuses_to_overwrite(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "original\n");
+    h.open(cx, &path);
+    h.keys(cx, "x");
+    let session = h.update(cx, |ws, _, cx| {
+        ws.persist(cx);
+        cx.global::<Database>().0.load().unwrap().remove(0).1
+    });
+    std::fs::write(&path, "changed elsewhere\n").unwrap();
+    let mut opened = None;
+    let window = cx.add_window(|window, cx| {
+        let workspace = cx.new(|cx| Workspace::new(1, session, vec![], window, cx));
+        opened = Some(workspace.clone());
+        Root::new(workspace, window, cx)
+    });
+    cx.run_until_parked();
+    let restored = Harness {
+        window,
+        workspace: opened.unwrap(),
+        dir: tempfile::tempdir().unwrap(),
+    };
+    assert_eq!(restored.editor(cx).0, "xoriginal\n");
+    restored.run(cx, Command::Save);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "changed elsewhere\n"
+    );
+}

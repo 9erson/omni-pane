@@ -350,6 +350,11 @@ pub enum ClosedTabDescriptor {
 pub struct ClosedTab {
     pub descriptor: ClosedTabDescriptor,
     pub draft: Option<String>,
+    /// The file text the draft was edited from, so a save after reopening
+    /// still notices that the file changed while the tab was closed. `None`
+    /// in entries written before it was recorded.
+    #[serde(default)]
+    pub baseline: Option<String>,
 }
 
 impl ClosedTab {
@@ -363,6 +368,7 @@ impl ClosedTab {
             && draft.len() > Self::DRAFT_CAP
         {
             self.draft = None;
+            self.baseline = None;
         }
     }
 }
@@ -752,18 +758,20 @@ impl Session {
     }
 
     /// Build a closed-tab stack entry from a resource and optional editor
-    /// document metadata/buffer text. Maps `Resource::Directory` to
+    /// document metadata and buffer (its text and saved baseline). Maps `Resource::Directory` to
     /// `ClosedTabDescriptor::Directory` (preserving directory reopen).
     pub fn closed_entry_for(
         resource: &Resource,
         editor_doc: Option<(Option<&Path>, Id)>,
-        buffer_text: Option<&str>,
+        buffer: Option<(&str, &str)>,
         dirty: bool,
     ) -> ClosedTab {
+        let mut baseline = None;
         let (descriptor, draft) = match resource {
             Resource::Editor(_) => {
                 let draft = if dirty {
-                    buffer_text.map(str::to_owned)
+                    baseline = buffer.map(|(_, saved)| saved.to_owned());
+                    buffer.map(|(text, _)| text.to_owned())
                 } else {
                     None
                 };
@@ -786,7 +794,11 @@ impl Session {
             Resource::Browser(url) => (ClosedTabDescriptor::Browser(url.clone()), None),
             Resource::Terminal(p) => (ClosedTabDescriptor::Terminal(p.clone()), None),
         };
-        let mut entry = ClosedTab { descriptor, draft };
+        let mut entry = ClosedTab {
+            descriptor,
+            draft,
+            baseline,
+        };
         entry.enforce_draft_cap();
         entry
     }
@@ -1583,6 +1595,7 @@ mod tests {
         let entry = |descriptor: ClosedTabDescriptor| ClosedTab {
             descriptor,
             draft: None,
+            baseline: None,
         };
         a.push_closed(entry(ClosedTabDescriptor::File(PathBuf::from(
             "/a/one.txt",
@@ -1645,6 +1658,7 @@ mod tests {
         let mut entry = ClosedTab {
             descriptor: ClosedTabDescriptor::File(PathBuf::from("/big.py")),
             draft: Some("x".repeat(ClosedTab::DRAFT_CAP + 1)),
+            baseline: None,
         };
         entry.enforce_draft_cap();
         assert_eq!(entry.draft, None);
@@ -1652,6 +1666,7 @@ mod tests {
         let mut at_cap = ClosedTab {
             descriptor: ClosedTabDescriptor::File(PathBuf::from("/ok.py")),
             draft: Some("x".repeat(ClosedTab::DRAFT_CAP)),
+            baseline: None,
         };
         at_cap.enforce_draft_cap();
         assert_eq!(at_cap.draft.as_ref().unwrap().len(), ClosedTab::DRAFT_CAP);
@@ -1673,6 +1688,7 @@ mod tests {
         let entry_for = |i: usize| ClosedTab {
             descriptor: ClosedTabDescriptor::File(PathBuf::from(format!("/f{i}"))),
             draft: None,
+            baseline: None,
         };
         let mut s = Session::default();
         for i in 0..14 {

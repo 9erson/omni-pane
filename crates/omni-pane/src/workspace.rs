@@ -48,20 +48,20 @@ pub(super) enum PendingOpen {
 }
 
 /// GPUI-free classification of a file-backed closed-stack entry's current
-/// readability: the disk text, a genuinely missing file, or a file that
+/// readability: readable text, a genuinely missing file, or a file that
 /// exists but cannot be read as text (over the editor cap, non-UTF-8 or
 /// binary content, permissions). Only a missing file justifies dropping the
 /// entry; an unreadable one must not destroy a kept draft.
 #[derive(Debug)]
 enum ReopenRead {
-    Text(String),
+    Text,
     Missing,
     Unreadable,
 }
 
 fn classify_reopen_read(path: &Path) -> ReopenRead {
     match omni_core::read_text(path) {
-        Ok(text) => ReopenRead::Text(text),
+        Ok(_) => ReopenRead::Text,
         Err(_) if !path.exists() => ReopenRead::Missing,
         Err(_) => ReopenRead::Unreadable,
     }
@@ -2779,10 +2779,10 @@ impl Workspace {
     fn build_closed_entry(
         resource: &Resource,
         editor_doc: Option<(Option<&Path>, u64)>,
-        buffer_text: Option<&str>,
+        buffer: Option<(&str, &str)>,
         dirty: bool,
     ) -> omni_core::ClosedTab {
-        Session::closed_entry_for(resource, editor_doc, buffer_text, dirty)
+        Session::closed_entry_for(resource, editor_doc, buffer, dirty)
     }
 
     fn capture_closed(&mut self, id: Id, cx: &App) {
@@ -2802,11 +2802,11 @@ impl Workspace {
             }
             _ => None,
         };
-        let buffer_text = match &resource {
-            Resource::Editor(doc) => self.buffers.text(*doc),
+        let buffer = match &resource {
+            Resource::Editor(doc) => self.buffers.get(*doc).map(|b| (b.text(), b.saved())),
             _ => None,
         };
-        let entry = Self::build_closed_entry(&resource, editor_doc, buffer_text, dirty);
+        let entry = Self::build_closed_entry(&resource, editor_doc, buffer, dirty);
         self.state.push_closed(entry);
     }
 
@@ -2832,12 +2832,17 @@ impl Workspace {
                     // entry, so the entry goes back with a report; a
                     // draftless entry loses nothing by being consumed.
                     let draft = entry.draft;
+                    // What the draft was edited from, never what the file
+                    // holds now: saving must refuse when they differ. With
+                    // no record, assume the file moved.
+                    let baseline = entry.baseline;
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
                     if self.state.tab_for_path(&canonical).is_some() {
                         if draft.is_some() {
                             self.state.push_closed(omni_core::ClosedTab {
                                 descriptor: ClosedTabDescriptor::File(path.clone()),
                                 draft,
+                                baseline,
                             });
                             self.report_toast("Already open — draft kept in Reopen Closed Tab", cx);
                         }
@@ -2845,8 +2850,8 @@ impl Workspace {
                         return;
                     }
                     match classify_reopen_read(&path) {
-                        ReopenRead::Text(disk) => {
-                            let recovery = draft.map(|draft| (draft, disk));
+                        ReopenRead::Text => {
+                            let recovery = draft.map(|draft| (draft, baseline.unwrap_or_default()));
                             self.open_path_with_recovery(path, false, recovery, w, cx);
                             return;
                         }
@@ -2865,7 +2870,7 @@ impl Workspace {
                             self.open_path_with_recovery(
                                 path,
                                 false,
-                                Some((draft.unwrap_or_default(), String::new())),
+                                Some((draft.unwrap_or_default(), baseline.unwrap_or_default())),
                                 w,
                                 cx,
                             );
@@ -2880,6 +2885,7 @@ impl Workspace {
                             self.state.push_closed(omni_core::ClosedTab {
                                 descriptor: ClosedTabDescriptor::File(path.clone()),
                                 draft,
+                                baseline,
                             });
                             self.report_toast(
                                 format!("{} kept in Reopen Closed Tab", path.display()),
@@ -2992,7 +2998,7 @@ mod closed_entry_tests {
         let entry = Workspace::build_closed_entry(
             &resource,
             Some((Some(Path::new("/tmp/one.py")), 0)),
-            Some("ignored"),
+            Some(("ignored", "ignored")),
             false,
         );
         assert_eq!(
@@ -3009,7 +3015,7 @@ mod closed_entry_tests {
         let entry = Workspace::build_closed_entry(
             &resource,
             Some((Some(Path::new("/tmp/one.py")), 0)),
-            Some("discarded text"),
+            Some(("discarded text", "disk text")),
             true,
         );
         assert_eq!(
@@ -3017,13 +3023,18 @@ mod closed_entry_tests {
             ClosedTabDescriptor::File(PathBuf::from("/tmp/one.py"))
         );
         assert_eq!(entry.draft, Some("discarded text".to_owned()));
+        assert_eq!(entry.baseline, Some("disk text".to_owned()));
     }
 
     #[test]
     fn dirty_scratch_captures_by_number_with_draft() {
         let resource = Resource::Editor(7);
-        let entry =
-            Workspace::build_closed_entry(&resource, Some((None, 3)), Some("scratch text"), true);
+        let entry = Workspace::build_closed_entry(
+            &resource,
+            Some((None, 3)),
+            Some(("scratch text", "")),
+            true,
+        );
         assert_eq!(entry.descriptor, ClosedTabDescriptor::Scratch { number: 3 });
         assert_eq!(entry.draft, Some("scratch text".to_owned()));
     }
@@ -3079,7 +3090,7 @@ mod closed_entry_tests {
         let entry = Workspace::build_closed_entry(
             &resource,
             Some((Some(Path::new("/tmp/big.py")), 0)),
-            Some(&"x".repeat(omni_core::ClosedTab::DRAFT_CAP + 1)),
+            Some((&"x".repeat(omni_core::ClosedTab::DRAFT_CAP + 1), "")),
             true,
         );
         assert_eq!(entry.draft, None);
@@ -3099,7 +3110,7 @@ mod closed_entry_tests {
         std::fs::write(&binary_path, b"\x00binary").expect("write binary");
         let missing_path = dir.join("gone.txt");
         match classify_reopen_read(&text_path) {
-            ReopenRead::Text(text) => assert_eq!(text, "hello"),
+            ReopenRead::Text => {}
             other => panic!("readable text classified as {other:?}"),
         }
         assert!(
@@ -3213,6 +3224,7 @@ mod closed_entry_tests {
         omni_core::ClosedTab {
             descriptor: ClosedTabDescriptor::File(path.to_path_buf()),
             draft: draft.map(str::to_owned),
+            baseline: None,
         }
     }
 
