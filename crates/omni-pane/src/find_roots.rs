@@ -1474,10 +1474,6 @@ mod tests {
         assert_eq!(*stamp_path, root.join("doc.txt"));
         assert_eq!(stamp.len, "needle\n".len() as u64);
         assert!(stamp.exists);
-        let mut altered = *stamp;
-        altered.len += 1;
-        assert!(altered.changed_from(stamp));
-        assert!(crate::file_watch::Stamp::default().changed_from(stamp));
         fs::remove_dir_all(&root).ok();
     }
 

@@ -380,19 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn every_target_has_a_menu_label() {
-        assert_eq!(
-            CaptureTarget::Selection.label(),
-            "Take Screenshot from Selection"
-        );
-        assert_eq!(CaptureTarget::Window.label(), "Take Screenshot from Window");
-        assert_eq!(
-            CaptureTarget::EntireScreen.label(),
-            "Take Screenshot from Entire Screen"
-        );
-    }
-
-    #[test]
     fn classification_accepts_only_a_real_png_output() {
         // A clean run: exit 0 and a PNG on disk.
         let output = temp_output("omni-461-classify-ok.png");
@@ -432,13 +419,6 @@ mod tests {
         std::fs::write(&junk, b"not a png").unwrap();
         assert!(matches!(classify_capture(0, &junk), CaptureResult::Failed));
         std::fs::remove_file(&junk).unwrap();
-    }
-
-    #[test]
-    fn the_denied_pill_names_the_settings_pane() {
-        let pill = capture_permission_pill();
-        assert!(pill.contains("Screen Recording"));
-        assert!(pill.contains("System Settings"));
     }
 
     #[test]

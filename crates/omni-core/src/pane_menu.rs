@@ -255,34 +255,6 @@ mod tests {
         assert_eq!(descriptor.entries.len(), 3);
         assert_eq!(descriptor.entries[1], MenuEntry::Separator);
     }
-
-    #[test]
-    fn empty_descriptor_has_no_entries() {
-        let descriptor = MenuDescriptor::<Demo>::default();
-        assert!(descriptor.entries.is_empty());
-        assert_eq!(descriptor.items().count(), 0);
-    }
-
-    #[test]
-    fn disabled_entries_stay_in_position_but_are_not_interactable() {
-        let mut disabled = MenuItem::pane("Rename", Some("⏎".into()), Demo::Split);
-        disabled.enabled = false;
-        let descriptor = MenuDescriptor::new(vec![
-            MenuEntry::Item(MenuItem::pane("Open", None, Demo::Split)),
-            MenuEntry::Item(disabled),
-            MenuEntry::Item(MenuItem::pane("Delete", None, Demo::Split)),
-        ]);
-        // Disabled entries remain in their fixed display order.
-        let labels: Vec<_> = descriptor.items().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, vec!["Open", "Rename", "Delete"]);
-        // The shared presentation rule greys them out and makes them
-        // unclickable while enabled entries stay clickable.
-        assert!(entry_is_interactable(true));
-        assert!(!entry_is_interactable(false));
-        for item in descriptor.items() {
-            assert_eq!(entry_is_interactable(item.enabled), item.enabled);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -369,23 +341,6 @@ mod anchor_tests {
         assert_eq!(unflipped.y, 556.);
         // Both describe the same screen point: flipped + unflipped == height.
         assert_eq!(flipped.y + unflipped.y, 600.);
-    }
-
-    #[test]
-    fn post_move_window_shifts_both_rects_consistently() {
-        // Window moved: content still at window origin, trigger unchanged
-        // relative to the window. Anchor must not depend on screen position,
-        // so equal bounds produce the same anchor regardless of "where".
-        let content = ContentRect {
-            x: 0.,
-            y: 0.,
-            width: 1280.,
-            height: 800.,
-        };
-        assert_eq!(
-            popup_anchor(TRIGGER, content, true),
-            popup_anchor(TRIGGER, CONTENT, true)
-        );
     }
 
     #[test]

@@ -109,7 +109,6 @@ fn every_font_container_opens_in_the_font_viewer(cx: &mut TestAppContext) {
         let info = info.unwrap();
         assert_eq!(info.family, "Omni Test");
         assert!(drawn);
-        assert_eq!(view.summary(None, cx), view.summary(None, cx));
         assert!(view.edits().is_none());
         assert!(view.viewer().is_some());
         assert!(view.focus_target(cx).is_some());

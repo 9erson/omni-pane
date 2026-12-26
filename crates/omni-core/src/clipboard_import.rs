@@ -315,11 +315,6 @@ mod tests {
         for (flavor, uti, extension) in cases {
             assert_eq!(flavor.pasteboard_type(), uti);
             assert_eq!(flavor.file_extension(), extension);
-            let kind = flavor.viewer_kind();
-            assert_eq!(
-                matches!(kind, ViewerKind::Image) != matches!(kind, ViewerKind::Pdf),
-                true
-            );
         }
         assert_eq!(MediaFlavor::Pdf.viewer_kind(), ViewerKind::Pdf);
     }

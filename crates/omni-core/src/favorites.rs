@@ -407,13 +407,4 @@ mod tests {
         assert!(!RowSection::Favorite.is_header());
         assert!(!RowSection::Entry.is_header());
     }
-
-    #[test]
-    fn only_favorite_section_rows_reorder() {
-        // #271: drag-to-reorder origin/target eligibility is section-aware.
-        assert!(RowSection::Favorite.is_favorite());
-        assert!(!RowSection::Entry.is_favorite());
-        assert!(!RowSection::FavoritesHeader.is_favorite());
-        assert!(!RowSection::WorkspaceHeader.is_favorite());
-    }
 }

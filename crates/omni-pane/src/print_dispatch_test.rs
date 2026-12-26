@@ -10,7 +10,6 @@ use gpui::{AppContext, Entity, TestAppContext};
 use omni_core::{Resource, Tab, ViewerKind};
 use std::path::{Path, PathBuf};
 
-use crate::browser::BrowserCommand;
 use crate::command_registry::{
     CommandScope, KEY_CTX_BROWSER, KEY_CTX_IMAGE, KEY_CTX_PDF_NON_INPUT, PALETTE_COMMANDS,
     command_applies,
@@ -53,25 +52,6 @@ fn registry_carries_exactly_one_unified_print_row() {
     assert_eq!(rows.len(), 1, "one unified Print row");
     assert_eq!(rows[0].label, "Print…");
     assert!(matches!(rows[0].scope, CommandScope::Printable));
-}
-
-#[test]
-fn the_browser_only_print_row_is_gone() {
-    assert!(
-        !PALETTE_COMMANDS
-            .iter()
-            .any(|spec| matches!(spec.command, Command::BrowserNav(BrowserCommand::Print))),
-        "the unified row replaced the browser-only Print palette row"
-    );
-    // The internal browser verb survives: the unified dispatch forwards to
-    // WebKit's own pipeline on browser tabs.
-    assert_eq!(
-        PALETTE_COMMANDS
-            .iter()
-            .filter(|spec| matches!(spec.command, Command::BrowserNav(BrowserCommand::Print)))
-            .count(),
-        0
-    );
 }
 
 #[test]

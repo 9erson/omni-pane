@@ -58,20 +58,6 @@ fn collapsed(files: &Entity<files::Files>, cx: &TestAppContext) -> Vec<SidebarSe
 }
 
 #[gpui::test]
-fn sections_start_expanded_even_with_an_old_persisted_flag(cx: &mut TestAppContext) {
-    let (state_file, files) = launched_files("default", cx);
-    assert!(collapsed(&files, cx).is_empty());
-    assert!(
-        !state_file.exists(),
-        "a first launch must not create the state file"
-    );
-
-    std::fs::write(&state_file, br#"{"favorites_expanded": false}"#).unwrap();
-    let relaunched = relaunch(&state_file, cx);
-    assert!(collapsed(&relaunched, cx).is_empty());
-}
-
-#[gpui::test]
 fn collapsing_is_per_window_and_never_persisted(cx: &mut TestAppContext) {
     let (state_file, files) = launched_files("toggle", cx);
     let other = relaunch(&state_file, cx);

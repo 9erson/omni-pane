@@ -141,14 +141,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Tab label: the plain title. Dirty state is never spelled into the
-    /// title (#286) — it lives in the fixed right-edge close slot; pinned
-    /// state is likewise a dedicated button, not a `● ` prefix (#253).
-    #[cfg(test)]
-    fn tab_label(title: &str) -> String {
-        title.to_string()
-    }
-
     fn tab_visual(&self, id: Id, cx: &App) -> (IconName, String, bool, bool) {
         let title = self.title(id, cx);
         let dirty = self.dirty(id, cx);
@@ -2723,18 +2715,6 @@ impl Workspace {
 
 #[cfg(test)]
 mod pin_button_tests {
-    use super::Workspace;
-
-    /// Neither pinned state (#253) nor dirtiness (#286) is spelled into the
-    /// label: the title is clean text, and both affordances live in the
-    /// dedicated right-edge slot buttons.
-    #[test]
-    fn tab_label_is_clean_text_without_pinned_or_dirty_markers() {
-        assert_eq!(Workspace::tab_label("Notes"), "Notes");
-        assert!(!Workspace::tab_label("Notes").contains('●'));
-        assert!(!Workspace::tab_label("Notes").contains('•'));
-    }
-
     /// The pin button's tooltip matches the `⋯` overflow's dynamic label:
     /// pinned tabs offer Unpin Tab, unpinned tabs Pin Tab.
     #[test]

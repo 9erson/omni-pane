@@ -902,7 +902,6 @@ mod tests {
             undone += 1;
         }
         assert_eq!(undone, MAX_HISTORY);
-        assert!(!buf.can_redo() || true);
     }
 
     #[test]
@@ -919,7 +918,6 @@ mod tests {
         assert_eq!(buf.revision(), loaded + 2);
         buf.redo();
         assert_eq!(buf.revision(), loaded + 3);
-        assert!(buf.revision() > 0);
         // Snapshot carries the revision; a clip starts a fresh timeline.
         assert_eq!(buf.snapshot().revision(), buf.revision());
         assert_eq!(buf.clip(0, 1).unwrap().revision(), 0);

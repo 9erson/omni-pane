@@ -160,9 +160,6 @@ fn the_find_bar_is_named_and_states_the_current_match(cx: &mut TestAppContext) {
         cx,
     );
     let tree = AccessibilityTree::read(window, cx);
-    assert!(
-        tree.find(Role::Status, "1 of 3").is_none() || tree.find(Role::Status, "2 of 3").is_none()
-    );
     assert_eq!(tree.node(Role::Button, case).property("toggled"), "True");
 }
 

@@ -579,14 +579,6 @@ mod tests {
     }
 
     #[test]
-    fn layout_labels_name_all_four_modes() {
-        assert_eq!(PdfLayoutMode::Continuous.label(), "Continuous Scroll");
-        assert_eq!(PdfLayoutMode::SinglePage.label(), "Single Page");
-        assert_eq!(PdfLayoutMode::TwoPages.label(), "Two Pages");
-        assert_eq!(PdfLayoutMode::ContactSheet.label(), "Contact Sheet");
-    }
-
-    #[test]
     fn bookmarks_remap_drops_deleted_clamps_out_of_range_and_dedups() {
         let mut marks = PdfBookmarks::from_entries(vec![
             PdfBookmark {

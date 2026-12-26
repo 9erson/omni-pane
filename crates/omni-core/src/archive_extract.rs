@@ -2785,10 +2785,6 @@ mod tests {
             assert_eq!(run.extracted(), 1);
             assert_eq!(fs::read_to_string(dest.join(member))?, expected);
         }
-        assert!(
-            !tempdir()?.path().join("readme.md").exists(),
-            "sanity check"
-        );
 
         // Hostile traversal entry in folders.rar is skipped, never escapes.
         let dir = tempdir()?;

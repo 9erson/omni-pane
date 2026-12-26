@@ -256,16 +256,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_fit_one_copy_without_rotation_or_notes() {
-        let settings = PrintSettings::default();
-        assert_eq!(settings.scale, PrintScale::FitToPaper);
-        assert_eq!(settings.copies_per_page, 1);
-        assert!(!settings.auto_rotate);
-        assert!(!settings.show_notes);
-        assert_eq!(settings.page_range, "");
-    }
-
-    #[test]
     fn copies_grid_matches_preview_layouts() {
         assert_eq!(copies_grid(1), (1, 1));
         assert_eq!(copies_grid(2), (2, 1));

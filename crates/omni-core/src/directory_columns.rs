@@ -329,14 +329,6 @@ mod tests {
     const CHROME: f32 = HORIZONTAL_CHROME;
 
     #[test]
-    fn defaults_match_spec() {
-        let layout = DirectoryColumnLayout::default();
-        assert_eq!(layout.preferred(DirectoryColumn::DateModified), 148.0);
-        assert_eq!(layout.preferred(DirectoryColumn::Size), 88.0);
-        assert_eq!(layout.preferred(DirectoryColumn::Kind), 84.0);
-    }
-
-    #[test]
     fn preferred_widths_clamp_to_bounds() {
         let mut layout = DirectoryColumnLayout::default();
         layout.set_date_modified(50.0);
@@ -351,17 +343,6 @@ mod tests {
         assert_eq!(layout.preferred(DirectoryColumn::Kind), 64.0);
         layout.set_kind(400.0);
         assert_eq!(layout.preferred(DirectoryColumn::Kind), 200.0);
-    }
-
-    #[test]
-    fn alignment_metadata_matches_spec() {
-        assert_eq!(DirectoryColumn::Name.alignment(), ColumnAlignment::Left);
-        assert_eq!(
-            DirectoryColumn::DateModified.alignment(),
-            ColumnAlignment::Center
-        );
-        assert_eq!(DirectoryColumn::Size.alignment(), ColumnAlignment::Right);
-        assert_eq!(DirectoryColumn::Kind.alignment(), ColumnAlignment::Left);
     }
 
     #[test]

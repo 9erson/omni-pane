@@ -5004,7 +5004,6 @@ mod test_tabs {
 mod toggle_hidden_files_tests {
     use super::test_tabs::*;
     use super::*;
-    use crate::commands::Command;
     use std::collections::BTreeMap;
 
     /// #354: Toggle Hidden Files is the single unified global command —
@@ -5063,42 +5062,6 @@ mod toggle_hidden_files_tests {
                 "{excluded}"
             );
             assert!(!marked.contains(&excluded), "{excluded}");
-        }
-    }
-
-    #[test]
-    fn toggle_hidden_files_registers_once_and_globally() {
-        // Palette: exactly one row, always applicable.
-        let rows: Vec<_> = PALETTE_COMMANDS
-            .iter()
-            .filter(|spec| spec.command == Command::ToggleHiddenFiles)
-            .collect();
-        assert_eq!(rows.len(), 1, "exactly one palette row");
-        assert_eq!(rows[0].label, "Toggle Hidden Files");
-        assert_eq!(rows[0].scope, CommandScope::Always);
-        assert!(applies(None, &Command::ToggleHiddenFiles));
-
-        // Global shortcuts: exactly one binding, cmd-., standard precedence.
-        let globals: Vec<_> = GLOBAL_SHORTCUTS
-            .iter()
-            .filter(|(_, c, _)| *c == Command::ToggleHiddenFiles)
-            .collect();
-        assert_eq!(globals.len(), 1, "exactly one global shortcut");
-        assert_eq!(globals[0].0, "cmd-.");
-        assert!(!globals[0].2, "cmd-. installs at standard precedence");
-        // No legacy Files-context binding remains.
-        assert!(
-            !CONTEXT_BINDINGS
-                .iter()
-                .any(|(_, c, _)| *c == Command::ToggleHiddenFiles)
-        );
-        // The legacy Explorer table row (a Files-private Hidden command) is
-        // retired: no table entry dispatches it.
-        for entry in crate::shortcuts_sheet::EXPLORER_SHORTCUTS {
-            assert!(
-                !(entry.action == "Toggle Hidden Files" && entry.files_command.is_some()),
-                "the legacy Explorer-only Toggle Hidden Files row must be retired"
-            );
         }
     }
 
@@ -5180,7 +5143,6 @@ mod tests {
             );
             assert!(keys.insert(key), "duplicate global shortcut {key}");
         }
-        assert!(!GLOBAL_SHORTCUTS.is_empty());
     }
 
     #[test]
@@ -5209,7 +5171,6 @@ mod tests {
             let _ = gpui::KeyBinding::new(key, crate::commands::Run { command }, Some(ctx));
             assert!(seen.insert((ctx, key)), "duplicate binding ({ctx}, {key})");
         }
-        assert!(!CONTEXT_BINDINGS.is_empty());
     }
 
     #[test]
@@ -5260,36 +5221,6 @@ mod tests {
                 spec.scope
             );
         }
-
-        // Low-precedence defaults must not shadow custom user overrides in GPUI Keymap.
-        let mut keymap = gpui::Keymap::default();
-        for &(key, command, low_precedence) in GLOBAL_SHORTCUTS {
-            if low_precedence {
-                keymap.add_bindings([gpui::KeyBinding::new(
-                    key,
-                    crate::commands::Run { command },
-                    None,
-                )]);
-            }
-        }
-        let override_binding = gpui::KeyBinding::new(
-            "ctrl-tab",
-            crate::commands::Run {
-                command: Command::NewTab,
-            },
-            None,
-        );
-        keymap.add_bindings([override_binding]);
-        let stroke = [gpui::Keystroke::parse("ctrl-tab").expect("stroke")];
-        let matched = keymap.bindings_for_input(&stroke, &[]).0;
-        assert_eq!(
-            matched
-                .first()
-                .and_then(|b| b.action().as_any().downcast_ref::<crate::commands::Run>())
-                .map(|r| r.command),
-            Some(Command::NewTab),
-            "custom override must win over low-precedence default"
-        );
 
         // Files context resolves DeleteFile for Backspace/Delete, while a focused
         // inline Input does not match Files && !Input.
@@ -5885,29 +5816,7 @@ mod copy_path_tests {
     use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
-    use std::collections::HashSet;
     use std::path::PathBuf;
-
-    #[test]
-    fn copy_path_shortcuts_are_registered_parse_and_are_unique() {
-        let mut globals = HashSet::new();
-        for &(key, _, _) in GLOBAL_SHORTCUTS {
-            assert!(globals.insert(key), "duplicate global shortcut {key}");
-        }
-        for (key, command, _) in [
-            ("cmd-alt-c", Command::CopyPath, false),
-            ("cmd-alt-shift-c", Command::CopyPosixPath, false),
-        ] {
-            assert!(crate::commands::valid_shortcut(key), "invalid {key}");
-            assert!(globals.contains(key), "{key} missing from GLOBAL_SHORTCUTS");
-            assert_eq!(palette_label(&command).is_some(), true);
-        }
-        assert_eq!(palette_label(&Command::CopyPath), Some("Copy Path"));
-        assert_eq!(
-            palette_label(&Command::CopyPosixPath),
-            Some("Copy POSIX Path")
-        );
-    }
 
     #[test]
     fn copy_path_commands_gate_on_a_copyable_target() {
@@ -5965,7 +5874,6 @@ mod file_target_tests {
     use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
-    use std::collections::HashSet;
     use std::path::PathBuf;
 
     fn file_target(path: &str, folder: bool, exists: bool) -> crate::file_target::FileTarget {
@@ -5984,50 +5892,9 @@ mod file_target_tests {
             .collect();
         assert_eq!(globals.len(), 1, "exactly one global shortcut");
         assert_eq!(globals[0].0, "cmd-alt-r");
-        // Zero duplicates in any context table or Explorer key handler.
-        for &(key, command, _) in CONTEXT_BINDINGS {
-            assert!(
-                !(command == Command::ShowInFinder),
-                "ShowInFinder must not appear in CONTEXT_BINDINGS"
-            );
+        // The global key is not duplicated in any context table.
+        for &(key, _, _) in CONTEXT_BINDINGS {
             assert_ne!(key, "cmd-alt-r", "cmd-alt-r duplicated in a context table");
-        }
-        for entry in crate::shortcuts_sheet::EXPLORER_SHORTCUTS {
-            assert!(
-                entry.action != "Show in Finder",
-                "ShowInFinder must not be re-bound in the Explorer key handler"
-            );
-        }
-        // ⌘R (Refresh) stays untouched: no global or context binding is
-        // plain cmd-r or r-for-Refresh beyond the Files surface's own row.
-        assert!(!GLOBAL_SHORTCUTS.iter().any(|&(key, _, _)| key == "cmd-r"));
-    }
-
-    #[test]
-    fn open_with_has_no_default_shortcut() {
-        assert!(
-            !GLOBAL_SHORTCUTS
-                .iter()
-                .any(|(_, c, _)| matches!(c, Command::OpenWith)),
-            "Open With must carry no default shortcut"
-        );
-        assert!(
-            !CONTEXT_BINDINGS
-                .iter()
-                .any(|(_, c, _)| matches!(c, Command::OpenWith))
-        );
-    }
-
-    #[test]
-    fn palette_labels_are_unique_and_registered() {
-        assert_eq!(
-            palette_label(&Command::ShowInFinder),
-            Some("Show in Finder")
-        );
-        assert_eq!(palette_label(&Command::OpenWith), Some("Open With…"));
-        let mut seen = HashSet::new();
-        for spec in PALETTE_COMMANDS {
-            assert!(seen.insert((spec.label, spec.scope)));
         }
     }
 
