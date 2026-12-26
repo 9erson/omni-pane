@@ -12056,7 +12056,7 @@ mod tests {
             "the in-worker document still serves the original"
         );
         assert!(worker.send(WorkerReq::Close { doc_id }));
-        assert!(worker.send(WorkerReq::Close { doc_id: 4461 }));
+        assert!(worker.send(WorkerReq::Close { doc_id: 4451 }));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -12992,9 +12992,8 @@ mod tests {
                 // Engine dylib is fetched during packaging; skip if absent.
                 return;
             };
-            let dir = std::env::temp_dir().join("omni-form-debug");
-            fs::create_dir_all(&dir).unwrap();
-            let source = dir.join("form.pdf");
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("form.pdf");
             fs::write(&source, build_form_test_pdf()).unwrap();
             let (stamp, _) = open_for_edit(&worker, 4460, source.clone());
 
@@ -13171,9 +13170,8 @@ mod tests {
             let Ok(worker) = ensure_engine() else {
                 return;
             };
-            let dir = std::env::temp_dir().join("omni-flat-debug");
-            fs::create_dir_all(&dir).unwrap();
-            let source = dir.join("flat.pdf");
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("flat.pdf");
             fs::write(&source, build_form_test_pdf()).unwrap();
             open_for_edit(&worker, 4462, source.clone());
 

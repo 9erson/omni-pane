@@ -348,11 +348,13 @@ fn visible(key: &str, values: &Values) -> bool {
     let is = |k: &str, v: &str| values.get(k).is_some_and(|x| x == v);
     match key {
         "text" | "family" | "bold" | "italic" | "size" | "color" => !is("type", "image"),
-        "image" | "unit" | "width" => is("type", "image"),
+        "image" | "width" => is("type", "image"),
+        // The image width's unit on a watermark, the custom margins' on numbers.
+        "unit" if values.contains_key("type") => is("type", "image"),
         "spacing" => is("position", "tile"),
         "margin" if values.contains_key("position") => !is("position", "tile"),
         "angle" => is("preset", ""),
-        "mx" | "my" => is("preset", ""),
+        "unit" | "mx" | "my" => is("preset", ""),
         _ => true,
     }
 }
@@ -481,5 +483,21 @@ pub(super) fn rewrite(kind: Kind, values: &Values, context: &Context) -> Result<
         Kind::Numbers => numbers(values, context).map(Rewrite::HeaderFooter),
         // Read from the rows by the panel.
         Kind::Labels => Err("Page labels come from their rows".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn margin_unit_follows_the_custom_margins_and_image_unit_the_image_mark() {
+        let numbers = |preset: &str| Values::from([("preset", preset.to_owned())]);
+        assert!(visible("unit", &numbers("")));
+        assert!(!visible("unit", &numbers("36")));
+        let watermark =
+            |kind: &str| Values::from([("type", kind.to_owned()), ("preset", String::new())]);
+        assert!(visible("unit", &watermark("image")));
+        assert!(!visible("unit", &watermark("text")));
     }
 }
