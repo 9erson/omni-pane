@@ -204,49 +204,21 @@ fn png_chunks(bytes: &[u8]) -> Vec<PngChunk<'_>> {
     chunks
 }
 
-/// Extract the embedded ICC profile from PNG `bytes`: the `iCCP` chunk(s)
-/// carry a Latin-1 profile name, a compression method byte (0 = zlib), and
-/// the zlib-deflated profile, possibly split across a numbered chunk
-/// sequence. Returns `(name, profile bytes)`, or `None` when the bytes are
-/// not a PNG or carry no complete readable iCCP.
+/// Extract the embedded ICC profile from PNG `bytes`: the single `iCCP`
+/// chunk carries a Latin-1 profile name, a compression method byte (0 =
+/// zlib) and the zlib-deflated profile. Returns `(name, profile bytes)`, or
+/// `None` when the bytes are not a PNG or carry no readable iCCP.
 pub fn png_extract_icc(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
-    let walked = png_chunks(bytes);
-    let mut chunks: Vec<&PngChunk<'_>> = walked
-        .iter()
-        .filter(|chunk| &chunk.kind == b"iCCP")
-        .collect();
-    if chunks.is_empty() {
+    let data = png_chunks(bytes)
+        .into_iter()
+        .find(|chunk| &chunk.kind == b"iCCP")?
+        .data;
+    let nul = data.iter().position(|&b| b == 0)?;
+    let name = String::from_utf8_lossy(&data[..nul]).into_owned();
+    let stream = data[nul + 1..].strip_prefix(&[0])?;
+    if name.is_empty() {
         return None;
     }
-    // A split profile numbers its chunks 1..=n in order; sort defensively
-    // by the sequence byte when every chunk is numbered.
-    if chunks.iter().all(|chunk| !chunk.data.is_empty()) {
-        chunks.sort_by_key(|chunk| chunk.data[0]);
-    }
-    let mut payload = Vec::new();
-    for chunk in &chunks {
-        payload.extend_from_slice(chunk.data);
-    }
-    // Single chunk: name \0, method byte, deflate stream. Split sequences
-    // repeat the name header only on the first chunk — peel it there and
-    // treat the rest as raw deflate.
-    let mut stream: &[u8] = &payload;
-    let name = loop {
-        let nul = stream.iter().position(|&b| b == 0)?;
-        let candidate = String::from_utf8_lossy(&stream[..nul]).to_string();
-        if candidate.is_empty() {
-            return None;
-        }
-        // After the name comes the compression method; 0 means zlib.
-        let rest = &stream[nul + 1..];
-        if rest.first() == Some(&0) {
-            stream = &rest[1..];
-            break candidate;
-        }
-        // A sequence continuation chunk: peel this header and keep looking
-        // for the chunk whose next byte is a plausible method byte.
-        stream = rest;
-    };
     let mut decoder = flate2::read::ZlibDecoder::new(stream);
     let mut profile = Vec::new();
     std::io::Read::read_to_end(&mut decoder, &mut profile).ok()?;
@@ -366,11 +338,7 @@ pub fn jpeg_set_icc_profile(bytes: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
         payload.push((index + 1) as u8);
         payload.push(total as u8);
         payload.extend_from_slice(chunk);
-        let mut segment = Vec::with_capacity(payload.len() + 4);
-        segment.extend_from_slice(&[0xFF, 0xE2]);
-        segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
-        segment.extend_from_slice(&payload);
-        segments.push(segment);
+        segments.push(crate::image_container::jpeg_segment(0xE2, &payload)?);
     }
 
     // Rebuild the marker stream: drop old ICC APP2s, and slot the fresh

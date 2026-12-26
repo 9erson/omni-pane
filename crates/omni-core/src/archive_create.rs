@@ -487,30 +487,20 @@ fn unix_seconds(time: Option<SystemTime>) -> u64 {
 
 /// ZIP stores a calendar date (from 1980, two-second steps); written as UTC.
 fn zip_time(time: Option<SystemTime>) -> zip::DateTime {
-    let seconds = unix_seconds(time);
-    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
-    // Days since the epoch to year/month/day (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 {
-        shifted + 3
-    } else {
-        shifted - 9
+    use chrono::{Datelike as _, Timelike as _};
+    let Some(at) = i64::try_from(unix_seconds(time))
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+    else {
+        return zip::DateTime::default();
     };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
     zip::DateTime::from_date_and_time(
-        u16::try_from(year).unwrap_or(1980),
-        month as u8,
-        day as u8,
-        (rest / 3600) as u8,
-        (rest / 60 % 60) as u8,
-        (rest % 60) as u8,
+        u16::try_from(at.year()).unwrap_or(1980),
+        at.month() as u8,
+        at.day() as u8,
+        at.hour() as u8,
+        at.minute() as u8,
+        at.second() as u8,
     )
     .unwrap_or_default()
 }

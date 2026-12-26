@@ -5,7 +5,8 @@ use super::{Integrity, SignatureReport, Signer, Transport, cms};
 use crate::pdf_markup::markup_bounds_in_points;
 use der::DateTime;
 use lopdf::{
-    Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat, dictionary,
+    Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat,
+    decode_text_string, dictionary, text_string,
 };
 use std::time::SystemTime;
 
@@ -29,18 +30,6 @@ pub struct SignOptions {
     pub location: String,
     pub visible: Option<VisibleSignature>,
     pub time: SystemTime,
-}
-
-fn text(value: &str) -> Object {
-    if value.is_ascii() {
-        return Object::string_literal(value);
-    }
-    let utf16: Vec<u8> = "\u{feff}"
-        .encode_utf16()
-        .chain(value.encode_utf16())
-        .flat_map(u16::to_be_bytes)
-        .collect();
-    Object::String(utf16, StringFormat::Hexadecimal)
 }
 
 fn inherited<'a>(doc: &'a Document, page: ObjectId, key: &[u8]) -> Option<&'a Object> {
@@ -275,11 +264,11 @@ pub fn sign(
             "D:{:04}{:02}{:02}{:02}{:02}{:02}Z",
             when.year(), when.month(), when.day(), when.hour(), when.minutes(), when.seconds()
         )),
-        "Name" => text(&who),
+        "Name" => text_string(&who),
     };
     for (key, value) in [("Reason", &options.reason), ("Location", &options.location)] {
         if !value.is_empty() {
-            signature.set(key, text(value));
+            signature.set(key, text_string(value));
         }
     }
     let signature = update.new_document.add_object(signature);
@@ -382,18 +371,9 @@ struct Found {
 }
 
 fn decoded(object: Option<&Object>) -> String {
-    let Some(Object::String(bytes, _)) = object else {
-        return String::new();
-    };
-    match bytes.strip_prefix(&[0xfe, 0xff]) {
-        Some(units) => String::from_utf16_lossy(
-            &units
-                .chunks_exact(2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .collect::<Vec<_>>(),
-        ),
-        None => bytes.iter().map(|&b| char::from(b)).collect(),
-    }
+    object
+        .and_then(|object| decode_text_string(object).ok())
+        .unwrap_or_default()
 }
 
 fn collect(object: &Object, depth: u8, out: &mut Vec<Found>) {

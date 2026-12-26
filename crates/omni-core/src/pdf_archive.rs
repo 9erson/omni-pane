@@ -12,7 +12,10 @@ pub use verify::verify;
 
 use std::collections::BTreeSet;
 
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
+use lopdf::{
+    Dictionary, Document, Object, ObjectId, Stream, StringFormat, decode_text_string, dictionary,
+    text_string,
+};
 
 /// Resolves a base font name (such as `Helvetica-Bold`) to a TrueType file and
 /// the family it stands for.
@@ -304,29 +307,8 @@ fn strip(doc: &mut Document, report: &mut Report) -> Result<(), String> {
 
 /// A PDF text string as Unicode.
 fn text_of(object: &Object) -> Option<String> {
-    let Object::String(bytes, _) = object else {
-        return None;
-    };
-    let text = match bytes.strip_prefix(&[0xFE, 0xFF]) {
-        Some(utf16) => String::from_utf16_lossy(
-            &utf16
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                .collect::<Vec<_>>(),
-        ),
-        None => bytes.iter().map(|&b| char::from(b)).collect(),
-    };
+    let text = decode_text_string(object).ok()?;
     Some(text.trim_end_matches('\0').to_owned())
-}
-
-fn text_string(text: &str) -> Object {
-    if text.is_ascii() {
-        Object::string_literal(text)
-    } else {
-        let mut bytes = vec![0xFE, 0xFF];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
-        Object::String(bytes, StringFormat::Hexadecimal)
-    }
 }
 
 /// `D:YYYYMMDDHHmmSS+HH'mm'` as XMP writes it, with its PDF form.
