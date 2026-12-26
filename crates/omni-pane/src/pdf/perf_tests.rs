@@ -98,36 +98,6 @@ fn build_pdf(path: &Path, n: usize, lines: usize) {
     doc.save(path).expect("save pdf fixture");
 }
 
-/// Renders one page through the shared engine thread at `pixel` size —
-/// the same worker request the viewer and export paths use.
-fn render_page(path: &Path, page: u32, pixel_w: u32, pixel_h: u32) -> (u32, u32) {
-    let worker = super::ensure_engine().expect("pdfium engine");
-    let active_gen = Arc::new(AtomicU64::new(1));
-    let rx = worker.request(|reply| super::WorkerReq::Open {
-        doc_id: 7_001,
-        password: None,
-        path: path.to_path_buf(),
-        reply,
-    });
-    smol::block_on(rx)
-        .expect("open reply")
-        .result
-        .expect("open pdf");
-    let rx = worker.request(|reply| super::WorkerReq::Raster {
-        doc_id: 7_001,
-        page_index: page,
-        pixel_w,
-        pixel_h,
-        expected_gen: 1,
-        active_gen: active_gen.clone(),
-        reply,
-    });
-    let bitmap = smol::block_on(rx)
-        .expect("raster reply")
-        .expect("raster page");
-    (bitmap.width, bitmap.height)
-}
-
 #[test]
 fn perf_baseline_pdf_open_500pages() {
     let Ok(worker) = super::ensure_engine() else {
@@ -199,23 +169,47 @@ fn perf_baseline_pdf_text_search_2000p() {
 
 #[test]
 fn perf_baseline_pdf_thumbnails_rail_40pages() {
-    if super::ensure_engine().is_err() {
+    let Ok(worker) = super::ensure_engine() else {
         println!("perf pdf_thumbnails_rail_40pages SKIP: pdfium dylib absent");
         return;
-    }
+    };
     let dir = std::env::temp_dir().join(format!("omni-perf-pdf-rail-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("fixture dir");
     let path = dir.join("perf-rail.pdf");
     build_pdf(&path, 40, 12);
 
-    // Rail pages render at the rail's longest-side pixel budget.
+    // Rail pages render at the rail's longest-side pixel budget. The rail
+    // opens its document once and raster every page through that handle —
+    // the viewer rail via `spawn_page_raster`, thumbnail jobs via the
+    // worker's cached `ThumbRender` document.
     let rail_px = 160u32;
     bench("pdf_thumbnails_rail_40pages", 1, 5, || {
+        let orx = worker.request(|reply| super::WorkerReq::Open {
+            doc_id: 7_005,
+            password: None,
+            path: path.clone(),
+            reply,
+        });
+        smol::block_on(orx)
+            .expect("open reply")
+            .result
+            .expect("open pdf");
+        let active_gen = Arc::new(AtomicU64::new(1));
         for page in 0..40u32 {
-            let (w, h) = render_page(&path, page, rail_px, rail_px);
-            assert!(w > 0 && h > 0, "rail raster");
+            let rrx = worker.request(|reply| super::WorkerReq::Raster {
+                doc_id: 7_005,
+                page_index: page,
+                pixel_w: rail_px,
+                pixel_h: rail_px,
+                expected_gen: 1,
+                active_gen: active_gen.clone(),
+                reply,
+            });
+            let bitmap = smol::block_on(rrx).expect("raster reply").expect("raster");
+            assert!(bitmap.width > 0 && bitmap.height > 0, "rail raster");
         }
+        assert!(worker.send(super::WorkerReq::Close { doc_id: 7_005 }));
     });
 
     let _ = fs::remove_dir_all(&dir);
@@ -233,13 +227,6 @@ fn perf_baseline_pdf_export_pages_png_batch_10pages() {
     let path = dir.join("perf-export.pdf");
     build_pdf(&path, 10, 12);
 
-    // The export workflow draws each page at the batch DPI and encodes PNG.
-    let scale = 144f64 / 72.0; // 144 dpi over the 612x792pt fixture page
-    let (w, h) = (
-        (612.0 * scale).round() as u32,
-        (792.0 * scale).round() as u32,
-    );
-    let active_gen = Arc::new(AtomicU64::new(1));
     let rx = worker.request(|reply| super::WorkerReq::Open {
         doc_id: 7_004,
         password: None,
@@ -251,34 +238,91 @@ fn perf_baseline_pdf_export_pages_png_batch_10pages() {
         .result
         .expect("open");
 
+    // The batch export runs through the worker's `ExportPages` request —
+    // the same `Export::run` the viewer's export flow uses, including its
+    // raster pipeline and PNG encoder settings.
+    let out_dir = dir.join("out");
     bench("pdf_export_pages_png_batch_10pages", 1, 5, || {
-        let mut encoded = 0usize;
-        for page in 0..10u32 {
-            let rx = worker.request(|reply| super::WorkerReq::Raster {
-                doc_id: 7_004,
-                page_index: page,
-                pixel_w: w,
-                pixel_h: h,
-                expected_gen: 1,
-                active_gen: active_gen.clone(),
-                reply,
-            });
-            let bitmap = smol::block_on(rx).expect("raster reply").expect("raster");
-            let mut rgba = bitmap.bgra;
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            let image = image::RgbaImage::from_raw(bitmap.width, bitmap.height, rgba)
-                .expect("bitmap buffer");
-            let mut png = std::io::Cursor::new(Vec::new());
-            image
-                .write_to(&mut png, image::ImageFormat::Png)
-                .expect("encode png");
-            assert!(!png.get_ref().is_empty(), "png bytes");
-            encoded += 1;
-        }
-        assert_eq!(encoded, 10, "pages exported");
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).expect("export folder");
+        let export = super::export::Export {
+            review: None,
+            source: path.clone(),
+            folder: Some(out_dir.clone()),
+            stamp: super::Stamp::read(&path),
+            pages: (0..10).collect(),
+            format: super::export::Format::Png,
+            append: None,
+            filter: None,
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let written = export.written.clone();
+        let erx = worker.request(|reply| super::WorkerReq::ExportPages {
+            doc_id: 7_004,
+            export,
+            reply,
+        });
+        smol::block_on(erx)
+            .expect("export reply")
+            .expect("export runs");
+        assert_eq!(written.lock().unwrap().len(), 10, "ten pngs written");
     });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thumb_requests_reuse_one_document_across_pages_when_engine_present() {
+    let Ok(worker) = super::ensure_engine() else {
+        println!("perf thumb_requests_reuse SKIP: pdfium dylib absent");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("omni-pdf-thumb-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("thumb-cache.pdf");
+    build_pdf(&path, 3, 12);
+
+    let crx = worker.request(|reply| super::WorkerReq::ThumbPages {
+        path: path.clone(),
+        reply,
+    });
+    assert_eq!(smol::block_on(crx).expect("count reply").expect("count"), 3);
+
+    let render = |page: u32| -> image::RgbaImage {
+        let rrx = worker.request(|reply| super::WorkerReq::ThumbRender {
+            path: path.clone(),
+            page,
+            longest_px: 160,
+            reply,
+        });
+        smol::block_on(rrx).expect("render reply").expect("render")
+    };
+    let first = render(0);
+    // The second render rides the document the worker kept open.
+    let again = render(0);
+    assert_eq!(first.dimensions(), again.dimensions());
+    assert_eq!(first.as_raw(), again.as_raw(), "same page, same pixels");
+    assert_ne!(first.as_raw(), render(2).as_raw(), "pages differ");
+
+    // A changed file on disk must be re-read, not served from the cache.
+    build_pdf(&path, 2, 12);
+    let crx = worker.request(|reply| super::WorkerReq::ThumbPages {
+        path: path.clone(),
+        reply,
+    });
+    assert_eq!(smol::block_on(crx).expect("count reply").expect("count"), 2);
+    let rrx = worker.request(|reply| super::WorkerReq::ThumbRender {
+        path: path.clone(),
+        page: 2,
+        longest_px: 160,
+        reply,
+    });
+    assert!(
+        smol::block_on(rrx).expect("render reply").is_err(),
+        "page 3 is gone"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
