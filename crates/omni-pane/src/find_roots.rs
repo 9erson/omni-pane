@@ -162,10 +162,22 @@ fn file_text(path: &Path, live_buffers: &HashMap<PathBuf, String>) -> Option<Str
 /// itself, which no replacement may touch.
 fn disk_text(path: &Path) -> anyhow::Result<String> {
     let text = omni_core::read_text(path)?;
-    // The header may follow other bytes within the first kilobyte.
-    let head = &text.as_bytes()[..text.len().min(1024)];
-    anyhow::ensure!(memchr::memmem::find(head, b"%PDF-").is_none(), "PDF file");
+    anyhow::ensure!(!is_pdf(path, &text), "PDF file");
     Ok(text)
+}
+
+/// Whether the text opens with a PDF header. In a file named `.pdf` the header
+/// may follow other bytes within the first kilobyte; elsewhere, such as in
+/// source code, a later marker only mentions the format.
+fn is_pdf(path: &Path, text: &str) -> bool {
+    let named_pdf = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"));
+    let head = &text.as_bytes()[..text.len().min(1024)];
+    text.trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("%PDF-")
+        || named_pdf && memchr::memmem::find(head, b"%PDF-").is_some()
 }
 
 /// Appends non-overlapping, left-to-right byte offsets of `query` within one
@@ -1074,6 +1086,28 @@ mod tests {
         assert_eq!(outcome.matches[0].path, root.join("src/main.rs"));
         assert!(!outcome.truncated);
         assert!(!outcome.walk_capped);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_pdfs_are_left_out_not_text_that_mentions_their_marker() {
+        let root = temp_tree("pdf-marker");
+        write(
+            &root.join("tests.rs"),
+            "let pdf = b\"%PDF-1.7\"; // needle\n",
+        );
+        write(&root.join("plain"), "%PDF-1.7\nneedle\n");
+        write(&root.join("padded"), "\u{feff}\r\n %PDF-1.7\nneedle\n");
+        write(&root.join("late.PDF"), "junk\n%PDF-1.7\nneedle\n");
+        write(&root.join("notes.pdf"), "needle\n");
+        let outcome = scan_roots(
+            &[root.clone()],
+            &HashMap::new(),
+            &query("needle"),
+            &ScanLimits::default(),
+        );
+        let found: Vec<_> = outcome.matches.iter().map(|hit| &hit.path).collect();
+        assert_eq!(found, [&root.join("notes.pdf"), &root.join("tests.rs")]);
         fs::remove_dir_all(&root).ok();
     }
 
