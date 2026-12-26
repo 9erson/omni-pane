@@ -552,6 +552,67 @@ mod tests {
     }
 
     #[test]
+    fn trashing_an_expanded_folder_skips_its_children_to_the_next_row_outside() {
+        let r = |p: &str, folder: bool, depth: usize, selectable: bool| NavRow {
+            path: PathBuf::from(p),
+            folder,
+            depth,
+            selectable,
+        };
+        // An expanded folder renders its children beneath it; they go to
+        // the Trash with the folder, so the selection must land outside it.
+        let rows = vec![
+            r("", false, 0, false),
+            r("/d", true, 0, true),
+            r("/d/x.png", false, 1, true),
+            r("/d/y.png", false, 1, true),
+            r("/e.png", false, 0, true),
+        ];
+        assert_eq!(
+            next_selection_after_trash(&rows, &[PathBuf::from("/d")]),
+            Some((PathBuf::from("/e.png"), false))
+        );
+        // The folder is last: the nearest surviving selectable row above it.
+        assert_eq!(
+            next_selection_after_trash(&rows, &[PathBuf::from("/e.png")]),
+            Some((PathBuf::from("/d/y.png"), false))
+        );
+    }
+
+    #[test]
+    fn trash_candidates_follow_the_anchor_occurrence_of_a_repeated_path() {
+        let r = |p: &str, folder: bool, selectable: bool| NavRow {
+            path: PathBuf::from(p),
+            folder,
+            depth: 0,
+            selectable,
+        };
+        // A path favorited and rooted in the workspace renders twice; the
+        // anchor is the occurrence the selection lived in, so the favourite
+        // copy's neighbourhood and the workspace copy's differ.
+        let rows = vec![
+            r("", false, false),
+            r("/f", true, true),
+            r("/g", true, true),
+            r("", false, false),
+            r("/f", true, true),
+            r("/h", false, true),
+        ];
+        // The workspace occurrence advances within the workspace band, with
+        // the favourite band's /g behind it as the fallback.
+        assert_eq!(
+            trash_advance_candidates(&rows, 4, &[PathBuf::from("/f")]),
+            vec![5, 2]
+        );
+        // The favourite occurrence advances within the favourite band; the
+        // other /f (trashed) and the header never receive the selection.
+        assert_eq!(
+            trash_advance_candidates(&rows, 1, &[PathBuf::from("/f")]),
+            vec![2, 5]
+        );
+    }
+
+    #[test]
     fn next_selection_after_trash_advances_forward_then_backward() {
         let r = |p: &str, folder: bool, selectable: bool| NavRow {
             path: PathBuf::from(p),
@@ -599,24 +660,45 @@ mod tests {
 /// keyboard triage keeps advancing through the listing: prefers the next
 /// surviving selectable row after the first trashed row, falling back to
 /// the nearest surviving selectable row before it. Returns `(path, is_folder)`.
+///
+/// The anchor is the first selectable row carrying a trashed path; when a
+/// path renders in more than one sidebar section (a favorite and a workspace
+/// root), pass the occurrence the selection lived in to
+/// [`trash_advance_candidates`] instead.
 pub fn next_selection_after_trash(rows: &[NavRow], trashed: &[PathBuf]) -> Option<(PathBuf, bool)> {
+    let anchor = trash_anchor(rows, trashed)?;
+    let index = *trash_advance_candidates(rows, anchor, trashed).first()?;
+    let row = &rows[index];
+    Some((row.path.clone(), row.folder))
+}
+
+/// The row index the trash advance anchors on: the first selectable row
+/// carrying a trashed path. `None` when the listing no longer shows any of
+/// them — callers that captured the anchor when the deletion was requested
+/// do not need this.
+fn trash_anchor(rows: &[NavRow], trashed: &[PathBuf]) -> Option<usize> {
     if trashed.is_empty() {
         return None;
     }
-    let anchor = rows
-        .iter()
-        .position(|r| r.selectable && trashed.contains(&r.path))?;
-    // Forward search from the anchor.
-    if let Some(row) = rows[anchor + 1..]
-        .iter()
-        .find(|r| r.selectable && !trashed.contains(&r.path))
-    {
-        return Some((row.path.clone(), row.folder));
+    rows.iter()
+        .position(|r| r.selectable && trashed.contains(&r.path))
+}
+
+/// The ordered row indices to advance the selection to once the deletion of
+/// `trashed` succeeds, anchored at row `anchor`: the selectable rows after
+/// it, then the selectable rows before it, nearest first. Rows whose path is
+/// a trashed path, or lies beneath one — the expanded children a trashed
+/// folder carries to the Trash with it — are excluded. Worked out when the
+/// deletion is requested and resolved against the listing that first
+/// renders after it succeeds, so the answer does not depend on whether a
+/// watcher refresh lands first.
+pub fn trash_advance_candidates(rows: &[NavRow], anchor: usize, trashed: &[PathBuf]) -> Vec<usize> {
+    if trashed.is_empty() {
+        return Vec::new();
     }
-    // Fall back to the nearest surviving selectable row before the anchor.
-    rows[..anchor]
-        .iter()
-        .rev()
-        .find(|r| r.selectable && !trashed.contains(&r.path))
-        .map(|row| (row.path.clone(), row.folder))
+    let under_trashed = |p: &Path| trashed.iter().any(|t| p == t || p.starts_with(t));
+    (anchor + 1..rows.len())
+        .chain((0..anchor).rev())
+        .filter(|&i| rows[i].selectable && !under_trashed(&rows[i].path))
+        .collect()
 }
