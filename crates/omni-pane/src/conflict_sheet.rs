@@ -14,7 +14,7 @@ use crate::files::OperationGuard;
 use crate::large_file::LargeFile;
 use crate::surface_a11y::OnPress as _;
 use gpui::{Context, Window, prelude::*, px};
-use gpui_component::ActiveTheme;
+use gpui_component::button::ButtonVariants as _;
 use omni_core::archive_extract::ConflictDecisions;
 use std::path::PathBuf;
 
@@ -280,53 +280,36 @@ pub(crate) fn render_overlay_conflict(
                     this.conflict_apply_all_toggled(cx);
                 })),
         )
-        .child(
-            gpui::div()
-                .flex()
-                .gap_2()
-                .child(
-                    gpui::div()
-                        .id("conflict-cancel")
-                        .role(gpui::Role::Button)
-                        .aria_label("Cancel")
-                        .child("Cancel")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.conflict_cancelled(w, cx);
-                        })),
-                )
-                .child(
-                    gpui::div()
-                        .id("conflict-skip-all")
-                        .role(gpui::Role::Button)
-                        .aria_label("Skip All")
-                        .child("Skip All")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.conflict_replace_all_clicked(false, w, cx);
-                        })),
-                )
-                .child(
-                    gpui::div()
-                        .id("conflict-replace-all")
-                        .role(gpui::Role::Button)
-                        .aria_label("Replace All")
-                        .aria_description("Destructive: overwrites every existing file")
-                        .child("Replace All")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.conflict_replace_all_clicked(true, w, cx);
-                        })),
-                )
-                .child(
-                    gpui::div()
-                        .id("conflict-extract")
-                        .role(gpui::Role::Button)
-                        .aria_label("Extract")
-                        .aria_description("Default action")
-                        .bg(cx.theme().border)
-                        .child("Extract")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.conflict_extract_clicked(w, cx);
-                        })),
-                ),
-        )
+        .child(crate::ui::action_row(vec![
+            crate::ui::labeled_button("conflict-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.conflict_cancelled(w, cx);
+                }))
+                .into_any_element(),
+            crate::ui::labeled_button("conflict-skip-all", gpui_component::Size::Small)
+                .label("Skip All")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.conflict_replace_all_clicked(false, w, cx);
+                }))
+                .into_any_element(),
+            crate::ui::labeled_button("conflict-replace-all", gpui_component::Size::Small)
+                .label("Replace All")
+                .danger()
+                // The spoken warning comes from the tooltip (spec #773).
+                .tooltip("Destructive: overwrites every existing file")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.conflict_replace_all_clicked(true, w, cx);
+                }))
+                .into_any_element(),
+            crate::ui::labeled_button("conflict-extract", gpui_component::Size::Small)
+                .label("Extract")
+                .primary()
+                .tooltip("Default action")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.conflict_extract_clicked(w, cx);
+                }))
+                .into_any_element(),
+        ]))
         .into_any_element()
 }

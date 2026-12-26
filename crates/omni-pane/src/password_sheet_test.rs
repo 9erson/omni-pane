@@ -290,3 +290,67 @@ fn password_card_reads_its_message_and_announces_a_wrong_password(cx: &mut TestA
         tree.outline()
     );
 }
+
+/// Spec #773: the password card uses the shared labelled buttons — Cancel
+/// first and Unlock last — and while the check runs, Unlock reads
+/// "Verifying…" and takes no second press.
+#[gpui::test]
+fn the_password_card_uses_the_shared_action_row(cx: &mut TestAppContext) {
+    use gpui::Role;
+
+    setup(cx);
+    let dir = temp_dir("unlock-row");
+    let path = dir.join("vault.7z");
+    fs::write(&path, SEVENZ_ENCRYPTED).unwrap();
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let capture = slot.clone();
+    let window = cx.add_window(move |w, cx| {
+        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], w, cx));
+        *capture.borrow_mut() = Some(workspace.clone());
+        Root::new(workspace, w, cx)
+    });
+    let workspace = slot.take().unwrap();
+    cx.run_until_parked();
+    crate::accessibility_tree::AccessibilityTree::connect(window, cx);
+
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.run(Command::UnlockArchive, w, cx);
+                let crate::commands::Overlay::Password(sheet) = ws.overlay().expect("card opens")
+                else {
+                    panic!("the password overlay is open");
+                };
+                sheet
+                    .input
+                    .update(cx, |input, cx| input.set_text("secret", w, cx));
+                // The in-flight state the async check sets, without the
+                // check itself completing: the render must gate on it.
+                let crate::commands::Overlay::Password(sheet) = ws.overlay_mut().unwrap() else {
+                    panic!("the overlay stays open while verifying");
+                };
+                sheet.verifying = true;
+                cx.notify();
+            });
+        })
+        .unwrap();
+    let tree = crate::accessibility_tree::AccessibilityTree::read(window, cx);
+    assert!(
+        tree.find(Role::Dialog, "Archive Password").is_some(),
+        "dialog: {}",
+        tree.outline()
+    );
+    let dialog = tree.within(Role::Dialog, "Archive Password");
+    let cancel = dialog.node(Role::Button, "Cancel");
+    assert!(cancel.offers(gpui::AccessibleAction::Click));
+    let unlock = dialog.node(Role::Button, "Verifying…");
+    assert!(
+        !unlock.offers(gpui::AccessibleAction::Click),
+        "verifying takes no second press"
+    );
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| ws.password_cancelled(w, cx));
+        })
+        .unwrap();
+}

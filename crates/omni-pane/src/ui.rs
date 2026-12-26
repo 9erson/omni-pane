@@ -10,9 +10,9 @@ use gpui::prelude::{
     StatefulInteractiveElement as _, Styled as _,
 };
 use gpui::{
-    AccessibleAction, Animation, AnimationExt, AnyElement, App, Bounds, Context, Focusable as _,
-    KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Window, WindowControlArea,
-    canvas, div, ease_out_quint, px, relative, svg,
+    AccessibleAction, Animation, AnimationExt, AnyElement, App, Bounds, Context, Div,
+    Focusable as _, KeyDownEvent, MouseButton, Pixels, Point, Role, SharedString, Size, Window,
+    WindowControlArea, canvas, div, ease_out_quint, px, relative, svg,
 };
 use gpui_base::A11yDisabledExt as _;
 use gpui_component::live_region::LiveRegion;
@@ -95,6 +95,12 @@ pub(crate) fn empty_state(cx: &App, text: impl Into<SharedString>) -> AnyElement
         .text_color(cx.theme().muted_foreground)
         .child(gpui::text!(text.into()))
         .into_any_element()
+}
+
+/// The shared dialog action row (spec #773): right-aligned, Cancel first
+/// and the main action last.
+pub(crate) fn action_row(buttons: Vec<AnyElement>) -> Div {
+    div().flex().justify_end().gap_2().children(buttons)
 }
 
 /// A click, also taken from assistive technology. Without its own handler a

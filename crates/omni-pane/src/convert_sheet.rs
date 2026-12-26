@@ -2162,18 +2162,14 @@ pub(crate) fn render_overlay_convert(
     let footer = div()
         .debug_selector(|| "convert-buttons".into())
         .flex_shrink_0()
-        .flex()
-        .justify_end()
-        .gap_2()
-        .child(
+        .child(crate::ui::action_row(vec![
             crate::ui::labeled_button("convert-cancel", gpui_component::Size::Small)
                 .tab_index(900)
                 .label("Cancel")
                 .on_press(cx.listener(|this, _, w, cx| {
                     this.convert_sheet_cancel(w, cx);
-                })),
-        )
-        .child(
+                }))
+                .into_any_element(),
             crate::ui::labeled_button("convert-run", gpui_component::Size::Small)
                 .primary()
                 .tab_index(901)
@@ -2195,8 +2191,9 @@ pub(crate) fn render_overlay_convert(
                     cx.listener(|this, _, w, cx| {
                         this.convert_sheet_run(w, cx);
                     }),
-                ),
-        );
+                )
+                .into_any_element(),
+        ]));
     // The dialog takes 85% of the window, title and padding included.
     let room = (w.viewport_size().height * 0.85 - px(64.)).max(px(120.));
 

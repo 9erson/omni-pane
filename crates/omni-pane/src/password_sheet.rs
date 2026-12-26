@@ -10,11 +10,11 @@
 use crate::Workspace;
 use crate::commands::Overlay;
 use crate::large_file::LargeFile;
-use crate::surface_a11y::OnPress as _;
+use crate::surface_a11y::{OnPress as _, PressUnless as _};
 use crate::tab_view::TabView;
 use crate::text_input::SetText as _;
 use gpui::{Context, Window, prelude::*, px};
-use gpui_component::{ActiveTheme, input::Input, input::InputState};
+use gpui_component::{ActiveTheme, button::ButtonVariants as _, input::Input, input::InputState};
 use omni_core::pager;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -232,32 +232,26 @@ pub(crate) fn render_overlay_password(
             el.child("Wrong password · try again")
                 .text_color(cx.theme().danger)
         })
-        .child(
-            gpui::div()
-                .flex()
-                .gap_2()
-                .child(
-                    gpui::div()
-                        .id("password-cancel")
-                        .role(gpui::Role::Button)
-                        .aria_label("Cancel")
-                        .child("Cancel")
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.password_cancelled(w, cx);
-                        })),
+        .child(crate::ui::action_row(vec![
+            crate::ui::labeled_button("password-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| {
+                    this.password_cancelled(w, cx);
+                }))
+                .into_any_element(),
+            // Spec #773: Unlock is the primary action; while the check runs
+            // it reads Verifying… and takes no second press.
+            crate::ui::labeled_button("password-verify", gpui_component::Size::Small)
+                .label(if verifying { "Verifying…" } else { "Unlock" })
+                .tooltip("Default action")
+                .primary()
+                .on_press_unless(
+                    verifying,
+                    cx.listener(|this, _, w, cx| {
+                        this.password_verify_clicked(w, cx);
+                    }),
                 )
-                .child(
-                    gpui::div()
-                        .id("password-verify")
-                        .role(gpui::Role::Button)
-                        .aria_label(if verifying { "Verifying…" } else { "Unlock" })
-                        .aria_description("Default action")
-                        .bg(cx.theme().border)
-                        .child(if verifying { "Verifying…" } else { "Unlock" })
-                        .on_press(cx.listener(|this, _, w, cx| {
-                            this.password_verify_clicked(w, cx);
-                        })),
-                ),
-        )
+                .into_any_element(),
+        ]))
         .into_any_element()
 }
