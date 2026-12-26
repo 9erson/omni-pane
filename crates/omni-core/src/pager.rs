@@ -2,28 +2,16 @@
 //! File offsets are zero-based, with an exclusive end.
 pub(crate) mod archive;
 pub(crate) mod epub;
+pub use archive::{
+    epub_book, epub_chapter_content, is_epub_file, is_locked as archive_locked,
+    verify_password as verify_archive_password,
+};
 pub use epub::{
     ChapterContent, EpubBook, EpubChapter, ResolvedChapter, TocEntry, chapter_content,
     next_chapter, previous_chapter,
 };
 mod sqlite;
 pub mod video;
-
-/// Open the EPUB package at `path` for the dedicated reading surface (#383).
-/// `Ok(None)` when the archive is recognized but is not an EPUB.
-pub fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<EpubBook>> {
-    archive::epub_book(path, cancelled)
-}
-
-/// Extract the reading content for one EPUB chapter member (#383). A missing
-/// or unextractable member resolves to [`ChapterContent::Unavailable`].
-pub fn epub_chapter_content(
-    path: &Path,
-    member: &str,
-    cancelled: &AtomicBool,
-) -> Result<ChapterContent> {
-    archive::epub_chapter_content(path, member, cancelled)
-}
 
 /// Check the requested scope before asking for a destination. Extraction
 /// rejects blank bodies. Stop at the first readable member, preserving the
@@ -261,16 +249,6 @@ use std::{
 
 pub fn is_container(head: &[u8]) -> bool {
     head.starts_with(b"SQLite format 3\0") || archive::recognized(head)
-}
-
-/// Whether `path` is a zip container the pager's own classification admits
-/// as an EPUB book (#475): a `.epub` extension, or a readable `mimetype`
-/// member declaring `application/epub+zip`. The same rule the archive
-/// overview applies, so the route seam and the reading surface can never
-/// disagree. Bounded: reads the container head plus at most the first
-/// 64 bytes of the member.
-pub fn is_epub_file(path: &Path) -> bool {
-    archive::is_epub_file(path)
 }
 
 pub const PAGE: u64 = 64 * 1024;
@@ -575,26 +553,6 @@ pub fn read(
         }
         Mode::Detect => unreachable!(),
     }
-}
-
-/// Verify a candidate password against the archive at `path` (#416) by
-/// decoding its encrypted content end-to-end — ZIP's CRC check, 7z's
-/// stream CRC and RAR's decoder all refuse a wrong password. `Ok(true)`
-/// accepts the password (an archive with no encrypted members accepts any),
-/// `Ok(false)` refuses it honestly; `Err` reports archive-level failures.
-pub fn verify_archive_password(
-    path: &Path,
-    password: &str,
-    cancelled: &AtomicBool,
-) -> Result<bool> {
-    archive::verify_password(path, password, cancelled)
-}
-
-/// Whether the archive at `path` carries encrypted content a listing cannot
-/// open without a password (#416). Header-and-header-crypt scan only; a
-/// non-archive or unreadable file is simply not locked.
-pub fn archive_locked(path: &Path) -> bool {
-    archive::is_locked(path)
 }
 
 /// Streaming literal UTF-8 byte search and LF line lookup with a bounded overlap.

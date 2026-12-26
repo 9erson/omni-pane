@@ -258,7 +258,7 @@ pub(crate) fn fill_popup_menu(
     let mut pending_separator = false;
     for entry in entries {
         match entry {
-            ViewerMenuEntry::Separator => pending_separator = !menu_is_empty(&menu),
+            ViewerMenuEntry::Separator => pending_separator = !menu.is_empty(),
             ViewerMenuEntry::Row(row) => {
                 if pending_separator {
                     menu = menu.separator();
@@ -282,10 +282,6 @@ pub(crate) fn fill_popup_menu(
         }
     }
     menu
-}
-
-fn menu_is_empty(menu: &PopupMenu) -> bool {
-    menu.is_empty()
 }
 
 /// The shared load-failure card: document name, metadata lines, the

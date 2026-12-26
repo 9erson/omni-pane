@@ -110,9 +110,6 @@ fn row_height(cells: &[String], rooms: &[usize], columns: std::ops::Range<usize>
 }
 
 /// Rows grouped into pages of `room` pixels; a taller row stands alone.
-fn paginate(heights: &[usize], room: usize) -> Vec<std::ops::Range<usize>> {
-    split(heights, room)
-}
 
 /// Column ranges that each fit in `room` pixels; a wider column stands alone.
 fn split(widths: &[usize], room: usize) -> Vec<std::ops::Range<usize>> {
@@ -260,7 +257,7 @@ pub fn document(
                 table_head_bytes.extend_from_slice(b"</thead>");
             }
             table_head_bytes.extend_from_slice(b"<tbody>");
-            for page in paginate(&heights, room) {
+            for page in split(&heights, room) {
                 body.extend_from_slice(b"<section>");
                 if let Some(name) = &escaped_name {
                     body.extend_from_slice(b"<h2>");

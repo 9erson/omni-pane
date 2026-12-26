@@ -699,7 +699,8 @@ pub(super) fn render(sheet: &ConvertSheet, cx: &mut Context<Workspace>) -> AnyEl
         ],
         Ok(plan) => {
             let skipped = plan.skipped().count();
-            let outputs = plan.wanted_outputs();
+            let outputs: Vec<std::path::PathBuf> =
+                plan.planned_outputs().into_iter().map(|(_, p)| p).collect();
             std::iter::once(format!(
                 "{} compatible · {skipped} skipped",
                 plan.runnable()

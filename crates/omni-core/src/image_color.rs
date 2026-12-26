@@ -57,23 +57,18 @@ impl IccProfile {
     /// The color-space label the Inspector shows: `RGB`, `Gray`, `CMYK`,
     /// or the raw signature for anything rarer.
     pub fn color_space_label(&self) -> String {
-        color_space_label(&self.data_color_space)
+        match &self.data_color_space {
+            b"RGB " => "RGB".to_owned(),
+            b"GRAY" => "Gray".to_owned(),
+            b"CMYK" => "CMYK".to_owned(),
+            other => String::from_utf8_lossy(other).trim().to_owned(),
+        }
     }
 
     /// Whether the profile's data color space is RGB — the only model the
     /// editor's pixel pipeline can hold.
     pub fn is_rgb(&self) -> bool {
         &self.data_color_space == b"RGB "
-    }
-}
-
-/// The color-space label for a four-character data color space signature.
-pub fn color_space_label(signature: &[u8; 4]) -> String {
-    match signature {
-        b"RGB " => "RGB".to_owned(),
-        b"GRAY" => "Gray".to_owned(),
-        b"CMYK" => "CMYK".to_owned(),
-        other => String::from_utf8_lossy(other).trim().to_owned(),
     }
 }
 
@@ -618,10 +613,15 @@ mod tests {
 
     #[test]
     fn color_space_labels_cover_the_known_models() {
-        assert_eq!(color_space_label(b"RGB "), "RGB");
-        assert_eq!(color_space_label(b"GRAY"), "Gray");
-        assert_eq!(color_space_label(b"CMYK"), "CMYK");
-        assert_eq!(color_space_label(b"Lab "), "Lab");
+        let label = |space: &[u8; 4]| {
+            let mut bytes = mluc_profile("X");
+            bytes[16..20].copy_from_slice(space);
+            IccProfile::parse(&bytes).unwrap().color_space_label()
+        };
+        assert_eq!(label(b"RGB "), "RGB");
+        assert_eq!(label(b"GRAY"), "Gray");
+        assert_eq!(label(b"CMYK"), "CMYK");
+        assert_eq!(label(b"Lab "), "Lab");
     }
 
     // --- PNG iCCP ---

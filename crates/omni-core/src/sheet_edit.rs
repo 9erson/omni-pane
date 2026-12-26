@@ -532,11 +532,6 @@ impl ColumnWidths {
         self.index();
     }
 
-    /// Autofit a column to its content width, clamped to the same bounds.
-    pub fn autofit(&mut self, col: usize, content_width: f64) {
-        self.resize(col, content_width);
-    }
-
     /// Every column back to the default (a sheet reopen, #528).
     pub fn reset(&mut self) {
         for w in &mut self.widths {
@@ -622,11 +617,11 @@ mod column_width_tests {
     #[test]
     fn autofit_respects_bounds_and_reset_restores_defaults() {
         let mut widths = ColumnWidths::new(2, 72.0);
-        widths.autofit(0, 250.0);
+        widths.resize(0, 250.0);
         assert_eq!(widths.width(0), 250.0);
-        widths.autofit(0, 2.0);
+        widths.resize(0, 2.0);
         assert_eq!(widths.width(0), SHEET_COL_MIN_WIDTH);
-        widths.autofit(0, 100.0);
+        widths.resize(0, 100.0);
         widths.resize(1, 400.0);
         widths.reset();
         assert_eq!(widths.width(0), 72.0);

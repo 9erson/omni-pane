@@ -6,11 +6,6 @@ use std::path::Path;
 pub const AVAILABLE: bool = cfg!(target_os = "macos");
 pub const UNAVAILABLE: &str = "USDZ conversion requires macOS ModelIO";
 
-/// Write the USDZ or other asset at `source` as OBJ.
-pub(super) fn export_obj(source: &Path, out: &Path) -> Result<(), String> {
-    model_io(source, out)
-}
-
 /// Package the mesh at `obj` as the USDZ file `out`.
 pub(super) fn package(obj: &Path, out: &Path) -> Result<(), String> {
     let usdc = obj.with_extension("usdc");

@@ -240,11 +240,6 @@ pub(crate) fn quick_look_path(p: PathBuf, cx: &mut App) {
     }
 }
 
-/// Preview `p` with macOS Quick Look, off the UI thread.
-fn quick_look(p: PathBuf, cx: &mut Context<Files>) {
-    quick_look_path(p, cx);
-}
-
 #[cfg(test)]
 thread_local! {
     /// Paths handed to Quick Look; tests never spawn the previewer.
@@ -500,7 +495,7 @@ impl Files {
             Verb::NewFolder => self.begin_edit(EditKind::NewFolder, p, w, cx),
             Verb::RenameFile => self.begin_edit(EditKind::Rename, p, w, cx),
             Verb::MoveToFolder => self.begin_edit(EditKind::Move, p, w, cx),
-            Verb::QuickLook => quick_look(p, cx),
+            Verb::QuickLook => quick_look_path(p, cx),
             // #333: the internal clipboard holds the whole multi-selection
             // (visual order) when the command targets a selected row, else
             // the single row.
@@ -3084,7 +3079,7 @@ impl Files {
                                             pointer_mods,
                                         ) == SecondaryClick::Yes
                                         {
-                                            this.nav_gesture.secondary_click();
+                                            this.nav_gesture.cancel();
                                             this.open_history_menu(
                                                 arrow,
                                                 trigger(ctrl_bounds.get()),
@@ -3116,7 +3111,7 @@ impl Files {
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, _, w, cx| {
-                                        this.nav_gesture.secondary_click();
+                                        this.nav_gesture.cancel();
                                         this.open_history_menu(
                                             arrow,
                                             trigger(right_bounds.get()),

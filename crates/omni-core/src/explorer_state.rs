@@ -228,10 +228,6 @@ mod tests {
         fs::read_dir(p).is_ok()
     }
 
-    fn roots(v: &[PathBuf]) -> Vec<PathBuf> {
-        v.to_vec()
-    }
-
     #[test]
     fn defaults_when_file_absent() {
         let tmp = TempDir::new();
@@ -333,7 +329,7 @@ mod tests {
         let downloads = h.join("Downloads");
         fs::create_dir_all(&downloads).unwrap();
         let r = resolve_initial_explorer_roots(&[], &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r, roots(&[downloads]));
+        assert_eq!(r, vec![downloads]);
     }
 
     #[test]
@@ -346,7 +342,7 @@ mod tests {
             last_folder: Some(last.clone()),
         };
         let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
-        assert_eq!(r, roots(&[last]));
+        assert_eq!(r, vec![last]);
     }
 
     #[test]
@@ -357,14 +353,14 @@ mod tests {
             last_folder: Some(h.join("deleted-folder")),
         };
         let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
-        assert_eq!(r, roots(&[h.join("Downloads")]));
+        assert_eq!(r, vec![h.join("Downloads")]);
 
         let h2 = home();
         let persisted2 = ExplorerState {
             last_folder: Some(h2.join("deleted-folder")),
         };
         let r2 = resolve_initial_explorer_roots(&[], &persisted2, &h2, &ok_accessible);
-        assert_eq!(r2, roots(&[h2]));
+        assert_eq!(r2, vec![h2]);
     }
 
     #[test]
@@ -381,7 +377,7 @@ mod tests {
                 last_folder: Some(h.join(name)),
             };
             let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
-            assert_eq!(r, roots(&[h.join("Downloads")]), "for {name}");
+            assert_eq!(r, vec![h.join("Downloads")], "for {name}");
         }
     }
 
@@ -392,7 +388,7 @@ mod tests {
         let session = vec![a.clone(), h.join("gone"), b.clone(), c.clone()];
         let r =
             resolve_initial_explorer_roots(&session, &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r, roots(&[a, b, c]));
+        assert_eq!(r, vec![a, b, c]);
     }
 
     #[test]

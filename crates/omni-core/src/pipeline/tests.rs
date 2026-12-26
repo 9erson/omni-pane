@@ -189,7 +189,7 @@ fn encrypted_zip_needs_a_password_that_is_never_saved() {
     assert_eq!(text, "secret contents");
 
     let toml = dir.path().join("presets.toml");
-    presets::add_recipe(&toml, recipe(steps)).unwrap();
+    presets::save_recipe(&toml, recipe(steps)).unwrap();
     let saved = std::fs::read_to_string(toml).unwrap();
     assert!(saved.contains("encrypt = true") && !saved.contains("hunter2"));
 }
@@ -243,9 +243,9 @@ fn recipes_round_trip_beside_presets_and_can_be_managed() {
         PipelineStep::Zip { encrypt: false },
     ]);
     saved.naming.suffix = Some("-web".into());
-    let id = presets::add_recipe(&path, saved.clone()).unwrap();
+    let id = presets::save_recipe(&path, saved.clone()).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("nope"));
-    assert!(presets::add_recipe(&path, saved.clone()).is_err());
+    assert!(presets::save_recipe(&path, saved.clone()).is_err());
 
     let library = PresetLibrary::load(&path);
     assert_eq!(library.error, None);

@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const MAX_META_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_META_BYTES: u64 = 2 * 1024 * 1024;
 const QUICK_META_BYTES: u64 = 512 * 1024;
 const MAX_BOXES_PER_CONTAINER: usize = 256;
 const MAX_DEPTH: usize = 8;
@@ -310,16 +310,7 @@ pub fn quick_metadata_rows(path: &Path) -> Option<Vec<(String, String)>> {
     Some(parsed.inspector_rows())
 }
 
-pub fn parse_reader(
-    format: &str,
-    reader: &mut (impl Read + Seek),
-    size: u64,
-    cancelled: &AtomicBool,
-) -> VideoMetadata {
-    parse_reader_bounded(format, reader, size, MAX_META_BYTES, cancelled)
-}
-
-fn parse_reader_bounded(
+pub(crate) fn parse_reader_bounded(
     format: &str,
     reader: &mut (impl Read + Seek),
     size: u64,

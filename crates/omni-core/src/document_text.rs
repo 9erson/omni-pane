@@ -529,10 +529,6 @@ pub fn set_heading(doc: &mut Document, range: std::ops::Range<usize>, level: Opt
     if level.is_some_and(|level| level > 6) {
         return;
     }
-    apply_heading(doc, range, level);
-}
-
-fn apply_heading(doc: &mut Document, range: std::ops::Range<usize>, level: Option<u8>) {
     for_each_touched_block(doc, range, |block| match level {
         Some(level) => {
             if let Block::Paragraph(paragraph) = &mut *block {
@@ -596,7 +592,7 @@ pub fn cycle_heading(
         Block::Heading { level, .. } => (level < 6).then_some(level + 1),
         _ => Some(if title { 0 } else { 1 }),
     };
-    apply_heading(doc, range, next);
+    set_heading(doc, range, next);
     Some(next)
 }
 

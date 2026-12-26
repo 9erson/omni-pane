@@ -197,7 +197,7 @@ pub fn sign(
 
     let leaf = signer.certificates().first().ok_or(FAILED)?;
     let who = super::common_name(leaf).unwrap_or_else(|| "Unknown signer".into());
-    let when = DateTime::from_system_time(options.time).map_err(fail_der)?;
+    let when = DateTime::from_system_time(options.time).map_err(|_| FAILED.to_owned())?;
     let visible = options
         .visible
         .map(|v| {
@@ -326,10 +326,6 @@ pub fn sign(
         Some(report) if report.integrity == Integrity::Intact => Ok(out),
         _ => Err("The new signature failed verification · nothing was written".into()),
     }
-}
-
-fn fail_der(_: der::Error) -> String {
-    FAILED.to_owned()
 }
 
 /// A `/Sig` dictionary as found in the file.

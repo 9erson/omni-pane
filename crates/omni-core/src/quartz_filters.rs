@@ -51,17 +51,7 @@ pub fn export_suffix(name: &str) -> String {
 /// deduplicated by path. Scans the system and per-user `.qfilter` domains;
 /// empty when none exist or when not on macOS.
 pub fn available_filters() -> Vec<QuartzFilter> {
-    platform_filters()
-}
-
-#[cfg(target_os = "macos")]
-fn platform_filters() -> Vec<QuartzFilter> {
     imp::scan_registry()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn platform_filters() -> Vec<QuartzFilter> {
-    Vec::new()
 }
 
 /// Render `pages` of `source` (zero-based indexes) through the Quartz filter
@@ -75,29 +65,7 @@ pub fn apply_filter_to_file(
     pages: &[u32],
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
-    platform_apply(filter_path, source, out, pages, cancelled)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_apply(
-    filter_path: &Path,
-    source: &Path,
-    out: &mut fs::File,
-    pages: &[u32],
-    cancelled: impl Fn() -> bool,
-) -> Result<(), String> {
     imp::apply(filter_path, source, out, pages, cancelled)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn platform_apply(
-    _filter_path: &Path,
-    _source: &Path,
-    _out: &mut fs::File,
-    _pages: &[u32],
-    _cancelled: impl Fn() -> bool,
-) -> Result<(), String> {
-    Err("Quartz filters are only available on macOS".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -322,6 +290,26 @@ mod imp {
             slot.copy_from_slice(&value.to_ne_bytes());
         }
         bytes
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::QuartzFilter;
+    use std::{fs, path::Path};
+
+    pub(super) fn scan_registry() -> Vec<QuartzFilter> {
+        Vec::new()
+    }
+
+    pub(super) fn apply(
+        _filter_path: &Path,
+        _source: &Path,
+        _out: &mut fs::File,
+        _pages: &[u32],
+        _cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        Err("Quartz filters are only available on macOS".into())
     }
 }
 

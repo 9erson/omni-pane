@@ -238,10 +238,6 @@ impl ConvertSheet {
             && self.errors.is_empty()
     }
 
-    pub(crate) fn preview_name(&self) -> Option<&str> {
-        self.preview_name.as_deref()
-    }
-
     /// The sources whose engines the picker covers, with each one's target.
     fn engine_sources(&self, target: FormatId) -> Vec<(&SourceInfo, FormatId)> {
         let own_format = matches!(
@@ -695,11 +691,6 @@ pub(crate) fn batch_rows(paths: &[PathBuf]) -> Vec<(&'static str, Command)> {
 impl Workspace {
     /// Resolve the active conversion source cheaply (extension-only, zero disk
     /// I/O) for command-palette gating of `Convert…` / `Optimize / Compress…`.
-    pub(crate) fn convert_source_info(&self, _cx: &App) -> Option<SourceInfo> {
-        self.convert_source_info_of(self.state.current())
-    }
-
-    /// [`Self::convert_source_info`] of any tab.
     pub(crate) fn convert_source_info_of(&self, tab: omni_core::Id) -> Option<SourceInfo> {
         let tab = self.state.tab(tab)?;
         match &tab.resource {
@@ -908,7 +899,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self
-            .convert_source_info(cx)
+            .convert_source_info_of(self.state.current())
             .is_some_and(|info| vector_command_offers(info.format, command))
         {
             self.report_toast("Not available for the active tab", cx);
@@ -949,7 +940,10 @@ impl Workspace {
 
     /// `Convert Animated GIF ↔ Animated WebP…`, with the other one selected.
     pub(crate) fn open_animation_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = match self.convert_source_info(cx).map(|info| info.format) {
+        let target = match self
+            .convert_source_info_of(self.state.current())
+            .map(|info| info.format)
+        {
             Some(FormatId::Gif) => FormatId::WebP,
             Some(FormatId::WebP) => FormatId::Gif,
             _ => {
@@ -1870,7 +1864,8 @@ pub(crate) fn render_overlay_convert(
     let can_run = chain.map_or_else(|| sheet.can_run(), |chain| chain.can_run(cx));
     // A chain lists its own outputs and skipped files.
     let preview = sheet
-        .preview_name()
+        .preview_name
+        .as_deref()
         .filter(|_| chain.is_none())
         .map(str::to_owned);
     let batch = sheet.batch.as_ref();

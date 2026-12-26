@@ -70,7 +70,7 @@ use omni_core::add_folder::{
     ADD_FOLDER_PLACEHOLDER, AddFolderDialog, AddFolderSubmit, resolve_add_folder_target,
     submit_add_folder,
 };
-use omni_core::creation_menu::{CreationAction, build_creation_menu, resolve_creation_target};
+use omni_core::creation_menu::{CreationAction, build_creation_menu};
 use omni_core::dir_history::DirHistory;
 use omni_core::dir_history_menu::{back_menu, forward_menu};
 use omni_core::directory_columns::{ColumnSort, DirectoryColumn, DirectoryColumnLayout};
@@ -2438,7 +2438,7 @@ impl Files {
             None => self.sidebar_active_root(),
         };
         self.error = None;
-        self.path_edit = Some(omni_core::path_bar::PathBarEdit::new());
+        self.path_edit = Some(omni_core::path_bar::PathBarEdit::default());
         let value = dir.display().to_string();
         self.path_input.update(cx, |input, cx| {
             input.set_text(value, w, cx);
@@ -2751,7 +2751,7 @@ impl Files {
         cx: &mut Context<Self>,
     ) {
         let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
-        let target = resolve_creation_target(selected, &self.roots, &home());
+        let target = resolve_add_folder_target(selected, &self.roots, &home());
         match action {
             CreationAction::NewFile => self.begin_edit(EditKind::NewFile, target, w, cx),
             CreationAction::NewFolder => self.begin_edit(EditKind::NewFolder, target, w, cx),
@@ -2765,7 +2765,7 @@ impl Files {
     pub(crate) fn current_folder(&self) -> PathBuf {
         self.directory().unwrap_or_else(|| {
             let selected = self.selected.as_ref().map(|p| (p.as_path(), p.is_dir()));
-            resolve_creation_target(selected, &self.roots, &home())
+            resolve_add_folder_target(selected, &self.roots, &home())
         })
     }
 

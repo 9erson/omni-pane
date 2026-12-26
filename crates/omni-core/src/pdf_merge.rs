@@ -44,10 +44,7 @@ pub struct MergePlan {
     pub size: Option<PageSize>,
 }
 
-/// `Merge Selected PDFs…` takes two or more PDF files.
-pub fn selection_applicable(paths: &[PathBuf]) -> bool {
-    crate::pdf_compress::selection_applicable(paths)
-}
+pub use crate::pdf_compress::selection_applicable;
 
 fn file_name(path: &Path) -> String {
     path.file_name()

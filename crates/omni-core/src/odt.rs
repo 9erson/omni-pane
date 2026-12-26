@@ -473,7 +473,8 @@ struct BodyParser<'a> {
 }
 
 impl<'a> BodyParser<'a> {
-    fn omit(&mut self, label: String) {
+    fn omit(&mut self, label: impl Into<String>) {
+        let label = label.into();
         if !self.omissions.contains(&label) {
             self.omissions.push(label);
         }
@@ -482,15 +483,11 @@ impl<'a> BodyParser<'a> {
     fn push_block(&mut self, block: Block) {
         if self.blocks.len() >= MAX_BLOCKS && !self.truncated {
             self.truncated = true;
-            self.omits("truncated content");
+            self.omit("truncated content");
         }
         if !self.truncated {
             self.blocks.push(block);
         }
-    }
-
-    fn omits(&mut self, label: &str) {
-        self.omit(label.to_owned());
     }
 
     fn source(&self, node: &roxmltree::Node) -> Source {
@@ -510,12 +507,12 @@ impl<'a> BodyParser<'a> {
             } else if child.has_tag_name((NS_SVG, "title")) {
                 title = child.text().map(str::to_owned);
             } else if child.has_tag_name((NS_DRAW, "text-box")) {
-                self.omits("frames with text boxes");
+                self.omit("frames with text boxes");
                 return None;
             } else if child.has_tag_name((NS_DRAW, "object"))
                 || child.has_tag_name((NS_DRAW, "object-ole"))
             {
-                self.omits("embedded objects");
+                self.omit("embedded objects");
                 return None;
             } else if !child.has_tag_name((NS_SVG, "desc")) {
                 let label = tag_label(child);
@@ -524,7 +521,7 @@ impl<'a> BodyParser<'a> {
             }
         }
         let Some(image) = image else {
-            self.omits("frames without an image");
+            self.omit("frames without an image");
             return None;
         };
         Some(Block::Frame {
@@ -548,7 +545,7 @@ impl<'a> BodyParser<'a> {
             .and_then(|value| value.trim().parse::<u8>().ok())
             .unwrap_or(1);
         if raw > 6 {
-            self.omits("deep heading levels");
+            self.omit("deep heading levels");
         }
         Block::Heading {
             level: raw.clamp(1, 6),
@@ -573,7 +570,7 @@ impl<'a> BodyParser<'a> {
             } else if node.has_tag_name((NS_TABLE, "table")) {
                 self.walk_table(&node);
             } else if node.has_tag_name((NS_TEXT, "tracked-changes")) {
-                self.omits("tracked changes");
+                self.omit("tracked changes");
             } else if node.has_tag_name((NS_DRAW, "frame")) {
                 if let Some(frame) = self.frame_of(&node) {
                     self.push_block(frame);
@@ -581,7 +578,7 @@ impl<'a> BodyParser<'a> {
             } else if node.has_tag_name((NS_OFFICE, "annotation"))
                 || node.has_tag_name((NS_OFFICE, "annotation-end"))
             {
-                self.omits("comments");
+                self.omit("comments");
             } else if node.has_tag_name((NS_TEXT, "soft-page-break"))
                 || node.has_tag_name((NS_TEXT, "sequence-decls"))
             {
@@ -662,12 +659,12 @@ impl<'a> BodyParser<'a> {
 
     fn table_row(&mut self, row: &roxmltree::Node<'a, '_>) -> Vec<Cell> {
         if is_repeated(row) {
-            self.omits("repeated table cells");
+            self.omit("repeated table cells");
         }
         let mut cells = Vec::new();
         for node in row.children().filter(|node| node.is_element()) {
             if node.has_tag_name((NS_TABLE, "covered-table-cell")) {
-                self.omits("merged table cells");
+                self.omit("merged table cells");
                 cells.push(Cell::default());
             } else if node.has_tag_name((NS_TABLE, "table-cell")) {
                 let spans = ["number-columns-spanned", "number-rows-spanned"]
@@ -678,10 +675,10 @@ impl<'a> BodyParser<'a> {
                             .is_some_and(|span| span > 1)
                     });
                 if spans {
-                    self.omits("merged table cells");
+                    self.omit("merged table cells");
                 }
                 if is_repeated(&node) {
-                    self.omits("repeated table cells");
+                    self.omit("repeated table cells");
                 }
                 let mut paragraphs = Vec::new();
                 for child in node.children().filter(|child| child.is_element()) {
@@ -689,16 +686,16 @@ impl<'a> BodyParser<'a> {
                         paragraphs.push(self.paragraph_of(&child, None));
                         if !self.frames.is_empty() {
                             self.frames.clear();
-                            self.omits("images inside table cells");
+                            self.omit("images inside table cells");
                         }
                     } else if child.has_tag_name((NS_DRAW, "frame")) {
-                        self.omits("images inside table cells");
+                        self.omit("images inside table cells");
                     } else if child.has_tag_name((NS_TABLE, "table")) {
-                        self.omits("nested tables");
+                        self.omit("nested tables");
                     } else if child.has_tag_name((NS_OFFICE, "annotation"))
                         || child.has_tag_name((NS_OFFICE, "annotation-end"))
                     {
-                        self.omits("comments");
+                        self.omit("comments");
                     } else {
                         let label = tag_label(child);
                         self.omit(label);
@@ -824,7 +821,7 @@ impl<'a> BodyParser<'a> {
             } else if child.has_tag_name((NS_OFFICE, "annotation"))
                 || child.has_tag_name((NS_OFFICE, "annotation-end"))
             {
-                self.omits("comments");
+                self.omit("comments");
             } else if child.has_tag_name((NS_TEXT, "span")) {
                 let mut inner = style.clone();
                 if let Some(auto) = child
@@ -847,7 +844,7 @@ impl<'a> BodyParser<'a> {
                         inner.link = Some(href.to_owned());
                     }
                     Some(_) => {
-                        self.omits("non-web links");
+                        self.omit("non-web links");
                         inner.link = None;
                     }
                     None => {}

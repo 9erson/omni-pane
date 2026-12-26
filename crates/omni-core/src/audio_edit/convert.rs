@@ -225,13 +225,12 @@ pub(super) fn tool(id: ToolId) -> Result<ToolCommand> {
 }
 
 fn tool_in(tools: &ToolRegistry, id: ToolId) -> Result<ToolCommand> {
-    let command = tools.command(id).map_err(|_| {
+    tools.command(id).map_err(|_| {
         anyhow::anyhow!(
             "{} unavailable. Install FFmpeg for this format.",
             id.binary()
         )
-    })?;
-    Ok(command)
+    })
 }
 
 fn run(command: ToolCommand, max_bytes: u64, cancelled: &dyn Fn() -> bool) -> Result<ToolOutput> {
@@ -334,22 +333,6 @@ pub fn export_with_tools(
     Ok(output)
 }
 
-/// Collects arguments across the branches below.
-#[derive(Default)]
-struct Args(Vec<OsString>);
-
-impl Args {
-    fn arg(&mut self, arg: impl Into<OsString>) -> &mut Self {
-        self.0.push(arg.into());
-        self
-    }
-
-    fn args<'a>(&mut self, args: impl IntoIterator<Item = &'a str>) -> &mut Self {
-        self.0.extend(args.into_iter().map(OsString::from));
-        self
-    }
-}
-
 pub struct Conversion {
     pub target: Target,
     pub stream: usize,
@@ -401,8 +384,7 @@ impl Conversion {
         stage: &Stage,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<PathBuf> {
-        let ffmpeg = tool(ToolId::Ffmpeg)?;
-        let mut cmd = Args::default();
+        let mut cmd = tool(ToolId::Ffmpeg)?;
         let output = stage
             .0
             .path()
@@ -412,23 +394,26 @@ impl Conversion {
         } else {
             MAX_EXPORT_BYTES
         };
-        cmd.args(["-format_whitelist", INPUT_FORMATS])
+        cmd = cmd
+            .args(["-format_whitelist", INPUT_FORMATS])
             .args(["-n", "-xerror", "-i"])
             .arg(source.canonicalize()?);
         if let Some(tags) = tags {
-            cmd.args(["-format_whitelist", INPUT_FORMATS, "-i"])
+            cmd = cmd
+                .args(["-format_whitelist", INPUT_FORMATS, "-i"])
                 .arg(tags.canonicalize()?);
         }
         if self.target == Target::Artwork {
-            cmd.args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"]);
+            cmd = cmd.args(["-map", "0:v:0", "-frames:v", "1", "-c:v", "png"]);
         } else {
-            cmd.arg("-map").arg(format!("0:a:{}", self.stream));
+            cmd = cmd.arg("-map").arg(format!("0:a:{}", self.stream));
             if let Some(solo) = self.solo {
-                cmd.arg("-af").arg(format!("pan=mono|c0=c{solo}"));
+                cmd = cmd.arg("-af").arg(format!("pan=mono|c0=c{solo}"));
             }
             if let Some((a, b)) = self.range_ms {
                 ensure!(a < b, "Empty clip");
-                cmd.arg("-ss")
+                cmd = cmd
+                    .arg("-ss")
                     .arg(format!("{:.3}", a as f64 / 1000.0))
                     .arg("-t")
                     .arg(format!("{:.3}", (b - a) as f64 / 1000.0));
@@ -447,21 +432,24 @@ impl Conversion {
                 Target::ExtractAac | Target::RemuxM4a => "copy",
                 _ => bail!("Unsupported audio conversion"),
             };
-            cmd.args(["-c:a", encoder]);
+            cmd = cmd.args(["-c:a", encoder]);
             if encoder == "vorbis" {
                 // FFmpeg's own encoder; it takes stereo only.
-                cmd.args(["-strict", "experimental"]);
+                cmd = cmd.args(["-strict", "experimental"]);
             }
             if self.target == Target::RemuxM4a {
-                cmd.args(["-bsf:a", "aac_adtstoasc"]);
+                cmd = cmd.args(["-bsf:a", "aac_adtstoasc"]);
             }
         }
         let metadata = if tags.is_some() { "1" } else { "-1" };
-        cmd.args(["-map_metadata", metadata, "-map_chapters", "-1"]);
-        cmd.args(["-bitexact", "-fs"])
-            .arg(limit.to_string())
-            .arg(&output);
-        run(ffmpeg.args(cmd.0).output(&output), limit, cancelled)?;
+        cmd = cmd.args(["-map_metadata", metadata, "-map_chapters", "-1"]);
+        run(
+            cmd.args(["-bitexact", "-fs"])
+                .arg(limit.to_string())
+                .arg(&output),
+            limit,
+            cancelled,
+        )?;
         ensure!(
             (1..limit).contains(&fs::metadata(&output)?.len()),
             "Empty or oversized audio result"

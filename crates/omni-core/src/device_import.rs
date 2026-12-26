@@ -64,11 +64,6 @@ impl CaptureTarget {
     }
 }
 
-/// The `screencapture` arguments for `target` writing to `output`.
-pub fn capture_arguments(target: CaptureTarget, output: &Path) -> Vec<String> {
-    target.arguments(output)
-}
-
 /// The outcome of a capture run, judged from the process exit code and
 /// what it left on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -348,7 +343,7 @@ mod tests {
         let output = temp_output("omni-461-shot.png");
         // Selection: interactive crosshair (cancel with Esc), no sound.
         assert_eq!(
-            capture_arguments(CaptureTarget::Selection, &output),
+            CaptureTarget::Selection.arguments(&output),
             vec![
                 "-i".to_owned(),
                 "-t".to_owned(),
@@ -358,7 +353,7 @@ mod tests {
         );
         // Window: interactive, starting in window-selection mode.
         assert_eq!(
-            capture_arguments(CaptureTarget::Window, &output),
+            CaptureTarget::Window.arguments(&output),
             vec![
                 "-i".to_owned(),
                 "-W".to_owned(),
@@ -369,7 +364,7 @@ mod tests {
         );
         // Entire screen: immediate and silent, no interaction.
         assert_eq!(
-            capture_arguments(CaptureTarget::EntireScreen, &output),
+            CaptureTarget::EntireScreen.arguments(&output),
             vec![
                 "-x".to_owned(),
                 "-t".to_owned(),

@@ -181,8 +181,8 @@ fn wrap_line_into(line: &str, paginator: &mut Paginator) -> bool {
 
 /// Paginates chapter texts into bounded Letter-page line layouts.
 ///
-/// Blank (unreadable) chapters contribute nothing; callers surface skipped
-/// counts themselves via [`count_readable`]. Pagination stops at
+/// Blank (unreadable) chapters contribute nothing; callers surface the
+/// skipped-chapter count themselves. Pagination stops at
 /// [`MAX_PDF_PAGES`] with [`PaginatedBook::truncated`] set.
 pub fn paginate_chapters(chapters: &[EpubChapter]) -> PaginatedBook {
     let mut paginator = Paginator::new();
@@ -213,11 +213,6 @@ pub fn paginate_chapters(chapters: &[EpubChapter]) -> PaginatedBook {
     }
 
     paginator.finish()
-}
-
-/// How many of the given chapters carry readable body text.
-pub fn count_readable(chapters: &[EpubChapter]) -> usize {
-    chapters.iter().filter(|c| c.is_readable()).count()
 }
 
 /// Result of a successful export.
@@ -449,7 +444,7 @@ pub fn write_pdf(pages: &[PageLines]) -> (Vec<u8>, usize) {
 /// paginates and serializes, surfacing the page cap truncation, the
 /// skipped-chapter count and the WinAnsi replacement count.
 pub fn export_epub_pdf(chapters: &[EpubChapter]) -> Result<EpubPdfExport> {
-    let readable = count_readable(chapters);
+    let readable = chapters.iter().filter(|c| c.is_readable()).count();
     if readable == 0 {
         bail!("No readable chapters: EPUB export needs at least one chapter with text");
     }
@@ -548,7 +543,10 @@ mod tests {
         assert!(!EpubChapter::new("Chapter", "   \n\t").is_readable());
         assert!(EpubChapter::new("Chapter", "body").is_readable());
         assert_eq!(
-            count_readable(&[EpubChapter::new("a", "  "), EpubChapter::new("b", "x")]),
+            [EpubChapter::new("a", "  "), EpubChapter::new("b", "x")]
+                .iter()
+                .filter(|c| c.is_readable())
+                .count(),
             1
         );
     }

@@ -264,10 +264,6 @@ struct AudioMeta {
     artwork: bool,
 }
 
-struct ProbeOutcome {
-    result: Result<AudioMeta, String>,
-}
-
 fn format_symphonia_error(err: &SymphoniaError) -> String {
     match err {
         SymphoniaError::IoError(io) => {
@@ -501,29 +497,23 @@ fn inspect_source(path: &Path, meta: &mut AudioMeta, stream: usize, cancelled: &
     meta.report = Some(report);
 }
 
-fn probe_audio(path: &Path) -> ProbeOutcome {
+fn probe_audio(path: &Path) -> Result<AudioMeta, String> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) => {
-            return ProbeOutcome {
-                result: Err(crate::file_watch::short_error(
-                    &err.to_string(),
-                    "Unable to read audio",
-                )),
-            };
+            return Err(crate::file_watch::short_error(
+                &err.to_string(),
+                "Unable to read audio",
+            ));
         }
     };
     if !meta.is_file() {
-        return ProbeOutcome {
-            result: Err("Not a regular file".to_owned()),
-        };
+        return Err("Not a regular file".to_owned());
     }
     let file_size = meta.len();
 
     if file_size == 0 {
-        return ProbeOutcome {
-            result: Err("File is empty".to_owned()),
-        };
+        return Err("File is empty".to_owned());
     }
 
     let mut native = AudioMeta::default();
@@ -548,22 +538,18 @@ fn probe_audio(path: &Path) -> ProbeOutcome {
             if let Some(padding) = params.padding {
                 details.push(("End padding".into(), format!("{padding} samples")));
             }
-            ProbeOutcome {
-                result: Ok(AudioMeta {
-                    duration_ms,
-                    codec: Some(codec_label(params.codec, params.bits_per_sample)),
-                    sample_rate: params.sample_rate,
-                    channels: params.channels.map(|c| c.count() as u32),
-                    bitrate_kbps,
-                    details,
-                    bits: params.bits_per_sample.unwrap_or_default(),
-                    ..native
-                }),
-            }
+            Ok(AudioMeta {
+                duration_ms,
+                codec: Some(codec_label(params.codec, params.bits_per_sample)),
+                sample_rate: params.sample_rate,
+                channels: params.channels.map(|c| c.count() as u32),
+                bitrate_kbps,
+                details,
+                bits: params.bits_per_sample.unwrap_or_default(),
+                ..native
+            })
         }
-        Err(reason) => ProbeOutcome {
-            result: Err(reason),
-        },
+        Err(reason) => Err(reason),
     }
 }
 
@@ -1053,7 +1039,7 @@ fn playback(
 ) -> OpenOutcome {
     let stamp = Stamp::read(path);
     let probe = probe_audio(path);
-    let mut meta = probe.result.clone().unwrap_or_default();
+    let mut meta = probe.clone().unwrap_or_default();
     if stamp.exists && stamp.len > 0 && path.is_file() {
         inspect_source(path, &mut meta, stream, cancelled);
     }
@@ -1064,7 +1050,7 @@ fn playback(
             return Err("Cancelled".to_owned());
         }
         if meta.report.is_none()
-            && let Err(reason) = probe.result
+            && let Err(reason) = probe
         {
             return Err(reason);
         }
@@ -1092,7 +1078,7 @@ fn playback(
                 .execute(path, &temp, cancelled)
                 .map_err(|e| format!("Decoder unavailable · {e}"))?;
             stage = Some(temp);
-            if let Ok(decoded) = probe_audio(&play_path).result {
+            if let Ok(decoded) = probe_audio(&play_path) {
                 meta.duration_ms = decoded.duration_ms;
                 meta.bitrate_kbps = bitrate(stamp.len, meta.duration_ms);
             }
@@ -1340,10 +1326,6 @@ impl AudioView {
             format_audio_time(self.selection.end_ms()),
             format_audio_time(duration.min(total))
         ))
-    }
-
-    pub(super) fn footer_time(&self) -> String {
-        format_audio_time(self.position_ms)
     }
 
     pub(super) fn footer_error(&self) -> Option<&str> {
@@ -3573,7 +3555,7 @@ impl TabCapabilities for gpui::Entity<AudioView> {
             ..
         } = summary
         {
-            let time = audio.footer_time();
+            let time = format_audio_time(audio.position_ms);
             info.left = match duration {
                 Some(total) => format!("{time} / {total} · {speed_label}"),
                 None => format!("{time} · {speed_label}"),
@@ -4555,17 +4537,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let missing = probe_audio(&dir.join("missing.mp3"));
-        assert!(missing.result.is_err());
+        assert!(missing.is_err());
 
         let empty = dir.join("empty.wav");
         fs::write(&empty, b"").unwrap();
         let outcome = probe_audio(&empty);
-        assert_eq!(outcome.result.err().as_deref(), Some("File is empty"));
+        assert_eq!(outcome.err().as_deref(), Some("File is empty"));
 
         let corrupt = dir.join("corrupt.flac");
         fs::write(&corrupt, b"fLaC not-really").unwrap();
         let outcome = probe_audio(&corrupt);
-        assert!(outcome.result.is_err());
+        assert!(outcome.is_err());
 
         fs::remove_dir_all(dir).unwrap();
     }

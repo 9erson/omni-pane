@@ -40,9 +40,6 @@ impl Camera {
             target: [0.; 3],
         }
     }
-    pub fn reset(&mut self, preset: CameraPreset) {
-        *self = Self::new(preset);
-    }
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw = (self.yaw - dx) % TAU;
         self.pitch = (self.pitch + dy).clamp(-FRAC_PI_2, FRAC_PI_2);
@@ -542,7 +539,7 @@ mod tests {
         camera.pan(0.1, -0.1);
         camera.zoom(2.);
         assert_ne!(camera, Camera::new(CameraPreset::Front));
-        camera.reset(CameraPreset::Top);
+        camera = Camera::new(CameraPreset::Top);
         assert_eq!(camera, Camera::new(CameraPreset::Top));
         assert!(camera.rotation()([0., 1., 0.])[2] > 0.999);
         assert!(Camera::new(CameraPreset::Right).rotation()([1., 0., 0.])[2] > 0.999);
@@ -616,8 +613,7 @@ mod tests {
             );
         }
         // Reset returns the orbit pivot to the bounding-box center.
-        let mut cleared = focused;
-        cleared.reset(CameraPreset::Front);
+        let cleared = Camera::new(CameraPreset::Front);
         assert_eq!(cleared.target(), [0.; 3]);
         // Orbiting about the focused pivot keeps the pivot pixel pinned:
         // the same world point still probes back through the center.

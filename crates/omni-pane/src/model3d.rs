@@ -390,7 +390,7 @@ impl ModelView {
         match command {
             Model3dCommand::View(preset) => {
                 *camera = preset;
-                self.camera.reset(preset);
+                self.camera = Camera::new(preset);
             }
             Model3dCommand::ToggleDoubleSided => *double_sided = !*double_sided,
             Model3dCommand::Shaded
@@ -2612,7 +2612,7 @@ fn model3d_surface_click_uses_bounds_origin_and_enforces_annotation_limit(
     window
         .update(cx, |_, w, cx| {
             view.update(cx, |this, cx| {
-                this.camera.reset(CameraPreset::Front);
+                this.camera = Camera::new(CameraPreset::Front);
                 this.annotation_tool = true;
                 this.viewport_bounds = gpui::Bounds::new(
                     gpui::point(px(240.), px(60.)),

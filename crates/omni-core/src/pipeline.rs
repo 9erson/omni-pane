@@ -424,10 +424,6 @@ impl PipelinePlan {
     }
 
     /// The output names the run would use now, before collision numbering.
-    pub fn wanted_outputs(&self) -> Vec<PathBuf> {
-        self.planned_outputs().into_iter().map(|(_, p)| p).collect()
-    }
-
     fn item_output(&self, source: &Path, format: FormatId) -> PathBuf {
         let name = output_name(source, format, self.naming.suffix.as_deref());
         self.placed(source.with_file_name(name))

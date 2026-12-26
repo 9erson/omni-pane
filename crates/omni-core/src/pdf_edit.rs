@@ -159,7 +159,7 @@ pub const MAX_SHAPES_PER_PAGE: usize = 256;
 
 /// The most placed signatures one page may carry (#444), mirroring the
 /// shape cap's honesty about session and saved-PDF bloat.
-pub const MAX_SIGNATURES_PER_PAGE: usize = crate::pdf_signature::MAX_SIGNATURES_PER_PAGE;
+pub use crate::pdf_signature::MAX_SIGNATURES_PER_PAGE;
 
 /// The honest explanation carried by every destructive page command on a
 /// permission-restricted document (#438 acceptance 5).
@@ -893,7 +893,7 @@ impl PdfEditSession {
             // they share the markup epoch, the dirty flag and the history
             // with everything else — and ride page moves for free.
             PdfEditOp::AddShape { page, shape } => {
-                self.shape_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let shapes = &mut self.state.pages[*page].shapes;
                 validate_shape(shapes.len(), shape)?;
                 shapes.push(shape.clone());
@@ -901,7 +901,7 @@ impl PdfEditSession {
                 EDITED
             }
             PdfEditOp::EditShape { page, index, shape } => {
-                self.shape_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let shapes = &mut self.state.pages[*page].shapes;
                 if *index >= shapes.len() {
                     return Err(format!("Shape {} is out of range", index + 1));
@@ -915,7 +915,7 @@ impl PdfEditSession {
                 EDITED
             }
             PdfEditOp::DeleteShape { page, index } => {
-                self.shape_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let shapes = &mut self.state.pages[*page].shapes;
                 if *index >= shapes.len() {
                     return Err(format!("Shape {} is out of range", index + 1));
@@ -928,7 +928,7 @@ impl PdfEditSession {
             // list and share the markup epoch, the dirty flag and the
             // history with everything else — shapes' story, one more cast.
             PdfEditOp::AddSignature { page, placement } => {
-                self.signature_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let list = &mut self.state.pages[*page].signatures;
                 validate_signature(list.len(), placement)?;
                 list.push(placement.clone());
@@ -940,7 +940,7 @@ impl PdfEditSession {
                 index,
                 placement,
             } => {
-                self.signature_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let list = &mut self.state.pages[*page].signatures;
                 if *index >= list.len() {
                     return Err(format!("Signature {} is out of range", index + 1));
@@ -954,7 +954,7 @@ impl PdfEditSession {
                 EDITED
             }
             PdfEditOp::DeleteSignature { page, index } => {
-                self.signature_list_mut(*page)?;
+                self.markup_page_bounds(*page)?;
                 let list = &mut self.state.pages[*page].signatures;
                 if *index >= list.len() {
                     return Err(format!("Signature {} is out of range", index + 1));
@@ -1172,18 +1172,6 @@ impl PdfEditSession {
         } else {
             Err(format!("Page {} is out of range", page + 1))
         }
-    }
-
-    /// Bounds-check a shape op's page (#443). Shapes are session-owned
-    /// (unlike worker-addressed annotations), so only the page is looked
-    /// up here; the per-shape index is validated by the op arm.
-    fn shape_list_mut(&mut self, page: usize) -> Result<(), String> {
-        self.markup_page_bounds(page)
-    }
-
-    /// Bounds-check a signature op's page (#444); same story as shapes.
-    fn signature_list_mut(&mut self, page: usize) -> Result<(), String> {
-        self.markup_page_bounds(page)
     }
 }
 

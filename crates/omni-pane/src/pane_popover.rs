@@ -40,7 +40,7 @@ impl PaneMenuPopoverEntry {
     /// visible in their fixed position, render greyed out, and receive no
     /// click or hover handling.
     pub(crate) fn interactable(&self) -> bool {
-        omni_core::pane_menu::entry_is_interactable(self.enabled)
+        self.enabled
     }
 }
 

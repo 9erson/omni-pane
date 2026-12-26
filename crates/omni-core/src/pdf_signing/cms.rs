@@ -41,7 +41,8 @@ fn certificate(der: &[u8]) -> Result<Certificate, String> {
     Certificate::from_der(der).map_err(|_| "Cannot read the certificate".to_owned())
 }
 
-pub(super) fn key_algorithm(der: &[u8]) -> Result<KeyAlgorithm, String> {
+/// The signing algorithm a certificate's public key calls for.
+pub fn key_algorithm(der: &[u8]) -> Result<KeyAlgorithm, String> {
     let spki = certificate(der)?.tbs_certificate.subject_public_key_info;
     let curve = spki
         .algorithm
@@ -73,7 +74,8 @@ fn rsa_bits(key: &[u8]) -> usize {
         .map_or(0, |b| bytes.len() * 8 - b.leading_zeros() as usize)
 }
 
-pub(super) fn common_name(der: &[u8]) -> Option<String> {
+/// The certificate's common name, or its whole subject.
+pub fn common_name(der: &[u8]) -> Option<String> {
     name(&certificate(der).ok()?.tbs_certificate.subject)
 }
 
@@ -383,7 +385,8 @@ pub(super) fn check(cms: &[u8], content: &[u8]) -> Result<Checked, String> {
             token
                 .to_der()
                 .ok()
-                .and_then(|token| read_token(&token, info.signature.as_bytes()).ok())
+                .and_then(|token| token_info(&token, info.signature.as_bytes()).ok())
+                .map(|info| info.time)
                 .map_or_else(
                     || "Invalid · the timestamp doesn't match this signature".into(),
                     |time| format!("{time} (authority's certificate not checked)"),
@@ -454,10 +457,6 @@ fn token_info(token: &[u8], signature: &[u8]) -> Result<TstInfo, String> {
         time,
         nonce,
     })
-}
-
-fn read_token(token: &[u8], signature: &[u8]) -> Result<String, String> {
-    token_info(token, signature).map(|info| info.time)
 }
 
 /// Ask the authority to timestamp `signature` and check what comes back.

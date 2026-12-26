@@ -53,7 +53,7 @@ fn guarded_save_leaves_clean_bytes_and_publishes_verified_edits_only() {
     let mut draft = original.model.clone();
     *draft.blocks[0].runs_mut().unwrap() = vec![Run::plain("Te"), Run::plain("st")];
     assert!(!is_dirty(&original, &draft));
-    save_rtf(&path, &draft).unwrap();
+    save_rtf_guarded(&path, &draft, &mut |_| Ok(())).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     toggle_bold(&mut draft, 0..4);
     toggle_italic(&mut draft, 1..3);
@@ -73,7 +73,7 @@ fn guarded_save_leaves_clean_bytes_and_publishes_verified_edits_only() {
     assert_eq!(checks, [false, true]);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
-    let saved = save_rtf(&path, &draft).unwrap();
+    let saved = save_rtf_guarded(&path, &draft, &mut |_| Ok(())).unwrap();
     assert_eq!(saved.model, draft);
     assert_eq!(read_rtf(&std::fs::read(&path).unwrap()).unwrap(), saved);
 }
@@ -136,7 +136,9 @@ fn rejected_source_or_unverifiable_draft_never_replaces_the_file() {
     std::fs::write(&path, original).unwrap();
     let mut draft = read_rtf(br"{\rtf1 plain}").unwrap().model;
     assert_eq!(
-        save_rtf(&path, &draft).unwrap_err().to_string(),
+        save_rtf_guarded(&path, &draft, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string(),
         "Saving would drop embedded objects."
     );
     assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -154,7 +156,7 @@ fn rejected_source_or_unverifiable_draft_never_replaces_the_file() {
         });
     }
     assert!(
-        save_rtf(&path, &draft)
+        save_rtf_guarded(&path, &draft, &mut |_| Ok(()))
             .unwrap_err()
             .to_string()
             .contains("verification failed")

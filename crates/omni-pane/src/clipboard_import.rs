@@ -65,7 +65,7 @@ pub(crate) fn clipboard_media() -> Option<(MediaFlavor, Vec<u8>)> {
         if let Some((_, bytes)) = entries
             .iter()
             .find(|(name, _)| name == flavor.pasteboard_type())
-            && clipboard_import::importable(flavor, bytes)
+            && flavor.accepts(bytes)
         {
             return Some((flavor, bytes.clone()));
         }

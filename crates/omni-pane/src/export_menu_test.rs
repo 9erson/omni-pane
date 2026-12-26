@@ -797,7 +797,7 @@ fn capture_website_takes_an_address_and_publishes_beside_nothing(cx: &mut TestAp
                     panic!("no options sheet");
                 };
                 assert!(sheet.can_run(), "{:?}", sheet.errors);
-                assert_eq!(sheet.preview_name(), Some("example.test-1.png"));
+                assert_eq!(sheet.preview_name.as_deref(), Some("example.test-1.png"));
             })
         })
         .unwrap();
