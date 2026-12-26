@@ -1110,8 +1110,9 @@ impl PdfView {
                         .py(px(3.))
                         .text_sm()
                         .cursor_pointer()
-                        .when(chosen, |el| el.bg(gpui::rgba(0x3b82f633)))
-                        .hover(|el| el.bg(gpui::rgba(0x94a3b833)))
+                        // Spec #779: the choice list follows the theme.
+                        .when(chosen, |el| el.bg(cx.theme().accent.opacity(0.2)))
+                        .hover(|el| el.bg(cx.theme().muted))
                         .child(SharedString::from(label))
                         .on_press(cx.listener(move |this, _, window, cx| {
                             if let Some(index) = this.forms.close_choice() {

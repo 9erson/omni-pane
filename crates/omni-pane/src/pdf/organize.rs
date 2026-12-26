@@ -114,6 +114,19 @@ fn row() -> gpui::Div {
     div().flex().flex_wrap().items_center().gap_2()
 }
 
+/// A panel's action row (spec #779): Cancel first, any second action in the
+/// middle, the main action last, right-aligned. Docked panels stay flat.
+fn actions_row(cancel: Button, middle: Vec<gpui::AnyElement>, main: Button) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap_2()
+        .child(cancel)
+        .children(middle)
+        .child(main)
+}
+
 /// One selectable option.
 fn chip(
     id: impl Into<gpui::ElementId>,

@@ -601,6 +601,7 @@ impl PdfView {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded_md()
+                    .shadow_lg()
                     .text_size(px(13.))
                     .on_action(
                         cx.listener(|this, _: &Escape, _, cx| {
@@ -629,11 +630,38 @@ impl PdfView {
                                 }
                             })),
                     )
+                    // Spec #779: the dialog action row — Cancel first, the
+                    // copy action in the middle, Redact and Save last.
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
+                            .justify_end()
                             .gap_2()
+                            .child(
+                                crate::ui::labeled_button(
+                                    "pdf-redaction-cancel",
+                                    gpui_component::Size::Small,
+                                )
+                                .label("Cancel")
+                                .on_press_unless(
+                                    self.is_saving(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_redaction_confirmation(cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                crate::ui::labeled_button(
+                                    "pdf-redaction-copy",
+                                    gpui_component::Size::Small,
+                                )
+                                .label("Save Redacted Copy")
+                                .on_press_unless(
+                                    self.is_saving() || self.session.is_busy(),
+                                    cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
+                                ),
+                            )
                             .child(
                                 crate::ui::labeled_button(
                                     "pdf-redaction-save",
@@ -651,30 +679,6 @@ impl PdfView {
                                     cx.listener(|this, _, _, cx| {
                                         // Dropping the task would cancel its completion.
                                         this.save_edits_redacted(cx).detach();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                crate::ui::labeled_button(
-                                    "pdf-redaction-copy",
-                                    gpui_component::Size::Small,
-                                )
-                                .label("Save Redacted Copy")
-                                .on_press_unless(
-                                    self.is_saving() || self.session.is_busy(),
-                                    cx.listener(|this, _, w, cx| this.save_redacted_copy(w, cx)),
-                                ),
-                            )
-                            .child(
-                                crate::ui::labeled_button(
-                                    "pdf-redaction-cancel",
-                                    gpui_component::Size::Small,
-                                )
-                                .label("Cancel")
-                                .on_press_unless(
-                                    self.is_saving(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.cancel_redaction_confirmation(cx)
                                     }),
                                 ),
                             ),

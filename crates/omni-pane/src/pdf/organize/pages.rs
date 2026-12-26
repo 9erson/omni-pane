@@ -228,9 +228,12 @@ impl PdfView {
             }
         };
         let body = div().flex().flex_col().gap_2();
-        let cancel = crate::ui::labeled_button("pdf-pages-cancel", gpui_component::Size::Small)
-            .label("Cancel")
-            .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx)));
+        // Spec #779: each arm ends with the shared dialog action row.
+        let cancel = |cx: &mut Context<Self>| {
+            crate::ui::labeled_button("pdf-pages-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx)))
+        };
         match panel {
             PagesPanel::Interleave { reverse, error } => body
                 .child(heading("Interleave / Collate Pages"))
@@ -249,21 +252,14 @@ impl PdfView {
                     cx,
                 )))
                 .when_some(error.clone(), |el, reason| el.child(failure(reason, cx)))
-                .child(
-                    row()
-                        .child(
-                            crate::ui::labeled_button(
-                                "pdf-interleave-choose",
-                                gpui_component::Size::Small,
-                            )
-                            .primary()
-                            .label("Choose PDF…")
-                            .on_press(
-                                cx.listener(|this, _, w, cx| this.pick_interleave_file(w, cx)),
-                            ),
-                        )
-                        .child(cancel),
-                )
+                .child(actions_row(
+                    cancel(cx),
+                    vec![],
+                    crate::ui::labeled_button("pdf-interleave-choose", gpui_component::Size::Small)
+                        .primary()
+                        .label("Choose PDF…")
+                        .on_press(cx.listener(|this, _, w, cx| this.pick_interleave_file(w, cx))),
+                ))
                 .into_any_element(),
             PagesPanel::Extract { per_page, folder } => body
                 .child(heading("Extract Selected Pages"))
@@ -307,19 +303,14 @@ impl PdfView {
                             cx,
                         )),
                 )
-                .child(
-                    row()
-                        .child(
-                            crate::ui::labeled_button(
-                                "pdf-extract-run",
-                                gpui_component::Size::Small,
-                            )
-                            .primary()
-                            .label("Extract")
-                            .on_press(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
-                        )
-                        .child(cancel),
-                )
+                .child(actions_row(
+                    cancel(cx),
+                    vec![],
+                    crate::ui::labeled_button("pdf-extract-run", gpui_component::Size::Small)
+                        .primary()
+                        .label("Extract")
+                        .on_press(cx.listener(|this, _, w, cx| this.submit_extract(w, cx))),
+                ))
                 .into_any_element(),
         }
     }
