@@ -657,14 +657,12 @@ fn is_link(mode: u32) -> bool {
 /// A calendar date as stored by ZIP, read back as UTC like
 /// [`crate::archive_create`] writes it.
 fn civil_time(date: (u16, u8, u8), time: (u8, u8, u8)) -> Option<SystemTime> {
-    let (year, month, day) = (i64::from(date.0), i64::from(date.1), i64::from(date.2));
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    let seconds =
-        days * 86_400 + i64::from(time.0) * 3600 + i64::from(time.1) * 60 + i64::from(time.2);
+    let midnight = chrono::NaiveDate::from_ymd_opt(date.0.into(), date.1.into(), date.2.into())?
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+        .timestamp();
+    // Added rather than validated: a stray 62 seconds keeps the date.
+    let seconds = midnight + i64::from(time.0) * 3600 + i64::from(time.1) * 60 + i64::from(time.2);
     Some(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
 }
 
@@ -1295,6 +1293,16 @@ mod tests {
     use std::{collections::BTreeMap, fs, io::Write, sync::Arc};
 
     use tempfile::tempdir;
+
+    #[test]
+    fn zip_dates_read_back_as_utc_and_an_impossible_date_is_dropped() {
+        let at = |date, time| civil_time(date, time).map(|t| t.duration_since(UNIX_EPOCH).unwrap());
+        assert_eq!(
+            at((2024, 2, 29), (13, 45, 62)),
+            Some(Duration::from_secs(1_709_214_362))
+        );
+        assert_eq!(at((1980, 0, 0), (0, 0, 0)), None);
+    }
 
     // Programmatic fixtures, as the listing tests do; tiny zip bytes for
     // nested-archive opacity checks.

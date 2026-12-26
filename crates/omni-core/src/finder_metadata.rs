@@ -102,15 +102,15 @@ fn read_xattr_bounded(path: &Path, attr_nul: &[u8]) -> Option<Vec<u8>> {
     let c_attr = attr_nul.as_ptr().cast();
     // SAFETY: `c_path` and `c_attr` are valid NUL-terminated strings;
     // passing a null buffer queries the attribute's size without writing.
-    let size = unsafe { macos_getxattr(c_path.as_ptr(), c_attr, std::ptr::null_mut(), 0, 0, 0) };
+    let size = unsafe { libc::getxattr(c_path.as_ptr(), c_attr, std::ptr::null_mut(), 0, 0, 0) };
     if size <= 0 || (size as usize) > MAX_XATTR_BYTES {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
-    // SAFETY: `buf` has length `size`, and `macos_getxattr` writes at most
+    // SAFETY: `buf` has length `size`, and `getxattr` writes at most
     // `buf.len()` bytes into it.
     let read = unsafe {
-        macos_getxattr(
+        libc::getxattr(
             c_path.as_ptr(),
             c_attr,
             buf.as_mut_ptr().cast(),
@@ -124,19 +124,6 @@ fn read_xattr_bounded(path: &Path, attr_nul: &[u8]) -> Option<Vec<u8>> {
     }
     buf.truncate(read as usize);
     Some(buf)
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" {
-    #[link_name = "getxattr"]
-    fn macos_getxattr(
-        path: *const std::ffi::c_char,
-        name: *const std::ffi::c_char,
-        value: *mut std::ffi::c_void,
-        size: usize,
-        position: u32,
-        options: std::ffi::c_int,
-    ) -> isize;
 }
 
 #[cfg(test)]
