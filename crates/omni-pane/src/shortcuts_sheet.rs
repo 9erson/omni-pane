@@ -418,6 +418,18 @@ pub(crate) fn command_name(command: &Command) -> String {
     match command {
         Command::Palette => "Command Palette".to_owned(),
         Command::SelectAll => "Select All".to_owned(),
+        // Spec #775: a command without a ⌘K label gets a readable name,
+        // never the internal Debug name.
+        Command::Copy => "Copy".to_owned(),
+        Command::Cut => "Cut".to_owned(),
+        Command::Paste => "Paste".to_owned(),
+        Command::ExportSelectionMetadata(json) => {
+            if *json {
+                "Export Selected Files as JSON".to_owned()
+            } else {
+                "Export Selected Files as CSV".to_owned()
+            }
+        }
         _ => palette_label(command).map_or_else(|| format!("{command:?}"), str::to_owned),
     }
 }
@@ -804,6 +816,20 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// Spec #775: every Settings shortcut row names its command as ⌘K does;
+    /// a command without a ⌘K label gets a readable name, never the
+    /// internal Debug name.
+    #[test]
+    fn every_rebindable_command_has_a_readable_name() {
+        for (_, command) in crate::command_registry::rebindable_shortcuts() {
+            let name = command_name(&command);
+            assert!(
+                !name.contains('(') && !name.contains("false") && !name.contains("true"),
+                "{command:?} shows as {name:?}"
+            );
+        }
     }
 
     #[test]
