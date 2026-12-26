@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
 use objc2::{ClassType, msg_send, sel};
 use objc2_app_kit::{NSAccessibilityUnignoredChildren, NSView, NSWindow};
 use objc2_foundation::{NSArray, NSMutableArray, NSPoint, NSRect, NSSize};
@@ -30,12 +30,7 @@ pub(crate) fn keep_embedded_views(host: &NSView) {
         return;
     };
     if let Some(window) = host.window() {
-        extend(&window, |class| unsafe {
-            class.add_method(
-                sel!(makeFirstResponder:),
-                make_first_responder as unsafe extern "C-unwind" fn(_, _, _) -> _,
-            );
-        });
+        hear_keyboard_moves(&window);
     }
     extend(&content, |class| unsafe {
         class.add_method(
@@ -74,6 +69,31 @@ pub(crate) fn keyboard_moves() -> Receiver<()> {
     moves
 }
 
+/// Have the window's class report first responder changes to
+/// [`keyboard_moves`].
+///
+/// The method goes on the class, unlike those [`extend`] gives a view. AppKit
+/// observes a window from the moment it exists, and key-value observing files
+/// each observer under the window's class: give the window another class and
+/// its `dealloc` throws for want of the observers it means to remove.
+fn hear_keyboard_moves(window: &NSWindow) {
+    let hook: MakeFirstResponder = make_first_responder;
+    // `-class` rather than `AnyObject::class`, which would answer with the
+    // class key-value observing puts on top.
+    // SAFETY: the encoding matches `make_first_responder` and the signature
+    // AppKit declares. A class that already has the method keeps it.
+    unsafe {
+        let class: &AnyClass = msg_send![window, class];
+        debug_assert!(!std::ptr::eq(class, NSWindow::class()), "not AppKit's own");
+        objc2::ffi::class_addMethod(
+            std::ptr::from_ref(class).cast_mut(),
+            sel!(makeFirstResponder:),
+            std::mem::transmute::<MakeFirstResponder, Imp>(hook),
+            c"B@:@".as_ptr(),
+        );
+    }
+}
+
 /// Whether `view` or something inside it takes what is typed.
 pub(crate) fn has_keyboard(view: &NSView) -> bool {
     view.window()
@@ -82,14 +102,25 @@ pub(crate) fn has_keyboard(view: &NSView) -> bool {
         .is_some_and(|responder| responder.isDescendantOf(view))
 }
 
+type MakeFirstResponder = unsafe extern "C-unwind" fn(*const NSWindow, Sel, *mut AnyObject) -> Bool;
+
 unsafe extern "C-unwind" fn make_first_responder(
-    window: &NSWindow,
-    _: Sel,
+    window: *const NSWindow,
+    selector: Sel,
     responder: *mut AnyObject,
 ) -> Bool {
-    let moved = unsafe {
-        msg_send![super(window, inherited(window, NSWindow::class())), makeFirstResponder: responder]
-    };
+    // SAFETY: AppKit sends this to a live window.
+    let window = unsafe { &*window };
+    let hook: MakeFirstResponder = make_first_responder;
+    // The nearest class above this method, which subclasses inherit.
+    let next = std::iter::successors(Some(window.class()), |class| class.superclass())
+        .find(|class| {
+            class
+                .instance_method(selector)
+                .is_none_or(|method| method.implementation() as usize != hook as usize)
+        })
+        .unwrap_or(NSWindow::class());
+    let moved = unsafe { msg_send![super(window, next), makeFirstResponder: responder] };
     KEYBOARD_MOVED.with_borrow_mut(|all| {
         all.retain(|moved| !moved.is_closed());
         for moved in all {

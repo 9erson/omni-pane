@@ -6,7 +6,10 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
 use objc2_app_kit::{NSBackingStoreType, NSTextView, NSView, NSWindow, NSWindowStyleMask};
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration, NSPoint,
+    NSRect, NSSize, NSString,
+};
 
 #[test]
 fn embedded_views_stay_in_the_window() {
@@ -42,7 +45,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
 
 fn text_view(name: &str, frame: NSRect, mtm: MainThreadMarker) -> Retained<NSTextView> {
     let view = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
-    view.setString(&objc2_foundation::NSString::from_str(name));
+    view.setString(&NSString::from_str(name));
     view
 }
 
@@ -88,18 +91,37 @@ fn is_painted(found: *mut AnyObject) -> bool {
     unsafe { found.as_ref() }.is_some_and(|found| found.class().name() == c"AccessKitNode")
 }
 
+// GPUI's windows have a class of their own too.
+objc2::define_class!(
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "EmbeddingTestWindow"]
+    struct TestWindow;
+);
+
 pub(crate) fn embedded_views(mtm: MainThreadMarker) {
-    let window = unsafe {
-        let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            rect(0., 0., 400., 300.),
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        );
+    let window: Retained<TestWindow> = unsafe {
+        let window: Retained<TestWindow> = msg_send![
+            super(TestWindow::alloc(mtm).set_ivars(())),
+            initWithContentRect: rect(0., 0., 400., 300.),
+            styleMask: NSWindowStyleMask::Borderless,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ];
         window.setReleasedWhenClosed(false);
         window
     };
+    // As AppKit does with every window it creates.
+    let observer = NSObject::new();
+    let observed = NSString::from_str("_windowLayerContext");
+    unsafe {
+        window.addObserver_forKeyPath_options_context(
+            &observer,
+            &observed,
+            NSKeyValueObservingOptions::empty(),
+            std::ptr::null_mut(),
+        );
+    }
     let content = window.contentView().unwrap();
     // GPUI paints into a view of its own, which holds the embedded ones.
     let host = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
@@ -171,4 +193,8 @@ pub(crate) fn embedded_views(mtm: MainThreadMarker) {
     host.addSubview(&web);
     drop(adapter);
     assert_eq!(content.lists(&web), 1);
+
+    // A window whose observers cannot be found throws from its `dealloc`,
+    // which aborts the app.
+    unsafe { window.removeObserver_forKeyPath(&observer, &observed) };
 }
