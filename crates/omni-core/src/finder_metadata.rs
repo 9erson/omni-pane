@@ -73,9 +73,8 @@ pub fn parse_finder_comment(bytes: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// Read-only Finder tags and comment for `path` on macOS. Returns empty on
-/// other platforms, on missing attributes, or on malformed data.
-#[cfg(target_os = "macos")]
+/// Read-only Finder tags and comment for `path` . Returns empty on
+/// missing attributes or malformed data.
 pub fn read_finder_xattrs(path: &Path) -> (Vec<String>, Option<String>) {
     const TAGS_ATTR: &[u8] = b"com.apple.metadata:_kMDItemUserTags\0";
     const COMMENT_ATTR: &[u8] = b"com.apple.metadata:kMDItemFinderComment\0";
@@ -87,12 +86,6 @@ pub fn read_finder_xattrs(path: &Path) -> (Vec<String>, Option<String>) {
     (tags, comment)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn read_finder_xattrs(_path: &Path) -> (Vec<String>, Option<String>) {
-    (Vec::new(), None)
-}
-
-#[cfg(target_os = "macos")]
 fn read_xattr_bounded(path: &Path, attr_nul: &[u8]) -> Option<Vec<u8>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

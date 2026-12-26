@@ -57,16 +57,6 @@ impl ScanCoordinator {
         self.latest
     }
 
-    /// The generation of the most recent scan.
-    pub fn generation(&self) -> u64 {
-        self.latest
-    }
-
-    /// The reset still owed to a navigation that has not completed yet.
-    pub fn pending(&self) -> Option<ScrollIntent> {
-        self.pending
-    }
-
     /// Report a completed scan. Only the latest generation applies; the
     /// pending intent is consumed exactly once, on that application.
     pub fn complete(&mut self, generation: u64) -> ScanDecision {
@@ -89,10 +79,10 @@ mod tests {
         let mut coord = ScanCoordinator::new();
         let g = coord.begin(ScrollIntent::Top);
         assert_eq!(g, 1);
-        assert_eq!(coord.pending(), Some(ScrollIntent::Top));
+        assert_eq!(coord.pending, Some(ScrollIntent::Top));
         // Completing it applies and consumes the reset exactly once.
         assert_eq!(coord.complete(g), ScanDecision::Apply(ScrollIntent::Top));
-        assert_eq!(coord.pending(), None);
+        assert_eq!(coord.pending, None);
         assert_eq!(
             coord.complete(g),
             ScanDecision::Apply(ScrollIntent::Keep),
@@ -106,7 +96,7 @@ mod tests {
         assert_eq!(coord.begin(ScrollIntent::Top), 1);
         assert_eq!(coord.begin(ScrollIntent::Top), 2);
         assert_eq!(coord.begin(ScrollIntent::Keep), 3);
-        assert_eq!(coord.generation(), 3);
+        assert_eq!(coord.latest, 3);
     }
 
     #[test]
@@ -120,7 +110,7 @@ mod tests {
             "a superseded completion must not mutate rows or scroll state"
         );
         // The reset stays pending for the newer scan.
-        assert_eq!(coord.pending(), Some(ScrollIntent::Top));
+        assert_eq!(coord.pending, Some(ScrollIntent::Top));
         assert_eq!(coord.complete(new), ScanDecision::Apply(ScrollIntent::Top));
     }
 
@@ -132,13 +122,13 @@ mod tests {
         // supersedes the navigation scan and lands first: it carries the
         // still-owed reset, because it loaded the same directory.
         let watch = coord.begin(ScrollIntent::Keep);
-        assert_eq!(coord.pending(), Some(ScrollIntent::Top));
+        assert_eq!(coord.pending, Some(ScrollIntent::Top));
         assert_eq!(coord.complete(nav), ScanDecision::Discard);
         assert_eq!(
             coord.complete(watch),
             ScanDecision::Apply(ScrollIntent::Top)
         );
-        assert_eq!(coord.pending(), None);
+        assert_eq!(coord.pending, None);
         assert_eq!(
             coord.complete(watch),
             ScanDecision::Apply(ScrollIntent::Keep)
@@ -160,11 +150,11 @@ mod tests {
         let mut coord = ScanCoordinator::new();
         coord.begin(ScrollIntent::Top);
         let reveal = coord.begin(ScrollIntent::CenterSelection);
-        assert_eq!(coord.pending(), Some(ScrollIntent::CenterSelection));
+        assert_eq!(coord.pending, Some(ScrollIntent::CenterSelection));
         assert_eq!(
             coord.complete(reveal),
             ScanDecision::Apply(ScrollIntent::CenterSelection)
         );
-        assert_eq!(coord.pending(), None);
+        assert_eq!(coord.pending, None);
     }
 }

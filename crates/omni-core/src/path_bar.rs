@@ -43,12 +43,6 @@ impl PathBarEdit {
     pub fn fail(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
     }
-
-    /// Escape or blur: discard the draft and any inline error.
-    pub fn cancel(&mut self) {
-        self.draft.clear();
-        self.error = None;
-    }
 }
 
 /// Outcome of submitting the path input.
@@ -220,15 +214,6 @@ mod tests {
         edit.set_draft("/Us");
         assert_eq!(edit.draft, "/Us");
         assert_eq!(edit.error, None);
-    }
-
-    #[test]
-    fn cancel_discards_draft_and_error() {
-        let mut edit = PathBarEdit::new();
-        edit.set_draft("/tmp");
-        edit.fail("No folder or file exists at “/tmp”");
-        edit.cancel();
-        assert_eq!(edit, PathBarEdit::new());
     }
 
     #[test]

@@ -114,30 +114,21 @@ impl ChapterSelectionModel {
 
     /// Start a new selection at the offset hit by (`line`, `byte_in_line`),
     /// dropping any previous selection and fixing the anchor.
-    pub fn begin(&mut self, map: &ChapterLineMap, line: usize, byte_in_line: usize) -> Selection {
+    pub fn begin(&mut self, map: &ChapterLineMap, line: usize, byte_in_line: usize) {
         let index = hit_test(map, line, byte_in_line);
         self.anchor = Some(index);
         self.head = Some(index);
-        Selection {
-            start: index,
-            end: index,
-        }
     }
 
     /// Move the selection head to the offset hit by (`line`,
     /// `byte_in_line`), keeping the anchor fixed at where the selection
     /// started. Extending without a selection starts one at the head.
-    pub fn extend(&mut self, map: &ChapterLineMap, line: usize, byte_in_line: usize) -> Selection {
-        let index = hit_test(map, line, byte_in_line);
+    pub fn extend(&mut self, map: &ChapterLineMap, line: usize, byte_in_line: usize) {
         if self.anchor.is_none() {
             self.begin(map, line, byte_in_line);
         } else {
-            self.head = Some(index);
+            self.head = Some(hit_test(map, line, byte_in_line));
         }
-        self.selection().unwrap_or(Selection {
-            start: index,
-            end: index,
-        })
     }
 
     /// Clear the selection.

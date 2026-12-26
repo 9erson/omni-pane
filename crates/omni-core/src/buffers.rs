@@ -273,10 +273,6 @@ impl DocumentBuffers {
         self.entries.get(&doc).is_some_and(Buffer::is_dirty)
     }
 
-    pub fn recovery(&self, doc: Id) -> Option<(String, String)> {
-        self.entries.get(&doc).and_then(Buffer::recovery)
-    }
-
     /// Stage a replacement for a document without a live buffer: replaced text
     /// over the disk baseline so it stays dirty until explicitly saved.
     pub fn stage_replacement(&mut self, doc: Id, replaced: String, baseline: String) {
@@ -457,7 +453,10 @@ mod tests {
         assert!(buffers.contains(4));
         assert!(buffers.is_dirty(4));
         assert_eq!(buffers.text(4), Some("new"));
-        assert_eq!(buffers.recovery(4), Some(("new".into(), "old".into())));
+        assert_eq!(
+            buffers.entries.get(&4).and_then(Buffer::recovery),
+            Some(("new".into(), "old".into()))
+        );
     }
 
     #[test]

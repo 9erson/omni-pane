@@ -57,15 +57,7 @@ pub struct Layer {
     items: Vec<Item>,
 }
 
-impl Layer {
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-}
+impl Layer {}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drawing {
@@ -961,7 +953,7 @@ pub(crate) mod tests {
         let layers: Vec<_> = drawing
             .layers
             .iter()
-            .map(|l| (l.name.as_str(), l.len()))
+            .map(|l| (l.name.as_str(), l.items.len()))
             .collect();
         assert_eq!(
             layers,

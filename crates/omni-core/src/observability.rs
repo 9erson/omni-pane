@@ -324,10 +324,6 @@ pub fn info(target: &str, event: &str, message: impl Into<String>, fields: Optio
     log(LogLevel::Info, target, event, message, fields);
 }
 
-pub fn debug(target: &str, event: &str, message: impl Into<String>, fields: Option<Value>) {
-    log(LogLevel::Debug, target, event, message, fields);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -288,7 +288,6 @@ mod tests {
         pixels.put_pixel(1, 0, Rgba([40, 50, 60, 255]));
         let mut edits = ImageEdits::default();
         let op = ImageEditOp::RemoveBackground { mask: half_mask() };
-        assert_eq!(op.label(), "Remove Background");
         assert_eq!(op.clone().apply_size((2, 1)), (2, 1), "never resizes");
         assert_eq!(
             op.clone()

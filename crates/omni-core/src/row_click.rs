@@ -39,21 +39,6 @@ pub struct RowModifiers {
 }
 
 impl RowModifiers {
-    pub fn none() -> Self {
-        Self::default()
-    }
-    pub fn platform() -> Self {
-        Self {
-            platform: true,
-            shift: false,
-        }
-    }
-    pub fn shift() -> Self {
-        Self {
-            platform: false,
-            shift: true,
-        }
-    }
     fn suppresses(&self) -> bool {
         self.platform || self.shift
     }
@@ -138,21 +123,33 @@ mod tests {
     #[test]
     fn directory_tab_folder_multi_click_navigates_on_mouse_down() {
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, MouseDown, 2, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, Folder, MouseDown, 2, RowModifiers::default()),
             RowClickOutcome::NavigateFolder
         );
         // Triple-clicks resolve cleanly: the completion of the swallowed
         // multi-click is a no-op, so state never duplicates.
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, MouseDown, 3, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, Folder, MouseDown, 3, RowModifiers::default()),
             RowClickOutcome::NavigateFolder
         );
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, ClickComplete, 2, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                Folder,
+                ClickComplete,
+                2,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, ClickComplete, 3, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                Folder,
+                ClickComplete,
+                3,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
     }
@@ -160,11 +157,17 @@ mod tests {
     #[test]
     fn sidebar_tree_folder_multi_click_expands_and_navigates_on_mouse_down() {
         assert_eq!(
-            row_click_outcome(SidebarTree, Folder, MouseDown, 2, RowModifiers::none()),
+            row_click_outcome(SidebarTree, Folder, MouseDown, 2, RowModifiers::default()),
             RowClickOutcome::ExpandNavigateTree
         );
         assert_eq!(
-            row_click_outcome(SidebarTree, Folder, ClickComplete, 2, RowModifiers::none()),
+            row_click_outcome(
+                SidebarTree,
+                Folder,
+                ClickComplete,
+                2,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
     }
@@ -172,15 +175,21 @@ mod tests {
     #[test]
     fn folder_single_click_selects_only_and_never_navigates() {
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, MouseDown, 1, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, Folder, MouseDown, 1, RowModifiers::default()),
             RowClickOutcome::SelectOnly
         );
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, ClickComplete, 1, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                Folder,
+                ClickComplete,
+                1,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
         assert_eq!(
-            row_click_outcome(SidebarTree, Folder, MouseDown, 1, RowModifiers::none()),
+            row_click_outcome(SidebarTree, Folder, MouseDown, 1, RowModifiers::default()),
             RowClickOutcome::SelectOnly
         );
     }
@@ -189,20 +198,26 @@ mod tests {
     fn file_single_click_previews_only_on_unmodified_completion() {
         // Never on mouse-down: that is where a drag starts.
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, MouseDown, 1, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, File, MouseDown, 1, RowModifiers::default()),
             RowClickOutcome::None
         );
         assert_eq!(
-            row_click_outcome(SidebarTree, File, MouseDown, 1, RowModifiers::none()),
+            row_click_outcome(SidebarTree, File, MouseDown, 1, RowModifiers::default()),
             RowClickOutcome::None
         );
         // Preview on completion.
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, ClickComplete, 1, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                File,
+                ClickComplete,
+                1,
+                RowModifiers::default()
+            ),
             RowClickOutcome::PreviewFile
         );
         assert_eq!(
-            row_click_outcome(SidebarTree, File, ClickComplete, 1, RowModifiers::none()),
+            row_click_outcome(SidebarTree, File, ClickComplete, 1, RowModifiers::default()),
             RowClickOutcome::PreviewFile
         );
     }
@@ -210,34 +225,55 @@ mod tests {
     #[test]
     fn file_double_click_opens_permanently_exactly_once_on_mouse_down() {
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, MouseDown, 2, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, File, MouseDown, 2, RowModifiers::default()),
             RowClickOutcome::OpenPermanent
         );
         assert_eq!(
-            row_click_outcome(SidebarTree, File, MouseDown, 2, RowModifiers::none()),
+            row_click_outcome(SidebarTree, File, MouseDown, 2, RowModifiers::default()),
             RowClickOutcome::OpenPermanent
         );
         // Completion of the multi-click must not re-open.
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, ClickComplete, 2, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                File,
+                ClickComplete,
+                2,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
         // Triple-click on a file fires OpenPermanent on every mouse-down
         // with count >= 2; the events converge to one tab because each open
         // activates the already-open tab rather than duplicating it.
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, MouseDown, 3, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, File, MouseDown, 3, RowModifiers::default()),
             RowClickOutcome::OpenPermanent
         );
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, ClickComplete, 3, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                File,
+                ClickComplete,
+                3,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
     }
 
     #[test]
     fn command_and_shift_suppress_navigation_and_opening() {
-        for mods in [RowModifiers::platform(), RowModifiers::shift()] {
+        for mods in [
+            RowModifiers {
+                platform: true,
+                shift: false,
+            },
+            RowModifiers {
+                platform: false,
+                shift: true,
+            },
+        ] {
             assert_eq!(
                 row_click_outcome(DirectoryTab, Folder, MouseDown, 2, mods),
                 RowClickOutcome::SelectOnly
@@ -260,11 +296,17 @@ mod tests {
     #[test]
     fn zero_click_count_is_inert() {
         assert_eq!(
-            row_click_outcome(DirectoryTab, Folder, MouseDown, 0, RowModifiers::none()),
+            row_click_outcome(DirectoryTab, Folder, MouseDown, 0, RowModifiers::default()),
             RowClickOutcome::None
         );
         assert_eq!(
-            row_click_outcome(DirectoryTab, File, ClickComplete, 0, RowModifiers::none()),
+            row_click_outcome(
+                DirectoryTab,
+                File,
+                ClickComplete,
+                0,
+                RowModifiers::default()
+            ),
             RowClickOutcome::None
         );
     }

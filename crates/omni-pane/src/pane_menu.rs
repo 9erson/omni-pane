@@ -54,7 +54,7 @@ pub fn pane_menu_activates(command: &Command) -> bool {
             | Command::CloseTab(_)
             | Command::CloseOthers(_)
             | Command::CloseTabsToRight(_)
-    ) && omni_core::pane_menu::activates_target(omni_core::pane_menu::MenuCommandScope::Pane)
+    )
 }
 
 /// Label override for the dynamic Pin entry: pinned tabs offer Unpin.

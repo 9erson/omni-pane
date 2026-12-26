@@ -24,9 +24,6 @@ fn resolve_route_prefers_tier_1_over_tier_3_and_respects_explicit_preference() {
         resolve_route(&source, OperationKind::Convert, FormatId::Jpeg, None, &caps).unwrap();
     assert_eq!(resolved.route.engine, EngineTier::BuiltIn);
     assert_eq!(resolved.availability, EngineAvailability::Available);
-    assert!(resolved.alternates.iter().any(|(tier, avail)| *tier
-        == EngineTier::OptionalCli(ToolId::Ffmpeg)
-        && avail.is_available()));
 
     // Explicit Tier 3 request selects FFmpeg.
     let explicit = resolve_route(
@@ -107,7 +104,7 @@ fn missing_and_broken_optional_tools_are_named_honestly() {
     );
 
     let svg = SourceInfo::new(FormatId::Svg);
-    let svg_targets = available_targets_for(&[svg], &empty_caps);
+    let svg_targets = available_targets_for_source(&svg, OperationKind::Convert, &empty_caps);
     let pdf = svg_targets
         .iter()
         .find(|t| t.target == FormatId::Pdf)
@@ -137,26 +134,17 @@ fn missing_and_broken_optional_tools_are_named_honestly() {
 }
 
 #[test]
-fn available_targets_intersect_for_batches_and_include_json_sniffed_scratchpads() {
-    let caps = ToolCapabilities::default();
-    let png = SourceInfo::new(FormatId::Png).with_alpha(true);
-    let jpg = SourceInfo::new(FormatId::Jpeg);
-
-    let batch = available_targets_for(&[png, jpg], &caps);
-    let targets: Vec<_> = batch.iter().map(|t| t.target).collect();
-    // Common targets exclude PNG (source 1) and JPEG (source 2).
-    assert!(!targets.contains(&FormatId::Png));
-    assert!(!targets.contains(&FormatId::Jpeg));
-    assert!(targets.contains(&FormatId::WebP));
-    assert!(targets.contains(&FormatId::Bmp));
-
-    // Scratchpad sniffed as JSON unlocks YAML/TOML/JSONL/CSV/TSV.
+fn json_sniffed_scratchpads_unlock_data_targets() {
     let scratch_json = SourceInfo::for_editor(None, true);
     assert!(supports_convert(&scratch_json));
-    let json_targets: Vec<_> = available_targets_for(&[scratch_json], &caps)
-        .into_iter()
-        .map(|t| t.target)
-        .collect();
+    let json_targets: Vec<_> = available_targets_for_source(
+        &scratch_json,
+        OperationKind::Convert,
+        &ToolCapabilities::default(),
+    )
+    .into_iter()
+    .map(|t| t.target)
+    .collect();
     assert!(json_targets.contains(&FormatId::Yaml));
     assert!(json_targets.contains(&FormatId::Toml));
     assert!(json_targets.contains(&FormatId::Csv));
@@ -235,7 +223,7 @@ fn schema_validation_catches_invalid_values_and_respects_visibility() {
 
     let source_alpha = SourceInfo::new(FormatId::Png).with_alpha(true);
     let mut values = schema.defaults(&source_alpha);
-    assert!(validate_options(&schema, &values).is_ok());
+    assert!(validate_options_for(&schema, &source_alpha, &values).is_ok());
 
     // Conditional visibility: matte hidden while keep_alpha is true.
     let visible_keys: Vec<_> = schema
@@ -256,7 +244,7 @@ fn schema_validation_catches_invalid_values_and_respects_visibility() {
 
     // Invalid matte only blocks when visible.
     values.insert("matte".into(), OptionValue::ColorHex("not-a-hex".into()));
-    let errs = validate_options(&schema, &values).unwrap_err();
+    let errs = validate_options_for(&schema, &source_alpha, &values).unwrap_err();
     assert!(errs.iter().any(|e| e.key == "matte"));
 
     values.insert("keep_alpha".into(), OptionValue::Bool(true));
@@ -280,7 +268,7 @@ fn schema_validation_catches_invalid_values_and_respects_visibility() {
             end_ms: 500,
         },
     );
-    let errs = validate_options(&schema, &values).unwrap_err();
+    let errs = validate_options_for(&schema, &source_alpha, &values).unwrap_err();
     let keys: Vec<_> = errs.iter().map(|e| e.key).collect();
     assert!(keys.contains(&"quality"));
     assert!(keys.contains(&"pages"));

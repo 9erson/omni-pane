@@ -4947,10 +4947,7 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
         {
             if let Some(facts) = path_facts {
                 return facts.image_source_format.is_some_and(|format| {
-                    omni_core::media_transforms::presets_for(
-                        &omni_core::media_transforms::MediaSource::StaticRaster { format },
-                    )
-                    .contains(&preset)
+                    omni_core::media_transforms::presets_for(format).contains(&preset)
                 });
             }
             let Some((_, path)) = tab.and_then(Tab::viewer) else {

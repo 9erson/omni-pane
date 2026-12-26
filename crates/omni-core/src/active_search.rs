@@ -13,7 +13,7 @@ mod tests {
         nav.begin_search("  rust gpui  ", SEARCH_URL.to_string());
         assert_eq!(nav.display_url(), "rust gpui");
         assert_eq!(nav.persisted_url(), SEARCH_URL);
-        assert!(nav.is_active_search());
+        assert!(nav.active_search.is_some());
     }
 
     #[test]
@@ -45,7 +45,7 @@ mod tests {
         let destination = "https://docs.rs/gpui";
         let outcome = nav.page_loaded(destination.into());
         assert_eq!(outcome, PageLoadOutcome::Synced);
-        assert!(!nav.is_active_search());
+        assert!(!nav.active_search.is_some());
         assert_eq!(nav.display_url(), destination);
         assert_eq!(nav.persisted_url(), destination);
     }
@@ -79,7 +79,7 @@ mod tests {
         let mut nav = BrowserTabNav::new();
         nav.begin_search("rust gpui", SEARCH_URL.to_string());
         nav.navigate("https://example.com/".into());
-        assert!(!nav.is_active_search());
+        assert!(!nav.active_search.is_some());
         assert_eq!(nav.display_url(), "https://example.com/");
         assert_eq!(nav.persisted_url(), "https://example.com/");
     }
@@ -196,7 +196,7 @@ mod tests {
         let mut nav = BrowserTabNav::new();
         nav.begin_search("rust gpui", SEARCH_URL.to_string());
         nav.submit_navigate("docs.rs", "https://docs.rs/".into());
-        assert!(!nav.is_active_search());
+        assert!(!nav.active_search.is_some());
         assert!(nav.is_pending_fallback());
         assert_eq!(
             nav.navigation_failed(),
@@ -345,11 +345,6 @@ impl BrowserTabNav {
     /// The real loaded URL for persistence, tabs and the Metadata Inspector.
     pub fn persisted_url(&self) -> String {
         self.loaded_url.clone()
-    }
-
-    /// Whether a search display is currently preserved.
-    pub fn is_active_search(&self) -> bool {
-        self.active_search.is_some()
     }
 }
 

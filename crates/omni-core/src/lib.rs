@@ -154,7 +154,6 @@ pub mod speech;
 pub mod store;
 pub mod subtitles;
 pub mod svg_render;
-pub mod tab_close_slot;
 pub mod tab_footer;
 pub mod tab_reveal;
 pub mod tab_title;
@@ -209,19 +208,6 @@ impl Resource {
         matches!(
             self,
             Self::Editor(_) | Self::Directory(_) | Self::Terminal(_) | Self::Browser(_)
-        )
-    }
-
-    /// True for PDF viewer tabs (rich `Media` state). Legacy paged-file
-    /// tabs are deliberately excluded — title truncation (#230) applies
-    /// only to the current PDF viewer.
-    pub fn is_pdf_media(&self) -> bool {
-        matches!(
-            self,
-            Self::Media {
-                state: crate::viewer::MediaState::Pdf { .. },
-                ..
-            }
         )
     }
 }
@@ -1089,18 +1075,6 @@ impl Session {
             },
         );
         doc
-    }
-
-    /// Whether `tab` is the pane's replaceable empty scratch: unpinned,
-    /// non-preview, path-less, and its buffer unmodified (the shell judges
-    /// modification; the model judges the record).
-    pub fn is_replaceable_scratch(&self, tab: Id) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| match &t.resource {
-            Resource::Editor(doc) => {
-                !t.pinned && !t.preview && self.docs.get(doc).is_some_and(|d| d.path.is_none())
-            }
-            _ => false,
-        })
     }
 
     /// Swap `tab` in place within its pane: `new` takes the old tab's slot
@@ -2512,8 +2486,6 @@ mod open_flow_tests {
     #[test]
     fn empty_scratch_replacement_swaps_in_place() {
         let mut s = Session::default();
-        // Default scratch tab 2 is replaceable.
-        assert!(s.is_replaceable_scratch(2));
         let scratch = 2;
         let doc = s.create_document(PathBuf::from("/tmp/real.txt"));
         let tab = s.insert_tab(Resource::Editor(doc), false);
@@ -2525,11 +2497,6 @@ mod open_flow_tests {
         let pane = s.layout.panes()[0];
         assert!(pane.tabs.contains(&tab), "new tab takes the slot");
         assert_eq!(&s.docs[&doc].path, &Some(PathBuf::from("/tmp/real.txt")));
-        // A tab whose document has a path is never a replaceable scratch —
-        // the shell judges modification on top of this record check.
-        let doc2 = s.create_document(PathBuf::from("/tmp/c.txt"));
-        let tab2 = s.insert_tab(Resource::Editor(doc2), false);
-        assert!(!s.is_replaceable_scratch(tab2));
     }
 }
 

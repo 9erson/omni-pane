@@ -42,10 +42,6 @@ impl DirHistory {
         self.current.as_deref()
     }
 
-    pub fn set_current(&mut self, current: Option<PathBuf>) {
-        self.current = current;
-    }
-
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }

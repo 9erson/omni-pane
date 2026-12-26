@@ -238,14 +238,6 @@ impl AudioBuffer {
         buffer
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> u16 {
-        self.channels
-    }
-
     /// WAV format tag (`1` PCM, `3` IEEE float) of the loaded source.
     pub fn encoding(&self) -> u16 {
         self.encoding
@@ -781,7 +773,7 @@ mod tests {
     #[test]
     fn dirty_tracks_distance_across_save_undo_and_redo() {
         let mut buf = AudioBuffer::new(4, 0, vec![0.1, 0.2]);
-        assert_eq!(buf.channels(), 1);
+        assert_eq!(buf.channels, 1);
         assert!(!buf.is_dirty());
 
         assert!(buf.cut(0, 1));
@@ -835,19 +827,14 @@ mod tests {
 
     #[test]
     fn round_trips_every_supported_encoding_preserving_bits_and_cues() {
-        let cases: [(u16, u16, Vec<u8>, f32); 5] = [
-            (1, 8, vec![128, 200, 55], 1.0 / 127.0),
-            (1, 16, (-8192i16).to_le_bytes().to_vec(), 1.0 / 32768.0),
-            (1, 24, vec![0x00, 0x00, 0x80], 1.0 / 8_388_608.0),
-            (
-                1,
-                32,
-                (1i32 << 30).to_le_bytes().to_vec(),
-                1.0 / 2_147_483_648.0,
-            ),
-            (3, 32, 0.5f32.to_le_bytes().to_vec(), 1.0),
+        let cases: [(u16, u16, Vec<u8>); 5] = [
+            (1, 8, vec![128, 200, 55]),
+            (1, 16, (-8192i16).to_le_bytes().to_vec()),
+            (1, 24, vec![0x00, 0x00, 0x80]),
+            (1, 32, (1i32 << 30).to_le_bytes().to_vec()),
+            (3, 32, 0.5f32.to_le_bytes().to_vec()),
         ];
-        for (encoding, bits, data, _) in cases {
+        for (encoding, bits, data) in cases {
             let wav = wav_bytes(encoding, bits, &data);
             let mut buf = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
             assert_eq!(buf.encoding(), encoding);

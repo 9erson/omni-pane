@@ -307,11 +307,6 @@ impl SelectionRegion {
             && self.bits[((y - self.bounds.y) * self.bounds.width + (x - self.bounds.x)) as usize]
     }
 
-    /// Whether not one pixel of the source is selected.
-    pub fn is_empty(&self) -> bool {
-        self.bits.iter().all(|bit| !bit)
-    }
-
     /// The selected pixels as a `bounds`-sized raster: selected pixels keep
     /// their color and alpha, everything else is fully transparent.
     pub fn extract(&self, source: &RgbaImage) -> RgbaImage {

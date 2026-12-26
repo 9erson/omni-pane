@@ -161,11 +161,6 @@ pub const MAX_SHAPES_PER_PAGE: usize = 256;
 /// shape cap's honesty about session and saved-PDF bloat.
 pub const MAX_SIGNATURES_PER_PAGE: usize = crate::pdf_signature::MAX_SIGNATURES_PER_PAGE;
 
-/// The honest explanation carried by signature commands on a
-/// permission-restricted document (#444), shared with the page blockers.
-pub const SIGNATURE_BLOCKER: &str =
-    "Locked PDF · signature placement is disabled for permission-restricted documents";
-
 /// The honest explanation carried by every destructive page command on a
 /// permission-restricted document (#438 acceptance 5).
 pub const PROTECTED_EDIT_BLOCKER: &str =
@@ -557,12 +552,6 @@ impl PdfEditSession {
         &self,
     ) -> &std::collections::BTreeMap<String, crate::pdf_forms::FormFieldValue> {
         &self.state.form_values
-    }
-
-    /// The form-value epoch: bumped on every form edit so viewers can
-    /// invalidate caches without diffing the map.
-    pub fn form_epoch(&self) -> u64 {
-        self.state.form_epoch
     }
 
     /// The logical page list, in document order.
@@ -1221,15 +1210,6 @@ impl PdfEditSession {
         true
     }
 
-    /// Failure recovery for an optimistic mutation whose worker operation
-    /// never completed: restore the whole session — page list, baseline and
-    /// both stacks — to `snapshot`, which the caller cloned before applying.
-    /// Cloning is a few dozen bytes per page; correctness matters more than
-    /// the copy.
-    pub fn restore_snapshot(&mut self, snapshot: &PdfEditSession) {
-        *self = snapshot.clone();
-    }
-
     /// Restore the markup a reopened document carries on `page`: part of
     /// the saved state, so it neither dirties the session nor enters
     /// history.
@@ -1252,12 +1232,6 @@ impl PdfEditSession {
     /// undoing past a save re-dirties the document.
     pub fn commit_saved(&mut self) {
         self.baseline = self.state.clone();
-    }
-
-    /// Replace the whole session (reload, revert to saved): the given page
-    /// list becomes both current and baseline and all history clears.
-    pub fn reset(&mut self, entries: Vec<PdfPageEntry>) {
-        *self = Self::new(entries);
     }
 
     /// Bounds-check a markup op's page. Markup ops address annotations by
@@ -1393,19 +1367,6 @@ impl PageSelection {
         self.primary = Some(index);
     }
 
-    /// ⇧-arrow: move the primary `delta` rows and extend the anchored range
-    /// to it, clamped at both edges.
-    pub fn extend_step(&mut self, delta: isize, len: usize) {
-        let Some(primary) = self.primary else {
-            if len > 0 {
-                self.select_single(0, len);
-            }
-            return;
-        };
-        let next = (primary as isize + delta).clamp(0, len as isize - 1) as usize;
-        self.extend_to(next, len);
-    }
-
     /// ⌘A: select every page, keeping the primary when it survives.
     pub fn select_all(&mut self, len: usize) {
         if len == 0 {
@@ -1456,10 +1417,6 @@ impl PageSelection {
 
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.selected.len()
     }
 
     /// The page keyboard movement and inserts act on.
@@ -1725,27 +1682,6 @@ mod tests {
     }
 
     #[test]
-    fn restoring_a_snapshot_recovers_a_failed_operation_wholesale() {
-        let mut s = session(3);
-        s.apply(&PdfEditOp::RotatePages {
-            indices: vec![0],
-            quarter_turns: 1,
-        })
-        .unwrap();
-        s.undo();
-        let before = s.clone();
-        // Simulate a mutation the worker rejected after the session applied
-        // it optimistically.
-        s.apply(&PdfEditOp::DeletePages { indices: vec![1] })
-            .unwrap();
-        s.restore_snapshot(&before);
-        assert_eq!(sources(&s), vec![0, 1, 2]);
-        assert!(!s.is_dirty(), "the failed op leaves no trace");
-        assert!(s.can_redo(), "the pending undo survives the failure");
-        assert!(!s.can_undo());
-    }
-
-    #[test]
     fn history_is_bounded_and_undo_reaches_across_the_cap() {
         let mut s = session(10);
         for i in 0..(MAX_HISTORY + 4) {
@@ -1784,17 +1720,6 @@ mod tests {
         assert_eq!(s.page_count(), 1);
     }
 
-    #[test]
-    fn reset_replaces_everything_and_clears_history() {
-        let mut s = session(3);
-        s.apply(&PdfEditOp::DeletePages { indices: vec![0] })
-            .unwrap();
-        s.reset(PdfEditSession::original(5).pages().to_vec());
-        assert_eq!(s.page_count(), 5);
-        assert!(!s.is_dirty());
-        assert!(!s.can_undo() && !s.can_redo());
-    }
-
     // --- PageSelection: Explorer semantics over indices ---
 
     #[test]
@@ -1827,19 +1752,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_extend_step_and_select_all() {
-        let mut sel = PageSelection::default();
-        sel.select_single(0, 3);
-        sel.extend_step(1, 3);
-        assert_eq!(sel.selected(), vec![0, 1]);
-        sel.extend_step(5, 3);
-        assert_eq!(sel.selected(), vec![0, 1, 2]);
-        sel.extend_step(-9, 3);
-        assert_eq!(sel.selected(), vec![0]);
-        // No primary starts at the first row.
-        let mut sel = PageSelection::default();
-        sel.extend_step(1, 3);
-        assert_eq!(sel.selected(), vec![0]);
+    fn selection_select_all_keeps_the_primary() {
         // ⌘A keeps the primary, otherwise anchors at 0.
         let mut sel = PageSelection::default();
         sel.select_single(2, 3);
@@ -2095,17 +2008,6 @@ fn markup_ops_refuse_out_of_range_pages_and_oversized_text() {
     };
     assert!(s.apply(&oversized).is_err());
     assert!(!s.is_dirty(), "refused ops leave no trace");
-    assert!(!s.can_undo());
-}
-
-#[test]
-fn restoring_a_snapshot_rolls_back_markup_edits_wholesale() {
-    let mut s = PdfEditSession::original(2);
-    let before = s.clone();
-    s.apply(&add_note(0)).unwrap();
-    assert!(s.is_dirty());
-    s.restore_snapshot(&before);
-    assert!(!s.is_dirty());
     assert!(!s.can_undo());
 }
 
@@ -2647,7 +2549,7 @@ fn set_form_field_dirties_undoes_and_detects_noops() {
         Some(&FormFieldValue::Text("Ada".into()))
     );
     assert!(s.is_dirty() && s.can_undo());
-    assert_eq!(s.form_epoch(), 1);
+    assert_eq!(s.state.form_epoch, 1);
 
     // The identical write is a no-op: no history entry, no dirty churn.
     let outcome = s
@@ -2658,7 +2560,7 @@ fn set_form_field_dirties_undoes_and_detects_noops() {
         })
         .unwrap();
     assert!(!outcome.changed);
-    assert_eq!(s.form_epoch(), 1);
+    assert_eq!(s.state.form_epoch, 1);
 
     // Undo restores the pristine map and the clean baseline.
     assert!(s.undo());

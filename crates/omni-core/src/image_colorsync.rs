@@ -39,7 +39,6 @@ const INTENT: CGColorRenderingIntent = CGColorRenderingIntent::RenderingIntentRe
 /// The ICC profile bytes of a Core Graphics named space, used to synthesize
 /// fixture profiles (sRGB, Display P3) for the integration tests and to
 /// name the working space when none is embedded.
-#[cfg(target_os = "macos")]
 pub fn named_space_icc_data(name: &str) -> Option<Vec<u8>> {
     let space = {
         let name = CFString::from_str(name);
@@ -51,13 +50,11 @@ pub fn named_space_icc_data(name: &str) -> Option<Vec<u8>> {
 
 /// The sRGB ICC profile bytes of this host's ColorSync, or `None` when the
 /// host cannot produce one.
-#[cfg(target_os = "macos")]
 pub fn srgb_icc_data() -> Option<Vec<u8>> {
     named_space_icc_data("kCGColorSpaceSRGB")
 }
 
 /// The sRGB working space as a `CGColorSpace`, for untagged-source drawing.
-#[cfg(target_os = "macos")]
 fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
     {
         let name = CFString::from_str("kCGColorSpaceSRGB");
@@ -69,7 +66,6 @@ fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
 /// `None`) into `target_icc`. The target must parse as a valid ICC profile
 /// and back an RGB raster context; anything else returns `None` and the
 /// caller refuses honestly. Alpha passes through untouched.
-#[cfg(target_os = "macos")]
 pub fn convert_pixels(
     rgba: &RgbaImage,
     source: Option<&[u8]>,
@@ -86,7 +82,6 @@ pub fn convert_pixels(
 /// Color-match `rgba` from `source` (or sRGB when `None`) into the working
 /// sRGB space. `None` means the profile could not be applied — callers
 /// keep the raw values rather than guessing.
-#[cfg(target_os = "macos")]
 pub fn to_srgb(rgba: &RgbaImage, source: Option<&[u8]>) -> Option<RgbaImage> {
     let target = srgb_space()?;
     draw_through(rgba, source_space(source).as_deref()?, target.as_ref())
@@ -97,7 +92,6 @@ pub fn to_srgb(rgba: &RgbaImage, source: Option<&[u8]>) -> Option<RgbaImage> {
 /// the output device would — and the resulting proof values are matched
 /// back to sRGB so the canvas shows the simulation. `None` when the proof
 /// profile is unusable.
-#[cfg(target_os = "macos")]
 pub fn soft_proof(rgba: &RgbaImage, proof_icc: &[u8]) -> Option<RgbaImage> {
     let proof_space = space_from_icc(proof_icc)?;
     // Pass 1: into the proof device. The context holds proof values.
@@ -108,7 +102,6 @@ pub fn soft_proof(rgba: &RgbaImage, proof_icc: &[u8]) -> Option<RgbaImage> {
     draw_through(&proof_values, proof_space.as_ref(), display.as_ref())
 }
 
-#[cfg(target_os = "macos")]
 fn space_from_icc(icc: &[u8]) -> Option<CFRetained<CGColorSpace>> {
     // Refuse profiles that do not parse before handing ColorSync raw bytes.
     IccProfile::parse(icc)?;
@@ -120,7 +113,6 @@ fn space_from_icc(icc: &[u8]) -> Option<CFRetained<CGColorSpace>> {
     unsafe { CGColorSpace::with_icc_data(Some(&opaque)) }
 }
 
-#[cfg(target_os = "macos")]
 fn source_space(source: Option<&[u8]>) -> Option<CFRetained<CGColorSpace>> {
     match source {
         Some(icc) => space_from_icc(icc),
@@ -134,7 +126,6 @@ fn source_space(source: Option<&[u8]>) -> Option<CFRetained<CGColorSpace>> {
 /// R,G,B,A bytes. Because `RgbaImage` holds straight alpha, match with
 /// alpha forced opaque (no premultiply rounding loss, no alpha=0 div-by-zero)
 /// and restore each pixel's original alpha afterward.
-#[cfg(target_os = "macos")]
 fn draw_through(
     rgba: &RgbaImage,
     source: &CGColorSpace,
@@ -203,32 +194,6 @@ fn draw_through(
     }
     RgbaImage::from_raw(out_width as u32, out_height as u32, bytes)
 }
-
-#[cfg(not(target_os = "macos"))]
-mod no_platform {
-    //! Off macOS the seam reports honestly: no ColorSync, no matching, and
-    //! callers keep raw pixel values (the pane never offers profile verbs).
-    use image::RgbaImage;
-
-    pub fn convert_pixels(
-        _rgba: &RgbaImage,
-        _source: Option<&[u8]>,
-        _target_icc: &[u8],
-    ) -> Option<RgbaImage> {
-        None
-    }
-
-    pub fn to_srgb(_rgba: &RgbaImage, _source: Option<&[u8]>) -> Option<RgbaImage> {
-        None
-    }
-
-    pub fn soft_proof(_rgba: &RgbaImage, _proof_icc: &[u8]) -> Option<RgbaImage> {
-        None
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub use no_platform::{convert_pixels, soft_proof, to_srgb};
 
 #[cfg(test)]
 mod tests {

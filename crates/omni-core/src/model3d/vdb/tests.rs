@@ -378,21 +378,3 @@ fn damaged_files_fail_without_panicking() {
     let message = load(&old).err().unwrap();
     assert!(message.contains("200"), "{message}");
 }
-
-/// `OMNI_VDB=file.vdb cargo test -p omni-core -- --ignored real_volume`
-#[test]
-#[ignore = "reads the file named by OMNI_VDB"]
-fn real_volume() {
-    let path = std::env::var("OMNI_VDB").unwrap();
-    let start = std::time::Instant::now();
-    let volume = load(&std::fs::read(&path).unwrap()).unwrap();
-    println!(
-        "{path}: v{} {} {:?} {} triangles {:?} in {:?}",
-        volume.version,
-        volume.grid,
-        volume.class,
-        volume.mesh.triangle_count(),
-        volume.mesh.bounds(),
-        start.elapsed()
-    );
-}

@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     EngineTier, FidelityNote, FormatCategory, FormatId, OperationKind, OptionSchema, OptionValues,
-    RouteProvider, SourceInfo, TargetOption, ValidationError, available_targets_for_source,
-    base_output_name, engine_choices, fidelity_notes, registry_routes, resolve_route,
-    resolve_route_for_options, schema, target_option,
+    RouteProvider, SourceInfo, TargetOption, available_targets_for_source, base_output_name,
+    engine_choices, fidelity_notes, registry_routes, resolve_route, resolve_route_for_options,
+    target_option,
 };
 use crate::archive_create::Entry;
 use crate::jobs::{
@@ -182,7 +182,6 @@ pub struct BatchPlan {
     pub schema: OptionSchema,
     /// Distinct disclosures across the planned items.
     pub notes: Vec<FidelityNote>,
-    values: OptionValues,
     /// What publication does when a wanted name is taken.
     collision: Collision,
 }
@@ -267,7 +266,6 @@ pub fn plan_batch_with_engine(
         items,
         schema: OptionSchema::new(fields),
         notes,
-        values: request.values.clone(),
         collision: Collision::NumberFrom(1),
     }
 }
@@ -379,18 +377,6 @@ impl BatchPlan {
     /// Fail an item whose name is taken instead of numbering around it.
     pub fn refuse_collisions(&mut self) {
         self.collision = Collision::Refuse;
-    }
-
-    /// Field errors for the values the plan was built with.
-    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
-        schema::validate_options(&self.schema, &self.defaulted_values())
-    }
-
-    fn defaulted_values(&self) -> OptionValues {
-        let info = SourceInfo::new(FormatId::PlainText);
-        let mut values = self.schema.defaults(&info);
-        values.extend(self.values.clone());
-        values
     }
 
     /// The output paths the first `limit` runnable items would get right now:

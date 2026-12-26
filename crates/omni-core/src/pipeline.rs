@@ -412,10 +412,6 @@ impl PipelinePlan {
             .chain(&self.after)
     }
 
-    pub fn fan_in(&self) -> Option<FanIn> {
-        self.fan_in
-    }
-
     pub fn runnable(&self) -> usize {
         self.items.iter().filter(|i| i.steps.is_ok()).count()
     }

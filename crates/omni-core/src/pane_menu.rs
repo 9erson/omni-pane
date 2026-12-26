@@ -4,24 +4,6 @@
 //! from one [`MenuDescriptor`]; the activation rule decides per entry whether
 //! invoking it should first activate the triggering pane's active tab.
 
-/// Where a menu command applies, which drives the shared activation rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MenuCommandScope {
-    /// Pane-scoped: the command acts on the triggering pane or its active
-    /// tab, so invoking it should activate that tab first.
-    Pane,
-    /// Window-scoped sidebar toggles (Explorer/Inspector): invoking them
-    /// must preserve the current focus, so no activation happens.
-    WindowSidebar,
-}
-
-/// Target-activation rule: whether invoking a menu command should activate
-/// the triggering pane's active tab first. Window-scoped sidebar toggles
-/// return `false` so they never steal focus.
-pub fn activates_target(scope: MenuCommandScope) -> bool {
-    matches!(scope, MenuCommandScope::Pane)
-}
-
 /// A trigger button's bounds in top-left-origin *window* coordinates
 /// (logical points, exactly what GPUI element bounds use on macOS).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,7 +138,7 @@ impl<T> MenuItem<T> {
             shortcut,
             enabled: true,
             command,
-            activates_target: activates_target(MenuCommandScope::Pane),
+            activates_target: true,
             checked: false,
             reason: None,
         }
@@ -167,14 +149,6 @@ impl<T> MenuItem<T> {
         match &self.reason {
             Some(reason) if !self.enabled => format!("{} — {reason}", self.label),
             _ => self.label.clone(),
-        }
-    }
-
-    /// A window-scoped sidebar toggle: never activates the target tab.
-    pub fn window_sidebar(label: impl Into<String>, shortcut: Option<String>, command: T) -> Self {
-        Self {
-            activates_target: activates_target(MenuCommandScope::WindowSidebar),
-            ..Self::pane(label, shortcut, command)
         }
     }
 }
@@ -260,21 +234,11 @@ mod tests {
     }
 
     #[test]
-    fn activation_rule_spares_sidebar_toggles_only() {
-        assert!(activates_target(MenuCommandScope::Pane));
-        assert!(!activates_target(MenuCommandScope::WindowSidebar));
-        let pane = MenuItem::pane("Split", None, Demo::Split);
-        let sidebar = MenuItem::window_sidebar("Toggle Explorer", None, Demo::Explorer);
-        assert!(pane.activates_target);
-        assert!(!sidebar.activates_target);
-    }
-
-    #[test]
     fn descriptor_supports_items_and_separators() {
         let descriptor = MenuDescriptor::new(vec![
             MenuEntry::Item(MenuItem::pane("Split", Some("⌥⌘⇧→".into()), Demo::Split)),
             MenuEntry::Separator,
-            MenuEntry::Item(MenuItem::window_sidebar(
+            MenuEntry::Item(MenuItem::pane(
                 "Toggle Explorer",
                 Some("⌘B".into()),
                 Demo::Explorer,
@@ -288,7 +252,6 @@ mod tests {
         assert_eq!(items[0].command, Demo::Split);
         assert_eq!(items[1].label, "Toggle Explorer");
         assert_eq!(items[1].shortcut.as_deref(), Some("⌘B"));
-        assert!(!items[1].activates_target);
         assert_eq!(descriptor.entries.len(), 3);
         assert_eq!(descriptor.entries[1], MenuEntry::Separator);
     }

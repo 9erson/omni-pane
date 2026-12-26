@@ -115,7 +115,10 @@ fn prores_is_mov_only_and_batch_skips_out_of_range_items() {
         planned.runnable(),
         usize::from(convert::native_macos_available())
     );
-    assert!(planned.validate().is_ok());
+    let info = SourceInfo::new(FormatId::PlainText);
+    let mut values = planned.schema.defaults(&info);
+    values.extend(request.values.clone());
+    assert!(crate::convert::validate_options_for(&planned.schema, &info, &values).is_ok());
 }
 
 #[cfg(target_os = "macos")]

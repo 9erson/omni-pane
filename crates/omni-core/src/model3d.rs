@@ -312,7 +312,7 @@ fn label(value: &str) -> String {
         .trim()
         .chars()
         .filter(|c| !c.is_control())
-        .take(120)
+        .take(LABEL_MAX)
         .collect()
 }
 

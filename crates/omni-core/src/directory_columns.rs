@@ -172,7 +172,6 @@ impl DirectoryColumnLayout {
         let resolved = self.resolve(available_width, chrome);
         DragSnapshot {
             usable_width: (available_width - chrome).max(0.0),
-            name_width: resolved.name_width,
             trailing: resolved
                 .visible
                 .iter()
@@ -284,8 +283,6 @@ fn trailing_bounds(column: DirectoryColumn) -> (f32, f32) {
 pub struct DragSnapshot {
     /// Usable width (available pane width minus chrome) at drag start.
     pub usable_width: f32,
-    /// Resolved Name width at drag start.
-    pub name_width: f32,
     /// Visible trailing columns in display order with snapshot widths.
     pub trailing: Vec<(DirectoryColumn, f32)>,
 }
@@ -312,18 +309,6 @@ impl ResolvedColumns {
     /// Whether a trailing column is visible in this resolution.
     pub fn is_visible(&self, column: DirectoryColumn) -> bool {
         self.visible.iter().any(|c| c.column == column)
-    }
-
-    /// All columns in display order, including Name, with widths and
-    /// alignment — one definition for header and data rows alike.
-    pub fn columns(&self) -> Vec<ResolvedColumn> {
-        let mut all = vec![ResolvedColumn {
-            column: DirectoryColumn::Name,
-            width: self.name_width,
-            alignment: DirectoryColumn::Name.alignment(),
-        }];
-        all.extend(self.visible.iter().copied());
-        all
     }
 }
 
@@ -382,7 +367,9 @@ mod tests {
     #[test]
     fn wide_pane_shows_all_columns_in_display_order() {
         let resolved = DirectoryColumnLayout::default().resolve(700.0, CHROME);
-        let columns: Vec<_> = resolved.columns().iter().map(|c| c.column).collect();
+        let columns: Vec<_> = std::iter::once(DirectoryColumn::Name)
+            .chain(resolved.visible.iter().map(|c| c.column))
+            .collect();
         assert_eq!(
             columns,
             vec![
@@ -438,7 +425,6 @@ mod tests {
             let resolved = DirectoryColumnLayout::default().resolve(width, CHROME);
             assert!(resolved.visible.is_empty(), "width {width}");
             assert_eq!(resolved.name_width, NAME_MIN_WIDTH);
-            assert_eq!(resolved.columns().len(), 1);
         }
     }
 
@@ -464,7 +450,6 @@ mod tests {
         let layout = DirectoryColumnLayout::default();
         // 4-column layout: Name 364, Date 148, Size 88, Kind 84.
         let snap = layout.start_drag(700.0, CHROME);
-        assert_eq!(snap.name_width, 364.0);
         // Drag the (Name, Date Modified) border right by 20: Date shrinks,
         // Name widens as the remainder.
         let next = layout.apply_interior_drag(&snap, DirectoryColumn::Name, 20.0);
@@ -628,14 +613,6 @@ mod tests {
                 layout.apply_interior_drag(&empty, DirectoryColumn::Name, 20.0),
                 layout
             );
-        }
-    }
-
-    #[test]
-    fn every_resolved_column_carries_alignment() {
-        let resolved = DirectoryColumnLayout::default().resolve(700.0, CHROME);
-        for col in resolved.columns() {
-            assert_eq!(col.alignment, col.column.alignment());
         }
     }
 }

@@ -83,17 +83,6 @@ pub struct LineRect {
 }
 
 impl SelectionModel {
-    pub fn new() -> Self {
-        Self {
-            anchor: None,
-            head: None,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.anchor.is_none()
-    }
-
     /// The normalized selection range, re-derived from the fixed anchor and
     /// the current head on every access. The character under the head is
     /// included (`end` is exclusive one past it).
@@ -147,23 +136,11 @@ impl SelectionModel {
     }
 }
 
-fn layout_chars(layout: &PageTextLayout) -> &[CharBox] {
-    &layout.chars
-}
-
-#[cfg(test)]
-fn char_at_index(layout: &PageTextLayout, index: usize) -> Option<&CharBox> {
-    layout_chars(layout)
-        .binary_search_by(|c| c.index.cmp(&index))
-        .ok()
-        .and_then(|pos| layout_chars(layout).get(pos))
-}
-
 /// Hit-test a page-relative point: nearest line vertically (by line bbox
 /// distance), then nearest character horizontally (by rect center), clamping
 /// past the ends of each line. Empty layouts yield index 0.
 pub fn hit_test(layout: &PageTextLayout, x: f32, y: f32) -> usize {
-    let chars = layout_chars(layout);
+    let chars = &layout.chars;
     let Some(first) = chars.first() else {
         return 0;
     };
@@ -191,7 +168,6 @@ pub fn hit_test(layout: &PageTextLayout, x: f32, y: f32) -> usize {
         })
         .map(|(pos, _)| pos)
         .unwrap_or(0);
-    let _ = first;
 
     // Nearest char horizontally within that line, by rect center distance.
     let mut best: Option<(f32, usize)> = None;
@@ -226,7 +202,7 @@ fn line_distance(span: (f32, f32), y: f32) -> f32 {
 pub fn selection_rects(layout: &PageTextLayout, selection: Selection) -> Vec<LineRect> {
     let mut rects = Vec::new();
     let mut run: Option<(usize, SelectionRect, usize, usize)> = None; // (line, rect, prev_index, prev_scalar_len)
-    for c in layout_chars(layout) {
+    for c in &layout.chars {
         if c.index < selection.start || c.index >= selection.end {
             continue;
         }
@@ -266,7 +242,7 @@ pub fn selection_rects(layout: &PageTextLayout, selection: Selection) -> Vec<Lin
 pub fn selection_text(layout: &PageTextLayout, selection: Selection) -> String {
     let mut out = String::new();
     let mut current_line: Option<usize> = None;
-    for c in layout_chars(layout) {
+    for c in &layout.chars {
         if c.index < selection.start || c.index >= selection.end {
             continue;
         }
@@ -320,8 +296,8 @@ mod tests {
     #[test]
     fn begin_selects_single_char_at_point_and_replaces_previous() {
         let layout = layout_of(&["abc", "def"]);
-        let mut model = SelectionModel::new();
-        assert!(model.is_empty());
+        let mut model = SelectionModel::default();
+        assert_eq!(model.selection(), None);
 
         model.begin(&layout, 0.05, 0.05);
         assert_eq!(sel(&model), Selection { start: 0, end: 0 });
@@ -333,7 +309,7 @@ mod tests {
     #[test]
     fn extend_moves_head_keeping_anchor_normalized() {
         let layout = layout_of(&["abc", "def"]);
-        let mut model = SelectionModel::new();
+        let mut model = SelectionModel::default();
         model.begin(&layout, 0.05, 0.05);
         model.extend(&layout, 0.15, 0.05);
         assert_eq!(sel(&model), Selection { start: 0, end: 2 });
@@ -349,7 +325,7 @@ mod tests {
     #[test]
     fn extend_on_empty_selection_starts_at_head() {
         let layout = layout_of(&["abc"]);
-        let mut model = SelectionModel::new();
+        let mut model = SelectionModel::default();
         model.extend(&layout, 0.15, 0.05);
         assert_eq!(sel(&model), Selection { start: 1, end: 1 });
     }
@@ -360,7 +336,7 @@ mod tests {
         // anchor to @f (index 5) must re-derive from the fixed anchor (4),
         // giving {4,6}, not extend the normalized {1,5} into {1,7}.
         let layout = layout_of(&["abcdefg"]);
-        let mut model = SelectionModel::new();
+        let mut model = SelectionModel::default();
         model.begin(&layout, 0.45, 0.05); // char e (index 4)
         model.extend(&layout, 0.15, 0.05); // char b (index 1)
         assert_eq!(sel(&model), Selection { start: 1, end: 5 });
@@ -371,10 +347,9 @@ mod tests {
     #[test]
     fn clear_empties_selection() {
         let layout = layout_of(&["abc"]);
-        let mut model = SelectionModel::new();
+        let mut model = SelectionModel::default();
         model.begin(&layout, 0.05, 0.05);
         model.clear();
-        assert!(model.is_empty());
         assert_eq!(model.selection(), None);
     }
 
@@ -438,7 +413,7 @@ mod tests {
         // and select the full span so grouping must split at the gap.
         let mut sub = PageTextLayout::default();
         for &i in indices {
-            if let Some(c) = char_at_index(layout, i) {
+            if let Some(c) = layout.chars.get(i) {
                 sub.text.push_str(&layout.text[i..i + 1]);
                 sub.chars.push(*c);
             }
@@ -455,7 +430,7 @@ mod tests {
     #[test]
     fn selection_text_reads_in_order_with_newline_between_lines() {
         let layout = layout_of(&["abc", "def"]);
-        let mut model = SelectionModel::new();
+        let mut model = SelectionModel::default();
         model.begin(&layout, 0.05, 0.05);
         model.extend(&layout, 0.25, 0.15); // line 0 through line 1 char f
         assert_eq!(selection_text(&layout, sel(&model)), "abc\ndef");

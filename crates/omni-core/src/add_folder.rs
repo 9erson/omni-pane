@@ -61,10 +61,6 @@ impl AddFolderDialog {
         ADD_FOLDER_LABEL
     }
 
-    pub fn placeholder(&self) -> &'static str {
-        ADD_FOLDER_PLACEHOLDER
-    }
-
     /// Record an edit: the value changes, any stale inline error clears,
     /// and the initial full selection is released.
     pub fn set_value(&mut self, value: impl Into<String>) {
@@ -77,14 +73,6 @@ impl AddFolderDialog {
     /// text stays byte-for-byte unchanged.
     pub fn fail(&mut self, error: impl Into<String>) {
         self.error = Some(error.into());
-    }
-
-    /// Escape or Cancel: discard the value, any inline error, and the
-    /// initial full selection.
-    pub fn cancel(&mut self) {
-        self.value.clear();
-        self.error = None;
-        self.select_all = false;
     }
 }
 
@@ -216,7 +204,6 @@ mod tests {
         assert!(d.select_all);
         assert_eq!(d.error, None);
         assert_eq!(d.label(), "Add folder");
-        assert_eq!(d.placeholder(), "/absolute/path or ~/folder");
     }
 
     #[test]
@@ -235,14 +222,6 @@ mod tests {
         d.fail("No folder exists at “~/gone”");
         assert_eq!(d.value, "~/gone");
         assert!(d.error.is_some());
-    }
-
-    #[test]
-    fn cancel_discards_value_and_error() {
-        let mut d = AddFolderDialog::open("/tmp/x");
-        d.fail("bad");
-        d.cancel();
-        assert_eq!(d, AddFolderDialog::default());
     }
 
     // Path validation.

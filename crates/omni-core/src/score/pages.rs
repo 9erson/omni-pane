@@ -1,7 +1,7 @@
 //! Which measure is where on the engraved pages.
 //!
 //! [`tag_measures`] gives every measure an id the engraver carries into its
-//! SVG, and [`measure_boxes`] reads the ids and positions back. Counting
+//! SVG, and [`engraved_page`] reads the ids and positions back. Counting
 //! measures instead would drift: the engraver prints a multi-measure rest as
 //! one measure.
 
@@ -73,11 +73,6 @@ pub struct EngravedPage {
     /// In order, each spanning its staves.
     pub measures: Vec<MeasureBox>,
     pub notes: Vec<NoteSpot>,
-}
-
-/// The measures on one engraved page, in order, each spanning its staves.
-pub fn measure_boxes(svg: &str) -> Vec<MeasureBox> {
-    engraved_page(svg).measures
 }
 
 /// Half the width of a notehead in the units of a glyph at full scale.

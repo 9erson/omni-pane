@@ -419,8 +419,7 @@ impl Workspace {
                         })),
                 )
                 .child(
-                    // Fixed right-edge close slot (#286), Sublime-style. The
-                    // pure `close_slot_state` machine decides what shows: a
+                    // Fixed right-edge close slot (#286), Sublime-style: a
                     // dirty tab keeps a persistent muted `•` that morphs into
                     // the `×` on tab hover; a clean tab reveals `×` only on
                     // hover (suppressed during an active drag). The glyphs

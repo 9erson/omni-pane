@@ -19,7 +19,7 @@ pub use batch::{
 };
 pub use schema::{
     OptionField, OptionKind, OptionSchema, OptionValue, OptionValues, Secret, ValidationError,
-    VisibilityCondition, parse_color_hex, parse_page_range, validate_options, validate_options_for,
+    VisibilityCondition, parse_color_hex, parse_page_range, validate_options_for,
 };
 
 use crate::audio_edit::convert::Target as AudioTarget;
@@ -863,11 +863,6 @@ impl SourceInfo {
         self
     }
 
-    pub fn with_dimensions(mut self, width: u32, height: u32) -> Self {
-        self.dimensions = Some((width, height));
-        self
-    }
-
     pub fn with_json_text(mut self, is_json: bool) -> Self {
         self.is_json_text = is_json;
         self
@@ -1256,7 +1251,6 @@ pub fn target_option(
 pub struct ResolvedRoute {
     pub route: ConversionRoute,
     pub availability: EngineAvailability,
-    pub alternates: Vec<(EngineTier, EngineAvailability)>,
     pub notes: Vec<FidelityNote>,
 }
 
@@ -1364,24 +1358,6 @@ pub fn available_targets_for_source_with_platform(
     options
 }
 
-/// Return target formats for a slice of sources (single or batch). For multiple
-/// sources, returns targets supported by every source in the slice (empty if none).
-pub fn available_targets_for(sources: &[SourceInfo], caps: &ToolCapabilities) -> Vec<TargetOption> {
-    let Some((first, rest)) = sources.split_first() else {
-        return Vec::new();
-    };
-    let mut options = available_targets_for_source(first, OperationKind::Convert, caps);
-    for other in rest {
-        let allowed = available_targets_for_source(other, OperationKind::Convert, caps);
-        options.retain(|opt| {
-            allowed
-                .iter()
-                .any(|candidate| candidate.target == opt.target)
-        });
-    }
-    options
-}
-
 /// Resolve the winning route for `(source, operation, target)` under injected
 /// [`ToolCapabilities`]. Prefers Tier 1 (`BuiltIn`) -> Tier 2 (`NativeMacOS`) ->
 /// Tier 3 (`OptionalCli`) unless `preferred_engine` explicitly requests one.
@@ -1482,14 +1458,12 @@ pub fn resolve_route_with_platform(
 
     let mut candidates = candidates;
     let (route, availability) = candidates.remove(chosen_index);
-    let alternates = candidates.into_iter().map(|(r, a)| (r.engine, a)).collect();
     let defaults = route.schema.defaults(source);
     let notes = fidelity_notes(&route, source, &defaults);
 
     Some(ResolvedRoute {
         route,
         availability,
-        alternates,
         notes,
     })
 }

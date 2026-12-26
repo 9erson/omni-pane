@@ -210,7 +210,7 @@ fn an_overfull_page_is_shrunk_onto_the_paper() {
     let source = omni_core::score::tag_measures(&source);
     let engraving = engrave(&source, &EngraveOptions::default()).unwrap();
     assert_eq!(engraving.page_count(), 2);
-    let boxes = omni_core::score::measure_boxes(&engraving.page_svg(0).unwrap());
+    let boxes = omni_core::score::engraved_page(&engraving.page_svg(0).unwrap()).measures;
     assert_eq!(boxes.last().unwrap().measure, 39);
     for b in boxes {
         assert!(b.x > 0. && b.x + b.width < 1., "{b:?}");
@@ -334,7 +334,7 @@ fn tagged_measures_are_found_on_the_page() {
     let reading = omni_core::score::read(&source);
     let tagged = omni_core::score::tag_measures(&reading.engravable.unwrap());
     let engraving = engrave(&tagged, &EngraveOptions::default()).unwrap();
-    let boxes = omni_core::score::measure_boxes(&engraving.page_svg(0).unwrap());
+    let boxes = omni_core::score::engraved_page(&engraving.page_svg(0).unwrap()).measures;
     let found: Vec<_> = boxes.iter().map(|b| b.measure).collect();
     assert_eq!(found, [0, 1, 2, 3, 6, 7]);
     for pair in boxes.windows(2) {

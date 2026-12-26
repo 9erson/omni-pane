@@ -35,9 +35,7 @@ pub struct EpubBook {
     pub authors: Vec<String>,
     pub language: Option<String>,
     pub publisher: Option<String>,
-    pub identifier: Option<String>,
     pub description: Option<String>,
-    pub opf_path: Option<String>,
     pub chapters: Vec<EpubChapter>,
     pub toc: Vec<TocEntry>,
     pub unsafe_links: usize,
@@ -428,7 +426,6 @@ pub(super) fn parse_package(
         populate_fallback_chapters(&mut book, ordered_names, enabled);
         return Ok(book);
     };
-    book.opf_path = Some(opf_path.clone());
     let opf_dir = parent_dir(&opf_path).to_owned();
 
     // 2. Parse OPF metadata, manifest, and spine.
@@ -478,9 +475,6 @@ pub(super) fn parse_package(
             }
             "publisher" if book.publisher.is_none() => {
                 book.publisher = clean_text_node(&node, 160);
-            }
-            "identifier" if book.identifier.is_none() => {
-                book.identifier = clean_text_node(&node, 160);
             }
             "description" if book.description.is_none() => {
                 book.description = clean_text_node(&node, 512);

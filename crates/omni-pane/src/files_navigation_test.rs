@@ -163,7 +163,7 @@ fn rapid_navigation_settles_on_the_latest_generation(cx: &mut TestAppContext) {
 fn keyboard_navigation_skips_section_headers(cx: &mut TestAppContext) {
     // #239 fix pass: the sidebar tree's Favorites header and workspace
     // divider are display-only rows; plain arrows/Home/End step over them
-    // via `next_selectable_index` so no empty header path ever enters the
+    // so no empty header path ever enters the
     // selection.
     let recorder = Rc::new(RefCell::new(Recorder::default()));
     let (window, files, _root, _sub) = files_window("kbd-headers", recorder, cx);

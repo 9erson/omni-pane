@@ -39,12 +39,6 @@ impl MarkupKind {
             MarkupKind::Note => "note",
         }
     }
-
-    /// Whether the kind anchors to a text selection (so it needs selected
-    /// line rectangles) rather than a free page point.
-    pub fn anchors_to_text(self) -> bool {
-        !matches!(self, MarkupKind::Note)
-    }
 }
 
 impl std::fmt::Display for MarkupKind {
@@ -339,11 +333,6 @@ impl ShapeKind {
             ShapeKind::Text => "Text Box",
             ShapeKind::Loupe => "Loupe",
         }
-    }
-
-    /// Whether the kind drags a corner pair instead of accumulating ink.
-    pub fn is_bounded(self) -> bool {
-        !matches!(self, ShapeKind::Ink | ShapeKind::Polygon)
     }
 
     /// Square and Circle drags keep their extents equal, like holding
@@ -1344,12 +1333,10 @@ mod tests {
     const LETTER: (f64, f64, f64, f64) = (0., 0., 612., 792.);
 
     #[test]
-    fn kind_labels_and_text_anchoring() {
+    fn kind_labels() {
         assert_eq!(MarkupKind::Highlight.label(), "Highlight");
         assert_eq!(MarkupKind::Strikeout.label(), "Strikethrough");
         assert_eq!(MarkupKind::Note.label(), "Note");
-        assert!(MarkupKind::Underline.anchors_to_text());
-        assert!(!MarkupKind::Note.anchors_to_text());
     }
 
     #[test]
@@ -1497,7 +1484,7 @@ mod tests {
     // --- Canvas drawing tools (#443): the pure shape model ---
 
     #[test]
-    fn shape_kinds_name_their_tools_and_drag_families() {
+    fn shape_kinds_name_their_tools() {
         assert_eq!(ShapeKind::Rectangle.label(), "Rectangle");
         assert_eq!(ShapeKind::Square.label(), "Square");
         assert_eq!(ShapeKind::Oval.label(), "Oval");
@@ -1505,11 +1492,6 @@ mod tests {
         assert_eq!(ShapeKind::Line.label(), "Line");
         assert_eq!(ShapeKind::Arrow.label(), "Arrow");
         assert_eq!(ShapeKind::Ink.label(), "Ink");
-        // Bounded kinds drag from one corner to its opposite; ink
-        // accumulates a bounded point list instead.
-        assert!(ShapeKind::Rectangle.is_bounded());
-        assert!(ShapeKind::Arrow.is_bounded());
-        assert!(!ShapeKind::Ink.is_bounded());
     }
 
     #[test]
