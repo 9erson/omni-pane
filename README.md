@@ -86,6 +86,10 @@ Both profiles replace the same locally ad hoc signed bundle, which declares alte
 > [!TIP]
 > See [architecture](docs/architecture.md) for ownership boundaries between the two crates.
 
+### Disk space
+
+Every worktree keeps its own `target/`, several gigabytes each. `scripts/clean-stale-targets.sh` lists the ones idle for two days (`--days N`) and deletes them with `--apply`. It leaves the main checkout and the current worktree alone.
+
 ## Documentation
 
 - [Product brief](docs/product.md) — intended UX and behavior
