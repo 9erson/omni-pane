@@ -369,13 +369,13 @@ fn decode_bytes(bytes: &[u8], index: usize) -> Result<DynamicImage> {
 
 fn write_fast_png(image: &DynamicImage, path: &Path) -> Result<()> {
     let file = File::create(path)?;
-    let writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-    // Up row filter + Fast compression: PNG is still 100% lossless, so decoded
-    // pixels are identical while avoiding the slow multi-filter adaptive search.
+    let writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+    // NoFilter + Fast compression: skips the row-diff filter pass while keeping
+    // PNG 100% lossless, so decoded pixels are identical and encoding is much faster.
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
         writer,
         image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Up,
+        image::codecs::png::FilterType::NoFilter,
     );
     image.write_with_encoder(encoder)?;
     Ok(())
