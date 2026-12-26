@@ -19,8 +19,10 @@ toml = "0.9"
 debug = 0
 incremental = false
 
-# Perf: hot third-party parsers stay optimized in dev builds so debug-run
-# latency matches what users feel (see docs/perf/final.md).
+# Perf: hot third-party code stays optimized in dev and test builds. Parsers so
+# debug-run latency matches what users feel (see docs/perf/final.md); layout,
+# raster, compression and crypto because unoptimized they dominate test time.
+# Costs CPU on a cold build, saves it on every test run.
 [profile.dev.package."serde_json"]
 opt-level = 3
 [profile.dev.package."pulldown-cmark"]
@@ -38,4 +40,60 @@ opt-level = 3
 [profile.dev.package."vtracer"]
 opt-level = 3
 [profile.dev.package."visioncortex"]
+opt-level = 3
+[profile.dev.package."image"]
+opt-level = 3
+[profile.dev.package."tiny-skia"]
+opt-level = 3
+[profile.dev.package."resvg"]
+opt-level = 3
+[profile.dev.package."usvg"]
+opt-level = 3
+[profile.dev.package."fdeflate"]
+opt-level = 3
+[profile.dev.package."miniz_oxide"]
+opt-level = 3
+[profile.dev.package."zlib-rs"]
+opt-level = 3
+[profile.dev.package."flate2"]
+opt-level = 3
+[profile.dev.package."crc32fast"]
+opt-level = 3
+[profile.dev.package."zune-jpeg"]
+opt-level = 3
+[profile.dev.package."zune-core"]
+opt-level = 3
+[profile.dev.package."lopdf"]
+opt-level = 3
+[profile.dev.package."zip"]
+opt-level = 3
+[profile.dev.package."zstd-sys"]
+opt-level = 3
+[profile.dev.package."lzma-rust2"]
+opt-level = 3
+[profile.dev.package."libbz2-rs-sys"]
+opt-level = 3
+[profile.dev.package."sevenz-rust2"]
+opt-level = 3
+[profile.dev.package."sha1"]
+opt-level = 3
+[profile.dev.package."sha2"]
+opt-level = 3
+[profile.dev.package."aes"]
+opt-level = 3
+[profile.dev.package."ring"]
+opt-level = 3
+[profile.dev.package."ttf-parser"]
+opt-level = 3
+[profile.dev.package."rustybuzz"]
+opt-level = 3
+[profile.dev.package."taffy"]
+opt-level = 3
+[profile.dev.package."gpui"]
+opt-level = 3
+[profile.dev.package."gpui-component"]
+opt-level = 3
+[profile.dev.package."ab_glyph"]
+opt-level = 3
+[profile.dev.package."tiff"]
 opt-level = 3

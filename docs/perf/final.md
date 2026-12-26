@@ -31,7 +31,7 @@ Baseline: [baseline.md](baseline.md) (main @ c0abfe52, debug build, harness `car
 
 ## Build-recipe change
 
-`[profile.dev.package."*"] opt-level = 3` for `serde_json`, `pulldown-cmark`, `png` in the root Cargo.toml — keeps hot third-party parsers optimized in dev builds (omni-core itself stays debug). Without it markdown/json-tree rows are dominated by opt-level-0 dep code; with it markdown went 123.5 → 42.8 ms and the image row 403 → 256 ms.
+`[profile.dev.package.<name>] opt-level = 3` for `serde_json`, `pulldown-cmark`, `png` in the root Cargo.toml — keeps hot third-party parsers optimized in dev builds (omni-core itself stays debug). Without it markdown/json-tree rows are dominated by opt-level-0 dep code; with it markdown went 123.5 → 42.8 ms and the image row 403 → 256 ms.
 
 ## Slices and evidence
 
@@ -44,5 +44,5 @@ Baseline: [baseline.md](baseline.md) (main @ c0abfe52, debug build, harness `car
 
 - Find-across-roots scan, PDF text extraction, xlsx load remain unmeasured (bin-only omni-pane crate / libpdfium) — a lib target unblocks them.
 - Directory-tab wall time is GPUI-internal in debug builds; a release-mode measurement suite is the next lever.
-- Deps opt-level for the `image` crate (decode) was not applied — disk space was exhausted during this effort (17.5 GiB was freed by removing the merged slice worktrees); revisit if decode still dominates after the png change.
+- (Since applied, with other hot dependencies, to cut test compute; see the root `Cargo.toml`.) Deps opt-level for the `image` crate (decode) was not applied — disk space was exhausted during this effort (17.5 GiB was freed by removing the merged slice worktrees); revisit if decode still dominates after the png change.
 - Cold start beyond ~230 ms requires gpui-level work (deferred Metal init), outside this workspace.
