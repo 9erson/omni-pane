@@ -5,7 +5,7 @@
 
 use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::{MediaState, Session, Store};
+use omni_core::{Session, Store};
 use std::{fs, io::Write as _, path::PathBuf};
 
 use crate::commands::Command;
@@ -142,10 +142,3 @@ fn odt_tab_opens_the_document_viewer_and_dispatches_shared_verbs(cx: &mut TestAp
         let _ = fs::remove_dir_all(dir);
     }
 }
-
-/// Keep the `MediaState` import honest: the seam under test is the doc
-/// viewer routing for `MediaState::Doc` tabs.
-const _: fn() -> MediaState = || MediaState::Doc {
-    position: Default::default(),
-    zoom: Default::default(),
-};

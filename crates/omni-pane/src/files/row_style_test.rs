@@ -112,7 +112,6 @@ fn state_of(
     section: RowSection,
 ) -> RowSelectionState {
     let i = row_at(files, cx, path, section);
-    cx.update(|cx| files.read(cx).rows[i].section);
     cx.update(|cx| {
         let f = files.read(cx);
         f.row_selection_state(&f.rows[i])

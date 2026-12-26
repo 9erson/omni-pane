@@ -64,7 +64,8 @@ fn every_activation_route_reveals_and_sidebar_opens_skip(cx: &mut TestAppContext
     let id = |cx: &mut TestAppContext, path: &Path| -> Id {
         workspace.read_with(cx, |ws, _| ws.state.tab_for_path(path).expect("tab"))
     };
-    let (tab_a, tab_b) = (id(cx, &a), id(cx, &b));
+    let tab_a = id(cx, &a);
+    id(cx, &b);
     assert_eq!(selected(&workspace, cx), Some(b.clone()), "open");
 
     // Each route lands on the other file, so a skipped reveal shows.
@@ -81,7 +82,6 @@ fn every_activation_route_reveals_and_sidebar_opens_skip(cx: &mut TestAppContext
         act!(|ws, w, cx| ws.run(command, w, cx));
         assert_eq!(selected(&workspace, cx).as_ref(), Some(expected), "{route}");
     }
-    let _ = tab_b;
 
     // Pane focus: split the other file out, then move between panes.
     act!(|ws, w, cx| ws.run(Command::SplitRight, w, cx));

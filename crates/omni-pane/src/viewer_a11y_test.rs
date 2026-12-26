@@ -263,7 +263,6 @@ fn viewer_panels_leave_no_control_unnamed(cx: &mut TestAppContext) {
         run(window, &workspace, command, cx);
         let tree = AccessibilityTree::connect(window, cx);
         let pane = pane(&tree);
-        eprintln!("{file} {command:?}\n{}", pane.outline());
         pane.assert_actionable_nodes_are_named();
         for field in pane
             .all(Role::TextInput)

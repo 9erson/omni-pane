@@ -62,7 +62,6 @@ pub(crate) fn take_reveal_capture() -> Vec<PathBuf> {
     RECORDED_REVEALS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
 }
 
-#[cfg(target_os = "macos")]
 fn reveal_paths(paths: &[&Path]) -> bool {
     use objc2::rc::Retained;
     use objc2_app_kit::NSWorkspace;
@@ -78,11 +77,6 @@ fn reveal_paths(paths: &[&Path]) -> bool {
         return true;
     }
     // Non-UTF-8 or otherwise unrepresentable path: `open -R` fallback.
-    reveal_via_open(paths)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reveal_paths(paths: &[&Path]) -> bool {
     reveal_via_open(paths)
 }
 

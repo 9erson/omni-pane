@@ -25,8 +25,6 @@ use gpui_component::{
 };
 use omni_core::sheet_edit::SheetEdits;
 use omni_core::{MediaState, Resource, viewer::spreadsheet_format_from_extension};
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::BTreeMap,
     fs,
@@ -2916,19 +2914,6 @@ fn perform_save(
 ) -> Result<(), SaveFailure> {
     let bytes = serialize_save(path, loaded, edits, sheet)?;
     crate::save_flow::publish_bytes(path, bytes, Some(Stamp::read(path)), None).map(|_| ())
-}
-
-/// Unique per-invocation temp name beside the target (pid + serial, like
-/// `omni_core::store::save_text`), created exclusive so double-activate saves
-/// can never interleave through a shared fixed name.
-#[cfg(test)]
-fn save_temp_sibling(path: &Path) -> PathBuf {
-    static SAVE_TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
-    path.with_file_name(format!(
-        ".omni-sheet-{}-{}.tmp",
-        std::process::id(),
-        SAVE_TEMP_SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
 }
 
 impl SheetView {
@@ -6004,37 +5989,6 @@ mod tests {
             0,
         )
         .expect_err("formula-free workbooks are still export only");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[::core::prelude::v1::test]
-    fn unique_temp_sibling_beats_a_preempted_name() {
-        let dir = std::env::temp_dir().join(format!("omni-xlsx-tempt-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let path = dir.join("raced.csv");
-        fs::write(&path, "v1").unwrap();
-        // Pre-create exactly the temp name the next export would mint: the
-        // publish must advance past it, never truncate it, and still succeed.
-        let preempted = save_temp_sibling(&path);
-        fs::write(&preempted, b"sentinel-content").unwrap();
-
-        let target = publish_export(&path, 0, Format::Csv, b"v1")
-            .expect("export succeeds past a preempted temp name");
-
-        assert_eq!(fs::read(&target).unwrap(), b"v1");
-        assert_eq!(
-            fs::read(&preempted).unwrap(),
-            b"sentinel-content",
-            "the preempted file must stay untouched"
-        );
-        // No fixed-name temp litter survives the atomic rename.
-        assert!(!dir.read_dir().unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".omni-tmp")
-        }));
         let _ = fs::remove_dir_all(&dir);
     }
 

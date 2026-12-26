@@ -87,13 +87,6 @@ const AUDIO_OUTPUT_UNAVAILABLE: &str = "Audio output unavailable";
 
 const FIXED_TIMELINE_REASON: &str = "Length locked (extra chunks or cues)";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ControlGroupKind {
-    Selection,
-    Playback,
-    File,
-}
-
 /// One button in a labeled group. `visible` resolves the entry's gating
 /// condition against the live state; invisible entries stay in the vector so
 /// tests can pin both membership and the condition that hides them.
@@ -107,7 +100,6 @@ pub(crate) struct AudioControl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlGroup {
-    pub kind: ControlGroupKind,
     pub title: &'static str,
     pub controls: Vec<AudioControl>,
 }
@@ -122,51 +114,8 @@ pub(crate) struct ControlGating {
     markers: bool,
     multi_stream: bool,
     multi_channel: bool,
-    artwork: bool,
     exporting: bool,
     spectrum: bool,
-}
-
-impl ControlGating {
-    pub(crate) fn selection_active(mut self, active: bool) -> Self {
-        self.selection_active = active;
-        self
-    }
-
-    pub(crate) fn loop_active(mut self, active: bool) -> Self {
-        self.loop_active = active;
-        self
-    }
-
-    pub(crate) fn markers(mut self, present: bool) -> Self {
-        self.markers = present;
-        self
-    }
-
-    pub(crate) fn multi_stream(mut self, multi: bool) -> Self {
-        self.multi_stream = multi;
-        self
-    }
-
-    pub(crate) fn multi_channel(mut self, multi: bool) -> Self {
-        self.multi_channel = multi;
-        self
-    }
-
-    pub(crate) fn artwork(mut self, present: bool) -> Self {
-        self.artwork = present;
-        self
-    }
-
-    pub(crate) fn exporting(mut self, active: bool) -> Self {
-        self.exporting = active;
-        self
-    }
-
-    pub(crate) fn spectrum(mut self, on: bool) -> Self {
-        self.spectrum = on;
-        self
-    }
 }
 
 fn entry(
@@ -197,7 +146,6 @@ pub(crate) fn control_groups(gating: ControlGating) -> Vec<ControlGroup> {
         "Set A"
     };
     groups.push(ControlGroup {
-        kind: ControlGroupKind::Selection,
         title: "Selection",
         controls: vec![
             entry("audio-loop", loop_label, AudioCommand::SetLoop, true),
@@ -223,7 +171,6 @@ pub(crate) fn control_groups(gating: ControlGating) -> Vec<ControlGroup> {
         ],
     });
     groups.push(ControlGroup {
-        kind: ControlGroupKind::Playback,
         title: "Playback",
         controls: vec![
             entry(
@@ -251,7 +198,6 @@ pub(crate) fn control_groups(gating: ControlGating) -> Vec<ControlGroup> {
         ],
     });
     groups.push(ControlGroup {
-        kind: ControlGroupKind::File,
         title: "File",
         controls: vec![
             entry(
@@ -2058,7 +2004,7 @@ impl AudioView {
             let generation = self.shell.watch.generation();
             let expected = self.shell.watch.observed();
             if fs::metadata(&path).is_ok_and(|m| m.len() <= 1024 * 1024) {
-                self.finish_edit_load(load_edit(&path, expected), window, cx);
+                self.finish_edit_load(load_edit(&path, expected), cx);
             } else {
                 self.edit_status = Some("Checking WAV for editing…".into());
                 let work = cx
@@ -2066,9 +2012,9 @@ impl AudioView {
                     .spawn(async move { load_edit(&path, expected) });
                 cx.spawn_in(window, async move |weak, cx| {
                     let result = work.await;
-                    let _ = weak.update_in(cx, |this, w, cx| {
+                    let _ = weak.update_in(cx, |this, _, cx| {
                         if this.shell.watch.fresh(generation) && this.edit_buffer.is_none() {
-                            this.finish_edit_load(result, w, cx);
+                            this.finish_edit_load(result, cx);
                         }
                     });
                 })
@@ -2081,7 +2027,6 @@ impl AudioView {
     fn finish_edit_load(
         &mut self,
         result: anyhow::Result<(AudioBuffer, (Stamp, u64))>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
@@ -2411,18 +2356,16 @@ impl AudioView {
             })
     }
 
-    /// Live gating for the Play-mode descriptor — the same flags the flat
-    /// rows read before the grouped regrouping (#429).
     fn play_gating(&self) -> ControlGating {
-        ControlGating::default()
-            .selection_active(self.selection.range_ms().is_some())
-            .loop_active(matches!(self.selection.range_ms(), Some((a, b)) if b > a))
-            .markers(!self.markers.is_empty() || !self.meta.markers.is_empty())
-            .multi_stream(self.meta.streams > 1)
-            .multi_channel(self.meta.channels.unwrap_or_default() > 1)
-            .artwork(self.meta.artwork)
-            .exporting(self.shell.load.exporting.is_some())
-            .spectrum(self.spectrum)
+        ControlGating {
+            selection_active: self.selection.range_ms().is_some(),
+            loop_active: matches!(self.selection.range_ms(), Some((a, b)) if b > a),
+            markers: !self.markers.is_empty() || !self.meta.markers.is_empty(),
+            multi_stream: self.meta.streams > 1,
+            multi_channel: self.meta.channels.unwrap_or_default() > 1,
+            exporting: self.shell.load.exporting.is_some(),
+            spectrum: self.spectrum,
+        }
     }
 
     /// Labeled group rows laid out from the GPUI-free descriptor; each
@@ -3041,7 +2984,7 @@ impl AudioView {
                     let x1 = sel_end * width;
                     paint(x0, 0., (x1 - x0).max(1.), height, accent.opacity(0.18));
                 }
-                let covered = match (&edit_lanes, &wave) {
+                match (&edit_lanes, &wave) {
                     (Some(analysis), _) => {
                         if spectrum {
                             // Edited-buffer spectrogram, full width (#369).
@@ -3078,7 +3021,6 @@ impl AudioView {
                                 }
                             }
                         }
-                        width
                     }
                     (None, Some(wave)) => {
                         if spectrum {
@@ -3094,7 +3036,6 @@ impl AudioView {
                                     }
                                 }
                             }
-                            covered
                         } else {
                             let covered = width * wave.coverage as f32;
                             let h = height / wave.channels.len().max(1) as f32;
@@ -3115,11 +3056,10 @@ impl AudioView {
                                     );
                                 }
                             }
-                            covered
                         }
                     }
-                    (None, None) => width,
-                };
+                    (None, None) => {}
+                }
                 for at in marks {
                     paint(at as f32 / duration as f32 * width, 0., 1., height, muted);
                 }
@@ -3141,7 +3081,6 @@ impl AudioView {
                     }
                 }
                 paint(position * width, 0., 2., height, accent);
-                let _ = covered;
             },
         )
         .absolute()
@@ -4716,7 +4655,6 @@ mod tests {
         markers: bool,
         multi_stream: bool,
         multi_channel: bool,
-        artwork: bool,
         exporting: bool,
         spectrum: bool,
     ) -> ControlGating {
@@ -4726,7 +4664,6 @@ mod tests {
             markers,
             multi_stream,
             multi_channel,
-            artwork,
             exporting,
             spectrum,
         }
@@ -4736,7 +4673,7 @@ mod tests {
     /// membership is per group, in the spec's order, one group per button.
     #[test]
     fn control_groups_pin_play_mode_membership_and_ordering() {
-        let state = gating(true, true, true, true, true, true, true, true);
+        let state = gating(true, true, true, true, true, true, true);
         let groups = control_groups(state);
         let names = |g: &ControlGroup| -> Vec<(&'static str, AudioCommand)> {
             g.controls
@@ -4746,12 +4683,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            groups.iter().map(|g| (g.title, g.kind)).collect::<Vec<_>>(),
-            vec![
-                ("Selection", ControlGroupKind::Selection),
-                ("Playback", ControlGroupKind::Playback),
-                ("File", ControlGroupKind::File),
-            ]
+            groups.iter().map(|g| g.title).collect::<Vec<_>>(),
+            vec!["Selection", "Playback", "File"]
         );
         assert_eq!(
             names(&groups[0]),
@@ -4823,15 +4756,11 @@ mod tests {
 
         // State labels resolve from the same live flags the flat rows used:
         // loop state and spectrogram toggle.
-        let set_b = control_groups(gating(
-            true, false, false, false, false, false, false, false,
-        ));
+        let set_b = control_groups(gating(true, false, false, false, false, false, false));
         assert_eq!(set_b[0].controls[0].label, "Set B");
         assert!(set_b[0].controls[0].visible);
 
-        let spectrum_on = control_groups(gating(
-            false, false, false, false, false, false, false, true,
-        ));
+        let spectrum_on = control_groups(gating(false, false, false, false, false, false, true));
         let playback = &spectrum_on[1];
         assert_eq!(playback.controls[2].label, "Waveform");
         assert_eq!(playback.controls[2].command, AudioCommand::ToggleSpectrum);

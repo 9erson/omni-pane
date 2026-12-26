@@ -223,7 +223,6 @@ impl Workspace {
             // stays authoritative for rename, Inspector and persistence.
             let formatted_title = omni_core::tab_title::format_tab_title(&title);
             let display_title = formatted_title.display;
-            let _title_truncated = formatted_title.truncated;
             let title_tooltip = omni_core::tab_title::tab_title_tooltip(&title).map(|t| {
                 let t = t.to_string();
                 move |window: &mut Window, cx: &mut App| {

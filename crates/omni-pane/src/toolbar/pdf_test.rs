@@ -537,7 +537,6 @@ fn notes_sidebar_keeps_filters_without_tool_strip_or_color_dots(cx: &mut TestApp
     let Some(h) = loaded_pdf(cx, "tb-pdf-notes-clean") else {
         return;
     };
-    let tab = h.current(cx);
     h.run(cx, pdf(PdfCommand::ToggleNotes));
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(h.window.into(), cx);
@@ -561,5 +560,4 @@ fn notes_sidebar_keeps_filters_without_tool_strip_or_color_dots(cx: &mut TestApp
         !buttons.iter().any(|n| n == "Smart Shapes"),
         "tool strip remained in sidebar: {buttons:?}"
     );
-    let _ = tab;
 }

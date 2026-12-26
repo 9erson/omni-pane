@@ -171,9 +171,6 @@ pub(crate) enum CommandScope {
     /// format can store a title heading (DOCX and RTF; ODT refuses a title
     /// at save), so the explicit Title row stays off ODT tabs.
     TitledDocument,
-    /// Edit and save verbs (#542): the active tab is a doc tab. Every doc
-    /// format is editable (#402/#404); per-format refusals surface at save.
-    EditableDocument,
     /// Local speech verbs (#464): the active tab carries readable text —
     /// an editor buffer, or the Doc / Markdown / Pdf / Epub viewers. The
     /// media viewers without readable text, terminals, directories,
@@ -2237,53 +2234,53 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Edit / Preview Document",
         doc(DocCommand::ToggleEdit),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Save Document",
         doc(DocCommand::SaveEdits),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     // #534: draft verbs, live in Edit mode only.
     spec(
         "Undo Document Edit",
         doc(DocCommand::Undo),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Redo Document Edit",
         doc(DocCommand::Redo),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Bold",
         doc(DocCommand::Bold),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Italic",
         doc(DocCommand::Italic),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Underline",
         doc(DocCommand::Underline),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Strikethrough",
         doc(DocCommand::Strikethrough),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Cycle Heading Level",
         doc(DocCommand::CycleHeading),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Toggle List",
         doc(DocCommand::ToggleList),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     // #405: explicit heading and list setters — the same controls the
     // Edit-mode control row dispatches, with an explicit none each. No
@@ -2297,111 +2294,111 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec(
         "Heading 1",
         doc(DocCommand::SetHeading(1)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Heading 2",
         doc(DocCommand::SetHeading(2)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Heading 3",
         doc(DocCommand::SetHeading(3)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Heading 4",
         doc(DocCommand::SetHeading(4)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Heading 5",
         doc(DocCommand::SetHeading(5)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Heading 6",
         doc(DocCommand::SetHeading(6)),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Body Text",
         doc(DocCommand::ClearHeading),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Bulleted List",
         doc(DocCommand::SetListKind(
             omni_core::document_text::ListKind::Bullet,
         )),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Numbered List",
         doc(DocCommand::SetListKind(
             omni_core::document_text::ListKind::Ordered,
         )),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "No List",
         doc(DocCommand::ClearList),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Add Paragraph",
         doc(DocCommand::AddParagraph),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Remove Paragraph",
         doc(DocCommand::RemoveParagraph),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Next Table Cell",
         doc(DocCommand::NextCell),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Previous Table Cell",
         doc(DocCommand::PreviousCell),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Clear Table Cell",
         doc(DocCommand::ClearCell),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Find and Replace in Document…",
         doc(DocCommand::OpenFind),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Find Next in Document",
         doc(DocCommand::FindNext),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Find Previous in Document",
         doc(DocCommand::FindPrevious),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Match Case in Document Find",
         doc(DocCommand::ToggleMatchCase),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Replace Match in Document",
         doc(DocCommand::ReplaceMatch),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Replace All in Document",
         doc(DocCommand::ReplaceAll),
-        CommandScope::EditableDocument,
+        CommandScope::Viewer(ViewerKind::Doc),
     ),
     spec(
         "Document Outline",
@@ -4483,7 +4480,6 @@ pub(crate) fn requires_loaded_view(command: &Command) -> bool {
                     | CommandScope::Markdown
                     | CommandScope::HtmlEditor
                     | CommandScope::Viewer(_)
-                    | CommandScope::EditableDocument
             )
     })
 }
@@ -4523,7 +4519,6 @@ pub(crate) fn scope_applies(
     tab: Option<&Tab>,
     scope: CommandScope,
     sniffed_json_language: Option<&str>,
-    _pathed_json_language: Option<&str>,
     active_path: Option<&Path>,
     files: impl Into<FilesGate>,
     file_targets: &[crate::file_target::FileTarget],
@@ -4631,7 +4626,6 @@ pub(crate) fn scope_applies(
             viewer.is_some_and(|(owner, _)| owner == kind)
                 || kind == ViewerKind::Score && files.score.hosted
         }
-        CommandScope::EditableDocument => viewer.is_some_and(|(kind, _)| kind == ViewerKind::Doc),
         // #464: speech rides the text-bearing surfaces — the omni-core
         // `speech_applies` model is the documented gate; this arm mirrors
         // it over the same answers `scope_applies` already holds.
@@ -4781,7 +4775,6 @@ fn probe_path_facts(kind: ViewerKind, path: &Path) -> GatePathFacts {
 pub(crate) struct TabQuery<'a> {
     pub(crate) tab: Option<&'a Tab>,
     pub(crate) sniffed_json_language: Option<&'a str>,
-    pub(crate) pathed_json_language: Option<&'a str>,
     pub(crate) active_path: Option<&'a Path>,
     pub(crate) files: FilesGate,
     pub(crate) file_targets: &'a [crate::file_target::FileTarget],
@@ -4805,7 +4798,6 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
     let TabQuery {
         tab,
         sniffed_json_language,
-        pathed_json_language,
         active_path,
         files,
         file_targets,
@@ -4913,7 +4905,6 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
             tab,
             CommandScope::Viewer(viewer.kind()),
             sniffed_json_language,
-            pathed_json_language,
             active_path,
             files,
             file_targets,
@@ -4930,7 +4921,6 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
                 tab,
                 spec.scope,
                 sniffed_json_language,
-                pathed_json_language,
                 active_path,
                 files,
                 file_targets,
@@ -4997,7 +4987,6 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
                 tab,
                 spec.scope,
                 sniffed_json_language,
-                pathed_json_language,
                 active_path,
                 files,
                 file_targets,
@@ -5573,7 +5562,6 @@ mod tests {
             &crate::command_registry::TabQuery {
                 tab: Some(&editor),
                 sniffed_json_language: Some("json"),
-                pathed_json_language: Some("text"),
                 ..Default::default()
             },
             &Command::ShowJsonTree
@@ -5582,7 +5570,6 @@ mod tests {
             &crate::command_registry::TabQuery {
                 tab: Some(&editor),
                 sniffed_json_language: Some("text"),
-                pathed_json_language: Some("text"),
                 active_path: Some(Path::new("/tmp/notes.md")),
                 ..Default::default()
             },
@@ -5592,7 +5579,6 @@ mod tests {
             &crate::command_registry::TabQuery {
                 tab: Some(&editor),
                 sniffed_json_language: Some("text"),
-                pathed_json_language: Some("text"),
                 active_path: Some(Path::new("/tmp/notes.md")),
                 ..Default::default()
             },
@@ -5602,7 +5588,6 @@ mod tests {
             &crate::command_registry::TabQuery {
                 tab: Some(&editor),
                 sniffed_json_language: Some("text"),
-                pathed_json_language: Some("text"),
                 active_path: Some(Path::new("/tmp/notes.md")),
                 ..Default::default()
             },

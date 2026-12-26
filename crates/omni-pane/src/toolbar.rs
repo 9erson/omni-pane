@@ -97,14 +97,6 @@ impl Place {
         }
     }
 
-    /// Keeps a direct tool on a narrow row for longer (above 60) or lets it
-    /// move into the `»` menu sooner.
-    #[allow(dead_code, reason = "for the kinds that move in #720-#728")]
-    pub(crate) const fn priority(mut self, priority: u8) -> Self {
-        self.priority = priority;
-        self
-    }
-
     /// Shown only while the tab edits, for tabs with a view switch.
     pub(crate) const fn edit_only(mut self) -> Self {
         self.edit_only = true;

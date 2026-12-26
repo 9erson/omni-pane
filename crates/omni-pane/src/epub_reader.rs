@@ -228,26 +228,6 @@ impl ReaderState {
         true
     }
 
-    /// A scroll over a displayed chapter marks the position dirty (#397)
-    /// and records the new scroll-top. Returns whether anything changed.
-    #[cfg(test)]
-    pub(crate) fn note_scroll(&mut self, scroll_top: f32) -> bool {
-        if !matches!(self.content, ReaderContent::Available(_)) {
-            return false;
-        }
-        let clamped = if scroll_top.is_finite() {
-            scroll_top.max(0.0)
-        } else {
-            0.0
-        };
-        if clamped == self.prefs.last_scroll_offset {
-            return false;
-        }
-        self.prefs.last_scroll_offset = clamped;
-        self.position_dirty = true;
-        true
-    }
-
     /// Consume the dirty flag: `true` exactly once after a navigation or
     /// scroll change, driving the debounced sidecar save.
     pub(crate) fn take_position_dirty(&mut self) -> bool {

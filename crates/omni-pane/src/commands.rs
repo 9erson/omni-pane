@@ -934,11 +934,6 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
                 gpui::SharedString::from("Services"),
                 SystemMenuType::Services,
             ),
-            MenuEntry::Submenu { label, items } => MenuItem::submenu(Menu {
-                disabled: false,
-                name: (*label).into(),
-                items: render_menu_entries(items),
-            }),
             MenuEntry::OpenWithMenu => open_with_menu_item(),
             MenuEntry::ExportMenu => MenuItem::submenu(Menu {
                 disabled: false,
@@ -968,47 +963,36 @@ fn render_menu_entries(entries: &'static [crate::menu_bar::MenuEntry]) -> Vec<Me
         .collect()
 }
 
-/// #325: the native File menu's dynamic `Open With` entry. On macOS a
-/// submenu expanded from [`crate::menu_refresh`]'s cached discovery rows —
+/// #325: the native File menu's dynamic `Open With` entry: a submenu
+/// expanded from [`crate::menu_refresh`]'s cached discovery rows —
 /// every row carries the shared `Run` dispatch path (`OpenWithApp` for a
 /// chosen bundle, `OpenWith` for the `Other…` picker) — and empty cached
 /// rows leave AppKit to gray the submenu out when no applicable target
-/// resolves. Elsewhere it is a direct picker item backed by the default
-/// application handoff.
+/// resolves.
 fn open_with_menu_item() -> MenuItem {
-    #[cfg(target_os = "macos")]
-    {
-        MenuItem::submenu(Menu {
-            disabled: false,
-            name: "Open With".into(),
-            items: crate::menu_refresh::cached_rows()
-                .into_iter()
-                .enumerate()
-                .map(|(index, row)| match row {
-                    crate::open_with::SubmenuItem::App { label, .. } => MenuItem::action(
-                        gpui::SharedString::from(label),
-                        Run {
-                            command: Command::OpenWithApp(index),
-                        },
-                    ),
-                    crate::open_with::SubmenuItem::Separator => MenuItem::separator(),
-                    crate::open_with::SubmenuItem::Other => MenuItem::action(
-                        gpui::SharedString::from(crate::open_with::OTHER_LABEL),
-                        Run {
-                            command: Command::OpenWith,
-                        },
-                    ),
-                })
-                .collect(),
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    MenuItem::action(
-        "Open With…",
-        Run {
-            command: Command::OpenWith,
-        },
-    )
+    MenuItem::submenu(Menu {
+        disabled: false,
+        name: "Open With".into(),
+        items: crate::menu_refresh::cached_rows()
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| match row {
+                crate::open_with::SubmenuItem::App { label, .. } => MenuItem::action(
+                    gpui::SharedString::from(label),
+                    Run {
+                        command: Command::OpenWithApp(index),
+                    },
+                ),
+                crate::open_with::SubmenuItem::Separator => MenuItem::separator(),
+                crate::open_with::SubmenuItem::Other => MenuItem::action(
+                    gpui::SharedString::from(crate::open_with::OTHER_LABEL),
+                    Run {
+                        command: Command::OpenWith,
+                    },
+                ),
+            })
+            .collect(),
+    })
 }
 
 /// Re-install the native menu bar: the only way the `Open With` section
@@ -2196,7 +2180,6 @@ impl Workspace {
                     return;
                 }
                 let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
-                #[cfg(target_os = "macos")]
                 {
                     crate::open_with::pick_and_launch(
                         files.clone(),
@@ -2208,13 +2191,6 @@ impl Workspace {
                                 cx.notify();
                             }
                         },
-                    );
-                }
-                #[cfg(not(target_os = "macos"))]
-                if let Err(err) = omni_core::external_open::open_with_default(&files[0]) {
-                    self.report_failure(
-                        format!("{}: {err}", crate::open_with::failure_message(&files)),
-                        cx,
                     );
                 }
             }
@@ -2232,7 +2208,6 @@ impl Workspace {
                     return;
                 }
                 let files: Vec<_> = targets.iter().map(|t| t.path.clone()).collect();
-                #[cfg(target_os = "macos")]
                 {
                     // The bundle comes from the same cached rows the menu
                     // rendered, so the item the user clicked is the app that
@@ -2775,14 +2750,9 @@ impl Workspace {
                             let edits = view.read(cx).session_edits();
                             let current =
                                 (image_cmd == ImageViewCommand::ExportCurrentPage).then_some(page);
-                            let directory = path
-                                .parent()
-                                .unwrap_or(std::path::Path::new(""))
-                                .to_path_buf();
                             return self.spawn_transform(
                                 "Export pages".into(),
                                 path,
-                                directory,
                                 w,
                                 cx,
                                 move |ctx, source| {
@@ -2841,14 +2811,9 @@ impl Workspace {
                                 return;
                             };
                             let edits = view.read(cx).session_edits();
-                            let directory = path
-                                .parent()
-                                .unwrap_or(std::path::Path::new(""))
-                                .to_path_buf();
                             return self.spawn_transform(
                                 "Export all frames".into(),
                                 path,
-                                directory,
                                 w,
                                 cx,
                                 move |ctx, source| {
@@ -2890,14 +2855,9 @@ impl Workspace {
                                 return;
                             };
                             let edits = view.read(cx).session_edits();
-                            let directory = path
-                                .parent()
-                                .unwrap_or(std::path::Path::new(""))
-                                .to_path_buf();
                             return self.spawn_transform(
                                 "Export frame".into(),
                                 path,
-                                directory,
                                 w,
                                 cx,
                                 move |ctx, source| {
@@ -2989,14 +2949,9 @@ impl Workspace {
                     };
                     let path = view.read(cx).watch_path().to_owned();
                     let out = omni_core::model3d::snapshot_export_path(&path);
-                    let directory = path
-                        .parent()
-                        .unwrap_or(std::path::Path::new(""))
-                        .to_path_buf();
                     return self.spawn_transform(
                         "Export 3D snapshot".into(),
                         path,
-                        directory,
                         w,
                         cx,
                         move |ctx, source| {
@@ -3497,7 +3452,6 @@ impl Workspace {
         &mut self,
         op_label: String,
         source: PathBuf,
-        output_path: PathBuf,
         w: &mut Window,
         cx: &mut Context<Self>,
         job: impl Fn(&omni_core::jobs::JobContext, &std::path::Path) -> Result<String, String>
@@ -3512,6 +3466,10 @@ impl Workspace {
             return;
         }
         let log_op = op_label.clone();
+        let output_path = source
+            .parent()
+            .unwrap_or(std::path::Path::new(""))
+            .to_path_buf();
         let managed = omni_core::jobs::Job::new(
             omni_core::jobs::JobKind::Convert,
             omni_core::jobs::ConcurrencyClass::CpuBounded,
@@ -3834,7 +3792,6 @@ impl Workspace {
             current,
             active,
             sniffed_json_language,
-            pathed_json_language,
             active_path: self.copyable_active_path(current).map(|p| p.as_path()),
             files_gate,
             window: w,
@@ -3843,7 +3800,7 @@ impl Workspace {
             selection_gate: Default::default(),
             md_toolbar,
             convert_source,
-            slideshow_available: self.slideshow_available(cx),
+            slideshow_available: self.slideshow_available(),
             slideshow_active: self.slideshow.active(),
             has_media_tabs: self.has_media_tabs(),
             has_active_jobs: jobs.has_active(),
@@ -3964,7 +3921,6 @@ pub(crate) struct CommandGate<'a> {
     current: Id,
     active: Option<&'a omni_core::Tab>,
     sniffed_json_language: String,
-    pathed_json_language: String,
     active_path: Option<&'a std::path::Path>,
     files_gate: crate::command_registry::FilesGate,
     window: &'a Window,
@@ -4063,7 +4019,6 @@ impl CommandGate<'_> {
                 &TabQuery {
                     tab: self.active,
                     sniffed_json_language: Some(self.sniffed_json_language.as_str()),
-                    pathed_json_language: Some(self.pathed_json_language.as_str()),
                     active_path: self.active_path,
                     files: self.files_gate,
                     // Resolving them stats the paths, so only the rows

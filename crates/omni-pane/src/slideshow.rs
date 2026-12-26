@@ -281,7 +281,7 @@ impl Workspace {
     /// Whether anything can be presented: a palette/menu gate.
     /// Zero-I/O: any Image or PDF tab guarantees at least one slide without
     /// scanning the folder of a lone static image.
-    pub(crate) fn slideshow_available(&self, _cx: &App) -> bool {
+    pub(crate) fn slideshow_available(&self) -> bool {
         self.slideshow.active()
             || self.state.tabs().values().any(|tab| {
                 matches!(

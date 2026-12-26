@@ -2,7 +2,6 @@
 //! it they say so and pass, like the pdfium tests.
 
 use super::*;
-use core::prelude::v1::test;
 
 /// Two measures: beamed eighths with lyrics and a dynamic, then a half note
 /// and a rest, with a forced page break between them when asked.

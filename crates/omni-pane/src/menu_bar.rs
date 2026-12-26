@@ -27,8 +27,7 @@ pub(crate) enum OsEdit {
 
 /// One menu bar entry. Every actionable leaf is a `Command`, guaranteeing the
 /// single shared dispatch path used by shortcuts, the palette and context
-/// menus. `Submenu` is reserved for future grouped static entries;
-/// [`MenuEntry::OpenWithMenu`] is the one dynamic slot.
+/// menus. [`MenuEntry::OpenWithMenu`] is the one dynamic slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum MenuEntry {
     Item {
@@ -39,11 +38,6 @@ pub(crate) enum MenuEntry {
     Separator,
     /// The native AppKit Services submenu (lives inside the app menu).
     Services,
-    #[allow(dead_code)]
-    Submenu {
-        label: &'static str,
-        items: &'static [MenuEntry],
-    },
     /// Dynamic `Open With` slot in the File menu (#325). The descriptor is
     /// static, but the submenu's applications depend on the resolved target
     /// file, so [`crate::commands::build_menus`] expands this variant from
@@ -239,23 +233,6 @@ pub(crate) const fn menu_bar() -> &'static [MenuBarMenu] {
     MENU_BAR
 }
 
-/// Iterate actionable items (including through submenus) in display order.
-/// The dynamic [`MenuEntry::OpenWithMenu`] and [`MenuEntry::ExportMenu`]
-/// slots are skipped: their contents are resolved at install time, not
-/// declared `Command` leaves.
-#[allow(dead_code)]
-pub(crate) fn items<'a>(entries: &'a [MenuEntry]) -> impl Iterator<Item = &'a MenuEntry> {
-    entries.iter().flat_map(|entry| match entry {
-        MenuEntry::Submenu { items: sub, .. } => {
-            Box::new(items(sub)) as Box<dyn Iterator<Item = _>>
-        }
-        MenuEntry::OpenWithMenu | MenuEntry::ExportMenu => {
-            Box::new(std::iter::empty()) as Box<dyn Iterator<Item = _>>
-        }
-        _ => Box::new(std::iter::once(entry)),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,7 +247,6 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 MenuEntry::Item { label, .. } => Some(*label),
-                MenuEntry::Submenu { label, .. } => Some(*label),
                 _ => None,
             })
             .collect()
@@ -535,7 +511,7 @@ mod tests {
     #[test]
     fn every_item_routes_through_the_shared_command_registry() {
         for menu in menus() {
-            for entry in items(&menu.items) {
+            for entry in menu.items.iter() {
                 let MenuEntry::Item {
                     command, os_edit, ..
                 } = entry

@@ -10858,17 +10858,14 @@ mod tests {
         assert_eq!(extract_markup(&worker, 4420).len(), 2);
 
         // Editing the note through the same session path persists.
-        let (note_index, _) = (
-            note.index,
-            mutate(
-                &worker,
-                4420,
-                PageMutation::Annotate(markup::AnnotationEdit::EditText {
-                    page: 0,
-                    index: note.index,
-                    contents: "Revised note".into(),
-                }),
-            ),
+        mutate(
+            &worker,
+            4420,
+            PageMutation::Annotate(markup::AnnotationEdit::EditText {
+                page: 0,
+                index: note.index,
+                contents: "Revised note".into(),
+            }),
         );
         let edited = extract_markup(&worker, 4420);
         assert_eq!(
@@ -10960,7 +10957,6 @@ mod tests {
         assert!(worker.send(WorkerReq::Close { doc_id: 4420 }));
         assert!(worker.send(WorkerReq::Close { doc_id: 4421 }));
         assert!(worker.send(WorkerReq::Close { doc_id: 4422 }));
-        let _ = note_index;
     }
 
     /// Run `body` on the shared engine thread, re-raising its panic here.
@@ -11612,7 +11608,6 @@ mod tests {
     #[gpui::test]
     fn signature_capture_save_places_undoably_and_stays_encrypted(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        use omni_core::pdf_signature::SignatureFont;
         use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
         struct TestKey([u8; 32]);
         impl SignatureKeyProvider for TestKey {
@@ -11776,7 +11771,6 @@ mod tests {
             })
             .unwrap();
         let _ = fs::remove_dir_all(&store_dir);
-        let _ = SignatureFont::default();
     }
 
     #[::core::prelude::v1::test]
@@ -12149,7 +12143,7 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn press(_page: usize, y: f64, platform: bool, shift: bool) -> MouseDownEvent {
+    fn press(y: f64, platform: bool, shift: bool) -> MouseDownEvent {
         MouseDownEvent {
             button: MouseButton::Left,
             position: point(px(20.), px(y as f32)),
@@ -12622,22 +12616,22 @@ mod tests {
                 this.current_page = 2;
 
                 // Plain press selects and re-anchors (and arms a drag).
-                this.rail_press(1, &press(1, 150.0, false, false), window, cx);
+                this.rail_press(1, &press(150.0, false, false), window, cx);
                 assert_eq!(this.rail_selection.selected(), vec![1]);
                 assert!(this.rail_drag.is_some());
 
                 // ⌘-press toggles without re-anchoring or navigating.
-                this.rail_press(3, &press(3, 450.0, true, false), window, cx);
+                this.rail_press(3, &press(450.0, true, false), window, cx);
                 assert_eq!(this.rail_selection.selected(), vec![1, 3]);
                 assert_eq!(this.rail_selection.primary(), Some(3));
 
                 // ⇧-press extends the anchored range.
-                this.rail_press(4, &press(4, 600.0, false, true), window, cx);
+                this.rail_press(4, &press(600.0, false, true), window, cx);
                 assert_eq!(this.rail_selection.selected(), vec![1, 2, 3, 4]);
 
                 // Pressing an unselected row replaces the selection and
                 // arms the drag over it.
-                this.rail_press(0, &press(0, 60.0, false, false), window, cx);
+                this.rail_press(0, &press(60.0, false, false), window, cx);
                 assert_eq!(this.rail_selection.selected(), vec![0]);
 
                 // Dragging past the slop activates the gesture; the drop

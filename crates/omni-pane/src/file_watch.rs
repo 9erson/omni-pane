@@ -243,17 +243,6 @@ impl FileWatch {
         self.generation += 1;
     }
 
-    /// Reset to an unarmed state. Part of the module's lifecycle surface
-    /// (ticket #49); the viewer adapters currently re-arm via set_path.
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        self.path.clear();
-        self.observed = None;
-        self.loaded = None;
-        self.generation += 1;
-        self.target += 1;
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -536,8 +525,6 @@ mod tests {
         assert!(!watch.fresh(tagged), "set-path supersedes in-flight work");
         let new_tagged = watch.generation();
         assert!(watch.fresh(new_tagged));
-        watch.reset();
-        assert!(!watch.fresh(new_tagged), "reset supersedes in-flight work");
     }
 
     #[test]

@@ -96,10 +96,7 @@ impl Workspace {
         self.inspector_sections
     }
 
-    /// The current Get Info inspected-path override (#309, #519), if set.
-    /// Runtime-only: populated by ⌘I / the Explorer menu's Get Info and
-    /// cleared on tab activation or a selection change unless pinned.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn inspected(&self) -> Option<&Path> {
         self.inspected.current()
     }
@@ -892,7 +889,7 @@ impl Workspace {
                 self.explorer
                     .update(cx, |files, cx| files.rename_item(path, &candidate, cx));
             }
-            InlineEditOutcome::CloseRevert | InlineEditOutcome::CloseRevertReport => {}
+            InlineEditOutcome::CloseRevert => {}
             InlineEditOutcome::Editing => {
                 self.inline_rename = Some(rename);
                 return;
@@ -1007,17 +1004,6 @@ impl Workspace {
         self.activate_with_policies(id, OpenFocusPolicy::Always, OpenRevealPolicy::Reveal, w, cx);
     }
 
-    #[allow(dead_code)]
-    fn activate_implicit(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
-        self.activate_with_policies(
-            id,
-            OpenFocusPolicy::Interactive,
-            OpenRevealPolicy::Reveal,
-            w,
-            cx,
-        );
-    }
-
     fn activate_with_policies(
         &mut self,
         id: Id,
@@ -1041,10 +1027,6 @@ impl Workspace {
             .find(|p| p.tabs.contains(&id))
         {
             self.state.activate(p.id, id);
-            self.inspected.on_tab_activated();
-            if !self.inspected.is_pinned() {
-                self.inspected_multi = None;
-            }
             self.focus_current_inner(focus, reveal, w, cx);
         }
     }
@@ -1161,12 +1143,6 @@ impl Workspace {
         self.open_popovers.close();
         self.ensure_visible(w, cx);
         cx.notify();
-    }
-
-    /// Whether any controlled popover is currently registered open.
-    #[allow(dead_code)]
-    pub(super) fn has_open_popovers(&self) -> bool {
-        self.open_popovers.has_open()
     }
 
     /// Tear down the pane `⋯` popover if one is live, notifying the shell
@@ -1873,7 +1849,6 @@ impl Workspace {
             None
         };
         crate::copy_target::resolve_copy_targets(crate::copy_target::CopyTargetInput {
-            explicit: None,
             focused_selection: focused_selection.as_deref(),
             directory_selection: &directory_selection,
             active_path: active_path.as_deref(),
