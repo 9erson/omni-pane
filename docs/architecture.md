@@ -572,6 +572,8 @@ Drawing should wait until the selected shape and selected signature become one c
 
 ## Terminal and web views
 
+A terminal is busy, and closing it asks first, when a process group other than the shell's holds the foreground, or when the shell itself is running something: a shell with a line editor takes the terminal out of line mode to edit at its prompt and puts it back to run a command. Only shells seen editing that way are judged by it, so an idle dash prompt never asks.
+
 Connect a real PTY to alacritty_terminal with a working directory derived from the current context. Keep Wry web content isolated from application commands, filesystem access and the shell. Close native resources when their tabs close.
 
 ## Settings and session storage

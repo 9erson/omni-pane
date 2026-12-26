@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs::File,
     io,
     os::fd::AsRawFd,
@@ -58,6 +59,10 @@ pub(super) struct Session {
     sender: EventLoopSender,
     pid: libc::pid_t,
     master: File,
+    /// The shell was seen waiting in its own line editor, so a terminal in
+    /// line mode means it is running something. Shells without a line editor
+    /// (dash, plain ksh) never set this.
+    edits_lines: Cell<bool>,
 }
 
 impl Session {
@@ -100,6 +105,7 @@ impl Session {
                 sender,
                 pid,
                 master,
+                edits_lines: Cell::new(false),
             },
             rx,
         ))
@@ -117,10 +123,41 @@ impl Session {
     pub(super) fn pid(&self) -> libc::pid_t {
         self.pid
     }
+    /// Whether closing would interrupt something. A command the shell started
+    /// holds the terminal's foreground, but a loop or builtin runs in the
+    /// shell itself, and between its short-lived children nothing else is
+    /// there to see. Shells with a line editor turn the terminal's line mode
+    /// off to edit at the prompt and back on to run what was entered.
+    ///
+    /// Call regularly: it also learns whether this shell edits lines.
     pub fn busy(&self) -> bool {
         // SAFETY: self retains this descriptor until after the call.
         let foreground = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        foreground > 0 && foreground != self.pid
+        if foreground <= 0 {
+            return false;
+        }
+        if foreground != self.pid {
+            return true;
+        }
+        match self.line_mode() {
+            Some(true) => self.edits_lines.get(),
+            Some(false) => {
+                self.edits_lines.set(true);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the terminal hands over input a line at a time.
+    fn line_mode(&self) -> Option<bool> {
+        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: self retains the descriptor, and `modes` is read only when
+        // the call reports that it filled it.
+        unsafe {
+            (libc::tcgetattr(self.master.as_raw_fd(), modes.as_mut_ptr()) == 0)
+                .then(|| modes.assume_init().c_lflag & libc::ICANON != 0)
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -210,6 +247,48 @@ mod tests {
         assert!(text.contains("31 93"), "{text}");
         assert!(cwd_changed);
         assert!(busy);
+    }
+
+    /// A loop's children come and go, and the shell holds the foreground
+    /// between them.
+    #[test]
+    fn a_shell_loop_is_busy_and_an_idle_prompt_is_not() {
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let size = Size(WindowSize {
+                num_lines: 24,
+                num_cols: 80,
+                cell_width: 8,
+                cell_height: 18,
+            });
+            let (session, _events) = Session::start(Path::new("/tmp"), shell, size).unwrap();
+            let wait = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done() {
+                    assert!(Instant::now() < deadline, "{shell}: {what}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let steady = |busy: bool| {
+                (0..100).all(|_| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    session.busy() == busy
+                })
+            };
+            wait("no idle prompt", &|| {
+                session.busy();
+                session.edits_lines.get() && steady(false)
+            });
+            session.write("while true; do date; done\r".into());
+            wait("the loop never looked busy", &|| steady(true));
+            // bash drops a Ctrl-C that lands as a child is already exiting.
+            wait("the prompt still looks busy", &|| {
+                session.write("\x03".into());
+                steady(false)
+            });
+            // A loop of builtins alone starts no process at all.
+            session.write("while true; do :; done\r".into());
+            wait("the builtin loop never looked busy", &|| steady(true));
+        }
     }
 
     /// Prior art for Run Python Script command delivery: the seed built by
