@@ -925,7 +925,10 @@ impl ModelView {
                 }
                 this.annotation_status = Some(match &result {
                     Ok(out) => format!("Saved copy: {}", crate::name(out)),
-                    Err(err) => format!("Save failed: {err}"),
+                    Err(err) => {
+                        crate::save_flow::log_error(this.shell.watch.path(), err);
+                        format!("Save failed: {err}")
+                    }
                 });
                 cx.notify();
             });
@@ -989,6 +992,7 @@ impl ModelView {
                             this.source_status = Some(format!("Saved copy: {}", crate::name(out)));
                         }
                         Err(err) => {
+                            crate::save_flow::log_error(this.shell.watch.path(), err);
                             this.source_status = Some(format!("Save copy failed: {err}"));
                             if first_err.is_none() {
                                 first_err = Some(err.clone());
@@ -1004,6 +1008,7 @@ impl ModelView {
                                 Some(format!("Saved copy: {}", crate::name(out)));
                         }
                         Err(err) => {
+                            crate::save_flow::log_error(this.shell.watch.path(), err);
                             this.annotation_status = Some(format!("Save failed: {err}"));
                             if first_err.is_none() {
                                 first_err = Some(err.clone());
@@ -1585,7 +1590,10 @@ impl ModelView {
                 }
                 this.source_status = Some(match &result {
                     Ok(out) => format!("Saved copy: {}", crate::name(out)),
-                    Err(err) => format!("Save copy failed: {err}"),
+                    Err(err) => {
+                        crate::save_flow::log_error(this.shell.watch.path(), err);
+                        format!("Save copy failed: {err}")
+                    }
                 });
                 cx.notify();
             });

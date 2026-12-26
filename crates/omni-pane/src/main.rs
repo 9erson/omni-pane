@@ -709,7 +709,15 @@ fn main() {
             "omni_pane::main",
             "startup",
             "Omni Pane initialized",
-            Some(serde_json::json!({ "log_level": settings.log_level.as_str() })),
+            // Enough to match this run's events to a macOS crash report.
+            Some(serde_json::json!({
+                "log_level": settings.log_level.as_str(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "executable": std::env::current_exe()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                "pid": std::process::id(),
+            })),
         );
         // Log panics to the local JSONL before the previous hook runs, so a
         // crash leaves a trace in the same file as every other event instead

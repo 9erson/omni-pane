@@ -3553,7 +3553,10 @@ impl ImageView {
                 }
                 this.svg_status = Some(match result {
                     Ok(out) => format!("Saved copy: {}", name(&out)),
-                    Err(err) => format!("Save copy failed: {err}"),
+                    Err(err) => {
+                        crate::save_flow::log_error(&this.path, &err);
+                        format!("Save copy failed: {err}")
+                    }
                 });
                 cx.notify();
             });

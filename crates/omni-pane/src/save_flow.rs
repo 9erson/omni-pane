@@ -158,14 +158,15 @@ pub(crate) fn judge_completion<T>(
     result: Result<(T, Stamp), SaveFailure>,
 ) -> Result<(T, Stamp), SaveFailure> {
     flow.finish();
-    match result {
+    let judged = match result {
         Ok((payload, stamp)) if watch.target() == target => {
             watch.observe(stamp);
             Ok((payload, stamp))
         }
         Ok(_) => Err(SaveFailure::Failed(stale.to_owned())),
         Err(failure) => Err(failure),
-    }
+    };
+    judged.inspect_err(|failure| log_failure(watch.path(), failure))
 }
 
 /// [`judge_completion`] for a copy written beside the document. It held
@@ -180,12 +181,41 @@ pub(crate) fn judge_copy<T>(
     result: Result<T, SaveFailure>,
 ) -> Result<T, SaveFailure> {
     flow.finish();
-    let copy = result?;
-    if watch.target() == target {
-        Ok(copy)
-    } else {
-        Err(SaveFailure::Failed(stale.to_owned()))
+    let judged = result.and_then(|copy| {
+        if watch.target() == target {
+            Ok(copy)
+        } else {
+            Err(SaveFailure::Failed(stale.to_owned()))
+        }
+    });
+    judged.inspect_err(|failure| log_failure(watch.path(), failure))
+}
+
+/// Record a save that did not happen. A format refusing one is deliberate,
+/// so it is a warning; a conflict or an I/O error is an error.
+fn log_failure(path: &Path, failure: &SaveFailure) {
+    match failure {
+        SaveFailure::Refused(reason) => omni_core::observability::warn(
+            "omni_pane::save",
+            "save_refused",
+            format!("Save refused: {reason}"),
+            Some(serde_json::json!({ "path": path.display().to_string() })),
+        ),
+        SaveFailure::Conflict(reason) | SaveFailure::Failed(reason) => log_error(path, reason),
     }
+}
+
+/// The `save_error` event, also for the writers outside this flow.
+pub(crate) fn log_error(path: &Path, error: impl std::fmt::Display) {
+    omni_core::observability::error(
+        "omni_pane::save",
+        "save_error",
+        format!("Save failed: {error}"),
+        Some(serde_json::json!({
+            "path": path.display().to_string(),
+            "error": error.to_string(),
+        })),
+    );
 }
 
 /// The atomic publish the flow owns: conflict guard against the viewer's

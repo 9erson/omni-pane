@@ -2712,10 +2712,13 @@ impl Workspace {
                 .await;
             let _ = weak.update_in(cx, |this, w, cx| match published {
                 Ok(()) => this.promote_import(tab, &path, destination, state, close, w, cx),
-                Err(error) => this.report_failure(
-                    format!("Cannot save {}: {error}", destination.display()),
-                    cx,
-                ),
+                Err(error) => {
+                    crate::save_flow::log_error(&destination, &error);
+                    this.report_failure(
+                        format!("Cannot save {}: {error}", destination.display()),
+                        cx,
+                    );
+                }
             });
         })
         .detach();
