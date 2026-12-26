@@ -677,27 +677,8 @@ fn choose(grids: Vec<Grid>) -> Option<Grid> {
     })
 }
 
-pub(super) fn load(bytes: &[u8]) -> Result<Volume> {
-    if bytes.len() as u64 > VDB_LIMIT {
-        return Err("OpenVDB files are limited to 128 MiB in the viewport.".into());
-    }
-    let (version, grids) = directory(bytes)?;
-    let grid = choose(grids).ok_or("No float or double OpenVDB grid to display.")?;
-    let mut r = Reader {
-        bytes,
-        at: grid.body,
-    };
-    let matrix = transform(&mut r)?;
-    if !matrix.iter().flatten().all(|v| v.is_finite()) {
-        return Err(broken());
-    }
-    let mut decoder = Decoder {
-        grid: &grid,
-        version,
-        background: 0.,
-        budget: MAX_VALUES,
-    };
-    let tree = topology(&mut r, &mut decoder)?;
+/// Active index-space bounds across leaves and active tiles.
+fn grid_bounds(tree: &Tree) -> Result<([i32; 3], [i32; 3])> {
     let mut min = [i32::MAX; 3];
     let mut max = [i32::MIN; 3];
     let extents = tree.leaves.iter().map(|origin| (*origin, LEAF)).chain(
@@ -719,6 +700,104 @@ pub(super) fn load(bytes: &[u8]) -> Result<Volume> {
     if min[0] > max[0] {
         return Err("The OpenVDB grid is empty.".into());
     }
+    Ok((min, max))
+}
+
+fn world_bounds(matrix: &Matrix, min: [i32; 3], max: [i32; 3]) -> ([f32; 3], [f32; 3]) {
+    let corners = (0..8).map(|c| {
+        let at = std::array::from_fn(|i| f64::from(if c >> i & 1 == 0 { min[i] } else { max[i] }));
+        place(matrix, at)
+    });
+    let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for corner in corners {
+        for i in 0..3 {
+            lo[i] = lo[i].min(corner[i]);
+            hi[i] = hi[i].max(corner[i]);
+        }
+    }
+    (lo, hi)
+}
+
+fn box_triangles(lo: [f32; 3], hi: [f32; 3]) -> Vec<[[f32; 3]; 3]> {
+    let c = [
+        [lo[0], lo[1], lo[2]],
+        [hi[0], lo[1], lo[2]],
+        [lo[0], hi[1], lo[2]],
+        [hi[0], hi[1], lo[2]],
+        [lo[0], lo[1], hi[2]],
+        [hi[0], lo[1], hi[2]],
+        [lo[0], hi[1], hi[2]],
+        [hi[0], hi[1], hi[2]],
+    ];
+    vec![
+        [c[0], c[2], c[3]],
+        [c[0], c[3], c[1]],
+        [c[4], c[5], c[7]],
+        [c[4], c[7], c[6]],
+        [c[0], c[1], c[5]],
+        [c[0], c[5], c[4]],
+        [c[2], c[6], c[7]],
+        [c[2], c[7], c[3]],
+        [c[0], c[4], c[6]],
+        [c[0], c[6], c[2]],
+        [c[1], c[3], c[7]],
+        [c[1], c[7], c[5]],
+    ]
+}
+
+/// Fast topology-only bounding-box preview mesh for progressive loading.
+/// Reads directory, transform, and tree topology without decompressing leaf
+/// voxel buffers or running surface nets.
+pub fn preview_bounds(bytes: &[u8]) -> Result<Mesh> {
+    if bytes.len() as u64 > VDB_LIMIT {
+        return Err("OpenVDB files are limited to 128 MiB in the viewport.".into());
+    }
+    let (version, grids) = directory(bytes)?;
+    let grid = choose(grids).ok_or("No float or double OpenVDB grid to display.")?;
+    let mut r = Reader {
+        bytes,
+        at: grid.body,
+    };
+    let matrix = transform(&mut r)?;
+    if !matrix.iter().flatten().all(|v| v.is_finite()) {
+        return Err(broken());
+    }
+    let mut decoder = Decoder {
+        grid: &grid,
+        version,
+        background: 0.,
+        budget: MAX_VALUES,
+    };
+    let tree = topology(&mut r, &mut decoder)?;
+    let (min, max) = grid_bounds(&tree)?;
+    let (lo, hi) = world_bounds(&matrix, min, max);
+    let mut mesh = Mesh::from_triangles(box_triangles(lo, hi)).map_err(str::to_owned)?;
+    mesh.set_bounds(lo, hi).map_err(str::to_owned)?;
+    Ok(mesh)
+}
+
+pub(super) fn load(bytes: &[u8]) -> Result<Volume> {
+    if bytes.len() as u64 > VDB_LIMIT {
+        return Err("OpenVDB files are limited to 128 MiB in the viewport.".into());
+    }
+    let (version, grids) = directory(bytes)?;
+    let grid = choose(grids).ok_or("No float or double OpenVDB grid to display.")?;
+    let mut r = Reader {
+        bytes,
+        at: grid.body,
+    };
+    let matrix = transform(&mut r)?;
+    if !matrix.iter().flatten().all(|v| v.is_finite()) {
+        return Err(broken());
+    }
+    let mut decoder = Decoder {
+        grid: &grid,
+        version,
+        background: 0.,
+        budget: MAX_VALUES,
+    };
+    let tree = topology(&mut r, &mut decoder)?;
+    let (min, max) = grid_bounds(&tree)?;
     let span = (0..3)
         .map(|i| i64::from(max[i]) - i64::from(min[i]))
         .max()
@@ -769,19 +848,7 @@ pub(super) fn load(bytes: &[u8]) -> Result<Volume> {
             Mesh::from_triangles(triangles).map_err(|_| "The OpenVDB grid has no surface.")?;
         if grid.class == GridClass::Fog {
             // Fog reaches past its isosurface: frame every active voxel.
-            let corners = (0..8).map(|c| {
-                let at = std::array::from_fn(|i| {
-                    f64::from(if c >> i & 1 == 0 { min[i] } else { max[i] })
-                });
-                place(&matrix, at)
-            });
-            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-            for corner in corners {
-                for i in 0..3 {
-                    lo[i] = lo[i].min(corner[i]);
-                    hi[i] = hi[i].max(corner[i]);
-                }
-            }
+            let (lo, hi) = world_bounds(&matrix, min, max);
             mesh.set_bounds(lo, hi)?;
         }
         return Ok(Volume {
