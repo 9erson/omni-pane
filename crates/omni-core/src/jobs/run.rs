@@ -91,6 +91,7 @@ impl JobRun {
             guard: Arc::new(guard),
             progress: self.progress,
             log: Arc::default(),
+            message_seq: Arc::default(),
         };
         for (index, source) in self.job.items.iter().enumerate() {
             if context.is_cancelled() {
@@ -132,7 +133,7 @@ impl JobRun {
             outcomes: log.outcomes,
             failed_items,
             cancelled,
-            message: log.message,
+            message: log.message.map(|(_, text)| text),
         }
     }
 
@@ -150,6 +151,7 @@ impl JobRun {
             .min(items);
         let guard = Arc::new(guard);
         let logs: Vec<Arc<Mutex<Log>>> = (0..items).map(|_| Arc::default()).collect();
+        let message_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let failed = Mutex::new(Vec::new());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let finished = std::sync::atomic::AtomicUsize::new(0);
@@ -173,6 +175,7 @@ impl JobRun {
                             guard: Arc::clone(&guard),
                             progress: Arc::clone(&self.progress),
                             log: Arc::clone(&logs[index]),
+                            message_seq: Arc::clone(&message_seq),
                         };
                         context.begin(source, self.stamps.get(index).copied());
                         let before = lock(&context.log).outcomes.len();
@@ -207,12 +210,14 @@ impl JobRun {
             }
         });
         let mut outcomes = Vec::new();
-        let mut message = None;
+        let mut message: Option<(u64, String)> = None;
         for log in &logs {
             let log = lock(log);
             outcomes.extend(log.outcomes.iter().cloned());
-            if log.message.is_some() {
-                message = log.message.clone();
+            if let Some((seq, text)) = &log.message
+                && message.as_ref().is_none_or(|(best, _)| *seq >= *best)
+            {
+                message = Some((*seq, text.clone()));
             }
         }
         let mut failed_items = lock(&failed).drain(..).collect::<Vec<usize>>();
@@ -221,7 +226,7 @@ impl JobRun {
             outcomes,
             failed_items,
             cancelled: cancelled.load(std::sync::atomic::Ordering::Relaxed),
-            message,
+            message: message.map(|(_, text)| text),
         }
     }
 }
@@ -229,7 +234,7 @@ impl JobRun {
 #[derive(Default)]
 struct Log {
     outcomes: Vec<JobItemOutcome>,
-    message: Option<String>,
+    message: Option<(u64, String)>,
 }
 
 /// What a job's work closure can see and report while it runs one item.
@@ -241,6 +246,7 @@ pub struct JobContext {
     guard: Arc<BudgetGuard>,
     progress: SharedProgress,
     log: Arc<Mutex<Log>>,
+    message_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl JobContext {
@@ -376,6 +382,10 @@ impl JobContext {
 
     /// Text shown when the whole job succeeds, instead of the generated one.
     pub fn completion_message(&self, message: impl Into<String>) {
-        lock(&self.log).message = Some(message.into());
+        let seq = self
+            .message_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        lock(&self.log).message = Some((seq, message.into()));
     }
 }
