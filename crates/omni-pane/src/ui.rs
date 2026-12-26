@@ -121,7 +121,10 @@ impl Workspace {
             .gap(px(1.))
             .with_animation(
                 "audio-playing-bars",
-                Animation::new(Duration::from_millis(900)).repeat(),
+                // Capped: uncapped, the bars redraw the window at the display's rate.
+                Animation::new(Duration::from_millis(900))
+                    .repeat()
+                    .with_max_fps(10.),
                 move |el, delta| {
                     let bar = |offset: f32| {
                         let bounce =

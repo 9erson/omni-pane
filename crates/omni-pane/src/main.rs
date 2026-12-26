@@ -144,6 +144,8 @@ mod finder_reveal;
 mod font;
 #[cfg(test)]
 mod font_test;
+#[cfg(test)]
+mod frame_pacing_test;
 mod gestures;
 #[cfg(test)]
 mod hidden_files_test;
