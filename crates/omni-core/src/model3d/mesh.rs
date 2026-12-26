@@ -1,4 +1,34 @@
 //! Geometry only. No paths, file handles or URI resolution.
+
+/// Lightweight summary produced by [`inspect_obj_header`] without parsing
+/// floating-point coordinates or allocating triangles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjHeader {
+    pub vertices: usize,
+    pub faces: usize,
+    pub bytes: usize,
+}
+
+/// Fast single-pass scan of an OBJ byte slice counting `v ` vertex lines and
+/// `f ` face lines so the UI can show mesh size immediately before full parse.
+pub fn inspect_obj_header(bytes: &[u8]) -> ObjHeader {
+    let mut header = ObjHeader {
+        bytes: bytes.len(),
+        ..ObjHeader::default()
+    };
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let end = memchr::memchr(b'\n', &bytes[at..]).map_or(bytes.len(), |rel| at + rel);
+        let line = &bytes[at..end];
+        if line.starts_with(b"v ") || line.starts_with(b"v\t") {
+            header.vertices += 1;
+        } else if line.starts_with(b"f ") || line.starts_with(b"f\t") {
+            header.faces += 1;
+        }
+        at = end.saturating_add(1);
+    }
+    header
+}
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::borrow::Cow;

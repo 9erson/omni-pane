@@ -158,6 +158,12 @@ fn perf_baseline_svg_open_rasterize() {
         ));
     }
     svg.push_str("</svg>");
+    let preview = crate::svg_raster::rasterize_svg_preview(&svg, 256).expect("svg preview");
+    assert!(preview.target.0 <= 256 && preview.capped, "preview capped");
+    bench("svg_open_rasterize_preview", 2, 7, || {
+        let raster = crate::svg_raster::rasterize_svg_preview(&svg, 256).expect("preview");
+        assert!(raster.target.0 > 0, "preview target");
+    });
     let raster = crate::svg_raster::rasterize_svg(&svg).expect("svg fixture rasterizes");
     assert!(raster.target.0 >= 1024, "raster target sane");
     bench("svg_open_rasterize", 2, 7, || {

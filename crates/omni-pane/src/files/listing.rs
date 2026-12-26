@@ -281,6 +281,44 @@ fn row_from_entry(
     row
 }
 
+/// Populate `size`, `bytes`, `modified`, `date`, and bounded sniffed `kind`
+/// for rows originally read with `details = false`. Lets callers render sorted
+/// names immediately from a single `read_dir` and hydrate metadata lazily in
+/// the background without re-reading or re-sorting the directory.
+pub(super) fn populate_row_details(rows: &mut [Row]) {
+    let mut sniff_budget = SNIFF_BUDGET_PER_READ;
+    for row in rows {
+        if !is_entry(row) {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(&row.path) else {
+            continue;
+        };
+        if !row.folder && row.kind == "File" && m.file_type().is_file() && sniff_budget > 0 {
+            sniff_budget -= 1;
+            row.kind = omni_core::viewer::sniff_file_kind(&row.path).to_owned();
+        }
+        if !row.folder {
+            row.size = size(m.len());
+            row.bytes = Some(m.len());
+        }
+        let time = m.mtime();
+        row.modified = Some(time);
+        let mut tm = std::mem::MaybeUninit::uninit();
+        if !unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+            let t = unsafe { tm.assume_init() };
+            row.date = format!(
+                "{:04}-{:02}-{:02}  {:02}:{:02}",
+                t.tm_year + 1900,
+                t.tm_mon + 1,
+                t.tm_mday,
+                t.tm_hour,
+                t.tm_min
+            );
+        }
+    }
+}
+
 /// Live directory-tab footer counts derived purely from the current visible
 /// rows (no filesystem reads): total items (files + subfolders, header or
 /// placeholder rows excluded) and how many of them are dot-prefixed hidden

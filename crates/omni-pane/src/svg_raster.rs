@@ -41,6 +41,33 @@ pub(crate) fn rasterize_svg(text: &str) -> Result<SvgRaster, String> {
     render_tree(tree, size, logical, target, capped)
 }
 
+/// Fast capped preview raster for large SVGs: preserves aspect ratio within
+/// `max_dim × max_dim` so initial paint is fast while full-resolution Retina
+/// rendering can follow on demand or zoom.
+pub(crate) fn rasterize_svg_preview(text: &str, max_dim: u32) -> Result<SvgRaster, String> {
+    let prepared = prepare_source(text)?;
+    let options = svg_usvg_options();
+    let tree = usvg::Tree::from_str(&prepared, &options)
+        .map_err(|err| format!("Unable to parse SVG: {err}"))?;
+    let size = tree.size();
+    let logical = clamp_svg_logical_size(size.width() as f64, size.height() as f64);
+    let max_dim = max_dim.max(1);
+    let longest = logical.0.max(logical.1).max(1);
+    let (target, capped) = if longest > max_dim {
+        let scale = f64::from(max_dim) / f64::from(longest);
+        (
+            (
+                ((f64::from(logical.0) * scale).round() as u32).max(1),
+                ((f64::from(logical.1) * scale).round() as u32).max(1),
+            ),
+            true,
+        )
+    } else {
+        (logical, false)
+    };
+    render_tree(tree, size, logical, target, capped)
+}
+
 /// Rasterize an SVG at an explicit zoom/viewport-planned target (#378). The
 /// target must come from [`omni_core::viewer::plan_svg_zoom_raster_target`],
 /// which already preserves aspect ratio and bounds every axis to

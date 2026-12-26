@@ -155,6 +155,9 @@ pub(crate) struct LoadedSheet {
     pub has_formulas: bool,
     inventory: Inventory,
     delimited: Option<Delimited>,
+    /// True when loaded via the fast head-row streaming preview while the full
+    /// workbook hydrates in the background. Edits/saves are blocked until full.
+    pub preview: bool,
 }
 
 impl LoadedSheet {
@@ -435,6 +438,383 @@ fn format_value(value: &Data) -> Option<SheetCell> {
     })
 }
 
+/// Rows decoded by the fast streaming `.xlsx` preview before the full
+/// workbook hydrates in the background.
+pub(crate) const PREVIEW_ROWS: u32 = 200;
+
+/// Parse an Excel column+row cell reference like `"B5"` into 0-based `(row, col)`.
+fn parse_cell_ref(r: &[u8]) -> Option<(u32, u32)> {
+    let mut col = 0u32;
+    let mut row = 0u32;
+    let mut in_row = false;
+    for &b in r {
+        if !in_row && b.is_ascii_alphabetic() {
+            col = col
+                .checked_mul(26)?
+                .checked_add(u32::from(b.to_ascii_uppercase() - b'A') + 1)?;
+        } else if b.is_ascii_digit() {
+            in_row = true;
+            row = row.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        } else {
+            return None;
+        }
+    }
+    if col == 0 || row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+/// Read the first [`PREVIEW_ROWS`] rows of an `.xlsx`/`.xlsm` sheet directly
+/// via `quick_xml` without loading the entire worksheet XML or invoking
+/// calamine. Falls back to `None` for non-OOXML formats or unreadable parts.
+pub(crate) fn load_workbook_preview(path: &Path, requested_sheet: u32) -> Option<LoadOutcome> {
+    use quick_xml::events::Event;
+    use quick_xml::reader::Reader;
+    use std::io::Read as _;
+
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "xlsx" | "xlsm") {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let file_size = meta.len();
+    let stamp = Stamp::read(path);
+    let file = fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).ok()?;
+
+    // 1. Sheet names + relationship IDs from xl/workbook.xml.
+    let mut wb_xml = Vec::new();
+    archive
+        .by_name("xl/workbook.xml")
+        .ok()?
+        .read_to_end(&mut wb_xml)
+        .ok()?;
+    let mut sheets: Vec<(String, String)> = Vec::new();
+    {
+        let mut reader = Reader::from_reader(&wb_xml[..]);
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                    if e.local_name().as_ref() == b"sheet" =>
+                {
+                    let mut name = String::new();
+                    let mut rid = String::new();
+                    for attr in e.attributes().flatten() {
+                        match attr.key.local_name().as_ref() {
+                            b"name" => {
+                                name = attr
+                                    .decode_and_unescape_value(reader.decoder())
+                                    .ok()?
+                                    .into_owned();
+                            }
+                            b"id" => {
+                                rid = attr
+                                    .decode_and_unescape_value(reader.decoder())
+                                    .ok()?
+                                    .into_owned();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !name.is_empty() {
+                        sheets.push((name, rid));
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(_) => return None,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    if sheets.is_empty() {
+        return None;
+    }
+    let active_sheet = requested_sheet.min((sheets.len() - 1) as u32);
+    let target_rid = &sheets[active_sheet as usize].1;
+    let sheet_names: Vec<String> = sheets.iter().map(|(n, _)| n.clone()).collect();
+
+    // 2. Resolve target worksheet XML path from xl/_rels/workbook.xml.rels.
+    let mut sheet_path = format!("xl/worksheets/sheet{}.xml", active_sheet + 1);
+    if let Ok(mut rels_file) = archive.by_name("xl/_rels/workbook.xml.rels") {
+        let mut rels_xml = Vec::new();
+        if rels_file.read_to_end(&mut rels_xml).is_ok() {
+            let mut reader = Reader::from_reader(&rels_xml[..]);
+            let mut buf = Vec::new();
+            loop {
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                        if e.local_name().as_ref() == b"Relationship" =>
+                    {
+                        let mut id = String::new();
+                        let mut target = String::new();
+                        for attr in e.attributes().flatten() {
+                            match attr.key.local_name().as_ref() {
+                                b"Id" => {
+                                    id = attr
+                                        .decode_and_unescape_value(reader.decoder())
+                                        .ok()?
+                                        .into_owned();
+                                }
+                                b"Target" => {
+                                    target = attr
+                                        .decode_and_unescape_value(reader.decoder())
+                                        .ok()?
+                                        .into_owned();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if &id == target_rid && !target.is_empty() {
+                            let clean = target.trim_start_matches('/');
+                            sheet_path = if clean.starts_with("xl/") {
+                                clean.to_owned()
+                            } else {
+                                format!("xl/{clean}")
+                            };
+                            break;
+                        }
+                    }
+                    Ok(Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+                buf.clear();
+            }
+        }
+    }
+
+    // 3. Lazily stream the first PREVIEW_ROWS rows from the target worksheet.
+    let mut raw_cells: Vec<(u32, u32, String, u8)> = Vec::new();
+    let mut max_row = 0u32;
+    let mut max_col = 0u32;
+    let mut needs_shared_strings = false;
+    {
+        let entry = archive.by_name(&sheet_path).ok()?;
+        let mut reader = Reader::from_reader(std::io::BufReader::new(entry));
+        let mut buf = Vec::new();
+        let mut cur_row: Option<u32> = None;
+        let mut cur_col: u32 = 0;
+        let mut cur_type: u8 = 0; // 0=num, 1=shared string, 2=bool, 3=inline/str, 4=err
+        let mut in_v = false;
+        let mut in_t = false;
+        let mut cur_val = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                    b"row" => {
+                        let mut r_num = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"r" {
+                                r_num = std::str::from_utf8(&attr.value)
+                                    .ok()
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .and_then(|n| n.checked_sub(1));
+                            }
+                        }
+                        let r = r_num.unwrap_or(max_row);
+                        if r >= PREVIEW_ROWS {
+                            break;
+                        }
+                        cur_row = Some(r);
+                    }
+                    b"c" => {
+                        cur_type = 0;
+                        cur_val.clear();
+                        let mut cell_ref = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.local_name().as_ref() {
+                                b"r" => cell_ref = parse_cell_ref(&attr.value),
+                                b"t" => {
+                                    cur_type = match attr.value.as_ref() {
+                                        b"s" => {
+                                            needs_shared_strings = true;
+                                            1
+                                        }
+                                        b"b" => 2,
+                                        b"str" | b"inlineStr" => 3,
+                                        b"e" => 4,
+                                        _ => 0,
+                                    };
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((r, c)) = cell_ref {
+                            if r >= PREVIEW_ROWS {
+                                break;
+                            }
+                            cur_row = Some(r);
+                            cur_col = c;
+                        }
+                    }
+                    b"v" => {
+                        in_v = true;
+                        cur_val.clear();
+                    }
+                    b"t" => {
+                        in_t = true;
+                        cur_val.clear();
+                    }
+                    _ => {}
+                },
+                Ok(Event::Text(ref e)) if in_v || in_t => {
+                    if let Ok(text) = e.unescape() {
+                        cur_val.push_str(&text);
+                    }
+                }
+                Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                    b"v" => in_v = false,
+                    b"t" => in_t = false,
+                    b"c" => {
+                        if let Some(r) = cur_row
+                            && !cur_val.is_empty()
+                        {
+                            max_row = max_row.max(r + 1);
+                            max_col = max_col.max(cur_col + 1);
+                            raw_cells.push((r, cur_col, std::mem::take(&mut cur_val), cur_type));
+                        }
+                        cur_col += 1;
+                    }
+                    b"row" => {
+                        cur_row = None;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) => break,
+                Err(_) => return None,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // 4. Read shared strings only when the preview rows actually referenced them.
+    let mut shared: Vec<String> = Vec::new();
+    if needs_shared_strings && let Ok(ss_entry) = archive.by_name("xl/sharedStrings.xml") {
+        let mut reader = Reader::from_reader(std::io::BufReader::new(ss_entry));
+        let mut buf = Vec::new();
+        let mut in_si = false;
+        let mut in_t = false;
+        let mut cur = String::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                    b"si" => {
+                        in_si = true;
+                        cur.clear();
+                    }
+                    b"t" if in_si => in_t = true,
+                    _ => {}
+                },
+                Ok(Event::Text(ref e)) if in_t => {
+                    if let Ok(text) = e.unescape() {
+                        cur.push_str(&text);
+                    }
+                }
+                Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                    b"t" => in_t = false,
+                    b"si" => {
+                        in_si = false;
+                        shared.push(std::mem::take(&mut cur));
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    let rows = max_row.max(1).min(PREVIEW_ROWS);
+    let cols = max_col.max(1);
+    let mut grid = vec![vec![SheetCell::blank(); cols as usize]; rows as usize];
+    let mut used_cells = 0u64;
+    for (r, c, val, kind_tag) in raw_cells {
+        if r >= rows || c >= cols {
+            continue;
+        }
+        let cell = match kind_tag {
+            1 => {
+                let text = val
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| shared.get(idx))
+                    .cloned()
+                    .unwrap_or(val);
+                SheetCell {
+                    text,
+                    numeric: false,
+                    kind: CellKind::Text,
+                }
+            }
+            2 => {
+                let b = val == "1" || val.eq_ignore_ascii_case("true");
+                SheetCell {
+                    text: if b { "TRUE" } else { "FALSE" }.to_owned(),
+                    numeric: false,
+                    kind: CellKind::Bool(b),
+                }
+            }
+            3 => SheetCell {
+                text: val,
+                numeric: false,
+                kind: CellKind::Text,
+            },
+            4 => SheetCell {
+                text: val,
+                numeric: false,
+                kind: CellKind::Error,
+            },
+            _ => {
+                if let Ok(f) = val.parse::<f64>() {
+                    SheetCell {
+                        text: trim_number(f),
+                        numeric: true,
+                        kind: CellKind::Number(f),
+                    }
+                } else {
+                    SheetCell {
+                        text: val,
+                        numeric: false,
+                        kind: CellKind::Text,
+                    }
+                }
+            }
+        };
+        if !cell.text.is_empty() {
+            used_cells += 1;
+        }
+        grid[r as usize][c as usize] = cell;
+    }
+
+    Some(LoadOutcome {
+        stamp,
+        file_size,
+        result: Ok((
+            active_sheet,
+            Arc::new(LoadedSheet {
+                sheet_names,
+                start: (0, 0),
+                rows,
+                cols,
+                grid,
+                used_cells,
+                container: WorkbookContainer::Xlsx,
+                has_formulas: false,
+                inventory: Inventory::default(),
+                delimited: None,
+                preview: true,
+            }),
+        )),
+    })
+}
+
 fn load_workbook_sheet(path: &Path, requested_sheet: u32) -> LoadOutcome {
     load_with_delimiter(path, requested_sheet, None)
 }
@@ -638,6 +1018,7 @@ fn load_with_delimiter(path: &Path, requested_sheet: u32, delimiter: Option<char
                 has_formulas,
                 inventory,
                 delimited: None,
+                preview: false,
             }),
         )),
     }
@@ -712,6 +1093,7 @@ fn load_delimited_sheet(
                         container: WorkbookContainer::Delimited,
                         has_formulas: false,
                         inventory: Inventory::default(),
+                        preview: false,
                         delimited: Some(Delimited {
                             source: text.into(),
                             delimiter: table.delimiter,
@@ -1891,6 +2273,11 @@ impl SheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.loaded.as_ref().is_some_and(|s| s.preview) {
+            self.save_status = Some("Loading full workbook before editing…".into());
+            cx.notify();
+            return;
+        }
         self.close_editor();
         let (_, r, c) = session.target();
         let value = session.draft().to_owned();
@@ -2592,11 +2979,42 @@ impl SheetView {
         let path = self.path.clone();
         let requested = self.sheet;
         let delimiter = self.delimiter;
+        let try_preview = delimiter.is_none()
+            && matches!(
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
+                Some("xlsx" | "xlsm")
+            );
+        let preview_path = path.clone();
+        let preview_work = try_preview.then(|| {
+            cx.background_executor()
+                .spawn(async move { load_workbook_preview(&preview_path, requested) })
+        });
         let work = cx
             .background_executor()
             .spawn(async move { load_with_delimiter(&path, requested, delimiter) });
 
         cx.spawn_in(window, async move |weak, cx| {
+            if let Some(pw) = preview_work
+                && let Some(preview_outcome) = pw.await
+                && let Ok((active_sheet, sheet_data)) = preview_outcome.result
+            {
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    if !this.shell.watch.fresh(generation) || this.loaded.is_some() {
+                        return;
+                    }
+                    this.sheet = active_sheet;
+                    let cols = sheet_data.cols as usize;
+                    this.col_widths = omni_core::sheet_edit::ColumnWidths::new(cols, COL_WIDTH);
+                    this.loaded = Some(sheet_data);
+                    this.refresh_order();
+                    this.shell.load.file_size = preview_outcome.file_size;
+                    this.shell.load.error = None;
+                    cx.notify();
+                });
+            }
             let outcome = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
                 if !this.shell.watch.fresh(generation) {
@@ -5346,6 +5764,7 @@ mod tests {
             has_formulas: false,
             inventory: Inventory::default(),
             delimited: None,
+            preview: false,
         }
     }
 

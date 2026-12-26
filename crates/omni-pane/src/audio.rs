@@ -721,8 +721,26 @@ struct Waveform {
 // A short Hann-windowed spectrum sampled at each timeline bucket, low to high.
 use omni_core::audio_edit::spectrum_bins as spectrum;
 
+/// Seconds decoded for the fast leading-waveform preview before the full
+/// background peak decode finishes.
+const WAVEFORM_PREVIEW_SECS: u64 = 2;
+
+fn decode_peaks_preview(
+    path: &Path,
+    expected_gen: u64,
+    active_gen: &AtomicU64,
+) -> Option<Waveform> {
+    decode_peaks_inner(
+        path,
+        expected_gen,
+        active_gen,
+        true,
+        Some(WAVEFORM_PREVIEW_SECS),
+    )
+}
+
 fn decode_peaks(path: &Path, expected_gen: u64, active_gen: &AtomicU64) -> Option<Waveform> {
-    decode_peaks_inner(path, expected_gen, active_gen, true)
+    decode_peaks_inner(path, expected_gen, active_gen, true, None)
 }
 
 /// The test seam: `false` forces every packet through the symphonia decoder,
@@ -733,7 +751,7 @@ fn decode_peaks_via_decoder(
     expected_gen: u64,
     active_gen: &AtomicU64,
 ) -> Option<Waveform> {
-    decode_peaks_inner(path, expected_gen, active_gen, false)
+    decode_peaks_inner(path, expected_gen, active_gen, false, None)
 }
 
 fn decode_peaks_inner(
@@ -741,11 +759,12 @@ fn decode_peaks_inner(
     expected_gen: u64,
     active_gen: &AtomicU64,
     fast_pcm: bool,
+    max_secs: Option<u64>,
 ) -> Option<Waveform> {
     let (mut track, params) = open_track(path, None).ok()?;
     let id = track.default_track()?.id;
     let total = params.n_frames.filter(|&n| n > 0)?;
-    let cap = WAVEFORM_MAX_DECODE_SECS * u64::from(params.sample_rate?);
+    let cap = max_secs.unwrap_or(WAVEFORM_MAX_DECODE_SECS) * u64::from(params.sample_rate?);
     let limit = cap.min(total);
     // Little-endian 16-bit PCM carries raw samples in every packet; converting
     // them here skips the codec's per-sample loop entirely.
@@ -2887,11 +2906,24 @@ impl AudioView {
                 let active = this.active_peaks_gen.clone();
                 let path = this.play_path.clone();
                 let stage = this.stage.clone();
+                let preview_path = path.clone();
+                let preview_active = active.clone();
+                let preview_work = cx.background_executor().spawn(async move {
+                    decode_peaks_preview(&preview_path, expected, &preview_active)
+                });
                 let work = cx.background_executor().spawn(async move {
                     let _keep = stage;
                     decode_peaks(&path, expected, &active)
                 });
                 cx.spawn(async move |weak, cx| {
+                    if let Some(preview) = preview_work.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.peaks_generation == expected && this.peaks.is_none() {
+                                this.peaks = Some(Arc::new(preview));
+                                cx.notify();
+                            }
+                        });
+                    }
                     let wave = work.await;
                     let _ = weak.update(cx, |this, cx| {
                         if this.peaks_generation == expected {

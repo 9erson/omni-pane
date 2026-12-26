@@ -57,9 +57,18 @@ fn perf_baseline_dir_tab_open_30k_entries() {
         fs::create_dir_all(dir.join(format!("folder-{i:04}"))).expect("create folder");
     }
 
-    use super::listing::{DirSource as _, FsDirSource, sort_rows};
+    use super::listing::{DirSource as _, FsDirSource, populate_row_details, sort_rows};
     let rows = FsDirSource.read_dir(&dir, false, true).expect("read dir");
     assert_eq!(rows.len(), 30_000, "fixture entry count");
+    bench("dir_tab_open_30k_entries_names_only", 1, 5, || {
+        let rows = FsDirSource.read_dir(&dir, false, false).expect("read dir");
+        assert_eq!(rows.len(), 30_000, "entry count");
+    });
+    bench("dir_tab_open_30k_entries_hydrate_details", 1, 5, || {
+        let mut rows = FsDirSource.read_dir(&dir, false, false).expect("read dir");
+        populate_row_details(&mut rows);
+        assert_eq!(rows.len(), 30_000, "entry count");
+    });
     bench("dir_tab_open_30k_entries", 1, 5, || {
         let mut rows = FsDirSource.read_dir(&dir, false, true).expect("read dir");
         assert_eq!(rows.len(), 30_000, "entry count");

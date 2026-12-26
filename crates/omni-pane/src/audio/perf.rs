@@ -83,6 +83,13 @@ fn perf_baseline_audio_open_peaks_30min() {
     write_wav(&path, 44_100, 30 * 60);
 
     let active = Arc::new(AtomicU64::new(1));
+    let preview = super::decode_peaks_preview(&path, 1, &active);
+    assert!(preview.is_some(), "fixture decodes preview peaks");
+    bench("audio_open_peaks_30min_preview", 1, 5, || {
+        let wave = super::decode_peaks_preview(&path, 1, &active);
+        assert!(wave.is_some(), "decode preview peaks");
+    });
+
     let first = super::decode_peaks(&path, 1, &active);
     assert!(first.is_some(), "fixture decodes into peaks");
 

@@ -52,6 +52,15 @@ fn perf_baseline_xlsx_open_1m_rows() {
     }
     workbook.save(&path).expect("save xlsx fixture");
 
+    let preview = super::load_workbook_preview(&path, 0).expect("preview loads");
+    let (_, sheet) = preview.result.expect("preview ok");
+    assert!(sheet.preview, "marked preview");
+    assert_eq!(sheet.rows, super::PREVIEW_ROWS, "head rows capped");
+    bench("xlsx_open_1m_rows_preview", 1, 5, || {
+        let out = super::load_workbook_preview(&path, 0).expect("preview");
+        assert!(out.result.is_ok(), "preview ok");
+    });
+
     let outcome = super::load_workbook_sheet(&path, 0);
     assert!(
         outcome.result.is_ok(),
