@@ -2144,6 +2144,21 @@ pub(crate) enum DocExport {
     Media,
 }
 
+/// Messages set one after another, each ended as a sentence.
+fn join_sentences(messages: &[String]) -> String {
+    let mut text = String::new();
+    for message in messages {
+        if !text.is_empty() {
+            if !text.ends_with(['.', '!', '?', '…', ':']) {
+                text.push('.');
+            }
+            text.push(' ');
+        }
+        text.push_str(message);
+    }
+    text
+}
+
 impl EditMode {
     fn label(self) -> &'static str {
         match self {
@@ -4755,7 +4770,7 @@ impl Render for DocxView {
                     .py_1()
                     .text_size(px(12.))
                     .bg(cx.theme().muted)
-                    .child(messages.join(" ")),
+                    .child(join_sentences(&messages)),
             );
         }
         body = body.child(div().flex_1().min_h_0().child(content));
@@ -4856,6 +4871,21 @@ mod tests {
     <w:outlineLvl w:val="1"/>
   </w:style>
 </w:styles>"#
+    }
+
+    #[test]
+    fn banner_messages_are_separate_sentences() {
+        let messages = [
+            EditMode::CopyOnly.label().to_owned(),
+            "It has tracked changes.".to_owned(),
+            "Checking…".to_owned(),
+            "Last".to_owned(),
+        ];
+        assert_eq!(
+            join_sentences(&messages),
+            "Simplified editing only · export a copy to keep your changes. \
+             It has tracked changes. Checking… Last"
+        );
     }
 
     #[test]
