@@ -542,7 +542,7 @@ pub struct Files {
     /// emptied the selection, so the rows at completion are no longer
     /// trusted to contain the anchor. `None` unless the deletion of the
     /// selected row is in flight; cleared when its completion runs.
-    pending_trash_advance: Option<Vec<(PathBuf, bool)>>,
+    pending_trash_advance: Option<(SidebarSection, Vec<(PathBuf, bool)>)>,
     /// Pure multi-selection state for directory tabs (#327): the selected
     /// set plus a fixed anchor and primary row. `selected` mirrors the
     /// primary so every single-path consumer keeps working.
@@ -1019,6 +1019,9 @@ impl Files {
         // deleted row. Only the deletion of the selected row advances; an
         // unselected target (the Inspector's Trash row) leaves the
         // selection alone.
+        // Band identity of the doomed row, so a mid-flight click on the
+        // same path in another band still counts as a newer choice.
+        let armed_band = self.row_index(&path).map(|i| self.rows[i].band);
         let armed = if self.selected.as_deref() == Some(path.as_path()) {
             Some(self.trash_advance_candidates(&[path.clone()]))
         } else {
@@ -1031,14 +1034,14 @@ impl Files {
         if let Some(aside) = &self.trash_aside_for_test {
             let op = Operation::TrashAside(path.clone(), aside.join(name(&path)));
             if self.run(op, None, cx) {
-                self.pending_trash_advance = armed;
+                self.pending_trash_advance = armed.and_then(|c| armed_band.map(|b| (b, c)));
             }
             return;
         }
         if let Some(op) = operations::resolve_trash(Some(&path))
             && self.run(op, None, cx)
         {
-            self.pending_trash_advance = armed;
+            self.pending_trash_advance = armed.and_then(|c| armed_band.map(|b| (b, c)));
         }
     }
     /// Duplicate `path` in place with copy-style naming (#294): the shared
@@ -2216,24 +2219,34 @@ impl Files {
     /// on the trashed rows as they render now.
     fn advance_after_trash(
         &mut self,
-        pending: Option<Vec<(PathBuf, bool)>>,
+        pending: Option<(SidebarSection, Vec<(PathBuf, bool)>)>,
         trashed_paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) {
-        let candidates = pending.unwrap_or_else(|| {
-            let nav_rows = self.nav_rows();
-            match omni_core::explorer_keyboard::next_selection_after_trash(&nav_rows, trashed_paths)
-            {
-                Some(c) => vec![c],
-                None => Vec::new(),
-            }
-        });
+        let armed_band = pending.as_ref().map(|(band, _)| *band);
+        let candidates = pending
+            .map(|(_, candidates)| candidates)
+            .unwrap_or_else(|| {
+                let nav_rows = self.nav_rows();
+                match omni_core::explorer_keyboard::next_selection_after_trash(
+                    &nav_rows,
+                    trashed_paths,
+                ) {
+                    Some(c) => vec![c],
+                    None => Vec::new(),
+                }
+            });
         // A row chosen while the deletion ran wins; a selection emptied by
-        // the refresh does not count as a new choice.
-        if let Some(chosen) = self.selected.as_ref()
-            && !trashed_paths.iter().any(|p| p == chosen)
-        {
-            return;
+        // the refresh does not count as a new choice. The same path in a
+        // different band is a different row, so its band must match the
+        // doomed row's to count as no choice.
+        if let Some(chosen) = self.selected.as_ref() {
+            let clicked_away = self
+                .row_index(chosen)
+                .is_some_and(|i| armed_band.is_none_or(|b| self.rows[i].band != b));
+            if clicked_away || !trashed_paths.iter().any(|p| p == chosen) {
+                return;
+            }
         }
         let listed = listing::selectable_paths(&self.rows);
         match candidates.into_iter().find(|(p, _)| listed.contains(p)) {
