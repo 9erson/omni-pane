@@ -100,12 +100,30 @@ fn render_tree(
 
 /// Hands the converters in `omni-core` their SVG renderers.
 /// A `tiny_skia` premultiplied pixmap as a GPUI frame, off the main thread:
-/// un-premultiplied, then swapped to the BGRA layout GPUI expects.
-pub(crate) fn pixmap_to_render_image(pixmap: tiny_skia::Pixmap) -> Arc<RenderImage> {
-    let rgba = omni_core::svg_render::unpremultiplied(pixmap);
-    // The shared helper swaps premultiplied-free RGBA into the BGRA frame
-    // GPUI expects (viewer::rgba_to_bgra_frame).
-    crate::viewer::rgba_to_render_image(rgba)
+/// un-premultiplied and swapped to the BGRA layout GPUI expects in one fused
+/// pass over the buffer, instead of an RGBA round trip plus a second swap.
+pub(crate) fn pixmap_to_render_image(mut pixmap: tiny_skia::Pixmap) -> Arc<RenderImage> {
+    for pixel in pixmap.data_mut().chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha < 255 {
+            let round = alpha / 2;
+            let un = |c: u8| -> u8 {
+                if alpha == 0 {
+                    0
+                } else {
+                    (((u32::from(c) * 255 + round) / alpha).min(255)) as u8
+                }
+            };
+            pixel[0] = un(pixel[0]);
+            pixel[1] = un(pixel[1]);
+            pixel[2] = un(pixel[2]);
+        }
+        // BGRA: GPUI expects the red and blue channels the other way round.
+        pixel.swap(0, 2);
+    }
+    let bgra = image::RgbaImage::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
+        .expect("pixmap dimensions match the buffer");
+    crate::viewer::bgra_to_render_image(bgra)
 }
 
 #[cfg(test)]

@@ -36,6 +36,27 @@ pub const SOURCES: &[FormatId] = &[
 
 type Point = [f32; 3];
 
+/// A cheap multiplicative hasher for 12-byte point keys: the default SipHash
+/// costs more than the dedup itself on half-million-vertex meshes.
+#[derive(Default)]
+struct PointHasher(u64);
+
+impl std::hash::Hasher for PointHasher {
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01B3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 31)
+    }
+}
+
 /// Shared vertices with triangles indexing into them.
 struct Indexed {
     vertices: Vec<Point>,
@@ -44,7 +65,11 @@ struct Indexed {
 
 impl Indexed {
     fn from(mesh: &Mesh) -> Self {
-        let mut seen = HashMap::new();
+        let triangles = mesh.triangles();
+        let mut seen = HashMap::with_capacity_and_hasher(
+            triangles.len(),
+            std::hash::BuildHasherDefault::<PointHasher>::default(),
+        );
         let mut vertices = Vec::new();
         let faces = mesh
             .triangles()
@@ -146,12 +171,15 @@ fn line([x, y, z]: Point) -> String {
 }
 
 fn obj(mesh: &Indexed) -> Vec<u8> {
-    let mut out = String::from("# Omni Pane\n");
+    // One format call per line into a pre-sized buffer: large meshes write
+    // hundreds of thousands of lines.
+    let mut out = String::with_capacity(mesh.vertices.len() * 40 + mesh.faces.len() * 20 + 16);
+    out.push_str("# Omni Pane\n");
     for &v in &mesh.vertices {
-        out.push_str(&format!("v {}\n", line(v)));
+        let _ = std::fmt::write(&mut out, format_args!("v {} {} {}\n", v[0], v[1], v[2]));
     }
-    for [a, b, c] in &mesh.faces {
-        out.push_str(&format!("f {} {} {}\n", a + 1, b + 1, c + 1));
+    for &[a, b, c] in &mesh.faces {
+        let _ = std::fmt::write(&mut out, format_args!("f {} {} {}\n", a + 1, b + 1, c + 1));
     }
     out.into_bytes()
 }

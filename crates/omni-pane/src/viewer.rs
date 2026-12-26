@@ -365,6 +365,13 @@ pub(crate) fn rgba_to_render_image(rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([rgba_to_bgra_frame(rgba, None)]))
 }
 
+/// Wraps a buffer that is already in GPUI's BGRA byte order as a render
+/// image, without a second swap pass (the SVG raster converts premultiplied
+/// RGBA and swaps channels in one fused pass).
+pub(crate) fn bgra_to_render_image(bgra: RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new([Frame::new(bgra)]))
+}
+
 /// Encode oriented pixels back into the source's own format, for the image
 /// edit session's in-place save (#447). JPEG flattens alpha onto white and
 /// re-encodes at the shared [`omni_core::media_transforms::COMPRESS_QUALITY`]

@@ -152,8 +152,22 @@ impl Mesh {
     }
 
     fn obj(&mut self, bytes: &[u8]) -> Option<()> {
-        let mut vertices = Vec::new();
-        for line in std::str::from_utf8(bytes).ok()?.lines() {
+        // One cheap scan for exact preallocation, then a single parse pass:
+        // a 16 MiB OBJ holds hundreds of thousands of vertices and faces.
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut vertex_lines = 0usize;
+        let mut face_lines = 0usize;
+        for line in text.lines() {
+            match line.as_bytes() {
+                [b'v', b' ', ..] => vertex_lines += 1,
+                [b'f', b' ', ..] => face_lines += 1,
+                _ => {}
+            }
+        }
+        let mut vertices = Vec::with_capacity(vertex_lines.min(MAX_VERTICES));
+        self.triangles
+            .reserve(face_lines.min(MAX_TRIANGLES) * 3 / 2);
+        for line in text.lines() {
             let mut words = line.split('#').next()?.split_whitespace();
             match words.next() {
                 Some("v") => {
@@ -163,7 +177,7 @@ impl Mesh {
                     vertices.push(point(&mut words)?);
                 }
                 Some("f") => self.face(words.map(|word| {
-                    let index = word.split('/').next()?.parse::<isize>().ok()?;
+                    let index = face_index(word.split('/').next()?)?;
                     let i = if index < 0 {
                         vertices.len().checked_add_signed(index)?
                     } else {
@@ -179,10 +193,37 @@ impl Mesh {
 }
 fn point<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Point> {
     Some([
-        words.next()?.parse().ok()?,
-        words.next()?.parse().ok()?,
-        words.next()?.parse().ok()?,
+        coordinate(words.next()?)?,
+        coordinate(words.next()?)?,
+        coordinate(words.next()?)?,
     ])
+}
+
+/// Parse one text coordinate. `fast-float` is correctly rounded exactly like
+/// `str::parse`, so every accepted value parses identically; the fallback
+/// covers spellings the fast path refuses (`inf`, `NaN`, overflow exponents).
+fn coordinate(word: &str) -> Option<f32> {
+    fast_float2::parse(word).ok().or_else(|| word.parse().ok())
+}
+
+/// Parse one OBJ face index (`[-+]digits`, optionally with texture/normal
+/// suffixes already split off). Same accepted spellings and results as
+/// `str::parse::<isize>`.
+fn face_index(word: &str) -> Option<isize> {
+    let bytes = word.as_bytes();
+    let (sign, digits) = match bytes.first() {
+        Some(b'-') => (-1i64, &bytes[1..]),
+        Some(b'+') => (1, &bytes[1..]),
+        _ => (1, bytes),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return word.parse().ok();
+    }
+    let mut value: i64 = 0;
+    for &b in digits {
+        value = value.checked_mul(10)?.checked_add(i64::from(b - b'0'))?;
+    }
+    isize::try_from(sign * value).ok()
 }
 fn float3(bytes: &[u8]) -> Option<Point> {
     let mut words = bytes.chunks_exact(4);
@@ -286,7 +327,7 @@ impl Mesh {
                         _ => return None,
                     }
                 } else {
-                    words.next()?.parse().ok()?
+                    coordinate(words.next()?)?
                 };
                 if let Some(i) = ["x", "y", "z"].iter().position(|s| *s == name) {
                     xyz[i] = value;

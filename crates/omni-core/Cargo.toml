@@ -85,6 +85,9 @@ gif = "0.14"
 # Raster -> SVG tracing (#630): pure Rust, MIT/Apache-2.0.
 vtracer = "1"
 lofty = "0.26.0"
+# Fast OBJ coordinate parsing (#perf wave3-P3); already linked by `lofty`.
+# Correctly rounded like `str::parse`, so parse results are identical.
+fast-float2 = "0.2"
 # SVG -> pixels and vector PDF, shared by the app and omni-convert (#647).
 # MIT/Apache-2.0, pure Rust.
 resvg = { version = "0.45.1", default-features = false, features = ["text", "system-fonts", "raster-images"] }

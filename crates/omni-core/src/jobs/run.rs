@@ -72,22 +72,33 @@ impl JobRun {
     }
 
     pub(super) fn run_with(self, guard: BudgetGuard) -> JobReport {
+        // Multi-item batches with no time budget run their items concurrently
+        // on scoped threads. A time budget stays serial: its elapsed clock
+        // assumes items run one after another.
+        if self.job.items.len() > 1 && guard.budget().max_duration.is_none() {
+            return self.run_parallel(guard);
+        }
+        self.run_serial(guard)
+    }
+
+    fn run_serial(self, guard: BudgetGuard) -> JobReport {
         let mut failed_items = Vec::new();
         let mut cancelled = false;
         let mut context = JobContext {
             source: PathBuf::new(),
             stamp: None,
             cancel: self.cancel,
-            guard,
+            guard: Arc::new(guard),
             progress: self.progress,
-            log: Mutex::default(),
+            log: Arc::default(),
         };
         for (index, source) in self.job.items.iter().enumerate() {
             if context.is_cancelled() {
                 cancelled = true;
                 break;
             }
-            context.begin(index, source, self.stamps.get(index).copied());
+            context.begin(source, self.stamps.get(index).copied());
+            lock(&context.progress).completed = index;
             let before = lock(&context.log).outcomes.len();
             let result = match context.guard.add_item() {
                 Ok(()) => catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
@@ -113,12 +124,104 @@ impl JobRun {
             }
             lock(&context.progress).completed = index + 1;
         }
-        let log = context.log.into_inner().unwrap_or_else(|e| e.into_inner());
+        let log = {
+            let mut log = lock(&context.log);
+            std::mem::take(&mut *log)
+        };
         JobReport {
             outcomes: log.outcomes,
             failed_items,
             cancelled,
             message: log.message,
+        }
+    }
+
+    /// Run a batch's items concurrently. Items still start in selection
+    /// order, and once cancellation is observed no further item starts;
+    /// already-started items finish or fail with "Cancelled" and keep
+    /// whatever they published. Outcomes are reported in selection order:
+    /// each item logs into its own slot, merged after the join, so file
+    /// naming, failure lists and history stay deterministic. A completion
+    /// message takes the last one in item order, as the serial run would.
+    fn run_parallel(self, guard: BudgetGuard) -> JobReport {
+        let items = self.job.items.len();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(items);
+        let guard = Arc::new(guard);
+        let logs: Vec<Arc<Mutex<Log>>> = (0..items).map(|_| Arc::default()).collect();
+        let failed = Mutex::new(Vec::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if self.cancel.is_cancelled() {
+                            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(source) = self.job.items.get(index) else {
+                            break;
+                        };
+                        let mut context = JobContext {
+                            source: source.clone(),
+                            stamp: None,
+                            cancel: self.cancel.clone(),
+                            guard: Arc::clone(&guard),
+                            progress: Arc::clone(&self.progress),
+                            log: Arc::clone(&logs[index]),
+                        };
+                        context.begin(source, self.stamps.get(index).copied());
+                        let before = lock(&context.log).outcomes.len();
+                        let result = match context.guard.add_item() {
+                            Ok(()) => {
+                                catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
+                                    .unwrap_or_else(|_| Err("Internal error".into()))
+                            }
+                            Err(exceeded) => Err(exceeded.to_string()),
+                        };
+                        if result.is_err() && context.is_cancelled() {
+                            // Interrupted, not failed: the item has no outcome.
+                            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            let reported = lock(&context.log).outcomes.len() > before;
+                            match result {
+                                Err(message) => context.fail(message),
+                                Ok(()) if !reported => context.fail("Nothing was written".into()),
+                                Ok(()) => {}
+                            }
+                            let failed_item = lock(&context.log).outcomes[before..]
+                                .iter()
+                                .any(|outcome| matches!(outcome, JobItemOutcome::Failed { .. }));
+                            if failed_item {
+                                lock(&failed).push(index);
+                            }
+                        }
+                        lock(&self.progress).completed =
+                            finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    }
+                });
+            }
+        });
+        let mut outcomes = Vec::new();
+        let mut message = None;
+        for log in &logs {
+            let log = lock(log);
+            outcomes.extend(log.outcomes.iter().cloned());
+            if log.message.is_some() {
+                message = log.message.clone();
+            }
+        }
+        let mut failed_items = lock(&failed).drain(..).collect::<Vec<usize>>();
+        failed_items.sort_unstable();
+        JobReport {
+            outcomes,
+            failed_items,
+            cancelled: cancelled.load(std::sync::atomic::Ordering::Relaxed),
+            message,
         }
     }
 }
@@ -135,17 +238,16 @@ pub struct JobContext {
     /// Outer `Some` when the job guards its sources.
     stamp: Option<Option<SourceStamp>>,
     cancel: CancelToken,
-    guard: BudgetGuard,
+    guard: Arc<BudgetGuard>,
     progress: SharedProgress,
-    log: Mutex<Log>,
+    log: Arc<Mutex<Log>>,
 }
 
 impl JobContext {
-    fn begin(&mut self, index: usize, source: &Path, stamp: Option<Option<SourceStamp>>) {
+    fn begin(&mut self, source: &Path, stamp: Option<Option<SourceStamp>>) {
         self.source = source.to_path_buf();
         self.stamp = stamp;
         let mut progress = lock(&self.progress);
-        progress.completed = index;
         progress.fraction = None;
         progress.label = source
             .file_name()
@@ -170,7 +272,7 @@ impl JobContext {
     }
 
     pub fn budget(&self) -> &BudgetGuard {
-        &self.guard
+        &*self.guard
     }
 
     /// Call between steps and return its error: stops on cancellation or an

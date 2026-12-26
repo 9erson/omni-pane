@@ -6060,6 +6060,7 @@ dependencies = [
  "der",
  "dxf",
  "encoding_rs",
+ "fast-float2",
  "flate2",
  "getrandom 0.4.4",
  "gif 0.14.2",

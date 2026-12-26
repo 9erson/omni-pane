@@ -87,6 +87,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package."rustybuzz"]
 opt-level = 3
+# wave3-P3: XML prepare/parse sits on every SVG open and MaterialX inspect;
+# EXIF reads sit on every raster transform.
+[profile.dev.package."roxmltree"]
+opt-level = 3
+[profile.dev.package."kamadak-exif"]
+opt-level = 3
+[profile.dev.package."fast-float2"]
+opt-level = 3
 [profile.dev.package."taffy"]
 opt-level = 3
 [profile.dev.package."gpui"]
