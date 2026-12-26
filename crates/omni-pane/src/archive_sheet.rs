@@ -290,22 +290,16 @@ pub(crate) fn render_overlay_archive(overlay: &Overlay, cx: &mut Context<Workspa
         .when(sheet.unsaved, |el| {
             el.child("Unsaved changes are not included; save first to archive them.")
         })
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    crate::ui::labeled_button("archive-cancel", gpui_component::Size::Small)
-                        .label("Cancel")
-                        .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_cancel(w, cx))),
-                )
-                .child(
-                    crate::ui::labeled_button("archive-create", gpui_component::Size::Small)
-                        .primary()
-                        .label("Create")
-                        .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_run(w, cx))),
-                ),
-        )
+        .child(crate::ui::action_row(vec![
+            crate::ui::labeled_button("archive-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_cancel(w, cx)))
+                .into_any_element(),
+            crate::ui::labeled_button("archive-create", gpui_component::Size::Small)
+                .primary()
+                .label("Create")
+                .on_press(cx.listener(|this, _, w, cx| this.archive_sheet_run(w, cx)))
+                .into_any_element(),
+        ]))
         .into_any_element()
 }

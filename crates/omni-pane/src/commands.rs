@@ -3737,7 +3737,17 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .p_4()
                     .bg(cx.theme().background)
-                    .child(label)
+                    // Spec #773: every dialog title shares this one heading
+                    // style and spacing, set once here.
+                    .child(
+                        div()
+                            .id("workspace-overlay-title")
+                            .role(Role::Heading)
+                            .mb_2()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child(gpui::text!(label)),
+                    )
                     .when_some(
                         match overlay {
                             Overlay::FindRoots(panel) => Some(panel),
