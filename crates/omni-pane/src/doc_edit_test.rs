@@ -271,7 +271,7 @@ fn the_control_matrix_dispatches_identically_across_formats(cx: &mut TestAppCont
         let f = Fixture::editing(cx, format, &["alpha beta", "gamma delta"]);
         // Every new row is registered on every editable format (Title is
         // gated off ODT, which cannot store one).
-        let mut expected = [
+        let expected = [
             DocCommand::SetHeading(2),
             DocCommand::SetHeading(6),
             DocCommand::ClearHeading,
@@ -279,7 +279,6 @@ fn the_control_matrix_dispatches_identically_across_formats(cx: &mut TestAppCont
             DocCommand::SetListKind(ListKind::Ordered),
             DocCommand::ClearList,
         ];
-        expected.sort_by_key(|verb| format!("{verb:?}"));
         let palette: Vec<Command> = f
             .palette(cx)
             .into_iter()

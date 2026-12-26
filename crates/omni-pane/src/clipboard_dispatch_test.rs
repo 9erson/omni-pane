@@ -240,7 +240,7 @@ fn a_png_clipboard_opens_a_dirty_untitled_image_tab(cx: &mut TestAppContext) {
         assert_eq!(ws.state.tabs().len(), before + 1);
         let id = ws.state.current();
         let tab = ws.state.tab(id).expect("new tab is active");
-        let Resource::Media { path, state } = &tab.resource else {
+        let Resource::Media { path, state: _ } = &tab.resource else {
             panic!("the import is a media tab: {tab:?}");
         };
         assert!(
@@ -248,7 +248,6 @@ fn a_png_clipboard_opens_a_dirty_untitled_image_tab(cx: &mut TestAppContext) {
             "the tab opens over the staged file: {path:?}"
         );
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
-        let _ = state;
         // The unsaved import is dirty from birth: the strip dot, the close
         // prompt and Save As all key off this judgment.
         assert!(

@@ -1725,7 +1725,6 @@ impl ModelView {
 
     // --- #457 accessors for the shell-level verbs --------------------------
 
-    /// The pixels of the frame currently on screen, for Export Snapshot.
     /// Whether Export Mesh As… has geometry to read (#646). USDZ has no
     /// parser of its own; ModelIO reads it. Other ModelIO-only formats are
     /// not conversion sources.
@@ -1736,6 +1735,7 @@ impl ModelView {
                 && !model3d::model_io_format(self.metadata.format))
     }
 
+    /// The pixels of the frame currently on screen, for Export Snapshot.
     pub(super) fn snapshot_frame(&self) -> Option<Arc<image::RgbaImage>> {
         self.snapshot_rgba.clone()
     }

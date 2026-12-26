@@ -122,7 +122,7 @@ impl Workspace {
         focus.focus(window, cx);
         self.set_overlay(Overlay::ImagesPdf(ImagesPdfSheet {
             paths,
-            schema: route.schema,
+            schema: route.schema.clone(),
             values: OptionValues::new(),
             focus,
         }));

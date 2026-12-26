@@ -302,9 +302,8 @@ impl Browser {
             ));
             self.address
                 .update(cx, |input, cx| input.set_text(query, window, cx));
-            let target = url.clone();
             if let Some(web) = &self.web {
-                let _ = web.read(cx).raw().load_url(&target);
+                let _ = web.read(cx).raw().load_url(&url);
             }
         }
         cx.notify();
@@ -322,9 +321,8 @@ impl Browser {
             cx.notify();
             return;
         }
-        let url = value.to_string();
         if let Some(web) = &self.web {
-            if let Err(err) = web.read(cx).raw().load_url(&url) {
+            if let Err(err) = web.read(cx).raw().load_url(value) {
                 self.error = Some(err.to_string());
             } else {
                 self.error = None;

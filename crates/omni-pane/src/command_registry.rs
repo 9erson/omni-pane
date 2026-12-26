@@ -5383,11 +5383,8 @@ mod tests {
 
     #[test]
     fn word_edit_and_save_commands_apply_only_on_doc_tabs() {
-        let dir = std::env::temp_dir().join(format!("omni-word-cmds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let docx_path = dir.join("doc.docx");
-        std::fs::write(&docx_path, b"stub").unwrap();
-        let doc_tab = media(docx_path, ViewerKind::Doc);
+        // Gating reads extensions only; no file on disk is needed.
+        let doc_tab = media("/tmp/omni-word-cmds/doc.docx", ViewerKind::Doc);
         let editor = tab(Resource::Editor(1));
         let image_tab = media("/tmp/a.png", ViewerKind::Image);
         for cmd in [doc(DocCommand::ToggleEdit), doc(DocCommand::SaveEdits)] {
@@ -5397,7 +5394,6 @@ mod tests {
             assert!(!applies(None, &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// #402: shared doc rows (edit/preview, save, zoom) apply on every doc
@@ -5405,14 +5401,9 @@ mod tests {
     /// stay off `.odt` tabs.
     #[test]
     fn docx_only_rows_apply_on_docx_tabs_and_stay_off_odt_tabs() {
-        let dir = std::env::temp_dir().join(format!("omni-odt-cmds-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let docx_path = dir.join("report.docx");
-        std::fs::write(&docx_path, b"stub").unwrap();
-        let odt_path = dir.join("notes.odt");
-        std::fs::write(&odt_path, b"stub").unwrap();
-        let docx_tab = media(docx_path, ViewerKind::Doc);
-        let odt_tab = media(odt_path, ViewerKind::Doc);
+        // Gating reads extensions only; no file on disk is needed.
+        let docx_tab = media("/tmp/omni-odt-cmds/report.docx", ViewerKind::Doc);
+        let odt_tab = media("/tmp/omni-odt-cmds/notes.odt", ViewerKind::Doc);
         for cmd in [
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
@@ -5430,7 +5421,6 @@ mod tests {
             assert!(!applies(Some(&odt_tab), &cmd), "{cmd:?} on odt");
             assert!(!applies(None, &cmd));
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -5754,23 +5744,10 @@ mod palette_parity_tests {
                 .filter(|(_, c, _)| *c == command)
                 .map(|&(key, _, context)| (key, context))
                 .collect();
-            match verb {
-                VideoCommand::PlayPause => {
-                    assert_eq!(bindings, [("space", "VideoViewer && !Input")])
-                }
-                VideoCommand::SeekBackward
-                | VideoCommand::SeekForward
-                | VideoCommand::SeekTo(_)
-                | VideoCommand::SetTrimStart
-                | VideoCommand::SetTrimEnd
-                | VideoCommand::ClearTrim
-                | VideoCommand::Trim
-                | VideoCommand::ExtractAudio
-                | VideoCommand::CaptureFrame
-                | VideoCommand::ConvertToMp4
-                | VideoCommand::ExportGif
-                | VideoCommand::AddSubtitles
-                | VideoCommand::Watermark => assert!(bindings.is_empty()),
+            if verb == VideoCommand::PlayPause {
+                assert_eq!(bindings, [("space", "VideoViewer && !Input")]);
+            } else {
+                assert!(bindings.is_empty());
             }
         }
     }

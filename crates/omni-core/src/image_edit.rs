@@ -641,14 +641,11 @@ pub fn hit_test_crop_handle(rect: CropRect, at: (f64, f64), tolerance: f64) -> O
         (right, bottom, CropHandle::BottomRight),
         (f64::from(rect.x), bottom, CropHandle::BottomLeft),
     ];
-    if corners
-        .iter()
-        .any(|(cx, cy, _)| near(at.0, *cx) && near(at.1, *cy))
+    if let Some((_, _, handle)) = corners
+        .into_iter()
+        .find(|(cx, cy, _)| near(at.0, *cx) && near(at.1, *cy))
     {
-        return corners
-            .into_iter()
-            .find(|(cx, cy, _)| near(at.0, *cx) && near(at.1, *cy))
-            .map(|(_, _, handle)| handle);
+        return Some(handle);
     }
     let within = |low: f64, high: f64, v: f64| v >= low - tol && v <= high + tol;
     if near(at.0, f64::from(rect.x)) && within(f64::from(rect.y), bottom, at.1) {
@@ -1002,15 +999,9 @@ impl AdjustSize {
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
-        let old = self.dpi;
+        // Physical field values keep their printed size; only the pixels
+        // they map to change.
         self.dpi = dpi.max(1);
-        if self.dpi != old {
-            // Physical field values keep their printed size: re-derive them
-            // from the pixel base at the new resolution.
-            if self.unit != ImageSizeUnit::Pixels && self.unit != ImageSizeUnit::Percent {
-                self.set_unit(self.unit);
-            }
-        }
     }
 
     pub fn set_locked(&mut self, locked: bool) {

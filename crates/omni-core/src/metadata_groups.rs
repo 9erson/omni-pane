@@ -255,12 +255,10 @@ fn inspect_file_with_limit(path: &std::path::Path, limit: u64) -> ImageInsight {
         return ImageInsight::default();
     }
     if meta.len() > limit {
-        let mib = limit / (1024 * 1024);
-        let notice = if mib > 0 {
-            format!("Not inspected (image exceeds {mib} MiB)")
-        } else {
-            format!("Not inspected (image exceeds {limit} bytes)")
-        };
+        let notice = format!(
+            "Not inspected (image exceeds {} MiB)",
+            limit / (1024 * 1024)
+        );
         return ImageInsight {
             rows: vec![("GPS".into(), String::new()), ("Status".into(), notice)],
             ..ImageInsight::default()

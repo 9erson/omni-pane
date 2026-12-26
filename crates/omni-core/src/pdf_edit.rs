@@ -534,19 +534,13 @@ pub struct PdfEditSession {
 impl PdfEditSession {
     /// A fresh session over `entries` (as loaded or as restored from disk).
     pub fn new(entries: Vec<PdfPageEntry>) -> Self {
+        let state = SessionState {
+            pages: entries,
+            ..SessionState::default()
+        };
         Self {
-            baseline: SessionState {
-                pages: entries.clone(),
-                markup_epoch: 0,
-                form_values: Default::default(),
-                form_epoch: 0,
-            },
-            state: SessionState {
-                pages: entries,
-                markup_epoch: 0,
-                form_values: Default::default(),
-                form_epoch: 0,
-            },
+            baseline: state.clone(),
+            state,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }

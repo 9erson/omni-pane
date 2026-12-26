@@ -1185,6 +1185,7 @@ pub fn engine_choices(
         return Vec::new();
     };
     let mut engines: Vec<EngineTier> = registry_routes()
+        .to_vec()
         .into_iter()
         .filter(|route| {
             route.operation == operation
@@ -1226,7 +1227,7 @@ pub const fn native_macos_available() -> bool {
 }
 
 /// All registered routes in the central Conversion Registry.
-pub fn registry_routes() -> Vec<ConversionRoute> {
+pub fn registry_routes() -> &'static [ConversionRoute] {
     routes::all_routes()
 }
 
@@ -1382,6 +1383,7 @@ pub fn resolve_route_with_platform(
     native_macos: bool,
 ) -> Option<ResolvedRoute> {
     let candidates: Vec<(ConversionRoute, EngineAvailability)> = registry_routes()
+        .to_vec()
         .into_iter()
         .filter(|route| {
             route.operation == operation && route.target == target && route.supports_source(source)

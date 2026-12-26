@@ -362,8 +362,7 @@ impl Parser<'_> {
 
     fn text(&mut self, text: &str) {
         match self.state.target {
-            Target::Skip | Target::ListDefinition | Target::ListOverride => {}
-            Target::Fonts => {}
+            Target::Skip | Target::ListDefinition | Target::ListOverride | Target::Fonts => {}
             Target::Colors => {
                 for _ in text.matches(';') {
                     let color = match std::mem::take(&mut self.color) {
@@ -460,9 +459,7 @@ impl Parser<'_> {
                 self.text(&String::from_utf16_lossy(&units));
             }
         }
-        let high = self.high_surrogate;
         self.skip = self.state.fallback;
-        self.high_surrogate = high;
     }
 
     // -- Controls ------------------------------------------------------------

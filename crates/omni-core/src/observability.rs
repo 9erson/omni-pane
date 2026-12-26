@@ -190,22 +190,19 @@ impl Logger {
         } else {
             None
         };
-        let mut sink = None;
-        let mut open_failure = None;
-        if let Some((path, max_bytes)) = sink_request {
+        let sink = sink_request.and_then(|(path, max_bytes)| {
             match FileSink::open(path.clone(), max_bytes) {
-                Ok(opened) => sink = Some(opened),
+                Ok(opened) => Some(opened),
                 Err(error) => {
                     // File logging is unavailable; surface that on stderr so
                     // the loss of local logs is not silent.
-                    open_failure = Some(sink_open_failure_event(&path, &error));
+                    let event = sink_open_failure_event(&path, &error);
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "{}", format_jsonl(&event));
+                    None
                 }
             }
-        }
-        if let Some(event) = &open_failure {
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(stderr, "{}", format_jsonl(event));
-        }
+        });
         Self {
             config: Mutex::new(config),
             file: Mutex::new(sink),
