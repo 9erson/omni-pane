@@ -456,7 +456,7 @@ fn found_signatures(input: &[u8]) -> Vec<Found> {
 }
 
 /// The first signature's DER and the bytes it signs, for outside checking.
-#[doc(hidden)]
+#[cfg(test)]
 pub fn signed_parts(input: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     found_signatures(input)
         .iter()

@@ -1002,7 +1002,8 @@ fn main() {
     ));
 
     registry.push(entry("pdf_merge_normalized", 100usize, || {
-        let (out, pages) = pdf_merge::merge(&merge_plan, &|_| Ok(())).expect("merge normalized");
+        let (out, pages) =
+            pdf_merge::merge(&merge_plan, &|_| Ok(()), &mut Vec::new()).expect("merge normalized");
         assert_eq!(pages, 100);
         assert!(!out.is_empty());
     }));

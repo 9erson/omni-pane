@@ -859,7 +859,8 @@ impl Session {
     }
 
     /// Return the most recently active directory tab id, if tracked.
-    pub fn last_active_directory_tab(&self) -> Option<Id> {
+    #[cfg(test)]
+    fn last_active_directory_tab(&self) -> Option<Id> {
         self.last_active_dir_tab
     }
 

@@ -65,17 +65,10 @@ fn unchanged(input: &MergeInput) -> Result<(), String> {
     ))
 }
 
-/// The merged document. `progress` runs before each input and stops the work
-/// with its error.
+/// The merged document, also listing what the inputs had that the result
+/// does not. `progress` runs before each input and stops the work with its
+/// error; callers that do not surface losses pass an empty buffer.
 pub fn merge(
-    plan: &MergePlan,
-    progress: &dyn Fn(usize) -> Result<(), String>,
-) -> Result<(Vec<u8>, usize), String> {
-    merge_noting(plan, progress, &mut Vec::new())
-}
-
-/// [`merge`], also listing what the inputs had that the result does not.
-fn merge_noting(
     plan: &MergePlan,
     progress: &dyn Fn(usize) -> Result<(), String>,
     losses: &mut Vec<&'static str>,
@@ -130,7 +123,7 @@ fn run(ctx: &JobContext, plan: &MergePlan) -> Result<(), String> {
         }
         Ok(())
     };
-    let (bytes, pages) = merge_noting(plan, &progress, &mut losses)?;
+    let (bytes, pages) = merge(plan, &progress, &mut losses)?;
     let stem = first
         .file_stem()
         .and_then(|s| s.to_str())

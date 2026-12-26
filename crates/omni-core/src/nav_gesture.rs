@@ -135,11 +135,6 @@ impl NavGestureState {
         }
     }
 
-    /// Whether a hold is currently in flight (test/inspection aid).
-    pub fn is_holding(&self) -> bool {
-        self.active.is_some()
-    }
-
     /// The active hold's generation token, if any. The host matches its
     /// expiry timer against this so a stale timer cannot open a menu for a
     /// hold that has since been replaced or cancelled.
@@ -167,7 +162,7 @@ mod tests {
                 generation: 0
             }
         );
-        assert!(!s.is_holding());
+        assert!(s.active_generation().is_none());
     }
 
     #[test]
@@ -196,7 +191,10 @@ mod tests {
             s.release(500 + HOLD_THRESHOLD_MS + 50),
             NavGestureAction::None
         );
-        assert!(!s.is_holding(), "expired hold clears on release");
+        assert!(
+            s.active_generation().is_none(),
+            "expired hold clears on release"
+        );
     }
 
     #[test]
@@ -216,7 +214,7 @@ mod tests {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
         s.cancel();
-        assert!(!s.is_holding());
+        assert!(s.active_generation().is_none());
         assert_eq!(s.release(500), NavGestureAction::None);
         assert_eq!(s.expire(5000), NavGestureAction::None);
     }
@@ -268,7 +266,7 @@ mod tests {
         let mut s = NavGestureState::new();
         press_back(&mut s, 0);
         s.menu_opened(NavArrow::Forward);
-        assert!(!s.is_holding());
+        assert!(s.active_generation().is_none());
         assert_eq!(s.release(5000), NavGestureAction::None);
     }
 
@@ -290,7 +288,10 @@ mod tests {
             NavGestureAction::OpenHistoryMenu { .. }
         ));
         s.menu_opened(NavArrow::Back);
-        assert!(!s.is_holding(), "the late release must be inert");
+        assert!(
+            s.active_generation().is_none(),
+            "the late release must be inert"
+        );
         assert_eq!(s.release(HOLD_THRESHOLD_MS + 10), NavGestureAction::None);
     }
 }

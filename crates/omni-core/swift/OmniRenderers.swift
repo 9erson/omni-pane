@@ -229,19 +229,6 @@ public func omniRealityCreate(
     return reply.wait()
 }
 
-/// For the tests: whether a value sent after the wait gave up is freed, and
-/// one sent in time is not. Call off the main thread.
-@_cdecl("omni_reply_frees_late_values")
-public func omniReplyFreesLateValues() -> Bool {
-    var freed: [Int] = []
-    let late = Reply<Int> { freed.append($0) }
-    guard late.wait(seconds: 0) == nil else { return false }
-    late.send(1)
-    let prompt = Reply<Int> { freed.append($0) }
-    prompt.send(2)
-    return prompt.wait(seconds: 0) == 2 && freed == [1]
-}
-
 @_cdecl("omni_reality_render")
 public func omniRealityRender(
     _ handle: UnsafeMutableRawPointer, _ view: UnsafePointer<Float>, _ size: Int,

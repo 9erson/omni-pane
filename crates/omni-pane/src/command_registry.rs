@@ -187,15 +187,13 @@ pub(crate) struct FilesGate {
     pub(crate) score: crate::score_source::ScoreGate,
 }
 
-/// A selection implies a surface to hold it.
-impl From<bool> for FilesGate {
-    fn from(selection: bool) -> Self {
-        Self {
-            selection,
-            surface: selection,
-            archive_listing: false,
-            score: Default::default(),
-        }
+#[cfg(test)]
+fn gate(selection: bool) -> FilesGate {
+    // The historical bool shorthand: a selection implies its surface.
+    FilesGate {
+        selection,
+        surface: selection,
+        ..Default::default()
     }
 }
 
@@ -4575,10 +4573,9 @@ pub(crate) fn scope_applies(
     scope: CommandScope,
     sniffed_json_language: Option<&str>,
     active_path: Option<&Path>,
-    files: impl Into<FilesGate>,
+    files: FilesGate,
     file_targets: &[crate::file_target::FileTarget],
 ) -> bool {
-    let files = files.into();
     let explorer_selection = files.selection;
     let is_editor = matches!(
         tab,
@@ -5513,7 +5510,7 @@ mod tests {
         assert!(command_applies(
             &crate::command_registry::TabQuery {
                 tab: Some(&image),
-                files: (true).into(),
+                files: gate(true),
                 ..Default::default()
             },
             &Command::DeleteFile
@@ -5715,7 +5712,7 @@ mod palette_parity_tests {
             ("Open Enclosing Folder", Command::DirectoryUp),
         ] {
             assert_eq!(palette_label(&command), Some(label));
-            assert!(!applies(&command, true.into()));
+            assert!(!applies(&command, gate(true)));
         }
     }
 
@@ -5728,7 +5725,7 @@ mod palette_parity_tests {
             ("Close Tabs to the Right", Command::CloseTabsRight),
         ] {
             assert_eq!(palette_label(&command), Some(label));
-            assert!(applies(&command, false.into()));
+            assert!(applies(&command, gate(false)));
         }
         assert!(palette_iter().all(|(_, command)| !matches!(
             command,
@@ -5788,7 +5785,7 @@ mod palette_parity_tests {
             ("Redo", Command::Redo, "cmd-shift-z"),
         ] {
             assert_eq!(palette_label(&command), Some(label));
-            assert!(!applies(&command, true.into()));
+            assert!(!applies(&command, gate(true)));
             assert!(!requires_loaded_view(&command));
             assert!(
                 GLOBAL_SHORTCUTS
@@ -5803,7 +5800,7 @@ mod palette_parity_tests {
     fn toggle_word_wrap_is_an_unbound_editor_row() {
         let command = Command::ToggleWordWrap;
         assert_eq!(palette_label(&command), Some("Toggle Word Wrap"));
-        assert!(!applies(&command, true.into()));
+        assert!(!applies(&command, gate(true)));
         assert!(requires_loaded_view(&command));
         assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
     }
@@ -5821,8 +5818,8 @@ mod palette_parity_tests {
             ("Terminal Here", Command::TerminalHere),
         ] {
             assert_eq!(palette_label(&command), Some(label));
-            assert!(applies(&command, true.into()));
-            assert!(!applies(&command, false.into()));
+            assert!(applies(&command, gate(true)));
+            assert!(!applies(&command, gate(false)));
         }
     }
 }
@@ -5871,7 +5868,7 @@ mod copy_path_tests {
                 assert!(command_applies(
                     &crate::command_registry::TabQuery {
                         tab: Some(&t),
-                        files: (true).into(),
+                        files: gate(true),
                         ..Default::default()
                     },
                     &cmd

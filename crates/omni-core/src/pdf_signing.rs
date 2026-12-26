@@ -12,8 +12,12 @@ use p12_keystore::KeyStore;
 use ring::{rand::SystemRandom, signature};
 use std::time::SystemTime;
 
+#[cfg(test)]
 pub use cms::{timestamp_reply, tsa_token};
+#[cfg(test)]
 pub use document::{SignOptions, VisibleSignature, sign, signed_parts, verify};
+#[cfg(not(test))]
+pub use document::{SignOptions, VisibleSignature, sign, verify};
 
 /// The private key algorithms this can sign with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

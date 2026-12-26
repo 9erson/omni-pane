@@ -2347,7 +2347,7 @@ fn a_save_of_an_assigned_fixture_embeds_the_profile(_cx: &mut TestAppContext) {
     // assignment re-tags sRGB rather than re-embedding a stale tag.
     let edits = omni_core::image_edit::ImageEdits::default();
     let p3 = omni_core::image_colorsync::named_space_icc_data("kCGColorSpaceDisplayP3").unwrap();
-    let retagged = crate::viewer::inject_color_profile_for_test(
+    let retagged = crate::viewer::inject_color_profile(
         png.clone(),
         "PNG",
         &edits,

@@ -454,16 +454,6 @@ impl ConvertSheet {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn build_field_inputs_for_test(
-    schema: &OptionSchema,
-    values: &OptionValues,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) -> BTreeMap<&'static str, FieldInputs> {
-    build_field_inputs(schema, values, window, cx)
-}
-
 fn build_target_focus(
     targets: &[TargetOption],
     existing: &BTreeMap<FormatId, gpui::FocusHandle>,
@@ -481,7 +471,7 @@ fn build_target_focus(
         .collect()
 }
 
-fn build_field_inputs(
+pub(crate) fn build_field_inputs(
     schema: &OptionSchema,
     values: &OptionValues,
     window: &mut Window,

@@ -922,7 +922,8 @@ fn main() {
         wrap: true,
         size: None,
     };
-    let (_, merge_pages) = pdf_merge::merge(&merge_plan, &|_| Ok(())).expect("merge fixture");
+    let (_, merge_pages) =
+        pdf_merge::merge(&merge_plan, &|_| Ok(()), &mut Vec::new()).expect("merge fixture");
     assert_eq!(merge_pages, 500, "merged page count");
 
     let compare_pairs = pdf_compare::compare_text(&compare_a, &compare_b)
@@ -1173,7 +1174,8 @@ fn main() {
 
     // --- PDF assembly workflows (lopdf, no engine needed) ---
     registry.push(entry("pdf_merge_5x100p", merge_pages, || {
-        let (bytes, pages) = pdf_merge::merge(&merge_plan, &|_| Ok(())).expect("merge");
+        let (bytes, pages) =
+            pdf_merge::merge(&merge_plan, &|_| Ok(()), &mut Vec::new()).expect("merge");
         assert_eq!(pages, 500, "merged page count");
         assert!(!bytes.is_empty(), "merged bytes");
     }));
