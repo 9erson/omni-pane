@@ -69,9 +69,8 @@ pub fn read_odt(bytes: &[u8]) -> Result<OdtDocument> {
         "Not an OpenDocument text file (mimetype {mimetype:?})"
     );
     let content = read_member(&mut archive, CONTENT_XML)?;
-    let content = std::str::from_utf8(&content)
-        .map_err(|_| anyhow::anyhow!("content.xml is not valid UTF-8"))?
-        .to_owned();
+    let content = String::from_utf8(content)
+        .map_err(|_| anyhow::anyhow!("content.xml is not valid UTF-8"))?;
     // Named styles live here; without it only automatic styles can hide text.
     let common = read_member(&mut archive, STYLES_XML)
         .ok()
@@ -158,9 +157,13 @@ pub(crate) fn styles_of(xml: &str) -> Result<Styles> {
 
 /// `(is paragraph family, style name)` to whether the style hides its text,
 /// if it says, and its parent style.
-type Visibility = std::collections::HashMap<(bool, String), (Option<bool>, Option<String>)>;
+type Visibility<'a> = std::collections::HashMap<(bool, &'a str), (Option<bool>, Option<&'a str>)>;
 
-fn read_visibility(root: roxmltree::Node, container: &str, out: &mut Visibility) {
+fn read_visibility<'a, 'i>(
+    root: roxmltree::Node<'a, 'i>,
+    container: &str,
+    out: &mut Visibility<'a>,
+) {
     for styles in root
         .children()
         .filter(|n| n.has_tag_name((NS_OFFICE, container)))
@@ -180,24 +183,25 @@ fn read_visibility(root: roxmltree::Node, container: &str, out: &mut Visibility)
                 .filter(|n| n.has_tag_name((NS_STYLE, "text-properties")))
                 .find_map(|n| n.attribute((NS_TEXT, "display")))
                 .map(|display| display == "none");
-            let parent = style
-                .attribute((NS_STYLE, "parent-style-name"))
-                .map(str::to_owned);
-            out.insert((family == "paragraph", name.to_owned()), (hidden, parent));
+            let parent = style.attribute((NS_STYLE, "parent-style-name"));
+            out.insert((family == "paragraph", name), (hidden, parent));
         }
     }
 }
 
 /// The first style along the parent chain that says, if any.
-fn hides(styles: &Visibility, paragraph: bool, name: Option<&str>) -> Option<bool> {
-    let mut name = name?.to_owned();
+fn hides<'a>(styles: &Visibility<'a>, paragraph: bool, name: Option<&'a str>) -> Option<bool> {
+    if styles.is_empty() {
+        return None;
+    }
+    let mut name = name?;
     // Bounded, so a cyclic chain ends.
     for _ in 0..32 {
         let (hidden, parent) = styles.get(&(paragraph, name))?;
         if hidden.is_some() {
             return *hidden;
         }
-        name = parent.clone()?;
+        name = (*parent)?;
     }
     None
 }
@@ -214,6 +218,7 @@ pub(crate) fn parse_with_frames(xml: &str) -> Result<(OdtDocument, FrameOffsets)
 fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameOffsets)> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|err| anyhow::anyhow!("content.xml is malformed: {err}"))?;
+    let common_doc = common.and_then(|xml| roxmltree::Document::parse(xml).ok());
     let root = doc.root_element();
     ensure!(
         root.has_tag_name((NS_OFFICE, "document-content")),
@@ -221,7 +226,7 @@ fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameO
     );
     let styles = read_styles(root);
     let mut visibility = Visibility::new();
-    if let Some(common) = common.and_then(|xml| roxmltree::Document::parse(xml).ok()) {
+    if let Some(common) = common_doc.as_ref() {
         read_visibility(common.root_element(), "styles", &mut visibility);
     }
     read_visibility(root, "automatic-styles", &mut visibility);
@@ -237,7 +242,7 @@ fn parse_package(xml: &str, common: Option<&str>) -> Result<(OdtDocument, FrameO
         styles: &styles,
         first_id: root.id().get_usize(),
         omissions: Vec::new(),
-        blocks: Vec::new(),
+        blocks: Vec::with_capacity(64),
         frames: Vec::new(),
         frame_offsets: FrameOffsets::new(),
         truncated: false,
@@ -403,7 +408,7 @@ struct BodyParser<'a> {
     frames: Vec<Block>,
     frame_offsets: FrameOffsets,
     truncated: bool,
-    visibility: Visibility,
+    visibility: Visibility<'a>,
     /// Whether the inline content being read is hidden.
     hiding: bool,
     hidden: std::collections::HashSet<usize>,
@@ -479,7 +484,7 @@ impl<'a> BodyParser<'a> {
         self.push_block(block);
     }
 
-    fn heading_of(&mut self, node: &roxmltree::Node) -> Block {
+    fn heading_of(&mut self, node: &roxmltree::Node<'a, '_>) -> Block {
         let raw = node
             .attribute((NS_TEXT, "outline-level"))
             .and_then(|value| value.trim().parse::<u8>().ok())
@@ -494,7 +499,7 @@ impl<'a> BodyParser<'a> {
         }
     }
 
-    fn walk_body(&mut self, parent: &roxmltree::Node) {
+    fn walk_body(&mut self, parent: &roxmltree::Node<'a, '_>) {
         for node in parent.children() {
             if !node.is_element() || self.truncated {
                 continue;
@@ -530,7 +535,7 @@ impl<'a> BodyParser<'a> {
         }
     }
 
-    fn walk_list(&mut self, list: &roxmltree::Node, level: u8, inherited: Option<&str>) {
+    fn walk_list(&mut self, list: &roxmltree::Node<'a, '_>, level: u8, inherited: Option<&str>) {
         let style = list
             .attribute((NS_TEXT, "style-name"))
             .map(str::to_owned)
@@ -572,7 +577,7 @@ impl<'a> BodyParser<'a> {
             .unwrap_or(ListKind::Bullet)
     }
 
-    fn walk_table(&mut self, table: &roxmltree::Node) {
+    fn walk_table(&mut self, table: &roxmltree::Node<'a, '_>) {
         let mut rows: Vec<Vec<Cell>> = Vec::new();
         for node in table.children().filter(|node| node.is_element()) {
             if node.has_tag_name((NS_TABLE, "table-row")) {
@@ -597,7 +602,7 @@ impl<'a> BodyParser<'a> {
         self.push_block(Block::Table { rows, source });
     }
 
-    fn table_row(&mut self, row: &roxmltree::Node) -> Vec<Cell> {
+    fn table_row(&mut self, row: &roxmltree::Node<'a, '_>) -> Vec<Cell> {
         if is_repeated(row) {
             self.omits("repeated table cells");
         }
@@ -651,7 +656,7 @@ impl<'a> BodyParser<'a> {
     }
 
     /// One paragraph's runs; the list mark comes from the enclosing list.
-    fn paragraph_of(&mut self, node: &roxmltree::Node, list: Option<ListMark>) -> Paragraph {
+    fn paragraph_of(&mut self, node: &roxmltree::Node<'a, '_>, list: Option<ListMark>) -> Paragraph {
         Paragraph {
             runs: self.inline_runs(node),
             list,
@@ -662,24 +667,22 @@ impl<'a> BodyParser<'a> {
     /// Collects the bounded inline content of one paragraph or heading: text
     /// nodes, styled spans, web links, tabs, line breaks and multi-space
     /// runs. Everything else omits with a label and skips.
-    fn inline_runs(&mut self, node: &roxmltree::Node) -> Vec<Run> {
+    fn inline_runs(&mut self, node: &roxmltree::Node<'a, '_>) -> Vec<Run> {
         let mut base = RunStyle::default();
-        if let Some(style) = node
-            .attribute((NS_TEXT, "style-name"))
-            .and_then(|name| self.styles.paragraph.get(name))
-        {
+        let style_name = node.attribute((NS_TEXT, "style-name"));
+        if let Some(style) = style_name.and_then(|name| self.styles.paragraph.get(name)) {
             style.text.apply(&mut base);
         }
         // The field may sit inside a span or link; one belonging to a nested
         // paragraph (a note or text box) hides only that paragraph.
         let forced = node.descendants().any(|field| {
-            field.has_tag_name((NS_TEXT, "hidden-paragraph"))
+            field.is_element()
+                && field.has_tag_name((NS_TEXT, "hidden-paragraph"))
                 && field.attribute((NS_TEXT, "is-hidden")) == Some("true")
                 && field.ancestors().skip(1).find(|ancestor| {
                     ancestor.has_tag_name((NS_TEXT, "p")) || ancestor.has_tag_name((NS_TEXT, "h"))
                 }) == Some(*node)
         });
-        let style_name = node.attribute((NS_TEXT, "style-name"));
         self.hiding = forced || hides(&self.visibility, true, style_name) == Some(true);
         let mut runs = Vec::new();
         // Leading white space collapses away like any other run of it.
@@ -691,7 +694,7 @@ impl<'a> BodyParser<'a> {
 
     fn inline_into(
         &mut self,
-        node: &roxmltree::Node,
+        node: &roxmltree::Node<'a, '_>,
         style: &RunStyle,
         runs: &mut Vec<Run>,
         space: &mut bool,
@@ -806,15 +809,29 @@ fn is_repeated(node: &roxmltree::Node) -> bool {
 /// arrive as `text:s`.
 fn collapse_space(text: &str, space: &mut bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+    let bytes = text.as_bytes();
+    let mut chunk_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            if chunk_start < i {
+                out.push_str(&text[chunk_start..i]);
+            }
             if !std::mem::replace(space, true) {
                 out.push(' ');
             }
+            i += 1;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            chunk_start = i;
         } else {
             *space = false;
-            out.push(ch);
+            i += 1;
         }
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&text[chunk_start..]);
     }
     out
 }
@@ -852,24 +869,7 @@ fn staged<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Resul
 /// Refuses models a save cannot honestly store: unsupported control
 /// characters, non-web links, and title-level headings.
 fn validate_model(model: &Document) -> Result<()> {
-    let mut runs = Vec::new();
-    for block in &model.blocks {
-        ensure!(
-            !matches!(block, Block::Heading { level: 0, .. }),
-            "Title-style headings cannot be stored in ODT"
-        );
-        match block {
-            Block::Table { rows, .. } => {
-                for cell in rows.iter().flatten() {
-                    for paragraph in &cell.paragraphs {
-                        runs.extend(paragraph.runs.iter());
-                    }
-                }
-            }
-            block => runs.extend(block.runs().unwrap_or_default()),
-        }
-    }
-    for run in &runs {
+    let check_run = |run: &Run| -> Result<()> {
         ensure!(
             storable_text(run.as_text()),
             "Remove unsupported control characters before saving"
@@ -879,6 +879,29 @@ fn validate_model(model: &Document) -> Result<()> {
                 href.starts_with("http://") || href.starts_with("https://"),
                 "Only web links can be stored in an ODT document"
             );
+        }
+        Ok(())
+    };
+    for block in &model.blocks {
+        ensure!(
+            !matches!(block, Block::Heading { level: 0, .. }),
+            "Title-style headings cannot be stored in ODT"
+        );
+        match block {
+            Block::Table { rows, .. } => {
+                for cell in rows.iter().flatten() {
+                    for paragraph in &cell.paragraphs {
+                        for run in &paragraph.runs {
+                            check_run(run)?;
+                        }
+                    }
+                }
+            }
+            block => {
+                for run in block.runs().unwrap_or_default() {
+                    check_run(run)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1002,7 +1025,7 @@ fn read_member<R: std::io::Read + std::io::Seek>(
     let mut entry = archive
         .by_name(name)
         .with_context(|| format!("Missing package member {name}"))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((entry.size() as usize).min(64 * 1024 * 1024));
     entry.read_to_end(&mut bytes)?;
     Ok(bytes)
 }

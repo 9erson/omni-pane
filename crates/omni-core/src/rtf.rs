@@ -176,9 +176,9 @@ pub fn read_rtf(bytes: &[u8]) -> Result<RtfDocument> {
             font: 0,
             definition: 0,
         },
-        stack: Vec::new(),
+        stack: Vec::with_capacity(32),
         properties: Properties::default(),
-        pending: Vec::new(),
+        pending: Vec::with_capacity(256),
         high_surrogate: None,
         skip: 0,
         code_page: encoding_rs::WINDOWS_1252,
@@ -193,13 +193,15 @@ pub fn read_rtf(bytes: &[u8]) -> Result<RtfDocument> {
         overrides: HashMap::new(),
         instruction: String::new(),
         link: Vec::new(),
-        runs: Vec::new(),
+        runs: Vec::with_capacity(16),
         cell: Vec::new(),
         row: Vec::new(),
         rows: Vec::new(),
         text_len: 0,
         out: RtfDocument {
-            model: Document::default(),
+            model: Document {
+                blocks: Vec::with_capacity((bytes.len() / 512).min(MAX_BLOCKS)),
+            },
             omissions: Vec::new(),
             truncated: bytes.len() > MAX_BYTES,
         },
@@ -218,9 +220,9 @@ impl Parser<'_> {
     fn run(&mut self) {
         let mut stopped = false;
         while let Some(&byte) = self.bytes.get(self.at) {
-            self.at += 1;
             match byte {
                 b'{' => {
+                    self.at += 1;
                     self.flush();
                     self.skip = 0;
                     if self.stack.len() >= MAX_DEPTH {
@@ -230,6 +232,7 @@ impl Parser<'_> {
                     self.stack.push(self.state.clone());
                 }
                 b'}' => {
+                    self.at += 1;
                     self.flush();
                     self.skip = 0;
                     self.close_group();
@@ -240,9 +243,33 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                b'\\' => self.control(),
-                b'\r' | b'\n' => {}
-                byte => self.byte(byte),
+                b'\\' => {
+                    self.at += 1;
+                    self.control();
+                }
+                b'\r' | b'\n' => {
+                    self.at += 1;
+                }
+                _ => {
+                    let start = self.at;
+                    let mut end = start + 1;
+                    while let Some(&b) = self.bytes.get(end) {
+                        if matches!(b, b'{' | b'}' | b'\\' | b'\r' | b'\n') {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    self.at = end;
+                    let len = end - start;
+                    if self.skip >= len {
+                        self.skip -= len;
+                    } else {
+                        let body_start = start + self.skip;
+                        self.skip = 0;
+                        self.high_surrogate = None;
+                        self.pending.extend_from_slice(&self.bytes[body_start..end]);
+                    }
+                }
             }
             if self.out.model.blocks.len() >= MAX_BLOCKS || self.text_len > MAX_TEXT {
                 stopped = self.at < self.bytes.len();
@@ -314,15 +341,23 @@ impl Parser<'_> {
 
     /// Decodes and emits the buffered bytes under the font they were in.
     fn flush(&mut self) {
-        if !self.pending.is_empty() {
-            let bytes = std::mem::take(&mut self.pending);
-            let (text, errors) = self.encoding().decode_without_bom_handling(&bytes);
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_ascii() {
+            if let Ok(text) = std::str::from_utf8(&pending) {
+                self.text(text);
+            }
+        } else {
+            let (text, errors) = self.encoding().decode_without_bom_handling(&pending);
             if errors && self.state.target == Target::Body {
                 self.omit("undecodable text");
             }
-            let text = text.into_owned();
-            self.text(&text);
+            self.text(text.as_ref());
         }
+        self.pending = pending;
+        self.pending.clear();
     }
 
     fn text(&mut self, text: &str) {
@@ -362,16 +397,54 @@ impl Parser<'_> {
             Target::Body => {
                 self.text_len += text.len();
                 // Control characters have no place in the shared model.
-                let text: String = text
-                    .chars()
-                    .filter(|ch| matches!(ch, '\t' | '\n') || !ch.is_control())
-                    .collect();
-                if text.is_empty() {
+                let has_control = if text.is_ascii() {
+                    text.bytes()
+                        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n')) || b == 0x7f)
+                } else {
+                    text.chars()
+                        .any(|ch| !matches!(ch, '\t' | '\n') && ch.is_control())
+                };
+                let filtered;
+                let clean = if has_control {
+                    filtered = text
+                        .chars()
+                        .filter(|ch| matches!(ch, '\t' | '\n') || !ch.is_control())
+                        .collect::<String>();
+                    filtered.as_str()
+                } else {
+                    text
+                };
+                if clean.is_empty() {
                     return;
                 }
-                let mut style = self.state.style.clone();
-                style.link = self.link.iter().rev().find_map(|(_, link)| link.clone());
-                self.runs.push(Run::Span { text, style });
+                let link = if self.link.is_empty() {
+                    None
+                } else {
+                    self.link.iter().rev().find_map(|(_, link)| link.as_deref())
+                };
+                if let Some(Run::Span {
+                    text: prev_text,
+                    style: prev_style,
+                }) = self.runs.last_mut()
+                    && prev_style.bold == self.state.style.bold
+                    && prev_style.italic == self.state.style.italic
+                    && prev_style.underline == self.state.style.underline
+                    && prev_style.strikethrough == self.state.style.strikethrough
+                    && prev_style.size == self.state.style.size
+                    && prev_style.color == self.state.style.color
+                    && prev_style.align == self.state.style.align
+                    && prev_style.source == self.state.style.source
+                    && prev_style.link.as_deref() == link
+                {
+                    prev_text.push_str(clean);
+                } else {
+                    let mut style = self.state.style.clone();
+                    style.link = link.map(str::to_owned);
+                    self.runs.push(Run::Span {
+                        text: clean.to_owned(),
+                        style,
+                    });
+                }
             }
         }
     }
