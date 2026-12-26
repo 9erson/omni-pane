@@ -325,14 +325,14 @@ pub fn scan_roots(
         });
         for chunk in results.drain(..) {
             for (path, file_matches, stamp, hit_cap) in chunk {
-                if outcome.matches.len() + file_matches.len() >= limits.max_matches {
-                    let keep = limits.max_matches.saturating_sub(outcome.matches.len());
-                    outcome.matches.extend(file_matches.into_iter().take(keep));
-                    outcome.truncated = true;
-                    return outcome;
-                }
-                if hit_cap {
-                    outcome.matches.extend(file_matches);
+                // Truncated only when a match beyond the cap exists: a scan
+                // that lands exactly on the cap is complete, and its last
+                // file keeps the stamp Replace All needs.
+                let remaining = limits.max_matches - outcome.matches.len();
+                if hit_cap || file_matches.len() > remaining {
+                    outcome
+                        .matches
+                        .extend(file_matches.into_iter().take(remaining));
                     outcome.truncated = true;
                     return outcome;
                 }
@@ -1223,6 +1223,32 @@ mod tests {
         assert_eq!(outcome.matches.len(), 3);
         assert!(outcome.truncated);
         assert!(!outcome.walk_capped);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Enough files to take the parallel path: landing exactly on the cap is
+    /// a complete scan, and one match past it truncates.
+    #[test]
+    fn parallel_scan_truncates_only_past_the_cap_and_keeps_every_stamp() {
+        let root = temp_tree("parallel-cap");
+        for i in 0..100 {
+            write(&root.join(format!("f{i:03}.txt")), "hit\nhit\n");
+        }
+        let scan = |max_matches| {
+            let limits = ScanLimits {
+                max_matches,
+                ..ScanLimits::default()
+            };
+            scan_roots(&[root.clone()], &HashMap::new(), &query("hit"), &limits)
+        };
+        let exact = scan(200);
+        assert_eq!(exact.matches.len(), 200);
+        assert!(!exact.truncated);
+        assert_eq!(exact.stamps.len(), 100);
+
+        let past = scan(199);
+        assert_eq!(past.matches, exact.matches[..199]);
+        assert!(past.truncated);
         fs::remove_dir_all(&root).ok();
     }
 

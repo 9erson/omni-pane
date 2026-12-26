@@ -10,21 +10,17 @@
 //! every failure mode (missing git, a root outside any work tree, a failing
 //! query) degrades silently to no statuses. The owning work tree is resolved
 //! by walking ancestors for a `.git` entry, so a refresh spawns one process,
-//! not two. Results are memoized per work tree behind a stat key of the
-//! repository's `.git/index` and `.git/HEAD` plus a short freshness window,
-//! so back-to-back refreshes (expand, focus, watcher ticks) cost no
-//! subprocess at all while external work-tree edits still surface within
-//! [`CACHE_FRESHNESS`]. The module imports nothing from the UI layer; callers
-//! spawn [`badges_for_roots`] as background work so nothing blocks.
+//! not two. Results are never cached: a work-tree edit changes no file under
+//! `.git`, and the refresh it triggers may be the last one, so a reused
+//! result would leave a wrong badge on screen. The module imports nothing
+//! from the UI layer; callers spawn [`badges_for_roots`] as background work
+//! so nothing blocks.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 /// The badge a file carries in the explorer tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,88 +82,6 @@ pub(crate) fn inspector_git_status(path: &Path) -> Option<InspectorGitInfo> {
     })
 }
 
-/// How long a memoized status stays fresh before the work tree is re-queried
-/// even when `.git/index` and `.git/HEAD` look untouched. Bounds the
-/// staleness window for work-tree edits that no repository metadata records.
-const CACHE_FRESHNESS: Duration = Duration::from_millis(900);
-
-/// One memoized status result and the repository stat that produced it.
-struct CachedStatus {
-    /// `(mtime, len)` of `.git/index`, then `.git/HEAD`.
-    key: Option<(Metadata, Metadata)>,
-    read_at: Instant,
-    branch: Option<String>,
-    badges: HashMap<PathBuf, Badge>,
-    states: HashMap<PathBuf, FileGitState>,
-}
-
-/// Process-wide per-work-tree status memo. Git status results are pure reads
-/// of repository state, so a stat-keyed cache keyed by canonical work tree is
-/// safe to share across roots and repositories.
-static STATUS_CACHE: Mutex<Option<HashMap<PathBuf, CachedStatus>>> = Mutex::new(None);
-
-/// Stat identity of a repository's index and HEAD: the pair that changes on
-/// every staging, commit or checkout, so a refresh after any of those
-/// re-queries instead of reusing the memo.
-fn repo_key(work_tree: &Path) -> Option<(Metadata, Metadata)> {
-    let meta = |p: PathBuf| std::fs::metadata(p).ok();
-    Some((
-        meta(work_tree.join(".git/index"))?,
-        meta(work_tree.join(".git/HEAD"))?,
-    ))
-}
-
-fn same_key(a: &Option<(Metadata, Metadata)>, b: &Option<(Metadata, Metadata)>) -> bool {
-    match (a, b) {
-        (Some((ai, ah)), Some((bi, bh))) => {
-            (ai.modified().ok(), ai.len()) == (bi.modified().ok(), bi.len())
-                && (ah.modified().ok(), ah.len()) == (bh.modified().ok(), bh.len())
-        }
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// The cached status for `work_tree`, re-queried when the repository stat
-/// moved or the freshness window elapsed. `None` propagates a failed query.
-fn cached_status(
-    work_tree: &Path,
-) -> Option<(
-    Option<String>,
-    HashMap<PathBuf, FileGitState>,
-    HashMap<PathBuf, Badge>,
-)> {
-    let key = repo_key(work_tree);
-    if let Ok(guard) = STATUS_CACHE.lock()
-        && let Some(map) = guard.as_ref()
-        && let Some(cached) = map.get(work_tree)
-        && cached.read_at.elapsed() < CACHE_FRESHNESS
-        && same_key(&cached.key, &key)
-    {
-        return Some((
-            cached.branch.clone(),
-            cached.states.clone(),
-            cached.badges.clone(),
-        ));
-    }
-    let output = status_query(work_tree)?;
-    let (branch, states, badges) = parse_porcelain_detailed(&output, work_tree);
-    if let Ok(mut guard) = STATUS_CACHE.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        map.insert(
-            work_tree.to_path_buf(),
-            CachedStatus {
-                key,
-                read_at: Instant::now(),
-                branch: branch.clone(),
-                badges: badges.clone(),
-                states: states.clone(),
-            },
-        );
-    }
-    Some((branch, states, badges))
-}
-
 /// The repository files whose changes re-token badges: each distinct work
 /// tree's index (staging, commits) and HEAD reference (checkouts, branch
 /// switches). Roots outside any work tree contribute nothing.
@@ -190,8 +104,7 @@ pub fn watch_paths_for_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Map absolute file paths to badges for the browsed roots. Roots sharing
 /// a work tree share one status result — a repository is queried once no
-/// matter how many roots point into it, and a fresh-enough result whose
-/// repository stat has not moved is reused without spawning git.
+/// matter how many roots point into it.
 /// `None` means a found work tree's query failed — no fresh result exists
 /// and the caller keeps whatever it rendered before.
 pub fn badges_for_roots(roots: &[PathBuf]) -> Option<HashMap<PathBuf, Badge>> {
@@ -206,8 +119,8 @@ pub fn badges_for_roots(roots: &[PathBuf]) -> Option<HashMap<PathBuf, Badge>> {
             continue;
         }
         queried_trees.push(work_tree.clone());
-        match cached_status(&work_tree) {
-            Some((_, _, tree_badges)) => badges.extend(tree_badges),
+        match status_query(&work_tree) {
+            Some(output) => badges.extend(parse_porcelain(&output, &work_tree)),
             None => any_query_failed = true,
         }
     }
@@ -328,7 +241,6 @@ fn parse_porcelain_detailed(
 /// `work_tree`. Entries are NUL-terminated; rename and copy entries carry
 /// a second NUL-terminated original path that is consumed and ignored (the
 /// new path carries the badge).
-#[cfg(test)]
 fn parse_porcelain(output: &[u8], work_tree: &Path) -> HashMap<PathBuf, Badge> {
     parse_porcelain_detailed(output, work_tree).2
 }
@@ -461,6 +373,13 @@ mod tests {
             badges[&dir.join("sub/deeper/new-untracked.txt")],
             Badge::Untracked,
             "untracked file badges from a subdirectory root with absolute mapping"
+        );
+        // A refresh right after an edit sees it: nothing is reused.
+        std::fs::write(dir.join("sub/deeper/inner.txt"), "two changed\n").unwrap();
+        let badges = badges_for_roots(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            badges.get(&dir.join("sub/deeper/inner.txt")),
+            Some(&Badge::Modified)
         );
         // Exactly Modified and Untracked exist.
         for badge in badges.values() {
