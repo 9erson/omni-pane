@@ -1,6 +1,6 @@
 # Working on Omni Pane
 
-In a new worktree, run `scripts/seed-target.sh` before the first cargo command. It clones the main checkout's build cache, so dependencies do not compile again.
+In a new worktree, run `scripts/seed-target.sh` before the first cargo command. It clones the main checkout's build cache, so dependencies need not compile again; it reuses the most when the main checkout has built the same tests.
 
 Read [product](docs/product.md) and [architecture](docs/architecture.md) before changing behavior. Keep the two-crate workspace small. Add abstractions when a concrete feature needs them.
 
