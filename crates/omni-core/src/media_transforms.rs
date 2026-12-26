@@ -1356,6 +1356,34 @@ mod tests {
     }
 
     #[test]
+    fn convert_image_refuses_to_overwrite_an_existing_output() {
+        let dir = temp_dir("convert-exclusive");
+        let source = dir.join("cat.jpg");
+        image::DynamicImage::new_rgb8(4, 2)
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        // Pre-create the output: the convert must fail without touching it.
+        let occupied = dir.join("cat.png");
+        std::fs::write(&occupied, b"stale").unwrap();
+        let err = convert_image(&source, &occupied, ImageFormat::Png).unwrap_err();
+        assert!(err.contains("Refusing to overwrite"), "unexpected: {err}");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_write_helper_refuses_to_overwrite_an_existing_output() {
+        let dir = temp_dir("png-exclusive");
+        let occupied = dir.join("page-1.png");
+        std::fs::write(&occupied, b"stale").unwrap();
+        let rgba = image::RgbaImage::from_pixel(3, 3, image::Rgba([1, 2, 3, 255]));
+        let err = write_png_exclusive(rgba, &occupied).unwrap_err();
+        assert!(err.contains("Refusing to overwrite"), "unexpected: {err}");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pixel_cap_boundary() {
         assert!(!exceeds_pixel_cap(0, 0));
         assert!(!exceeds_pixel_cap(50_000_000, 1));

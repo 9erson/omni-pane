@@ -121,7 +121,114 @@ fn audio_cmd(cmd: AudioCommand) -> Command {
     Command::Viewer(ViewerCommand::Audio(cmd))
 }
 
-/// Every `AudioCommand` variant has one palette row under the Audio viewer
+/// Every `AudioCommand` variant, hand-listed so the palette coverage below
+/// can be asserted per variant. The trailing match has no wildcard arm: a
+/// new variant that skips this list fails to compile, so it cannot silently
+/// miss the palette row and context-menu row checks.
+fn all_audio_commands() -> Vec<AudioCommand> {
+    use AudioCommand as A;
+    let all = vec![
+        A::PlayPause,
+        A::SeekBackward,
+        A::SeekForward,
+        A::GoToStart,
+        A::GoToEnd,
+        A::ToggleEdit,
+        A::EditWavCopy,
+        A::ExportWav,
+        A::ExportFlac,
+        A::ExportAac,
+        A::ExportMp3,
+        A::ExportOpus,
+        A::ExtractAac,
+        A::RemuxM4a,
+        A::ExportTags,
+        A::ExportArtwork,
+        A::ConvertWithOptions,
+        A::SplitByMarkers,
+        A::CopyDetails,
+        A::NextTrack,
+        A::NextChannel,
+        A::SetLoop,
+        A::AddMarker,
+        A::NextMarker,
+        A::LoopChapter,
+        A::ToggleSpectrum,
+        A::CancelExport,
+        A::SetSelectionStart,
+        A::SetSelectionEnd,
+        A::ClearSelection,
+        A::Cut,
+        A::Copy,
+        A::Paste,
+        A::Trim,
+        A::Normalize,
+        A::FadeIn,
+        A::FadeOut,
+        A::Undo,
+        A::Redo,
+        A::SelectAll,
+    ];
+    for cmd in &all {
+        match cmd {
+            A::PlayPause
+            | A::SeekBackward
+            | A::SeekForward
+            | A::GoToStart
+            | A::GoToEnd
+            | A::ToggleEdit
+            | A::EditWavCopy
+            | A::ExportWav
+            | A::ExportFlac
+            | A::ExportAac
+            | A::ExportMp3
+            | A::ExportOpus
+            | A::ExtractAac
+            | A::RemuxM4a
+            | A::ExportTags
+            | A::ExportArtwork
+            | A::ConvertWithOptions
+            | A::SplitByMarkers
+            | A::CopyDetails
+            | A::NextTrack
+            | A::NextChannel
+            | A::SetLoop
+            | A::AddMarker
+            | A::NextMarker
+            | A::LoopChapter
+            | A::ToggleSpectrum
+            | A::CancelExport
+            | A::SetSelectionStart
+            | A::SetSelectionEnd
+            | A::ClearSelection
+            | A::Cut
+            | A::Copy
+            | A::Paste
+            | A::Trim
+            | A::Normalize
+            | A::FadeIn
+            | A::FadeOut
+            | A::Undo
+            | A::Redo
+            | A::SelectAll => {}
+        }
+    }
+    all
+}
+
+/// Every `AudioCommand` variant has one palette row under the Audio viewer.
+#[test]
+fn every_audio_command_has_a_palette_row() {
+    use crate::command_registry::PALETTE_COMMANDS;
+    for cmd in all_audio_commands() {
+        let command = Command::Viewer(ViewerCommand::Audio(cmd));
+        assert!(
+            PALETTE_COMMANDS.iter().any(|spec| spec.command == command),
+            "missing palette row for {cmd:?}"
+        );
+    }
+}
+
 /// Every audio palette row also gets a context-menu row (one row, one
 /// separator, five tail rows; #644 adds the report). Iterating the palette
 /// table keeps this in sync as verbs come and go.

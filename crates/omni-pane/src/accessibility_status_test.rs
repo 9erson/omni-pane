@@ -66,6 +66,42 @@ fn inspector_sections_are_headings_and_copyable_rows_say_so(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn image_inspector_omits_file_changing_actions_except_keywords_and_trash(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("geotagged.jpg");
+    std::fs::write(
+        &path,
+        include_bytes!("../../omni-core/tests/fixtures/geotagged.jpg"),
+    )
+    .unwrap();
+    cx.executor().allow_parking();
+    let (window, workspace) = open_workspace(vec![path], cx);
+    AccessibilityTree::connect(window, cx);
+    for _ in 0..30 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let opened = (dir, window, workspace);
+    let tree = update(&opened, cx, |ws, w, cx| {
+        if !ws.state.inspector() {
+            ws.run(Command::Inspector, w, cx);
+        }
+    });
+    let inspector = tree.within(Role::Region, "Inspector");
+    for forbidden in ["Edit…", "Remove Location Info…"] {
+        assert!(
+            inspector
+                .all(Role::Button)
+                .iter()
+                .all(|node| node.name().as_deref() != Some(forbidden)),
+            "{forbidden} must not appear in the Inspector:\n{}",
+            inspector.outline()
+        );
+    }
+    inspector.node(Role::Button, "Trash");
+}
+
+#[gpui::test]
 fn a_footer_reads_as_static_text(cx: &mut TestAppContext) {
     let opened = open(cx);
     let tree = AccessibilityTree::connect(opened.1, cx);
