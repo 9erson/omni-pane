@@ -536,6 +536,7 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
         if let Some(view) = ui::native_window_view(window) {
             native_accessibility::keep_embedded_views(view);
         }
+        let _window_open = omni_core::workflow::span("window_open");
         let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
     });
@@ -627,6 +628,7 @@ fn main() {
         }
     });
     application.run(move |cx| {
+        let app_launch = omni_core::workflow::span("app_launch");
         gpui_component::init(cx);
         Theme::sync_system_appearance(None, cx);
         // A settings failure resets to defaults; say so on stderr because
@@ -672,6 +674,11 @@ fn main() {
             file_path: Some(support().join("logs/omni-pane.jsonl")),
             max_bytes: omni_core::observability::DEFAULT_MAX_LOG_BYTES,
         });
+        // A trace-level settings log also switches on workflow timing
+        // spans, so users chasing a slow flow need no env var.
+        if settings.log_level == omni_core::observability::LogLevel::Trace {
+            omni_core::workflow::set_verbose(true);
+        }
         omni_core::observability::info(
             "omni_pane::main",
             "startup",
@@ -768,5 +775,7 @@ fn main() {
         })
         .detach();
         cx.activate(true);
+        // Startup ends where the app is ready to serve its first window.
+        drop(app_launch);
     });
 }

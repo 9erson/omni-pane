@@ -41,6 +41,11 @@ pub fn trace_image(
         false => Ok(()),
     };
     check()?;
+    let mut _t = crate::workflow::span("vector_trace");
+    if let Some(span) = _t.as_mut() {
+        span.set_field("mode", format!("{mode:?}"));
+        span.set_field("detail", format!("{detail:?}"));
+    }
     let (width, height) = image::image_dimensions(source).map_err(|e| e.to_string())?;
     if exceeds_pixel_cap(width.into(), height.into()) {
         return Err(crate::image_encode::TOO_LARGE.into());

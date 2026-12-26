@@ -1,4 +1,4 @@
-use crate::{Session, buffers, observability};
+use crate::{Session, buffers, observability, workflow};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use std::{
@@ -339,6 +339,7 @@ fn read_recovery_draft(path: &Path) -> DraftOutcome {
 }
 
 pub fn read_text(path: &Path) -> Result<String> {
+    let _t = workflow::span("load_text");
     let metadata = fs::metadata(path)?;
     ensure!(metadata.is_file(), "Not a regular file");
     ensure!(
@@ -353,6 +354,7 @@ pub fn read_text(path: &Path) -> Result<String> {
 /// Compare against the exact version opened by the editor. Publish only a
 /// complete, synced file, using a no-clobber link for new destinations.
 pub fn save_text(path: &Path, expected: Option<&str>, text: &str) -> Result<()> {
+    let _t = workflow::span("save_text");
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let file_name = format!(
         ".omni-pane-{}-{}.tmp",

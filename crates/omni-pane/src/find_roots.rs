@@ -105,6 +105,7 @@ pub fn search_roots(roots: &[PathBuf], favorites: &[PathBuf]) -> Vec<PathBuf> {
 /// skip list. Returns the sorted file list and whether a cap stopped the
 /// walk early. Pure filesystem work; no GPUI types.
 pub fn walk_files(roots: &[PathBuf], limits: &ScanLimits) -> (Vec<PathBuf>, bool) {
+    let mut _t = omni_core::workflow::span("search_walk_files");
     let mut files = Vec::new();
     let mut dirs: Vec<PathBuf> = roots.to_vec();
     let mut visited = 0usize;
@@ -203,6 +204,7 @@ pub fn scan_roots(
     query: &FindQuery,
     limits: &ScanLimits,
 ) -> ScanOutcome {
+    let mut _t = omni_core::workflow::span("search_scan_roots");
     let (files, walk_capped) = walk_files(roots, limits);
     let mut outcome = ScanOutcome {
         walk_capped,

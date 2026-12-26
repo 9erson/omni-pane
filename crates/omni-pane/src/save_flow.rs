@@ -215,6 +215,13 @@ pub(crate) fn publish(
     expected: Option<Stamp>,
     reverify: Option<&dyn Fn() -> Result<(), SaveFailure>>,
 ) -> Result<Stamp, SaveFailure> {
+    let mut _t = omni_core::workflow::span("save_publish");
+    if let Some(span) = _t.as_mut() {
+        span.set_field("ext", omni_core::workflow::path_ext(path));
+        if expected.is_some() {
+            span.set_field("guarded", "true");
+        }
+    }
     if let Err(message) = check_save_conflict(path, expected) {
         return Err(SaveFailure::Conflict(message));
     }

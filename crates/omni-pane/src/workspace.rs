@@ -1024,6 +1024,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut _t = omni_core::workflow::span("tab_activate");
         // #309/#519: activating another tab drops the unpinned Get Info
         // override so the Inspector falls back to the now-active tab.
         self.inspected.on_tab_activated();
@@ -1631,7 +1632,11 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut _t = omni_core::workflow::span("tab_open");
         let path = path.canonicalize().unwrap_or(path);
+        // Capture the span fields before classification moves the values.
+        let open_ext = omni_core::workflow::path_ext(&path);
+        let open_recovery = recovery.is_some();
         // An LPDF bundle opens as its localized PDF (#435), so that file
         // identifies an already-open bundle tab.
         let bundle_pdf = omni_core::bundles::resolve_lpdf_bundle(&path);
@@ -1681,6 +1686,13 @@ impl Workspace {
             }
         };
         let current = self.state.current();
+        if let Some(span) = _t.as_mut() {
+            span.set_field("kind", resource_kind(&resource));
+            span.set_field("ext", open_ext);
+            if open_recovery {
+                span.set_field("recovery", "true");
+            }
+        }
         // The emptiness judgment (live buffer inspection) stays in the
         // shell; the replacement itself is shared model removal semantics.
         let replace = !preview && self.scratch_tab(current, cx);
@@ -2337,6 +2349,7 @@ impl Workspace {
     }
 
     pub(super) fn finish_close(&mut self, id: Id, w: &mut Window, cx: &mut Context<Self>) {
+        let mut _t = omni_core::workflow::span("tab_close");
         // #462: closing any tab in the deck leaves the slideshow, so the
         // restored layout never shows a stale presentation.
         if self.slideshow.active() && self.slideshow.note_tab_closed(id) {
@@ -3021,6 +3034,21 @@ impl Workspace {
         } else {
             let _ = cx.global::<Database>().0.forget(self.id);
             w.remove_window()
+        }
+    }
+}
+
+/// Coarse tab kind for `tab_open` timing fields: the resource variant, and
+/// for media tabs the viewer kind plus the file's extension.
+fn resource_kind(resource: &omni_core::Resource) -> String {
+    match resource {
+        omni_core::Resource::Editor(_) => "editor".to_owned(),
+        omni_core::Resource::File(_) => "file".to_owned(),
+        omni_core::Resource::Directory(_) => "directory".to_owned(),
+        omni_core::Resource::Terminal(_) => "terminal".to_owned(),
+        omni_core::Resource::Browser(_) => "browser".to_owned(),
+        omni_core::Resource::Media { path, state } => {
+            format!("{:?}:{}", state.kind(), omni_core::workflow::path_ext(path))
         }
     }
 }

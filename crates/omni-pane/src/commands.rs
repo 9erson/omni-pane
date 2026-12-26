@@ -1332,6 +1332,10 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut _t = omni_core::workflow::span("command_dispatch");
+        if let Some(span) = _t.as_mut() {
+            span.set_field("command", format!("{cmd:?}"));
+        }
         if self
             .views
             .get(&self.state.current())

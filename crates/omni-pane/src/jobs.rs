@@ -182,7 +182,22 @@ impl JobManager {
     fn start_ready(&mut self, cx: &mut Context<Self>) {
         for run in self.queue.start_ready(crate::epoch_ms()) {
             let id = run.id();
-            let work = cx.background_executor().spawn(async move { run.run() });
+            let kind = self
+                .queue
+                .get(id)
+                .map(|record| record.kind())
+                .map(|kind| kind.slug())
+                .unwrap_or("unknown");
+            let started = std::time::Instant::now();
+            let work = cx.background_executor().spawn(async move {
+                let result = run.run();
+                omni_core::workflow::emit_duration(
+                    "job_run",
+                    started.elapsed().as_micros(),
+                    &[("kind", kind)],
+                );
+                result
+            });
             cx.spawn(async move |this, cx| {
                 let report = work.await;
                 let _ = this.update(cx, |this, cx| {

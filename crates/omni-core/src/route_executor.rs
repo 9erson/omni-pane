@@ -218,6 +218,11 @@ pub fn execute(
     stage: &JobStage,
     wanted: &Path,
 ) -> Result<Converted, String> {
+    let mut _t = crate::workflow::span("convert_execute");
+    if let Some(span) = _t.as_mut() {
+        span.set_field("target", format!("{:?}", route.target));
+        span.set_field("operation", format!("{:?}", route.operation));
+    }
     let name = wanted
         .file_name()
         .ok_or("Missing file name")?

@@ -9,6 +9,12 @@
 //! every row, and the workflow list that is deliberately NOT measured)
 //! to a file for `docs/perf/baseline.json`.
 //!
+//! Every workflow registers in the harness's registry (`WorkflowEntry`);
+//! positional arguments time exactly those named workflows,
+//! `--list` prints the registry, `--runs N` overrides the sample count,
+//! and `--table` appends a tab-separated `name / median_ms / p95_ms /
+//! min_ms / samples / bytes_or_items` summary table.
+//!
 //! Baselines only — no optimization work happens here. Debug-build
 //! timings are the point: later workers re-run this exact binary.
 
@@ -28,7 +34,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const SAMPLES: usize = 20;
+const DEFAULT_SAMPLES: usize = 20;
 const WARMUP: usize = 3;
 /// The same cell cap the spreadsheet path passes to `csv::parse`
 /// (`omni-pane::xlsx::MAX_SHEET_CELLS`).
@@ -102,34 +108,91 @@ fn row_json(row: &Row) -> serde_json::Value {
     })
 }
 
-/// Runs `f` for `WARMUP` untimed iterations, then `SAMPLES` timed ones.
-fn bench(name: &'static str, bytes_or_items: f64, mut f: impl FnMut()) -> Row {
+/// Runs `f` for `WARMUP` untimed iterations, then `samples` timed ones.
+fn bench(name: &'static str, bytes_or_items: f64, samples: usize, mut f: impl FnMut()) -> Row {
     for _ in 0..WARMUP {
         f();
     }
-    let mut times = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
+    let mut times = Vec::with_capacity(samples);
+    for _ in 0..samples {
         let start = Instant::now();
         f();
         times.push(start.elapsed().as_secs_f64() * 1_000.0);
     }
     times.sort_by(|a, b| a.total_cmp(b));
     let min = times[0];
-    let median = if SAMPLES % 2 == 0 {
-        (times[SAMPLES / 2 - 1] + times[SAMPLES / 2]) / 2.0
+    let median = if samples % 2 == 0 {
+        (times[samples / 2 - 1] + times[samples / 2]) / 2.0
     } else {
-        times[SAMPLES / 2]
+        times[samples / 2]
     };
     // Nearest-rank p95: the ceil(0.95 * n)-th value of the sorted samples.
-    let p95_index = ((0.95 * SAMPLES as f64).ceil() as usize).saturating_sub(1);
-    let p95 = times[p95_index.min(SAMPLES - 1)];
+    let p95_index = ((0.95 * samples as f64).ceil() as usize).saturating_sub(1);
+    let p95 = times[p95_index.min(samples - 1)];
     Row {
         name,
-        samples: SAMPLES,
+        samples,
         median_ms: median,
         p95_ms: p95,
         min_ms: min,
         bytes_or_items,
+    }
+}
+
+/// One registered workflow: a name, the fixture scale it runs against, and
+/// the closure the harness times. Registration order is the output order.
+struct WorkflowEntry<'a> {
+    name: &'static str,
+    bytes_or_items: f64,
+    run: Box<dyn FnMut() + 'a>,
+}
+
+/// Fixture scale units the registry accepts (`len()`, row counts, pixels).
+trait Scale {
+    fn scale(self) -> f64;
+}
+impl Scale for usize {
+    fn scale(self) -> f64 {
+        self as f64
+    }
+}
+impl Scale for u64 {
+    fn scale(self) -> f64 {
+        self as f64
+    }
+}
+impl Scale for f64 {
+    fn scale(self) -> f64 {
+        self
+    }
+}
+
+fn entry<'a>(
+    name: &'static str,
+    bytes_or_items: impl Scale,
+    run: impl FnMut() + 'a,
+) -> WorkflowEntry<'a> {
+    WorkflowEntry {
+        name,
+        bytes_or_items: bytes_or_items.scale(),
+        run: Box::new(run),
+    }
+}
+
+/// Tab-separated summary table (`--table`): one header line, one line per
+/// workflow, so scripts can `cut -f` the columns.
+fn print_table(rows: &[Row]) {
+    println!("name\tmedian_ms\tp95_ms\tmin_ms\tsamples\tbytes_or_items");
+    for row in rows {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            row.name,
+            rounded(row.median_ms),
+            rounded(row.p95_ms),
+            rounded(row.min_ms),
+            row.samples,
+            row.bytes_or_items,
+        );
     }
 }
 
@@ -336,15 +399,31 @@ fn build_session(fixture_dir: &Path, home: &Path) -> (Session, usize) {
 }
 
 fn main() {
+    let started = Instant::now();
     let mut json_out: Option<PathBuf> = None;
+    let mut table = false;
+    let mut list = false;
+    let mut samples = DEFAULT_SAMPLES;
+    let mut names: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--json" {
-            json_out = Some(PathBuf::from(args.next().expect("--json needs a path")));
+        match arg.as_str() {
+            "--json" => json_out = Some(PathBuf::from(args.next().expect("--json needs a path"))),
+            "--table" => table = true,
+            "--list" => list = true,
+            "--runs" => {
+                samples = args
+                    .next()
+                    .expect("--runs needs a count")
+                    .parse()
+                    .expect("--runs takes a number");
+            }
+            _ if arg.starts_with("--") => panic!("unknown flag {arg}"),
+            _ => names.push(arg),
         }
     }
+    assert!(samples >= 1, "--runs must be at least 1");
 
-    let started = Instant::now();
     let fixtures = TempDir::create("fixtures");
     let dir = fixtures.0.clone();
     let home = std::env::var_os("HOME")
@@ -394,118 +473,93 @@ fn main() {
     explorer_state::save_explorer_state(&state_path, &persisted).expect("write explorer state");
     let state_bytes = fs::metadata(&state_path).expect("state metadata").len();
 
-    // --- rows (one JSON line each, printed as they complete) ---
-    let mut rows = Vec::new();
+    // --- registry (declaration order = output order) ---
+    let mut registry: Vec<_> = Vec::new();
 
-    rows.push(bench("read_text_4mib", text4.len() as f64, || {
+    registry.push(entry("read_text_4mib", text4.len(), || {
         read_text(&path4).expect("read 4 MiB");
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench("read_text_16mib", text16.len() as f64, || {
+    registry.push(entry("read_text_16mib", text16.len(), || {
         read_text(&path16).expect("read 16 MiB");
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench("buffer_load_python_2mib", py2.len() as f64, || {
+    registry.push(entry("buffer_load_python_2mib", py2.len(), || {
         let buffer = Buffer::new(py2.clone(), py2.clone(), false);
         assert_eq!(buffer.text(), py2, "buffer round trip");
     }));
-    emit(rows.last().expect("row"));
 
-    let candidates = python_completions::completions(&py2, "get").len() as f64;
-    assert!(candidates > 0.0, "completions fixture yields candidates");
-    rows.push(bench("python_completions_2mib", candidates, || {
+    let candidates = python_completions::completions(&py2, "get").len();
+    assert!(candidates > 0, "completions fixture yields candidates");
+    registry.push(entry("python_completions_2mib", candidates, || {
         python_completions::completions(&py2, "get");
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench(
-        "transform_sort_lines_2mib",
-        plain2.len() as f64,
-        || {
-            let sorted = transforms::sort_lines(&plain2, None);
-            assert_eq!(sorted.lines().count(), plain2.lines().count(), "line count");
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("transform_sort_lines_2mib", plain2.len(), || {
+        let sorted = transforms::sort_lines(&plain2, None);
+        assert_eq!(sorted.lines().count(), plain2.lines().count(), "line count");
+    }));
 
-    rows.push(bench(
-        "transform_dedupe_lines_2mib",
-        plain2.len() as f64,
-        || {
-            let deduped = transforms::deduplicate_lines(&plain2, None);
-            assert!(deduped.len() < plain2.len(), "dedupe removed repeats");
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("transform_dedupe_lines_2mib", plain2.len(), || {
+        let deduped = transforms::deduplicate_lines(&plain2, None);
+        assert!(deduped.len() < plain2.len(), "dedupe removed repeats");
+    }));
 
-    rows.push(bench(
-        "transform_base64_encode_2mib",
-        plain2.len() as f64,
-        || {
-            let encoded = transforms::base64_encode(&plain2, None);
-            assert!(encoded.len() > plain2.len(), "base64 grew");
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("transform_base64_encode_2mib", plain2.len(), || {
+        let encoded = transforms::base64_encode(&plain2, None);
+        assert!(encoded.len() > plain2.len(), "base64 grew");
+    }));
 
-    rows.push(bench(
+    registry.push(entry(
         "transform_base64_decode_2mib",
-        b64_encoded.len() as f64,
+        b64_encoded.len(),
         || {
             let decoded =
                 transforms::base64_decode(&b64_encoded, None).expect("decode fixed fixture");
             assert_eq!(decoded, plain2, "base64 round trip");
         },
     ));
-    emit(rows.last().expect("row"));
 
     let csv_rows = match csv::parse(&csv2, MAX_SHEET_CELLS) {
-        CsvParse::Table(table) => table.rows.len() as f64,
+        CsvParse::Table(table) => table.rows.len(),
         CsvParse::TooLarge { cells } => panic!("csv fixture exceeded cell cap: {cells}"),
     };
-    rows.push(bench("csv_parse_100k_rows", csv_rows, || {
+    registry.push(entry("csv_parse_100k_rows", csv_rows, || {
         assert!(matches!(
             csv::parse(&csv2, MAX_SHEET_CELLS),
             CsvParse::Table(_)
         ));
     }));
-    emit(rows.last().expect("row"));
 
     let tsv_rows = match csv::parse(&tsv2, MAX_SHEET_CELLS) {
-        CsvParse::Table(table) => table.rows.len() as f64,
+        CsvParse::Table(table) => table.rows.len(),
         CsvParse::TooLarge { cells } => panic!("tsv fixture exceeded cell cap: {cells}"),
     };
-    rows.push(bench("tsv_parse_100k_rows", tsv_rows, || {
+    registry.push(entry("tsv_parse_100k_rows", tsv_rows, || {
         assert!(matches!(
             csv::parse(&tsv2, MAX_SHEET_CELLS),
             CsvParse::Table(_)
         ));
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench("json_validate_2mib", json2.len() as f64, || {
+    registry.push(entry("json_validate_2mib", json2.len(), || {
         json::validate(&json2).expect("json fixture valid");
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench("json_format_2mib", json2.len() as f64, || {
+    registry.push(entry("json_format_2mib", json2.len(), || {
         json::format(&json2).expect("json fixture formats");
     }));
-    emit(rows.last().expect("row"));
 
-    rows.push(bench("json_minify_2mib", json2.len() as f64, || {
+    registry.push(entry("json_minify_2mib", json2.len(), || {
         json::minify(&json2).expect("json fixture minifies");
     }));
-    emit(rows.last().expect("row"));
 
     {
         let value: serde_json::Value = serde_json::from_str(&json2).expect("parse json fixture");
         let tree = json::tree_model_with_limit(&value, TREE_NODES);
         assert!(tree.truncated, "tree fixture spends its full budget");
-        let tree_nodes = count_tree_nodes(&tree.root) as f64;
-        rows.push(bench("json_tree_model_2mib", tree_nodes, || {
+        let tree_nodes = count_tree_nodes(&tree.root);
+        registry.push(entry("json_tree_model_2mib", tree_nodes, || {
             // Includes the serde parse: the app builds the Value first, then
             // hands it to the bounded tree builder.
             let value: serde_json::Value =
@@ -513,77 +567,95 @@ fn main() {
             let tree = json::tree_model_with_limit(&value, TREE_NODES);
             assert!(tree.truncated, "tree fixture spends its full budget");
         }));
-        emit(rows.last().expect("row"));
     }
 
     {
         let document = markdown::parse(&md2);
-        let blocks = document.blocks.len() as f64;
-        assert!(blocks > 0.0, "markdown fixture parses");
-        rows.push(bench("markdown_parse_2mib", blocks, || {
+        let blocks = document.blocks.len();
+        assert!(blocks > 0, "markdown fixture parses");
+        registry.push(entry("markdown_parse_2mib", blocks, || {
             let document = markdown::parse(&md2);
             assert!(!document.blocks.is_empty(), "markdown fixture parses");
         }));
-        emit(rows.last().expect("row"));
     }
 
-    rows.push(bench(
-        "store_save_load_round_trip",
-        session_bytes as f64,
-        || {
-            let id = store.insert(&session).expect("insert session");
-            store.save(id, &session).expect("save session");
-            let loaded = store.load().expect("load sessions");
-            assert!(!loaded.is_empty(), "store returned rows");
-            store.forget(id).expect("forget session row");
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("store_save_load_round_trip", session_bytes, || {
+        let id = store.insert(&session).expect("insert session");
+        store.save(id, &session).expect("save session");
+        let loaded = store.load().expect("load sessions");
+        assert!(!loaded.is_empty(), "store returned rows");
+        store.forget(id).expect("forget session row");
+    }));
 
-    rows.push(bench(
-        "explorer_startup_resolve",
-        state_bytes as f64,
-        || {
-            let loaded = explorer_state::load_explorer_state(&state_path);
-            let initial = explorer_state::resolve_initial_explorer_state(
-                &[],
-                &loaded,
-                &home,
-                &explorer_state::is_accessible_dir,
-            );
-            assert_eq!(
-                initial.roots.first().map(|p| p.as_path()),
-                Some(dir.as_path()),
-                "resolver picked the persisted folder"
-            );
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("explorer_startup_resolve", state_bytes, || {
+        let loaded = explorer_state::load_explorer_state(&state_path);
+        let initial = explorer_state::resolve_initial_explorer_state(
+            &[],
+            &loaded,
+            &home,
+            &explorer_state::is_accessible_dir,
+        );
+        assert_eq!(
+            initial.roots.first().map(|p| p.as_path()),
+            Some(dir.as_path()),
+            "resolver picked the persisted folder"
+        );
+    }));
 
     // The image workflow exercises the real Resize50 app path
     // (`media_transforms::resize_image`): decode + EXIF bake + resize +
     // encode + write. Decode-only is not exposed as its own API. The app
     // path refuses to overwrite an existing output, so the harness removes
     // the previous output before each iteration.
-    rows.push(bench(
-        "image_resize50_png_2048",
-        (2048u64 * 2048) as f64,
-        || {
-            let _ = fs::remove_file(&resize_out);
-            media_transforms::resize_image(&png_path, &resize_out, 0.5)
-                .expect("resize synthetic png");
-        },
-    ));
-    emit(rows.last().expect("row"));
+    registry.push(entry("image_resize50_png_2048", 2048u64 * 2048, || {
+        let _ = fs::remove_file(&resize_out);
+        media_transforms::resize_image(&png_path, &resize_out, 0.5).expect("resize synthetic png");
+    }));
 
-    drop(store);
-    drop(fixtures);
+    if list {
+        for workflow in &registry {
+            println!("{}", workflow.name);
+        }
+        return;
+    }
+
+    // --- selection: positional names pick from the registry ---
+    let selected: Vec<_> = if names.is_empty() {
+        registry
+    } else {
+        let mut selected = Vec::with_capacity(names.len());
+        for name in &names {
+            let index = registry
+                .iter()
+                .position(|workflow| workflow.name == name.as_str())
+                .unwrap_or_else(|| panic!("unknown workflow {name}; run perf --list"));
+            selected.push(registry.swap_remove(index));
+        }
+        selected
+    };
+
+    // --- rows (one JSON line each, printed as they complete) ---
+    let mut rows = Vec::with_capacity(selected.len());
+    for workflow in selected {
+        let row = bench(
+            workflow.name,
+            workflow.bytes_or_items,
+            samples,
+            workflow.run,
+        );
+        emit(&row);
+        rows.push(row);
+    }
+
+    if table {
+        print_table(&rows);
+    }
 
     if let Some(out) = json_out {
         let document = json!({
             "meta": {
                 "harness": "crates/omni-core/src/bin/perf.rs",
-                "samples": SAMPLES,
+                "samples": samples,
                 "warmup": WARMUP,
                 "build_profile": "debug",
                 "host": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),

@@ -170,6 +170,7 @@ pub mod viewer;
 pub mod watermark;
 pub mod web_pdf;
 pub mod window_chrome;
+pub mod workflow;
 pub mod xml_tree;
 use anyhow::{Result, ensure};
 pub use layout::*;
