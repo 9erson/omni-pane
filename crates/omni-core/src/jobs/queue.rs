@@ -428,12 +428,11 @@ impl JobQueue {
 mod tests {
     use super::super::{Collision, ConcurrencyClass, JobStage};
     use super::*;
-    use ConcurrencyClass::{CpuBounded, HeavyExclusive, LightweightIo};
+    use ConcurrencyClass::{CpuBounded, HeavyExclusive};
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const POLICY: SchedulerPolicy = SchedulerPolicy {
-        lightweight_io: 4,
         cpu_bounded: 2,
         heavy_exclusive: 1,
     };
@@ -512,10 +511,9 @@ mod tests {
         let cpu: Vec<_> = (0..3)
             .map(|_| queue.enqueue(skip_job(CpuBounded), 0))
             .collect();
-        let light = queue.enqueue(skip_job(LightweightIo), 0);
 
         let mut runs = queue.start_ready(1);
-        assert_eq!(ids(&runs), [heavy[0], cpu[0], cpu[1], light]);
+        assert_eq!(ids(&runs), [heavy[0], cpu[0], cpu[1]]);
         assert!(queue.start_ready(1).is_empty());
 
         finish(&mut queue, runs.remove(0), 2);
@@ -712,7 +710,7 @@ mod tests {
         let mut queue = queue();
         let id = queue.enqueue(
             Job::new(
-                JobKind::VideoExport,
+                JobKind::AudioExport,
                 HeavyExclusive,
                 "Export",
                 vec!["/x/clip.mov".into()],

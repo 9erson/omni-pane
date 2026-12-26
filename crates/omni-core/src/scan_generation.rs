@@ -24,7 +24,6 @@ pub enum ScrollIntent {
 /// the caller swaps them only on [`ScanDecision::Apply`].
 #[derive(Default)]
 pub struct ScanCoordinator {
-    next: u64,
     latest: u64,
     pending: Option<ScrollIntent>,
 }
@@ -49,8 +48,7 @@ impl ScanCoordinator {
     /// reset this navigation is owed (`Keep` for ordinary refreshes, which
     /// leave any prior pending reset in place).
     pub fn begin(&mut self, intent: ScrollIntent) -> u64 {
-        self.next += 1;
-        self.latest = self.next;
+        self.latest += 1;
         if intent != ScrollIntent::Keep {
             self.pending = Some(intent);
         }

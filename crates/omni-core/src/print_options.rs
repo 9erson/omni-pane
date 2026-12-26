@@ -212,8 +212,8 @@ pub fn parse_page_range(text: &str, page_count: u32) -> Result<Vec<u32>, PageRan
         }
         let range = match token.split_once('-') {
             Some((start, end)) => {
-                let first = parse_bound(start, page_count)?;
-                let last = parse_bound(end, page_count)?;
+                let first = parse_bound(start)?;
+                let last = parse_bound(end)?;
                 match (first, last) {
                     (Some(first), Some(last)) if first > last => {
                         return Err(PageRangeError::Invalid);
@@ -222,7 +222,7 @@ pub fn parse_page_range(text: &str, page_count: u32) -> Result<Vec<u32>, PageRan
                 }
             }
             None => {
-                let page = parse_bound(token, page_count)?.ok_or(PageRangeError::Invalid)?;
+                let page = parse_bound(token)?.ok_or(PageRangeError::Invalid)?;
                 page..=page
             }
         };
@@ -241,7 +241,7 @@ pub fn parse_page_range(text: &str, page_count: u32) -> Result<Vec<u32>, PageRan
 /// One bound of a range token: `None` means "open" (`N-` or `-M`), `Some`
 /// is the 1-based page. Empty bound text is an open end; zero and
 /// non-numeric bounds are invalid.
-fn parse_bound(text: &str, _page_count: u32) -> Result<Option<u32>, PageRangeError> {
+fn parse_bound(text: &str) -> Result<Option<u32>, PageRangeError> {
     if text.trim().is_empty() {
         return Ok(None);
     }

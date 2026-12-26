@@ -4,7 +4,7 @@
 //! long or large animation is downscaled rather than held at full size; export
 //! decodes the one wanted frame at full resolution.
 
-use crate::image_decoder::image_decoder;
+use crate::image_decoder::ImageIODecoder;
 use crate::image_edit::ImageEdits;
 use crate::media_transforms::{exceeds_pixel_cap, exif_orientation, oriented_rgba};
 use image::{AnimationDecoder, DynamicImage, Frames, ImageDecoder, RgbaImage};
@@ -51,7 +51,7 @@ pub fn effective_delay_ms(delay_ms: u32) -> u32 {
 /// Metadata of a HEIF/AVIF image sequence, or `None` for stills and bursts,
 /// which carry no frame delays.
 pub(crate) fn inspect_sequence(path: &Path) -> Option<crate::viewer::AnimationMetadata> {
-    let timing = image_decoder()?.sequence_timing(path)?;
+    let timing = ImageIODecoder.sequence_timing(path)?;
     let frame_count = timing.delays_ms.len();
     (frame_count > 1).then(|| crate::viewer::AnimationMetadata {
         frame_count,
@@ -114,7 +114,7 @@ fn open(path: &Path) -> Result<Source, String> {
             ))
         }
         _ => {
-            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            let decoder = ImageIODecoder;
             let timing = decoder
                 .sequence_timing(path)
                 .ok_or("Not an animated image")?;
@@ -224,7 +224,7 @@ fn decode_with_budget(path: &Path, budget: usize) -> Result<Animation, String> {
             }
         }
         Source::Sequence(delays, _) => {
-            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            let decoder = ImageIODecoder;
             let max_dim = (scale < 1.0).then(|| target.0.max(target.1));
             for (index, delay_ms) in delays.into_iter().enumerate() {
                 let pixels = decoder.decode_frame(path, index, max_dim)?.into_rgba8();
@@ -256,7 +256,7 @@ pub fn decode_animation_frame(path: &Path, index: usize) -> Result<RgbaImage, St
             if index >= delays.len() {
                 return Err(missing());
             }
-            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            let decoder = ImageIODecoder;
             Ok(decoder.decode_frame(path, index, None)?.into_rgba8())
         }
     }
@@ -287,7 +287,7 @@ pub(crate) fn for_each_full_frame(
             if delays.len() > MAX_ANIMATION_FRAMES {
                 return Err(too_long());
             }
-            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            let decoder = ImageIODecoder;
             for (index, delay) in delays.into_iter().enumerate() {
                 let pixels = decoder.decode_frame(path, index, None)?.into_rgba8();
                 visit(pixels, delay, true)?;
@@ -342,7 +342,7 @@ pub fn export_animation_frames(
             }
         }
         Source::Sequence(delays, _) => {
-            let decoder = image_decoder().ok_or("Animation decoding is unavailable")?;
+            let decoder = ImageIODecoder;
             export.truncated = delays.len() > cap;
             for index in 0..delays.len().min(cap) {
                 let pixels = decoder.decode_frame(path, index, None)?.into_rgba8();

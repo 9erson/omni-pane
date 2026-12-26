@@ -792,7 +792,7 @@ impl<'a> BodyParser<'a> {
 
 fn push_text(runs: &mut Vec<Run>, text: String, style: &RunStyle) {
     if !text.is_empty() {
-        runs.push(Run::Span {
+        runs.push(Run {
             text,
             style: style.clone(),
         });
@@ -1075,7 +1075,7 @@ mod tests {
     }
 
     fn span(text: &str, style: RunStyle) -> Run {
-        Run::Span {
+        Run {
             text: text.into(),
             style,
         }
@@ -1533,7 +1533,7 @@ mod tests {
         // Only web links can be stored.
         let mut linked = doc.model.clone();
         if let Block::Paragraph(p) = &mut linked.blocks[0] {
-            p.runs[0] = Run::Span {
+            p.runs[0] = Run {
                 text: "mail".into(),
                 style: RunStyle {
                     link: Some("mailto:a@b.c".into()),

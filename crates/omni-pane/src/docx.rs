@@ -731,7 +731,7 @@ fn shared_cell(cell: &Cell) -> document_text::Cell {
 
 fn shared_runs(runs: &[Run]) -> Vec<document_text::Run> {
     runs.iter()
-        .map(|run| document_text::Run::Span {
+        .map(|run| document_text::Run {
             text: run.text.clone(),
             style: document_text::RunStyle {
                 bold: run.bold,
@@ -2040,7 +2040,7 @@ fn doc_document_from_model(
 fn local_runs(runs: &[omni_core::document_text::Run]) -> Vec<Run> {
     runs.iter()
         .map(|run| match run {
-            omni_core::document_text::Run::Span { text, style } => Run {
+            omni_core::document_text::Run { text, style } => Run {
                 text: text.clone(),
                 bold: style.bold,
                 italic: style.italic,
@@ -4997,7 +4997,7 @@ mod tests {
         );
         assert!(matches!(
             &item.runs[0],
-            dtext::Run::Span { text, style }
+            dtext::Run { text, style }
                 if text == "bold item" && style.bold && style.link.is_none()
         ));
         let dtext::Block::Table { rows, .. } = &model.blocks[2] else {
@@ -5013,7 +5013,7 @@ mod tests {
         assert!(last.list.is_none());
         assert!(matches!(
             &last.runs[1],
-            dtext::Run::Span { text, style }
+            dtext::Run { text, style }
                 if text == "link"
                     && style.underline
                     && style.strikethrough

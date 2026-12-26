@@ -392,16 +392,15 @@ impl NativeImageInfo {
 }
 
 /// Probe image dimensions and color metadata in-process through the
-/// [`crate::image_decoder`] seam (macOS ImageIO by default) without decoding
-/// full pixel buffers. Returns `None` when no seam is available (non-macOS)
-/// or the file cannot be probed.
+/// [`crate::image_decoder`] seam (macOS ImageIO) without decoding
+/// full pixel buffers. Returns `None` when the file cannot be probed.
 pub fn probe_native_image_info(path: &Path) -> Option<NativeImageInfo> {
-    crate::image_decoder::image_decoder()?.probe(path)
+    crate::image_decoder::ImageIODecoder.probe(path)
 }
 
 /// Decode a seam-format image (HEIC/HEIF/AVIF family, Camera RAW, JPEG XL,
 /// JPEG 2000, OpenEXR, Radiance HDR, MPO, Apple Raw JPEG) in-process through
-/// the [`crate::image_decoder`] seam (macOS ImageIO by default). When
+/// the [`crate::image_decoder`] seam (macOS ImageIO). When
 /// `max_dim` is `Some(n)`, the decoder bounds the longest edge to `n` pixels
 /// for bounded preview memory. Never modifies the source file and never
 /// spawns a subprocess or writes staging files.
@@ -409,10 +408,7 @@ pub fn decode_native_image(
     path: &Path,
     max_dim: Option<u32>,
 ) -> Result<image::DynamicImage, String> {
-    crate::image_decoder::image_decoder().ok_or_else(|| {
-        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
-    })?
-    .decode(path, max_dim)
+    crate::image_decoder::ImageIODecoder.decode(path, max_dim)
 }
 
 /// Enumerate a seam-format container's embedded representations (#434):
@@ -422,9 +418,7 @@ pub fn frame_representations(
     path: &Path,
     format: &str,
 ) -> Vec<crate::image_reps::ImageRepresentation> {
-    crate::image_decoder::image_decoder()
-        .map(|d| d.frame_representations(path, format))
-        .unwrap_or_default()
+    crate::image_decoder::ImageIODecoder.frame_representations(path, format)
 }
 
 /// Decode one container frame by index (#434) through the image seam.
@@ -433,10 +427,7 @@ pub fn decode_native_image_frame(
     index: usize,
     max_dim: Option<u32>,
 ) -> Result<image::DynamicImage, String> {
-    crate::image_decoder::image_decoder().ok_or_else(|| {
-        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
-    })?
-    .decode_frame(path, index, max_dim)
+    crate::image_decoder::ImageIODecoder.decode_frame(path, index, max_dim)
 }
 
 /// Decode one auxiliary photo member (#434: depth, disparity, mattes, gain
@@ -446,10 +437,7 @@ pub fn decode_native_image_auxiliary(
     kind: crate::image_reps::ImageAuxKind,
     max_dim: Option<u32>,
 ) -> Result<image::DynamicImage, String> {
-    crate::image_decoder::image_decoder().ok_or_else(|| {
-        "In-process image decode (macOS ImageIO) is unavailable on this platform; use Open With… or Show in Finder".to_owned()
-    })?
-    .decode_auxiliary(path, kind, max_dim)
+    crate::image_decoder::ImageIODecoder.decode_auxiliary(path, kind, max_dim)
 }
 
 /// Cheap header-only `(width, height)` probe of a raster file, used for the
@@ -528,27 +516,21 @@ pub fn convert_image_ex(
         ImageFormat::Jpeg => image::ImageFormat::Jpeg,
         ImageFormat::WebP => image::ImageFormat::WebP,
     };
-    // 75 is the image crate's default JPEG save quality; convert keeps it.
-    write_rgba_exclusive(oriented, output, out_format, DEFAULT_JPEG_QUALITY)
+    write_rgba_exclusive(oriented, output, out_format)
 }
-
-/// JPEG quality matching the image crate's default save path, kept so the
-/// exclusive-create rewrite of the convert presets does not change output.
-const DEFAULT_JPEG_QUALITY: u8 = 75;
 
 /// Write an RGBA buffer to `output` in `out_format`, refusing to overwrite an
 /// existing output (exclusive create). JPEG flattens alpha onto white and
-/// encodes at `jpeg_quality`. Every transform write funnels through here so a
+/// encodes at [`COMPRESS_QUALITY`]. Every transform write funnels through here so a
 /// raced second run fails instead of clobbering the first run's output.
 fn write_rgba_exclusive(
     rgba: image::RgbaImage,
     output: &Path,
     out_format: image::ImageFormat,
-    jpeg_quality: u8,
 ) -> Result<(), String> {
     let file = open_output_exclusive(output)?;
     let mut writer = std::io::BufWriter::new(file);
-    let written = encode_rgba(rgba, &mut writer, out_format, jpeg_quality)
+    let written = encode_rgba(rgba, &mut writer, out_format)
         .and_then(|()| writer.flush().map_err(|e| e.to_string()));
     if written.is_err() {
         // This call created the file, so removing the half-written one
@@ -562,7 +544,6 @@ fn encode_rgba(
     rgba: image::RgbaImage,
     writer: &mut (impl Write + std::io::Seek),
     out_format: image::ImageFormat,
-    jpeg_quality: u8,
 ) -> Result<(), String> {
     if out_format == image::ImageFormat::Jpeg {
         let mut flattened = image::RgbaImage::from_pixel(
@@ -571,7 +552,8 @@ fn encode_rgba(
             image::Rgba([255, 255, 255, 255]),
         );
         image::imageops::overlay(&mut flattened, &rgba, 0, 0);
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, jpeg_quality);
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(writer, COMPRESS_QUALITY);
         return encoder
             .encode_image(&image::DynamicImage::ImageRgba8(flattened))
             .map_err(|e| e.to_string());
@@ -622,10 +604,11 @@ pub(crate) fn open_output_exclusive(output: &Path) -> Result<std::fs::File, Stri
 /// (exclusive create). Shared with the PDF page exporter so every transform
 /// write is no-clobber.
 pub fn write_png_exclusive(rgba: image::RgbaImage, output: &Path) -> Result<(), String> {
-    write_rgba_exclusive(rgba, output, image::ImageFormat::Png, DEFAULT_JPEG_QUALITY)
+    write_rgba_exclusive(rgba, output, image::ImageFormat::Png)
 }
 
-/// Fixed re-encode quality of the Compress preset for JPEG output.
+/// Fixed JPEG quality of every transform write; also the image crate's
+/// default save quality, so convert presets match a plain save.
 pub const COMPRESS_QUALITY: u8 = 75;
 
 /// High-quality resampling filter for the resize presets: deterministic
@@ -912,25 +895,23 @@ pub fn crop_center_square(source: &Path, output: &Path) -> Result<(), String> {
 }
 
 /// Result of [`strip_metadata_image`], reporting whether pixels/bitstream were
-/// preserved losslessly and how many metadata segments were removed.
+/// preserved losslessly.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StripOutcome {
     pub lossless: bool,
-    pub removed_segments: usize,
 }
 
 /// Losslessly strip EXIF, GPS, XMP, IPTC and comment segments from a JPEG
 /// bitstream without re-encoding DCT blocks. Preserves JFIF (APP0), embedded
 /// ICC profiles (APP2 `ICC_PROFILE\0`), Adobe color transform markers (APP14
 /// `Adobe`), quantization/Huffman tables, frame headers and entropy scans.
-pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
+pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("Not a valid JPEG bitstream".into());
     }
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut pos = 2usize;
-    let mut removed = 0usize;
     let mut saw_sos = false;
 
     while pos < bytes.len() {
@@ -996,8 +977,6 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), St
                 if keep {
                     out.extend_from_slice(&[0xFF, marker]);
                     out.extend_from_slice(&bytes[pos..pos + seg_len]);
-                } else {
-                    removed += 1;
                 }
                 pos += seg_len;
             }
@@ -1007,7 +986,7 @@ pub fn strip_jpeg_metadata_lossless(bytes: &[u8]) -> Result<(Vec<u8>, usize), St
     if !saw_sos {
         return Err("JPEG contains no image scan data".into());
     }
-    Ok((out, removed))
+    Ok(out)
 }
 
 /// Write a privacy-clean sibling copy of `source` at `output` with EXIF, GPS,
@@ -1025,20 +1004,16 @@ pub fn strip_metadata_image(source: &Path, output: &Path) -> Result<StripOutcome
     let orientation = exif_orientation(source);
     if format == SourceImageFormat::Jpeg && orientation == 1 {
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
-        let (cleaned, removed_segments) = strip_jpeg_metadata_lossless(&bytes)?;
+        let cleaned = strip_jpeg_metadata_lossless(&bytes)?;
         let mut file = open_output_exclusive(output)?;
         file.write_all(&cleaned).map_err(|e| e.to_string())?;
-        return Ok(StripOutcome {
-            lossless: true,
-            removed_segments,
-        });
+        return Ok(StripOutcome { lossless: true });
     }
     let decoded = decode_raster(source)?;
     let oriented = oriented_rgba(decoded, orientation);
     encode_raster(oriented, output, format)?;
     Ok(StripOutcome {
         lossless: format != SourceImageFormat::Jpeg,
-        removed_segments: usize::from(orientation > 1),
     })
 }
 
@@ -1141,7 +1116,7 @@ fn encode_raster(
     output: &Path,
     format: SourceImageFormat,
 ) -> Result<(), String> {
-    write_rgba_exclusive(rgba, output, encoder_format(format)?, COMPRESS_QUALITY)
+    write_rgba_exclusive(rgba, output, encoder_format(format)?)
 }
 
 /// The encoder that writes `format` back out.
@@ -2074,7 +2049,6 @@ mod tests {
         let clean = dir.join("tagged-clean.jpg");
         let outcome = strip_metadata_image(&source, &clean).unwrap();
         assert!(outcome.lossless);
-        assert!(outcome.removed_segments >= 2);
         let clean_bytes = std::fs::read(&clean).unwrap();
         assert!(!clean_bytes.windows(4).any(|w| w == b"Exif"));
         assert!(!clean_bytes.windows(6).any(|w| w == b"secret"));

@@ -1099,14 +1099,14 @@ fn main() {
 
     registry.push(entry("explorer_startup_resolve", state_bytes, || {
         let loaded = explorer_state::load_explorer_state(&state_path);
-        let initial = explorer_state::resolve_initial_explorer_state(
+        let initial = explorer_state::resolve_initial_explorer_roots(
             &[],
             &loaded,
             &home,
             &explorer_state::is_accessible_dir,
         );
         assert_eq!(
-            initial.roots.first().map(|p| p.as_path()),
+            initial.first().map(|p| p.as_path()),
             Some(dir.as_path()),
             "resolver picked the persisted folder"
         );

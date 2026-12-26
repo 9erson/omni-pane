@@ -420,10 +420,6 @@ pub struct CloseVerdict {
     pub orphaned_docs: Vec<Id>,
     /// A fresh numbered scratch tab reseeded into an emptied root.
     pub reseeded: Option<Id>,
-    /// The repaired active pane, when the previous pointer dangled.
-    pub active_pane: Option<Id>,
-    /// The repaired active tab, when the previous pointer dangled.
-    pub active_tab: Option<Id>,
 }
 
 impl Session {
@@ -673,30 +669,17 @@ impl Session {
         updates
     }
 
-    /// Toggle a Markdown tab in place between editor and rendered preview,
-    /// keeping tab identity and document ID intact. Returns the new resource.
-    pub fn swap_markdown_tab(&mut self, tab_id: Id, to_preview: bool) -> Option<Resource> {
-        let current = self.tabs.get(&tab_id)?.resource.clone();
-        let next = if to_preview {
-            let path = match current {
-                Resource::Editor(doc) => self.docs.get(&doc)?.path.clone()?,
-                _ => return None,
-            };
+    /// Turn a rendered Markdown tab back into its editor in place, keeping
+    /// tab identity and document ID intact. Returns the new resource.
+    pub fn swap_markdown_tab(&mut self, tab_id: Id) -> Option<Resource> {
+        let path = match &self.tabs.get(&tab_id)?.resource {
             Resource::Media {
                 path,
                 state: MediaState::Markdown {},
-            }
-        } else {
-            let path = match current {
-                Resource::Media {
-                    path,
-                    state: MediaState::Markdown {},
-                } => path,
-                _ => return None,
-            };
-            let doc = self.ensure_document_for_path(path);
-            Resource::Editor(doc)
+            } => path.clone(),
+            _ => return None,
         };
+        let next = Resource::Editor(self.ensure_document_for_path(path));
         self.set_tab_resource(tab_id, next.clone());
         Some(next)
     }
@@ -1141,7 +1124,7 @@ impl Session {
         if dest == self.active && self.layout.pane(dest).active == tab {
             return;
         }
-        self.layout.move_tab(tab, dest, None);
+        self.layout.move_tab_clamped(tab, dest, usize::MAX);
         self.active = dest;
     }
 
@@ -1275,12 +1258,7 @@ impl Session {
     /// scratch, and repair a dangling active-pane pointer. Prompts for
     /// dirty and busy tabs stay with the shell and run before this call.
     pub fn close_tab(&mut self, id: Id) -> CloseVerdict {
-        let mut verdict = CloseVerdict {
-            orphaned_docs: Vec::new(),
-            reseeded: None,
-            active_pane: None,
-            active_tab: None,
-        };
+        let mut verdict = CloseVerdict::default();
         if self.last_active_dir_tab == Some(id) {
             self.last_active_dir_tab = None;
         }
@@ -1317,8 +1295,6 @@ impl Session {
         if !panes.iter().any(|p| p.id == self.active) {
             self.active = panes[0].id;
         }
-        verdict.active_pane = Some(self.active);
-        verdict.active_tab = Some(self.layout.pane(self.active).active);
         verdict
     }
     pub fn validate(&self) -> Result<()> {
@@ -1765,20 +1741,20 @@ mod tests {
         assert!(updates.contains(&(dir_tab, PathBuf::from("/root/new/sub"))));
 
         // Markdown swap preserves tab identity and document ID round-trip.
-        assert_eq!(
-            session.swap_markdown_tab(md_tab, true),
-            Some(Resource::Media {
+        session.set_tab_resource(
+            md_tab,
+            Resource::Media {
                 path: PathBuf::from("/root/new/note.md"),
                 state: MediaState::Markdown {},
-            })
+            },
         );
         assert_eq!(
-            session.swap_markdown_tab(md_tab, false),
+            session.swap_markdown_tab(md_tab),
             Some(Resource::Editor(doc))
         );
 
         // Non-Markdown media cannot be swapped to Editor.
-        assert_eq!(session.swap_markdown_tab(img_tab, false), None);
+        assert_eq!(session.swap_markdown_tab(img_tab), None);
 
         // Closed-tab bijection preserves Directory descriptor.
         let dir_entry = Session::closed_entry_for(
@@ -2190,8 +2166,8 @@ mod close_tab_tests {
         assert_eq!(s.layout.panes()[0].id, 2);
         assert!(v.reseeded.is_none());
         // The vanishing pane dangles the active pointer: repaired to pane 2.
-        assert_eq!(v.active_pane, Some(2), "pointer repaired to a real pane");
-        assert_eq!(v.active_tab, Some(2));
+        assert_eq!(s.active, 2, "pointer repaired to a real pane");
+        assert_eq!(s.layout.pane(s.active).active, 2);
         // Add a second tab viewing doc 12: closing one of several views
         // orphans nothing.
         let twin = s.alloc();
@@ -2232,13 +2208,13 @@ mod close_tab_tests {
     fn dangling_active_pointer_repairs_and_releases_maximize() {
         let mut s = split_session();
         s.active = 2;
-        let v = s.close_tab(3);
+        s.close_tab(3);
         // Pane 2 still has t2, so it stays; no repair needed here.
-        assert_eq!(v.active_pane, Some(2));
+        assert_eq!(s.active, 2);
         // Now close t2 → pane 2 vanishes → active repaired to pane 1.
-        let v = s.close_tab(2);
-        assert_eq!(v.active_pane, Some(1), "pointer lands on a real pane");
-        assert_eq!(v.active_tab, Some(1));
+        s.close_tab(2);
+        assert_eq!(s.active, 1, "pointer lands on a real pane");
+        assert_eq!(s.layout.pane(s.active).active, 1);
     }
 
     #[test]

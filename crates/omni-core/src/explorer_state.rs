@@ -136,45 +136,26 @@ pub fn rewrite_moved_folder(state: &mut ExplorerState, from: &Path, to: &Path) -
     }
 }
 
-/// Outcome of the pure startup resolver.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitialExplorerState {
-    pub roots: Vec<PathBuf>,
-    /// Always empty: no root is auto-expanded at startup.
-    pub expanded: std::collections::HashSet<PathBuf>,
-}
-
 /// Pure startup resolver: pick the initial explorer roots from session roots
 /// and persisted state, all subject to the injectable accessibility
-/// predicate. Returns the initial roots and an always-empty expansion set.
-pub fn resolve_initial_explorer_state(
+/// predicate. No root is auto-expanded at startup.
+pub fn resolve_initial_explorer_roots(
     session_roots: &[PathBuf],
     persisted: &ExplorerState,
     home_dir: &Path,
     is_accessible: &dyn Fn(&Path) -> bool,
-) -> InitialExplorerState {
-    let roots = if session_roots.is_empty() {
-        resolve_fallback_folder(persisted.last_folder.as_deref(), home_dir, is_accessible)
-            .into_iter()
-            .collect()
-    } else {
-        let accessible: Vec<PathBuf> = session_roots
-            .iter()
-            .filter(|r| is_accessible(r))
-            .cloned()
-            .collect();
-        if accessible.is_empty() {
-            resolve_fallback_folder(persisted.last_folder.as_deref(), home_dir, is_accessible)
-                .into_iter()
-                .collect()
-        } else {
-            accessible
-        }
-    };
-    InitialExplorerState {
-        roots,
-        expanded: Default::default(),
+) -> Vec<PathBuf> {
+    let accessible: Vec<PathBuf> = session_roots
+        .iter()
+        .filter(|r| is_accessible(r))
+        .cloned()
+        .collect();
+    if !accessible.is_empty() {
+        return accessible;
     }
+    resolve_fallback_folder(persisted.last_folder.as_deref(), home_dir, is_accessible)
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -351,17 +332,16 @@ mod tests {
         let h = home();
         let downloads = h.join("Downloads");
         fs::create_dir_all(&downloads).unwrap();
-        let r = resolve_initial_explorer_state(&[], &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r.roots, roots(&[downloads]));
-        assert!(r.expanded.is_empty());
+        let r = resolve_initial_explorer_roots(&[], &ExplorerState::default(), &h, &ok_accessible);
+        assert_eq!(r, roots(&[downloads]));
     }
 
     #[test]
     fn resolver_falls_to_home_when_downloads_missing() {
         let h = home();
-        let r = resolve_initial_explorer_state(&[], &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r.roots, roots(&[h.clone()]));
-        assert_eq!(r.roots, roots(&[h]));
+        let r = resolve_initial_explorer_roots(&[], &ExplorerState::default(), &h, &ok_accessible);
+        assert_eq!(r, roots(&[h.clone()]));
+        assert_eq!(r, roots(&[h]));
     }
 
     #[test]
@@ -373,8 +353,8 @@ mod tests {
         let persisted = ExplorerState {
             last_folder: Some(last.clone()),
         };
-        let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
-        assert_eq!(r.roots, roots(&[last]));
+        let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
+        assert_eq!(r, roots(&[last]));
     }
 
     #[test]
@@ -384,15 +364,15 @@ mod tests {
         let persisted = ExplorerState {
             last_folder: Some(h.join("deleted-folder")),
         };
-        let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
-        assert_eq!(r.roots, roots(&[h.join("Downloads")]));
+        let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
+        assert_eq!(r, roots(&[h.join("Downloads")]));
 
         let h2 = home();
         let persisted2 = ExplorerState {
             last_folder: Some(h2.join("deleted-folder")),
         };
-        let r2 = resolve_initial_explorer_state(&[], &persisted2, &h2, &ok_accessible);
-        assert_eq!(r2.roots, roots(&[h2]));
+        let r2 = resolve_initial_explorer_roots(&[], &persisted2, &h2, &ok_accessible);
+        assert_eq!(r2, roots(&[h2]));
     }
 
     #[test]
@@ -408,8 +388,8 @@ mod tests {
             let persisted = ExplorerState {
                 last_folder: Some(h.join(name)),
             };
-            let r = resolve_initial_explorer_state(&[], &persisted, &h, &ok_accessible);
-            assert_eq!(r.roots, roots(&[h.join("Downloads")]), "for {name}");
+            let r = resolve_initial_explorer_roots(&[], &persisted, &h, &ok_accessible);
+            assert_eq!(r, roots(&[h.join("Downloads")]), "for {name}");
         }
     }
 
@@ -419,9 +399,8 @@ mod tests {
         let [a, b, c] = mkdirs(&h, &["a", "b", "c"]).try_into().unwrap();
         let session = vec![a.clone(), h.join("gone"), b.clone(), c.clone()];
         let r =
-            resolve_initial_explorer_state(&session, &ExplorerState::default(), &h, &ok_accessible);
-        assert_eq!(r.roots, roots(&[a, b, c]));
-        assert!(r.expanded.is_empty());
+            resolve_initial_explorer_roots(&session, &ExplorerState::default(), &h, &ok_accessible);
+        assert_eq!(r, roots(&[a, b, c]));
     }
 
     #[test]
@@ -436,14 +415,13 @@ mod tests {
                 .as_nanos()
         ));
         let session = vec![missing_home.join("gone1"), missing_home.join("gone2")];
-        let r = resolve_initial_explorer_state(
+        let r = resolve_initial_explorer_roots(
             &session,
             &ExplorerState::default(),
             &missing_home,
             &ok_accessible,
         );
-        assert!(r.roots.is_empty());
-        assert!(r.expanded.is_empty());
+        assert!(r.is_empty());
     }
 
     #[test]

@@ -488,7 +488,7 @@ fn parse_isobmff(
             }
             b"moov" => {
                 saw_moov = true;
-                parse_moov(reader, bx.payload_start, bx.end, 1, budget, cancelled, meta);
+                parse_moov(reader, bx.payload_start, bx.end, budget, cancelled, meta);
             }
             _ => {}
         }
@@ -530,14 +530,10 @@ fn parse_moov(
     reader: &mut (impl Read + Seek),
     start: u64,
     end: u64,
-    depth: usize,
     budget: &mut u64,
     cancelled: &AtomicBool,
     meta: &mut VideoMetadata,
 ) {
-    if depth > MAX_DEPTH {
-        return;
-    }
     let mut pos = start;
     let mut count = 0usize;
     while pos < end && count < MAX_BOXES_PER_CONTAINER {
@@ -557,14 +553,9 @@ fn parse_moov(
                 }
             }
             b"trak" if meta.tracks.len() < MAX_TRACKS => {
-                if let Some(track) = parse_trak(
-                    reader,
-                    bx.payload_start,
-                    bx.end,
-                    depth + 1,
-                    budget,
-                    cancelled,
-                ) {
+                if let Some(track) =
+                    parse_trak(reader, bx.payload_start, bx.end, 2, budget, cancelled)
+                {
                     meta.tracks.push(track);
                 }
             }

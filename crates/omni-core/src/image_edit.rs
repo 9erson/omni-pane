@@ -54,7 +54,6 @@ pub enum ImageEditOp {
     ConvertProfile {
         name: String,
         data: Vec<u8>,
-        from_name: String,
         from_data: Vec<u8>,
     },
     /// Bake one local Vision Remove Background (#452): the segmentation
@@ -2123,7 +2122,6 @@ mod tests {
         edits.apply(ImageEditOp::ConvertProfile {
             name: "Display P3".into(),
             data: p3.clone(),
-            from_name: String::new(),
             from_data: Vec::new(),
         });
         assert_eq!(

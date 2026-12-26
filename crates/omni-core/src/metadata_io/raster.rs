@@ -394,7 +394,7 @@ pub(super) fn patch_image(
             let restore = (orientation != 1).then_some(orientation);
             match kind {
                 ImageKind::Jpeg => {
-                    let (clean, _) = crate::media_transforms::strip_jpeg_metadata_lossless(&bytes)?;
+                    let clean = crate::media_transforms::strip_jpeg_metadata_lossless(&bytes)?;
                     // Anything after the first image carries its own EXIF.
                     let (_, end) = jpeg_image(&clean, 0)?;
                     bytes = clean[..end].to_vec();

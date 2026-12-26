@@ -422,7 +422,7 @@ impl Parser<'_> {
                 } else {
                     self.link.iter().rev().find_map(|(_, link)| link.as_deref())
                 };
-                if let Some(Run::Span {
+                if let Some(Run {
                     text: prev_text,
                     style: prev_style,
                 }) = self.runs.last_mut()
@@ -440,7 +440,7 @@ impl Parser<'_> {
                 } else {
                     let mut style = self.state.style.clone();
                     style.link = link.map(str::to_owned);
-                    self.runs.push(Run::Span {
+                    self.runs.push(Run {
                         text: clean.to_owned(),
                         style,
                     });
@@ -725,7 +725,7 @@ impl Parser<'_> {
     fn take_paragraph(&mut self) -> Paragraph {
         let mut runs = std::mem::take(&mut self.runs);
         for run in &mut runs {
-            let Run::Span { style, .. } = run;
+            let Run { style, .. } = run;
             style.align = self.properties.align;
         }
         merge_runs(&mut runs);

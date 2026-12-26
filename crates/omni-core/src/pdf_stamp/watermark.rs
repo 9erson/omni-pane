@@ -135,14 +135,13 @@ pub(super) fn stamp(
             _ => (0., 0.),
         };
         let mut ops = format!("/{gs} gs\n");
-        for placed in place(
+        for (x, y) in place(
             visual,
             size,
             degrees,
             spec.placement,
             f64::from(spec.margin),
         ) {
-            let (x, y) = placed.center;
             ops.push_str(&format!(
                 "q {cos:.6} {sin:.6} {:.6} {cos:.6} {x:.3} {y:.3} cm\n",
                 -sin

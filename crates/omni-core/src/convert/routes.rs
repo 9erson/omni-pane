@@ -1588,45 +1588,6 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
-    // --- Image: Tier 3 FFmpeg alternates (demonstrates Tier 1 precedence) ---
-    for target in [FormatId::Png, FormatId::Jpeg, FormatId::WebP] {
-        let id = match target {
-            FormatId::Png => "image.ffmpeg.png",
-            FormatId::Jpeg => "image.ffmpeg.jpeg",
-            FormatId::WebP => "image.ffmpeg.webp",
-            _ => unreachable!(),
-        };
-        routes.push(ConversionRoute {
-            id,
-            sources: RASTER_BUILTIN_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
-            required_encoders: &[],
-            schema: image_convert_schema(target, 85),
-            summary: "Alternate image conversion via FFmpeg",
-            provider: RouteProvider::PlannedOnly,
-        });
-        // Also provide Tier 3 fallback for HEIC/HEIF/AVIF when macOS ImageIO is unavailable.
-        let native_fb_id = match target {
-            FormatId::Png => "image.native_fallback.ffmpeg.png",
-            FormatId::Jpeg => "image.native_fallback.ffmpeg.jpeg",
-            FormatId::WebP => "image.native_fallback.ffmpeg.webp",
-            _ => unreachable!(),
-        };
-        routes.push(ConversionRoute {
-            id: native_fb_id,
-            sources: RASTER_NATIVE_SOURCES,
-            operation: OperationKind::Convert,
-            target,
-            engine: EngineTier::OptionalCli(ToolId::Ffmpeg),
-            required_encoders: &[],
-            schema: image_convert_schema(target, 85),
-            summary: "Fallback decode/encode via FFmpeg when ImageIO is unavailable",
-            provider: RouteProvider::PlannedOnly,
-        });
-    }
-
     // --- Image: Tier 2 macOS ImageIO encoders (#628) ---
     for (id, sources, target, summary) in [
         (
@@ -2064,17 +2025,6 @@ pub(super) fn all_routes() -> Vec<ConversionRoute> {
         });
     }
 
-    routes.push(ConversionRoute {
-        id: "doc.pandoc.pdf",
-        sources: TEXT_MARKDOWN_SOURCES,
-        operation: OperationKind::Convert,
-        target: FormatId::Pdf,
-        engine: EngineTier::OptionalCli(ToolId::Pandoc),
-        required_encoders: &[],
-        schema: OptionSchema::empty(),
-        summary: "Export Markdown to PDF via Pandoc",
-        provider: RouteProvider::PlannedOnly,
-    });
     office_routes(&mut routes);
     table_routes(&mut routes);
 

@@ -134,15 +134,15 @@ impl ImageView {
                     cx.notify();
                     return;
                 }
-                let (from_name, from_data) = match self.edits.session_profile() {
-                    Some((name, data)) => (name.to_owned(), data.to_vec()),
-                    None => (String::new(), Vec::new()),
-                };
+                let from_data = self
+                    .edits
+                    .session_profile()
+                    .map(|(_, data)| data.to_vec())
+                    .unwrap_or_default();
                 self.apply_edit(
                     omni_core::image_edit::ImageEditOp::ConvertProfile {
                         name: profile.name,
                         data,
-                        from_name,
                         from_data,
                     },
                     window,

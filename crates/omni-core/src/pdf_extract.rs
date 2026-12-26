@@ -60,8 +60,6 @@ impl Summary {
 pub struct Extracted {
     pub extension: &'static str,
     pub bytes: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// Visit every distinct image on `pages` (zero-based; empty is all) in page
@@ -179,12 +177,7 @@ impl<'a> Walk<'a, '_> {
         }
         match encode(self.doc, stream, mask, width, height) {
             Some((extension, bytes)) => {
-                (self.sink)(Extracted {
-                    extension,
-                    bytes,
-                    width,
-                    height,
-                })?;
+                (self.sink)(Extracted { extension, bytes })?;
                 self.summary.written += 1;
             }
             None => self.summary.unsupported += 1,

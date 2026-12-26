@@ -1,8 +1,7 @@
 //! GPUI-free builder for the unified canonical Explorer context menu
 //! (#306): the single source for the menu presented on both Explorer
 //! sidebar rows and directory-tab rows. A pure descriptor
-//! ([`crate::pane_menu::MenuDescriptor`]) is parameterized by the surface
-//! kind, the target's filesystem/workspace metadata, and contextual flags
+//! ([`crate::pane_menu::MenuDescriptor`]) is parameterized by the target's filesystem/workspace metadata, and contextual flags
 //! (clipboard occupancy, undo availability, per-item capability flags for
 //! later slices). Inapplicable primary entries stay visible and disabled;
 //! secondary entries appear only when applicable, below a separator.
@@ -15,16 +14,6 @@ use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem, MenuSubmenu};
 /// native application picker. The pane's #323 builder reuses this label so
 /// the submenu and the flat #308 item can never drift.
 pub const OPEN_WITH_OTHER_LABEL: &str = "Other…";
-
-/// Which Explorer surface the menu is anchored on. By construction both
-/// surfaces receive the same item set for the same inputs; the surface
-/// only feeds rules that legitimately differ (surface parity is asserted in
-/// tests; the favorite toggle applies to both surfaces since #270).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplorerSurface {
-    Sidebar,
-    DirectoryTab,
-}
 
 /// One canonical menu action. Primary items are the fixed ten; secondary
 /// items reuse the same dispatch vocabulary as the Explorer key bindings.
@@ -123,9 +112,6 @@ pub struct ExplorerTarget {
 pub struct ExplorerMenuFlags {
     pub clipboard_occupied: bool,
     pub undo_available: bool,
-    pub open_with_available: bool,
-    pub copy_name_available: bool,
-    pub get_info_available: bool,
     pub batch_convert_available: bool,
     pub batch_optimize_available: bool,
     pub compress_pdfs_available: bool,
@@ -148,9 +134,6 @@ impl Default for ExplorerMenuFlags {
         Self {
             clipboard_occupied: false,
             undo_available: false,
-            open_with_available: false,
-            copy_name_available: false,
-            get_info_available: false,
             batch_convert_available: false,
             batch_optimize_available: false,
             compress_pdfs_available: false,
@@ -285,7 +268,6 @@ impl ExplorerTarget {
 /// applicability flags (clipboard occupancy, undo availability, folder
 /// target).
 pub fn build_explorer_menu(
-    _surface: ExplorerSurface,
     target: &ExplorerTarget,
     flags: ExplorerMenuFlags,
     background: bool,
@@ -372,7 +354,7 @@ pub fn build_explorer_menu(
     // gates on the whole selection being existing regular files (any
     // folder or missing member disables); a disabled header greys out in
     // place and never opens its children.
-    let open_with_enabled = flags.open_with_available && !target.folder && target.exists;
+    let open_with_enabled = !target.folder && target.exists;
     let submenu_items = open_with_apps
         .iter()
         .enumerate()
@@ -432,7 +414,7 @@ pub fn build_explorer_menu(
     item(
         &mut entries,
         ExplorerMenuAction::CopyName,
-        flags.copy_name_available && target.selection_count > 0,
+        target.selection_count > 0,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -462,7 +444,7 @@ pub fn build_explorer_menu(
         ExplorerMenuAction::GetInfo,
         // #331: multi-selections get the summary card, so Get Info stays
         // enabled for any non-empty selection.
-        flags.get_info_available && target.selection_count > 0,
+        target.selection_count > 0,
         None,
     );
     entries.push(MenuEntry::Separator);
@@ -663,32 +645,25 @@ pub fn aggregate_selection(targets: &[ExplorerTarget]) -> ExplorerTarget {
 /// slice in; the aggregated gating then reads exactly as the single-target
 /// rules with any/all semantics over the members.
 pub fn build_explorer_menu_multi(
-    surface: ExplorerSurface,
     targets: &[ExplorerTarget],
     flags: ExplorerMenuFlags,
     open_with_apps: &[String],
     resolve: &mut dyn FnMut(ExplorerMenuAction, Option<&str>) -> Option<String>,
 ) -> MenuDescriptor<ExplorerMenuAction> {
     let aggregated = aggregate_selection(targets);
-    build_explorer_menu(surface, &aggregated, flags, false, open_with_apps, resolve)
+    build_explorer_menu(&aggregated, flags, false, open_with_apps, resolve)
 }
 
 /// Convenience wrapper: build with the canonical default hints unchanged.
 pub fn build_explorer_menu_default(
-    surface: ExplorerSurface,
     target: &ExplorerTarget,
     flags: ExplorerMenuFlags,
     background: bool,
     open_with_apps: &[String],
 ) -> MenuDescriptor<ExplorerMenuAction> {
-    build_explorer_menu(
-        surface,
-        target,
-        flags,
-        background,
-        open_with_apps,
-        &mut |_, hint| hint.map(str::to_string),
-    )
+    build_explorer_menu(target, flags, background, open_with_apps, &mut |_, hint| {
+        hint.map(str::to_string)
+    })
 }
 
 #[cfg(test)]
@@ -713,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_entries_appear_only_when_applicable_on_both_surfaces() {
+    fn batch_entries_appear_only_when_applicable() {
         let flags = ExplorerMenuFlags {
             batch_convert_available: true,
             batch_optimize_available: true,
@@ -721,44 +696,38 @@ mod tests {
             stills_available: true,
             ..Default::default()
         };
-        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
-            for (count, convert, optimize) in [
-                (1, "Convert…", "Optimize / Compress…"),
-                (3, "Batch Convert…", "Batch Optimize…"),
-            ] {
-                let mut selection = target();
-                selection.selection_count = count;
-                let labels: Vec<String> =
-                    build_explorer_menu_default(surface, &selection, flags, false, &[])
-                        .items()
-                        .map(|i| i.label.clone())
-                        .collect();
-                assert!(labels.iter().any(|l| l == convert), "{surface:?} {count}");
-                assert!(labels.iter().any(|l| l == optimize), "{surface:?} {count}");
-            }
-            let none =
-                build_explorer_menu_default(surface, &target(), Default::default(), false, &[]);
-            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
-            assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
+        for (count, convert, optimize) in [
+            (1, "Convert…", "Optimize / Compress…"),
+            (3, "Batch Convert…", "Batch Optimize…"),
+        ] {
+            let mut selection = target();
+            selection.selection_count = count;
+            let labels: Vec<String> = build_explorer_menu_default(&selection, flags, false, &[])
+                .items()
+                .map(|i| i.label.clone())
+                .collect();
+            assert!(labels.iter().any(|l| l == convert), "{count}");
+            assert!(labels.iter().any(|l| l == optimize), "{count}");
         }
+        let none = build_explorer_menu_default(&target(), Default::default(), false, &[]);
+        assert!(!actions(&none).contains(&ExplorerMenuAction::BatchConvert));
+        assert!(!actions(&none).contains(&ExplorerMenuAction::BatchOptimize));
     }
 
     #[test]
-    fn compress_selected_pdfs_needs_a_multi_selection_on_both_surfaces() {
+    fn compress_selected_pdfs_needs_a_multi_selection() {
         let flags = ExplorerMenuFlags {
             compress_pdfs_available: true,
             ..Default::default()
         };
-        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
-            for (count, offered) in [(1, false), (2, true)] {
-                let mut selection = target();
-                selection.selection_count = count;
-                let menu = build_explorer_menu_default(surface, &selection, flags, false, &[]);
-                assert_eq!(
-                    actions(&menu).contains(&ExplorerMenuAction::CompressPdfs),
-                    offered
-                );
-            }
+        for (count, offered) in [(1, false), (2, true)] {
+            let mut selection = target();
+            selection.selection_count = count;
+            let menu = build_explorer_menu_default(&selection, flags, false, &[]);
+            assert_eq!(
+                actions(&menu).contains(&ExplorerMenuAction::CompressPdfs),
+                offered
+            );
         }
     }
 
@@ -772,13 +741,7 @@ mod tests {
                 };
                 let mut selection = target();
                 selection.selection_count = count;
-                let menu = build_explorer_menu_default(
-                    ExplorerSurface::Sidebar,
-                    &selection,
-                    flags,
-                    false,
-                    &[],
-                );
+                let menu = build_explorer_menu_default(&selection, flags, false, &[]);
                 assert_eq!(
                     actions(&menu).contains(&ExplorerMenuAction::EditAudioMetadata),
                     offered
@@ -796,13 +759,7 @@ mod tests {
         for (count, offered) in [(1, false), (2, true)] {
             let mut selection = target();
             selection.selection_count = count;
-            let menu = build_explorer_menu_default(
-                ExplorerSurface::Sidebar,
-                &selection,
-                flags,
-                false,
-                &[],
-            );
+            let menu = build_explorer_menu_default(&selection, flags, false, &[]);
             assert_eq!(
                 actions(&menu).contains(&ExplorerMenuAction::MergeAudio),
                 offered
@@ -812,13 +769,7 @@ mod tests {
 
     #[test]
     fn primary_section_is_fixed_in_canonical_order() {
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&target(), Default::default(), false, &[]);
         let all: Vec<_> = actions(&d);
         let expected = [
             ExplorerMenuAction::Open,
@@ -838,61 +789,40 @@ mod tests {
             ExplorerMenuAction::MoveToTrash,
         ];
         assert_eq!(&all[..expected.len()], &expected);
-        // Every primary entry stays visible even when unavailable: the
-        // capability-gated placeholders are present and disabled, and the
-        // Open With submenu header greys in place (#324).
         let open_with = d.submenus().find(|s| s.label == "Open With").unwrap();
-        assert!(!open_with.enabled);
         // The browser handoff gates exactly like Open With.
         let browser = d
             .items()
             .find(|i| i.command == ExplorerMenuAction::OpenInDefaultBrowser)
             .unwrap();
         assert_eq!(browser.enabled, open_with.enabled);
-        for action in [ExplorerMenuAction::CopyName, ExplorerMenuAction::GetInfo] {
-            let item = d.items().find(|i| i.command == action).unwrap();
-            assert!(!item.enabled, "{action:?} must be visible but disabled");
-        }
     }
 
     #[test]
     fn open_with_enables_only_when_every_selection_member_is_an_existing_regular_file() {
-        // #308: the capability flag alone is not enough — every selected
+        // #308: every selected
         // item must be an existing regular file (#332 extends this to the
         // whole ordered slice).
         let available = ExplorerMenuFlags {
-            open_with_available: true,
             ..Default::default()
         };
-        let enabled_for = |surface, t: &ExplorerTarget| {
-            build_explorer_menu_default(surface, t, available, false, &[])
+        let enabled_for = |t: &ExplorerTarget| {
+            build_explorer_menu_default(t, available, false, &[])
                 .submenus()
                 .find(|s| s.label == "Open With")
                 .unwrap()
                 .enabled
         };
-        // Single existing file: enabled, on both surfaces.
-        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
-            assert!(enabled_for(surface, &target()), "{surface:?}");
-        }
+        // Single existing file: enabled.
+        assert!(enabled_for(&target()));
         // Folder: visible but disabled.
         let mut folder = target();
         folder.folder = true;
-        assert!(!enabled_for(ExplorerSurface::Sidebar, &folder));
+        assert!(!enabled_for(&folder));
         // Missing target: visible but disabled.
         let mut missing = target();
         missing.exists = false;
-        assert!(!enabled_for(ExplorerSurface::Sidebar, &missing));
-        // Without the capability the placeholder stays visible, disabled.
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
-        let sub = d.submenus().find(|s| s.label == "Open With").unwrap();
-        assert!(!sub.enabled);
+        assert!(!enabled_for(&missing));
     }
 
     #[test]
@@ -902,10 +832,8 @@ mod tests {
         // row; children carry the indexed dispatch commands.
         let apps = ["TextEdit (default)".to_string(), "BBEdit".to_string()];
         let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
             &target(),
             ExplorerMenuFlags {
-                open_with_available: true,
                 ..Default::default()
             },
             false,
@@ -923,10 +851,8 @@ mod tests {
         assert_eq!(sub.items[2].command, ExplorerMenuAction::OpenWithOther);
         // With no discovery results the submenu still presents `Other…`.
         let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
             &target(),
             ExplorerMenuFlags {
-                open_with_available: true,
                 ..Default::default()
             },
             false,
@@ -936,23 +862,16 @@ mod tests {
         assert_eq!(sub.items.len(), 1);
         assert_eq!(sub.items[0].label, OPEN_WITH_OTHER_LABEL);
         // The row-only background menu never carries the submenu.
-        let d = build_explorer_menu_default(
-            ExplorerSurface::DirectoryTab,
-            &target(),
-            Default::default(),
-            true,
-            &apps,
-        );
+        let d = build_explorer_menu_default(&target(), Default::default(), true, &apps);
         assert!(d.submenus().next().is_none());
     }
 
     #[test]
-    fn get_info_enables_with_the_capability_and_any_selection() {
+    fn get_info_enables_with_any_selection() {
         let flags = ExplorerMenuFlags {
-            get_info_available: true,
             ..Default::default()
         };
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), flags, false, &[]);
+        let d = build_explorer_menu_default(&target(), flags, false, &[]);
         assert!(
             d.items()
                 .find(|i| i.command == ExplorerMenuAction::GetInfo)
@@ -962,22 +881,9 @@ mod tests {
         // #331: multi-selections keep Get Info enabled (summary card).
         let mut multi = target();
         multi.selection_count = 2;
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &multi, flags, false, &[]);
+        let d = build_explorer_menu_default(&multi, flags, false, &[]);
         assert!(
             d.items()
-                .find(|i| i.command == ExplorerMenuAction::GetInfo)
-                .unwrap()
-                .enabled
-        );
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &target(),
-            ExplorerMenuFlags::default(),
-            false,
-            &[],
-        );
-        assert!(
-            !d.items()
                 .find(|i| i.command == ExplorerMenuAction::GetInfo)
                 .unwrap()
                 .enabled
@@ -986,13 +892,7 @@ mod tests {
 
     #[test]
     fn primary_hints_match_the_canonical_labels() {
-        let d = build_explorer_menu_default(
-            ExplorerSurface::DirectoryTab,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&target(), Default::default(), false, &[]);
         let expect = [
             (ExplorerMenuAction::ShowInFinder, Some("⌥⌘R")),
             (ExplorerMenuAction::CopyPath, Some("⌥⌘C")),
@@ -1022,7 +922,7 @@ mod tests {
         // #374: folders and multi-selections carry no Rename hint; a single
         // regular file shows ↩ (Enter starts the in-row rename).
         let hint = |t: &ExplorerTarget| {
-            build_explorer_menu_default(ExplorerSurface::Sidebar, t, Default::default(), false, &[])
+            build_explorer_menu_default(t, Default::default(), false, &[])
                 .items()
                 .find(|i| i.command == ExplorerMenuAction::Rename)
                 .unwrap()
@@ -1058,13 +958,7 @@ mod tests {
                 t
             },
         ] {
-            let d = build_explorer_menu_default(
-                ExplorerSurface::DirectoryTab,
-                &target,
-                Default::default(),
-                false,
-                &[],
-            );
+            let d = build_explorer_menu_default(&target, Default::default(), false, &[]);
             let open = d
                 .items()
                 .find(|i| i.command == ExplorerMenuAction::Open)
@@ -1085,7 +979,7 @@ mod tests {
         };
         let mut t = target();
         t.folder = true;
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &t, flags, false, &[]);
+        let d = build_explorer_menu_default(&t, flags, false, &[]);
         let all = actions(&d);
         assert!(all.contains(&ExplorerMenuAction::NewFile));
         assert!(all.contains(&ExplorerMenuAction::NewFolder));
@@ -1113,71 +1007,39 @@ mod tests {
         // surfaces, files and folders alike; workspace roots never toggle.
         assert_eq!(label(ExplorerMenuAction::Pin), "Add to Favorites");
         assert_eq!(label(ExplorerMenuAction::Unpin), "Remove from Favorites");
-        let unpinned = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
+        let unpinned = build_explorer_menu_default(&target(), Default::default(), false, &[]);
         let pin = unpinned
             .items()
             .find(|i| i.command == ExplorerMenuAction::Pin)
             .expect("files get the favorite toggle");
         assert_eq!(pin.label, "Add to Favorites");
-        let tab = build_explorer_menu_default(
-            ExplorerSurface::DirectoryTab,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
+        let tab = build_explorer_menu_default(&target(), Default::default(), false, &[]);
         assert!(actions(&tab).contains(&ExplorerMenuAction::Pin));
         let mut t = target();
         t.folder = true;
         t.pinned = true;
-        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
-            let d = build_explorer_menu_default(surface, &t, Default::default(), false, &[]);
-            let item = d
-                .items()
-                .find(|i| i.command == ExplorerMenuAction::Unpin)
-                .expect("pinned targets get Remove from Favorites");
-            assert_eq!(item.label, "Remove from Favorites");
-        }
+        let d = build_explorer_menu_default(&t, Default::default(), false, &[]);
+        let item = d
+            .items()
+            .find(|i| i.command == ExplorerMenuAction::Unpin)
+            .expect("pinned targets get Remove from Favorites");
+        assert_eq!(item.label, "Remove from Favorites");
         // A missing-on-disk favorite stays removable via the menu.
         let mut gone = target();
         gone.exists = false;
         gone.pinned = true;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &gone,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&gone, Default::default(), false, &[]);
         assert!(actions(&d).contains(&ExplorerMenuAction::Unpin));
         // A missing, unpinned path offers no toggle.
         let mut gone_unpinned = target();
         gone_unpinned.exists = false;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &gone_unpinned,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&gone_unpinned, Default::default(), false, &[]);
         assert!(!actions(&d).contains(&ExplorerMenuAction::Pin));
         // Workspace roots never toggle favorites.
         let mut root = target();
         root.folder = true;
         root.workspace_root = true;
-        let root_menu = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &root,
-            Default::default(),
-            false,
-            &[],
-        );
+        let root_menu = build_explorer_menu_default(&root, Default::default(), false, &[]);
         assert!(!actions(&root_menu).contains(&ExplorerMenuAction::Pin));
         assert!(actions(&root_menu).contains(&ExplorerMenuAction::RemoveFromWorkspace));
     }
@@ -1186,13 +1048,7 @@ mod tests {
     fn destructive_actions_disable_on_protected_or_unwritable_targets() {
         for mut t in [target(), target()] {
             t.workspace_root = true;
-            let d = build_explorer_menu_default(
-                ExplorerSurface::Sidebar,
-                &t,
-                Default::default(),
-                false,
-                &[],
-            );
+            let d = build_explorer_menu_default(&t, Default::default(), false, &[]);
             for action in [ExplorerMenuAction::MoveToTrash, ExplorerMenuAction::Cut] {
                 assert!(!d.items().find(|i| i.command == action).unwrap().enabled);
             }
@@ -1200,13 +1056,7 @@ mod tests {
         let mut fs = target();
         fs.filesystem_root = true;
         fs.parent_writable = true;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::DirectoryTab,
-            &fs,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&fs, Default::default(), false, &[]);
         for action in [
             ExplorerMenuAction::Rename,
             ExplorerMenuAction::Duplicate,
@@ -1219,13 +1069,7 @@ mod tests {
         }
         let mut ro = target();
         ro.parent_writable = false;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &ro,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&ro, Default::default(), false, &[]);
         for action in [
             ExplorerMenuAction::Rename,
             ExplorerMenuAction::Duplicate,
@@ -1245,7 +1089,6 @@ mod tests {
         fixed.fixed_location = true;
         for members in [vec![fixed.clone()], vec![target(), fixed]] {
             let d = build_explorer_menu_multi(
-                ExplorerSurface::Sidebar,
                 &members,
                 ExplorerMenuFlags::default(),
                 &[],
@@ -1270,13 +1113,7 @@ mod tests {
     fn missing_targets_disable_read_and_write_entries_but_stay_visible() {
         let mut t = target();
         t.exists = false;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &t,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&t, Default::default(), false, &[]);
         for action in [
             ExplorerMenuAction::Open,
             ExplorerMenuAction::ShowInFinder,
@@ -1296,13 +1133,11 @@ mod tests {
     }
 
     #[test]
-    fn copy_name_enables_on_any_selection_only_when_available() {
+    fn copy_name_enables_on_any_selection() {
         let enabled = ExplorerMenuFlags {
-            copy_name_available: true,
             ..Default::default()
         };
-        let d =
-            build_explorer_menu_default(ExplorerSurface::Sidebar, &target(), enabled, false, &[]);
+        let d = build_explorer_menu_default(&target(), enabled, false, &[]);
         assert!(
             d.items()
                 .find(|i| i.command == ExplorerMenuAction::CopyName)
@@ -1312,49 +1147,29 @@ mod tests {
         // A multi-selection still copies: names join with newlines.
         let mut multi = target();
         multi.selection_count = 3;
-        let d =
-            build_explorer_menu_default(ExplorerSurface::DirectoryTab, &multi, enabled, false, &[]);
+        let d = build_explorer_menu_default(&multi, enabled, false, &[]);
         assert!(
             d.items()
                 .find(|i| i.command == ExplorerMenuAction::CopyName)
                 .unwrap()
                 .enabled
         );
-        // Empty selection and the capability flag both disable the item,
-        // keeping it visible.
+        // An empty selection disables the item, keeping it visible.
         let mut none = target();
         none.selection_count = 0;
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &none, enabled, false, &[]);
+        let d = build_explorer_menu_default(&none, enabled, false, &[]);
         let item = d
             .items()
             .find(|i| i.command == ExplorerMenuAction::CopyName)
             .unwrap();
         assert!(item.label == "Copy Name" && !item.enabled);
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &target(),
-            Default::default(),
-            false,
-            &[],
-        );
-        let item = d
-            .items()
-            .find(|i| i.command == ExplorerMenuAction::CopyName)
-            .unwrap();
-        assert!(!item.enabled);
     }
 
     #[test]
     fn multi_selection_disables_rename_and_quick_look_but_keeps_them_visible() {
         let mut t = target();
         t.selection_count = 3;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::DirectoryTab,
-            &t,
-            Default::default(),
-            false,
-            &[],
-        );
+        let d = build_explorer_menu_default(&t, Default::default(), false, &[]);
         for action in [ExplorerMenuAction::Rename, ExplorerMenuAction::QuickLook] {
             let item = d.items().find(|i| i.command == action).unwrap();
             assert!(!item.enabled, "{action:?}");
@@ -1369,33 +1184,8 @@ mod tests {
     }
 
     #[test]
-    fn both_surfaces_receive_identical_menus_for_identical_inputs() {
-        let t = target();
-        let flags = ExplorerMenuFlags {
-            clipboard_occupied: true,
-            undo_available: true,
-            ..Default::default()
-        };
-        let sidebar = build_explorer_menu_default(ExplorerSurface::Sidebar, &t, flags, false, &[]);
-        let tab = build_explorer_menu_default(ExplorerSurface::DirectoryTab, &t, flags, false, &[]);
-        // Same ten primaries with the same enablement; only the pin entry's
-        // applicability may differ, and a plain file has none on either.
-        assert_eq!(actions(&sidebar)[..10], actions(&tab)[..10]);
-        assert_eq!(
-            sidebar
-                .items()
-                .map(|i| (i.label.as_str(), i.enabled))
-                .collect::<Vec<_>>()[..10],
-            tab.items()
-                .map(|i| (i.label.as_str(), i.enabled))
-                .collect::<Vec<_>>()[..10]
-        );
-    }
-
-    #[test]
     fn resolver_overrides_default_hints() {
         let d = build_explorer_menu(
-            ExplorerSurface::Sidebar,
             &target(),
             Default::default(),
             false,
@@ -1425,16 +1215,13 @@ mod tests {
     }
 
     #[test]
-    fn background_mode_presents_only_the_background_subset_on_both_surfaces() {
+    fn background_mode_presents_only_the_background_subset() {
         // #310: empty-space clicks get the same descriptor builder in
         // background mode — the background-applicable subset only, with
         // row-only canonical actions absent, identically on both surfaces.
         let flags = ExplorerMenuFlags {
             clipboard_occupied: true,
             undo_available: true,
-            open_with_available: true,
-            copy_name_available: true,
-            get_info_available: true,
             ..Default::default()
         };
         let mut t = target();
@@ -1451,10 +1238,8 @@ mod tests {
             ExplorerMenuAction::TerminalHere,
             ExplorerMenuAction::Undo,
         ];
-        for surface in [ExplorerSurface::Sidebar, ExplorerSurface::DirectoryTab] {
-            let d = build_explorer_menu_default(surface, &t, flags, true, &[]);
-            assert_eq!(actions(&d), expected, "{surface:?}");
-        }
+        let d = build_explorer_menu_default(&t, flags, true, &[]);
+        assert_eq!(actions(&d), expected);
     }
 
     #[test]
@@ -1468,7 +1253,7 @@ mod tests {
         t.folder = true;
         t.pinned = true;
         t.workspace_root = true;
-        let d = build_explorer_menu_default(ExplorerSurface::Sidebar, &t, flags, true, &[]);
+        let d = build_explorer_menu_default(&t, flags, true, &[]);
         let all = actions(&d);
         for action in [
             ExplorerMenuAction::Open,
@@ -1495,13 +1280,7 @@ mod tests {
         // No clipboard, no undo: Paste and Undo are absent entirely.
         let mut t = target();
         t.folder = true;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &t,
-            Default::default(),
-            true,
-            &[],
-        );
+        let d = build_explorer_menu_default(&t, Default::default(), true, &[]);
         let all = actions(&d);
         assert!(!all.contains(&ExplorerMenuAction::Paste));
         assert!(!all.contains(&ExplorerMenuAction::Undo));
@@ -1510,13 +1289,7 @@ mod tests {
         let mut ro = target();
         ro.folder = true;
         ro.parent_writable = false;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &ro,
-            Default::default(),
-            true,
-            &[],
-        );
+        let d = build_explorer_menu_default(&ro, Default::default(), true, &[]);
         for action in [ExplorerMenuAction::NewFile, ExplorerMenuAction::NewFolder] {
             let item = d.items().find(|i| i.command == action).unwrap();
             assert!(!item.enabled, "{action:?} must stay visible but disabled");
@@ -1525,13 +1298,7 @@ mod tests {
         let mut gone = target();
         gone.folder = true;
         gone.exists = false;
-        let d = build_explorer_menu_default(
-            ExplorerSurface::Sidebar,
-            &gone,
-            Default::default(),
-            true,
-            &[],
-        );
+        let d = build_explorer_menu_default(&gone, Default::default(), true, &[]);
         for action in [
             ExplorerMenuAction::NewFile,
             ExplorerMenuAction::NewFolder,
@@ -1550,7 +1317,7 @@ mod tests {
             undo_available: true,
             ..Default::default()
         };
-        let d = build_explorer_menu_default(ExplorerSurface::DirectoryTab, &t, flags, true, &[]);
+        let d = build_explorer_menu_default(&t, flags, true, &[]);
         for item in d.items() {
             assert!(item.enabled, "{:?}", item.command);
         }
@@ -1558,12 +1325,8 @@ mod tests {
 
     fn multi(members: &[ExplorerTarget]) -> MenuDescriptor<ExplorerMenuAction> {
         build_explorer_menu_multi(
-            ExplorerSurface::DirectoryTab,
             members,
             ExplorerMenuFlags {
-                open_with_available: true,
-                copy_name_available: true,
-                get_info_available: true,
                 ..Default::default()
             },
             &[],

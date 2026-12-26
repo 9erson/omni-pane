@@ -116,7 +116,6 @@ pub enum VisibilityCondition {
     },
     SourceHasAlpha,
     SourceIsAnimated,
-    SourceMultiPage,
     /// Shown when the source may carry transparency and the given bool option
     /// is false (for example, matte color when alpha is flattened).
     SourceHasAlphaAndFalse {
@@ -138,7 +137,6 @@ impl VisibilityCondition {
                 .is_none_or(|v| v != value),
             Self::SourceHasAlpha => source.has_alpha,
             Self::SourceIsAnimated => source.is_animated,
-            Self::SourceMultiPage => source.page_count.is_some_and(|n| n > 1),
             Self::SourceHasAlphaAndFalse { key } => {
                 source.has_alpha
                     && values

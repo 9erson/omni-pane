@@ -159,10 +159,7 @@ fn run(
 fn archive(ctx: &JobContext, source: &Path) -> Result<(), String> {
     let input = omni_core::pdf_compress::load_file(source)?;
     ctx.step("Converting to PDF/A-2b");
-    let (bytes, report) =
-        omni_core::pdf_archive::convert(&input, &omni_core::pdf_archive::system_font, &|| {
-            ctx.check()
-        })?;
+    let (bytes, report) = omni_core::pdf_archive::convert(&input, &|| ctx.check())?;
     let check = bytes.clone();
     let pages = on_engine(move |pdfium| {
         repair::verified_pages(pdfium, &check)

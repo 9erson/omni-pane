@@ -9,7 +9,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::Store;
 use omni_core::explorer_menu::{
-    ExplorerMenuAction, ExplorerMenuFlags, ExplorerSurface, ExplorerTarget, build_explorer_menu,
+    ExplorerMenuAction, ExplorerMenuFlags, ExplorerTarget, build_explorer_menu,
 };
 
 use crate::commands::{Command, RunExplicit};
@@ -128,7 +128,6 @@ fn explorer_and_viewer_menus_use_the_palette_labels() {
             selection_count: count,
         };
         let descriptor = build_explorer_menu(
-            ExplorerSurface::Sidebar,
             &target,
             ExplorerMenuFlags::default(),
             false,

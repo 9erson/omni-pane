@@ -39,11 +39,8 @@ pub enum JobKind {
     PdfExport,
     PdfOcr,
     AudioExport,
-    VideoExport,
-    WebsiteCapture,
     MetadataWrite,
     Merge,
-    WorkspaceTask,
 }
 
 impl JobKind {
@@ -53,12 +50,10 @@ impl JobKind {
             Self::Pipeline => "Processing",
             Self::ArchiveCreate => "Compressing",
             Self::ArchiveExtract => "Extracting",
-            Self::PdfExport | Self::AudioExport | Self::VideoExport => "Exporting",
+            Self::PdfExport | Self::AudioExport => "Exporting",
             Self::PdfOcr => "Recognizing text",
-            Self::WebsiteCapture => "Capturing",
             Self::MetadataWrite => "Updating metadata",
             Self::Merge => "Merging",
-            Self::WorkspaceTask => "Working",
         }
     }
 
@@ -72,11 +67,8 @@ impl JobKind {
             Self::PdfExport => "pdf-export",
             Self::PdfOcr => "pdf-ocr",
             Self::AudioExport => "audio-export",
-            Self::VideoExport => "video-export",
-            Self::WebsiteCapture => "website-capture",
             Self::MetadataWrite => "metadata-write",
             Self::Merge => "merge",
-            Self::WorkspaceTask => "workspace-task",
         }
     }
 }
@@ -101,8 +93,6 @@ impl JobState {
 /// Which worker pool a job competes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConcurrencyClass {
-    /// Mostly waiting on disk.
-    LightweightIo,
     /// In-process decoding and encoding.
     CpuBounded,
     /// PDFium, FFmpeg, LibreOffice, Vision OCR: one at a time.
@@ -112,7 +102,6 @@ pub enum ConcurrencyClass {
 impl ConcurrencyClass {
     pub fn slug(self) -> &'static str {
         match self {
-            Self::LightweightIo => "lightweight-io",
             Self::CpuBounded => "cpu-bounded",
             Self::HeavyExclusive => "heavy-exclusive",
         }
@@ -123,7 +112,6 @@ impl ConcurrencyClass {
 /// other; within a class, jobs start in submission order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerPolicy {
-    pub lightweight_io: usize,
     pub cpu_bounded: usize,
     pub heavy_exclusive: usize,
 }
@@ -131,7 +119,6 @@ pub struct SchedulerPolicy {
 impl SchedulerPolicy {
     pub fn for_cores(cores: usize) -> Self {
         Self {
-            lightweight_io: 4,
             cpu_bounded: cores.clamp(1, 4),
             heavy_exclusive: 1,
         }
@@ -139,7 +126,6 @@ impl SchedulerPolicy {
 
     pub fn cap(&self, class: ConcurrencyClass) -> usize {
         match class {
-            ConcurrencyClass::LightweightIo => self.lightweight_io,
             ConcurrencyClass::CpuBounded => self.cpu_bounded,
             ConcurrencyClass::HeavyExclusive => self.heavy_exclusive,
         }

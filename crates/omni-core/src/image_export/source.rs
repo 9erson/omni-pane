@@ -61,10 +61,7 @@ fn decode_still(path: &Path, slot: Option<ImageRepSlot>) -> Result<RgbaImage, St
         // ImageIO color-matches everything else.
         None => match crate::viewer::detect_image_format(path) {
             Some("PNG" | "JPEG") => return decode_upright(path),
-            _ if crate::image_decoder::image_decoder().is_some() => {
-                decode_native_image_frame(path, 0, None)?
-            }
-            _ => return decode_upright(path),
+            _ => decode_native_image_frame(path, 0, None)?,
         },
     };
     Ok(straight_alpha(seam.into_rgba8()))
