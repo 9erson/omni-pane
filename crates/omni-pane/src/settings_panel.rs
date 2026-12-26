@@ -1121,15 +1121,47 @@ pub(crate) fn render_overlay_settings(
                             .id(("apply-shortcut", index))
                             .role(gpui::Role::Button)
                             .aria_label(format!("{action} for {name}"))
+                            // Spec #775: the Settings row layout — the
+                            // command's shown name on the left, the field and
+                            // its action on the right.
                             .flex()
-                            .gap_2()
-                            .child(name.clone())
-                            .child(Input::new(input).aria_label(if invalid {
-                                format!("{name}, {action}")
-                            } else {
-                                name.clone()
-                            }))
-                            .child(action.clone())
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .child(gpui::Text::new(
+                                        ("shortcut-name", index as usize).into(),
+                                        name.clone().into(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .w(px(140.))
+                                            .child(Input::new(input).aria_label(if invalid {
+                                                format!("{name}, {action}")
+                                            } else {
+                                                name.clone()
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .when(invalid, |el| {
+                                                el.text_color(cx.theme().danger)
+                                            })
+                                            .child(gpui::Text::new(
+                                                ("shortcut-action", index as usize).into(),
+                                                action.clone().into(),
+                                            )),
+                                    ),
+                            )
                             .when(invalid, |el| {
                                 el.child(crate::ui::said(
                                     ("shortcut-error", index),
