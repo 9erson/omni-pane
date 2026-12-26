@@ -274,8 +274,79 @@ impl InspectorPreview {
     }
 }
 
-/// A tab whose content could not be loaded; carries the message it shows.
-pub(super) struct ErrorTab(pub(super) String);
+/// A tab whose content could not be loaded. Spec #776: it shows the
+/// shared error card — the file's name, the reason and the Retry /
+/// Show in Finder / Open With… actions — instead of a bare sentence.
+pub(super) struct ErrorTab {
+    /// The file that could not be read, for the card's title and handoff.
+    pub(super) path: Option<std::path::PathBuf>,
+    /// The failure reason, shown in the card and the tab footer.
+    pub(super) reason: String,
+    /// Retry: re-opens the file in this tab once it is readable.
+    pub(super) retry: Arc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    /// The owning tab's dispatch path, for the handoff actions.
+    pub(super) run: Arc<dyn Fn(crate::commands::Command, &mut gpui::Window, &mut gpui::App)>,
+}
+
+impl ErrorTab {
+    /// A test tab with no file and no way back to the workspace.
+    #[cfg(test)]
+    pub(super) fn detached(reason: impl Into<String>) -> Self {
+        Self {
+            path: None,
+            reason: reason.into(),
+            retry: Arc::new(|_, _| {}),
+            run: Arc::new(|_, _, _| {}),
+        }
+    }
+
+    /// The shared load-failure card, with the tab's own Retry and handoff
+    /// closures in the action row (spec #776).
+    fn render(&self, cx: &gpui::App) -> AnyElement {
+        let title = self
+            .path
+            .as_deref()
+            .map(crate::name)
+            .unwrap_or_else(|| "Document".to_owned());
+        let (retry, run) = (self.retry.clone(), self.run.clone());
+        let retry_button = crate::ui::labeled_button("viewer-retry", gpui_component::Size::Small)
+            .label("Retry")
+            .debug_selector(|| "viewer-retry".into())
+            .on_click(move |_, window, cx| retry(window, cx));
+        let run_for = move |command: crate::commands::Command,
+                            window: &mut gpui::Window,
+                            cx: &mut gpui::App| { run(command, window, cx) };
+        crate::viewer_shell::error_card_body(
+            &title,
+            &[],
+            None,
+            None,
+            &self.reason,
+            vec![
+                retry_button.into_any_element(),
+                crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
+                    .label("Show in Finder")
+                    .debug_selector(|| "viewer-reveal".into())
+                    .on_click({
+                        let run_for = run_for.clone();
+                        move |_, window, cx| {
+                            run_for(crate::commands::Command::ShowInFinder, window, cx)
+                        }
+                    })
+                    .into_any_element(),
+                crate::ui::labeled_button("viewer-open-with", gpui_component::Size::Small)
+                    .label("Open With…")
+                    .debug_selector(|| "viewer-open-with".into())
+                    .on_click(move |_, window, cx| {
+                        run_for(crate::commands::Command::OpenWith, window, cx)
+                    })
+                    .into_any_element(),
+            ],
+            cx,
+        )
+        .into_any_element()
+    }
+}
 
 impl TabCapabilities for ErrorTab {
     fn edits(&self) -> Option<&dyn TabEdits> {
@@ -308,7 +379,7 @@ impl TabCapabilities for ErrorTab {
         _: &mut TabFooterInfo,
         _: &gpui::App,
     ) -> Option<String> {
-        Some(self.0.clone())
+        Some(self.reason.clone())
     }
 
     fn viewer(&self) -> Option<&dyn ViewerVerbs> {
@@ -334,7 +405,7 @@ impl TabCapabilities for ErrorTab {
     }
 
     fn element(&self) -> gpui::AnyElement {
-        div().p_4().child(self.0.clone()).into_any_element()
+        div().p_4().child(self.reason.clone()).into_any_element()
     }
 }
 
@@ -760,8 +831,13 @@ impl TabView {
         self.capabilities().live_title(cx)
     }
 
-    pub(super) fn render(&self) -> AnyElement {
-        self.capabilities().element()
+    pub(super) fn render(&self, cx: &App) -> AnyElement {
+        match self {
+            // The error tab owns no view entity, so it draws the shared
+            // load-failure card itself (spec #776).
+            Self::Error(tab) => tab.render(cx),
+            view => view.capabilities().element(),
+        }
     }
 
     /// Dispatch a viewer verb to the active view; `false` when the view does

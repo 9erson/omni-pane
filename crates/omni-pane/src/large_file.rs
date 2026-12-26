@@ -57,6 +57,8 @@ pub struct LargeFile {
     /// stays available from the toolbar, palette and context menu.
     pub(crate) unlock_offered: bool,
     pub(crate) workspace_run: Option<Arc<dyn Fn(crate::commands::Command, &mut Window, &mut App)>>,
+    /// When the current read began, for the delayed Loading… text (spec #776).
+    loading_since: Option<std::time::Instant>,
 }
 
 impl Drop for LargeFile {
@@ -91,6 +93,7 @@ impl LargeFile {
             password: None,
             unlock_offered: false,
             workspace_run: Some(on_command),
+            loading_since: None,
         };
         result.load(Request::default(), window, cx);
         crate::file_watch::poll_loop(
@@ -897,16 +900,16 @@ impl Render for LargeFile {
                     ),
                 );
             }
+        } else if let Some(error) = &self.error {
+            body = body.child(div().p_2().child(gpui::Text::new(
+                "large-file-state".into(),
+                error.clone().into(),
+            )));
         } else {
-            body = body.child(
-                div().p_2().child(gpui::Text::new(
-                    "large-file-state".into(),
-                    self.error
-                        .clone()
-                        .unwrap_or_else(|| "Loading…".into())
-                        .into(),
-                )),
-            );
+            // Spec #776: the read-only large-file view shares the delayed
+            // Loading… presentation the other blank-until-read viewers use.
+            let due = crate::surface_a11y::loading_due(true, &mut self.loading_since);
+            body = body.child(crate::surface_a11y::loading_element(due, cx));
         }
         if let Some(message) = &self.notice {
             body = body.child(

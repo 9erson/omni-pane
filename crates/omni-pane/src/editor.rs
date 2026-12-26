@@ -14,6 +14,7 @@ use omni_core::buffers::Buffer;
 use omni_core::tab_footer::{TabFooterInfo, TabSummary};
 use omni_core::{EditorView, Id, Resource, Tab};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Single path-derived language accessor in `omni-pane`, wrapping
 /// `omni_core::languages::current_language`.
@@ -170,10 +171,24 @@ impl Workspace {
                     Some(path) => match omni_core::read_text(path) {
                         Ok(text) => text,
                         Err(error) => {
-                            return TabView::Error(ErrorTab(format!(
-                                "Cannot open {}: {error}",
-                                path.display()
-                            )));
+                            return TabView::Error(ErrorTab {
+                                path: Some(path.clone()),
+                                reason: format!("Cannot open {}: {error}", path.display()),
+                                // Spec #776: retry re-materializes this tab
+                                // from its resource, so a file that became
+                                // readable opens here once it is.
+                                retry: Arc::new({
+                                    let weak = cx.weak_entity();
+                                    move |w, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.views.remove(&tab);
+                                            this.ensure_visible(w, cx);
+                                            this.changed(cx);
+                                        });
+                                    }
+                                }),
+                                run: crate::tab_view::command_callback(cx.weak_entity(), tab),
+                            });
                         }
                     },
                     None => String::new(),

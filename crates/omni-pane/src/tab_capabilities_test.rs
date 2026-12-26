@@ -90,7 +90,7 @@ fn every_kind(
     ));
     views.push((
         "error",
-        TabView::Error(ErrorTab("Cannot open\nmore".into())),
+        TabView::Error(ErrorTab::detached("Cannot open\nmore")),
     ));
     views
 }

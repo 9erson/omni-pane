@@ -41,6 +41,10 @@ pub(crate) struct LoadState {
     pub(crate) file_size: u64,
     /// The in-flight export job id, while the originating tab is open.
     pub(crate) exporting: Option<omni_core::jobs::JobId>,
+    /// When the current load began, for the delayed Loading… text
+    /// (spec #776). Cleared by [`crate::surface_a11y::loading_due`] once
+    /// the load finishes.
+    pub(crate) loading_since: Option<std::time::Instant>,
 }
 
 /// The embedded per-viewer frame state. Viewers keep their own content
@@ -301,8 +305,45 @@ pub(crate) fn render_error_card<V: 'static>(
     shell: &ViewerShell,
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
-    let theme = cx.theme();
     let retry = Arc::new(retry);
+    let (reveal, open_with) = (shell.workspace_run.clone(), shell.workspace_run.clone());
+    let actions = vec![
+        crate::ui::labeled_button("viewer-retry", gpui_component::Size::Small)
+            .label("Retry")
+            .on_click(cx.listener({
+                let retry = retry.clone();
+                move |this, _, window, cx| retry(this, window, cx)
+            }))
+            .into_any_element(),
+        crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
+            .label("Show in Finder")
+            .on_click(move |_, window, cx| {
+                ViewerShell::run_for_listener(&reveal, Command::ShowInFinder, window, cx)
+            })
+            .into_any_element(),
+        crate::ui::labeled_button("viewer-open-with", gpui_component::Size::Small)
+            .label("Open With…")
+            .on_click(move |_, window, cx| {
+                ViewerShell::run_for_listener(&open_with, Command::OpenWith, window, cx)
+            })
+            .into_any_element(),
+    ];
+    error_card_body(title, meta_lines, extra, status, reason, actions, cx).into_any_element()
+}
+
+/// The card's body, shared by [`render_error_card`] and the error tab
+/// (spec #776): the caller brings its own action buttons — a view embeds
+/// them with `cx.listener`, a bare tab with captured closures.
+pub(crate) fn error_card_body(
+    title: &str,
+    meta_lines: &[String],
+    extra: Option<gpui::AnyElement>,
+    status: Option<String>,
+    reason: &str,
+    actions: Vec<gpui::AnyElement>,
+    cx: &App,
+) -> gpui::Div {
+    let theme = cx.theme();
     div()
         .size_full()
         .flex()
@@ -345,56 +386,8 @@ pub(crate) fn render_error_card<V: 'static>(
                 .when_some(status, |el, status| {
                     el.child(gpui::Text::new("viewer-error-status".into(), status.into()))
                 })
-                .child(
-                    div()
-                        .mt_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            crate::ui::labeled_button("viewer-retry", gpui_component::Size::Small)
-                                .label("Retry")
-                                .on_click(cx.listener({
-                                    let retry = retry.clone();
-                                    move |this, _, window, cx| retry(this, window, cx)
-                                })),
-                        )
-                        .child(
-                            crate::ui::labeled_button("viewer-reveal", gpui_component::Size::Small)
-                                .label("Show in Finder")
-                                .on_click(cx.listener({
-                                    let run = shell.workspace_run.clone();
-                                    move |_, _, window, cx| {
-                                        ViewerShell::run_for_listener(
-                                            &run,
-                                            Command::ShowInFinder,
-                                            window,
-                                            cx,
-                                        )
-                                    }
-                                })),
-                        )
-                        .child(
-                            crate::ui::labeled_button(
-                                "viewer-open-with",
-                                gpui_component::Size::Small,
-                            )
-                            .label("Open With…")
-                            .on_click(cx.listener({
-                                let run = shell.workspace_run.clone();
-                                move |_, _, window, cx| {
-                                    ViewerShell::run_for_listener(
-                                        &run,
-                                        Command::OpenWith,
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            })),
-                        ),
-                ),
+                .child(div().mt_1().flex().items_center().gap_2().children(actions)),
         )
-        .into_any_element()
 }
 
 /// Ask, over the window showing `view`, whether a save may replace the

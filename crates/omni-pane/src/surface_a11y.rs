@@ -1,11 +1,12 @@
 //! Accessibility pieces the editor and viewer surfaces share.
 
 use gpui::{
-    AccessibleAction, App, ClickEvent, InteractiveElement, ParentElement as _, Role, SharedString,
-    Stateful, StatefulInteractiveElement, Styled as _, Window,
+    AccessibleAction, App, ClickEvent, InteractiveElement, IntoElement, ParentElement as _, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled as _, Window,
 };
 use gpui_component::{
-    Disableable as _, Selectable as _, button::Button, checkbox::Checkbox, live_region::LiveRegion,
+    ActiveTheme as _, Disableable as _, Selectable as _, button::Button, checkbox::Checkbox,
+    live_region::LiveRegion,
 };
 use std::path::Path;
 use std::rc::Rc;
@@ -52,13 +53,38 @@ pub(crate) fn announce(id: &'static str, text: impl Into<SharedString>) -> LiveR
         .overflow_hidden()
 }
 
-/// What a viewer that draws nothing until its file is read says meanwhile.
-pub(crate) fn loading() -> gpui::Div {
-    gpui::div()
-        .absolute()
-        .size_0()
-        .overflow_hidden()
-        .child(gpui::text!("Loading…"))
+/// How long a viewer that draws nothing until its file is read stays blank
+/// before it says Loading… (spec #776): a file that loads inside the window
+/// never flashes the message.
+pub(crate) const LOADING_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether a still-loading viewer shows its Loading… text yet, starting the
+/// clock on the first ask and clearing it once the load finishes. GPUI-free
+/// seam: tests backdate `since` directly instead of waiting.
+pub(crate) fn loading_due(loading: bool, since: &mut Option<std::time::Instant>) -> bool {
+    if !loading {
+        *since = None;
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let since = *since.get_or_insert(now);
+    now.duration_since(since) >= LOADING_DELAY
+}
+
+/// The loading state as exactly one text node, so a screen reader hears it
+/// once: hidden until the delay passes, then centred and muted.
+pub(crate) fn loading_element(due: bool, cx: &App) -> gpui::AnyElement {
+    let frame = if due {
+        gpui::div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+    } else {
+        gpui::div().absolute().size_0().overflow_hidden()
+    };
+    frame.child(gpui::text!("Loading…")).into_any_element()
 }
 
 /// A click, also taken from assistive technology. Without its own handler a
@@ -231,5 +257,19 @@ mod tests {
         assert_eq!(spoken_time(1_000), "1 second");
         assert_eq!(spoken_time(65_400), "1 minute 5 seconds");
         assert_eq!(spoken_time(7_200_000), "2 hours");
+    }
+
+    #[test]
+    fn loading_text_is_withheld_until_the_delay_passes() {
+        // First ask starts the clock; nothing is shown yet.
+        let mut since = None;
+        assert!(!loading_due(true, &mut since));
+        // Backdating past the delay shows the message — without waiting.
+        since = Some(std::time::Instant::now() - LOADING_DELAY);
+        assert!(loading_due(true, &mut since));
+        // A finished load clears the clock, so a reload starts over.
+        assert!(!loading_due(false, &mut since));
+        assert_eq!(since, None);
+        assert!(!loading_due(true, &mut since));
     }
 }

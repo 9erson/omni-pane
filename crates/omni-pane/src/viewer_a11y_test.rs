@@ -4,10 +4,11 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use gpui::{Role, TestAppContext};
+use gpui::{IntoElement, ParentElement as _, Role, TestAppContext};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};
 use crate::commands::Command;
+use crate::tab_view::TabView;
 use crate::viewer_commands::{
     DocCommand, ImageViewCommand, PdfCommand, SheetCommand, SlidesCommand, ViewerCommand,
 };
@@ -669,4 +670,115 @@ fn an_image_offers_to_select_only_while_a_tool_is_armed(cx: &mut TestAppContext)
     let arm = ViewerCommand::Image(ImageViewCommand::SelectRectangle);
     run(window, &workspace, arm, cx);
     assert!(says(cx));
+}
+
+/// Spec #776: the loading state is exactly one text node, hidden until the
+/// delay passes and centred afterwards — never two nodes for a reader.
+#[gpui::test]
+fn loading_is_one_text_node_before_and_after_the_delay(cx: &mut TestAppContext) {
+    struct Gate(bool);
+    impl gpui::Render for Gate {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            gpui::div().child(crate::surface_a11y::loading_element(self.0, cx))
+        }
+    }
+    cx.update(gpui_component::init);
+    for due in [false, true] {
+        let window = cx.add_window(|_, _| Gate(due));
+        let tree = AccessibilityTree::connect(window, cx);
+        let said = tree
+            .nodes()
+            .iter()
+            .filter(|node| node.name().as_deref() == Some("Loading…"))
+            .count();
+        assert_eq!(said, 1, "one Loading… node when due={due}");
+    }
+}
+
+/// Spec #776: a text file that cannot be opened shows the shared error
+/// card — file name, reason and the Retry / Show in Finder / Open With…
+/// actions — instead of a bare sentence.
+#[gpui::test]
+fn a_failed_text_file_shows_the_shared_error_card(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("missing.txt");
+    let (window, workspace) = open_workspace(vec![path.clone()], cx);
+    cx.run_until_parked();
+    let tree = AccessibilityTree::connect(window, cx);
+    for button in ["Retry", "Show in Finder", "Open With…"] {
+        assert!(
+            tree.node(Role::Button, button)
+                .offers(gpui::AccessibleAction::Click),
+            "{button}:\n{}",
+            tree.outline()
+        );
+    }
+    let text = tree.text();
+    assert!(text.contains("missing.txt"), "file name:\n{text}");
+    assert!(
+        text.contains(&format!("Cannot open {}", path.display())),
+        "reason:\n{text}"
+    );
+    // The workspace still owns the tab; no second window or view appeared.
+    workspace.read_with(cx, |ws, _| assert_eq!(ws.state.tabs().len(), 1));
+}
+
+/// Spec #776: Retry re-opens the file in the same tab once it is readable.
+#[gpui::test]
+fn retry_opens_the_file_in_the_same_tab(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("late.txt");
+    let (window, workspace) = open_workspace(vec![path.clone()], cx);
+    cx.run_until_parked();
+    std::fs::write(&path, "hello retry\n").unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    let bounds = visual.debug_bounds("viewer-retry").expect("retry button");
+    visual.simulate_click(bounds.center(), Default::default());
+    for _ in 0..10 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    cx.run_until_parked();
+    // Materialization runs in the render loop, which tests drive by hand.
+    visual.update(|w, cx| w.draw(cx).clear(cx));
+    cx.run_until_parked();
+    let said = AccessibilityTree::connect(window, cx).text();
+    assert!(
+        !said.contains("Cannot open") && !said.contains("Retry"),
+        "error card gone:\n{}",
+        said
+    );
+    let text = workspace.read_with(cx, |ws, cx| {
+        let tab = ws.state.current();
+        let view = ws
+            .views
+            .get(&tab)
+            .map(|view| match view {
+                TabView::Editor(_) => "editor",
+                TabView::Error(_) => "error",
+                TabView::Image(_) => "image",
+                TabView::Large(_) => "large",
+                _ => "other",
+            })
+            .unwrap_or("none")
+            .to_owned();
+        let (input, doc) = ws
+            .editor_tab(tab)
+            .unwrap_or_else(|| panic!("tab is {view}"));
+        (
+            input.read(cx).value().to_string(),
+            ws.buffers.text(doc).unwrap().to_owned(),
+        )
+    });
+    assert_eq!(
+        text,
+        ("hello retry\n".to_owned(), "hello retry\n".to_owned())
+    );
 }

@@ -604,7 +604,7 @@ impl Workspace {
                         )
                         .into_any_element()
                 } else {
-                    view.render()
+                    view.render(cx)
                 };
                 self.with_preview(pane.active, source, cx)
             })
