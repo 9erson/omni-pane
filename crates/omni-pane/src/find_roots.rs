@@ -154,7 +154,18 @@ fn file_text(path: &Path, live_buffers: &HashMap<PathBuf, String>) -> Option<Str
     if let Some(text) = live_buffers.get(path) {
         return Some(text.clone());
     }
-    omni_core::read_text(path).ok()
+    disk_text(path).ok()
+}
+
+/// A file's text for searching and replacing. A PDF written without binary
+/// streams is valid UTF-8, but its text is markup with byte offsets into
+/// itself, which no replacement may touch.
+fn disk_text(path: &Path) -> anyhow::Result<String> {
+    let text = omni_core::read_text(path)?;
+    // The header may follow other bytes within the first kilobyte.
+    let head = &text.as_bytes()[..text.len().min(1024)];
+    anyhow::ensure!(memchr::memmem::find(head, b"%PDF-").is_none(), "PDF file");
+    Ok(text)
 }
 
 /// Appends non-overlapping, left-to-right byte offsets of `query` within one
@@ -745,7 +756,9 @@ impl FindRootsPanel {
         let mut summary: Vec<(PathBuf, ReplaceDecision)> = Vec::new();
         let mut staged_any = false;
         for (path, scanned) in files {
-            let doc = workspace.doc_for_path(path.as_path());
+            // Documents are stored by canonical path; a root may be an alias.
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let doc = workspace.doc_for_path(&canonical);
             let decision = match doc {
                 Some(doc) if workspace.has_live_buffer(doc) => {
                     if workspace.buffer_is_dirty(doc) {
@@ -768,8 +781,11 @@ impl FindRootsPanel {
                         decision
                     }
                 }
+                Some(doc) if workspace.has_draft(doc) => {
+                    ReplaceDecision::Skipped(SkipReason::Dirty)
+                }
                 other => {
-                    let decision = match omni_core::read_text(&path) {
+                    let decision = match disk_text(&path) {
                         Ok(current) => {
                             let current_stamp = crate::file_watch::Stamp::read(&path);
                             let unchanged = stamps.iter().any(|(stamp_path, stamp)| {
@@ -789,9 +805,11 @@ impl FindRootsPanel {
                                 ReplaceDecision::Skipped(SkipReason::Stale)
                             };
                             if let ReplaceDecision::Replaced { text, .. } = &decision {
-                                let doc = other
-                                    .unwrap_or_else(|| workspace.open_document_for_replace(&path));
+                                let doc = other.unwrap_or_else(|| {
+                                    workspace.open_document_for_replace(&canonical)
+                                });
                                 workspace.stage_replacement(doc, text.clone(), current);
+                                workspace.show_document(doc);
                             }
                             staged_any |= matches!(decision, ReplaceDecision::Replaced { .. });
                             decision
@@ -987,7 +1005,7 @@ impl FindRootsPanel {
                                 path.to_string_lossy(),
                                 match decision {
                                     ReplaceDecision::Replaced { count, .. } => {
-                                        format!("replaced {count}")
+                                        format!("replaced {count} — not saved yet")
                                     }
                                     ReplaceDecision::Skipped(SkipReason::Dirty) => {
                                         "skipped — unsaved edits".to_string()
@@ -1100,6 +1118,8 @@ mod tests {
         let big = "x".repeat(16 * 1024 * 1024) + " needle\n";
         write(&root.join("big.txt"), &big);
         write(&root.join("ok.txt"), "needle\n");
+        // All ASCII, so it reads as text.
+        write(&root.join("form.pdf"), "%PDF-1.4\n1 0 obj (needle)\n");
         let outcome = scan_roots(
             &[root.clone()],
             &HashMap::new(),

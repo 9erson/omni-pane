@@ -467,9 +467,9 @@ The toolbar and palette share the command runner.
 
 ## Find and replace across roots
 
-Project-wide find & replace is anchored by `omni-pane::find_roots`, which hosts the GPUI-free scan/replace engine plus `FindRootsPanel` (overlay state, actions, and rendering): it walks the explorer roots and favorites under the file finder's caps and skip list, extracts text through `omni_core::read_text` (preferring live buffer text over disk text), matches literal queries per line non-overlapping with a case option, and returns path-ordered matches capped with explicit truncation and walk-cap flags.
+Project-wide find & replace is anchored by `omni-pane::find_roots`, which hosts the GPUI-free scan/replace engine plus `FindRootsPanel` (overlay state, actions, and rendering): it walks the explorer roots and favorites under the file finder's caps and skip list, extracts text through `omni_core::read_text` (preferring live buffer text over disk text, and leaving out PDFs, which can be valid UTF-8), matches literal queries per line non-overlapping with a case option, and returns path-ordered matches capped with explicit truncation and walk-cap flags.
 
-`omni-pane::commands` opens the panel as the window's `FindRoots` overlay (⌘⇧F or the palette; results grouped by file, keyboard- or click-activated); a jump opens the result in the active pane with the file finder's preview semantics and places the editor cursor exactly on the match, and Replace All stages per file through the engine's descending-offset math with dirty and stale guards — one undo entry per rewritten buffer, a disk-baseline buffer for unopened files, and nothing written until the ordinary explicit save runs.
+`omni-pane::commands` opens the panel as the window's `FindRoots` overlay (⌘⇧F or the palette; results grouped by file, keyboard- or click-activated); a jump opens the result in the active pane with the file finder's preview semantics and places the editor cursor exactly on the match, and Replace All stages per file through the engine's descending-offset math with dirty and stale guards — one undo entry per rewritten buffer, a disk-baseline buffer for unopened files, each given a background tab (`Session::show_document`) because dirtiness is judged per tab, and nothing written until the ordinary explicit save runs.
 
 ## Session tabs, layout, recents and Zen focus
 

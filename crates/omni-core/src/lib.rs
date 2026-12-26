@@ -1068,6 +1068,17 @@ impl Session {
             .or_else(|| self.tabs.keys().copied().find(shows))
     }
 
+    /// Give a document no tab shows a permanent tab at the end of the active
+    /// pane, leaving the active tab as it is.
+    pub fn show_document(&mut self, doc: Id) {
+        let resource = Resource::Editor(doc);
+        if self.tabs.values().any(|tab| tab.resource == resource) {
+            return;
+        }
+        let id = self.insert_tab(resource, false);
+        self.layout.pane_mut(self.active).tabs.push(id);
+    }
+
     /// Clear the preview flag on `id` (a non-preview open of an open file).
     pub fn clear_preview(&mut self, id: Id) {
         if let Some(t) = self.tabs.get_mut(&id) {
@@ -2522,6 +2533,19 @@ mod open_flow_tests {
         assert_eq!(s.tab_for_path(Path::new("/tmp/a.json")), None);
         s.append_to_active(Resource::Directory("/tmp".into()), false);
         assert_eq!(s.tab_for_path(Path::new("/tmp")), None);
+    }
+
+    #[test]
+    fn showing_a_document_adds_one_background_tab() {
+        let mut s = Session::default();
+        let current = s.current();
+        let doc = s.create_document(PathBuf::from("/tmp/a.txt"));
+        s.show_document(doc);
+        s.show_document(doc);
+        assert_eq!(s.current(), current);
+        let tab = s.tab_for_path(Path::new("/tmp/a.txt")).unwrap();
+        assert_eq!(s.layout().pane(s.active()).tabs, [current, tab]);
+        assert!(!s.tab(tab).unwrap().preview);
     }
 
     #[test]

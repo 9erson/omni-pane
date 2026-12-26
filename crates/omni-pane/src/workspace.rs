@@ -1262,6 +1262,19 @@ impl Workspace {
         self.buffers.contains(doc)
     }
 
+    /// Whether a document without a live buffer still has unsaved text from
+    /// the last session.
+    pub(super) fn has_draft(&self, doc: Id) -> bool {
+        self.state
+            .doc(doc)
+            .and_then(|doc| doc.recovery.as_ref())
+            .is_some_and(|(text, saved)| text != saved)
+    }
+
+    pub(super) fn show_document(&mut self, doc: Id) {
+        self.state.show_document(doc);
+    }
+
     pub(super) fn active_view(&self) -> Option<&TabView> {
         self.views.get(&self.state.current())
     }

@@ -347,3 +347,66 @@ fn the_toast_button_is_readable_in_both_appearances(cx: &mut TestAppContext) {
         });
     }
 }
+
+/// Replace every `from` under `h`'s folder, as the ⇧⌘F panel does.
+fn replace_across_roots(h: &Harness, cx: &mut TestAppContext, from: &str, to: &str) {
+    use crate::commands::Overlay;
+    use crate::find_roots::FindRootsPanel;
+    let root = h.dir.path().canonicalize().unwrap();
+    h.update(cx, |ws, w, cx| {
+        ws.explorer.update(cx, |files, cx| files.add_root(root, cx));
+        ws.run(Command::FindAcrossRoots, w, cx);
+        let Some(Overlay::FindRoots(panel)) = ws.overlay() else {
+            panic!("the panel is open");
+        };
+        let (search, replace) = (panel.search.clone(), panel.replace.clone());
+        search.update(cx, |input, cx| input.set_value(from.to_owned(), w, cx));
+        replace.update(cx, |input, cx| input.set_value(to.to_owned(), w, cx));
+        FindRootsPanel::start_scan(ws, cx);
+    });
+    h.update(cx, |ws, w, cx| FindRootsPanel::replace_all(ws, w, cx));
+}
+
+#[gpui::test]
+fn replacing_in_an_unopened_file_leaves_a_tab_to_save(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "one needle\n");
+    let before = h.workspace.read_with(cx, |ws, _| ws.state.current());
+    replace_across_roots(&h, cx, "needle", "pin");
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one needle\n");
+    let tab = h.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.state.current(), before, "the panel stays over its tab");
+        assert!(ws.exit_risk(cx).any(), "closing and quitting ask");
+        let tab = ws.state.tab_for_path(&path).expect("a tab for the draft");
+        assert!(ws.dirty(tab, cx));
+        tab
+    });
+    h.update(cx, |ws, w, cx| {
+        ws.dismiss_overlay();
+        ws.activate(tab, w, cx);
+    });
+    assert_eq!(h.editor(cx).0, "one pin\n");
+    h.run(cx, Command::Save);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one pin\n");
+}
+
+/// A restored tab that was never shown keeps its draft in the session only.
+#[gpui::test]
+fn replacing_keeps_a_draft_that_is_not_loaded_yet(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "one needle\n");
+    let doc = h.update(cx, |ws, _, _| {
+        let doc = ws.state.create_document(path.clone());
+        let draft = ("my needle".to_owned(), "one needle\n".to_owned());
+        ws.state.set_doc_recovery(doc, Some(draft));
+        ws.state.show_document(doc);
+        doc
+    });
+    replace_across_roots(&h, cx, "needle", "pin");
+    h.workspace.read_with(cx, |ws, _| {
+        let draft = ws.state.doc(doc).unwrap().recovery.as_ref().unwrap();
+        assert_eq!(draft.0, "my needle");
+        assert!(!ws.has_live_buffer(doc));
+    });
+}
