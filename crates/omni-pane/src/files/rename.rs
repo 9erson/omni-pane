@@ -75,8 +75,6 @@ pub(crate) enum InlineEditEvent {
     CommitEnter,
     CommitBlur,
     CancelEsc,
-    #[allow(dead_code)]
-    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +82,6 @@ pub(crate) enum InlineEditOutcome {
     Editing,
     Submit,
     CloseRevert,
-    CloseRevertReport,
 }
 
 /// Shared inline-edit transition rules across explorer, tab title, and inspector.
@@ -93,7 +90,6 @@ pub(crate) fn inline_edit_transition(event: InlineEditEvent) -> InlineEditOutcom
         InlineEditEvent::Open => InlineEditOutcome::Editing,
         InlineEditEvent::CommitEnter | InlineEditEvent::CommitBlur => InlineEditOutcome::Submit,
         InlineEditEvent::CancelEsc => InlineEditOutcome::CloseRevert,
-        InlineEditEvent::Failed => InlineEditOutcome::CloseRevertReport,
     }
 }
 
@@ -201,10 +197,6 @@ mod tests {
         assert_eq!(
             inline_edit_transition(InlineEditEvent::CancelEsc),
             InlineEditOutcome::CloseRevert
-        );
-        assert_eq!(
-            inline_edit_transition(InlineEditEvent::Failed),
-            InlineEditOutcome::CloseRevertReport
         );
     }
 }

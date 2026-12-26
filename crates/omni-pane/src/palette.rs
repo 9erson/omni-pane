@@ -179,17 +179,6 @@ impl CommandMru {
     pub fn rank(&self, name: &str) -> Option<usize> {
         self.entries.iter().position(|entry| entry == name)
     }
-
-    /// Current entry count (test and introspection surface).
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// The ranking tier of a matched name: 0 the query prefixes the whole
@@ -313,18 +302,18 @@ mod tests {
     #[test]
     fn mru_records_with_move_to_front_dedupe_and_cap() {
         let mut mru = CommandMru::default();
-        assert!(mru.is_empty());
+        assert!(mru.entries.is_empty());
         mru.record("Save");
         mru.record("Quit");
         mru.record("Save");
         // "Save" moved to the front; "Quit" stays second, never duplicated.
         assert_eq!(mru.rank("Save"), Some(0));
         assert_eq!(mru.rank("Quit"), Some(1));
-        assert_eq!(mru.len(), 2);
+        assert_eq!(mru.entries.len(), 2);
         for i in 0..(CommandMru::CAP + 10) {
             mru.record(&format!("command {i}"));
         }
-        assert_eq!(mru.len(), CommandMru::CAP);
+        assert_eq!(mru.entries.len(), CommandMru::CAP);
         // The oldest entries fell off the back; the newest leads.
         assert_eq!(mru.rank("Quit"), None);
         assert_eq!(mru.rank("command 9"), None);

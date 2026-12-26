@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 /// live workspace by the GPUI layer. Fields mirror the documented priority
 /// order; resolution never looks anywhere else.
 pub(crate) struct CopyTargetInput<'a> {
-    /// Explicit context-menu target, when the menu dispatched the command.
-    pub(crate) explicit: Option<&'a Path>,
     /// Selection of the focused Explorer surface (sidebar tree or focused
     /// directory tab), including the state captured when the palette opened.
     pub(crate) focused_selection: Option<&'a Path>,
@@ -34,13 +32,10 @@ pub(crate) fn copy_target_applies(active_path: Option<&Path>, explorer_selection
 }
 
 /// Resolve the paths a Copy Path / Copy POSIX Path command copies, in
-/// priority order: explicit context-menu target, focused surface selection,
+/// priority order: focused surface selection,
 /// active directory-tab selection, active tab path, visible Explorer
 /// selection. Empty means a quiet no-op.
 pub(crate) fn resolve_copy_targets(input: CopyTargetInput<'_>) -> Vec<PathBuf> {
-    if let Some(target) = input.explicit {
-        return vec![target.to_owned()];
-    }
     if let Some(target) = input.focused_selection {
         return vec![target.to_owned()];
     }
@@ -61,14 +56,12 @@ mod tests {
     use super::*;
 
     fn input<'a>(
-        explicit: Option<&'a Path>,
         focused: Option<&'a Path>,
         directory: &'a [PathBuf],
         active: Option<&'a Path>,
         explorer: Option<&'a Path>,
     ) -> CopyTargetInput<'a> {
         CopyTargetInput {
-            explicit,
             focused_selection: focused,
             directory_selection: directory,
             active_path: active,
@@ -90,28 +83,14 @@ mod tests {
     #[test]
     fn empty_resolution_is_a_quiet_no_op() {
         let dir = paths(&[]);
-        let resolved = resolve_copy_targets(input(None, None, &dir, None, None));
+        let resolved = resolve_copy_targets(input(None, &dir, None, None));
         assert!(resolved.is_empty());
-    }
-
-    #[test]
-    fn explicit_context_menu_target_wins_over_everything() {
-        let dir = paths(&["/dir/row"]);
-        let resolved = resolve_copy_targets(input(
-            Some(Path::new("/menu/target")),
-            Some(Path::new("/focused")),
-            &dir,
-            Some(Path::new("/active")),
-            Some(Path::new("/explorer")),
-        ));
-        assert_eq!(resolved, paths(&["/menu/target"]));
     }
 
     #[test]
     fn focused_selection_beats_background_editor_path_and_directory_rows() {
         let dir = paths(&["/dir/row"]);
         let resolved = resolve_copy_targets(input(
-            None,
             Some(Path::new("/focused/explorer.txt")),
             &dir,
             Some(Path::new("/background/editor.rs")),
@@ -125,7 +104,6 @@ mod tests {
         let dir = paths(&["/dir/row-a", "/dir/row-b"]);
         let resolved = resolve_copy_targets(input(
             None,
-            None,
             &dir,
             Some(Path::new("/active/dir")),
             Some(Path::new("/explorer")),
@@ -137,7 +115,6 @@ mod tests {
     fn active_tab_path_beats_visible_explorer_selection() {
         let dir = paths(&[]);
         let resolved = resolve_copy_targets(input(
-            None,
             None,
             &dir,
             Some(Path::new("/active/notes.md")),
@@ -151,7 +128,6 @@ mod tests {
         let dir = paths(&[]);
         let resolved = resolve_copy_targets(input(
             None,
-            None,
             &dir,
             None,
             Some(Path::new("/explorer/picked.txt")),
@@ -162,7 +138,7 @@ mod tests {
     #[test]
     fn directory_selection_yields_a_slice_for_future_multi_select() {
         let dir = paths(&["/d/a", "/d/b", "/d/c"]);
-        let resolved = resolve_copy_targets(input(None, None, &dir, None, None));
+        let resolved = resolve_copy_targets(input(None, &dir, None, None));
         assert_eq!(resolved, dir);
     }
 }

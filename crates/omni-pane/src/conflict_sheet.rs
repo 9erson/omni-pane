@@ -77,8 +77,7 @@ impl Workspace {
         };
         if sheet.apply_to_all {
             sheet.decisions.apply_all = Some(replace);
-            let decisions = sheet.decisions.clone();
-            self.conflict_proceed(decisions, w, cx);
+            self.conflict_proceed(w, cx);
             return;
         }
         sheet.decisions.per_entry.insert(name.to_owned(), replace);
@@ -105,18 +104,13 @@ impl Workspace {
             return;
         };
         sheet.decisions.apply_all = Some(replace);
-        let decisions = sheet.decisions.clone();
-        self.conflict_proceed(decisions, w, cx);
+        self.conflict_proceed(w, cx);
     }
 
     /// Extract: apply the per-entry answers (apply-to-all still wins when
     /// it was set by an earlier row click).
     pub(crate) fn conflict_extract_clicked(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(sheet) = self.conflict_sheet_mut() else {
-            return;
-        };
-        let decisions = sheet.decisions.clone();
-        self.conflict_proceed(decisions, w, cx);
+        self.conflict_proceed(w, cx);
     }
 
     /// Back out before any write: release the guard and say so.
@@ -132,12 +126,7 @@ impl Workspace {
 
     /// Resolve the sheet into the run: the tab must still be the same
     /// archive listing, or the sheet is dropped with nothing written.
-    fn conflict_proceed(
-        &mut self,
-        decisions: ConflictDecisions,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn conflict_proceed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let taken = std::mem::replace(&mut self.overlay, None);
         let sheet = match taken {
             Some(Overlay::Conflict(sheet)) => sheet,
@@ -152,14 +141,14 @@ impl Workspace {
             self.focus_current(w, cx);
             return;
         }
-        let policy = decisions.policy();
+        let policy = sheet.decisions.policy();
         self.start_extraction_with(
             sheet.view,
             sheet.destination,
             sheet.guard,
             sheet.selection,
             policy,
-            decisions,
+            sheet.decisions,
             sheet.password,
             w,
             cx,

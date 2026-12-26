@@ -138,8 +138,7 @@ fn border_drag_resizes_and_double_click_autofits(cx: &mut TestAppContext) {
             .expect("border point")
     });
     let mut vtc = gpui::VisualTestContext::from_window((*window).into(), cx);
-    for (count, press) in [(1, true), (2, true)] {
-        let _ = press;
+    for count in [1, 2] {
         vtc.simulate_event(gpui::MouseDownEvent {
             position: border2,
             button: gpui::MouseButton::Left,

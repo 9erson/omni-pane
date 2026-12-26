@@ -304,37 +304,6 @@ fn chapter_navigation_marks_position_dirty_and_resets_the_offset() {
 }
 
 #[test]
-fn scrolling_a_displayed_chapter_marks_position_dirty() {
-    let mut reader = state(&["One", "Two"]);
-    reader.content = ReaderContent::Available("body".to_owned());
-    assert!(reader.note_scroll(120.0));
-    assert_eq!(reader.prefs.last_scroll_offset, 120.0);
-    assert!(reader.take_position_dirty());
-
-    assert!(reader.note_scroll(0.0), "scrolling back up still dirties");
-    assert_eq!(reader.prefs.last_scroll_offset, 0.0);
-    assert!(reader.take_position_dirty());
-
-    // A negative scroll-top is corrupt, not far up: it clamps to the top
-    // and dirties. Repeating it changes nothing further.
-    assert!(reader.note_scroll(300.0));
-    assert!(reader.take_position_dirty());
-    assert!(reader.note_scroll(-30.0));
-    assert_eq!(reader.prefs.last_scroll_offset, 0.0);
-    assert!(reader.take_position_dirty());
-    assert!(!reader.note_scroll(-30.0), "no further change at the top");
-    assert!(!reader.take_position_dirty());
-    // Non-finite values are rejected outright.
-    assert!(!reader.note_scroll(f32::NAN));
-    assert!(!reader.take_position_dirty());
-
-    // No scroll bookkeeping before the chapter content is displayed.
-    let mut loading = state(&["One", "Two"]);
-    assert!(!loading.note_scroll(90.0));
-    assert!(!loading.take_position_dirty());
-}
-
-#[test]
 fn pending_scroll_is_consumed_once() {
     let mut reader = state(&["One", "Two"]);
     reader.prefs = prefs_with(1, 64.0);

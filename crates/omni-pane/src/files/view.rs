@@ -1709,21 +1709,13 @@ impl Files {
             .when_some(icon, |s, icon| s.child(img(icon).size(px(16.))));
         // #266: single-line ellipsis truncation stays for narrow widths, and
         // the tooltip carries the complete untruncated case-exact filename.
-        // Header rows take another render path and `Empty` placeholders are
-        // non-interactive, so only selectable rows get a tooltip.
+        // Header rows and `Empty` placeholders returned above, so only
+        // selectable rows get here.
         // #358: the primary label uses the theme-aware selected foreground
         // (brightened in Dark mode for AA contrast); unselected rows resolve
         // to the ambient foreground, so resting rows are unchanged.
         let name_fg = token_hsla(style.fg);
-        let name_text: AnyElement = if row.placeholder {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(cx.theme().muted_foreground)
-                .child(full_name.clone())
-                .into_any_element()
-        } else {
+        let name_text: AnyElement = {
             // Tooltip requires a stateful element.
             div()
                 .id(("entry-name", i))

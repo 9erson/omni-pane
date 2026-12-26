@@ -38,7 +38,6 @@ fn two_windows(
 ) {
     let dir_a = temp_tree(&format!("{tag}-a"));
     let dir_b = temp_tree(&format!("{tag}-b"));
-    let _roots = (dir_a.clone(), dir_b.clone());
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -562,8 +561,6 @@ fn edge_files_window(
     show_hidden: bool,
     cx: &mut TestAppContext,
 ) -> Entity<Files> {
-    let roots = roots.clone();
-    let directory = directory.clone();
     let state_file = std::env::temp_dir().join(format!(
         "omni-hidden-edge-state-{}-{}-{}.json",
         tag,
@@ -586,13 +583,12 @@ fn edge_files_window(
     });
     let slot: Rc<RefCell<Option<Entity<Files>>>> = Rc::default();
     let slot2 = slot.clone();
-    let window = cx.add_window(move |window, cx| {
+    cx.add_window(move |window, cx| {
         let f = cx.new(|cx| Files::new(roots.clone(), directory.clone(), window, cx));
         *slot2.borrow_mut() = Some(f.clone());
         let host = cx.new(|_| EdgeHost { files: f.clone() });
         gpui_component::Root::new(host, window, cx)
     });
-    let _ = window;
     cx.run_until_parked();
     slot.borrow().as_ref().expect("files entity").clone()
 }

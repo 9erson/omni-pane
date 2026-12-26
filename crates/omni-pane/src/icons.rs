@@ -1,7 +1,7 @@
 //! GPUI-free icon classification and caching for the Explorer (#263).
 //!
 //! Rows are classified into a typed [`IconKey`] (no path-keyed collisions),
-//! resolved to compact 32×32 RGBA bitmaps by an injectable [`IconSource`],
+//! resolved to compact 32×32 RGBA bitmaps by [`NativeIconSource`],
 //! and cached in a bounded [`IconCache`] with gradual eviction and per-key
 //! in-flight dedup. The Explorer drives this off the main thread and only
 //! converts finished bitmaps into GPUI images at the seam.
@@ -116,12 +116,6 @@ impl std::fmt::Debug for IconBitmap {
             .field("bytes", &self.rgba.len())
             .finish()
     }
-}
-
-/// Native icon resolution seam. Implementations run on a background
-/// executor, never on the main thread.
-pub trait IconSource: Send + Sync {
-    fn resolve(&self, key: &IconKey) -> Option<IconBitmap>;
 }
 
 /// Home directory for classification, falling back to the volume root.
@@ -243,7 +237,7 @@ impl IconCache {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use super::{BITMAP_PX, IconBitmap, IconKey, IconSource};
+    use super::{BITMAP_PX, IconBitmap, IconKey};
     use objc2::AnyThread as _;
     use objc2::rc::Retained;
     use objc2_app_kit::{
@@ -256,8 +250,10 @@ mod native {
 
     pub struct NativeIconSource;
 
-    impl IconSource for NativeIconSource {
-        fn resolve(&self, key: &IconKey) -> Option<IconBitmap> {
+    impl NativeIconSource {
+        /// Resolve one icon. Runs on a background executor, never on the
+        /// main thread.
+        pub fn resolve(&self, key: &IconKey) -> Option<IconBitmap> {
             let workspace = NSWorkspace::sharedWorkspace();
             let icon = match key {
                 IconKey::ExactPath(path) => {
@@ -550,60 +546,6 @@ mod tests {
             cache.complete(IconKey::Extension(format!("x{i}")), None);
         }
         assert!(cache.get(&hot).is_some());
-    }
-
-    /// Counting fake exercising the trait seam.
-    struct CountingFake {
-        hits: std::sync::atomic::AtomicUsize,
-        fail_for: Option<IconKey>,
-        color: u8,
-    }
-    impl CountingFake {
-        fn new() -> Self {
-            Self {
-                hits: std::sync::atomic::AtomicUsize::new(0),
-                fail_for: None,
-                color: 7,
-            }
-        }
-        #[allow(dead_code)]
-        fn hits(&self) -> usize {
-            self.hits.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-    impl IconSource for CountingFake {
-        fn resolve(&self, key: &IconKey) -> Option<IconBitmap> {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail_for.as_ref() == Some(key) {
-                return None;
-            }
-            let n = BITMAP_PX as usize;
-            let payload = match key {
-                IconKey::GenericFolder => self.color,
-                IconKey::Extension(_) => self.color + 1,
-                IconKey::GenericFile => self.color + 2,
-                IconKey::ExactPath(_) => self.color + 3,
-                IconKey::SniffedKind(_) => self.color + 4,
-            };
-            Some(IconBitmap {
-                width: n as u32,
-                height: n as u32,
-                rgba: Arc::from(vec![payload; n * n * 4]),
-            })
-        }
-    }
-
-    #[test]
-    fn fake_source_resolves_distinct_payloads_per_class() {
-        let fake = CountingFake::new();
-        assert_ne!(
-            fake.resolve(&IconKey::GenericFolder),
-            fake.resolve(&IconKey::GenericFile)
-        );
-        assert_ne!(
-            fake.resolve(&IconKey::Extension("pdf".into())),
-            fake.resolve(&IconKey::GenericFile)
-        );
     }
 
     #[cfg(target_os = "macos")]

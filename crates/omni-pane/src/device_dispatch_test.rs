@@ -165,12 +165,18 @@ fn the_screenshot_rows_apply_regardless_of_the_active_tab() {
 struct Harness {
     window: gpui::WindowHandle<gpui_component::Root>,
     workspace: Entity<Workspace>,
-    _open: PathBuf,
     /// Holds the seed image's folder for as long as the window.
-    _dir: Option<tempfile::TempDir>,
+    _dir: tempfile::TempDir,
 }
 
-fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
+fn image_harness(cx: &mut TestAppContext) -> Harness {
+    // One folder per test: they run in one process, so a folder named by its
+    // id was deleted under a sibling's feet while it saved its seed image.
+    let dir = tempfile::tempdir().unwrap();
+    let open = dir.path().join("seed.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
+        .save(&open)
+        .unwrap();
     cx.update(|cx| {
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
@@ -185,7 +191,7 @@ fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
             Workspace::new(
                 1,
                 omni_core::Session::default(),
-                vec![open.to_path_buf()],
+                vec![open.clone()],
                 window,
                 cx,
             )
@@ -198,22 +204,7 @@ fn harness(cx: &mut TestAppContext, open: &Path) -> Harness {
     Harness {
         window,
         workspace,
-        _open: open.to_path_buf(),
-        _dir: None,
-    }
-}
-
-fn image_harness(cx: &mut TestAppContext) -> Harness {
-    // One folder per test: they run in one process, so a folder named by its
-    // id was deleted under a sibling's feet while it saved its seed image.
-    let dir = tempfile::tempdir().unwrap();
-    let open = dir.path().join("seed.png");
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
-        .save(&open)
-        .unwrap();
-    Harness {
-        _dir: Some(dir),
-        ..harness(cx, open.as_path())
+        _dir: dir,
     }
 }
 

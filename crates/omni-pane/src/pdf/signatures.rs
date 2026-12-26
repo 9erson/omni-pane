@@ -86,7 +86,7 @@ impl PdfView {
     /// The signature store, created on first use: the macOS Keychain
     /// supplies the master key; the container in Application Support is
     /// always encrypted at rest.
-    fn ensure_library(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    fn ensure_library(&mut self) -> Result<(), String> {
         if self.signature_store.is_some() {
             return Ok(());
         }
@@ -118,7 +118,6 @@ impl PdfView {
             self.signature_error = Some(reason.clone());
             return Err(reason);
         }
-        let _ = cx;
         let store = SignatureStore::new(&crate::files::signatures_dir(), provider);
         match store.load() {
             Ok(signatures) => {
@@ -146,12 +145,8 @@ impl PdfView {
     }
 
     /// Persist `signatures` as the whole library and refresh the caches.
-    fn write_library(
-        &mut self,
-        signatures: Vec<SavedSignature>,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.ensure_library(cx)?;
+    fn write_library(&mut self, signatures: Vec<SavedSignature>) -> Result<(), String> {
+        self.ensure_library()?;
         let Some(store) = self.signature_store.clone() else {
             return Err("The signature library is unavailable".to_owned());
         };
@@ -187,7 +182,7 @@ impl PdfView {
             self.signature_capture = Some(SignaturePanel::default());
             self.signature_box_bounds = Rc::new(Cell::new(Bounds::default()));
         }
-        if let Err(reason) = self.ensure_library(cx) {
+        if let Err(reason) = self.ensure_library() {
             if let Some(panel) = &mut self.signature_capture {
                 panel.status = Some(reason);
             }
@@ -332,7 +327,7 @@ impl PdfView {
         let saved = SavedSignature::new(name, content);
         let mut library = self.saved_signatures.clone();
         library.push(saved.clone());
-        if let Err(reason) = self.write_library(library, cx) {
+        if let Err(reason) = self.write_library(library) {
             if let Some(panel) = &mut self.signature_capture {
                 panel.status = Some(reason);
             }
@@ -369,7 +364,7 @@ impl PdfView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(reason) = self.ensure_library(cx) {
+        if let Err(reason) = self.ensure_library() {
             self.edit_status = Some(reason);
             cx.notify();
             return;
@@ -394,7 +389,7 @@ impl PdfView {
     /// Already-placed copies on pages are unaffected: their content is
     /// cached by id, exactly so an old placement never breaks a save.
     pub(super) fn delete_saved_signature(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Err(reason) = self.ensure_library(cx) {
+        if let Err(reason) = self.ensure_library() {
             self.edit_status = Some(reason);
             cx.notify();
             return;
@@ -404,7 +399,7 @@ impl PdfView {
         }
         let mut library = self.saved_signatures.clone();
         library.remove(index);
-        if let Err(reason) = self.write_library(library, cx) {
+        if let Err(reason) = self.write_library(library) {
             self.edit_status = Some(reason);
             cx.notify();
         }

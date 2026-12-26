@@ -581,7 +581,6 @@ fn convert_sheet_renders_multiple_enum_choice_fields_without_id_collision(cx: &m
     assert!(visual.debug_bounds("convert-output-preview").is_some());
 }
 
-#[allow(dead_code)]
 fn workspace_select_target(
     ws: &Entity<Workspace>,
     target: FormatId,

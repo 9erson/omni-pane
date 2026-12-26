@@ -664,7 +664,6 @@ fn rtf_edits_formats_and_saves_in_the_shared_lifecycle(cx: &mut TestAppContext) 
         assert!(!palette.contains(&doc(verb)), "{verb:?}");
         assert!(!doc_menu_row_applies(DocFormat::Rtf, &doc(verb)));
     }
-    let _ = DocFormat::from_path(&f.path);
 
     // The Preview | Edit toolbar shows like the other formats.
     assert_eq!(f.toolbar(cx).view(), Some("Preview"));

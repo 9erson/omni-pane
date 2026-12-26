@@ -547,7 +547,7 @@ pub struct Files {
     /// across the sidebar tree and directory tabs (#263).
     icon_cache: Arc<std::sync::Mutex<icons::IconCache>>,
     /// Native icon resolution seam; runs off the main thread only.
-    icon_source: Arc<dyn icons::IconSource>,
+    icon_source: Arc<icons::NativeIconSource>,
     error: Option<String>,
     /// Undoable operations newest-last, each tagged with a unique id so
     /// toast actions can undo a specific entry.
@@ -1046,12 +1046,6 @@ impl Files {
             self.path_input.read(cx).value().to_string(),
         )
     }
-    #[cfg(test)]
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn path_input_for_test(&self) -> Entity<InputState> {
-        self.path_input.clone()
-    }
     /// #372 windowed-test seams: the active inline edit (command + target),
     /// the shared inline input entity, and the submit path including the
     /// blur variant's `refocus` flag.
@@ -1062,12 +1056,6 @@ impl Files {
     #[cfg(test)]
     pub(crate) fn scroll_offset_for_test(&self) -> f32 {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
-    }
-    #[cfg(test)]
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn selected_section_for_test(&self) -> omni_core::favorites::RowSection {
-        self.selected_section
     }
     #[cfg(test)]
     pub(crate) fn rows_sections_for_test(

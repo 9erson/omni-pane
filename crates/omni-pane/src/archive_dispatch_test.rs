@@ -144,14 +144,13 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     window
-        .update(cx, |_, w, cx| {
+        .update(cx, |_, _, cx| {
             workspace.update(cx, |ws, _cx| {
                 assert!(matches!(
                     ws.overlay,
                     Some(crate::commands::Overlay::Conflict(_))
                 ));
             });
-            let _ = w;
         })
         .unwrap();
     assert_eq!(fs::read(dir.join("docs/note.txt")).unwrap(), b"old");
@@ -187,7 +186,7 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
         })
         .unwrap();
     window
-        .update(cx, |_, w, cx| {
+        .update(cx, |_, _, cx| {
             workspace.update(cx, |ws, _cx| {
                 assert!(ws.overlay.is_none());
                 assert!(ws.toasts.toasts().iter().any(|t| {
@@ -195,7 +194,6 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
                         .contains("Extraction cancelled · nothing was written")
                 }));
             });
-            let _ = w;
         })
         .unwrap();
     assert_eq!(fs::read(dir.join("docs/note.txt")).unwrap(), b"old");
@@ -222,7 +220,7 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fs::read(dir.join("docs/note.txt")).unwrap(), b"hello rar\n");
     window
-        .update(cx, |_, w, cx| {
+        .update(cx, |_, _, cx| {
             workspace.update(cx, |ws, _cx| {
                 assert!(ws.overlay.is_none());
                 assert!(
@@ -232,7 +230,6 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
                         .any(|t| t.text.contains("Extracted 2 files"))
                 );
             });
-            let _ = w;
         })
         .unwrap();
 
@@ -255,7 +252,7 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fs::read(dir.join("docs/note.txt")).unwrap(), b"old");
     window
-        .update(cx, |_, w, cx| {
+        .update(cx, |_, _, cx| {
             workspace.update(cx, |ws, _cx| {
                 let texts: Vec<String> =
                     ws.toasts.toasts().iter().map(|t| t.text.clone()).collect();
@@ -267,7 +264,6 @@ fn collision_sheet_gates_the_run_and_answers_drive_it(cx: &mut TestAppContext) {
                     ws.overlay.is_some()
                 );
             });
-            let _ = w;
         })
         .unwrap();
     fs::remove_dir_all(dir).unwrap();

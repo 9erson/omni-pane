@@ -75,7 +75,6 @@ fn preview_allows(url: &str) -> bool {
 /// Whether the reader just clicked, or is pressing Return on, something. The
 /// navigation handler hears only a URL, and a page that redirects by itself
 /// must not be taken for a followed link.
-#[cfg(target_os = "macos")]
 fn reader_acted() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -92,11 +91,6 @@ fn reader_acted() -> bool {
             || CGEventSourceKeyState(COMBINED_SESSION, RETURN)
             || CGEventSourceKeyState(COMBINED_SESSION, KEYPAD_ENTER)
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reader_acted() -> bool {
-    false
 }
 
 /// What to do when the preview lands on a remote page.
@@ -227,7 +221,6 @@ impl HtmlSurface {
         let _ = self.web.read(cx).raw().load_url(url);
     }
 
-    #[cfg(target_os = "macos")]
     fn load_string(&self, html: &str, base: &Url, cx: &mut Context<Workspace>) {
         use objc2::{msg_send, runtime::AnyObject};
         use objc2_foundation::{NSString, NSURL};
@@ -241,11 +234,6 @@ impl HtmlSurface {
             let _: *mut AnyObject =
                 msg_send![&*webview, loadHTMLString: &*html, baseURL: base.as_deref()];
         }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn load_string(&self, html: &str, _: &Url, cx: &mut Context<Workspace>) {
-        let _ = self.web.read(cx).raw().load_html(html);
     }
 }
 
