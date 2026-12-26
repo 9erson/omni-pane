@@ -167,8 +167,8 @@ impl ImageView {
         self.schedule_estimate(window, cx);
     }
 
-    /// Typing a resolution re-derives the physical field values at the new
-    /// dpi and re-estimates.
+    /// Typing a resolution changes only the dpi the fields map through:
+    /// physical values keep their printed size and pixels re-estimate.
     fn follow_sheet_dpi(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         {
             let Some(dialog) = &mut self.resize_dialog else {

@@ -109,8 +109,7 @@ fn image(doc: &mut MetadataDocument, path: &Path) -> Result<(), String> {
         doc.fact("height", height);
     }
     // The first row after a header belongs to that header's group; rows
-    // before any header land in the group opened by the previous line
-    // (the reader's index is one past the header it followed).
+    // before any header belong to no group and are dropped.
     let mut last_group: Option<usize> = None;
     for (name, value) in crate::metadata_groups::group_rows(&bytes) {
         if value.is_empty() {

@@ -1178,6 +1178,16 @@ pub fn jpeg_set_dpi(bytes: &[u8], dpi: u32) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changing_dpi_keeps_the_printed_size() {
+        let mut sheet = AdjustSize::new((400, 200), 72);
+        sheet.set_unit(ImageSizeUnit::Inches);
+        sheet.set_dpi(300);
+        assert_eq!(sheet.dpi(), 300);
+        // Physical fields are unchanged; only what they map to moves.
+        assert_eq!(sheet.fields(), (5.555555555555555, 2.7777777777777778));
+    }
+
     use super::*;
 
     #[test]
