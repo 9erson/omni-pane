@@ -330,3 +330,22 @@ fn the_tab_menu_shows_keys_beside_each_title_not_the_title_again(cx: &mut TestAp
         assert!(!shortcut.as_deref().unwrap_or_default().contains(label));
     }
 }
+
+#[gpui::test]
+fn the_toast_button_is_readable_in_both_appearances(cx: &mut TestAppContext) {
+    use gpui_component::ActiveTheme as _;
+    cx.update(gpui_component::init);
+    for appearance in [omni_core::Appearance::Light, omni_core::Appearance::Dark] {
+        let settings = omni_core::Settings {
+            appearance,
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            crate::settings_panel::apply(&settings, cx);
+            let theme = cx.theme();
+            let text = crate::ui::toast_action_color(theme);
+            let ratio = crate::markdown::contrast_ratio(text, theme.popover);
+            assert!(ratio >= 4.5, "{appearance:?}: {ratio}");
+        });
+    }
+}

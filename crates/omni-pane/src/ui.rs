@@ -1044,6 +1044,12 @@ impl Workspace {
     }
 }
 
+/// The theme's `accent` is a background, the pale selection fill, and cannot
+/// carry text.
+pub(crate) fn toast_action_color(theme: &gpui_component::Theme) -> gpui::Hsla {
+    theme.primary
+}
+
 /// Present one pane-header menu descriptor (`⋯` tab-lifecycle overflow or
 /// the `+ ▾` New Tab dropdown) through the layered popup presenter: native
 /// AppKit popup on macOS, controlled popover elsewhere, then dispatch the
@@ -2580,7 +2586,7 @@ impl Workspace {
                         .text_sm()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .text_color(cx.theme().accent)
+                        .text_color(toast_action_color(cx.theme()))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();

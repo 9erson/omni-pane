@@ -111,7 +111,7 @@ fn relative_luminance(c: Hsla) -> f32 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
-fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
     let la = relative_luminance(a);
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };

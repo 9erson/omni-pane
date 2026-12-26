@@ -2,7 +2,6 @@
 use crate::text_input::SetText as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::Command;
 use super::Command::*;
