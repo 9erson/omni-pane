@@ -521,9 +521,20 @@ impl Workspace {
         if view.is_large() || view.is_error() {
             return None;
         }
-        view.capabilities()
+        let mut live = view
+            .capabilities()
             .toolbar(cx)
-            .or_else(|| text::live(self, tab, cx))
+            .or_else(|| text::live(self, tab, cx))?;
+        // #733: wherever a declaration places the wrap control, its on-state
+        // is this tab's own runtime wrap state.
+        if self.tab_wrapped(tab)
+            && !live
+                .active
+                .contains(&crate::commands::Command::ToggleWordWrap)
+        {
+            live.active.push(crate::commands::Command::ToggleWordWrap);
+        }
+        Some(live)
     }
 
     /// Whether `tab` shows a toolbar in its pane.

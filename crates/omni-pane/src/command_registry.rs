@@ -4917,6 +4917,23 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
                 crate::convert_sheet::vector_command_offers(info.format, *command)
             });
     }
+    // #733/#772: the wrap control follows editors, and the SVG and 3D tabs
+    // whose source editors can be open — the view's own answer decides when
+    // it actually is.
+    if matches!(command, Command::ToggleWordWrap) {
+        return match tab.map(|t| &t.resource) {
+            Some(Resource::Editor(_)) => true,
+            Some(Resource::Media { path, .. }) => {
+                if let Some(facts) = path_facts {
+                    facts.is_svg || facts.model3d_source_split
+                } else {
+                    omni_core::viewer::detect_image_format(path) == Some("SVG")
+                        || omni_core::model3d::source_split_applies(path)
+                }
+            }
+            _ => false,
+        };
+    }
     if let Command::Viewer(viewer) = command {
         // #627: markers and frame capture need AVFoundation, which cannot
         // read MKV or WebM; FFmpeg (#638) converts, trims and extracts them.

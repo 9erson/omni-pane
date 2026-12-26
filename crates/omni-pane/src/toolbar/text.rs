@@ -141,10 +141,6 @@ pub(super) fn live(workspace: &Workspace, tab: Id, cx: &gpui::App) -> Option<Too
     let path = workspace.path(tab);
     let preview = workspace.preview_only(tab);
     let mut active = Vec::new();
-    // #733: the tab's own runtime wrap state drives the toggle's on-state.
-    if workspace.tab_wrapped(tab) {
-        active.push(Command::ToggleWordWrap);
-    }
     let mut rows = Vec::new();
     let (decl, split) = if let Some((_, split)) = workspace.score_mode(tab) {
         if let Some(score) = workspace.score_view(tab) {

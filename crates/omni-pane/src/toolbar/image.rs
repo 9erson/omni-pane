@@ -13,6 +13,9 @@ const fn img(command: ImageViewCommand) -> Command {
 }
 
 const TOOLS: &[Place] = &[
+    // #772: the SVG source editor's wrap control; the gate only offers it
+    // while the source editor is open.
+    tool(Command::ToggleWordWrap, IconName::TextWrap).toggle(),
     // Multi-page TIFF/comic navigation (hidden on single-page images).
     tool(img(ImageViewCommand::PreviousPage), IconName::ChevronLeft),
     tool(img(ImageViewCommand::NextPage), IconName::ChevronRight),

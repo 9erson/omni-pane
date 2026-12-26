@@ -145,6 +145,9 @@ pub(super) struct ModelView {
     source_split: bool,
     source_editor: Option<SourceEditor>,
     source_editor_sub: Option<Subscription>,
+    /// The tab's wrap choice for the source editor (#733): the mirror the
+    /// next split opens with, kept across close and reopen in this tab.
+    source_wrap: bool,
     /// The disk source the split opened with (Reset's baseline).
     source_text: Option<String>,
     source_saved_draft: Option<String>,
@@ -302,6 +305,7 @@ impl ModelView {
             source_split: false,
             source_editor: None,
             source_editor_sub: None,
+            source_wrap: true,
             source_text: None,
             source_saved_draft: None,
             source_status: None,
@@ -1355,6 +1359,35 @@ impl ModelView {
     /// binary or oversized asset refuses with a footer notice instead of a
     /// blank editor. The original file is never touched: Save Copy writes a
     /// sibling, Reset restores the disk source.
+    /// #733: flip this tab's wrap state for the 3D source editor. Records
+    /// the choice for the next split open and applies it to the live editor
+    /// without touching its text, drafts or diagnostics.
+    pub(crate) fn set_source_wrap(
+        &mut self,
+        wrapped: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_wrap = wrapped;
+        if let Some(editor) = &self.source_editor {
+            match editor {
+                SourceEditor::Code(state) => {
+                    state.update(cx, |state, cx| state.set_soft_wrap(wrapped, window, cx))
+                }
+                SourceEditor::Plain(state) => {
+                    state.update(cx, |state, cx| state.set_soft_wrap(wrapped, window, cx))
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Test visibility for the #733 per-tab wrap choice.
+    #[cfg(test)]
+    pub(super) fn source_wrap(&self) -> bool {
+        self.source_wrap
+    }
+
     fn toggle_source_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.source_split {
             self.close_source_split(window, cx);
@@ -1448,7 +1481,8 @@ impl ModelView {
                 let state = cx.new(|cx| {
                     let mut state = editor_state(language, window, cx)
                         .line_number(true)
-                        .soft_wrap(false);
+                        // #733: the source starts wrapped, or as the tab chose.
+                        .soft_wrap(self.source_wrap);
                     state.set_text(text_for_editor, window, cx);
                     fit_tabs(&mut state, DEFAULT_INDENT, cx);
                     state
@@ -1459,7 +1493,7 @@ impl ModelView {
                 (SourceEditor::Code(state), sub)
             } else {
                 let state = cx.new(|cx| {
-                    let mut state = TextareaState::new(window, cx).soft_wrap(false);
+                    let mut state = TextareaState::new(window, cx).soft_wrap(self.source_wrap);
                     state.set_text(text_for_editor, window, cx);
                     fit_tabs(&mut state, DEFAULT_INDENT, cx);
                     state
@@ -1863,6 +1897,8 @@ impl ModelView {
                 !self.annotations.is_empty() || self.annotations_saved_json.is_some()
             }
             Command::ExportMesh => self.exportable_mesh(),
+            // #733: the wrap control only while the source editor is open.
+            Command::ToggleWordWrap => self.source_split && self.source_editor.is_some(),
             _ => true,
         }
     }

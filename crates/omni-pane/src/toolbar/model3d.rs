@@ -12,6 +12,9 @@ const fn model3d(command: Model3dCommand) -> Command {
 
 pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
     tools: &[
+        // #772: the 3D source editor's wrap control; the gate only offers
+        // it while the source editor is open.
+        tool(Command::ToggleWordWrap, IconName::TextWrap).toggle(),
         tool(
             model3d(Model3dCommand::ToggleAnnotationTool),
             IconName::StickyNote,
