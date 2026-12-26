@@ -277,3 +277,35 @@ fn opening_an_open_image_again_activates_its_tab(cx: &mut TestAppContext) {
     h.run(cx, Command::DuplicateTab);
     assert_eq!(tabs(cx), before + 1, "asking for a second tab still works");
 }
+
+#[gpui::test]
+fn splitting_keeps_the_left_panes_active_tab_in_view(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    for i in 0..8 {
+        let path = h.file(&format!("document-{i}.txt"), "x");
+        h.open(cx, &path);
+    }
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            let mut visual = gpui::VisualTestContext::from_window(h.window.into(), cx);
+            visual.update(|w, cx| w.draw(cx).clear(cx));
+            visual.run_until_parked();
+        }
+    };
+    draw(cx);
+    let (pane, tab) = h
+        .workspace
+        .read_with(cx, |ws, _| (ws.state.active(), ws.state.current()));
+    h.run(cx, Command::SplitRight);
+    draw(cx);
+    h.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.state.layout().panes().len(), 2);
+        assert_eq!(ws.state.layout().pane(pane).active, tab);
+        let (tab, strip) = ws.painted_tab(pane, tab);
+        assert!(
+            tab.left() >= strip.left() - gpui::px(1.)
+                && tab.right() <= strip.right() + gpui::px(1.),
+            "{tab:?} outside {strip:?}"
+        );
+    });
+}

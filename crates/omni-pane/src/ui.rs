@@ -1015,9 +1015,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (viewport, paint_x) = self.strip_frame_cells(pane, cx);
+        let weak = cx.weak_entity();
         let probe = canvas(
             move |_, _, _| {},
-            move |bounds, _, _, _| {
+            move |bounds, _, _, cx| {
+                // A split or a narrower window can push the active tab out
+                // of a strip it was visible in, with no activation to
+                // reveal it again.
+                if bounds.size.width < viewport.get().size.width {
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.forget_revealed(pane);
+                            cx.notify();
+                        });
+                    });
+                }
                 viewport.set(bounds);
                 paint_x.set(scroll.offset().x);
             },

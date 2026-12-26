@@ -622,6 +622,20 @@ impl Workspace {
         self.drag_ui.borrow_mut().revealed_active.insert(pane, tab);
     }
 
+    /// Have the next render bring the pane's active tab into view again.
+    pub(super) fn forget_revealed(&self, pane: Id) {
+        self.drag_ui.borrow_mut().revealed_active.remove(&pane);
+    }
+
+    /// The painted bounds of `tab` and of the strip it is in.
+    #[cfg(test)]
+    pub(super) fn painted_tab(&self, pane: Id, tab: Id) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let state = self.drag_ui.borrow();
+        let frame = state.tab_frames[&pane].borrow();
+        let (_, cell) = frame.iter().find(|(id, _)| *id == tab).unwrap();
+        (cell.get(), state.strip_viewports[&pane].get())
+    }
+
     pub(super) fn reveal_scheduled(&self, pane: Id) -> bool {
         self.drag_ui.borrow().reveal_scheduled.contains(&pane)
     }
