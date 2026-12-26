@@ -247,32 +247,43 @@ fn the_line_number_setting_shows_and_hides_the_gutter(cx: &mut TestAppContext) {
         editor.position(0, cx).0 > 0.0,
         "text starts after the gutter"
     );
-    set_view_options(&editor, false, false, cx);
+    set_view_options(&editor, false, cx);
     assert_eq!(editor.position(0, cx).0, 0.0);
 }
 
+/// #733: every tab starts wrapped, and the one command the toolbar and ⌘K
+/// run folds and unfolds this tab's long line.
 #[gpui::test]
-fn the_wrap_setting_folds_and_unfolds_a_long_line(cx: &mut TestAppContext) {
-    let settings = Settings {
-        wrap: true,
-        ..Default::default()
-    };
+fn toggle_word_wrap_folds_and_unfolds_a_long_line(cx: &mut TestAppContext) {
     let line = "word ".repeat(200);
-    let editor = editor("note.txt", &line, settings, cx);
+    let editor = editor("note.txt", &line, Settings::default(), cx);
     let (start, end) = (editor.position(0, cx), editor.position(1000, cx));
     assert!(end.1 > start.1, "the end of the line is on a later row");
-    set_view_options(&editor, false, false, cx);
+
+    editor
+        .window
+        .update(cx, |_, w, cx| {
+            editor.workspace.update(cx, |ws, cx| {
+                ws.run(crate::commands::Command::ToggleWordWrap, w, cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
     let (start, end) = (editor.position(0, cx), editor.position(1000, cx));
     assert_eq!(end.1, start.1, "one row without wrap");
+
+    // Unrelated editor settings never touch the tab's wrapping choice.
+    set_view_options(&editor, true, cx);
+    let (start, end) = (editor.position(0, cx), editor.position(1000, cx));
+    assert_eq!(end.1, start.1, "line numbers do not re-wrap");
 }
 
-fn set_view_options(editor: &Editor, line_numbers: bool, wrap: bool, cx: &mut TestAppContext) {
+fn set_view_options(editor: &Editor, line_numbers: bool, cx: &mut TestAppContext) {
     editor
         .window
         .update(cx, |_, w, cx| {
             editor.workspace.update(cx, |ws, cx| {
                 ws.settings.line_numbers = line_numbers;
-                ws.settings.wrap = wrap;
                 ws.apply_editor_settings(w, cx);
             })
         })

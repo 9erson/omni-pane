@@ -1,6 +1,6 @@
 //! Text and code, JSON, Python, Markdown and HTML tabs (#714).
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{App, TestAppContext, VisualTestContext};
 use omni_core::Resource;
 use omni_core::tab_toolbar::{ControlKind, GroupRow};
 
@@ -60,7 +60,13 @@ fn a_text_file_has_undo_redo_transform_and_save(cx: &mut TestAppContext) {
     let toolbar = h.toolbar(cx).unwrap();
     assert_eq!(
         layout(&toolbar),
-        ["Undo", "Redo", "Transform ▾", "Convert ▾"]
+        [
+            "Undo",
+            "Redo",
+            "Toggle Word Wrap",
+            "Transform ▾",
+            "Convert ▾"
+        ]
     );
     assert_eq!(transform(&toolbar), LINES);
     let save = toolbar.save.as_ref().unwrap();
@@ -121,6 +127,7 @@ fn python_and_json_keep_their_tools_before_the_groups(cx: &mut TestAppContext) {
         [
             "Undo",
             "Redo",
+            "Toggle Word Wrap",
             "Run Python Script",
             "Transform ▾",
             "Convert ▾"
@@ -140,6 +147,7 @@ fn python_and_json_keep_their_tools_before_the_groups(cx: &mut TestAppContext) {
         [
             "Undo",
             "Redo",
+            "Toggle Word Wrap",
             "Format JSON",
             "Minify JSON",
             "Validate JSON",
@@ -227,7 +235,13 @@ fn markdown_and_html_edit_with_the_same_groups(cx: &mut TestAppContext) {
         assert_eq!(toolbar.view(), Some("Edit"));
         assert_eq!(
             layout(&toolbar),
-            ["Undo", "Redo", "Transform ▾", "Convert ▾"],
+            [
+                "Undo",
+                "Redo",
+                "Toggle Word Wrap",
+                "Transform ▾",
+                "Convert ▾"
+            ],
             "{name}"
         );
         let formats = transform(&toolbar).contains(&Command::FormatHtml);
@@ -342,4 +356,140 @@ fn separators_divide_the_transform_menu(cx: &mut TestAppContext) {
         2
     );
     assert_ne!(rows.last(), Some(&GroupRow::Separator));
+}
+
+/// #733: the wrap control on a text tab, its per-tab state, and the promise
+/// that toggling never touches the document.
+#[gpui::test]
+fn wrap_starts_on_and_toggles_its_own_tab_only(cx: &mut TestAppContext) {
+    let h = open_one(cx, "tb-wrap", "log.txt", "b\na\n");
+    let tab = h.current(cx);
+
+    // Every editor tab starts wrapped: the tool is offered and on.
+    let toolbar = h.toolbar(cx).unwrap();
+    assert!(
+        toolbar.available().contains(&Command::ToggleWordWrap),
+        "the wrap tool is on the text toolbar"
+    );
+    assert!(toolbar.is_on(Command::ToggleWordWrap));
+    h.assert_toolbar_agrees(cx);
+
+    // A second tab on the same file keeps its own state.
+    h.run(cx, Command::DuplicateTab);
+    let tabs = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let ws = h.workspace.read(cx);
+            let mut tabs: Vec<_> = ws.state.tabs().keys().copied().collect();
+            tabs.sort();
+            tabs
+        })
+    };
+    let [first, second] = tabs(cx)[..] else {
+        panic!("two tabs after duplicating");
+    };
+    let other = if first == tab { second } else { first };
+    let wrapped = |cx: &mut TestAppContext, tab: omni_core::Id| {
+        cx.update(|cx| h.workspace.read(cx).tab_wrapped(tab))
+    };
+    assert!(wrapped(cx, other), "the duplicate starts wrapped");
+
+    // Pressing the tool flips only its own tab, through the same command ⌘K
+    // runs.
+    h.press_tool(cx, tab, Command::ToggleWordWrap);
+    assert!(!wrapped(cx, tab));
+    assert!(wrapped(cx, other));
+    assert!(
+        !h.toolbar_of(cx, tab)
+            .unwrap()
+            .is_on(Command::ToggleWordWrap),
+        "the toggle reports its off state"
+    );
+    assert!(
+        h.toolbar_of(cx, other)
+            .unwrap()
+            .is_on(Command::ToggleWordWrap),
+        "the other tab's toggle stays on"
+    );
+    h.assert_toolbar_agrees(cx);
+}
+
+#[gpui::test]
+fn toggling_wrap_changes_no_text_dirty_undo_or_caret(cx: &mut TestAppContext) {
+    let h = open_one(cx, "tb-wrap-safe", "a.txt", "b\na\n");
+    let tab = h.current(cx);
+    let doc = cx.update(
+        |cx| match h.workspace.read(cx).state.tab(tab).unwrap().resource {
+            omni_core::Resource::Editor(doc) => doc,
+            _ => panic!("not an editor"),
+        },
+    );
+    // Something to protect: an edit and a caret inside the second line.
+    cx.update(|cx| {
+        h.workspace.update(cx, |ws, _| {
+            ws.buffers
+                .apply_edit(doc, "b\na long line here\n".to_owned());
+        });
+    });
+    let editor = |cx: &App| {
+        let ws = h.workspace.read(cx);
+        ws.views
+            .get(&tab)
+            .and_then(|view| view.as_editor())
+            .cloned()
+            .expect("an editor view")
+    };
+    let (before_text, before_cursor, before_range) = cx.update(|cx| {
+        let input = editor(cx);
+        (
+            input.read(cx).value().to_string(),
+            input.read(cx).cursor(),
+            input.read(cx).selected_range(),
+        )
+    });
+    let was_dirty = cx.update(|cx| h.workspace.read(cx).dirty(tab, cx));
+    let could_undo = cx.update(|cx| {
+        h.workspace
+            .read(cx)
+            .buffers
+            .get(doc)
+            .is_some_and(|b| b.can_undo())
+    });
+
+    h.press_tool(cx, tab, Command::ToggleWordWrap);
+    cx.run_until_parked();
+
+    let (after_text, after_cursor, after_range) = cx.update(|cx| {
+        let input = editor(cx);
+        (
+            input.read(cx).value().to_string(),
+            input.read(cx).cursor(),
+            input.read(cx).selected_range(),
+        )
+    });
+    assert_eq!(before_text, after_text, "no text change");
+    assert_eq!(before_cursor, after_cursor, "the caret stays");
+    assert_eq!(before_range, after_range, "the selection stays");
+    assert_eq!(
+        was_dirty,
+        cx.update(|cx| h.workspace.read(cx).dirty(tab, cx)),
+        "the edited flag is untouched"
+    );
+    assert_eq!(
+        could_undo,
+        cx.update(|cx| {
+            h.workspace
+                .read(cx)
+                .buffers
+                .get(doc)
+                .is_some_and(|b| b.can_undo())
+        }),
+        "no undo step"
+    );
+
+    // A second toggle does not add anything either.
+    h.press_tool(cx, tab, Command::ToggleWordWrap);
+    assert_eq!(
+        after_text,
+        cx.update(|cx| editor(cx).read(cx).value().to_string())
+    );
 }

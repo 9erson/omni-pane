@@ -222,6 +222,7 @@ mod password_sheet_test;
 mod pdf;
 #[cfg(test)]
 mod pdf_pipeline_test;
+mod perf_wrap_test;
 #[cfg(test)]
 mod pipeline_test;
 #[cfg(test)]
@@ -454,6 +455,9 @@ struct Workspace {
     editor_indents: HashMap<Id, usize>,
     /// Cursor and scroll by editor tab (#504).
     editor_positions: HashMap<Id, editor::EditorPosition>,
+    /// Whether each tab's editor wraps long lines (#733). Runtime-only
+    /// per-tab state; a tab without an entry wraps.
+    tab_wrap: HashMap<Id, bool>,
     visible: Vec<Id>,
     drag_target: Option<(Id, Option<(bool, bool)>)>,
     drag_ui: std::cell::RefCell<drag::DragUiState>,

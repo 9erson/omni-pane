@@ -103,8 +103,8 @@ fn settings_report_values_state_and_headings(cx: &mut TestAppContext) {
     for heading in ["Appearance", "Log level", "Shortcuts"] {
         tree.node(Role::Heading, heading);
     }
-    let wrap = tree.node(Role::CheckBox, "Wrap");
-    assert!(!wrap.property("toggled").is_null());
+    // #733: the removed Wrap row is gone from Settings; wrapping is a
+    // per-tab toolbar control now.
     let camera = tree.node(Role::Button, "3D starting view");
     assert_eq!(camera.property("value"), "Isometric");
     let system = tree.node(Role::RadioButton, "System");

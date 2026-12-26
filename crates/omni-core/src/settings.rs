@@ -35,6 +35,11 @@ pub enum DarkTheme {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// The removed global editor wrap preference (#733): wrapping is now
+    /// per-tab runtime state that starts on and is never persisted. The key
+    /// is still read so an old settings file keeps every other preference,
+    /// and is never written again.
+    #[serde(skip_serializing)]
     pub wrap: bool,
     pub line_numbers: bool,
     pub font_size: u8,
@@ -414,9 +419,30 @@ mod tests {
 
     #[test]
     fn legacy_settings_omitting_show_hidden_files_parse_as_off() {
-        let settings = Settings::parse("wrap = false\nline_numbers = true\nfont_size = 13\n")
-            .expect("legacy file parses");
+        let settings =
+            Settings::parse("line_numbers = true\nfont_size = 13\n").expect("legacy file parses");
         assert!(!settings.show_hidden_files);
+    }
+
+    /// #733: the removed global wrap preference still loads beside every
+    /// other setting, and is never written again.
+    #[test]
+    fn an_old_file_with_the_wrap_key_loads_and_drops_it_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "wrap = true\nline_numbers = false\nfont_size = 20\nappearance = 'dark'\n",
+        )
+        .unwrap();
+        let settings = Settings::load(&path).expect("old file loads in full");
+        assert!(!settings.line_numbers);
+        assert_eq!(settings.font_size, 20);
+        assert_eq!(settings.appearance, Appearance::Dark);
+        settings.save(&path).expect("save");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("wrap"), "{saved}");
+        Settings::parse(&saved).expect("the saved file parses");
     }
 
     #[test]

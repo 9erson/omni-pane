@@ -33,6 +33,7 @@ const PARTS: Group = Group {
 };
 
 pub(crate) static DECL: ToolbarDecl = ToolbarDecl {
+    tools: &[super::text::WRAP],
     history: HISTORY,
     groups: &[TRANSPOSE_VOICES, PARTS, TRANSFORM],
     save: SAVE,
