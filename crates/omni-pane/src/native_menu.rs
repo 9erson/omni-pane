@@ -111,7 +111,8 @@ pub fn parse_shortcut_hint(hint: &str) -> Option<(NSEventModifierFlags, String)>
     if key.chars().count() != 1 {
         return None;
     }
-    Some((flags, key.to_string()))
+    // AppKit reads an uppercase letter as that letter with Shift.
+    Some((flags, key.to_lowercase()))
 }
 
 fn set_checked(item: &NSMenuItem, checked: bool) {
@@ -296,7 +297,7 @@ mod tests {
     #[test]
     fn parses_command_shortcut() {
         let (flags, key) = parse_shortcut_hint("⌘T").expect("parseable");
-        assert_eq!(key, "T");
+        assert_eq!(key, "t", "an uppercase key would show as ⇧⌘T");
         assert!(flags.contains(NSEventModifierFlags::Command));
         assert!(!flags.contains(NSEventModifierFlags::Shift));
     }
