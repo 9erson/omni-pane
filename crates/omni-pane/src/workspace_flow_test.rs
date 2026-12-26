@@ -113,11 +113,9 @@ fn saving_a_reopened_draft_refuses_when_the_file_changed_meanwhile(cx: &mut Test
     );
     h.workspace.read_with(cx, |ws, cx| {
         assert!(ws.dirty(ws.state.current(), cx), "the draft stays unsaved");
-        let toasts = ws.toasts.toasts();
-        assert!(
-            toasts
-                .iter()
-                .any(|toast| toast.text.contains("File changed on disk")),
+        assert_eq!(
+            ws.toasts.toasts().last().unwrap().text,
+            "Cannot save note.txt: File changed on disk. Save As to keep both versions."
         );
     });
 }

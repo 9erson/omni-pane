@@ -446,13 +446,16 @@ impl Workspace {
                         "error": error.to_string(),
                     })),
                 );
-                self.report_failure(
-                    format!(
-                        "Cannot save {}: {error}. The file may have changed or already exist; choose a new name to preserve your changes.",
-                        path.display()
-                    ),
-                    cx,
+                let error = error.to_string();
+                let mut message = format!(
+                    "Cannot save {}: {}.",
+                    crate::name(&path),
+                    error.trim_end_matches('.')
                 );
+                if !error.contains("Save As") {
+                    message.push_str(" Save As to keep your changes under a new name.");
+                }
+                self.report_failure(message, cx);
             }
         }
     }

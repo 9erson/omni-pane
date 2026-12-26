@@ -2563,7 +2563,8 @@ impl Workspace {
                 .text_color(cx.theme().foreground)
                 .shadow_md()
                 .max_w(relative(0.7))
-                .truncate()
+                // A failure ends with what to do about it, so it wraps.
+                .when(!toast.urgent, |pill| pill.truncate())
                 .child(toast.text.clone())
                 .child(said(("toast-said", id), toast.text.clone(), toast.urgent))
                 .on_click(cx.listener(move |this, _, _, cx| {
