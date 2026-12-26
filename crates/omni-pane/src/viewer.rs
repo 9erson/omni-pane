@@ -3710,6 +3710,9 @@ impl ImageView {
         self.crop = None;
         self.drop_turned(window, cx);
         self.probed = false;
+        // A reload restarts the loading clock (#776): a stale one
+        // would flash "Loading…" on the first frame.
+        self.shell.load.loading_since = None;
         self.rail.clear(cx);
         self.representations.clear();
         self.error = None;
