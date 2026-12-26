@@ -796,14 +796,7 @@ pub(crate) fn render_overlay_jobs(
         .child(header);
 
     if !has_active && !has_completed {
-        root = root.child(
-            div()
-                .py_6()
-                .text_center()
-                .text_size(px(12.))
-                .text_color(muted)
-                .child("No active or recent jobs."),
-        );
+        root = root.child(crate::ui::empty_state(cx, "No active or recent jobs"));
         return root.into_any_element();
     }
 

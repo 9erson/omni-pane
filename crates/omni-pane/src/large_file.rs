@@ -871,7 +871,7 @@ impl Render for LargeFile {
                     );
                 }
                 if view.choices.is_empty() {
-                    list = list.child(div().p_2().child(gpui::text!("No matching entries")));
+                    list = list.child(crate::ui::empty_state(cx, "No matching entries"));
                 }
                 if listing {
                     let rows = self.menu_entries();

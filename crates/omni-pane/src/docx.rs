@@ -4270,7 +4270,7 @@ impl DocxView {
                     .child(gpui::text!(title)),
             );
         if lines.is_empty() {
-            column = column.child(gpui::text!("No entries"));
+            column = column.child(crate::ui::empty_state(cx, "No entries"));
         }
         let total = lines.len();
         for (index, line) in lines.into_iter().enumerate() {
