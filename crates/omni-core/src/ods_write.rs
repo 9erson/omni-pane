@@ -56,53 +56,112 @@ pub fn sheet_names<'a>(wanted: impl IntoIterator<Item = &'a str>) -> Vec<String>
 
 /// Escape for XML text and attributes, dropping characters XML 1.0 forbids.
 fn escape(text: &str, out: &mut String) {
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\t' | '\n' | '\r' => out.push(c),
-            c if c < ' ' || matches!(c, '\u{fffe}' | '\u{ffff}') => {}
-            c => out.push(c),
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            let replacement = match b {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                b'\t' | b'\n' | b'\r' => {
+                    i += 1;
+                    continue;
+                }
+                0..=0x1f => "",
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if start < i {
+                out.push_str(&text[start..i]);
+            }
+            out.push_str(replacement);
+            i += 1;
+            start = i;
+        } else if b == 0xEF
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == 0xBF
+            && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+        {
+            // Drop U+FFFE and U+FFFF, which XML 1.0 forbids.
+            if start < i {
+                out.push_str(&text[start..i]);
+            }
+            i += 3;
+            start = i;
+        } else {
+            i += 1;
         }
     }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
+fn write_paragraph_line(line: &str, out: &mut String) {
+    out.push_str("<text:p>");
+    let mut rest = line;
+    let mut at_start = true;
+    while !rest.is_empty() {
+        let bytes = rest.as_bytes();
+        if bytes[0] == b'\t' {
+            out.push_str("<text:tab/>");
+            rest = &rest[1..];
+        } else if bytes[0] == b' ' {
+            let count = bytes.iter().take_while(|&&b| b == b' ').count();
+            rest = &rest[count..];
+            let literal = usize::from(!at_start && !rest.is_empty());
+            if literal == 1 {
+                out.push(' ');
+            }
+            if count > literal {
+                let _ = write!(out, "<text:s text:c=\"{}\"/>", count - literal);
+            }
+        } else {
+            let end = memchr::memchr2(b' ', b'\t', bytes).unwrap_or(bytes.len());
+            escape(&rest[..end], out);
+            rest = &rest[end..];
+        }
+        at_start = false;
+    }
+    out.push_str("</text:p>");
 }
 
 /// One `text:p` per line; repeated spaces and tabs use their elements, which
 /// readers would otherwise collapse.
 fn paragraphs(text: &str, out: &mut String) {
-    for line in text.replace("\r\n", "\n").split(['\n', '\r']) {
-        out.push_str("<text:p>");
-        let mut rest = line;
-        let mut at_start = true;
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix('\t') {
-                out.push_str("<text:tab/>");
-                rest = after;
-            } else if rest.starts_with(' ') {
-                let count = rest.len() - rest.trim_start_matches(' ').len();
-                rest = &rest[count..];
-                let literal = usize::from(!at_start && !rest.is_empty());
-                if literal == 1 {
-                    out.push(' ');
-                }
-                if count > literal {
-                    let _ = write!(out, "<text:s text:c=\"{}\"/>", count - literal);
-                }
-            } else {
-                let end = rest.find([' ', '\t']).unwrap_or(rest.len());
-                escape(&rest[..end], out);
-                rest = &rest[end..];
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    loop {
+        match memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
+            None => {
+                write_paragraph_line(&text[start..], out);
+                break;
             }
-            at_start = false;
+            Some(rel) => {
+                let pos = start + rel;
+                write_paragraph_line(&text[start..pos], out);
+                if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    start = pos + 2;
+                } else {
+                    start = pos + 1;
+                }
+            }
         }
-        out.push_str("</text:p>");
     }
 }
 
-fn content(sheets: &[Sheet]) -> String {
-    let mut out = String::from(concat!(
+const CONTENT_CHUNK_FLUSH: usize = 48 * 1024;
+const CONTENT_CHUNK_CAP: usize = 64 * 1024;
+
+fn write_content(sheets: &[Sheet], writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut out = String::with_capacity(CONTENT_CHUNK_CAP);
+    out.push_str(concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
         "<office:document-content",
         " xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\"",
@@ -148,11 +207,15 @@ fn content(sheets: &[Sheet]) -> String {
                 out.push_str("<table:table-cell/>");
             }
             out.push_str("</table:table-row>");
+            if out.len() >= CONTENT_CHUNK_FLUSH {
+                writer.write_all(out.as_bytes())?;
+                out.clear();
+            }
         }
         out.push_str("</table:table>");
     }
     out.push_str("</office:spreadsheet></office:body></office:document-content>");
-    out
+    writer.write_all(out.as_bytes())
 }
 
 const MANIFEST: &str = concat!(
@@ -182,7 +245,7 @@ pub fn write(sheets: &[Sheet]) -> Result<Vec<u8>> {
     zip.start_file("META-INF/manifest.xml", packed)?;
     zip.write_all(MANIFEST.as_bytes())?;
     zip.start_file("content.xml", packed)?;
-    zip.write_all(content(sheets).as_bytes())?;
+    write_content(sheets, &mut zip)?;
     Ok(zip.finish()?.into_inner())
 }
 

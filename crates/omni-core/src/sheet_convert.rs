@@ -54,8 +54,29 @@ pub fn read_table(text: &str, delimiter: Option<char>) -> Result<Rows> {
     Ok(rows)
 }
 
+fn needs_quoting(cell: &str, delimiter: char, delim_byte: Option<u8>) -> bool {
+    if let Some(d) = delim_byte {
+        cell.as_bytes()
+            .iter()
+            .any(|&b| b == d || b == b'"' || b == b'\n' || b == b'\r')
+    } else {
+        cell.contains([delimiter, '"', '\n', '\r'])
+    }
+}
+
 pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, ending: &str) -> String {
-    let mut out = String::new();
+    let delim_byte = delimiter.is_ascii().then_some(delimiter as u8);
+    let extra = if quote_all { 3 } else { 1 };
+    let estimated: usize = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.len() + extra)
+                .sum::<usize>()
+                + ending.len()
+        })
+        .sum();
+    let mut out = String::with_capacity(estimated);
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i > 0 {
@@ -64,10 +85,16 @@ pub fn write_table(rows: &[Vec<String>], delimiter: char, quote_all: bool, endin
             // A lone empty cell would otherwise read back as a blank line.
             if quote_all
                 || (row.len() == 1 && cell.is_empty())
-                || cell.contains([delimiter, '"', '\n', '\r'])
+                || needs_quoting(cell, delimiter, delim_byte)
             {
                 out.push('"');
-                out.push_str(&cell.replace('"', "\"\""));
+                let mut rest = cell.as_str();
+                while let Some(pos) = memchr::memchr(b'"', rest.as_bytes()) {
+                    out.push_str(&rest[..pos]);
+                    out.push_str("\"\"");
+                    rest = &rest[pos + 1..];
+                }
+                out.push_str(rest);
                 out.push('"');
             } else {
                 out.push_str(cell);

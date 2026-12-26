@@ -687,12 +687,66 @@ fn compare_keys(a: &SortKey, b: &SortKey) -> std::cmp::Ordering {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check where `needle_lower`
+/// is already lowercased ASCII bytes.
+fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first_lower = needle_lower[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    let same_case = first_lower == first_upper;
+    if n == 1 {
+        return if same_case {
+            memchr::memchr(first_lower, haystack).is_some()
+        } else {
+            memchr::memchr2(first_lower, first_upper, haystack).is_some()
+        };
+    }
+    let limit = haystack.len() - n;
+    let mut pos = 0;
+    while pos <= limit {
+        let slice = &haystack[pos..=limit];
+        let found = if same_case {
+            memchr::memchr(first_lower, slice)
+        } else {
+            memchr::memchr2(first_lower, first_upper, slice)
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let at = pos + rel;
+        if haystack[at + 1..at + n].eq_ignore_ascii_case(&needle_lower[1..]) {
+            return true;
+        }
+        pos = at + 1;
+    }
+    false
+}
+
+/// Parse a finite `f64`, rejecting strings that cannot start one before
+/// invoking `str::parse`.
+fn parse_finite_f64(trimmed: &str) -> Option<f64> {
+    let first = *trimmed.as_bytes().first()?;
+    if !(first.is_ascii_digit() || matches!(first, b'-' | b'+' | b'.')) {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 /// Parse an ISO-8601 timestamp into its `(y, m, d, h, min, s)` components.
 /// Accepts `YYYY-MM-DD`, optionally followed by `T` or a single space and
 /// `HH:MM` / `HH:MM:SS` (fractional seconds and a trailing `Z` are
 /// tolerated), with zero-padding optional on every field.
 fn parse_iso_date(value: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
     let value = value.trim();
+    if !value.as_bytes().contains(&b'-') {
+        return None;
+    }
     let (date_part, time_part) = match value.split_once(['T', ' ']) {
         Some((d, t)) => (d, Some(t)),
         None => (value, None),
@@ -726,15 +780,70 @@ fn parse_iso_date(value: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
 /// one, an ISO-8601 timestamp when it parses as one, else text.
 fn sort_key(value: &str) -> SortKey {
     let trimmed = value.trim();
-    if let Ok(n) = trimmed.parse::<f64>()
-        && n.is_finite()
-    {
+    if let Some(n) = parse_finite_f64(trimmed) {
         return SortKey::Number(n);
     }
     if let Some((y, m, d, h, min, s)) = parse_iso_date(trimmed) {
         return SortKey::Date((y, m, d, h, min, s));
     }
     SortKey::Text(trimmed.to_lowercase())
+}
+
+/// Borrowed sort key for `visible_order`, avoiding heap allocation for ASCII
+/// text cells.
+enum SortKeyRef<'a> {
+    Number(f64),
+    Date((i32, u32, u32, u32, u32, u32)),
+    AsciiText(&'a str),
+    Text(String),
+}
+
+impl SortKeyRef<'_> {
+    fn kind_rank(&self) -> u8 {
+        match self {
+            SortKeyRef::Number(_) => 0,
+            SortKeyRef::Date(..) => 1,
+            SortKeyRef::AsciiText(_) | SortKeyRef::Text(_) => 2,
+        }
+    }
+}
+
+fn sort_key_ref(value: &str) -> SortKeyRef<'_> {
+    let trimmed = value.trim();
+    if let Some(n) = parse_finite_f64(trimmed) {
+        return SortKeyRef::Number(n);
+    }
+    if let Some(date) = parse_iso_date(trimmed) {
+        return SortKeyRef::Date(date);
+    }
+    if trimmed.is_ascii() {
+        SortKeyRef::AsciiText(trimmed)
+    } else {
+        SortKeyRef::Text(trimmed.to_lowercase())
+    }
+}
+
+fn compare_key_refs(a: &SortKeyRef<'_>, b: &SortKeyRef<'_>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (SortKeyRef::Number(x), SortKeyRef::Number(y)) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (SortKeyRef::Date(x), SortKeyRef::Date(y)) => x.cmp(y),
+        (SortKeyRef::AsciiText(x), SortKeyRef::AsciiText(y)) => x
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(y.bytes().map(|b| b.to_ascii_lowercase())),
+        (SortKeyRef::AsciiText(x), SortKeyRef::Text(y)) => x
+            .bytes()
+            .map(|b| char::from(b.to_ascii_lowercase()))
+            .cmp(y.chars()),
+        (SortKeyRef::Text(x), SortKeyRef::AsciiText(y)) => x
+            .chars()
+            .cmp(y.bytes().map(|b| char::from(b.to_ascii_lowercase()))),
+        (SortKeyRef::Text(x), SortKeyRef::Text(y)) => x.cmp(y),
+        _ => a.kind_rank().cmp(&b.kind_rank()),
+    }
 }
 
 /// The typed comparison feeding the sort selection (#525): numbers order
@@ -813,15 +922,70 @@ enum FilterValue {
 
 fn filter_value(value: &str) -> FilterValue {
     let trimmed = value.trim();
-    if let Ok(n) = trimmed.parse::<f64>()
-        && n.is_finite()
-    {
+    if let Some(n) = parse_finite_f64(trimmed) {
         return FilterValue::Number(n);
     }
     if let Some(date) = parse_iso_date(trimmed) {
         return FilterValue::Date(date);
     }
     FilterValue::Text(trimmed.to_owned())
+}
+
+enum PreparedFilter {
+    Text {
+        col: usize,
+        needle_lower: String,
+        is_ascii: bool,
+    },
+    Typed {
+        col: usize,
+        op: FilterOp,
+        operand: FilterValue,
+    },
+}
+
+impl PreparedFilter {
+    fn from_filter(filter: &SheetFilter) -> Self {
+        match filter_value(&filter.operand) {
+            FilterValue::Text(operand) => {
+                let needle_lower = operand.to_lowercase();
+                let is_ascii = needle_lower.is_ascii();
+                Self::Text {
+                    col: filter.col,
+                    needle_lower,
+                    is_ascii,
+                }
+            }
+            operand => Self::Typed {
+                col: filter.col,
+                op: filter.op,
+                operand,
+            },
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            PreparedFilter::Text {
+                needle_lower,
+                is_ascii,
+                ..
+            } => {
+                if *is_ascii && value.is_ascii() {
+                    contains_ignore_ascii_case(value.as_bytes(), needle_lower.as_bytes())
+                } else {
+                    value.to_lowercase().contains(needle_lower.as_str())
+                }
+            }
+            PreparedFilter::Typed { op, operand, .. } => op.verdict(&filter_value(value), operand),
+        }
+    }
+
+    fn col(&self) -> usize {
+        match self {
+            PreparedFilter::Text { col, .. } | PreparedFilter::Typed { col, .. } => *col,
+        }
+    }
 }
 
 /// One per-column predicate (#526).
@@ -848,7 +1012,14 @@ impl SheetFilter {
         match filter_value(&self.operand) {
             // Substring fallback: only "contains" is meaningful, whatever
             // the operator glyph says and whatever type the cell has.
-            FilterValue::Text(operand) => value.to_lowercase().contains(&operand.to_lowercase()),
+            FilterValue::Text(operand) => {
+                let needle = operand.to_lowercase();
+                if needle.is_ascii() && value.is_ascii() {
+                    contains_ignore_ascii_case(value.as_bytes(), needle.as_bytes())
+                } else {
+                    value.to_lowercase().contains(&needle)
+                }
+            }
             operand => self.op.verdict(&filter_value(value), &operand),
         }
     }
@@ -943,19 +1114,33 @@ pub fn visible_order<'a>(
     sort: Option<(usize, bool)>,
     value: impl Fn(usize, usize) -> &'a str,
 ) -> Vec<usize> {
-    let mut order: Vec<_> = (0..rows)
-        .filter(|&r| (header && r == 0) || filters.is_empty() || filters.matches(|c| value(r, c)))
-        .collect();
+    let mut order = if filters.is_empty() {
+        (0..rows).collect()
+    } else {
+        let prepared: Vec<PreparedFilter> = filters
+            .predicates()
+            .iter()
+            .map(PreparedFilter::from_filter)
+            .collect();
+        let mut order = Vec::with_capacity(rows);
+        for r in 0..rows {
+            if (header && r == 0) || prepared.iter().all(|f| f.matches(value(r, f.col()))) {
+                order.push(r);
+            }
+        }
+        order
+    };
     if let Some((c, desc)) = sort.filter(|(c, _)| *c < cols) {
         let first = usize::from(header && rows != 0);
-        // Classify each cell once, not once per comparison.
-        let mut keyed: Vec<_> = order[first..]
-            .iter()
-            .map(|&r| (sort_key(value(r, c)), r))
-            .collect();
-        keyed.sort_by(|(a, _), (b, _)| {
-            let result = compare_keys(a, b);
-            if desc { result.reverse() } else { result }
+        // Classify each cell once, avoiding heap allocations for ASCII text.
+        let mut keyed = Vec::with_capacity(order.len() - first);
+        for &r in &order[first..] {
+            keyed.push((sort_key_ref(value(r, c)), r));
+        }
+        keyed.sort_unstable_by(|(a, ra), (b, rb)| {
+            let result = compare_key_refs(a, b);
+            let result = if desc { result.reverse() } else { result };
+            result.then_with(|| ra.cmp(rb))
         });
         for (slot, (_, r)) in order[first..].iter_mut().zip(keyed) {
             *slot = r;
@@ -973,14 +1158,23 @@ pub fn find_matches<'a>(
     query: &str,
     value: impl Fn(usize, usize) -> &'a str,
 ) -> Vec<usize> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return Vec::new();
     }
+    let needle = trimmed.to_lowercase();
+    let needle_bytes = needle.as_bytes();
+    let needle_is_ascii = needle.is_ascii();
     let mut out = Vec::new();
     for (visual, &row) in order.iter().enumerate() {
         for col in 0..cols {
-            if value(row, col).to_lowercase().contains(&needle) {
+            let cell = value(row, col);
+            let matched = if needle_is_ascii && cell.is_ascii() {
+                contains_ignore_ascii_case(cell.as_bytes(), needle_bytes)
+            } else {
+                cell.to_lowercase().contains(&needle)
+            };
+            if matched {
                 out.push(visual * cols + col);
             }
         }
