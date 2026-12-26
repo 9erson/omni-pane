@@ -167,6 +167,25 @@ pub fn completions(text: &str, word: &str) -> Vec<String> {
         .collect()
 }
 
+/// Completions for the word that ends at byte `offset`. With the caret inside
+/// a word, the rest of that word is not a place the identifier occurs: the
+/// word being edited is never offered as its own completion.
+pub fn completions_at(text: &str, offset: usize) -> Vec<String> {
+    let Some(word) = word_before(text, offset) else {
+        return Vec::new();
+    };
+    let offset = offset.min(text.len());
+    let rest = text[offset..]
+        .find(|c| !is_word_char(c))
+        .unwrap_or(text.len() - offset);
+    if rest == 0 {
+        return completions(text, word);
+    }
+    let mut others = text[..offset - word.len()].to_owned();
+    others.push_str(&text[offset + rest..]);
+    completions(&others, word)
+}
+
 /// Static vocabulary: Python keywords and frequently used built-ins.
 const VOCABULARY: &[&str] = &[
     // Keywords
@@ -263,6 +282,17 @@ const VOCABULARY: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_word_being_edited_is_not_its_own_completion() {
+        // The caret sits after `gre`, inside `greeting`.
+        let alone = "x = greeting";
+        assert!(completions_at(alone, 7).is_empty());
+        let used = "greeting = 1\nx = greeting";
+        assert_eq!(completions_at(used, 20), ["greeting"]);
+        assert_eq!(completions_at("green = 1\ngre", 13), ["green"]);
+        assert!(completions_at("a + ", 4).is_empty());
+    }
 
     #[test]
     fn word_before_reads_the_identifier_under_the_cursor() {

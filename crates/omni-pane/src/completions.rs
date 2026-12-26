@@ -39,7 +39,7 @@ fn items_for(rope: &Rope, offset: usize) -> Vec<CompletionItem> {
     };
 
     let (start, end) = (offset - word.len(), offset);
-    python_completions::completions(&document, word)
+    python_completions::completions_at(&document, offset)
         .into_iter()
         .map(|label| {
             let range =
