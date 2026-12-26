@@ -57,7 +57,7 @@ pub fn link_hint(target: &PdfLinkTarget) -> String {
 
 /// Hit-test a page-relative point against a page's links: the first link
 /// whose rect contains the point wins (annotations arrive in page order, so
-/// earlier annotations behave as if drawn beneath later ones). Empty or
+/// earlier annotations sit above later ones). Empty or
 /// non-matching link sets yield `None`, which the viewer treats as "click
 /// falls through to text selection".
 pub fn hit_test_link(links: &[PdfLink], x: f32, y: f32) -> Option<usize> {

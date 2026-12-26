@@ -1,16 +1,7 @@
 //! GPUI-free press-and-hold / secondary-click gesture state machine for the
-//! directory-tab navigation arrows (#281, parent spec #243).
-//!
-//! A press on an enabled Back/Forward arrow starts a hold with a
-//! generation token. Holding past [`HOLD_THRESHOLD_MS`] expires the hold:
-//! the host opens the arrow's history menu and the hold becomes
-//! *menu-consumed*, so the eventual release must not navigate. Releasing
-//! before the threshold is a single step. Pointer leave, window blur, a
-//! drop outside the arrow and a secondary click (right button or
-//! Control-left) all cancel an in-flight hold. Opening one arrow's history
-//! menu cancels the opposite arrow's hold, and presses on disabled arrows
-//! are inert. No GPUI or window types here; the host layer only executes
-//! the returned [`NavGestureAction`]s.
+//! directory-tab navigation arrows (#281, parent spec #243). No GPUI or
+//! window types here; the host layer only executes the returned
+//! [`NavGestureAction`]s.
 
 /// Which navigation arrow the gesture targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

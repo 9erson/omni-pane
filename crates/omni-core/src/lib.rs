@@ -189,8 +189,8 @@ pub use viewer::{MediaState, ViewerKind, ZoomState};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Resource {
     Editor(Id),
-    // Retained for backward compatibility with persisted read-only file-pager tabs;
-    // rich viewers use `Resource::Media` so per-kind viewer state round-trips cleanly.
+    /// A paged read-only file tab; rich viewers use `Resource::Media` so
+    /// per-kind viewer state round-trips cleanly.
     File(PathBuf),
     Directory(PathBuf),
     Terminal(PathBuf),
@@ -385,7 +385,6 @@ where
     Ok(stack)
 }
 
-/// Zen mode's sidebar snapshot: a pure enter/exit state machine. Entering
 impl Default for Session {
     fn default() -> Self {
         Self {

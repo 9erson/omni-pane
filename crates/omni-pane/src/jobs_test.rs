@@ -943,7 +943,7 @@ fn audio_export_submits_to_job_manager_and_survives_tab_close(cx: &mut TestAppCo
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("tone.wav");
     let wav = omni_core::audio_edit::AudioBuffer::new(8000, 1, vec![0.1; 800])
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap();
     std::fs::write(&path, &wav).unwrap();
     cx.update(|cx| {

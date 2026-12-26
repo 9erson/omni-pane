@@ -1,6 +1,6 @@
-//! Full-screen Slideshow (#462): one per-window presentation over the open
+//! Full-screen Slideshow: one per-window presentation over the open
 //! media tabs — images (multipage TIFF pages included) and PDF pages —
-//! with folder stepping for a lone image tab (#558's behaviour, kept).
+//! with folder stepping for a lone image tab.
 //!
 //! The show renders its own slides from the files, so tab zoom, edit
 //! sessions and dirty state are never touched, and leaving by any route
@@ -41,7 +41,7 @@ pub(crate) enum SlideshowCommand {
     CycleInterval,
 }
 
-/// What Zoom All applies (#462).
+/// What Zoom All applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum ZoomAll {
     In,
@@ -247,7 +247,7 @@ impl Workspace {
         // Active tab leads so the show starts where the user is looking.
         items.sort_by_key(|item| item.tab() != Some(active));
         // A lone static image presents its whole folder, Preview-style:
-        // #558's stepping behaviour, now without touching the tab.
+        // Folder stepping, without touching the tab.
         if let [
             SlideItem::Image {
                 path,

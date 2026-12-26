@@ -284,10 +284,6 @@ pub fn outline(doc: &Document) -> Vec<OutlineEntry> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Control operations
-// ---------------------------------------------------------------------------
-
 /// Toggles bold over a byte range of the flattened plain text. The range
 /// is clamped; an empty range is a no-op. Every non-whitespace character
 /// inside the range ends up bold when any lacked the flag, and plain when
@@ -450,7 +446,6 @@ fn toggle_flag(
     if !any_text {
         return;
     }
-    // Apply.
     let mut span_index = 0usize;
     for block in &mut doc.blocks {
         let entries = block.entry_count();

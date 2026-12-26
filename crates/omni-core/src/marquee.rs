@@ -8,8 +8,8 @@
 /// the selection instead.
 pub const MARQUEE_DRAG_THRESHOLD_PX: f32 = 3.0;
 
-/// Whether a press moved from `(x0, y0)` to `(x, y)` far enough to count
-/// as a marquee drag rather than a click.
+/// Whether a press moved by delta `(dx, dy)` far enough to count as a
+/// marquee drag rather than a click.
 pub fn marquee_drag_started(dx: f32, dy: f32) -> bool {
     (dx * dx + dy * dy).sqrt() >= MARQUEE_DRAG_THRESHOLD_PX
 }

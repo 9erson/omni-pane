@@ -1,4 +1,4 @@
-//! Subtitle and watermark assets for FFmpeg (#648). Text never reaches a
+//! Subtitle and watermark assets for FFmpeg. Text never reaches a
 //! filter string: watermarks and burned-in cues are drawn into PNGs beside the
 //! staged output, and soft tracks are muxed from a normalized SRT rewritten
 //! from the parsed cues. Nothing here depends on libass or drawtext.

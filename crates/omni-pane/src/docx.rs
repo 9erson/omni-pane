@@ -1590,8 +1590,6 @@ impl Parser {
     }
 }
 
-/// Parses a docx file into a reading-view document. Runs on the background
-/// executor; contains no GPUI types.
 /// The DOCX body as the shared text model, for EPUB creation (#635).
 pub(crate) fn read_text_model(path: &Path) -> Result<document_text::Document, String> {
     let (doc, _) = load_docx(path)?;
@@ -1864,6 +1862,9 @@ fn inspect_docx_follow_up(
     })
 }
 
+/// Parse the DOCX package at `path` into its document model and the
+/// revision stamp in-place saves check against. Runs off the UI thread;
+/// contains no GPUI types.
 pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
     let (mut archive, revision) = open_docx_archive(path)?;
     let document = read_part(&mut archive, "word/document.xml")
@@ -5134,8 +5135,7 @@ mod tests {
         );
         let doc = load_ok(&path);
         let model = &doc.model;
-        // The model flattens to exactly the Edit-mode text the viewer had
-        // before the shared model existed.
+        // The model flattens to exactly the Edit-mode text the viewer had.
         assert_eq!(dtext::plain_text(model), doc.text);
         assert_eq!(model.blocks.len(), 4);
         assert_eq!(

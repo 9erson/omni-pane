@@ -2077,8 +2077,8 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     ),
     // Signatures (#444): capture, manage and place through the encrypted
     // local library. The capture panel doubles as the manager (it lists,
-    // places and deletes saved signatures), so one registry row covers
-    // all of it.
+    // places and deletes saved signatures), so the capture rows carry no
+    // separate manage entry.
     spec(
         "Capture Signature",
         pdf(PdfCommand::CaptureSignature),
@@ -3767,7 +3767,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         find(FindVerb::Close),
         KEY_CTX_EDITOR_REPLACE_INPUT,
     ),
-    // Image viewer (13)
+    // Image viewer
     ("shift-=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("=", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
     ("+", img(ImageViewCommand::ZoomIn), KEY_CTX_IMAGE),
@@ -3840,7 +3840,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
     // surface is focused; outside them the global ⌘P (Find Workspace File)
     // stays untouched.
     ("cmd-p", Command::Print, KEY_CTX_IMAGE),
-    // PDF viewer (26)
+    // PDF viewer
     // #436: ⌘[ / ⌘] mirror the browser's Go Back / Go Forward glyphs over the
     // PDF's internal jump history; the PDF key context keeps them from
     // clobbering browser and directory navigation bindings.
@@ -4073,7 +4073,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         pdf(PdfCommand::CancelFormField),
         KEY_CTX_PDF_FORM_EDIT_INPUT,
     ),
-    // Sheet viewer (10)
+    // Sheet viewer
     (
         "cmd-c",
         sheet(SheetCommand::CopySelection),
@@ -4217,7 +4217,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         sheet(SheetCommand::CommitCellEditDown),
         KEY_CTX_SHEET_NON_INPUT,
     ),
-    // Word document viewer (5)
+    // Word document viewer
     ("cmd-shift-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
     ("cmd-=", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
     ("cmd-+", doc(DocCommand::ZoomIn), KEY_CTX_DOC),
@@ -4264,7 +4264,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         video(VideoCommand::PlayPause),
         KEY_CTX_VIDEO_NON_INPUT,
     ),
-    // Audio viewer (5)
+    // Audio viewer
     (
         "space",
         audio(AudioCommand::PlayPause),
@@ -4306,7 +4306,7 @@ pub(crate) const CONTEXT_BINDINGS: &[(&'static str, Command, &'static str)] = &[
         audio(AudioCommand::ClearSelection),
         KEY_CTX_AUDIO_NON_INPUT,
     ),
-    // File explorer & directory tabs (3)
+    // File explorer & directory tabs
     ("backspace", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
     ("delete", Command::DeleteFile, KEY_CTX_FILES_NON_INPUT),
     (
@@ -4635,12 +4635,12 @@ pub(crate) fn scope_applies(
                 ..
             })
         ),
-        // #459: one Print row across the printable surfaces — browser tabs
-        // (WebKit's own pipeline) and the Image/PDF media viewers (native
-        // NSPrintOperation bridges).
         // #460: New from Clipboard applies wherever the pasteboard offers
         // importable media, whatever tab (or none) is active.
         CommandScope::ClipboardMedia => crate::clipboard_import::clipboard_has_media(),
+        // #459: one Print row across the printable surfaces — browser tabs
+        // (WebKit's own pipeline) and the Image/PDF media viewers (native
+        // NSPrintOperation bridges).
         CommandScope::Printable => match tab {
             Some(Tab {
                 resource: Resource::Browser(_),
@@ -5063,8 +5063,6 @@ mod toggle_hidden_files_tests {
     /// ⌘. default, no Files-context binding, and exactly one Explorer &
     /// Files cheatsheet row with canonical ⌘. glyph and live override
     /// support.
-    /// #657: the export list is the marked rows that pass the gate, in
-    /// registry order with registry labels.
     #[test]
     fn export_rows_list_the_applicable_marked_image_rows_in_registry_order() {
         let labels = |path: &str, kind: ViewerKind| {

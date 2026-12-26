@@ -320,8 +320,9 @@ pub struct AutofillSuggestion {
     pub value: String,
 }
 
-/// The suggestions that apply to `field`: matching kind first, full name
-/// as a graceful fallback for unrecognized personal-name fields.
+/// The suggestions matching `field`'s classified kind. An unrecognized
+/// field name matches nothing, and a `FullName` match is refused unless
+/// the field's own name asks for the full identity.
 pub fn suggestions_for_field<'a>(
     field: &FormField,
     suggestions: &'a [AutofillSuggestion],
@@ -360,8 +361,9 @@ fn rotate_point(u: f64, v: f64, quarters: u8) -> (f64, f64) {
 /// Convert an AcroForm widget rectangle from unrotated PDF points
 /// `(l, b, r, t)` inside the visible page box into the normalized
 /// rendered-page space `(x, y, w, h)`, `y` from the top — the space every
-/// overlay and the viewer's hit testing uses. Degenerate boxes clamp into
-/// the page; a degenerate box returns `None`.
+/// overlay and the viewer's hit testing uses. A widget reaching outside
+/// the page clamps into it; a degenerate (zero-extent) widget box returns
+/// `None`.
 pub fn form_rect_normalized(
     points: (f64, f64, f64, f64),
     visible: (f64, f64, f64, f64),

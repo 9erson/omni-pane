@@ -162,9 +162,8 @@ pub fn derive_breadcrumbs(
     }
 }
 
-/// Root (`/`) displays as "Macintosh HD"-style is out of scope: keep the
-/// literal path component, using "Home" for `$HOME` and the drive root's
-/// native name otherwise. `name_of` never panics on a rootless path.
+/// The path's display name: its final component, or the whole path
+/// (e.g. `/` on a rootless name) when there is none.
 fn name_of(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())

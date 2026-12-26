@@ -127,7 +127,6 @@ fn open_tabs(f: &Fixture, cx: &mut TestAppContext) -> Vec<(PathBuf, bool)> {
                     })
                     .map(|tab| {
                         let path = match &tab.resource {
-                            // The initial scratch editor has no path; skip it.
                             Resource::Editor(doc) => {
                                 ws.state.docs()[doc].path.clone().expect("editor path")
                             }

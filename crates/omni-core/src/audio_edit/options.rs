@@ -573,7 +573,7 @@ mod tests {
         std::fs::write(
             &input,
             crate::audio_edit::AudioBuffer::new(48_000, 2, samples)
-                .encode_wav_pcm16()
+                .encode_wav()
                 .unwrap(),
         )
         .unwrap();

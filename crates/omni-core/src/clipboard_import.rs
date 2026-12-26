@@ -1,18 +1,7 @@
 //! New from Clipboard (#460): the GPUI-free half of reading image or PDF
 //! data off the macOS pasteboard and staging it as an unsaved, saveable
-//! tab's content.
-//!
-//! [`detect`] maps a pasteboard flavor list to the one flavor the command
-//! imports — image flavors first (PNG, TIFF, JPEG, in the ticket's listing
-//! order), then PDF — so a copy that offers several flavors always lands
-//! deterministically. [`MediaFlavor::accepts`] re-checks the bytes with a
-//! magic-number probe: pasteboard flavors advertise intent, and a flavor
-//! whose payload cannot possibly decode must not open a broken tab.
-//! [`stage`] writes the accepted bytes to a uniquely named file in a
-//! dedicated staging directory so a normal path-backed viewer tab can
-//! display them while the tab still counts as unsaved. Everything here is
-//! pure file/model work: the pasteboard access itself lives behind the
-//! pane's seam.
+//! tab's content. Pure file/model work; the pasteboard access itself
+//! lives behind the pane's seam.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

@@ -83,8 +83,8 @@ impl MarkupTool {
         }
     }
 
-    /// Whether the tool draws via the shared [`ShapeDraft`] (the seven
-    /// PDF-shared kinds) — everything but Select and Polygon.
+    /// Whether the tool draws via the shared [`ShapeDraft`] (everything
+    /// but Select and Polygon).
     fn uses_shape_draft(self) -> bool {
         matches!(
             self,

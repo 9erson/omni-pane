@@ -15,8 +15,9 @@ use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem, MenuSubmenu};
 /// the submenu and the flat #308 item can never drift.
 pub const OPEN_WITH_OTHER_LABEL: &str = "Other…";
 
-/// One canonical menu action. Primary items are the fixed ten; secondary
-/// items reuse the same dispatch vocabulary as the Explorer key bindings.
+/// One canonical menu action. Primary items are the fixed thirteen;
+/// secondary items reuse the same dispatch vocabulary as the Explorer key
+/// bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplorerMenuAction {
     Open,

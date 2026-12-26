@@ -528,8 +528,8 @@ impl Render for Browser {
                     .items_center()
                     .gap_1()
                     .child(
-                        // #302: browser toolbar tooltips through the shared
-                        // #299 formatter (no bound shortcuts, bare labels).
+                        // Toolbar tooltips through the shared formatter
+                        // (no bound shortcuts, bare labels).
                         crate::ui::labeled_button("back", gpui_component::Size::Small)
                             .label("←")
                             .accessibility_label("Back")

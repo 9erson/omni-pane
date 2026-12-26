@@ -41,9 +41,9 @@ pub enum ViewerKind {
     Epub,
     Font,
     Slides,
-    /// Engraved MusicXML (#667).
+    /// Engraved MusicXML.
     Score,
-    /// Two PDFs side by side (#599); the tab's path is document A.
+    /// Two PDFs side by side; the tab's path is document A.
     Compare,
 }
 
@@ -369,7 +369,7 @@ pub enum MediaState {
     Doc {
         #[serde(default)]
         zoom: ZoomState,
-        /// Where reading stopped; records from before #540 start at the top.
+        /// Where reading stopped; older records without one start at the top.
         #[serde(default)]
         position: DocPosition,
     },
@@ -391,11 +391,11 @@ pub enum MediaState {
     /// book's own sidecar (`omni_core::epub_prefs`), keyed by canonical
     /// path, so a restored tab re-derives exactly where reading stopped.
     Epub {},
-    /// Read-only font specimen (#636).
+    /// Read-only font specimen.
     Font {},
-    /// Read-only presentation (#634).
+    /// Read-only presentation.
     Slides {},
-    /// MusicXML score (#667), with the PDF viewer's reading state (#668).
+    /// MusicXML score, with the PDF viewer's reading state.
     Score {
         #[serde(default)]
         zoom: ZoomState,
@@ -1562,8 +1562,8 @@ pub fn detect_kind_from_bytes(path: &Path, head: Option<&[u8]>) -> Option<Viewer
     if extension_is(path, "ai") && head.is_some_and(|b| b.starts_with(b"%PDF")) {
         return Some(ViewerKind::Pdf);
     }
-    // Presentations (#634). `.ppt` and `.key` need matching content: `.key`
-    // is just as often a private key.
+    // Presentations. `.ppt` and `.key` need matching content: `.key` is
+    // just as often a private key.
     let slides = crate::slides::is_package_path(path)
         || (crate::slides::has_extension(path, &["ppt"])
             && head.is_some_and(|b| b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])))
@@ -1789,8 +1789,8 @@ pub fn file_route(path: &Path) -> FileRoute {
     if crate::fb2::is_fb2(path) {
         return FileRoute::Viewer(ViewerKind::Epub);
     }
-    // MusicXML, plain or packed (#667); any other `.xml` stays text and any
-    // other `.mxl` package stays an archive.
+    // MusicXML, plain or packed; any other `.xml` stays text and any other
+    // `.mxl` package stays an archive.
     if crate::score::detect(path).is_some() {
         return FileRoute::Viewer(ViewerKind::Score);
     }
@@ -3129,7 +3129,7 @@ mod tests {
         );
         assert!(legacy_pdf.is_valid());
 
-        // Score tabs saved before #668 held no reading state.
+        // A score tab saved without reading state restores to the default.
         let score: MediaState = serde_json::from_str(r#"{"kind":"score"}"#).unwrap();
         assert_eq!(score, MediaState::for_kind(ViewerKind::Score));
         assert!(score.is_valid());

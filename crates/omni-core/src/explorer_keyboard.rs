@@ -353,9 +353,9 @@ mod tests {
                 preview: Some("/ws/notes.txt".into())
             }
         );
-        // A folder child is select-only: descending onto /ws/sub (a
-        // folder) selects it without a preview. photo.png itself is a
-        // file, so Right on it is a plain no-op.
+        // A folder child is select-only: Right on /ws/photo.png (a file,
+        // index 3) is a plain no-op and keeps it selected without a
+        // preview.
         assert_eq!(
             decide(SidebarTree, NavKey::Right, Some(3)),
             Select {

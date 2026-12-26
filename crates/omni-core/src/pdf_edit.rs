@@ -221,15 +221,12 @@ pub struct PdfPageEntry {
     pub rotation: Rotation,
     /// Requested box before per-page clipping by the worker.
     pub crop: Option<CropBox>,
-    /// Canvas shapes drawn on this page (#443), in draw order. The pure
-    /// session model is the edit-side source of truth; the worker bakes
-    /// them into page content through the staged-write pipeline, so the
-    /// shapes ride page moves and die with page deletion automatically.
+    /// Canvas shapes drawn on this page (#443), in draw order. Like every
+    /// baked-markup list below: the pure session model is the edit-side
+    /// source of truth, the worker bakes through the staged-write
+    /// pipeline, and entries ride page moves and die with page deletion.
     pub shapes: Vec<CanvasShape>,
-    /// Placed signatures on this page (#444), in placement order. Like
-    /// shapes, the pure session model is the edit-side source of truth and
-    /// the worker bakes them into page content, so they ride page moves
-    /// and die with page deletion automatically.
+    /// Placed signatures on this page (#444), in placement order.
     pub signatures: Vec<SignaturePlacement>,
     /// Pending redaction marks on this page (#445), in mark order. The
     /// worker bakes each mark as an opaque box immediately (the live
@@ -643,8 +640,6 @@ impl PdfEditSession {
         })
     }
 
-    /// Validate and apply `op`, recording an undo entry. Returns the
-    /// outcome; a no-op leaves history and the dirty flag untouched.
     /// Append `marks` to one page; `false` when all were already there.
     fn add_redaction_marks(
         &mut self,
@@ -671,6 +666,8 @@ impl PdfEditSession {
         Ok(changed)
     }
 
+    /// Validate and apply `op`, recording an undo entry. Returns the
+    /// outcome; a no-op leaves history and the dirty flag untouched.
     pub fn apply(&mut self, op: &PdfEditOp) -> Result<PdfEditOutcome, String> {
         let snapshot = self.state.clone();
         let outcome = match op {
@@ -889,9 +886,6 @@ impl PdfEditSession {
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 EDITED
             }
-            // Shape edits (#443) mutate the page entry's shape list, so
-            // they share the markup epoch, the dirty flag and the history
-            // with everything else — and ride page moves for free.
             PdfEditOp::AddShape { page, shape } => {
                 self.markup_page_bounds(*page)?;
                 let shapes = &mut self.state.pages[*page].shapes;
@@ -924,9 +918,6 @@ impl PdfEditSession {
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 EDITED
             }
-            // Signature edits (#444) mutate the page entry's signature
-            // list and share the markup epoch, the dirty flag and the
-            // history with everything else — shapes' story, one more cast.
             PdfEditOp::AddSignature { page, placement } => {
                 self.markup_page_bounds(*page)?;
                 let list = &mut self.state.pages[*page].signatures;
@@ -963,9 +954,6 @@ impl PdfEditSession {
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
                 EDITED
             }
-            // Redaction marks (#445) share the baked-markup pipeline with
-            // shapes and signatures: session-owned, undoable pre-save, one
-            // markup epoch bump per change.
             PdfEditOp::AddRedaction { page, marks } => {
                 let changed = self.add_redaction_marks(*page, marks)?;
                 if changed {

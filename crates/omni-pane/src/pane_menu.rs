@@ -1,4 +1,4 @@
-//! Pure pane-header menu builders (#252): turns the pane's active tab and
+//! Pure pane-header menu builders: turns the pane's active tab and
 //! the command registry's labels into GPUI-free [`MenuDescriptor`]s for the
 //! two categorized pane-header menus. GPUI-free and colocated-tested; the
 //! UI surface (native popup or popover fallback) renders these single
@@ -8,7 +8,7 @@
 //!   Closed Tab, Move Tab to Pane — nothing else. Split/arrangement
 //!   commands live only in `⌘K` and keyboard shortcuts; Explorer/Inspector
 //!   toggles live only on the window title strip; New Terminal/Browser and
-//!   the Markdown view toggles moved to the `+ ▾` dropdown or the tab
+//!   the Markdown view toggles live in the `+ ▾` dropdown or the tab
 //!   toolbar.
 //! - `+ ▾` New Tab dropdown: New Scratch Tab, New Terminal, New Browser.
 
@@ -34,7 +34,7 @@ pub const NEW_TAB_MENU_ORDER: &[Command] = &[Command::NewTab, Command::Terminal,
 /// Every pane-header menu command is pane-scoped, so presenting a menu
 /// activates the triggering pane's active tab before dispatch.
 pub fn pane_menu_activates(command: &Command) -> bool {
-    // The #288 per-tab payload commands act on their baked-in target tab
+    // The per-tab payload commands act on their baked-in target tab
     // and must never change pane or tab selection.
     !matches!(
         command,
@@ -47,7 +47,7 @@ pub fn pane_menu_activates(command: &Command) -> bool {
 }
 
 /// Label override for the dynamic Pin entry: pinned tabs offer Unpin.
-/// Shared by the `⋯` overflow and the tab-strip pin button's tooltip (#253).
+/// Shared by the `⋯` overflow and the tab-strip pin button's tooltip.
 pub(crate) fn lifecycle_label(command: &Command, tab: Option<&Tab>) -> Option<&'static str> {
     if *command == Command::Pin && tab.is_some_and(|tab| tab.pinned) {
         return Some("Unpin Tab");

@@ -20,7 +20,7 @@ const fn video(command: VideoCommand) -> Command {
 
 fn plain_wav() -> Vec<u8> {
     AudioBuffer::new(8000, 1, vec![0.25; 1600])
-        .encode_wav_pcm16()
+        .encode_wav()
         .unwrap()
 }
 

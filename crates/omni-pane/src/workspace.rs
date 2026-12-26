@@ -2128,8 +2128,6 @@ impl Workspace {
         self.activate_pane(target, w, cx);
     }
 
-    /// Leave Zen, restoring the snapshotted sidebar visibility. A no-op
-    /// when Zen is off.
     /// Push a transient report onto the window's toast stack and arm its
     /// lifetime timer.
     pub(super) fn report_toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -2216,6 +2214,8 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Leave Zen, restoring the snapshotted sidebar visibility. A no-op
+    /// when Zen is off.
     pub(super) fn exit_zen(&mut self) {
         self.state.exit_zen(&mut self.zen);
     }

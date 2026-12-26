@@ -263,7 +263,7 @@ fn audio(command: AudioCommand) -> Command {
 fn wav_bytes() -> Vec<u8> {
     let samples: Vec<f32> = (0..4000).map(|i| ((i % 100) as f32) / 200.0).collect();
     omni_core::audio_edit::AudioBuffer::new(8000, 1, samples)
-        .encode_wav_pcm16()
+        .encode_wav()
         .expect("encode wav")
 }
 

@@ -37,13 +37,13 @@ pub(super) enum InspectorPreview {
         subtitle: String,
     },
     /// An already-decoded `Arc<RenderImage>` handed through by the viewer so
-    /// the Inspector never re-invokes GPUI's image loader (SVG tabs, #378).
+    /// the Inspector never re-invokes GPUI's image loader (SVG tabs).
     RenderImage {
         image: Arc<gpui::RenderImage>,
         subtitle: String,
     },
-    /// #524: bounded head excerpt of an active editor buffer with language
-    /// badge and size/line subtitle.
+    /// Bounded head excerpt of an active editor buffer with language badge
+    /// and size/line subtitle.
     TextExcerpt {
         badge: String,
         excerpt: String,
@@ -472,12 +472,12 @@ impl TabView {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        // #436: external PDF links share the browser handoff with the Word
-        // and Markdown viewers.
+        // External PDF links share the browser handoff with the Word and
+        // Markdown viewers.
         let open_url = browser_opener(cx.weak_entity());
         let on_command = command_callback(cx.weak_entity(), tab);
-        // The tab id flows into the viewer for the #438 automatic
-        // preview-tab promotion on the first edit.
+        // The tab id flows into the viewer for the automatic preview-tab
+        // promotion on the first edit.
         let view = cx.new(|cx| PdfView::new(path, zoom, page, tab, open_url, on_command, w, cx));
         observe_changed(&view, cx);
         Self::Pdf(view)
@@ -558,8 +558,8 @@ impl TabView {
         Self::Markdown(view)
     }
 
-    /// Video container tab (#407): honest playback placeholder until the
-    /// native AVKit host ticket lands.
+    /// Video container tab: honest playback placeholder until the native
+    /// AVKit host ticket lands.
     pub(super) fn video(
         path: PathBuf,
         tab: Id,
@@ -786,7 +786,7 @@ impl TabView {
         }
     }
 
-    /// The large-file view, for the #416 password card's archive gate.
+    /// The large-file view, for the password card's archive gate.
     pub(super) fn as_large(&self) -> Option<&Entity<LargeFile>> {
         match self {
             Self::Large(view) => Some(view),
@@ -794,7 +794,7 @@ impl TabView {
         }
     }
 
-    /// The PDF view, for #446 windowed tests.
+    /// The PDF view, for windowed tests.
     #[cfg(test)]
     pub(super) fn as_pdf(&self) -> Option<&Entity<PdfView>> {
         match self {
@@ -803,7 +803,6 @@ impl TabView {
         }
     }
 
-    /// The spreadsheet view, for #417 windowed tests and dispatch seams.
     pub(super) fn as_image(&self) -> Option<&Entity<ImageView>> {
         match self {
             Self::Image(view) => Some(view),
@@ -811,6 +810,7 @@ impl TabView {
         }
     }
 
+    /// The word-document view.
     pub(super) fn as_doc(&self) -> Option<&Entity<DocxView>> {
         match self {
             Self::Doc(view) => Some(view),
@@ -818,6 +818,7 @@ impl TabView {
         }
     }
 
+    /// The spreadsheet view, for windowed tests and dispatch seams.
     pub(super) fn as_sheet(&self) -> Option<&Entity<crate::xlsx::SheetView>> {
         match self {
             Self::Sheet(view) => Some(view),
@@ -931,8 +932,7 @@ impl TabView {
         }
     }
 
-    /// The video view, for the #408 host-policy sync: the workspace
-    /// delivers tab-active/pane-visible inputs to every live video tab.
+    /// The audio view.
     pub(super) fn as_audio(&self) -> Option<&Entity<AudioView>> {
         match self {
             Self::Audio(view) => Some(view),

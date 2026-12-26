@@ -1,4 +1,4 @@
-//! Tier 3 video operations (#638): transcode, remux, trim and audio
+//! Tier 3 video operations: transcode, remux, trim and audio
 //! extraction through a local FFmpeg. Planning is pure; every argument comes
 //! from a validated enum or a bounded number.
 
@@ -486,7 +486,7 @@ pub struct Plan {
     pub duration_ms: Option<u64>,
 }
 
-/// A second input muxed or composited over the source (#648).
+/// A second input muxed or composited over the source.
 #[derive(Clone, Debug, Default)]
 pub struct Extra {
     /// Input options and `-i` for the second file.

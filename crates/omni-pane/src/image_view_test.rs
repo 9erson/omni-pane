@@ -1031,7 +1031,8 @@ fn slideshow_presents_the_folder_of_a_lone_image_tab(cx: &mut TestAppContext) {
     h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
     h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
     h.run_window(cx, Command::Slideshow(SlideshowCommand::Next));
-    // Wrap-around: four images in the folder.
+    // Stepping past the deck's last visible image keeps the show active
+    // rather than ending it.
     let active = cx.update(|cx| h.workspace.read(cx).slideshow.active());
     assert!(active);
     h.run_window(cx, Command::Slideshow(SlideshowCommand::Stop));

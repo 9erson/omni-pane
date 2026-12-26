@@ -35,7 +35,6 @@ pub(crate) const NS_DRAW: &str = "urn:oasis:names:tc:opendocument:xmlns:drawing:
 pub(crate) const NS_SVG: &str = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 pub(crate) const NS_XLINK: &str = "http://www.w3.org/1999/xlink";
 
-/// Deepest list nesting the model preserves; deeper input clamps here.
 use crate::document_text::MAX_LIST_DEPTH;
 
 /// An ODT document mapped into the shared model plus the structured

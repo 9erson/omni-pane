@@ -1,4 +1,4 @@
-//! Vector conversions (#630): SVG optimization, raster tracing, SVG to vector
+//! Vector conversions: SVG optimization, raster tracing, SVG to vector
 //! PDF, and the optional Ghostscript / Inkscape routes for PostScript and
 //! Windows metafiles. Everything writes into a caller-owned stage folder and
 //! never modifies the source.
@@ -29,9 +29,9 @@ pub enum VectorOp {
     PostScript,
     /// WMF and EMF.
     Metafile,
-    /// DXF, and DWG through LibreDWG (#646).
+    /// DXF, and DWG through LibreDWG.
     Cad,
-    /// 3D mesh transcoding (#646).
+    /// 3D mesh transcoding.
     Mesh,
 }
 

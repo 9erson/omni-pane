@@ -1137,7 +1137,7 @@ fn native_wav_copy(
         samples.push(sample);
     }
     anyhow::ensure!(!samples.is_empty(), "No decoded samples");
-    AudioBuffer::new(rate, channels, samples).encode_wav_pcm16()
+    AudioBuffer::new(rate, channels, samples).encode_wav()
 }
 
 /// Opens a fresh decoder on the background executor (used by playback restart
@@ -1531,7 +1531,7 @@ impl AudioView {
                         .write("tags.json", &bytes)
                         .map_err(|e| e.to_string())?
                 } else if let Some(clip) = &clip {
-                    let encoded = clip.encode_wav_pcm16().map_err(|e| e.to_string())?;
+                    let encoded = clip.encode_wav().map_err(|e| e.to_string())?;
                     let wav = stage
                         .write("selection.wav", &encoded)
                         .map_err(|e| e.to_string())?;
@@ -1709,10 +1709,8 @@ impl AudioView {
         .build()
     }
 
-    /// The audio player's own command surface, matched exhaustively over
-    /// its sub-enum — no wildcard fallthrough over foreign viewer verbs.
-    /// Whether the probed source can serve `command`: stream copies need AAC
-    /// in the matching container and cover export needs a cover.
+    /// Whether a fixed (non-editable) timeline blocks `command` while the
+    /// buffer is in Edit mode.
     fn fixed_timeline_blocks(&self, command: AudioCommand) -> bool {
         self.edit_buffer
             .as_ref()
@@ -1727,6 +1725,10 @@ impl AudioView {
             )
     }
 
+    /// Whether the probed source can serve `command`: stream copies need AAC
+    /// in the matching container and cover export needs a cover. The audio
+    /// player's own command surface is matched exhaustively over its
+    /// sub-enum — no wildcard fallthrough over foreign viewer verbs.
     pub(crate) fn offers(&self, command: crate::viewer_commands::AudioCommand) -> bool {
         use crate::viewer_commands::AudioCommand;
         if self.fixed_timeline_blocks(command) {
@@ -2216,11 +2218,10 @@ impl AudioView {
             _ => (),
         }
         // The byte-exact in-place save rides the shared save flow (spec
-        // #473): the flow owns the conflict guard, the unique no-clobber
-        // temp publish, the completion-time target re-check and the
-        // watch-stamp observation. The baseline's full-content fingerprint
-        // re-verification rides the flow's pre-rename hook, so an interior
-        // rewrite with a stable mtime is still refused.
+        // #473): it owns the conflict guard, the no-clobber publish and the
+        // watch-stamp observation, and the baseline's full-content
+        // fingerprint re-verification rides the flow's pre-rename hook, so
+        // an interior rewrite with a stable mtime is still refused.
         let snapshot = buf.snapshot();
         let path = self.path.clone();
         let baseline = baseline_reverify(
@@ -2245,7 +2246,7 @@ impl AudioView {
             plan,
             move || {
                 let bytes = snapshot
-                    .encode_wav_pcm16()
+                    .encode_wav()
                     .map_err(|e| SaveFailure::failed(e.to_string()))?;
                 if bytes.len() as u64 > MAX_EDIT_BYTES {
                     return Err(SaveFailure::failed("Edited WAV exceeds the 128 MiB limit"));
@@ -2284,12 +2285,9 @@ impl AudioView {
 
     /// Conflict-checked atomic in-place save for `InPlaceFfmpeg` formats
     /// (#370), expressed as the shared save flow's serializer (spec #473)
-    /// rather than a second skeleton: the double stamp-and-fingerprint
-    /// verification runs once before the encode inside the serializer and
-    /// again immediately before the rename via the flow's re-verification
-    /// hook, and the flow owns the conflict guard, the unique no-clobber
-    /// publish, the completion-time target re-check and the
-    /// watch-stamp observation.
+    /// rather than a second skeleton. The stamp-and-fingerprint
+    /// verification runs once before the encode and again immediately
+    /// before the rename via the flow's re-verification hook.
     fn save_edits_ffmpeg(
         &mut self,
         snapshot: AudioBuffer,
@@ -2317,7 +2315,7 @@ impl AudioView {
             plan,
             move || {
                 let edited_wav = snapshot
-                    .encode_wav_pcm16()
+                    .encode_wav()
                     .map_err(|e| SaveFailure::failed(e.to_string()))?;
                 ffmpeg_transcode(&path, &format, &edited_wav, verify.as_ref())
             },
@@ -3718,7 +3716,7 @@ fn load_edit(path: &Path, expected: Option<Stamp>) -> anyhow::Result<(AudioBuffe
     let stamp = Stamp::read(path);
     crate::file_watch::check_save_conflict(path, expected).map_err(anyhow::Error::msg)?;
     let bytes = read_edit_bytes(path)?;
-    let buf = AudioBuffer::decode_wav_pcm16(&bytes)?;
+    let buf = AudioBuffer::decode_wav(&bytes)?;
     crate::file_watch::check_save_conflict(path, Some(stamp)).map_err(anyhow::Error::msg)?;
     Ok((buf, (stamp, fingerprint(&bytes))))
 }
@@ -3777,7 +3775,7 @@ fn load_edit_source(
     let bytes = fs::read(&staged).map_err(|e| e.to_string())?;
     drop(stage);
     let baseline = memory_baseline(path);
-    AudioBuffer::decode_wav_pcm16(&bytes)
+    AudioBuffer::decode_wav(&bytes)
         .map(|buf| EditLoad::Memory(buf, baseline))
         .map_err(|e| e.to_string())
 }
@@ -4066,9 +4064,9 @@ mod tests {
         let original = fs::read(&flac).unwrap();
         let baseline = (Stamp::read(&flac), fingerprint(&original));
         let edited_wav = {
-            let mut buf = AudioBuffer::decode_wav_pcm16(&rising_sine_wav_bytes()).unwrap();
+            let mut buf = AudioBuffer::decode_wav(&rising_sine_wav_bytes()).unwrap();
             assert!(buf.normalize(0, buf.frame_count()));
-            buf.encode_wav_pcm16().unwrap()
+            buf.encode_wav().unwrap()
         };
 
         // A concurrent external change after load is rejected by the
@@ -4116,7 +4114,7 @@ mod tests {
         let stage = Stage::new(&std::env::temp_dir()).unwrap();
         let input = stage.write("sine.wav", &rising_sine_wav_bytes()).unwrap();
         let wav = native_wav_copy(&input, Some((0, 100)), &|| false).unwrap();
-        let clip = AudioBuffer::decode_wav_pcm16(&wav).unwrap();
+        let clip = AudioBuffer::decode_wav(&wav).unwrap();
         assert_eq!(clip.frame_count(), 4410);
         assert!(native_wav_copy(&input, None, &|| true).is_err());
     }
@@ -4181,11 +4179,11 @@ mod tests {
             // (prefix header and trailing cue chunk byte-identical lengths).
             let frames = buffer.frame_count();
             assert!(buffer.normalize(0, frames));
-            let bytes = buffer.encode_wav_pcm16().unwrap();
+            let bytes = buffer.encode_wav().unwrap();
             let expected_len = wav(encoding, bits, data).len();
             assert_eq!(bytes.len(), expected_len);
             assert_eq!(&bytes[..40], &wav(encoding, bits, data)[..40]);
-            let re = AudioBuffer::decode_wav_pcm16(&bytes).unwrap();
+            let re = AudioBuffer::decode_wav(&bytes).unwrap();
             assert_eq!((re.encoding(), re.bits()), (encoding, bits));
         }
     }
@@ -4201,7 +4199,7 @@ mod tests {
         fs::write(&path, &original).unwrap();
         let mut watch = crate::file_watch::FileWatch::for_path(path.clone());
         watch.observe(Stamp::read(&path));
-        let encoded = buffer.encode_wav_pcm16().unwrap();
+        let encoded = buffer.encode_wav().unwrap();
         let verify = baseline_reverify(
             &path,
             baseline,

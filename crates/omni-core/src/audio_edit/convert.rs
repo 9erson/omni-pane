@@ -483,7 +483,7 @@ mod tests {
     fn local_codec_round_trips_when_ffmpeg_is_installed() {
         let root = Stage::new(&std::env::temp_dir()).unwrap();
         let wav = crate::audio_edit::AudioBuffer::new(48000, 1, vec![0.1; 24000])
-            .encode_wav_pcm16()
+            .encode_wav()
             .unwrap();
         let input = root.write("misnamed.mp3", &wav).unwrap();
         for (target, codec) in [
@@ -505,7 +505,7 @@ mod tests {
             job.target = Target::EditWav;
             let result = job.execute(&path, &stage, &|| false).unwrap();
             assert!(
-                crate::audio_edit::AudioBuffer::decode_wav_pcm16(&fs::read(result).unwrap())
+                crate::audio_edit::AudioBuffer::decode_wav(&fs::read(result).unwrap())
                     .unwrap()
                     .frame_count()
                     > 20000
@@ -519,7 +519,7 @@ mod tests {
     fn an_in_place_encode_keeps_the_original_tags() {
         let root = Stage::new(&std::env::temp_dir()).unwrap();
         let wav = crate::audio_edit::AudioBuffer::new(48000, 2, vec![0.1; 24000])
-            .encode_wav_pcm16()
+            .encode_wav()
             .unwrap();
         let edited = root.write("edited.wav", &wav).unwrap();
         for target in [

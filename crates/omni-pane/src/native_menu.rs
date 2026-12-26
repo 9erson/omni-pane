@@ -223,17 +223,11 @@ pub fn show_native_menu_at<T>(
 /// runs an `NSContextMenuTrackingSession` that spins a nested run loop and
 /// services the main dispatch queue while the menu is open, so any pending
 /// foreground task — a live terminal's PTY pump, a monitor tick — may poll
-/// during it. Each such poll updates its entity through
-/// `AsyncApp::update_entity`, whose `AppCell::borrow_mut` aborts the process
-/// (`RefCell already borrowed`, un-unwindable) when any other borrow of the
-/// app is alive — the same #337 shape as AppKit menu validation re-entering
-/// GPUI. Presenting synchronously inside a GPUI update (the pre-fix tab-menu
-/// shape, proven by crash reports) or inside the presenting task's own
-/// `cx.update` both hold that borrow across the whole tracking loop.
-/// Capturing the `NSWindow` up front and popping up outside any `cx.update`
-/// keeps the borrow free while the menu tracks, so those task polls simply
-/// take it in turn; the selection dispatch then borrows fresh, after the
-/// popup returns.
+/// during it, and each poll's `AsyncApp::update_entity` aborts the process
+/// (`RefCell already borrowed`) if any other borrow of the app is alive.
+/// Presenting synchronously inside a GPUI update holds that borrow across
+/// the whole tracking loop, so capture the `NSWindow` up front and pop up
+/// outside any `cx.update`; the selection dispatch then borrows fresh.
 pub fn present_deferred<T, E, F>(
     descriptor: MenuDescriptor<T>,
     origin: PopupOrigin,

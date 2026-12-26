@@ -1,6 +1,5 @@
-//! #458 bounded scene comparison: triangle counts and bounds deltas only.
-//! No spatial hashing, mesh differencing or alignment solving — the ticket
-//! names count and bounds readouts, and nothing more.
+//! Bounded scene comparison: triangle counts and bounds deltas only.
+//! No spatial hashing, mesh differencing or alignment solving.
 use super::Mesh;
 
 #[derive(Clone, Debug, PartialEq)]

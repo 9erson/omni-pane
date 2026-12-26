@@ -1,4 +1,3 @@
-// Targeted imports (replacing the crate-root glob).
 use crate::text_input::SetText as _;
 use std::cell::OnceCell;
 use std::path::PathBuf;
@@ -281,11 +280,11 @@ pub(super) enum Command {
     CopyPosixPath,
     /// Unified external handoff (#321): reveal the resolved target in
     /// Finder. Registered under `FileOrFolderTarget` with the single
-    /// global shortcut ⌥⌘R; the reveal itself lands in #322.
+    /// global shortcut ⌥⌘R.
     ShowInFinder,
     /// Unified external handoff (#321): open the single resolved file
     /// target with a chosen application. Registered under `FileTarget`
-    /// with no default shortcut; the picker lands in #322+.
+    /// with no default shortcut.
     OpenWith,
     OpenInDefaultBrowser,
     /// #325: launch the single resolved file target with the application
@@ -1405,7 +1404,6 @@ impl Workspace {
             self.report_toast("This file is open read-only", cx);
             return;
         }
-        // Zero-allocation MRU lookup against the static command registry.
         if let Some(name) = palette_label(&cmd) {
             self.command_mru.record(name);
         }
@@ -2218,7 +2216,7 @@ impl Workspace {
                 self.report_toast(omni_core::copy_name::name_toast_message(targets.len()), cx);
             }
             Command::ShowInFinder => {
-                // #322: reveal the resolved targets in Finder with items
+                // Reveal the resolved targets in Finder with items
                 // highlighted (one window for multi-selections). At least
                 // one existing target must resolve; failure reports a
                 // transient toast, never silent. An explicit menu dispatch

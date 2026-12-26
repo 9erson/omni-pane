@@ -20,8 +20,7 @@ pub const MAX_ANIMATION_FRAMES: usize = 1000;
 /// canvas area × declared frames, in pixels. The per-frame 50-megapixel cap
 /// (`MAX_INPUT_PIXELS`) bounds one frame; this bounds the whole sequence at
 /// eight times that, so a header claiming a huge canvas plus many frames
-/// (once 4.2 s of blank compositing on a 480-byte GIF) never starts
-/// decoding (#422 review).
+/// never starts decoding.
 pub const MAX_COMPOSITE_PIXELS: u64 = 8 * crate::media_transforms::MAX_INPUT_PIXELS;
 
 /// Per-frame delays and loop count (0 = forever) of an image sequence.
@@ -496,8 +495,7 @@ mod tests {
 }
 
 /// A 20-frame 1×1 GIF whose logical screen descriptor lies about a 7000×7000
-/// canvas: the header alone must refuse the load before any compositing
-/// (#422 review — this file once spent 4.2 s compositing blank frames).
+/// canvas: the header alone must refuse the load before any compositing.
 #[test]
 fn huge_canvas_header_with_many_frames_refuses_before_decoding() {
     let canvas: u16 = 7000;

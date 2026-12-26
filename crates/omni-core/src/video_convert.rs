@@ -1,4 +1,4 @@
-//! Tier 2 video operations (#627): pure planning and validation for trim,
+//! Tier 2 video operations: pure planning and validation for trim,
 //! compress/transcode, audio extraction and frame capture over MP4, MOV and
 //! M4V, plus the registry routes. Execution is native AVFoundation on macOS
 //! and an honest refusal elsewhere. Sources are only ever read; callers pass a

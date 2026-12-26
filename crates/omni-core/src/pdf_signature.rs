@@ -96,9 +96,7 @@ impl SavedSignature {
     /// A fresh signature with a random identity and the current timestamp.
     pub fn new(name: String, content: SignatureContent) -> Self {
         let mut bytes = [0u8; 8];
-        // Entropy failure cannot produce a colliding id from a fixed
-        // fallback without opening a real risk, but the store must never
-        // panic: fall back to a timestamp-derived id.
+        // Never panic on entropy failure; fall back to a timestamp id.
         let raw = getrandom::fill(&mut bytes)
             .map(|()| u64::from_le_bytes(bytes))
             .unwrap_or_else(|_| {

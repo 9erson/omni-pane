@@ -6,8 +6,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-/// The `open` utility's fixed location, matching the existing
-/// external-launch call sites (pdf.rs, large_file.rs).
+/// The `open` utility's fixed location.
 const OPEN_BIN: &str = "/usr/bin/open";
 
 /// Open `path` with its default application. Fire-and-forget: `open` returns

@@ -1,4 +1,4 @@
-//! Pure decision logic for window-chrome gestures (issue #214), testable
+//! Pure decision logic for window-chrome gestures, testable
 //! without GPUI. The UI layer forwards gesture inputs (click count, window
 //! state, platform) here and performs only the returned action on the real
 //! window.

@@ -1,4 +1,4 @@
-//! The capability-query interface between the shell and the tab views (#474).
+//! The capability-query interface between the shell and the tab views.
 //!
 //! Callers ask a tab a question; the view that owns the answer implements it
 //! next to its own state. `TabView` holds the single variant-to-view
@@ -24,7 +24,7 @@ pub(crate) trait TabCapabilities {
     fn viewer(&self) -> Option<&dyn ViewerVerbs>;
 
     /// Whether the view can run `command` right now, judged from its own
-    /// live state (#692). Registry scope and file facts are the gate's part,
+    /// live state. Registry scope and file facts are the gate's part,
     /// so a view answers `true` for anything it has no say in.
     fn offers(&self, command: &crate::commands::Command, cx: &App) -> bool;
 

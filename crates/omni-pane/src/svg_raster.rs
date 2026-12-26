@@ -1,4 +1,4 @@
-//! Safe off-main-thread SVG rasterization for the viewer (#377).
+//! Safe off-main-thread SVG rasterization for the viewer.
 //!
 //! Parsing options, fonts and the file converters live in
 //! [`omni_core::svg_render`]; this module turns trees into GPUI images. The
@@ -68,7 +68,7 @@ pub(crate) fn rasterize_svg_preview(text: &str, max_dim: u32) -> Result<SvgRaste
     render_tree(tree, size, logical, target, capped)
 }
 
-/// Rasterize an SVG at an explicit zoom/viewport-planned target (#378). The
+/// Rasterize an SVG at an explicit zoom/viewport-planned target. The
 /// target must come from [`omni_core::viewer::plan_svg_zoom_raster_target`],
 /// which already preserves aspect ratio and bounds every axis to
 /// `1..=SVG_RASTER_MAX_PX`. `capped` is the planner's downsampling verdict and
@@ -125,7 +125,6 @@ fn render_tree(
     })
 }
 
-/// Hands the converters in `omni-core` their SVG renderers.
 /// A `tiny_skia` premultiplied pixmap as a GPUI frame, off the main thread:
 /// un-premultiplied and swapped to the BGRA layout GPUI expects in one fused
 /// pass over the buffer, instead of an RGBA round trip plus a second swap.

@@ -1,10 +1,7 @@
 //! GPUI-free model for the Explorer `+` creation menu (#274): a fixed
 //! three-item descriptor (New File, New Folder, Add Folder to Sidebar)
-//! plus the `+` button's menu-open highlight state. Target-folder
-//! resolution reuses the shared contextual resolver from the Add Folder
-//! dialog (#273). Menu-open state is ephemeral by design: closed by
-//! default, highlighted while the native popup is open, cleared on
-//! selection or dismissal, never persisted.
+//! plus the `+` button's menu-open highlight state. Menu-open state is
+//! ephemeral: never persisted.
 
 use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
 

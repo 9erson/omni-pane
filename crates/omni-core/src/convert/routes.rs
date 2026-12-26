@@ -1,7 +1,7 @@
-//! Declarative conversion routes for the initial working providers:
-//! images (Tier 1 built-in + Tier 2 native macOS + Tier 3 alternates),
-//! text/config formats (Tier 1 built-in `export` + Tier 3 Pandoc), and
-//! audio (Tier 3 FFmpeg via `audio_edit::convert`).
+//! Declarative conversion routes: images (Tier 1 built-in + Tier 2 native
+//! macOS + Tier 3 alternates), text/config formats (Tier 1 built-in
+//! `export` + Tier 3 Pandoc), audio (Tier 3 FFmpeg via
+//! `audio_edit::convert`), CAD, fonts, books, slides, PDF and tables.
 
 use super::schema::{OptionField, OptionKind, OptionSchema, VisibilityCondition};
 use super::{ConversionRoute, EngineTier, FormatId, OperationKind, RouteProvider};
