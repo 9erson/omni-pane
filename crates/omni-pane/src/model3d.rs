@@ -1689,17 +1689,6 @@ impl ModelView {
     pub(super) fn source_split_status(&self) -> Option<&str> {
         self.source_status.as_deref()
     }
-
-    #[cfg(test)]
-    fn set_source_draft_for_test(
-        &mut self,
-        draft: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let editor = self.source_editor.clone().expect("split open");
-        editor.set_text(draft, window, cx);
-    }
 }
 
 impl Focusable for ModelView {

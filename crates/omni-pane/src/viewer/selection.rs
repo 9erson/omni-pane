@@ -17,10 +17,11 @@ use gpui::{
 };
 use gpui_component::ActiveTheme;
 use image::RgbaImage;
-use omni_core::image_selection::{
-    DEFAULT_INSTANT_ALPHA_TOLERANCE, ImageSelection, SelectionMask, drag_tolerance,
-};
+use omni_core::image_selection::{DEFAULT_INSTANT_ALPHA_TOLERANCE, ImageSelection, drag_tolerance};
 use std::sync::Arc;
+
+#[cfg(test)]
+use omni_core::image_selection::SelectionMask;
 
 /// How far, in screen pixels, Smart Lasso looks for an edge.
 const SNAP_REACH: f64 = 10.0;
@@ -38,6 +39,7 @@ pub(crate) enum SelectionTool {
 }
 
 impl SelectionTool {
+    #[cfg(test)]
     /// The label the toolbar's tool button carries.
     pub(crate) fn label(self) -> &'static str {
         match self {

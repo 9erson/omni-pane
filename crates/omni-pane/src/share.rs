@@ -27,7 +27,7 @@ pub(crate) fn share_files<E: 'static>(
 ) {
     #[cfg(test)]
     {
-        let _ = w;
+        let _ = (w, cx);
         fixture::record_shared(&files);
         return;
     }

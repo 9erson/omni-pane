@@ -92,8 +92,6 @@ struct SlideFrame {
     image: Arc<gpui::RenderImage>,
     /// Natural size in source pixels (PDF pages: points).
     natural: (f64, f64),
-    /// The file's recorded resolution, feeding the printout scale definition.
-    dpi: Option<f64>,
 }
 
 /// The per-window slideshow session. A live session is `items` non-empty.
@@ -638,7 +636,6 @@ impl Workspace {
                                     f64::from(dimensions.0) * unit,
                                     f64::from(dimensions.1) * unit,
                                 ),
-                                dpi,
                             })
                         }
                         Err(_) => None,
@@ -648,7 +645,6 @@ impl Workspace {
                     Ok(bitmap) => bitmap.into_rgba_image().map(|pixels| SlideFrame {
                         image: crate::viewer::rgba_to_render_image(pixels),
                         natural: natural_pt,
-                        dpi: None,
                     }),
                     _ => None,
                 },

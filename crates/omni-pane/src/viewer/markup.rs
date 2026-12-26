@@ -49,6 +49,7 @@ pub(crate) enum MarkupTool {
 }
 
 impl MarkupTool {
+    #[cfg(test)]
     /// The toolbar's and palette's noun for one tool.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -546,18 +547,6 @@ impl ImageView {
                 cx,
             );
         }
-        cx.notify();
-    }
-
-    /// Drop the callout editor and the item it was placing (Esc).
-    pub(crate) fn cancel_callout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.markup.callout.take() else {
-            return;
-        };
-        if editor.index < self.markup_items().len() {
-            self.apply_edit(ImageEditOp::RemoveMarkup(editor.index), window, cx);
-        }
-        window.focus(&self.shell.focus, cx);
         cx.notify();
     }
 
@@ -1176,11 +1165,6 @@ impl ImageView {
     #[cfg(test)]
     pub(crate) fn armed_markup_tool(&self) -> Option<&'static str> {
         self.markup.tool.as_ref().map(|tool| tool.label())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn markup_selection(&self) -> Option<usize> {
-        self.markup.selected
     }
 }
 

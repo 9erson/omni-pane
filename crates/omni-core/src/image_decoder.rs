@@ -1043,9 +1043,7 @@ mod tests {
     /// the host cannot encode HEIC at all.
     #[cfg(target_os = "macos")]
     fn make_heic_fixture(path: &Path, width: u32, height: u32) -> bool {
-        use objc2_core_foundation::{
-            CFNumber, CFRetained, CFString, CFURL, CGFloat, CGPoint, CGRect, CGSize,
-        };
+        use objc2_core_foundation::{CFString, CFURL, CGFloat, CGPoint, CGRect, CGSize};
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
             CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -1082,7 +1080,7 @@ mod tests {
             CGFloat::from(1.0),
         );
         CGContext::fill_rect(Some(&context), rect);
-        let Some(image) = (unsafe { CGBitmapContextCreateImage(Some(&context)) }) else {
+        let Some(image) = CGBitmapContextCreateImage(Some(&context)) else {
             return false;
         };
         let Some(url) = CFURL::from_file_path(path) else {
@@ -1160,7 +1158,7 @@ mod tests {
             CGFloat::from(1.0),
         );
         CGContext::fill_rect(Some(&context), rect);
-        let Some(image) = (unsafe { CGBitmapContextCreateImage(Some(&context)) }) else {
+        let Some(image) = CGBitmapContextCreateImage(Some(&context)) else {
             return false;
         };
         let Some(url) = CFURL::from_file_path(path) else {
@@ -1421,6 +1419,7 @@ fn tiff_pages_preserve_document_order_and_compression() {
 
 /// Minimal little-endian uncompressed TIFF with `pages` single-strip pages
 /// (4×3 px each), chained through the next-IFD offset.
+#[cfg(test)]
 fn multi_page_tiff(pages: usize) -> Vec<u8> {
     const IFD_SIZE: u32 = 2 + 8 * 12 + 4;
     let header = 8u32;

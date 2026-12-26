@@ -40,17 +40,6 @@ impl PdfView {
         toggle(self, window, cx);
     }
 
-    /// Escape dismissal: `true` when the lens was up and is now gone. The
-    /// find bar's own Escape binding (`CloseFind`) keeps working when the
-    /// lens is down, so this must run ahead of it.
-    pub(crate) fn dismiss_loupe(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        dismiss(self, window, cx)
-    }
-
     /// Track the cursor while the lens is up; never blocks clicks. `true`
     /// when the lens moved and the surface must repaint.
     pub(crate) fn loupe_pointer(

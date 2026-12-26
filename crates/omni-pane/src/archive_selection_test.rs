@@ -64,7 +64,7 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
         .update(cx, |_, w, cx| {
             workspace.update(cx, |ws, cx| {
                 let view = ws.archive_listing_active(cx).unwrap();
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(v.archive_selected_names(), Vec::<String>::new());
                 });
                 // ⌘-click toggles without navigating: the listing stays.
@@ -72,13 +72,13 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
                     v.archive_row_clicked("docs/a.txt", true, false, w, cx)
                 });
                 assert!(ws.archive_listing_active(cx).is_some());
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(v.archive_selected_names(), ["docs/a.txt"]);
                 });
                 view.update(cx, |v, cx| {
                     v.archive_row_clicked("b.txt", true, false, w, cx)
                 });
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(v.archive_selected_names(), ["b.txt", "docs/a.txt"]);
                 });
                 // ⇧-click extends from the fixed anchor as a range over the
@@ -86,7 +86,7 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
                 view.update(cx, |v, cx| {
                     v.archive_row_clicked("docs/deep/file.md", false, true, w, cx)
                 });
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(
                         v.archive_selected_names(),
                         ["docs/a.txt", "docs/deep/file.md"]
@@ -103,7 +103,7 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
                 // enabled entry in the listing.
                 ws.run(Command::SelectAll, w, cx);
                 let view = ws.archive_listing_active(cx).unwrap();
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(
                         v.archive_selected_names(),
                         ["b.txt", "docs/a.txt", "docs/deep/file.md", "notes.txt"]
@@ -123,7 +123,7 @@ fn archive_listing_selection_follows_explorer_semantics(cx: &mut TestAppContext)
                     v.archive_row_clicked("notes.txt", false, false, w, cx)
                 });
                 assert!(ws.archive_listing_active(cx).is_none());
-                view.update(cx, |v, cx| {
+                view.update(cx, |v, _cx| {
                     assert_eq!(v.archive_selected_names(), ["notes.txt"]);
                 });
             })

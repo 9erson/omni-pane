@@ -1,6 +1,7 @@
 //! The stamp panels' fields, and the pure reading of their values into a
 //! [`Rewrite`].
 
+#[cfg(test)]
 use crate::text_input::SetText as _;
 use std::collections::BTreeMap;
 
@@ -351,7 +352,7 @@ fn visible(key: &str, values: &Values) -> bool {
         "spacing" => is("position", "tile"),
         "margin" if values.contains_key("position") => !is("position", "tile"),
         "angle" => is("preset", ""),
-        "unit" | "mx" | "my" => is("preset", ""),
+        "mx" | "my" => is("preset", ""),
         _ => true,
     }
 }

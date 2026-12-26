@@ -566,7 +566,7 @@ impl Render for Browser {
 mod tests {
     use super::*;
     use crate::{Database, Preferences, Workspace, commands::Command, tab_view::TabView};
-    use gpui::{AppContext as _, EntityInputHandler as _, TestAppContext, VisualTestContext};
+    use gpui::{EntityInputHandler as _, TestAppContext, VisualTestContext};
 
     const URL: &str = "https://example.com/a";
 

@@ -74,6 +74,7 @@ impl Palette {
 
     /// Seed the query text (e.g. the "move to pane " prompt or the `/`
     /// pre-seed of Find Workspace File) and reset to that mode's start.
+    #[cfg(test)]
     pub fn seed(&mut self, mode: PaletteMode, query: &str) {
         self.mode = mode;
         self.query = query.to_owned();

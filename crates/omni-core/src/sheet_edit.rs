@@ -1383,7 +1383,7 @@ mod tests {
 
     #[test]
     fn rehosting_keeps_the_raw_noop_verdict_identical_across_hosts() {
-        let mut session = CellEditSession::preserved_raw(0, 1, 0, "=2+3");
+        let session = CellEditSession::preserved_raw(0, 1, 0, "=2+3");
         let run = |mut session: CellEditSession, host: EditHost| {
             session.rehost(host);
             session.unchanged_raw_commit("2")

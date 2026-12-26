@@ -10,8 +10,7 @@ use crate::viewer_commands::{ImageViewCommand, ViewerCommand};
 use gpui::{AnyElement, Context, Pixels, Point, Window, div, prelude::*, px};
 use gpui_component::{ActiveTheme, button::ButtonVariants as _};
 use omni_core::image_edit::{
-    CropAspect, CropHandle, SavePlan, drag_crop_handle, drag_new_crop, hit_test_crop_handle,
-    save_plan, translate_crop,
+    CropAspect, CropHandle, drag_crop_handle, drag_new_crop, hit_test_crop_handle, translate_crop,
 };
 use omni_core::media_transforms::CropRect;
 
