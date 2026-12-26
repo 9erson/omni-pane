@@ -196,6 +196,53 @@ fn render_checkbox(size: f32, done: bool, palette: MarkdownPalette) -> gpui::Div
         })
 }
 
+/// Initial block window for large standalone Markdown previews; users can
+/// expand to the full document with one click without paying upfront layout
+/// cost for thousands of off-screen blocks.
+const INITIAL_BLOCK_WINDOW: usize = 200;
+
+/// Precomputed per-document code lines so render frames reuse `SharedString`
+/// handles instead of re-allocating NBSP-expanded strings on every repaint.
+#[derive(Default)]
+struct CodeLineCache {
+    blocks: Vec<Vec<gpui::SharedString>>,
+}
+
+impl CodeLineCache {
+    fn from_doc(doc: &omni_core::markdown::Document) -> Self {
+        let mut blocks = Vec::new();
+        Self::collect_blocks(&doc.blocks, &mut blocks);
+        Self { blocks }
+    }
+
+    fn collect_blocks(
+        items: &[omni_core::markdown::Block],
+        out: &mut Vec<Vec<gpui::SharedString>>,
+    ) {
+        for block in items {
+            match block {
+                omni_core::markdown::Block::CodeBlock { text, .. } => {
+                    let lines = text
+                        .trim_end_matches('\n')
+                        .split('\n')
+                        .map(|line| gpui::SharedString::from(code_line(line)))
+                        .collect();
+                    out.push(lines);
+                }
+                omni_core::markdown::Block::Quote { blocks } => {
+                    Self::collect_blocks(blocks, out);
+                }
+                omni_core::markdown::Block::List { items, .. } => {
+                    for item in items {
+                        Self::collect_blocks(&item.blocks, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Optional live-preview task checkbox callback and preorder cursor.
 struct RenderCtx<'a> {
     ids: usize,
@@ -206,6 +253,8 @@ struct RenderCtx<'a> {
     tasks: Option<&'a [(usize, bool, String)]>,
     task_cursor: usize,
     on_toggle_task: Option<&'a Arc<dyn Fn(usize, &mut Window, &mut App)>>,
+    code_cache: Option<&'a [Vec<gpui::SharedString>]>,
+    code_cursor: usize,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -219,6 +268,8 @@ pub struct MarkdownView {
     path: PathBuf,
     focus: FocusHandle,
     doc: Arc<omni_core::markdown::Document>,
+    code_cache: CodeLineCache,
+    visible_blocks: usize,
     file_size: u64,
     watch: crate::file_watch::FileWatch,
     open_url: Arc<dyn Fn(&str, &mut Window, &mut App)>,
@@ -236,6 +287,8 @@ impl MarkdownView {
             path,
             focus: cx.focus_handle(),
             doc: Arc::new(omni_core::markdown::Document::default()),
+            code_cache: CodeLineCache::default(),
+            visible_blocks: INITIAL_BLOCK_WINDOW,
             file_size: 0,
             watch,
             open_url,
@@ -270,6 +323,7 @@ impl MarkdownView {
         if self.path != path {
             self.watch.set_path(path.clone());
             self.path = path;
+            self.visible_blocks = INITIAL_BLOCK_WINDOW;
             self.reload(window, cx);
         }
     }
@@ -284,19 +338,23 @@ impl MarkdownView {
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
             let stamp = crate::file_watch::Stamp::read(&path);
-            let doc =
-                omni_core::read_text(&path).map(|text| Arc::new(omni_core::markdown::parse(&text)));
-            (doc, stamp)
+            let parsed = omni_core::read_text(&path).map(|text| {
+                let doc = Arc::new(omni_core::markdown::parse(&text));
+                let cache = CodeLineCache::from_doc(&doc);
+                (doc, cache)
+            });
+            (parsed, stamp)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (doc, stamp) = work.await;
+            let (parsed, stamp) = work.await;
             let _ = weak.update_in(cx, |this, _, cx| {
                 if !this.watch.fresh(generation) {
                     return;
                 }
                 this.watch.observe(stamp);
-                if let Ok(doc) = doc {
+                if let Ok((doc, cache)) = parsed {
                     this.doc = doc;
+                    this.code_cache = cache;
                 }
                 this.file_size = stamp.len;
                 cx.notify();
@@ -515,6 +573,10 @@ impl MarkdownView {
                 .into_any_element(),
             omni_core::markdown::Block::CodeBlock { lang, text } => {
                 let id = ctx.next_id();
+                let cached = ctx
+                    .code_cache
+                    .and_then(|blocks| blocks.get(ctx.code_cursor));
+                ctx.code_cursor += 1;
                 let mut card = div()
                     .w_full()
                     .min_w_0()
@@ -535,6 +597,23 @@ impl MarkdownView {
                             .child(lang.clone()),
                     );
                 }
+                let lines: Vec<gpui::AnyElement> = match cached {
+                    Some(lines) => lines
+                        .iter()
+                        .cloned()
+                        .map(|line| div().whitespace_nowrap().child(line).into_any_element())
+                        .collect(),
+                    None => text
+                        .trim_end_matches('\n')
+                        .split('\n')
+                        .map(|line| {
+                            div()
+                                .whitespace_nowrap()
+                                .child(code_line(line))
+                                .into_any_element()
+                        })
+                        .collect(),
+                };
                 card.child(
                     div()
                         .id(("md-code", id))
@@ -545,11 +624,7 @@ impl MarkdownView {
                         .text_size(px(12.))
                         .line_height(relative(1.5))
                         .text_color(ctx.palette.foreground)
-                        .children(
-                            text.trim_end_matches('\n')
-                                .split('\n')
-                                .map(|line| div().whitespace_nowrap().child(code_line(line))),
-                        ),
+                        .children(lines),
                 )
                 .into_any_element()
             }
@@ -807,8 +882,44 @@ impl Render for MarkdownView {
             tasks: None,
             task_cursor: 0,
             on_toggle_task: None,
+            code_cache: Some(&self.code_cache.blocks),
+            code_cursor: 0,
         };
-        let mut children = Self::render_blocks(&doc.blocks, 0, &mut ctx);
+        let total = doc.blocks.len();
+        let shown = total.min(self.visible_blocks);
+        let mut children = Self::render_blocks(&doc.blocks[..shown], 0, &mut ctx);
+        if shown < total {
+            let remaining = total - shown;
+            let border = cx.theme().border;
+            let bg = cx.theme().secondary;
+            let hover_bg = cx.theme().muted;
+            let fg = cx.theme().foreground;
+            children.push(
+                div()
+                    .id("md-show-more")
+                    .role(Role::Button)
+                    .aria_label(format!("Show remaining {remaining} blocks"))
+                    .cursor_pointer()
+                    .px_3()
+                    .py_2()
+                    .mt_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .text_size(px(12.))
+                    .text_color(fg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_press(cx.listener(|this, _, _, cx| {
+                        this.visible_blocks = this.doc.blocks.len();
+                        cx.notify();
+                    }))
+                    .child(gpui::text!(format!(
+                        "Showing {shown} of {total} blocks — Show remaining {remaining}"
+                    )))
+                    .into_any_element(),
+            );
+        }
         if doc.truncated {
             children.push(
                 div()
@@ -975,6 +1086,8 @@ impl crate::Workspace {
             tasks: tasks_aligned.then_some(index.tasks.as_slice()),
             task_cursor: 0,
             on_toggle_task: tasks_aligned.then_some(&toggle_task),
+            code_cache: None,
+            code_cursor: 0,
         };
         let blocks = MarkdownView::render_blocks(&doc.blocks, 0, &mut ctx);
         let mut headings = index.headings.iter().peekable();

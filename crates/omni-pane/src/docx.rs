@@ -177,6 +177,9 @@ pub(crate) struct DocxDocument {
     pub tables: u32,
     pub images_shown: u32,
     pub truncated: bool,
+    /// True while secondary DOCX package/review inspection (protection checks,
+    /// comments, revisions, embedded media) is still running in the background.
+    review_pending: bool,
     /// Why the document cannot be saved in place, naming what would drop.
     pub(crate) save_refusal: Option<String>,
 }
@@ -576,6 +579,20 @@ impl Review {
     fn omit(&mut self, label: &str) {
         if !self.omitted.iter().any(|v| v == label) {
             self.omitted.push(label.to_owned());
+        }
+    }
+
+    fn merge(&mut self, other: Review) {
+        self.properties.extend(other.properties);
+        self.comments.extend(other.comments);
+        self.revisions.extend(other.revisions);
+        self.assets.extend(other.assets);
+        self.objects.extend(other.objects);
+        for label in other.omitted {
+            self.omit(&label);
+        }
+        if self.language.is_none() {
+            self.language = other.language;
         }
     }
 
@@ -1015,6 +1032,7 @@ impl Parser {
                 tables: 0,
                 images_shown: 0,
                 truncated: false,
+                review_pending: false,
                 save_refusal: None,
             },
             styles,
@@ -1425,7 +1443,17 @@ pub(crate) fn read_text_model(path: &Path) -> Result<document_text::Document, St
     Ok(shared_document(&doc.blocks))
 }
 
-pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
+struct DocxFollowUp {
+    protected: bool,
+    review: Review,
+    body_mode: EditMode,
+    body_refusal: Option<String>,
+    raw: std::collections::BTreeMap<String, String>,
+}
+
+fn open_docx_archive(
+    path: &Path,
+) -> Result<(zip::ZipArchive<std::io::BufReader<fs::File>>, Revision), String> {
     let meta = fs::metadata(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
@@ -1439,69 +1467,31 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String>
     let file = fs::File::open(path).map_err(|err| {
         crate::file_watch::short_error(&err.to_string(), "Unable to open document")
     })?;
-    let mut archive =
-        zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|err| match err {
-            zip::result::ZipError::InvalidArchive(_) => "Not a valid DOCX archive".to_owned(),
-            _ => crate::file_watch::short_error(&err.to_string(), "Unable to open document"),
-        })?;
+    let archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|err| match err {
+        zip::result::ZipError::InvalidArchive(_) => "Not a valid DOCX archive".to_owned(),
+        _ => crate::file_watch::short_error(&err.to_string(), "Unable to open document"),
+    })?;
+    Ok((archive, revision))
+}
 
-    let document = read_part(&mut archive, "word/document.xml")
-        .ok_or_else(|| "Not a valid DOCX document (missing word/document.xml)".to_owned())?;
-    let rels = read_part(&mut archive, "word/_rels/document.xml.rels")
+fn parse_docx_body(
+    archive: &mut zip::ZipArchive<std::io::BufReader<fs::File>>,
+    document: &[u8],
+) -> Result<DocxDocument, String> {
+    let rels = read_part(archive, "word/_rels/document.xml.rels")
         .map(|bytes| parse_relationships(&bytes))
         .unwrap_or_default();
-    let styles = read_part(&mut archive, "word/styles.xml")
+    let styles = read_part(archive, "word/styles.xml")
         .map(|bytes| parse_styles(&bytes))
         .unwrap_or_default();
-    let numbering = read_part(&mut archive, "word/numbering.xml")
+    let numbering = read_part(archive, "word/numbering.xml")
         .map(|bytes| parse_numbering(&bytes))
         .unwrap_or_default();
     let mut parser = Parser::new(styles, numbering, rels);
-    if let Some(bytes) = read_part(&mut archive, "docProps/core.xml") {
+    if let Some(bytes) = read_part(archive, "docProps/core.xml") {
         parse_core_properties(&mut parser.doc, &bytes);
     }
-    let protected = docx_edit::protected_package(&mut archive);
-    let review = &mut parser.doc.review;
-    for i in 0..archive.len() {
-        let Some(part_name) = archive.name_for_index(i) else {
-            continue;
-        };
-        if !part_name.ends_with('/')
-            && (part_name.starts_with("word/media/") || part_name.starts_with("word/embeddings/"))
-        {
-            let target = if part_name.starts_with("word/media/") {
-                &mut review.assets
-            } else {
-                &mut review.objects
-            };
-            let part = archive.by_index_raw(i).map_err(|e| e.to_string())?;
-            target.push((part.name().to_owned(), part.size()));
-            if part.name().starts_with("word/embeddings/") {
-                review.omit("Embedded objects");
-            }
-            continue;
-        }
-        for (prefix, label) in [
-            ("word/header", "Headers"),
-            ("word/footer", "Footers"),
-            ("word/footnotes", "Footnotes"),
-            ("word/endnotes", "Endnotes"),
-            ("word/embeddings/", "Embedded objects"),
-        ] {
-            if part_name.starts_with(prefix) {
-                review.omit(label);
-            }
-        }
-    }
-    if archive.file_names().any(|key| key == "word/comments.xml") {
-        if let Some(bytes) = read_part(&mut archive, "word/comments.xml") {
-            review.read_notes(&bytes, true);
-        } else {
-            review.omit("Unreadable comments");
-        }
-    }
-    review.read_notes(&document, false);
-    let mut reader = Reader::from_reader(&document[..]);
+    let mut reader = Reader::from_reader(document);
     reader.config_mut().expand_empty_elements = true;
     let mut depth = 0usize;
     let mut root = false;
@@ -1563,12 +1553,8 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String>
             continue;
         }
         match event {
-            Event::Start(ref start) => {
-                parser.handle_start(start, false, reader.decoder(), &mut archive)
-            }
-            Event::Empty(ref start) => {
-                parser.handle_start(start, true, reader.decoder(), &mut archive)
-            }
+            Event::Start(ref start) => parser.handle_start(start, false, reader.decoder(), archive),
+            Event::Empty(ref start) => parser.handle_start(start, true, reader.decoder(), archive),
             Event::Text(ref text) => {
                 if parser.in_text
                     && let Some(run) = parser.run.as_mut()
@@ -1596,9 +1582,140 @@ pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String>
     let mut doc = parser.doc;
     doc.heading_styles = heading_styles(&parser.styles);
     doc.collect_text();
+    Ok(doc)
+}
+
+fn inspect_docx_package(
+    archive: &mut zip::ZipArchive<std::io::BufReader<fs::File>>,
+    document: &[u8],
+) -> Result<(bool, Review), String> {
+    let protected = docx_edit::protected_package(archive);
+    let mut review = Review::default();
+    for i in 0..archive.len() {
+        let Some(part_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        if !part_name.ends_with('/')
+            && (part_name.starts_with("word/media/") || part_name.starts_with("word/embeddings/"))
+        {
+            let target = if part_name.starts_with("word/media/") {
+                &mut review.assets
+            } else {
+                &mut review.objects
+            };
+            let part = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            target.push((part.name().to_owned(), part.size()));
+            if part.name().starts_with("word/embeddings/") {
+                review.omit("Embedded objects");
+            }
+            continue;
+        }
+        for (prefix, label) in [
+            ("word/header", "Headers"),
+            ("word/footer", "Footers"),
+            ("word/footnotes", "Footnotes"),
+            ("word/endnotes", "Endnotes"),
+            ("word/embeddings/", "Embedded objects"),
+        ] {
+            if part_name.starts_with(prefix) {
+                review.omit(label);
+            }
+        }
+    }
+    if archive.file_names().any(|key| key == "word/comments.xml") {
+        if let Some(bytes) = read_part(archive, "word/comments.xml") {
+            review.read_notes(&bytes, true);
+        } else {
+            review.omit("Unreadable comments");
+        }
+    }
+    review.read_notes(document, false);
+    Ok((protected, review))
+}
+
+fn apply_docx_follow_up(doc: &mut DocxDocument, follow_up: DocxFollowUp) {
+    doc.review.merge(follow_up.review);
+    doc.mode = follow_up.body_mode;
+    doc.save_refusal = follow_up.body_refusal;
+    if doc.save_refusal.is_none() || follow_up.protected || doc.truncated {
+        doc.save_refusal = package_refusal(doc, follow_up.protected);
+    }
+    if doc.save_refusal.is_some() {
+        doc.mode = EditMode::CopyOnly;
+        doc.raw.clear();
+    } else {
+        doc.raw = follow_up.raw;
+    }
+    doc.review_pending = false;
+}
+
+/// Fast stage-1 DOCX load for interactive viewing: parses body, styles,
+/// numbering and relationships, keeping edit/save gated honestly until
+/// `inspect_docx_follow_up` finishes scanning review/protection metadata.
+fn load_docx_body(path: &Path) -> Result<(DocxDocument, Revision), String> {
+    let (mut archive, revision) = open_docx_archive(path)?;
+    let document = read_part(&mut archive, "word/document.xml")
+        .ok_or_else(|| "Not a valid DOCX document (missing word/document.xml)".to_owned())?;
+    let mut doc = parse_docx_body(&mut archive, &document)?;
+    doc.mode = EditMode::CopyOnly;
+    doc.save_refusal = Some("Checking document protections and review metadata…".into());
+    doc.review_pending = true;
+    revision.check(path)?;
+    Ok((doc, revision))
+}
+
+/// Stage-2 background inspection for an already-displayed DOCX document:
+/// checks package protection, comments, revisions, embedded media and raw
+/// patchable parts without blocking the initial body render.
+fn inspect_docx_follow_up(
+    path: &Path,
+    expected: Revision,
+    doc_text: &str,
+    truncated: bool,
+    has_parser_omitted: bool,
+) -> Result<DocxFollowUp, String> {
+    expected.check(path)?;
+    let (mut archive, _) = open_docx_archive(path)?;
+    let document = read_part(&mut archive, "word/document.xml")
+        .ok_or_else(|| "Not a valid DOCX document (missing word/document.xml)".to_owned())?;
+    let (protected, review) = inspect_docx_package(&mut archive, &document)?;
+    let (body_mode, body_refusal) = docx_edit::edit_mode(&document, doc_text);
+    let can_save_in_place = body_mode != EditMode::CopyOnly
+        && body_refusal.is_none()
+        && !protected
+        && !truncated
+        && !has_parser_omitted
+        && review.revisions.is_empty()
+        && review.comments.is_empty()
+        && review.omitted.is_empty()
+        && review.assets.is_empty();
+    let raw = if can_save_in_place {
+        docx_edit::raw_parts(&mut archive)
+    } else {
+        Default::default()
+    };
+    expected.check(path)?;
+    Ok(DocxFollowUp {
+        protected,
+        review,
+        body_mode,
+        body_refusal,
+        raw,
+    })
+}
+
+pub(crate) fn load_docx(path: &Path) -> Result<(DocxDocument, Revision), String> {
+    let (mut archive, revision) = open_docx_archive(path)?;
+    let document = read_part(&mut archive, "word/document.xml")
+        .ok_or_else(|| "Not a valid DOCX document (missing word/document.xml)".to_owned())?;
+    let mut doc = parse_docx_body(&mut archive, &document)?;
+    let (protected, review) = inspect_docx_package(&mut archive, &document)?;
+    let (body_mode, body_refusal) = docx_edit::edit_mode(&document, &doc.text);
+    doc.review.merge(review);
     // The body names exactly what would drop; the package only adds reasons
     // the body cannot see.
-    (doc.mode, doc.save_refusal) = docx_edit::edit_mode(&document, &doc.text);
+    doc.mode = body_mode;
+    doc.save_refusal = body_refusal;
     if doc.save_refusal.is_none() || protected || doc.truncated {
         doc.save_refusal = package_refusal(&doc, protected);
     }
@@ -1908,6 +2025,7 @@ fn doc_document_from_model(
         tables,
         images_shown,
         truncated: false,
+        review_pending: false,
         save_refusal: None,
     };
     doc.collect_text();
@@ -3416,6 +3534,10 @@ impl DocxView {
                 self.status("Cannot edit a truncated preview.", cx);
                 return;
             }
+            if doc.review_pending {
+                self.status("Still checking document protections and review notes.", cx);
+                return;
+            }
             // Edit mode runs over the shared document-text model; the
             // flattened text is identical to `doc.text` (asserted by tests),
             // which stays the save baseline.
@@ -3462,6 +3584,8 @@ impl DocxView {
         } else if !self.is_dirty(cx) {
             self.status("No unsaved changes.", cx);
             return gpui::Task::ready(Ok(()));
+        } else if self.basis.as_ref().is_some_and(|doc| doc.review_pending) {
+            Some("Still checking document protections and review notes.".to_owned())
         } else if let Some(doc) = self
             .basis
             .as_ref()
@@ -3616,11 +3740,15 @@ impl DocxView {
             rows.push(("Words in preview".into(), doc.words.to_string()));
             rows.push((
                 "Editing".into(),
-                match (self.format, doc.mode) {
-                    (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => {
-                        "Save refused".into()
+                if doc.review_pending {
+                    "Checking…".into()
+                } else {
+                    match (self.format, doc.mode) {
+                        (_, EditMode::CopyOnly) if self.format != DocFormat::Docx => {
+                            "Save refused".into()
+                        }
+                        _ => doc.mode.label().into(),
                     }
-                    _ => doc.mode.label().into(),
                 },
             ));
             // Review-derived rows are DOCX-only (#402): the other formats have
@@ -3706,9 +3834,14 @@ impl DocxView {
             cx.drop_image(image, Some(window));
         }
 
+        let format = self.format;
         let path = self.path.clone();
         let work = cx.background_executor().spawn(async move {
-            load_doc(&path).map(|(mut doc, revision)| {
+            let loaded = match format {
+                DocFormat::Docx => load_docx_body(&path),
+                _ => load_doc(&path),
+            };
+            loaded.map(|(mut doc, revision)| {
                 let images = doc
                     .images
                     .drain(..)
@@ -3737,17 +3870,62 @@ impl DocxView {
                     this.shell.load.file_size = revision.stamp.len;
                 }
                 match outcome {
-                    Ok((doc, images, _)) => {
+                    Ok((doc, images, revision)) => {
+                        let doc_text = doc.text.clone();
+                        let truncated = doc.truncated;
+                        let has_parser_omitted = !doc.review.omitted.is_empty();
+                        let run_follow_up = this.format == DocFormat::Docx;
                         this.doc = Some(Arc::new(doc));
                         this.images = images;
                         this.shell.load.error = None;
+                        this.shell.load.probed = true;
+                        cx.notify();
+
+                        if run_follow_up {
+                            let path = this.path.clone();
+                            let follow_up_work = cx.background_executor().spawn(async move {
+                                inspect_docx_follow_up(
+                                    &path,
+                                    revision,
+                                    &doc_text,
+                                    truncated,
+                                    has_parser_omitted,
+                                )
+                            });
+                            cx.spawn_in(window, async move |weak, cx| {
+                                let follow_up = follow_up_work.await;
+                                let _ = weak.update_in(cx, |this, _, cx| {
+                                    if !this.shell.watch.fresh(generation)
+                                        || this.loaded != Some(revision)
+                                    {
+                                        return;
+                                    }
+                                    if let Some(doc) = this.doc.as_mut().and_then(Arc::get_mut) {
+                                        match follow_up {
+                                            Ok(info) => apply_docx_follow_up(doc, info),
+                                            Err(_) => {
+                                                doc.mode = EditMode::CopyOnly;
+                                                doc.raw.clear();
+                                                doc.save_refusal = Some(
+                                                    "Could not finish checking document protections; reload before editing."
+                                                        .into(),
+                                                );
+                                                doc.review_pending = false;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
                     Err(reason) => {
                         this.shell.load.error = Some(reason);
+                        this.shell.load.probed = true;
+                        cx.notify();
                     }
                 }
-                this.shell.load.probed = true;
-                cx.notify();
             });
         })
         .detach();
