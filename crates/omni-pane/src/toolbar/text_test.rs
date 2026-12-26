@@ -190,12 +190,36 @@ fn a_json_name_is_not_needed_only_for_scratch_tabs(cx: &mut TestAppContext) {
             })
         });
     };
-    assert!(h.toolbar(cx).is_none(), "an empty scratch tab is bare");
+    // #771: a scratch tab holds only the wrap control until its text is
+    // recognized as JSON.
+    let only_wrap = |h: &Harness, cx: &mut TestAppContext| {
+        let toolbar = h.toolbar(cx).expect("the scratch toolbar");
+        assert_eq!(
+            toolbar.commands(),
+            vec![Command::ToggleWordWrap],
+            "only the wrap control"
+        );
+        assert!(
+            toolbar.is_on(Command::ToggleWordWrap),
+            "scratch starts wrapped"
+        );
+    };
+    only_wrap(&h, cx);
     set(cx, "plain prose");
-    assert!(h.toolbar(cx).is_none());
+    only_wrap(&h, cx);
+    h.assert_toolbar_agrees(cx);
+
+    // Recognition brings the full JSON toolbar, wrap control and state
+    // included.
+    h.press_tool(cx, scratch, Command::ToggleWordWrap);
     set(cx, "  {\"b\": [2]}");
     let commands = h.toolbar(cx).unwrap().available();
+    assert!(
+        !h.toolbar(cx).unwrap().is_on(Command::ToggleWordWrap),
+        "the scratch tab keeps its own wrap state"
+    );
     for command in [
+        Command::ToggleWordWrap,
         Command::FormatJson,
         Command::MinifyJson,
         Command::ValidateJson,
@@ -203,6 +227,35 @@ fn a_json_name_is_not_needed_only_for_scratch_tabs(cx: &mut TestAppContext) {
     ] {
         assert!(commands.contains(&command), "{command:?}");
     }
+    h.assert_toolbar_agrees(cx);
+}
+
+/// #771: saving a scratch tab to a file keeps the tab's wrapping.
+#[gpui::test]
+fn saving_a_scratch_tab_keeps_its_wrapping(cx: &mut TestAppContext) {
+    let dir = folder("tb-scratch-save", &[]);
+    let h = open(cx, vec![dir.clone()]);
+    h.run(cx, Command::NewTab);
+    let scratch = h.current(cx);
+    h.press_tool(cx, scratch, Command::ToggleWordWrap);
+    assert!(!h.toolbar(cx).unwrap().is_on(Command::ToggleWordWrap));
+
+    // The path commit Save As performs on success (state.mark_doc_saved,
+    // exactly what write_editor calls) keeps the same tab.
+    let target = dir.join("saved-notes.txt");
+    std::fs::write(&target, "notes").unwrap();
+    cx.update(|cx| {
+        h.workspace.update(cx, |ws, _| {
+            let omni_core::Resource::Editor(doc) = ws.state.tab(scratch).unwrap().resource else {
+                panic!("scratch is an editor");
+            };
+            ws.state.mark_doc_saved(doc, target);
+        });
+    });
+    assert!(
+        !h.toolbar(cx).unwrap().is_on(Command::ToggleWordWrap),
+        "saving keeps the tab's wrapping"
+    );
     h.assert_toolbar_agrees(cx);
 }
 

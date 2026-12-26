@@ -100,6 +100,13 @@ const TEXT_BASE: ToolbarDecl = ToolbarDecl {
     ..ToolbarDecl::NONE
 };
 
+/// #771: a scratch tab whose text is not recognized as JSON holds only the
+/// wrap control. Recognition brings the full TEXT bar, wrap state kept.
+pub(crate) static SCRATCH: ToolbarDecl = ToolbarDecl {
+    tools: &[WRAP],
+    ..ToolbarDecl::NONE
+};
+
 /// Preview, Edit and Split.
 pub(super) const fn source_views(
     preview: Command,
@@ -125,16 +132,13 @@ pub(super) const fn source_views(
     ]
 }
 
-/// The toolbar state of an editor document. A scratch tab has none until its
-/// content is recognized as JSON.
+/// The toolbar state of an editor document. A scratch tab holds only the
+/// wrap control until its content is recognized as JSON (#771).
 pub(super) fn live(workspace: &Workspace, tab: Id, cx: &gpui::App) -> Option<ToolbarLive> {
     let Some(Resource::Editor(doc)) = workspace.state.tab(tab).map(|t| &t.resource) else {
         return None;
     };
     let path = workspace.path(tab);
-    if path.is_none() && workspace.json_gate_languages(*doc).0 != "json" {
-        return None;
-    }
     let preview = workspace.preview_only(tab);
     let mut active = Vec::new();
     // #733: the tab's own runtime wrap state drives the toggle's on-state.
@@ -161,6 +165,9 @@ pub(super) fn live(workspace: &Workspace, tab: Id, cx: &gpui::App) -> Option<Too
             active.push(Command::ToggleMarkdownFollow);
         }
         (&MARKDOWN, state.split)
+    } else if path.is_none() && workspace.json_gate_languages(*doc).0 != "json" {
+        // #771: a scratch tab whose text is not recognized as JSON.
+        (&SCRATCH, false)
     } else {
         if workspace.json_split(tab) {
             active.push(Command::ShowJsonTree);

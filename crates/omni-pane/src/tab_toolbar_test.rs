@@ -136,9 +136,14 @@ fn save_as_to_py_name_gains_run_toolbar_without_reopening(cx: &mut TestAppContex
     });
     let scratch_has_no_path = cx.update(|cx| workspace.read(cx).path(scratch_id).is_none());
     assert!(scratch_is_editor && scratch_has_no_path, "untitled scratch");
-    assert!(
-        descriptor_of(&window, &workspace, cx).is_none(),
-        "untitled scratchpad has no Run item"
+    // #771: the untitled scratchpad's toolbar holds only the wrap control,
+    // so it has no Run item yet.
+    let scratch_toolbar =
+        descriptor_of(&window, &workspace, cx).expect("the scratch toolbar with the wrap control");
+    assert_eq!(
+        scratch_toolbar.commands(),
+        vec![Command::ToggleWordWrap],
+        "only the wrap control"
     );
 
     // ...then Save As to a `.py` name flips the descriptor immediately on
