@@ -1,0 +1,284 @@
+{
+  "meta": {
+    "harness": "crates/omni-core/src/bin/perf_pass2.rs",
+    "git_sha": "c7e24dfc",
+    "build_profile": "debug (workspace hot-dep opt-level=3)",
+    "warmup": 1,
+    "samples": 5,
+    "unit": "ms",
+    "host": "macos-aarch64",
+    "elapsed_total_s": 3.82
+  },
+  "results": [
+    {
+      "name": "smart_lasso_snap",
+      "samples": 5,
+      "median_ms": 2.9,
+      "p95_ms": 2.96,
+      "min_ms": 2.88,
+      "max_ms": 2.96,
+      "bytes_or_items": 1048576.0
+    },
+    {
+      "name": "image_adjust_apply",
+      "samples": 5,
+      "median_ms": 8.76,
+      "p95_ms": 9.01,
+      "min_ms": 8.57,
+      "max_ms": 9.01,
+      "bytes_or_items": 4194304.0
+    },
+    {
+      "name": "image_histogram_compute",
+      "samples": 5,
+      "median_ms": 2.28,
+      "p95_ms": 2.31,
+      "min_ms": 2.26,
+      "max_ms": 2.31,
+      "bytes_or_items": 4194304.0
+    },
+    {
+      "name": "image_instant_alpha_flood",
+      "samples": 5,
+      "median_ms": 6.62,
+      "p95_ms": 6.93,
+      "min_ms": 6.54,
+      "max_ms": 6.93,
+      "bytes_or_items": 4194304.0
+    },
+    {
+      "name": "svg_optimize",
+      "samples": 5,
+      "median_ms": 9.04,
+      "p95_ms": 9.07,
+      "min_ms": 9.0,
+      "max_ms": 9.07,
+      "bytes_or_items": 702064.0
+    },
+    {
+      "name": "vector_trace_image",
+      "samples": 5,
+      "median_ms": 12.44,
+      "p95_ms": 12.59,
+      "min_ms": 12.36,
+      "max_ms": 12.59,
+      "bytes_or_items": 262144.0
+    },
+    {
+      "name": "pdf_compress",
+      "samples": 5,
+      "median_ms": 1.77,
+      "p95_ms": 1.85,
+      "min_ms": 1.76,
+      "max_ms": 1.85,
+      "bytes_or_items": 500243.0
+    },
+    {
+      "name": "pdf_repair",
+      "samples": 5,
+      "median_ms": 0.8,
+      "p95_ms": 0.82,
+      "min_ms": 0.8,
+      "max_ms": 0.82,
+      "bytes_or_items": 23183.0
+    },
+    {
+      "name": "pdf_archive_convert",
+      "samples": 5,
+      "median_ms": 19.16,
+      "p95_ms": 19.43,
+      "min_ms": 18.9,
+      "max_ms": 19.43,
+      "bytes_or_items": 9421.0
+    },
+    {
+      "name": "pdf_merge_normalized",
+      "samples": 5,
+      "median_ms": 2.14,
+      "p95_ms": 2.17,
+      "min_ms": 2.13,
+      "max_ms": 2.17,
+      "bytes_or_items": 100.0
+    },
+    {
+      "name": "pdf_split_max_bytes",
+      "samples": 5,
+      "median_ms": 6.63,
+      "p95_ms": 6.89,
+      "min_ms": 6.59,
+      "max_ms": 6.89,
+      "bytes_or_items": 23197.0
+    },
+    {
+      "name": "pdf_redact_finish",
+      "samples": 5,
+      "median_ms": 0.25,
+      "p95_ms": 0.26,
+      "min_ms": 0.24,
+      "max_ms": 0.26,
+      "bytes_or_items": 11695.0
+    },
+    {
+      "name": "pdf_extract_images",
+      "samples": 5,
+      "median_ms": 0.67,
+      "p95_ms": 0.81,
+      "min_ms": 0.64,
+      "max_ms": 0.81,
+      "bytes_or_items": 150105.0
+    },
+    {
+      "name": "pdf_compare_overlay",
+      "samples": 5,
+      "median_ms": 1.84,
+      "p95_ms": 2.02,
+      "min_ms": 1.55,
+      "max_ms": 2.02,
+      "bytes_or_items": 1920000.0
+    },
+    {
+      "name": "checksum_sha256_file",
+      "samples": 5,
+      "median_ms": 16.22,
+      "p95_ms": 16.68,
+      "min_ms": 15.47,
+      "max_ms": 16.68,
+      "bytes_or_items": 33554432.0
+    },
+    {
+      "name": "document_find_case_insensitive",
+      "samples": 5,
+      "median_ms": 0.48,
+      "p95_ms": 0.51,
+      "min_ms": 0.48,
+      "max_ms": 0.51,
+      "bytes_or_items": 2097152.0
+    },
+    {
+      "name": "sheet_find_1m_cells",
+      "samples": 5,
+      "median_ms": 3.03,
+      "p95_ms": 3.03,
+      "min_ms": 2.97,
+      "max_ms": 3.03,
+      "bytes_or_items": 1000000.0
+    },
+    {
+      "name": "sheet_sort_and_filter_100k",
+      "samples": 5,
+      "median_ms": 4.75,
+      "p95_ms": 5.24,
+      "min_ms": 4.35,
+      "max_ms": 5.24,
+      "bytes_or_items": 100000.0
+    },
+    {
+      "name": "sheet_write_table",
+      "samples": 5,
+      "median_ms": 12.88,
+      "p95_ms": 13.57,
+      "min_ms": 12.59,
+      "max_ms": 13.57,
+      "bytes_or_items": 800000.0
+    },
+    {
+      "name": "ods_write_workbook",
+      "samples": 5,
+      "median_ms": 21.74,
+      "p95_ms": 21.76,
+      "min_ms": 21.7,
+      "max_ms": 21.76,
+      "bytes_or_items": 300000.0
+    },
+    {
+      "name": "table_pdf_document",
+      "samples": 5,
+      "median_ms": 2.67,
+      "p95_ms": 2.74,
+      "min_ms": 2.58,
+      "max_ms": 2.74,
+      "bytes_or_items": 100000.0
+    },
+    {
+      "name": "xml_tree_parse",
+      "samples": 5,
+      "median_ms": 14.2,
+      "p95_ms": 14.75,
+      "min_ms": 13.09,
+      "max_ms": 14.75,
+      "bytes_or_items": 1463512.0
+    },
+    {
+      "name": "rtf_read",
+      "samples": 5,
+      "median_ms": 4.01,
+      "p95_ms": 4.02,
+      "min_ms": 4.0,
+      "max_ms": 4.02,
+      "bytes_or_items": 969546.0
+    },
+    {
+      "name": "comics_export_pdf",
+      "samples": 5,
+      "median_ms": 5.33,
+      "p95_ms": 5.36,
+      "min_ms": 5.3,
+      "max_ms": 5.36,
+      "bytes_or_items": 40.0
+    },
+    {
+      "name": "comics_export_pngs",
+      "samples": 5,
+      "median_ms": 227.05,
+      "p95_ms": 237.94,
+      "min_ms": 222.84,
+      "max_ms": 237.94,
+      "bytes_or_items": 30.0
+    },
+    {
+      "name": "archive_extract_collisions",
+      "samples": 5,
+      "median_ms": 8.97,
+      "p95_ms": 9.05,
+      "min_ms": 8.89,
+      "max_ms": 9.05,
+      "bytes_or_items": 2000.0
+    },
+    {
+      "name": "archive_create_write",
+      "samples": 5,
+      "median_ms": 39.15,
+      "p95_ms": 43.1,
+      "min_ms": 37.84,
+      "max_ms": 43.1,
+      "bytes_or_items": 10240000.0
+    },
+    {
+      "name": "epub_pdf_paginate_export",
+      "samples": 5,
+      "median_ms": 4.92,
+      "p95_ms": 4.94,
+      "min_ms": 4.9,
+      "max_ms": 4.94,
+      "bytes_or_items": 2048000.0
+    },
+    {
+      "name": "score_read_musicxml",
+      "samples": 5,
+      "median_ms": 2.49,
+      "p95_ms": 2.54,
+      "min_ms": 2.46,
+      "max_ms": 2.54,
+      "bytes_or_items": 574373.0
+    },
+    {
+      "name": "odt_read_and_patch_save",
+      "samples": 5,
+      "median_ms": 15.86,
+      "p95_ms": 16.17,
+      "min_ms": 15.02,
+      "max_ms": 16.17,
+      "bytes_or_items": 29882.0
+    }
+  ]
+}
