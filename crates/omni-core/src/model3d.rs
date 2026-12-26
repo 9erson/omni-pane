@@ -18,6 +18,7 @@ pub use native::{load_viewport_mesh, model_io_format};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+pub use vdb::preview_bounds as preview_vdb_bounds;
 pub use viewport::{Camera, GizmoAxis, Hit, Pin, SceneMesh, render_scene};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

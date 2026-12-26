@@ -1210,62 +1210,47 @@ impl ModelView {
             ..Default::default()
         };
         cx.notify();
-        let work = cx.background_executor().spawn(async move {
-            let stamp = file_watch::Stamp::read(&path);
+        let inspect_path = path.clone();
+        let read_and_inspect = cx.background_executor().spawn(async move {
+            let stamp = file_watch::Stamp::read(&inspect_path);
             let mut bytes = Vec::new();
-            let viewport_limit = model3d::viewport_limit(&path);
+            let viewport_limit = model3d::viewport_limit(&inspect_path);
             let limit = if stamp.len <= viewport_limit {
                 viewport_limit
             } else {
                 model3d::READ_LIMIT
             };
-            let result = std::fs::File::open(&path)
+            let result = std::fs::File::open(&inspect_path)
                 .and_then(|file| file.take(limit).read_to_end(&mut bytes))
                 .map_err(|e| e.to_string())
-                .and_then(|_| model3d::inspect(&path, &bytes, stamp.len))
-                .map(|metadata| {
-                    let mesh = if stamp.len > viewport_limit {
-                        Err(model3d::viewport_limit_message(&path))
-                    } else {
-                        model3d::load_viewport_mesh(&path, metadata.format, &bytes)
-                    };
-                    (metadata, mesh)
-                });
+                .and_then(|_| model3d::inspect(&inspect_path, &bytes, stamp.len));
             // #458: bounded sidecar read. Sixty-four annotations with
             // bounded labels can never approach this cap. A missing file is
             // `None`, and so is a hostile or truncated sidecar — either way
             // the session pins survive untouched.
             const SIDECAR_LIMIT: u64 = 256 * 1024;
             let mut sidecar_bytes = Vec::new();
-            let annotations = std::fs::File::open(model3d::annotations_sidecar_path(&path))
+            let annotations = std::fs::File::open(model3d::annotations_sidecar_path(&inspect_path))
                 .and_then(|file| file.take(SIDECAR_LIMIT).read_to_end(&mut sidecar_bytes))
                 .ok()
                 .and_then(|_| parse_annotations(&sidecar_bytes).ok());
-            (stamp, result, annotations)
+            (stamp, viewport_limit, Arc::new(bytes), result, annotations)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (stamp, result, annotations) = work.await;
+            // Stage 1: publish metadata (and annotations/errors) as soon as
+            // `inspect` completes instead of blocking behind mesh loading.
+            let (stamp, viewport_limit, bytes, inspect_result, annotations) =
+                read_and_inspect.await;
+            let mut format = None;
+            let mut alive = false;
             let _ = weak.update_in(cx, |this, w, cx| {
                 if !this.shell.watch.fresh(generation) {
                     return;
                 }
                 this.shell.watch.observe(stamp);
                 this.shell.load.file_size = stamp.len;
-                this.shell.load.probed = true;
-                match result {
-                    Ok((metadata, mesh)) => {
-                        match mesh {
-                            Ok(mesh) => {
-                                this.engine = Some(Arc::new(Mutex::new(Engine::new(
-                                    this.shell.watch.path(),
-                                    metadata.format,
-                                ))));
-                                this.mesh = Some(Arc::new(mesh));
-                                this.request_frame(w, cx);
-                            }
-                            Err(reason) => this.notice = Some(reason),
-                        }
-                        this.metadata = metadata;
+                match inspect_result {
+                    Ok(metadata) => {
                         if let Some(pins) = annotations
                             && !this.has_unsaved_annotations()
                         {
@@ -1276,8 +1261,79 @@ impl ModelView {
                                 this.annotations.iter().map(|a| a.id).max().unwrap_or(0) + 1;
                             this.sync_annotation_editor(w, cx);
                         }
+                        if stamp.len > viewport_limit {
+                            this.shell.load.probed = true;
+                            this.notice = Some(model3d::viewport_limit_message(&path));
+                        } else {
+                            format = Some(metadata.format);
+                            alive = true;
+                        }
+                        this.metadata = metadata;
                     }
-                    Err(reason) => this.shell.load.error = Some(reason),
+                    Err(reason) => {
+                        this.shell.load.probed = true;
+                        this.shell.load.error = Some(reason);
+                    }
+                }
+                cx.notify();
+            });
+            let (Some(format), true) = (format, alive) else {
+                return;
+            };
+
+            // Stage 2: for non-trivial OpenVDB files, show a fast topology-only
+            // bounding-box preview before decompressing voxel leaves.
+            const VDB_PREVIEW_THRESHOLD: u64 = 64 * 1024;
+            if format == "OpenVDB" && stamp.len > VDB_PREVIEW_THRESHOLD {
+                let preview_bytes = Arc::clone(&bytes);
+                let preview = cx
+                    .background_executor()
+                    .spawn(async move { model3d::preview_vdb_bounds(&preview_bytes) })
+                    .await;
+                let mut still_fresh = false;
+                let _ = weak.update_in(cx, |this, w, cx| {
+                    if !this.shell.watch.fresh(generation) {
+                        return;
+                    }
+                    still_fresh = true;
+                    if let Ok(mesh) = preview {
+                        this.engine = Some(Arc::new(Mutex::new(Engine::new(
+                            this.shell.watch.path(),
+                            format,
+                        ))));
+                        this.mesh = Some(Arc::new(mesh));
+                        this.request_frame(w, cx);
+                        cx.notify();
+                    }
+                });
+                if !still_fresh {
+                    return;
+                }
+            }
+
+            // Stage 3: load full-resolution mesh and swap it in.
+            let mesh_bytes = Arc::clone(&bytes);
+            let mesh_path = path.clone();
+            let mesh = cx
+                .background_executor()
+                .spawn(async move { model3d::load_viewport_mesh(&mesh_path, format, &mesh_bytes) })
+                .await;
+            let _ = weak.update_in(cx, |this, w, cx| {
+                if !this.shell.watch.fresh(generation) {
+                    return;
+                }
+                this.shell.load.probed = true;
+                match mesh {
+                    Ok(mesh) => {
+                        this.cancel.store(true, Ordering::Relaxed);
+                        this.engine = Some(Arc::new(Mutex::new(Engine::new(
+                            this.shell.watch.path(),
+                            format,
+                        ))));
+                        this.mesh = Some(Arc::new(mesh));
+                        this.request_frame(w, cx);
+                    }
+                    Err(reason) => this.notice = Some(reason),
                 }
                 cx.notify();
             });

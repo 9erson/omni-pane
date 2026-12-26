@@ -3625,6 +3625,44 @@ impl ImageView {
         let path = self.path.clone();
         let target = downscale_target_for_bounds(self.viewport_bounds);
         let page = self.selected_rep;
+        if detect_image_format(&path) == Some("DXF") {
+            let preview_path = path.clone();
+            let preview_work = cx.background_executor().spawn(async move {
+                let meta = fs::metadata(&preview_path).ok()?;
+                if !meta.is_file() || meta.len() <= omni_core::cad::PREVIEW_THRESHOLD_BYTES {
+                    return None;
+                }
+                let preview = omni_core::cad::preview_bounds(&preview_path).ok()?;
+                let svg = preview.svg();
+                let raster = crate::svg_raster::rasterize_svg(&svg).ok()?;
+                Some((meta.len(), svg, raster))
+            });
+            cx.spawn_in(window, async move |weak, cx| {
+                let Some((file_size, svg, raster)) = preview_work.await else {
+                    return;
+                };
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if !this.shell.watch.fresh(generation) || this.probed {
+                        cx.drop_image(raster.image, Some(window));
+                        return;
+                    }
+                    this.file_size = file_size;
+                    this.format = "DXF".to_owned();
+                    this.is_large = raster.capped;
+                    this.is_native_decoded = true;
+                    this.dimensions = Some(raster.logical);
+                    this.clamp_current_pan();
+                    this.downscale_target = raster.target;
+                    this.svg_text = Some(svg);
+                    if let Some(old) = this.large_image.replace(raster.image) {
+                        cx.drop_image(old, Some(window));
+                    }
+                    this.error = None;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let work = cx
             .background_executor()
             .spawn(async move { probe_image_page(&path, target, page) });
@@ -4450,7 +4488,7 @@ impl Render for ImageView {
                 &self.shell,
                 cx,
             )
-        } else if !self.probed {
+        } else if !self.probed && self.large_image.is_none() {
             div()
                 .size_full()
                 .child(crate::surface_a11y::loading())

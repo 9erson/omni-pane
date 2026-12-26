@@ -12,6 +12,9 @@ use std::io::Read as _;
 use std::path::Path;
 
 pub const MAX_DXF_BYTES: u64 = 32 * 1024 * 1024;
+/// Files above this size show a header-bounds wireframe preview while parsing.
+pub const PREVIEW_THRESHOLD_BYTES: u64 = 256 * 1024;
+const PREVIEW_HEADER_LIMIT: u64 = 256 * 1024;
 /// Entities drawn, counting every block insertion.
 pub const MAX_ENTITIES: usize = 100_000;
 const MAX_POINTS: usize = 2_000_000;
@@ -716,6 +719,166 @@ pub fn parse_dxf(bytes: &[u8]) -> Result<Drawing, String> {
     })
 }
 
+/// Lightweight header-only preview for progressive DXF loading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DxfPreview {
+    /// Lower-left and upper-right corners in drawing units.
+    pub bounds: (Point, Point),
+    /// File size in bytes when read from disk.
+    pub bytes: u64,
+    /// Header `$ACADVER` string, if present.
+    pub version: Option<String>,
+}
+
+impl DxfPreview {
+    /// Render a lightweight dashed bounding-box wireframe SVG matching
+    /// [`Drawing::svg`]'s canvas projection.
+    pub fn svg(&self) -> String {
+        let ((x0, y0), (x1, y1)) = self.bounds;
+        let extent = (x1 - x0).max(y1 - y0).max(1e-9);
+        let margin = extent * 0.02;
+        let (width, height) = (x1 - x0 + margin * 2.0, y1 - y0 + margin * 2.0);
+        let scale = CANVAS / width.max(height);
+        let (w_num, h_num) = (width * scale, height * scale);
+        let (w, h) = (number(w_num), number(h_num));
+        let pad = number(margin * scale);
+        let rw = number(((x1 - x0) * scale).max(1.0));
+        let rh = number(((y1 - y0) * scale).max(1.0));
+        let cx = number(w_num * 0.5);
+        let cy = number(h_num * 0.5);
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" \
+             viewBox=\"0 0 {w} {h}\">\n\
+             <rect width=\"{w}\" height=\"{h}\" fill=\"#ffffff\"/>\n\
+             <rect x=\"{pad}\" y=\"{pad}\" width=\"{rw}\" height=\"{rh}\" \
+             fill=\"#f8fafc\" stroke=\"#64748b\" stroke-width=\"1.5\" stroke-dasharray=\"8 6\"/>\n\
+             <line x1=\"{pad}\" y1=\"{cy}\" x2=\"{}\" y2=\"{cy}\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n\
+             <line x1=\"{cx}\" y1=\"{pad}\" x2=\"{cx}\" y2=\"{}\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n\
+             </svg>\n",
+            number(margin * scale + ((x1 - x0) * scale).max(1.0)),
+            number(margin * scale + ((y1 - y0) * scale).max(1.0)),
+        )
+    }
+}
+
+fn valid_preview_bounds(min: Point, max: Point) -> bool {
+    finite(&min)
+        && finite(&max)
+        && min.0 <= max.0
+        && min.1 <= max.1
+        && (max.0 - min.0 > 0.0 || max.1 - min.1 > 0.0)
+}
+
+/// Fast single-pass scan of an ASCII DXF `HEADER` section for bounds
+/// (`$EXTMIN`/`$EXTMAX`, falling back to `$LIMMIN`/`$LIMMAX`) and `$ACADVER`.
+/// Returns `None` for binary DXF or headers without valid finite bounds.
+pub fn parse_preview_header(bytes: &[u8]) -> Option<DxfPreview> {
+    if bytes.starts_with(b"AutoCAD Binary DXF") {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    let mut in_header = false;
+    let mut var: Option<&str> = None;
+    let mut version: Option<String> = None;
+    let mut ext_min = (None, None);
+    let mut ext_max = (None, None);
+    let mut lim_min = (None, None);
+    let mut lim_max = (None, None);
+
+    while let (Some(code_line), Some(value_line)) = (lines.next(), lines.next()) {
+        let code = code_line.trim();
+        let value = value_line.trim();
+        if code == "0" {
+            if value.eq_ignore_ascii_case("ENDSEC") && in_header {
+                break;
+            }
+            if value.eq_ignore_ascii_case("SECTION") {
+                continue;
+            }
+            if !in_header
+                && (value.eq_ignore_ascii_case("BLOCKS")
+                    || value.eq_ignore_ascii_case("ENTITIES")
+                    || value.eq_ignore_ascii_case("TABLES"))
+            {
+                break;
+            }
+        }
+        if code == "2" && !in_header {
+            if value.eq_ignore_ascii_case("HEADER") {
+                in_header = true;
+            } else if value.eq_ignore_ascii_case("BLOCKS")
+                || value.eq_ignore_ascii_case("ENTITIES")
+                || value.eq_ignore_ascii_case("TABLES")
+            {
+                break;
+            }
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        match code {
+            "9" => var = Some(value),
+            "1" if var == Some("$ACADVER") && !value.is_empty() => {
+                version = Some(value.to_owned());
+            }
+            "10" => {
+                if let Ok(x) = value.parse::<f64>() {
+                    match var {
+                        Some("$EXTMIN") => ext_min.0 = Some(x),
+                        Some("$EXTMAX") => ext_max.0 = Some(x),
+                        Some("$LIMMIN") => lim_min.0 = Some(x),
+                        Some("$LIMMAX") => lim_max.0 = Some(x),
+                        _ => {}
+                    }
+                }
+            }
+            "20" => {
+                if let Ok(y) = value.parse::<f64>() {
+                    match var {
+                        Some("$EXTMIN") => ext_min.1 = Some(y),
+                        Some("$EXTMAX") => ext_max.1 = Some(y),
+                        Some("$LIMMIN") => lim_min.1 = Some(y),
+                        Some("$LIMMAX") => lim_max.1 = Some(y),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bounds = [(ext_min, ext_max), (lim_min, lim_max)]
+        .into_iter()
+        .find_map(|((x0, y0), (x1, y1))| {
+            let min = (x0?, y0?);
+            let max = (x1?, y1?);
+            valid_preview_bounds(min, max).then_some((min, max))
+        })?;
+
+    Some(DxfPreview {
+        bounds,
+        bytes: bytes.len() as u64,
+        version,
+    })
+}
+
+/// Read only the DXF header to produce a fast wireframe preview without
+/// parsing entities or blocks.
+pub fn preview_bounds(path: &Path) -> Result<DxfPreview, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut header = Vec::new();
+    file.take(PREVIEW_HEADER_LIMIT)
+        .read_to_end(&mut header)
+        .map_err(|e| e.to_string())?;
+    let mut preview = parse_preview_header(&header)
+        .ok_or_else(|| "No preview bounds in DXF header".to_owned())?;
+    preview.bytes = total_bytes;
+    Ok(preview)
+}
+
 /// Read and parse `path`, never writing to it.
 pub fn read(path: &Path) -> Result<Drawing, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -878,5 +1041,33 @@ pub(crate) mod tests {
         dxf::Drawing::new().save(&mut empty).unwrap();
         assert!(parse_dxf(&empty).unwrap_err().contains("No drawable"));
         assert!(parse_dxf(&vec![b' '; MAX_DXF_BYTES as usize + 1]).is_err());
+    }
+
+    #[test]
+    fn preview_header_extracts_bounds_and_renders_valid_svg() {
+        let dxf_header = b"0\nSECTION\n2\nHEADER\n\
+            9\n$ACADVER\n1\nAC1015\n\
+            9\n$EXTMIN\n10\n0.0\n20\n-10.0\n30\n0.0\n\
+            9\n$EXTMAX\n10\n120.5\n20\n40.0\n30\n0.0\n\
+            0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
+        let preview = parse_preview_header(dxf_header).unwrap();
+        assert_eq!(preview.version.as_deref(), Some("AC1015"));
+        assert_eq!(preview.bounds, ((0.0, -10.0), (120.5, 40.0)));
+        let svg = preview.svg();
+        roxmltree::Document::parse(&svg).unwrap();
+        assert!(svg.contains("stroke-dasharray=\"8 6\""));
+    }
+
+    #[test]
+    fn preview_header_falls_back_to_limits_and_rejects_binary() {
+        let inverted_extents = b"0\nSECTION\n2\nHEADER\n\
+            9\n$EXTMIN\n10\n1e20\n20\n1e20\n\
+            9\n$EXTMAX\n10\n-1e20\n20\n-1e20\n\
+            9\n$LIMMIN\n10\n0.0\n20\n0.0\n\
+            9\n$LIMMAX\n10\n420.0\n20\n297.0\n\
+            0\nENDSEC\n";
+        let preview = parse_preview_header(inverted_extents).unwrap();
+        assert_eq!(preview.bounds, ((0.0, 0.0), (420.0, 297.0)));
+        assert!(parse_preview_header(b"AutoCAD Binary DXF\r\n\x1a\0").is_none());
     }
 }
