@@ -966,6 +966,16 @@ mod tests {
     }
 
     #[test]
+    fn vision_handoff_gate_follows_the_reporting_os() {
+        // macOS 15 introduced the system's "Preview on Apple Vision Pro"
+        // handoff; earlier systems never report the capability.
+        assert!(!vision_handoff_available(14));
+        assert!(!vision_handoff_available(10));
+        assert!(vision_handoff_available(15));
+        assert!(vision_handoff_available(26));
+    }
+
+    #[test]
     fn model3d_reads_stored_usdz_root_without_extracting_assets() {
         let layer = b"#usda 1.0\n(\nupAxis = \"Y\"\n)\n";
         let mut data = vec![0; 30];

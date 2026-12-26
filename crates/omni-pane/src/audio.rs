@@ -3962,6 +3962,21 @@ fn baseline_reverify(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ffmpeg_targets_map_every_in_place_format() {
+        for (format, target) in [
+            ("FLAC", Target::Flac),
+            ("MP3", Target::Mp3),
+            ("M4A", Target::Aac),
+            ("OPUS", Target::Opus),
+            ("OGG", Target::Vorbis),
+            ("AIFF", Target::Aiff),
+            ("CAF", Target::Caf),
+        ] {
+            assert_eq!(ffmpeg_target(format), target, "{format}");
+        }
+    }
+
     /// A small mono 16-bit PCM WAV with varied samples, so peak/rms/spectrum
     /// all carry real values.
     fn write_test_wav(path: &std::path::Path, frames: usize) {

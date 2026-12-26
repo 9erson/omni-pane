@@ -988,6 +988,28 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_bins_peaks_a_windowed_tone_in_its_own_band() {
+        // Band b covers frequency b+1 cycles across the 64-sample window, so
+        // a tone of k full cycles peaks in band k-1 — and a unit-amplitude
+        // bin-centred tone saturates its own band.
+        for cycles in 1..=4usize {
+            let window: Vec<f32> = (0..64)
+                .map(|i| (std::f32::consts::TAU * cycles as f32 * i as f32 / 64.).sin())
+                .collect();
+            let bins = spectrum_bins(&window);
+            let peak = (0..SPECTRUM_BANDS)
+                .max_by(|a, b| bins[*a].total_cmp(&bins[*b]))
+                .unwrap();
+            assert_eq!(peak, cycles - 1, "cycles={cycles} bins={bins:?}");
+            assert!(
+                (bins[peak] - 1.).abs() < 1e-3,
+                "cycles={cycles} band {peak} reads {}: {bins:?}",
+                bins[peak]
+            );
+        }
+    }
+
+    #[test]
     fn analyze_reflects_edits_as_revision_advances() {
         let mut buf = AudioBuffer::from_decoded(8000, 1, vec![0.1; 4]);
         let before = buf.analyze(2);
