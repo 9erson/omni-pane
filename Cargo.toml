@@ -15,9 +15,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"
 
+# Incremental stays on (the Cargo default): an edit rebuilds only what it touched.
 [profile.dev]
 debug = 0
-incremental = false
 
 # Perf: hot third-party parsers stay optimized in dev builds so debug-run
 # latency matches what users feel (see docs/perf/final.md).
