@@ -343,3 +343,32 @@ pub(crate) fn open_workspace(
     cx.run_until_parked();
     (window, opened.unwrap())
 }
+
+/// Run `command` through the workspace, without waiting for it to settle.
+pub(crate) fn run_in_window(
+    window: &WindowHandle<Root>,
+    workspace: &Entity<Workspace>,
+    cx: &mut TestAppContext,
+    command: crate::commands::Command,
+) {
+    window
+        .update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.run(command, window, cx);
+            });
+        })
+        .unwrap();
+}
+
+/// The non-empty values of every status node.
+pub(crate) fn announcements(tree: &AccessibilityTree) -> Vec<String> {
+    tree.all(Role::Status)
+        .iter()
+        .filter_map(|node| node.property("value").as_str())
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A workspace window over files kept in a scratch directory.
+pub(crate) type Opened = (tempfile::TempDir, WindowHandle<Root>, Entity<Workspace>);

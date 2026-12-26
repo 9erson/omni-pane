@@ -195,7 +195,7 @@ pub fn plan_parts(
     Ok((parts, notice))
 }
 
-fn build(source: &Source, pages: &[usize]) -> Result<Vec<u8>, String> {
+pub(crate) fn build(source: &Source, pages: &[usize]) -> Result<Vec<u8>, String> {
     let mut assembly = Assembly::default();
     assembly.append(source, pages, None)?;
     assembly.finish()

@@ -3388,7 +3388,7 @@ impl PdfView {
             return 1.0;
         }
         if self.zoom.is_fit_page() {
-            return self.zoom.effective_page_scale(
+            return self.zoom.effective_scale(
                 self.max_page_width,
                 self.max_page_height,
                 self.fit_available_width(),
@@ -8482,6 +8482,63 @@ impl Render for PdfView {
     }
 }
 
+/// Minimal well-formed PDF with one text run per page, for OCR/search tests:
+/// Catalog, Pages, Helvetica font, `info` as the Info dict, then a page and
+/// content object per entry.
+#[cfg(test)]
+pub(crate) fn build_searchable_test_pdf_with_info(page_texts: &[&str], info: &str) -> Vec<u8> {
+    let mut objects: Vec<String> = Vec::new();
+    // 1: Catalog, 2: Pages, 3: Font (Helvetica), 4: Info
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    let page_count = page_texts.len();
+    let mut kids = Vec::new();
+    for i in 0..page_count {
+        kids.push(format!("{} 0 R", 5 + i * 2));
+    }
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        page_count
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+    objects.push(info.to_owned());
+
+    for (i, text) in page_texts.iter().enumerate() {
+        let page_obj_num = 5 + i * 2;
+        let content_obj_num = page_obj_num + 1;
+        let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        ));
+    }
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for &off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 #[cfg(test)]
 mod tests {
     use super::fake_worker::FakeWorker;
@@ -8676,56 +8733,10 @@ mod tests {
     }
 
     fn build_searchable_test_pdf(page_texts: &[&str]) -> Vec<u8> {
-        let mut objects: Vec<String> = Vec::new();
-        // 1: Catalog, 2: Pages, 3: Font (Helvetica), 4: Info
-        objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
-        let page_count = page_texts.len();
-        let mut kids = Vec::new();
-        for i in 0..page_count {
-            kids.push(format!("{} 0 R", 5 + i * 2));
-        }
-        objects.push(format!(
-            "<< /Type /Pages /Kids [{}] /Count {} >>",
-            kids.join(" "),
-            page_count
-        ));
-        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
-        objects.push("<< /Title (Omni Test Spec) /Author (Omni Author) >>".into());
-
-        for (i, text) in page_texts.iter().enumerate() {
-            let page_obj_num = 5 + i * 2;
-            let content_obj_num = page_obj_num + 1;
-            let stream = format!("BT /F1 24 Tf 72 720 Td ({text}) Tj ET");
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
-            ));
-            objects.push(format!(
-                "<< /Length {} >>\nstream\n{stream}\nendstream",
-                stream.len()
-            ));
-        }
-
-        let mut pdf = Vec::new();
-        pdf.extend_from_slice(b"%PDF-1.4\n");
-        let mut offsets = vec![0usize];
-        for (idx, body) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", idx + 1).as_bytes());
-        }
-        let xref_offset = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        pdf.extend_from_slice(b"0000000000 65535 f \n");
-        for &off in &offsets[1..] {
-            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+        build_searchable_test_pdf_with_info(
+            page_texts,
+            "<< /Title (Omni Test Spec) /Author (Omni Author) >>",
+        )
     }
 
     #[::core::prelude::v1::test]
@@ -11608,13 +11619,8 @@ mod tests {
     #[gpui::test]
     fn signature_capture_save_places_undoably_and_stays_encrypted(cx: &mut gpui::TestAppContext) {
         use crate::viewer_commands::PdfCommand;
-        use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
-        struct TestKey([u8; 32]);
-        impl SignatureKeyProvider for TestKey {
-            fn master_key(&self) -> Result<[u8; 32], String> {
-                Ok(self.0)
-            }
-        }
+        use omni_core::signature_store::SignatureStore;
+        use signatures::TestKey;
         let store_dir =
             std::env::temp_dir().join(format!("omni-pdf-sig-ui-{}", std::process::id()));
         let _ = fs::remove_dir_all(&store_dir);

@@ -4,6 +4,7 @@
 //! stays in memory and leaves only through the one-shot sender. Nothing
 //! touches the camera until one of those commands runs.
 
+use crate::device_native::rect;
 use std::cell::RefCell;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +22,7 @@ use objc2_av_foundation::{
     AVCaptureVideoPreviewLayer, AVMediaTypeVideo, AVVideoCodecKey, AVVideoCodecTypeJPEG,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString,
+    MainThreadMarker, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString,
 };
 use omni_core::device_import::{
     CameraAccess, CameraGate, DeviceOutcome, DeviceSource, camera_gate, camera_permission_notice,
@@ -280,10 +280,6 @@ pub(crate) fn start(window: &NSWindow, reply: oneshot::Sender<DeviceOutcome>) {
         return;
     }
     present(window, reply);
-}
-
-fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
-    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
 }
 
 fn present(window: &NSWindow, reply: oneshot::Sender<DeviceOutcome>) {

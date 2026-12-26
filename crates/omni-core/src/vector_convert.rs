@@ -183,7 +183,7 @@ fn cad(
     Ok(note)
 }
 
-fn int(values: &OptionValues, key: &str, default: i64) -> i64 {
+pub(crate) fn int(values: &OptionValues, key: &str, default: i64) -> i64 {
     values
         .get(key)
         .and_then(OptionValue::as_int)

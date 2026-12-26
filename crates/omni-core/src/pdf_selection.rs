@@ -28,7 +28,7 @@ impl SelectionRect {
         self.x + self.w / 2.0
     }
 
-    fn union(&self, other: &SelectionRect) -> SelectionRect {
+    pub(crate) fn union(&self, other: &SelectionRect) -> SelectionRect {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
         SelectionRect {
@@ -195,27 +195,23 @@ pub fn selection_rects(layout: &PageTextLayout, selection: Selection) -> Vec<Lin
         if c.index < selection.start || c.index >= selection.end {
             continue;
         }
+        let scalar_len = layout.text[c.index..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
         match &mut run {
             Some((line, rect, prev, prev_len))
                 if *line == c.line && c.index == *prev + *prev_len =>
             {
                 *rect = rect.union(&c.rect);
                 *prev = c.index;
-                *prev_len = layout.text[c.index..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
+                *prev_len = scalar_len;
             }
             _ => {
                 if let Some((line, rect, _, _)) = run.take() {
                     rects.push(LineRect { line, rect });
                 }
-                let scalar_len = layout.text[c.index..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
                 run = Some((c.line, c.rect, c.index, scalar_len));
             }
         }

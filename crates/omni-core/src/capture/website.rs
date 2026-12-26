@@ -1,12 +1,13 @@
 //! Capture Website URL… (#642): the address rules, the form and the bounds.
 //! `omni-pane` loads the page in an isolated, non-persistent web view.
 
-use super::{CaptureSetup, UNAVAILABLE, choice, targets as shot_targets};
+use super::{CaptureSetup, UNAVAILABLE, targets as shot_targets, window_size};
 use crate::convert::{
     EngineAvailability, EngineTier, FormatId, OperationKind, OptionField, OptionKind, OptionSchema,
     OptionValue, OptionValues, RouteProvider, TargetOption, ValidationError, VisibilityCondition,
 };
 use crate::media_transforms::exceeds_pixel_cap;
+use crate::web_pdf::choice;
 use crate::web_pdf::{self, PageSetup};
 
 /// Longest post-load settle delay, in seconds.
@@ -106,13 +107,11 @@ pub fn from_values(
         _ => "desktop",
     };
     let viewport = match preset {
-        "tablet" => (768, 1024),
-        "mobile" => (390, 844),
         "custom" => (
             side("width", "Width", 1440)?,
             side("height", "Height", 900)?,
         ),
-        _ => (1440, 900),
+        preset => window_size(preset),
     };
     let delay = int("delay", 0);
     if !(0..=MAX_DELAY_SECONDS).contains(&delay) {

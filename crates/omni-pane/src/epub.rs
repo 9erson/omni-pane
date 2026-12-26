@@ -406,7 +406,12 @@ impl EpubView {
             | EpubCommand::CycleFontFamily
             | EpubCommand::CycleAppearance => return,
         }
-        // A chapter switch clears the text selection (#394).
+        self.show_chapter(cx);
+    }
+
+    /// Load the chapter the reader now points at. A chapter switch clears
+    /// the text selection (#394).
+    fn show_chapter(&mut self, cx: &mut Context<Self>) {
         self.epub_sel.clear();
         self.epub_sel_drag = false;
         self.fetch_chapter(cx);
@@ -420,12 +425,7 @@ impl EpubView {
             return;
         };
         reader.select(index);
-        // A chapter switch clears the text selection (#394).
-        self.epub_sel.clear();
-        self.epub_sel_drag = false;
-        self.fetch_chapter(cx);
-        self.schedule_position_save_if_dirty(cx);
-        cx.notify();
+        self.show_chapter(cx);
     }
 
     /// #395: flip the per-tab focused reading mode through the shared
@@ -517,12 +517,7 @@ impl EpubView {
                     prefs.last_scroll_offset =
                         f32::from((-this.epub_scroll.offset().y).max(px(0.)));
                 }
-                let path = this.shell.watch.path().to_owned();
-                let canonical = path.canonicalize().unwrap_or(path);
-                let sidecar = omni_core::epub_prefs::sidecar_path(
-                    &crate::files::reader_prefs_dir(),
-                    &canonical,
-                );
+                let sidecar = this.sidecar();
                 if let Err(error) = omni_core::epub_prefs::save_reader_prefs(&sidecar, &prefs) {
                     // A failed save never surfaces as a blocker: the
                     // in-memory preferences still rule the surface.
@@ -950,104 +945,34 @@ impl EpubView {
         // the mode while the pager controls fade away. Every entry point
         // rides the same registry commands as the default surface.
         let has_selection = self.epub_selection_live();
+        let paging = bar("epub-controls")
+            .child(
+                verb("Previous", EpubCommand::PreviousChapter, cx).disabled(!reader.can_previous()),
+            )
+            .child(picker)
+            .child(verb("Next", EpubCommand::NextChapter, cx).disabled(!reader.can_next()));
         let nav = if reader.focused {
-            bar("epub-controls")
+            paging
                 .child(
-                    button("Previous", cx, |this, w, cx| {
-                        this.run(
-                            Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
-                            w,
-                            cx,
-                        )
-                    })
-                    .disabled(!reader.can_previous()),
+                    verb("Copy Selection", EpubCommand::CopySelection, cx).disabled(!has_selection),
                 )
-                .child(picker)
-                .child(
-                    button("Next", cx, |this, w, cx| {
-                        this.run(
-                            Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
-                            w,
-                            cx,
-                        )
-                    })
-                    .disabled(!reader.can_next()),
-                )
-                .child(
-                    button("Copy Selection", cx, |this, w, cx| {
-                        this.run(
-                            Command::Viewer(ViewerCommand::Epub(EpubCommand::CopySelection)),
-                            w,
-                            cx,
-                        )
-                    })
-                    .disabled(!has_selection),
-                )
-                .child(button("Exit Focus", cx, |this, w, cx| {
-                    this.run(
-                        Command::Viewer(ViewerCommand::Epub(EpubCommand::ToggleFocusedReading)),
-                        w,
-                        cx,
-                    )
-                }))
+                .child(verb("Exit Focus", EpubCommand::ToggleFocusedReading, cx))
         } else {
-            let mut nav = bar("epub-controls")
-                .child(
-                    button("Previous", cx, |this, w, cx| {
-                        this.run(
-                            Command::Viewer(ViewerCommand::Epub(EpubCommand::PreviousChapter)),
-                            w,
-                            cx,
-                        )
-                    })
-                    .disabled(!reader.can_previous()),
-                )
-                .child(picker)
-                .child(
-                    button("Next", cx, |this, w, cx| {
-                        this.run(
-                            Command::Viewer(ViewerCommand::Epub(EpubCommand::NextChapter)),
-                            w,
-                            cx,
-                        )
-                    })
-                    .disabled(!reader.can_next()),
-                )
+            let mut nav = paging
                 .child(button("Auto", cx, |this, w, cx| this.load(w, cx)))
                 .child(button("Hex", cx, |this, w, cx| this.show_hex(w, cx)))
                 .child(button("Refresh", cx, |this, w, cx| this.load(w, cx)));
             // #384: Export PDF rides the same registry command as the keyboard,
             // palette and context menu, so every entry point stays identical.
-            nav = nav.child(
-                button("Export PDF", cx, |this, w, cx| {
-                    this.run(
-                        Command::Viewer(ViewerCommand::Epub(EpubCommand::ExportPdf)),
-                        w,
-                        cx,
-                    )
-                })
-                .disabled(!navigable),
-            );
+            nav = nav.child(verb("Export PDF", EpubCommand::ExportPdf, cx).disabled(!navigable));
             // #396: per-book reader preferences ride the same registry
             // commands as every other entry point — bounded size stepping,
             // family cycling within the installed list, and the
             // Light/Dark/Sepia reader appearance.
             let prefs = &reader.prefs;
             nav = nav
-                .child(button("A−", cx, |this, w, cx| {
-                    this.run(
-                        Command::Viewer(ViewerCommand::Epub(EpubCommand::DecreaseFontSize)),
-                        w,
-                        cx,
-                    )
-                }))
-                .child(button("A+", cx, |this, w, cx| {
-                    this.run(
-                        Command::Viewer(ViewerCommand::Epub(EpubCommand::IncreaseFontSize)),
-                        w,
-                        cx,
-                    )
-                }))
+                .child(verb("A−", EpubCommand::DecreaseFontSize, cx))
+                .child(verb("A+", EpubCommand::IncreaseFontSize, cx))
                 .child(
                     crate::ui::labeled_button("reader-font", gpui_component::Size::Small)
                         .label(format!("Font: {}", prefs.font_family))
@@ -1433,6 +1358,13 @@ fn button(
     crate::ui::labeled_button(label, gpui_component::Size::Small)
         .label(label)
         .on_click(cx.listener(move |this, _, w, cx| run(this, w, cx)))
+}
+
+/// A toolbar button that runs a reader verb through the command registry.
+fn verb(label: &'static str, command: EpubCommand, cx: &Context<EpubView>) -> Button {
+    button(label, cx, move |this, w, cx| {
+        this.run(Command::Viewer(ViewerCommand::Epub(command)), w, cx)
+    })
 }
 
 fn bar(id: &'static str) -> impl IntoElement + ParentElement {

@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use super::{Corner, NumberAt, pdf};
 use crate::convert::Secret;
-use crate::pdf_assembly::{Assembly, Source};
+use crate::pdf_assembly::Source;
 use crate::pdf_compress::{self, Settings};
 use crate::pdf_flatten::FlattenMode;
 use crate::pdf_permissions::PermissionPlan;
 use crate::pdf_split::{self, SplitMode};
 use crate::pdf_stamp::{self, FontChoice, HeaderFooter, Rewrite, Watermark};
-use crate::watermark::{Anchor, Mark, Placement, WatermarkSpec};
+use crate::watermark::{Mark, Placement, WatermarkSpec};
 
 /// Flattening needs PDFium, which the app owns; it supplies this.
 pub type PdfFlattener =
@@ -51,12 +51,7 @@ pub(super) struct StepContext<'a> {
 }
 
 fn stamp_watermark(bytes: &[u8], text: &str, corner: Corner) -> Result<Vec<u8>, String> {
-    let anchor = match corner {
-        Corner::TopLeft => Anchor::TopLeft,
-        Corner::TopRight => Anchor::TopRight,
-        Corner::BottomLeft => Anchor::BottomLeft,
-        Corner::BottomRight => Anchor::BottomRight,
-    };
+    let anchor = super::run::corner_anchor(corner);
     let spec = Watermark::from_raster(&WatermarkSpec {
         mark: Mark::Text {
             content: text.to_owned(),
@@ -156,9 +151,7 @@ pub(super) fn split(
         .into_iter()
         .map(|part| {
             check()?;
-            let mut assembly = Assembly::default();
-            assembly.append(&source, &part.pages, None)?;
-            Ok((part.name, assembly.finish()?))
+            Ok((part.name, crate::pdf_split::build(&source, &part.pages)?))
         })
         .collect::<Result<_, String>>()?;
     Ok((parts, source.losses().into_iter().collect()))

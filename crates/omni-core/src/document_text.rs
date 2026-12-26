@@ -1406,31 +1406,11 @@ mod tests {
                 para(vec![Run::plain("first "), Run::plain("line")]),
                 Block::Table {
                     source: Default::default(),
-                    rows: vec![vec![
-                        Cell {
-                            paragraphs: vec![
-                                Paragraph {
-                                    source: Default::default(),
-                                    runs: vec![Run::plain("a")],
-                                    list: None,
-                                },
-                                cell_paragraph("b"),
-                            ],
-                        },
-                        cell(&["c"]),
-                    ]],
+                    rows: vec![vec![cell(&["a", "b"]), cell(&["c"])]],
                 },
             ],
         };
         assert_eq!(plain_text(&doc), "Title\n\nfirst line\n\na\nb\tc");
-    }
-
-    fn cell_paragraph(text: &str) -> Paragraph {
-        Paragraph {
-            source: Default::default(),
-            runs: vec![Run::plain(text)],
-            list: None,
-        }
     }
 
     #[test]

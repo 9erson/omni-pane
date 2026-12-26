@@ -10,6 +10,7 @@
 //! provably aimed at the background pane's tab: its zoom changes while the
 //! foreground pane's twin stays untouched, and the pane activates first.
 
+use crate::accessibility_tree::run_in_window;
 use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::{Id, MediaState, Resource, Session, Store, ZoomState};
@@ -48,22 +49,6 @@ fn image_workspace(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity
     cx.run_until_parked();
     let workspace = slot.borrow().clone().expect("workspace captured");
     (window, workspace)
-}
-
-/// Dispatch a command through the same window the workspace renders in.
-fn run_in_window(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(command, window, cx);
-            });
-        })
-        .unwrap();
 }
 
 /// The image viewer's persisted zoom for one tab's view.

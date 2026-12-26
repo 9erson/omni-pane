@@ -102,11 +102,7 @@ pub(super) fn extract_fields_in_worker(doc: &PdfDocument<'_>) -> Vec<FormField> 
                         && !group_off;
                     (None, checked, Vec::new())
                 }
-                FormFieldKind::ComboBox => {
-                    let (value, options) = choice_state(field);
-                    (value.filter(|v| !v.is_empty()), false, options)
-                }
-                FormFieldKind::ListBox => {
+                FormFieldKind::ComboBox | FormFieldKind::ListBox => {
                     let (value, options) = choice_state(field);
                     (value.filter(|v| !v.is_empty()), false, options)
                 }

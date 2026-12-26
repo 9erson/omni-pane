@@ -304,10 +304,7 @@ impl Patch<'_> {
         let origin = origin.filter(|(_, before)| before.runs().is_some());
         let (node, level) = match origin {
             Some((node, _)) => {
-                let copy = self.tree.copy_shallow(node);
-                for name in ["xml:id", "text:id", "text:start-value"] {
-                    self.tree.remove_attr(copy, name);
-                }
+                let copy = self.split_copy(node);
                 let current = self.tree.is(copy, NS_TEXT, "h").then(|| {
                     self.tree
                         .attr(copy, "text:outline-level")
@@ -491,7 +488,8 @@ impl Patch<'_> {
 
     // -- Lists -------------------------------------------------------------
 
-    /// Copies an ancestor for the second half of a split.
+    /// Copies an element without its identity: a paragraph beside another, or an
+    /// ancestor for the second half of a split.
     fn split_copy(&mut self, node: NodeId) -> NodeId {
         let copy = self.tree.copy_shallow(node);
         for name in ["xml:id", "text:id", "text:start-value"] {

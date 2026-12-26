@@ -75,11 +75,7 @@ impl InspectorTargetState {
     /// Called when another tab activates. Clears the override unless pinned.
     /// Returns `true` if the override was cleared.
     pub fn on_tab_activated(&mut self) -> bool {
-        if self.pinned || self.current.is_none() {
-            return false;
-        }
-        self.current = None;
-        true
+        self.on_explorer_selection_changed()
     }
 
     /// Return to follow-the-active-tab mode, releasing any pin while keeping

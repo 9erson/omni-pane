@@ -4,18 +4,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::test_support::{patch, read, staged};
 use super::video::{self, VideoKind};
 use super::*;
 use crate::jobs::JobStage;
 use crate::tools::{Tool, ToolCapabilities, ToolId, ToolProbe, ToolRegistry};
-
-fn patch(fields: &[(EditField, &str)]) -> MetadataPatch {
-    let mut patch = MetadataPatch::default();
-    for (field, value) in fields {
-        patch.set(*field, value);
-    }
-    patch
-}
 
 fn values(fields: &[(EditField, &str)]) -> BTreeMap<EditField, String> {
     fields.iter().map(|(f, v)| (*f, (*v).to_owned())).collect()
@@ -146,16 +139,6 @@ fn hashes(path: &Path) -> Vec<u8> {
         .stdout
 }
 
-fn staged(source: &Path, patch: &MetadataPatch) -> Result<(JobStage, PathBuf), String> {
-    let stage = JobStage::beside(source).unwrap();
-    let staged = stage_edited(source, patch, native_image_writer(), &stage)?;
-    Ok((stage, staged))
-}
-
-fn read(path: &Path) -> BTreeMap<EditField, String> {
-    read_editable(path, native_image_writer()).unwrap()
-}
-
 #[test]
 fn every_container_is_retagged_without_touching_its_streams() {
     let dir = tempfile::tempdir().unwrap();
@@ -265,20 +248,8 @@ fn a_strip_drops_subtitle_tracks_and_chapters() {
 
 #[test]
 fn a_location_exiftool_still_reports_refuses_the_strip() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("exiftool");
-    let log = dir.path().join("log");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nfor a; do case $a in -json) echo '[{{\"UserData:LocationInformation\":\"home\"}}]'; exit 0;; esac; done\n\
-             printf '%s\\n' \"$@\" >> '{}'\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (script, log) = fake_exiftool(dir.path(), r#""UserData:LocationInformation":"home""#, "");
     let tools = ToolRegistry::new(FakeExifTool(script));
     let engines = Engines {
         images: native_image_writer(),
@@ -378,20 +349,12 @@ impl ToolProbe for FakeExifTool {
 
 #[test]
 fn exiftool_only_ever_writes_the_private_copy() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("exiftool");
-    let log = dir.path().join("log");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nfor a; do case $a in -json) echo '[{{\"XMP-dc:Creator\":\"Ann\"}}]'; exit 0;; esac; done\n\
-             printf '%s\\n' \"$@\" >> '{}'\nfor a; do last=$a; done\nprintf edited >> \"$last\"\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (script, log) = fake_exiftool(
+        dir.path(),
+        r#""XMP-dc:Creator":"Ann""#,
+        "for a; do last=$a; done\nprintf edited >> \"$last\"\n",
+    );
     let tools = ToolRegistry::new(FakeExifTool(script));
     let engines = Engines {
         images: native_image_writer(),
@@ -420,4 +383,23 @@ fn exiftool_only_ever_writes_the_private_copy() {
     let change = patch(&[(EditField::Author, "Bea")]);
     let stage = JobStage::beside(&source).unwrap();
     assert!(stage_edited_with(&source, &change, &engines, &stage).is_err());
+}
+
+/// An executable `exiftool` stand-in that answers every `-json` probe with
+/// `json` and appends each other call's arguments to a log file.
+fn fake_exiftool(dir: &std::path::Path, json: &str, tail: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("exiftool");
+    let log = dir.join("log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a; do case $a in -json) echo '[{{{json}}}]'; exit 0;; esac; done\n\
+             printf '%s\\n' \"$@\" >> '{}'\n{tail}",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
 }

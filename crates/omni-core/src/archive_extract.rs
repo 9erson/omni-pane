@@ -1219,6 +1219,59 @@ fn run_stamped(
     Ok(runner.out)
 }
 
+/// Shared unpack/output helpers for the archive test modules.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::extract_whole;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    /// Unpack `archive` into a scratch dir and map every extracted file's
+    /// name to its bytes. Fails the test when any member failed.
+    pub(crate) fn unpack(
+        archive: &Path,
+        password: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let dir = tempfile::tempdir().unwrap();
+        let run = extract_whole(
+            archive,
+            dir.path(),
+            password,
+            &Default::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(run.failed(), 0, "{:?}", run.outcomes);
+        let mut found = BTreeMap::new();
+        let mut folders = vec![dir.path().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(dir.path()).unwrap().to_string_lossy();
+                if path.is_dir() {
+                    folders.push(path.clone());
+                } else {
+                    found.insert(name.into_owned(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    /// Every entry of `dir`, sorted.
+    pub(crate) fn sorted_dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

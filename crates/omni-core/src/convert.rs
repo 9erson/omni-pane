@@ -26,6 +26,7 @@ use crate::audio_edit::convert::Target as AudioTarget;
 use crate::export::Export;
 use crate::tools::{Detection, ToolCapabilities, ToolId};
 use crate::vector_convert::VectorOp;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Coarse category grouping for formats in the registry.
@@ -881,26 +882,22 @@ impl SourceInfo {
 
     /// Source metadata for an open text editor tab (including unsaved scratchpads).
     pub fn for_editor(path: Option<&Path>, is_json_text: bool) -> Self {
-        let format = if is_json_text {
-            FormatId::Json
-        } else {
-            path.and_then(FormatId::from_path)
-                .filter(|f| f.category() != FormatCategory::Presentation)
-                .unwrap_or(FormatId::PlainText)
-        };
-        let mut info = Self::new(format).with_json_text(is_json_text);
-        info.path = path.map(Path::to_path_buf);
-        info.in_editor = true;
-        info
+        Self::editor(path, is_json_text, path.and_then(FormatId::from_path))
     }
 
     /// Extension-only editor [`SourceInfo`] with zero disk I/O for palette gating.
     pub fn for_editor_hint(path: Option<&Path>, is_json_text: bool) -> Self {
+        let detected = path
+            .and_then(|p| p.extension().and_then(|e| e.to_str()))
+            .and_then(FormatId::from_extension);
+        Self::editor(path, is_json_text, detected)
+    }
+
+    fn editor(path: Option<&Path>, is_json_text: bool, detected: Option<FormatId>) -> Self {
         let format = if is_json_text {
             FormatId::Json
         } else {
-            path.and_then(|p| p.extension().and_then(|e| e.to_str()))
-                .and_then(FormatId::from_extension)
+            detected
                 .filter(|f| f.category() != FormatCategory::Presentation)
                 .unwrap_or(FormatId::PlainText)
         };
@@ -1897,19 +1894,7 @@ pub fn preview_suffixed_name(
 }
 
 fn first_free(source: &Path, wanted: PathBuf) -> PathBuf {
-    if wanted != source && wanted.symlink_metadata().is_err() {
-        return wanted;
-    }
-    let (stem, ext) = crate::archive_convert::split_name(&wanted);
-    let ext = ext.unwrap_or_default();
-    let parent = wanted.parent().unwrap_or_else(|| Path::new(""));
-    for n in 1..10_000u32 {
-        let candidate = parent.join(format!("{stem}-{n}.{ext}"));
-        if candidate != source && candidate.symlink_metadata().is_err() {
-            return candidate;
-        }
-    }
-    wanted
+    batch::claim_free(&wanted, &mut BTreeSet::from([source.to_path_buf()]))
 }
 
 /// Collision-free sibling filename (basename only) for display in `ConvertSheet`.

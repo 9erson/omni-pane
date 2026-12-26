@@ -2,11 +2,12 @@
 //! RGBA pixels. Shared by `Watermark Image…`, batch jobs and the pipeline
 //! watermark step (#637).
 
+use crate::vector_convert::int;
 use std::path::{Path, PathBuf};
 
 use image::{Rgba, RgbaImage, imageops};
 
-use crate::convert::{OptionValue, OptionValues, ValidationError, parse_color_hex};
+use crate::convert::{OptionValues, ValidationError, parse_color_hex};
 use crate::image_markup::draw_text;
 use crate::media_transforms::{
     SourceImageFormat, decode_native_image, decode_upright, exceeds_pixel_cap, source_format_for,
@@ -313,13 +314,6 @@ fn sample(image: &RgbaImage, x: f32, y: f32) -> Rgba<u8> {
         channel(2),
         sum[3].round().clamp(0.0, 255.0) as u8,
     ])
-}
-
-fn int(values: &OptionValues, key: &str, default: i64) -> i64 {
-    values
-        .get(key)
-        .and_then(OptionValue::as_int)
-        .unwrap_or(default)
 }
 
 fn string<'a>(values: &'a OptionValues, key: &str) -> &'a str {

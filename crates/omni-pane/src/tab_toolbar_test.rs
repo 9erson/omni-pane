@@ -72,6 +72,10 @@ pub(crate) fn write_wav(path: &std::path::Path) {
 }
 
 pub(crate) fn write_minimal_docx(path: &std::path::Path) {
+    write_docx(path, "Toolbar doc");
+}
+
+pub(crate) fn write_docx(path: &std::path::Path, text: &str) {
     use std::io::Write as _;
     let file = std::fs::File::create(path).unwrap();
     let mut zip = zip::ZipWriter::new(file);
@@ -80,7 +84,7 @@ pub(crate) fn write_minimal_docx(path: &std::path::Path) {
         zip::write::SimpleFileOptions::default(),
     )
     .unwrap();
-    zip.write_all(crate::docx_edit::build_document_xml("Toolbar doc").as_bytes())
+    zip.write_all(crate::docx_edit::build_document_xml(text).as_bytes())
         .unwrap();
     zip.finish().unwrap();
 }

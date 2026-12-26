@@ -244,18 +244,29 @@ pub struct Pin {
     pub color: [u8; 4],
 }
 
-fn stamp_pin(size: usize, sx: f32, sy: f32, mut plot: impl FnMut(usize)) {
-    let (cx, cy) = (sx.round() as isize, sy.round() as isize);
-    const RADIUS: isize = 3;
-    for dy in -RADIUS..=RADIUS {
-        for dx in -RADIUS..=RADIUS {
+/// Fill a clipped disc of `radius` pixels around an integer center through
+/// `plot`, one frame index per pixel.
+pub(super) fn stamp_disc(
+    size: usize,
+    cx: isize,
+    cy: isize,
+    radius: isize,
+    mut plot: impl FnMut(usize),
+) {
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
             let (x, y) = (cx.saturating_add(dx), cy.saturating_add(dy));
             let inside = (0..size as isize).contains(&x) && (0..size as isize).contains(&y);
-            if inside && dx * dx + dy * dy <= RADIUS * RADIUS {
+            if inside && dx * dx + dy * dy <= radius * radius {
                 plot(y as usize * size + x as usize);
             }
         }
     }
+}
+
+/// Stamp one pin: a rounded, clipped disc of the pin color.
+fn stamp_pin(size: usize, sx: f32, sy: f32, plot: impl FnMut(usize)) {
+    stamp_disc(size, sx.round() as isize, sy.round() as isize, 3, plot)
 }
 
 /// Pins over a frame some other renderer drew with this camera. `solid`
@@ -465,14 +476,10 @@ impl Mesh {
             return None;
         }
         let (origin, dir, eye) = camera.view_ray(px, py, size);
-        let rotate = camera.rotation();
+        let to_view = camera.to_view(self.center, self.radius);
         let mut best: Option<(f32, [Point; 3])> = None;
         for triangle in &self.triangles {
-            let view = triangle.map(|p| {
-                rotate(std::array::from_fn(|i| {
-                    (p[i] - self.center[i]) / self.radius - camera.target[i]
-                }))
-            });
+            let view = triangle.map(|p| to_view(p));
             let Some(s) = intersect(origin, dir, view) else {
                 continue;
             };
@@ -512,9 +519,7 @@ pub struct Hit {
 }
 
 fn lighting([a, b, c]: [Point; 3], sign: f32, tint: Option<[u8; 4]>) -> [u8; 4] {
-    let [x, y, z] = std::array::from_fn(|i| b[i] - a[i]);
-    let [u, v, w] = std::array::from_fn(|i| c[i] - a[i]);
-    let (nx, ny, nz) = (y * w - z * v, z * u - x * w, x * v - y * u);
+    let [nx, ny, nz] = cross(sub(b, a), sub(c, a));
     let diffuse = (sign * (-0.4 * nx + 0.6 * ny + 0.69 * nz) / nx.hypot(ny).hypot(nz)).max(0.);
     let l = 0.35 + 0.65 * diffuse;
     let (r, g, b) = tint.map_or((155., 200., 248.), |t| {

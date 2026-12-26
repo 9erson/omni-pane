@@ -846,10 +846,11 @@ fn collapse_space(text: &str, space: &mut bool) -> String {
 
 /// Unique temp path beside `path` for an atomic save: pid plus an
 /// invocation counter, so overlapping saves never share one temp file.
-fn unique_temp_path(path: &Path) -> PathBuf {
+/// A private sibling temp name: `<label>-<pid>-<serial>.omni-tmp`.
+pub fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     path.with_extension(format!(
-        "odt-{}-{}.omni-tmp",
+        "{label}-{}-{}.omni-tmp",
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ))
@@ -859,7 +860,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 /// on validation failure or a collision with another save.
 fn staged<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Result<T> {
     use std::os::unix::fs::OpenOptionsExt;
-    let temp = unique_temp_path(path);
+    let temp = unique_temp_path(path, "odt");
     let file = File::options()
         .write(true)
         .create_new(true)

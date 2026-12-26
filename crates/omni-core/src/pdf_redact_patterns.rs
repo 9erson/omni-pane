@@ -360,43 +360,35 @@ impl Terms<'_> {
         }
     }
 
-    fn text(&mut self, text: &str, place: &'static str) {
+    /// Record every term that `count` finds, by index, in `place`.
+    fn count_each(&mut self, place: &'static str, count: impl Fn(&Self, usize) -> usize) {
         for i in 0..self.list.len() {
-            let count = self.occurrences(i, text);
+            let count = count(self, i);
             if count > 0 {
                 self.record(i, place, count);
             }
         }
+    }
+
+    fn text(&mut self, text: &str, place: &'static str) {
+        self.count_each(place, |terms, i| terms.occurrences(i, text));
     }
 
     fn bytes(&mut self, data: &[u8], place: &'static str) {
-        for i in 0..self.list.len() {
-            let count = self.byte_occurrences(i, data);
-            if count > 0 {
-                self.record(i, place, count);
-            }
-        }
+        self.count_each(place, |terms, i| terms.byte_occurrences(i, data));
     }
 
     fn string(&mut self, bytes: &[u8], place: &'static str) {
-        for i in 0..self.list.len() {
-            let count = self.string_occurrences(i, bytes);
-            if count > 0 {
-                self.record(i, place, count);
-            }
-        }
+        self.count_each(place, |terms, i| terms.string_occurrences(i, bytes));
     }
 
     /// One page or form stream: its strings joined, and its raw bytes.
     fn content(&mut self, data: &[u8], shown: &[u8]) {
-        for i in 0..self.list.len() {
-            let count = self
+        self.count_each(PAGE_CONTENT, |terms, i| {
+            terms
                 .string_occurrences(i, shown)
-                .max(self.byte_occurrences(i, data));
-            if count > 0 {
-                self.record(i, PAGE_CONTENT, count);
-            }
-        }
+                .max(terms.byte_occurrences(i, data))
+        });
     }
 
     fn object(&mut self, object: &Object, depth: u8) -> Result<(), String> {

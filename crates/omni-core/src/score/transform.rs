@@ -54,12 +54,18 @@ impl Transform {
 /// numbered when that name is taken. The text is `draft`, for a document
 /// being edited, else what the file holds.
 pub fn transform_job(source: PathBuf, transform: Transform, draft: Option<String>) -> Job {
-    sibling_job(source, transform.title(), draft, move |_, source, text| {
-        let (suffix, text) = apply(text, &transform)?;
-        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-        let name = format!("{stem}-{suffix}.musicxml");
-        Ok((source.with_file_name(name), text.into_bytes()))
-    })
+    sibling_job(
+        crate::jobs::JobKind::Convert,
+        source,
+        transform.title(),
+        draft,
+        move |_, source: &std::path::Path, text| {
+            let (suffix, text) = apply(text, &transform)?;
+            let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+            let name = format!("{stem}-{suffix}.musicxml");
+            Ok((source.with_file_name(name), text.into_bytes()))
+        },
+    )
 }
 
 /// The file name suffix and the text of the changed score.

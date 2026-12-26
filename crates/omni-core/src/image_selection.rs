@@ -496,23 +496,15 @@ impl ImageSelection {
     /// shrinks with the pixels, tolerance is scale-free.
     pub fn scaled(&self, scale: f64) -> Self {
         let shrink = |v: u32| (f64::from(v) * scale).round() as u32;
+        let shrunk = |r: &CropRect| CropRect {
+            x: shrink(r.x),
+            y: shrink(r.y),
+            width: shrink(r.width).max(1),
+            height: shrink(r.height).max(1),
+        };
         let mask = match &self.mask {
-            SelectionMask::Rectangle { rect } => SelectionMask::Rectangle {
-                rect: CropRect {
-                    x: shrink(rect.x),
-                    y: shrink(rect.y),
-                    width: shrink(rect.width).max(1),
-                    height: shrink(rect.height).max(1),
-                },
-            },
-            SelectionMask::Ellipse { rect } => SelectionMask::Ellipse {
-                rect: CropRect {
-                    x: shrink(rect.x),
-                    y: shrink(rect.y),
-                    width: shrink(rect.width).max(1),
-                    height: shrink(rect.height).max(1),
-                },
-            },
+            SelectionMask::Rectangle { rect } => SelectionMask::Rectangle { rect: shrunk(rect) },
+            SelectionMask::Ellipse { rect } => SelectionMask::Ellipse { rect: shrunk(rect) },
             SelectionMask::Polygon { points } => SelectionMask::Polygon {
                 points: points
                     .iter()
@@ -526,12 +518,7 @@ impl ImageSelection {
             } => SelectionMask::Color {
                 seed: (shrink(seed.0), shrink(seed.1)),
                 tolerance: *tolerance,
-                bounds: CropRect {
-                    x: shrink(bounds.x),
-                    y: shrink(bounds.y),
-                    width: shrink(bounds.width).max(1),
-                    height: shrink(bounds.height).max(1),
-                },
+                bounds: shrunk(bounds),
             },
         };
         Self {

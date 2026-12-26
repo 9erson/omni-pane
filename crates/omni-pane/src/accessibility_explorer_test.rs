@@ -1,5 +1,6 @@
 //! What a screen reader finds in the Explorer sidebar and in directory tabs.
 
+use crate::accessibility_tree::announcements;
 use std::path::PathBuf;
 
 use gpui::{
@@ -92,16 +93,6 @@ impl Explorer {
 
 fn number(node: &Node, key: &str) -> u64 {
     node.property(key).as_u64().unwrap()
-}
-
-/// Everything said in live regions.
-fn announcements(tree: &AccessibilityTree) -> Vec<String> {
-    tree.all(Role::Status)
-        .iter()
-        .filter_map(|node| node.property("value").as_str())
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 #[gpui::test]

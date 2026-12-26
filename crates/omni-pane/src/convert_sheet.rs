@@ -491,7 +491,7 @@ fn build_field_inputs(
     for field in &schema.fields {
         let value = values.get(field.key);
         let key = field.key;
-        match field.kind {
+        let (primary, secondary) = match field.kind {
             OptionKind::IntRange { .. } => {
                 let text = value
                     .and_then(OptionValue::as_int)
@@ -500,13 +500,7 @@ fn build_field_inputs(
                 let primary = make_input(text, "", window, cx, move |ws, text, cx| {
                     ws.convert_set_int_text(key, text, cx);
                 });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::FloatRange { .. } => {
                 let text = value
@@ -516,13 +510,7 @@ fn build_field_inputs(
                 let primary = make_input(text, "", window, cx, move |ws, text, cx| {
                     ws.convert_set_float_text(key, text, cx);
                 });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::Secret => {
                 let primary = make_input(
@@ -535,13 +523,7 @@ fn build_field_inputs(
                     },
                 );
                 primary.update(cx, |input, cx| input.set_masked(true, window, cx));
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::Text { placeholder, .. } => {
                 let text = value
@@ -551,13 +533,7 @@ fn build_field_inputs(
                 let primary = make_input(text, placeholder, window, cx, move |ws, text, cx| {
                     ws.convert_set_value(key, OptionValue::Text(text), cx);
                 });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::ColorHex { .. } => {
                 let text = value
@@ -567,13 +543,7 @@ fn build_field_inputs(
                 let primary = make_input(text, "#RRGGBB", window, cx, move |ws, text, cx| {
                     ws.convert_set_value(key, OptionValue::ColorHex(text), cx);
                 });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::PageRange { placeholder, .. } => {
                 let text = value
@@ -583,13 +553,7 @@ fn build_field_inputs(
                 let primary = make_input(text, placeholder, window, cx, move |ws, text, cx| {
                     ws.convert_set_value(key, OptionValue::PageRange(text), cx);
                 });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: None,
-                    },
-                );
+                (primary, None)
             }
             OptionKind::TimeRange { .. } => {
                 let (start, end) = match value {
@@ -614,13 +578,7 @@ fn build_field_inputs(
                         ws.convert_set_time_text(key, false, text, cx);
                     },
                 );
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: Some(secondary),
-                    },
-                );
+                (primary, Some(secondary))
             }
             OptionKind::Dimensions { .. } => {
                 let (w, h) = match value {
@@ -635,16 +593,11 @@ fn build_field_inputs(
                     make_input(h.to_string(), "Height", window, cx, move |ws, text, cx| {
                         ws.convert_set_dim_text(key, false, text, cx);
                     });
-                map.insert(
-                    key,
-                    FieldInputs {
-                        primary,
-                        secondary: Some(secondary),
-                    },
-                );
+                (primary, Some(secondary))
             }
-            OptionKind::Bool { .. } | OptionKind::EnumChoice { .. } => {}
-        }
+            OptionKind::Bool { .. } | OptionKind::EnumChoice { .. } => continue,
+        };
+        map.insert(key, FieldInputs { primary, secondary });
     }
     map
 }

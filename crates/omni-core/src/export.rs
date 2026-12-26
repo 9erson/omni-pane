@@ -359,11 +359,7 @@ pub fn manifest(paths: &[std::path::PathBuf], json: bool) -> Result<Vec<u8>> {
         if json {
             entries.push(serde_json::json!({"name":name,"kind":kind,"bytes":bytes}));
         } else {
-            let name = if name.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-                format!("'{name}")
-            } else {
-                name.to_owned()
-            };
+            let name = crate::metadata_io::neutralize(name.to_owned());
             rows.push(vec![
                 name,
                 kind.to_owned(),

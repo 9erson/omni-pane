@@ -36,21 +36,13 @@ fn launched_files(tag: &str, cx: &mut TestAppContext) -> (PathBuf, Entity<files:
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let state_file = dir.join("explorer-state.json");
-    let (tx, rx) = std::sync::mpsc::channel();
     cx.update(|cx| {
         gpui_component::init(cx);
         files::set_test_state_file(state_file.clone());
     });
     let root = dir.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
-    cx.add_window(move |window, cx| {
-        let f = cx.new(|cx| files::Files::new(vec![root], None, window, cx));
-        tx.send(f.clone()).unwrap();
-        let host = cx.new(|_| Host { files: f.clone() });
-        Root::new(host, window, cx)
-    });
-    cx.run_until_parked();
-    let files = rx.recv().unwrap();
+    let files = relaunch(&state_file, cx);
     // The override must stay set for the whole test: every later
     // `toggle_favorites_group` persists through the same seam.
     (state_file, files)

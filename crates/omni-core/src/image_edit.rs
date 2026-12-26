@@ -199,6 +199,35 @@ pub struct ImageEdits {
     undone: Vec<ImageEditOp>,
 }
 
+/// What one op does to the placed markup: the view ops remap coordinates
+/// exactly like they turn the pixels, and the markup ops edit the list. Crop
+/// needs the canvas size, so each fold handles it.
+fn update_items(op: &ImageEditOp, items: &mut Vec<crate::image_markup::MarkupItem>) {
+    match op {
+        ImageEditOp::RotateCw => *items = items.iter().map(|i| i.turned(1)).collect(),
+        ImageEditOp::RotateCcw => *items = items.iter().map(|i| i.turned(3)).collect(),
+        ImageEditOp::Rotate180 => *items = items.iter().map(|i| i.turned(2)).collect(),
+        ImageEditOp::FlipHorizontal => *items = items.iter().map(|i| i.flipped(true)).collect(),
+        ImageEditOp::FlipVertical => *items = items.iter().map(|i| i.flipped(false)).collect(),
+        ImageEditOp::AddMarkup(item) => {
+            if items.len() < crate::image_markup::MAX_MARKUP_ITEMS {
+                items.push(item.clone());
+            }
+        }
+        ImageEditOp::RemoveMarkup(index) => {
+            if *index < items.len() {
+                items.remove(*index);
+            }
+        }
+        ImageEditOp::ReplaceMarkup { index, item } => {
+            if let Some(slot) = items.get_mut(*index) {
+                *slot = item.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ImageEdits {
     /// A session over a file whose on-disk pixels carry `base`.
     pub fn new(base: ViewOrientation) -> Self {
@@ -366,45 +395,11 @@ impl ImageEdits {
                     let source = (!from_data.is_empty()).then_some(from_data.as_slice());
                     crate::image_colorsync::convert_pixels(&pixels, source, data).unwrap_or(pixels)
                 }
-                ImageEditOp::AddMarkup(item) => {
-                    if items.len() < crate::image_markup::MAX_MARKUP_ITEMS {
-                        items.push(item.clone());
-                    }
-                    pixels
-                }
-                ImageEditOp::RemoveMarkup(index) => {
-                    if *index < items.len() {
-                        items.remove(*index);
-                    }
-                    pixels
-                }
-                ImageEditOp::ReplaceMarkup { index, item } => {
-                    if *index < items.len() {
-                        items[*index] = item.clone();
-                    }
-                    pixels
-                }
+                ImageEditOp::AddMarkup(_)
+                | ImageEditOp::RemoveMarkup(_)
+                | ImageEditOp::ReplaceMarkup { .. } => pixels,
             };
-            // The view ops remap placed items' coordinates exactly like
-            // they turn the pixels.
-            match op {
-                ImageEditOp::RotateCw => {
-                    items = items.iter().map(|i| i.turned(1)).collect();
-                }
-                ImageEditOp::RotateCcw => {
-                    items = items.iter().map(|i| i.turned(3)).collect();
-                }
-                ImageEditOp::Rotate180 => {
-                    items = items.iter().map(|i| i.turned(2)).collect();
-                }
-                ImageEditOp::FlipHorizontal => {
-                    items = items.iter().map(|i| i.flipped(true)).collect();
-                }
-                ImageEditOp::FlipVertical => {
-                    items = items.iter().map(|i| i.flipped(false)).collect();
-                }
-                _ => {}
-            }
+            update_items(op, &mut items);
         }
         crate::image_markup::composite(&mut pixels, &items);
         pixels
@@ -442,21 +437,6 @@ impl ImageEdits {
         let mut size = self.base.display_size(base);
         for op in &self.done {
             match op {
-                ImageEditOp::RotateCw => {
-                    items = items.iter().map(|i| i.turned(1)).collect();
-                }
-                ImageEditOp::RotateCcw => {
-                    items = items.iter().map(|i| i.turned(3)).collect();
-                }
-                ImageEditOp::Rotate180 => {
-                    items = items.iter().map(|i| i.turned(2)).collect();
-                }
-                ImageEditOp::FlipHorizontal => {
-                    items = items.iter().map(|i| i.flipped(true)).collect();
-                }
-                ImageEditOp::FlipVertical => {
-                    items = items.iter().map(|i| i.flipped(false)).collect();
-                }
                 ImageEditOp::Crop { rect } => {
                     let clamped = clamp_crop(*rect, size);
                     let (w, h) = (size.0.max(1), size.1.max(1));
@@ -470,23 +450,7 @@ impl ImageEdits {
                 }
                 // Resampling scales the whole canvas — normalized markup
                 // coordinates ride along unchanged.
-                ImageEditOp::Resize { resample: true, .. } => {}
-                ImageEditOp::AddMarkup(item) => {
-                    if items.len() < crate::image_markup::MAX_MARKUP_ITEMS {
-                        items.push(item.clone());
-                    }
-                }
-                ImageEditOp::RemoveMarkup(index) => {
-                    if *index < items.len() {
-                        items.remove(*index);
-                    }
-                }
-                ImageEditOp::ReplaceMarkup { index, item } => {
-                    if *index < items.len() {
-                        items[*index] = item.clone();
-                    }
-                }
-                _ => {}
+                _ => update_items(op, &mut items),
             }
             size = op.clone().apply_size(size);
         }

@@ -1253,6 +1253,43 @@ impl Workspace {
     }
 }
 
+/// The inspector's picture preview: a bordered box holding `image`, with its
+/// subtitle below when there is one.
+fn thumbnail(image: gpui::Img, subtitle: String, cx: &gpui::App) -> gpui::AnyElement {
+    div()
+        .mt_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .w_full()
+                .h(px(120.))
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(gpui::StyledImage::object_fit(
+                    image.w_full().h_full(),
+                    gpui::ObjectFit::Contain,
+                )),
+        )
+        .when(!subtitle.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate()
+                    .child(subtitle),
+            )
+        })
+        .into_any_element()
+}
+
 fn inspector_value_column(
     i: usize,
     role: crate::inspector::MetadataRowRole,
@@ -1640,86 +1677,25 @@ impl Render for Workspace {
                                 })
                         };
                         let preview_el = preview.map(|p| match p {
-                            crate::tab_view::InspectorPreview::Image { path, subtitle } => div()
-                                .mt_2()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(120.))
-                                        .rounded_md()
-                                        .overflow_hidden()
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .bg(cx.theme().muted)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(gpui::StyledImage::object_fit(
-                                            // The viewer's own copy: GPUI's
-                                            // is keyed by path alone, so it
-                                            // would outlive a save.
-                                            match self
-                                                .views
-                                                .get(&current_id)
-                                                .and_then(|view| view.as_image())
-                                            {
-                                                Some(view) => gpui::img(path)
-                                                    .image_cache(view.read(cx).image_cache()),
-                                                None => gpui::img(path),
-                                            }
-                                            .w_full()
-                                            .h_full(),
-                                            gpui::ObjectFit::Contain,
-                                        )),
-                                )
-                                .when(!subtitle.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(subtitle),
-                                    )
-                                })
-                                .into_any_element(),
+                            crate::tab_view::InspectorPreview::Image { path, subtitle } => {
+                                // The viewer's own copy: GPUI's is keyed by
+                                // path alone, so it would outlive a save.
+                                let image = match self
+                                    .views
+                                    .get(&current_id)
+                                    .and_then(|view| view.as_image())
+                                {
+                                    Some(view) => {
+                                        gpui::img(path).image_cache(view.read(cx).image_cache())
+                                    }
+                                    None => gpui::img(path),
+                                };
+                                thumbnail(image, subtitle, cx)
+                            }
                             // Same thumbnail surface as the path variant, but
                             // drawing an already-rasterized image (#378 SVGs).
                             crate::tab_view::InspectorPreview::RenderImage { image, subtitle } => {
-                                div()
-                                    .mt_2()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(120.))
-                                            .rounded_md()
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().muted)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(gpui::StyledImage::object_fit(
-                                                gpui::img(image).w_full().h_full(),
-                                                gpui::ObjectFit::Contain,
-                                            )),
-                                    )
-                                    .when(!subtitle.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(subtitle),
-                                        )
-                                    })
-                                    .into_any_element()
+                                thumbnail(gpui::img(image), subtitle, cx)
                             }
                             crate::tab_view::InspectorPreview::TextExcerpt {
                                 badge,

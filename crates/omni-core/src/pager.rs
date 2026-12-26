@@ -120,24 +120,17 @@ pub struct EpubTextExport {
 /// (#398): the exported chapter count always, plus skipped-chapter and
 /// truncation notices when they apply.
 pub fn text_export_summary(export: &EpubTextExport) -> String {
+    let plural = |count| if count == 1 { "" } else { "s" };
     let mut out = format!(
         "Exported {} chapter{}",
         export.chapters_exported,
-        if export.chapters_exported == 1 {
-            ""
-        } else {
-            "s"
-        }
+        plural(export.chapters_exported)
     );
     if export.chapters_skipped > 0 {
         out.push_str(&format!(
             " · {} chapter{} skipped",
             export.chapters_skipped,
-            if export.chapters_skipped == 1 {
-                ""
-            } else {
-                "s"
-            }
+            plural(export.chapters_skipped)
         ));
     }
     if export.truncated {

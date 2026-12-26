@@ -1,5 +1,6 @@
 //! Real WebKit loads of a local server on the main thread.
 
+use super::super::tests::turn;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -81,10 +82,6 @@ fn answer(stream: std::net::TcpStream, log: &Seen) {
 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-}
-
-fn turn() {
-    NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
 }
 
 fn page(server: &Server, wait_ms: u64) -> WebsitePage {

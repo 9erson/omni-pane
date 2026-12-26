@@ -179,8 +179,7 @@ impl PdfView {
             page: field("Blank for an invisible signature", false),
             tsa: field("Blank to stay offline", false),
             corner: 0,
-            read_only: read_only_source(&self.path)
-                || fs::metadata(&self.path).is_ok_and(|m| m.permissions().readonly()),
+            read_only: super::permissions::is_read_only_path(&self.path),
             error: None,
         };
         window.focus(&self.shell.focus, cx);

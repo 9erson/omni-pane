@@ -244,6 +244,31 @@ pub struct PdfPageEntry {
     pub form_overlays: Vec<crate::pdf_forms::FormFieldOverlay>,
 }
 
+impl PdfPageEntry {
+    /// An untouched page from `source`.
+    fn new(source: PdfPageSource) -> Self {
+        Self {
+            source,
+            rotation: Rotation::default(),
+            crop: None,
+            shapes: Vec::new(),
+            signatures: Vec::new(),
+            redactions: Vec::new(),
+            form_overlays: Vec::new(),
+        }
+    }
+}
+
+/// The outcomes of an op that moved no page.
+const EDITED: PdfEditOutcome = PdfEditOutcome {
+    changed: true,
+    affected_at: None,
+};
+const UNCHANGED: PdfEditOutcome = PdfEditOutcome {
+    changed: false,
+    affected_at: None,
+};
+
 /// What an applied operation did, so the rail can follow the pages it
 /// moved and skip work for no-ops.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -534,15 +559,7 @@ impl PdfEditSession {
     pub fn original(count: usize) -> Self {
         Self::new(
             (0..count)
-                .map(|i| PdfPageEntry {
-                    source: PdfPageSource::Original(i as u32),
-                    rotation: Rotation::default(),
-                    crop: None,
-                    shapes: Vec::new(),
-                    signatures: Vec::new(),
-                    redactions: Vec::new(),
-                    form_overlays: Vec::new(),
-                })
+                .map(|i| PdfPageEntry::new(PdfPageSource::Original(i as u32)))
                 .collect(),
         )
     }
@@ -659,10 +676,7 @@ impl PdfEditSession {
         let outcome = match op {
             PdfEditOp::Stamp { indices } => {
                 self.rewrite_pages(indices)?;
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::NormalizePageSizes { indices } => {
                 self.rewrite_pages(indices)?;
@@ -705,15 +719,10 @@ impl PdfEditSession {
                 reverse,
             } => {
                 let mut all = self.state.pages.clone();
-                all.extend((0..*count).map(|_| PdfPageEntry {
-                    source: PdfPageSource::Imported { path: path.clone() },
-                    rotation: Rotation::default(),
-                    crop: None,
-                    shapes: Vec::new(),
-                    signatures: Vec::new(),
-                    redactions: Vec::new(),
-                    form_overlays: Vec::new(),
-                }));
+                all.extend(
+                    (0..*count)
+                        .map(|_| PdfPageEntry::new(PdfPageSource::Imported { path: path.clone() })),
+                );
                 let order = interleave_order(self.state.pages.len(), *count, *reverse);
                 self.state.pages = order.iter().map(|&i| all[i].clone()).collect();
                 PdfEditOutcome {
@@ -740,10 +749,7 @@ impl PdfEditSession {
                     .filter(|(i, _)| !removed.contains(i))
                     .map(|(_, entry)| entry)
                     .collect();
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::MovePages { indices, to } => {
                 let indices = normalized(indices, self.state.pages.len())?;
@@ -780,10 +786,7 @@ impl PdfEditSession {
             } => {
                 let indices = normalized(indices, self.state.pages.len())?;
                 if quarter_turns.rem_euclid(4) == 0 {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 for &i in &indices {
                     let entry = &mut self.state.pages[i];
@@ -818,22 +821,10 @@ impl PdfEditSession {
                 if *at > self.state.pages.len() {
                     return Err(format!("Insertion position {} is out of range", at));
                 }
-                self.state.pages.insert(
-                    *at,
-                    PdfPageEntry {
-                        source: PdfPageSource::Blank,
-                        rotation: Rotation::default(),
-                        crop: None,
-                        shapes: Vec::new(),
-                        signatures: Vec::new(),
-                        redactions: Vec::new(),
-                        form_overlays: Vec::new(),
-                    },
-                );
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                self.state
+                    .pages
+                    .insert(*at, PdfPageEntry::new(PdfPageSource::Blank));
+                EDITED
             }
             PdfEditOp::InsertPagesFromFile { at, count, .. } => {
                 if *at > self.state.pages.len() {
@@ -859,10 +850,7 @@ impl PdfEditSession {
                     })
                     .collect::<Vec<_>>();
                 self.state.pages.splice(*at..*at, entries);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             // Markup edits (#442) never move the page list; they bump the
             // epoch so the dirty flag and the shared undo history notice.
@@ -879,10 +867,7 @@ impl PdfEditSession {
                     ));
                 }
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::EditMarkupText { page, contents, .. } => {
                 self.markup_page_bounds(*page)?;
@@ -892,26 +877,17 @@ impl PdfEditSession {
                     ));
                 }
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::RecolorMarkup { page, .. } => {
                 self.markup_page_bounds(*page)?;
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::DeleteMarkup { page, .. } => {
                 self.markup_page_bounds(*page)?;
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             // Shape edits (#443) mutate the page entry's shape list, so
             // they share the markup epoch, the dirty flag and the history
@@ -922,10 +898,7 @@ impl PdfEditSession {
                 validate_shape(shapes.len(), shape)?;
                 shapes.push(shape.clone());
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::EditShape { page, index, shape } => {
                 self.shape_list_mut(*page)?;
@@ -934,18 +907,12 @@ impl PdfEditSession {
                     return Err(format!("Shape {} is out of range", index + 1));
                 }
                 if shapes[*index] == *shape {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 validate_shape(shapes.len() - 1, shape)?;
                 shapes[*index] = shape.clone();
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::DeleteShape { page, index } => {
                 self.shape_list_mut(*page)?;
@@ -955,10 +922,7 @@ impl PdfEditSession {
                 }
                 shapes.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             // Signature edits (#444) mutate the page entry's signature
             // list and share the markup epoch, the dirty flag and the
@@ -969,10 +933,7 @@ impl PdfEditSession {
                 validate_signature(list.len(), placement)?;
                 list.push(placement.clone());
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::EditSignature {
                 page,
@@ -985,18 +946,12 @@ impl PdfEditSession {
                     return Err(format!("Signature {} is out of range", index + 1));
                 }
                 if list[*index] == *placement {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 validate_signature(list.len() - 1, placement)?;
                 list[*index] = placement.clone();
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::DeleteSignature { page, index } => {
                 self.signature_list_mut(*page)?;
@@ -1006,10 +961,7 @@ impl PdfEditSession {
                 }
                 list.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             // Redaction marks (#445) share the baked-markup pipeline with
             // shapes and signatures: session-owned, undoable pre-save, one
@@ -1051,10 +1003,7 @@ impl PdfEditSession {
                 }
                 list.remove(*index);
                 self.state.markup_epoch = self.state.markup_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             // Form filling (#446) shares the markup epoch and history like
             // every other non-structural edit: the value map is the
@@ -1074,10 +1023,7 @@ impl PdfEditSession {
                     ));
                 }
                 if self.state.form_values.get(key) == Some(value) {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 // Radio kids are exclusive: forget the siblings' choices
                 // so picking one again is a real change.
@@ -1090,10 +1036,7 @@ impl PdfEditSession {
                 }
                 self.state.form_values.insert(key.clone(), value.clone());
                 self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::AddFormOverlays { page, overlays } => {
                 self.markup_page_bounds(*page)?;
@@ -1127,16 +1070,10 @@ impl PdfEditSession {
                 let changed =
                     self.state.pages[*page].form_overlays != snapshot.pages[*page].form_overlays;
                 if !changed {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::SetFormOverlayText { page, index, text } => {
                 self.markup_page_bounds(*page)?;
@@ -1150,17 +1087,11 @@ impl PdfEditSession {
                     ));
                 }
                 if list[*index].text == *text {
-                    return Ok(PdfEditOutcome {
-                        changed: false,
-                        affected_at: None,
-                    });
+                    return Ok(UNCHANGED);
                 }
                 list[*index].text = text.clone();
                 self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
             PdfEditOp::DeleteFormOverlay { page, index } => {
                 self.markup_page_bounds(*page)?;
@@ -1170,10 +1101,7 @@ impl PdfEditSession {
                 }
                 list.remove(*index);
                 self.state.form_epoch = self.state.form_epoch.wrapping_add(1);
-                PdfEditOutcome {
-                    changed: true,
-                    affected_at: None,
-                }
+                EDITED
             }
         };
         if !outcome.changed {

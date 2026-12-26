@@ -271,7 +271,7 @@ fn flat_page(doc: &Document, id: ObjectId) -> Result<Dictionary, String> {
     Ok(page)
 }
 
-fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
+pub(crate) fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
     doc.dereference(object).ok().map(|(_, object)| object)
 }
 

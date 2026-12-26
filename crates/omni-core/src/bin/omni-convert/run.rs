@@ -21,8 +21,6 @@ use serde_json::{Value, json};
 use crate::args::Args;
 use crate::report::{self, Failure, Report};
 
-const NOT_ACCEPTED: &str = "Not accepted by this preset";
-
 pub fn convert(args: &Args, report: &mut Report) -> Result<(), Failure> {
     let name = args.to.as_deref().unwrap_or_default();
     let target = target_named(name)
@@ -99,12 +97,7 @@ fn run_batch(
     let caps = registry().rescan();
     let mut sources = sources(args);
     if let Some(preset) = preset {
-        for source in &mut sources {
-            if source.problem.is_none() && source.info.as_ref().is_some_and(|i| !preset.accepts(i))
-            {
-                source.problem = Some(NOT_ACCEPTED.into());
-            }
-        }
+        preset.mark_unaccepted(&mut sources);
     }
     let mut request = BatchRequest {
         operation,

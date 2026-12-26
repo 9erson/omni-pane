@@ -4,19 +4,18 @@
 //! key context (a focused edit input keeps its own ⌘C), and copy dispatch
 //! writes the selection in reading order — silently skipping the no-op.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use crate::accessibility_tree::run_in_window;
+use crate::epub_focus_test::{active_large, palette_rows};
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::{Session, Store};
 
+use crate::Workspace;
 use crate::command_registry::{
     CONTEXT_BINDINGS, KEY_CTX_EPUB, KEY_CTX_EPUB_NON_INPUT, palette_label,
 };
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 fn workspace_on_epub(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Entity<Workspace>) {
     // Per test thread: tests run in parallel and each rewrites its book.
@@ -30,66 +29,8 @@ fn workspace_on_epub(cx: &mut TestAppContext) -> (gpui::WindowHandle<Root>, Enti
     write_epub(&path);
     let path = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(1, Session::default(), vec![path], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path], cx);
     (window, workspace)
-}
-
-fn run_in_window(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(command, window, cx);
-            });
-        })
-        .unwrap();
-}
-
-fn active_large<'a>(
-    workspace: &'a Entity<Workspace>,
-    cx: &'a TestAppContext,
-) -> Option<Entity<crate::epub::EpubView>> {
-    cx.update(|cx| {
-        let tab = workspace.read(cx).state.current();
-        workspace
-            .read(cx)
-            .views
-            .get(&tab)
-            .and_then(|v| v.as_epub().cloned())
-    })
-}
-
-/// The workspace's Commands-mode palette rows (same gate the palette UI
-/// uses), computed against the window.
-fn palette_rows(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-) -> Vec<(String, Command)> {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| workspace.palette_matches(window, cx))
-        })
-        .unwrap()
 }
 
 #[test]

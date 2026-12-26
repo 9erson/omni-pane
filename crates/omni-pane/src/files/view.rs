@@ -997,7 +997,7 @@ impl Files {
     /// misses render the reserved 16pt slot and fill in when the
     /// background task lands, so layout never shifts during load.
     fn icon(&mut self, row: &Row, cx: &mut Context<Self>) -> Option<Arc<Image>> {
-        let key = icons::icon_key(&row.path, row.folder, &row.kind, &icons::home_dir());
+        let key = icons::icon_key(&row.path, row.folder, &row.kind, &crate::home());
         if let Some(image) = self.icons.get(&key) {
             return Some(image.clone());
         }

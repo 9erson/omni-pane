@@ -1,13 +1,9 @@
 //! Windowed tests for archive repack (#649): the archive view and `⌘K` open
 //! `Convert…`, and an Explorer selection repacks as one batch.
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-use gpui::{AppContext as _, TestAppContext};
-use gpui_component::Root;
-use omni_core::Store;
+use gpui::TestAppContext;
 use omni_core::convert::{FormatId, OptionValue, Secret};
 use omni_core::jobs::JobState;
 use omni_core::tools::ToolCapabilities;
@@ -15,7 +11,6 @@ use omni_core::tools::ToolCapabilities;
 use crate::commands::{Command, Overlay};
 use crate::engines::LocalEngines;
 use crate::jobs::JobManager;
-use crate::{Database, Preferences, Workspace};
 
 fn zip(path: &Path, members: &[&str]) {
     use std::io::Write as _;
@@ -34,23 +29,9 @@ fn the_archive_view_and_explorer_selection_repack(cx: &mut TestAppContext) {
     let root: PathBuf = dir.path().canonicalize().unwrap();
     zip(&root.join("a.zip"), &["ok.txt", "../escape.txt"]);
     zip(&root.join("b.zip"), &["two.txt"]);
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        cx.set_global(LocalEngines::with_capabilities(ToolCapabilities::default()));
-        crate::commands::install(cx);
-    });
-    let slot = Rc::new(RefCell::new(None));
-    let captured = slot.clone();
+    cx.update(|cx| cx.set_global(LocalEngines::with_capabilities(ToolCapabilities::default())));
     let open = vec![root.join("a.zip")];
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| Workspace::new(1, Default::default(), open, window, cx));
-        *captured.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    let workspace = slot.take().unwrap();
-    cx.run_until_parked();
+    let (window, workspace) = crate::accessibility_tree::open_workspace(open, cx);
 
     window
         .update(cx, |_, w, cx| {

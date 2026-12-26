@@ -908,12 +908,8 @@ impl FindRootsPanel {
                     })),
             )
             .child(crate::ui::said("find-roots-status", self.status(), false))
-            .child(if self.searching {
-                div().child("Searching…").into_any_element()
-            } else if let Some(outcome) = &self.results {
-                if outcome.matches.is_empty() {
-                    div().child(empty_scan_message(outcome)).into_any_element()
-                } else {
+            .child(match &self.results {
+                Some(outcome) if !self.searching && !outcome.matches.is_empty() => {
                     let groups = group_matches(
                         outcome
                             .matches
@@ -971,10 +967,7 @@ impl FindRootsPanel {
                         }))
                         .into_any_element()
                 }
-            } else {
-                div()
-                    .child("Type a query and press Enter to search")
-                    .into_any_element()
+                _ => div().child(self.status()).into_any_element(),
             })
             .when_some(self.summary.as_ref(), |el, summary| {
                 el.flex()

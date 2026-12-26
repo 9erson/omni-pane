@@ -201,18 +201,23 @@ pub fn source_split_applies(path: &Path) -> bool {
     }
 }
 
-/// Never-overwrite sibling PNG path for the #457 viewport snapshot export:
-/// `scene.obj` exports to `scene-snapshot.png`, rotating to
-/// `scene-snapshot-1.png` and so on when names are occupied.
-pub fn snapshot_export_path(source: &Path) -> PathBuf {
+/// The name of `source` without its extension; empty when unreadable.
+fn stem_of(source: &Path) -> &str {
     let file_name = source
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let stem = Path::new(file_name)
+    Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
+        .unwrap_or(file_name)
+}
+
+/// Never-overwrite sibling PNG path for the #457 viewport snapshot export:
+/// `scene.obj` exports to `scene-snapshot.png`, rotating to
+/// `scene-snapshot-1.png` and so on when names are occupied.
+pub fn snapshot_export_path(source: &Path) -> PathBuf {
+    let stem = stem_of(source);
     let parent = source.parent().unwrap_or(Path::new(""));
     crate::media_transforms::avoid_collision(parent, format!("{stem}-snapshot.png"), source)
 }

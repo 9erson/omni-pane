@@ -113,7 +113,7 @@ impl PageSetup {
     }
 }
 
-fn choice(
+pub(crate) fn choice(
     key: &'static str,
     label: &'static str,
     description: &'static str,
@@ -190,7 +190,8 @@ pub fn option_schema(viewport: bool) -> OptionSchema {
     OptionSchema::new(fields)
 }
 
-fn escape(text: &str) -> String {
+/// Escape text for HTML: the four markup-significant characters.
+pub fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -226,7 +227,7 @@ pub fn printable_document(title: &str, body: &str, css: &str) -> String {
         "<!doctype html><html><head><meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{OFFLINE_CSP}\">\
 <title>{}</title><style>{BASE_CSS}{css}</style></head><body>{body}</body></html>",
-        escape(title)
+        escape_html(title)
     )
 }
 
@@ -239,7 +240,7 @@ pub fn markdown_document(title: &str, text: &str) -> String {
 /// Source or plain text in wrapped monospace, keeping every character.
 pub fn source_document(title: &str, text: &str) -> String {
     // A parser drops one newline straight after <pre>; give it that one.
-    let body = format!("<pre>\n{}</pre>", escape(text));
+    let body = format!("<pre>\n{}</pre>", escape_html(text));
     printable_document(
         title,
         &body,

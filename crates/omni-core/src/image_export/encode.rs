@@ -110,32 +110,38 @@ pub fn encode(sequence: Sequence, settings: ExportSettings, tag: &Tag) -> Result
     }
 }
 
+/// The `(payload start, end)` of the first `name` box in `bytes[from..to]`.
+pub(crate) fn find_jp2_box(
+    bytes: &[u8],
+    name: &[u8],
+    mut from: usize,
+    to: usize,
+) -> Option<(usize, usize)> {
+    loop {
+        let header = bytes.get(from..from + 8)?;
+        let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        if length < 8 || from + length > to {
+            return None;
+        }
+        if &header[4..] == name {
+            return Some((from + 8, from + length));
+        }
+        from += length;
+    }
+}
+
 /// `bytes` with the resolution in its `jp2h` / `res ` box set to `dpi`.
 /// ImageIO always writes 72 there. Resolution is stored per metre, as
 /// `dpi / 254 * 10^4`.
 #[cfg(any(target_os = "macos", test))]
 fn jp2_with_resolution(mut bytes: Vec<u8>, dpi: u32) -> Option<Vec<u8>> {
-    /// The `(payload start, end)` of the first `name` box in `bytes[from..to]`.
-    fn find(bytes: &[u8], name: &[u8], mut from: usize, to: usize) -> Option<(usize, usize)> {
-        loop {
-            let header = bytes.get(from..from + 8)?;
-            let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
-            if length < 8 || from + length > to {
-                return None;
-            }
-            if &header[4..] == name {
-                return Some((from + 8, from + length));
-            }
-            from += length;
-        }
-    }
     let [high, low] = u16::try_from(dpi).ok()?.to_be_bytes();
     let value = [high, low, 0, 254, high, low, 0, 254, 4, 4];
-    let header = find(&bytes, b"jp2h", 0, bytes.len())?;
-    let res = find(&bytes, b"res ", header.0, header.1)?;
+    let header = find_jp2_box(&bytes, b"jp2h", 0, bytes.len())?;
+    let res = find_jp2_box(&bytes, b"res ", header.0, header.1)?;
     let mut written = false;
     for name in [b"resc", b"resd"] {
-        if let Some((start, end)) = find(&bytes, name, res.0, res.1) {
+        if let Some((start, end)) = find_jp2_box(&bytes, name, res.0, res.1) {
             bytes.get_mut(start..end)?.copy_from_slice(&value);
             written = true;
         }

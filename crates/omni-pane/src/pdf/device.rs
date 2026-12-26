@@ -134,13 +134,8 @@ mod tests {
 
     #[gpui::test]
     fn a_phone_photo_fills_the_panel_and_saves_as_encrypted_strokes(cx: &mut TestAppContext) {
-        use omni_core::signature_store::{SignatureKeyProvider, SignatureStore};
-        struct TestKey;
-        impl SignatureKeyProvider for TestKey {
-            fn master_key(&self) -> Result<[u8; 32], String> {
-                Ok([7; 32])
-            }
-        }
+        use super::super::signatures::TestKey;
+        use omni_core::signature_store::SignatureStore;
         let Some(mut h) = Harness::open(
             cx,
             "photo",
@@ -151,7 +146,7 @@ mod tests {
         h.settle(|view| view.probed && view.page_sizes.len() == 1);
         let store = tempfile::tempdir().unwrap();
         crate::files::set_test_signatures_dir(store.path().to_path_buf());
-        let key = std::sync::Arc::new(TestKey);
+        let key = std::sync::Arc::new(TestKey([7; 32]));
         signatures::TEST_KEY_PROVIDER.with(|slot| *slot.borrow_mut() = Some(key.clone()));
 
         let photo = image::GrayImage::from_fn(200, 100, |x, y| {

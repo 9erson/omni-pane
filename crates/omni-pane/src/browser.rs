@@ -516,10 +516,8 @@ impl Render for Browser {
                             .label("←")
                             .accessibility_label("Back")
                             .tooltip(crate::tooltip::format_tooltip("Back", None))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(web) = &this.web {
-                                    let _ = web.read(cx).raw().evaluate_script("history.back()");
-                                }
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.run_command(BrowserCommand::Back, w, cx);
                             })),
                     )
                     .child(
@@ -527,10 +525,8 @@ impl Render for Browser {
                             .label("→")
                             .accessibility_label("Forward")
                             .tooltip(crate::tooltip::format_tooltip("Forward", None))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(web) = &this.web {
-                                    let _ = web.read(cx).raw().evaluate_script("history.forward()");
-                                }
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.run_command(BrowserCommand::Forward, w, cx);
                             })),
                     )
                     .child(
@@ -538,10 +534,8 @@ impl Render for Browser {
                             .label("↻")
                             .accessibility_label("Reload")
                             .tooltip(crate::tooltip::format_tooltip("Reload", None))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(web) = &this.web {
-                                    let _ = web.read(cx).raw().evaluate_script("location.reload()");
-                                }
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.run_command(BrowserCommand::Reload, w, cx);
                             })),
                     )
                     .child(

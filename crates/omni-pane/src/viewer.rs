@@ -208,14 +208,8 @@ impl ImageCache for BoundedTabImageCache {
 
         let orientation = self.orientation;
         let task = if let gpui::Resource::Path(path) = source
-            && !matches!(detect_image_format(path.as_ref()), Some("SVG" | "GIF"))
-        {
-            let path = PathBuf::from(path.as_ref());
-            cx.background_executor()
-                .spawn(async move { load_oriented_render_image(&path, orientation) })
-                .shared()
-        } else if orientation > 1
-            && let gpui::Resource::Path(path) = source
+            && (!matches!(detect_image_format(path.as_ref()), Some("SVG" | "GIF"))
+                || orientation > 1)
         {
             let path = PathBuf::from(path.as_ref());
             cx.background_executor()

@@ -4,6 +4,7 @@
 //! art, links and bookmarks survive. An image is only replaced when the new
 //! bytes are smaller, and the whole file is only rewritten when that helps.
 
+use crate::pdf_assembly::resolve;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
@@ -226,18 +227,7 @@ pub fn compress(
     if doc.get_pages().len() != pages {
         return Err("Could not verify the compressed PDF · nothing was written".into());
     }
-    for key in [
-        "Prev",
-        "XRefStm",
-        "Type",
-        "W",
-        "Index",
-        "Length",
-        "Filter",
-        "DecodeParms",
-    ] {
-        doc.trailer.remove(key.as_bytes());
-    }
+    crate::pdf_metadata::drop_xref_stream_keys(&mut doc.trailer);
     let mut out = Vec::with_capacity(input.len());
     let options = SaveOptions {
         use_object_streams: true,
@@ -369,10 +359,6 @@ fn image_ids(doc: &Document) -> Vec<ObjectId> {
         .map(|(id, _)| id)
         .filter(|id| !masks.contains(id))
         .collect()
-}
-
-fn resolve<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
-    Some(doc.dereference(object).ok()?.1)
 }
 
 fn sub_dict<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Dictionary> {

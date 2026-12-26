@@ -5,47 +5,18 @@
 //! the debounced save persists it — focused mode stays runtime-only, and
 //! every book keeps its own position.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use crate::accessibility_tree::run_in_window;
+use crate::epub_prefs_test::PrefsDirGuard;
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::epub_prefs::{SAVE_DEBOUNCE_MS, load_reader_prefs, save_reader_prefs, sidecar_path};
-use omni_core::{Session, Store};
+use omni_core::epub_prefs::{SAVE_DEBOUNCE_MS, load_reader_prefs, save_reader_prefs};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::Workspace;
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
-
-/// Temp reader-prefs store redirected in via the thread-local test seam,
-/// so the tests never read or write the real user's sidecars.
-struct PrefsDirGuard(PathBuf);
-
-impl PrefsDirGuard {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "omni-epub-position-store-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::files::set_test_reader_prefs_dir(dir.clone());
-        Self(dir)
-    }
-
-    fn sidecar(&self, book: &std::path::Path) -> PathBuf {
-        sidecar_path(&self.0, book)
-    }
-}
-
-impl Drop for PrefsDirGuard {
-    fn drop(&mut self) {
-        crate::files::clear_test_reader_prefs_dir();
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Write a two-chapter EPUB under a uniquely-named temp dir.
 fn make_book(tag: &str) -> PathBuf {
@@ -64,39 +35,8 @@ fn open_workspace(
     cx: &mut TestAppContext,
     paths: Vec<PathBuf>,
 ) -> (gpui::WindowHandle<Root>, Entity<Workspace>) {
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(move |window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), paths.clone(), window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(paths.clone(), cx);
     (window, workspace)
-}
-
-fn run_in_window(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(command, window, cx);
-            });
-        })
-        .unwrap();
 }
 
 /// The active tab's live reader state, cloned out so assertions don't hold
@@ -126,7 +66,7 @@ fn flush_debounce(window: &gpui::WindowHandle<Root>, cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn stored_position_restores_chapter_and_scroll_on_open(cx: &mut TestAppContext) {
-    let guard = PrefsDirGuard::new("restore");
+    let guard = PrefsDirGuard::new("position-restore");
     let book = make_book("restore");
     let mut stored = omni_core::epub_prefs::ReaderPreferences::default();
     stored.last_chapter = 1;
@@ -151,7 +91,7 @@ fn stored_position_restores_chapter_and_scroll_on_open(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn out_of_range_stored_chapter_clamps_to_the_first_on_open(cx: &mut TestAppContext) {
-    let guard = PrefsDirGuard::new("clamp");
+    let guard = PrefsDirGuard::new("position-clamp");
     let book = make_book("clamp");
     let mut stored = omni_core::epub_prefs::ReaderPreferences::default();
     stored.last_chapter = 99;
@@ -173,7 +113,7 @@ fn out_of_range_stored_chapter_clamps_to_the_first_on_open(cx: &mut TestAppConte
 
 #[gpui::test]
 fn fresh_book_starts_at_the_first_chapter(cx: &mut TestAppContext) {
-    let guard = PrefsDirGuard::new("fresh");
+    let guard = PrefsDirGuard::new("position-fresh");
     let book = make_book("fresh");
     let (_window, workspace) = open_workspace(cx, vec![book.clone()]);
     let reader = active_reader(&workspace, cx).expect("live reader");
@@ -186,7 +126,7 @@ fn fresh_book_starts_at_the_first_chapter(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn chapter_navigation_persists_position_debounced(cx: &mut TestAppContext) {
-    let guard = PrefsDirGuard::new("nav");
+    let guard = PrefsDirGuard::new("position-nav");
     let book = make_book("nav");
     let (window, workspace) = open_workspace(cx, vec![book.clone()]);
 

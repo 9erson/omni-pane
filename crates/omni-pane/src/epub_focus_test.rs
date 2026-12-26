@@ -5,18 +5,17 @@
 //! never changes the chapter or clears a live selection. Opening a book
 //! always lands in the chapter-picker surface — the mode never persists.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use crate::accessibility_tree::run_in_window;
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::{Resource, Session, Store};
+use omni_core::Resource;
 use std::path::PathBuf;
 
+use crate::Workspace;
 use crate::command_registry::{CONTEXT_BINDINGS, GLOBAL_SHORTCUTS, palette_label};
 use crate::commands::Command;
 use crate::epub_dispatch_test::write_epub;
 use crate::viewer_commands::{EpubCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 fn workspace_on_epub(
     cx: &mut TestAppContext,
@@ -28,42 +27,11 @@ fn workspace_on_epub(
     write_epub(&path);
     let path: PathBuf = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
     (window, workspace)
 }
 
-fn run_in_window(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(command, window, cx);
-            });
-        })
-        .unwrap();
-}
-
-fn active_large<'a>(
+pub(crate) fn active_large<'a>(
     workspace: &'a Entity<Workspace>,
     cx: &'a TestAppContext,
 ) -> Option<Entity<crate::epub::EpubView>> {
@@ -93,7 +61,7 @@ fn reader_snapshot(
 
 /// The workspace's Commands-mode palette rows (same gate the palette UI
 /// uses), computed against the window.
-fn palette_rows(
+pub(crate) fn palette_rows(
     window: &gpui::WindowHandle<Root>,
     workspace: &Entity<Workspace>,
     cx: &mut TestAppContext,
@@ -247,23 +215,7 @@ fn toggle_is_a_noop_without_a_reader_and_never_persists_across_reopen(cx: &mut T
     std::fs::write(&path, b"plain notes").unwrap();
     let path = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
 
     run_in_window(
         &window,

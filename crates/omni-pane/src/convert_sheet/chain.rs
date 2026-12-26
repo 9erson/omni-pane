@@ -127,11 +127,7 @@ pub(crate) enum NewStep {
 impl ConvertSheet {
     /// The form above as a step, keeping only what differs from the defaults.
     fn form_step(&self) -> Option<PipelineStep> {
-        let operation = match self.operation {
-            OperationKind::Convert => PresetOperation::Convert,
-            OperationKind::Optimize => PresetOperation::Optimize,
-            _ => return None,
-        };
+        let operation = super::presets::operation_of(self.operation)?;
         let defaults = self.schema.defaults(&self.source.info);
         let changed: OptionValues = self
             .values

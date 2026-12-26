@@ -193,7 +193,6 @@ pub(crate) fn render(
                     .aria_selected(toggle.on)
                     .selected(toggle.on)
                     .toggled(toggle.on)
-                    .accessibility_label(format!("{} {}", toggle.tooltip, part.name))
                     .tooltip(format!("{} {}", toggle.tooltip, part.name))
                     .on_press(move |_, window, cx| run(toggle.command, window, cx))
                 });

@@ -538,15 +538,19 @@ fn write_zip(
     archive_create::pack_zip(ctx, &entries, staged, password.map(Secret::from))
 }
 
-/// Write `source`'s pixels with `text` in `corner` to the PNG `pixels`.
-fn watermark(source: &Path, pixels: &Path, text: &str, corner: Corner) -> Result<(), String> {
-    let mut canvas = watermark::load(source)?;
-    let anchor = match corner {
+pub(super) fn corner_anchor(corner: Corner) -> Anchor {
+    match corner {
         Corner::TopLeft => Anchor::TopLeft,
         Corner::TopRight => Anchor::TopRight,
         Corner::BottomLeft => Anchor::BottomLeft,
         Corner::BottomRight => Anchor::BottomRight,
-    };
+    }
+}
+
+/// Write `source`'s pixels with `text` in `corner` to the PNG `pixels`.
+fn watermark(source: &Path, pixels: &Path, text: &str, corner: Corner) -> Result<(), String> {
+    let mut canvas = watermark::load(source)?;
+    let anchor = corner_anchor(corner);
     let spec = WatermarkSpec {
         mark: Mark::Text {
             content: text.to_owned(),

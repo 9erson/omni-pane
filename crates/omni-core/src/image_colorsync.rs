@@ -55,7 +55,7 @@ pub fn srgb_icc_data() -> Option<Vec<u8>> {
 }
 
 /// The sRGB working space as a `CGColorSpace`, for untagged-source drawing.
-fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
+pub(crate) fn srgb_space() -> Option<CFRetained<CGColorSpace>> {
     {
         let name = CFString::from_str("kCGColorSpaceSRGB");
         CGColorSpace::with_name(Some(&name))

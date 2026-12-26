@@ -60,6 +60,17 @@ impl Default for SignaturePanel {
 
 // Windowed tests install a synthetic key provider here so they never
 // touch the real Keychain (thread-local: each test thread gets `None`).
+/// A test signature provider that hands every store the same master key.
+#[cfg(test)]
+pub(crate) struct TestKey(pub(crate) [u8; 32]);
+
+#[cfg(test)]
+impl omni_core::signature_store::SignatureKeyProvider for TestKey {
+    fn master_key(&self) -> Result<[u8; 32], String> {
+        Ok(self.0)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_KEY_PROVIDER: std::cell::RefCell<Option<Arc<dyn SignatureKeyProvider>>>

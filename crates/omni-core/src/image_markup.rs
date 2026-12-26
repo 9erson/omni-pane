@@ -23,6 +23,7 @@ use crate::pdf_markup::{
     CanvasShape, DEFAULT_COLOR, MarkupColor, SHAPE_STROKE_POINTS, ShapeGeometry, ShapeKind,
     ShapeStyle, TEXT_LINE_HEIGHT, TEXT_PADDING, bubble_points, star_points, wrap_text,
 };
+use crate::pdf_markup::{finite_point, segment_distance_sq};
 use crate::pdf_signature::SignatureContent;
 
 /// The marker stroke width, in pixels, for a canvas of `(w, h)`: a small
@@ -99,10 +100,6 @@ fn rect_of(shape: &CanvasShape) -> (f64, f64, f64, f64) {
     (x, y, w, h)
 }
 
-fn clamp_point(p: (f64, f64)) -> Option<(f64, f64)> {
-    (p.0.is_finite() && p.1.is_finite()).then(|| (p.0.clamp(0., 1.), p.1.clamp(0., 1.)))
-}
-
 /// A box-shaped primitive over `rect`.
 fn boxed(
     kind: ShapeKind,
@@ -173,7 +170,7 @@ impl MarkupItem {
         if points.len() < MIN_POLY_POINTS || points.len() > crate::pdf_markup::MAX_INK_POINTS {
             return None;
         }
-        let points: Option<Vec<(f64, f64)>> = points.iter().map(|&p| clamp_point(p)).collect();
+        let points: Option<Vec<(f64, f64)>> = points.iter().map(|&p| finite_point(p)).collect();
         points.map(|points| {
             Self::Shape(CanvasShape {
                 kind: ShapeKind::Polygon,
@@ -216,7 +213,7 @@ impl MarkupItem {
     /// old geometry".
     #[must_use]
     pub fn resized(&self, handle: usize, to: (f64, f64)) -> Option<MarkupItem> {
-        let point = clamp_point(to)?;
+        let point = finite_point(to)?;
         match self {
             Self::Shape(shape) => {
                 let resized = shape.resized(handle, point);
@@ -346,22 +343,6 @@ impl MarkupItem {
             Self::Signature { rect, .. } => box_is_valid(*rect),
         }
     }
-}
-
-/// Squared distance from `p` to the segment `a`–`b`, shared with the
-/// PDF shape model's hit test through [`CanvasShape`] where possible;
-/// polygons need it directly here.
-fn segment_distance_sq(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len_sq = dx * dx + dy * dy;
-    let t = if len_sq <= f64::EPSILON {
-        0.
-    } else {
-        ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq
-    }
-    .clamp(0., 1.);
-    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
-    (p.0 - cx).powi(2) + (p.1 - cy).powi(2)
 }
 
 // --- Full-resolution compositing ---

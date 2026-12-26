@@ -85,3 +85,8 @@ pub(crate) fn has_extension(path: &Path, known: &[&str]) -> bool {
         .and_then(|e| e.to_str())
         .is_some_and(|e| known.iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
+
+/// An error's text, for the `map_err`s over the module's varied error types.
+fn error_text<E: std::fmt::Display>(e: &E) -> String {
+    e.to_string()
+}

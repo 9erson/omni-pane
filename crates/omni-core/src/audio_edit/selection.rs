@@ -66,6 +66,13 @@ impl AudioSelection {
         ms.min(timeline_ms)
     }
 
+    /// Activate as a range collapsed at `ms`, leaving the sweep anchor alone.
+    fn seed(&mut self, ms: u64) {
+        self.active = true;
+        self.start_ms = ms;
+        self.end_ms = ms;
+    }
+
     /// Extend/set the selection start (`[` or Shift+Click sets the end).
     /// Activates the selection anchored at `ms` when empty, so a lone `[`
     /// marks A and a following `]` completes the loop range.
@@ -75,9 +82,7 @@ impl AudioSelection {
             self.start_ms = ms;
             self.normalize();
         } else {
-            self.active = true;
-            self.start_ms = ms;
-            self.end_ms = ms;
+            self.seed(ms);
         }
     }
 
@@ -88,9 +93,7 @@ impl AudioSelection {
             self.end_ms = ms;
             self.normalize();
         } else {
-            self.active = true;
-            self.start_ms = ms;
-            self.end_ms = ms;
+            self.seed(ms);
         }
     }
 
@@ -99,9 +102,7 @@ impl AudioSelection {
     pub fn extend_to(&mut self, ms: u64, timeline_ms: u64) {
         let ms = Self::clamp(ms, timeline_ms);
         if !self.active {
-            self.active = true;
-            self.start_ms = ms;
-            self.end_ms = ms;
+            self.seed(ms);
         } else if ms < self.start_ms {
             self.start_ms = ms;
         } else {
@@ -113,14 +114,11 @@ impl AudioSelection {
     /// Begin a drag on one boundary. Dragging Start past End (crossover)
     /// swaps the roles so the dragged edge stays the one under the pointer.
     pub fn drag_handle(&mut self, handle: Handle, ms: u64, timeline_ms: u64) {
+        let ms = Self::clamp(ms, timeline_ms);
         if !self.active {
-            self.active = true;
-            let ms = Self::clamp(ms, timeline_ms);
-            self.start_ms = ms;
-            self.end_ms = ms;
+            self.seed(ms);
             return;
         }
-        let ms = Self::clamp(ms, timeline_ms);
         let (a, b) = (self.start_ms, self.end_ms);
         match handle {
             Handle::Start => {
@@ -147,9 +145,7 @@ impl AudioSelection {
     /// there; `extend_sweep` moves the free end as the pointer drags.
     pub fn begin_sweep(&mut self, ms: u64, timeline_ms: u64) {
         let ms = Self::clamp(ms, timeline_ms);
-        self.active = true;
-        self.start_ms = ms;
-        self.end_ms = ms;
+        self.seed(ms);
         self.anchor_ms = ms;
     }
 

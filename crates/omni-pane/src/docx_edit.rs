@@ -6,12 +6,12 @@ use crate::docx_patch;
 use crate::file_watch::Revision;
 use anyhow::{Context, Result, ensure};
 use omni_core::document_text::{Document, SaveVerdict, preserves, storable_text};
+use omni_core::odt::unique_temp_path;
 use omni_core::xml_tree::{XmlTree, escape};
 use quick_xml::{Reader, events::Event};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -53,15 +53,6 @@ pub fn build_document_xml(text: &str) -> String {
 /// Unique temp path beside `path` for an atomic save: pid plus an invocation
 /// counter, mirroring `omni_core::store::save_text`, so overlapping saves
 /// never share (and truncate) one deterministic temp file.
-fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "{label}-{}-{}.omni-tmp",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditMode {
     Plain,
@@ -279,6 +270,7 @@ pub(crate) mod tests {
         ListKind, cycle_heading, plain_text, replace_range, set_list, toggle_bold, toggle_italic,
         toggle_strikethrough, toggle_underline,
     };
+    use std::path::PathBuf;
 
     pub(crate) fn temp_docx(label: &str) -> PathBuf {
         unique_temp_path(

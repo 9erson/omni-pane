@@ -25,8 +25,7 @@ impl ScoreView {
         );
         let (width, height) = self.page_size;
         if self.zoom.fit_page {
-            self.zoom
-                .effective_page_scale(width, height, view.0, view.1)
+            self.zoom.effective_scale(width, height, view.0, view.1)
         } else {
             self.zoom.effective_width_scale(width, view.0)
         }

@@ -123,10 +123,9 @@ impl Field {
             !part.is_empty() && part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit())
         };
         match self {
-            Field::Track | Field::Disc if !value.split('/').all(number) => {
-                Err(format!("{} must be a number or number/total", self.label()))
-            }
-            Field::Track | Field::Disc if value.split('/').count() > 2 => {
+            Field::Track | Field::Disc
+                if !value.split('/').all(number) || value.split('/').count() > 2 =>
+            {
                 Err(format!("{} must be a number or number/total", self.label()))
             }
             Field::Year

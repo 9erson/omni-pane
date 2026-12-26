@@ -236,9 +236,9 @@ fn pdf_export_for_one_image_skips_the_sheet(cx: &mut TestAppContext) {
     assert_eq!(alpha_at(&h.dir.join("a.png"), 0), 255);
 }
 
-#[gpui::test]
-fn animated_sources_choose_between_the_current_and_all_frames(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join(format!("omni-453-frames-{}", std::process::id()));
+/// A fresh scratch directory and a two-frame GIF in it, named `walk.gif`.
+fn two_frame_gif(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("omni-453-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("walk.gif");
@@ -251,6 +251,12 @@ fn animated_sources_choose_between_the_current_and_all_frames(cx: &mut TestAppCo
         .encode_frame(frame(image::Rgba([0, 255, 0, 255])))
         .unwrap();
     drop(encoder);
+    (dir, path)
+}
+
+#[gpui::test]
+fn animated_sources_choose_between_the_current_and_all_frames(cx: &mut TestAppContext) {
+    let (dir, path) = two_frame_gif("frames");
     let h = open(cx, dir, path);
     h.run(cx, ImageViewCommand::Export);
     let (settings, source, _) = state(cx, &h).unwrap();
@@ -298,18 +304,7 @@ fn animated_sources_choose_between_the_current_and_all_frames(cx: &mut TestAppCo
 
 #[gpui::test]
 fn the_current_frame_exports_alone(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join(format!("omni-453-current-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("walk.gif");
-    let file = std::fs::File::create(&path).unwrap();
-    let mut encoder = image::codecs::gif::GifEncoder::new(file);
-    encoder
-        .encode_frame(frame(image::Rgba([255, 0, 0, 255])))
-        .unwrap();
-    encoder
-        .encode_frame(frame(image::Rgba([0, 255, 0, 255])))
-        .unwrap();
+    let (dir, path) = two_frame_gif("current");
     let h = open(cx, dir, path);
     h.run(cx, ImageViewCommand::Export);
     // The default stays the current frame.

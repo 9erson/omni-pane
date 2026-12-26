@@ -9,16 +9,13 @@
 //! non-input context feeding the play pill's tooltip hint.
 
 use crate::text_input::SetText as _;
-use gpui::{AppContext, Entity, TestAppContext};
-use omni_core::Store;
+use gpui::{Entity, TestAppContext};
 use std::path::PathBuf;
 
+use crate::Workspace;
 use crate::commands::Command;
 use crate::viewer_commands::{AudioCommand, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
 use omni_core::audio_tags::Field;
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 /// Dispatch one keystroke through the live keymap. Each stroke is its own
 /// update: a key event draws synchronously, and drawing inside an update
@@ -79,10 +76,6 @@ fn audio_playing(
     })
 }
 
-fn take_workspace(slot: &WorkspaceSlot) -> Entity<Workspace> {
-    slot.borrow().clone().expect("workspace captured")
-}
-
 /// A workspace whose active tab is one small PCM WAV file.
 fn wav_workspace(
     cx: &mut TestAppContext,
@@ -120,30 +113,7 @@ fn wav_workspace_with(
     std::fs::write(&path, bytes).unwrap();
     let path = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| {
-            Workspace::new(
-                1,
-                omni_core::Session::default(),
-                vec![path.clone()],
-                window,
-                cx,
-            )
-        });
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        gpui_component::Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = take_workspace(&slot);
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
     (window, path, workspace)
 }
 
@@ -253,16 +223,7 @@ fn cheatsheet_lists_the_audio_edit_and_selection_verbs() {
 fn standard_edit_and_save_verbs_route_to_the_audio_view(cx: &mut TestAppContext) {
     let (window, path, workspace) = wav_workspace(cx, "audio-dispatch");
 
-    let dirty = |cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            window
-                .update(cx, |_, _, cx| {
-                    let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-                    audio.read(cx).edit_buffer_dirty()
-                })
-                .unwrap()
-        })
-    };
+    let dirty = |cx: &mut TestAppContext| audio_dirty(&workspace, cx);
     let status = |cx: &mut TestAppContext| -> Option<String> {
         cx.update(|cx| {
             window
@@ -441,7 +402,7 @@ fn edited_stereo_workspace(
 fn audio_dirty(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> bool {
     cx.update(|cx| {
         let audio = workspace.read(cx).active_audio_view().expect("audio tab");
-        audio.read(cx).edit_buffer_dirty()
+        audio.read(cx).is_dirty()
     })
 }
 

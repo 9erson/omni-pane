@@ -116,11 +116,7 @@ impl MarkupColor {
     /// The next palette entry after this color (wrapping), so the sidebar's
     /// single color button cycles the whole palette.
     pub fn cycle(self) -> MarkupColor {
-        let pos = PALETTE
-            .iter()
-            .position(|c| *c == self)
-            .map_or(0, |p| (p + 1) % PALETTE.len());
-        PALETTE[pos]
+        next_of(&PALETTE, self)
     }
 }
 
@@ -225,6 +221,11 @@ pub fn point_in_box(x: f64, y: f64, visible: (f64, f64, f64, f64), quarters: u8)
     (l + u * (r - l), b + v * (t - b))
 }
 
+/// Whether `(left, bottom, right, top)` is a finite box with an area.
+fn valid_box((l, b, r, t): (f64, f64, f64, f64)) -> bool {
+    l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite() && l < r && b < t
+}
+
 /// Convert a text-selection rectangle — normalized `(x, y, w, h)` against
 /// the rendered page, `y` from the top — into an unrotated PDF-point
 /// rectangle `(l, b, r, t)` inside the visible page box, undoing the
@@ -235,8 +236,7 @@ pub fn markup_bounds_in_points(
     visible: (f64, f64, f64, f64),
     quarters: u8,
 ) -> Option<(f64, f64, f64, f64)> {
-    let (l, b, r, t) = visible;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
+    if !valid_box(visible) {
         return None;
     }
     let (x, y, w, h) = (
@@ -275,8 +275,7 @@ pub fn note_anchor_in_points(
     visible: (f64, f64, f64, f64),
     quarters: u8,
 ) -> Option<(f64, f64)> {
-    let (l, b, r, t) = visible;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
+    if !valid_box(visible) {
         return None;
     }
     Some(point_in_box(f64::from(x), f64::from(y), visible, quarters))
@@ -437,7 +436,7 @@ impl ShapeStyle {
 }
 
 /// The value after `current` in `list`, wrapping.
-fn next_of(list: &[u8], current: u8) -> u8 {
+fn next_of<T: Copy + PartialEq>(list: &[T], current: T) -> T {
     let at = list.iter().position(|&value| value == current);
     list[at.map_or(0, |at| (at + 1) % list.len())]
 }
@@ -459,12 +458,12 @@ pub struct CanvasShape {
 // Coordinates are clamped at every entry point (see [`ShapeGeometry`]).
 impl Eq for CanvasShape {}
 
-fn finite_point(p: (f64, f64)) -> Option<(f64, f64)> {
+pub(crate) fn finite_point(p: (f64, f64)) -> Option<(f64, f64)> {
     (p.0.is_finite() && p.1.is_finite()).then(|| (p.0.clamp(0., 1.), p.1.clamp(0., 1.)))
 }
 
 /// Squared distance from `p` to the segment `a`–`b`.
-fn segment_distance_sq(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(crate) fn segment_distance_sq(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len_sq = dx * dx + dy * dy;
     let t = if len_sq <= f64::EPSILON {
@@ -949,7 +948,7 @@ pub fn shape_paths_in_points(
     quarters: u8,
 ) -> Option<Vec<ShapePath>> {
     let (l, b, r, t) = visible;
-    if !(l.is_finite() && b.is_finite() && r.is_finite() && t.is_finite()) || l >= r || b >= t {
+    if !valid_box(visible) {
         return None;
     }
     let mapped = |p: (f64, f64)| point_in_box(p.0, p.1, visible, quarters);

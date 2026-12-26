@@ -90,21 +90,6 @@ fn zoom_label_of(
     })
 }
 
-/// A minimal single-part DOCX package: `word/document.xml` only.
-fn write_minimal_docx(path: &std::path::Path) {
-    use std::io::Write;
-    let file = std::fs::File::create(path).unwrap();
-    let mut zip = zip::ZipWriter::new(file);
-    zip.start_file(
-        "word/document.xml",
-        zip::write::SimpleFileOptions::default(),
-    )
-    .unwrap();
-    zip.write_all(crate::docx_edit::build_document_xml("Hello pinch").as_bytes())
-        .unwrap();
-    zip.finish().unwrap();
-}
-
 fn image_workspace(
     cx: &mut TestAppContext,
 ) -> (
@@ -157,45 +142,18 @@ fn wrapped(command: ImageViewCommand) -> Command {
     Command::Viewer(ViewerCommand::Image(command))
 }
 
-fn zoom_label(
-    cx: &mut TestAppContext,
-    window: &gpui::WindowHandle<gpui_component::Root>,
-    workspace: &Entity<Workspace>,
-) -> String {
-    cx.update(|cx| {
-        window
-            .update(cx, |_, _, cx| {
-                let mut label = String::new();
-                workspace.update(cx, |workspace, cx| {
-                    // The active tab is the image; its metadata carries the
-                    // zoom row.
-                    let current = workspace.state.current();
-                    if let Some(view) = workspace.views.get(&current) {
-                        for (key, value) in view.inspector_metadata(cx) {
-                            if key == "Zoom" {
-                                label = value;
-                            }
-                        }
-                    }
-                });
-                label
-            })
-            .unwrap()
-    })
-}
-
 #[gpui::test]
 fn zoom_in_moves_the_zoom_label(cx: &mut TestAppContext) {
     let (window, _path, workspace) = image_workspace(cx);
     cx.run_until_parked();
-    let before = zoom_label(cx, &window, &workspace);
+    let before = zoom_label_of(cx, &window, &workspace);
     let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(wrapped(ImageViewCommand::ZoomIn), window, cx);
         });
     });
     cx.run_until_parked();
-    let after = zoom_label(cx, &window, &workspace);
+    let after = zoom_label_of(cx, &window, &workspace);
     assert_ne!(before, after, "ZoomIn must change the zoom label");
 }
 
@@ -203,14 +161,14 @@ fn zoom_in_moves_the_zoom_label(cx: &mut TestAppContext) {
 fn zoom_by_moves_the_zoom_label(cx: &mut TestAppContext) {
     let (window, _path, workspace) = image_workspace(cx);
     cx.run_until_parked();
-    let before = zoom_label(cx, &window, &workspace);
+    let before = zoom_label_of(cx, &window, &workspace);
     let _ = window.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.run(wrapped(ImageViewCommand::ZoomBy(1.5)), window, cx);
         });
     });
     cx.run_until_parked();
-    let after = zoom_label(cx, &window, &workspace);
+    let after = zoom_label_of(cx, &window, &workspace);
     assert_ne!(before, after, "ZoomBy must change the zoom label");
 }
 
@@ -327,7 +285,9 @@ fn sheet_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
 /// tab.
 #[gpui::test]
 fn doc_pinch_zoom_updates_label_within_bounds(cx: &mut TestAppContext) {
-    let (window, path, workspace) = media_workspace(cx, "doc-pinch.docx", write_minimal_docx);
+    let (window, path, workspace) = media_workspace(cx, "doc-pinch.docx", |path| {
+        crate::tab_toolbar_test::write_docx(path, "Hello pinch")
+    });
     cx.run_until_parked();
     assert_eq!(zoom_label_of(cx, &window, &workspace), "100% (1:1)");
 

@@ -3,17 +3,16 @@
 //! only to EPUB viewer tabs, and dispatch through the workspace runner to
 //! the reading surface's per-tab chapter state with clamped transitions.
 
-use gpui::{AppContext, Entity, TestAppContext};
+use crate::accessibility_tree::run_in_window;
+use gpui::{Entity, TestAppContext};
 use gpui_component::Root;
-use omni_core::{Resource, Session, Store};
+use omni_core::Resource;
 use std::path::PathBuf;
 
+use crate::Workspace;
 use crate::command_registry::{CONTEXT_BINDINGS, KEY_CTX_EPUB, palette_label};
 use crate::commands::Command;
 use crate::viewer_commands::{EpubCommand, EpubExportScope, ViewerCommand};
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
 
 /// Write a minimal nav-backed two-chapter EPUB (same shape as the omni-core
 /// pager fixture, trimmed to what the reading surface needs).
@@ -88,39 +87,8 @@ fn workspace_on(
     write_file(&path);
     let path: PathBuf = path.canonicalize().unwrap();
 
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, Session::default(), vec![path.clone()], window, cx));
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().expect("workspace captured");
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
     (window, workspace)
-}
-
-fn run_in_window(
-    window: &gpui::WindowHandle<Root>,
-    workspace: &Entity<Workspace>,
-    cx: &mut TestAppContext,
-    command: Command,
-) {
-    window
-        .update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.run(command, window, cx);
-            });
-        })
-        .unwrap();
 }
 
 /// The active tab's reading-surface chapter position.

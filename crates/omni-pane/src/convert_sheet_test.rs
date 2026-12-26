@@ -26,6 +26,16 @@ struct Harness {
 }
 
 fn harness(cx: &mut TestAppContext, files: &[(&str, Vec<u8>)], caps: ToolCapabilities) -> Harness {
+    harness_with_engines(cx, files, Some(caps))
+}
+
+/// `harness`, but `None` leaves `LocalEngines` unseeded so `has_scanned`
+/// starts false.
+fn harness_with_engines(
+    cx: &mut TestAppContext,
+    files: &[(&str, Vec<u8>)],
+    caps: Option<ToolCapabilities>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = Vec::new();
     for (name, bytes) in files {
@@ -37,7 +47,9 @@ fn harness(cx: &mut TestAppContext, files: &[(&str, Vec<u8>)], caps: ToolCapabil
         gpui_component::init(cx);
         cx.set_global(Preferences(Default::default()));
         cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        cx.set_global(LocalEngines::with_capabilities(caps));
+        if let Some(caps) = caps {
+            cx.set_global(LocalEngines::with_capabilities(caps));
+        }
         crate::commands::install(cx);
     });
     let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
@@ -528,31 +540,13 @@ fn convert_sheet_keeps_parse_error_when_editing_sibling_and_guards_up_down(
 
 #[gpui::test]
 fn convert_sheet_background_scan_populates_local_engines(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().canonicalize().unwrap().join("a.md");
-    std::fs::write(&path, b"# Scan\n").unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        cx.set_global(Database(Store::open(Path::new(":memory:")).unwrap()));
-        // Intentionally do NOT seed LocalEngines so has_scanned starts false.
-        crate::commands::install(cx);
-    });
-    let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Default::default();
-    let captured = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace =
-            cx.new(|cx| Workspace::new(1, omni_core::Session::default(), vec![path], window, cx));
-        *captured.borrow_mut() = Some(workspace.clone());
-        Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = slot.borrow().clone().unwrap();
+    let h = harness_with_engines(cx, &[("a.md", b"# Scan\n".to_vec())], None);
 
     assert!(!cx.update(|cx| crate::engines::has_scanned(cx)));
-    window
+    h.window
         .update(cx, |_, window, cx| {
-            workspace.update(cx, |ws, cx| ws.run(Command::Convert, window, cx))
+            h.workspace
+                .update(cx, |ws, cx| ws.run(Command::Convert, window, cx))
         })
         .unwrap();
     cx.run_until_parked();
@@ -608,13 +602,7 @@ fn run_sheet(h: &Harness, cx: &mut TestAppContext, target: FormatId, inputs: &[(
         })
         .unwrap();
     cx.run_until_parked();
-    h.window
-        .update(cx, |_, window, cx| {
-            h.workspace
-                .update(cx, |ws, cx| ws.convert_sheet_run(window, cx));
-        })
-        .unwrap();
-    cx.run_until_parked();
+    h.confirm(cx);
 }
 
 #[gpui::test]

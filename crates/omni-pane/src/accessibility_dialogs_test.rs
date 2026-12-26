@@ -1,17 +1,13 @@
 //! What a screen reader finds in the palette, Settings, dialogs and sheets.
 
+use crate::accessibility_tree::Opened;
+use crate::accessibility_tree::announcements;
 use std::path::PathBuf;
 
 use gpui::{AccessibleAction, Focusable as _, Role, TestAppContext};
 
 use crate::accessibility_tree::{AccessibilityTree, open_workspace};
 use crate::commands::Command;
-
-type Opened = (
-    tempfile::TempDir,
-    gpui::WindowHandle<gpui_component::Root>,
-    gpui::Entity<crate::Workspace>,
-);
 
 /// A connected window with these files open, the last one focused.
 fn open(names: &[&str], cx: &mut TestAppContext) -> Opened {
@@ -55,15 +51,6 @@ fn run(opened: &Opened, cx: &mut TestAppContext, command: Command) -> Accessibil
 fn press(opened: &Opened, cx: &mut TestAppContext, key: &str) -> AccessibilityTree {
     cx.simulate_keystrokes(opened.1.into(), key);
     AccessibilityTree::read(opened.1, cx)
-}
-
-fn announcements(tree: &AccessibilityTree) -> Vec<String> {
-    tree.all(Role::Status)
-        .iter()
-        .filter_map(|node| node.property("value").as_str())
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// The dialog is named, holds focus, names everything in it, keeps the rest of

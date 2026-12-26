@@ -92,17 +92,19 @@ fn command_label(command: &Command) -> &'static str {
     }
 }
 
+/// The capture and import commands, in menu order.
+const CAPTURE_AND_IMPORT_COMMANDS: [Command; 6] = [
+    Command::TakeScreenshot(CaptureTarget::Selection),
+    Command::TakeScreenshot(CaptureTarget::Window),
+    Command::TakeScreenshot(CaptureTarget::EntireScreen),
+    Command::ImportFromScanner,
+    Command::ImportFromDevice,
+    Command::ImportFromCamera,
+];
+
 #[test]
 fn the_import_commands_have_no_default_binding_but_are_rebindable() {
-    let commands = [
-        Command::TakeScreenshot(CaptureTarget::Selection),
-        Command::TakeScreenshot(CaptureTarget::Window),
-        Command::TakeScreenshot(CaptureTarget::EntireScreen),
-        Command::ImportFromScanner,
-        Command::ImportFromDevice,
-        Command::ImportFromCamera,
-    ];
-    for command in commands {
+    for command in CAPTURE_AND_IMPORT_COMMANDS {
         assert!(
             !crate::command_registry::GLOBAL_SHORTCUTS
                 .iter()
@@ -122,14 +124,7 @@ fn the_file_menu_offers_the_import_commands() {
         .iter()
         .find(|m| m.label == "File")
         .expect("File menu");
-    for command in [
-        Command::TakeScreenshot(CaptureTarget::Selection),
-        Command::TakeScreenshot(CaptureTarget::Window),
-        Command::TakeScreenshot(CaptureTarget::EntireScreen),
-        Command::ImportFromScanner,
-        Command::ImportFromDevice,
-        Command::ImportFromCamera,
-    ] {
+    for command in CAPTURE_AND_IMPORT_COMMANDS {
         assert!(
             file.items.iter().any(|entry| matches!(
                 entry,
@@ -143,14 +138,7 @@ fn the_file_menu_offers_the_import_commands() {
 #[test]
 fn the_screenshot_rows_apply_regardless_of_the_active_tab() {
     let none: Option<&omni_core::Tab> = None;
-    for command in [
-        Command::TakeScreenshot(CaptureTarget::Selection),
-        Command::TakeScreenshot(CaptureTarget::Window),
-        Command::TakeScreenshot(CaptureTarget::EntireScreen),
-        Command::ImportFromScanner,
-        Command::ImportFromDevice,
-        Command::ImportFromCamera,
-    ] {
+    for command in CAPTURE_AND_IMPORT_COMMANDS {
         assert!(
             command_applies(&crate::command_registry::TabQuery::tab(none), &command),
             "{command:?} applies without an active tab"

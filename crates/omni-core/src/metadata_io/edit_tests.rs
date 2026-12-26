@@ -1,8 +1,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::test_support::{patch, read, staged};
 use super::*;
-use crate::jobs::JobStage;
 
 fn package(path: &Path, members: &[(&str, &str)]) {
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
@@ -53,29 +53,11 @@ fn changed(before: &Path, after: &Path) -> Vec<String> {
         .collect()
 }
 
-fn patch(fields: &[(EditField, &str)]) -> MetadataPatch {
-    let mut patch = MetadataPatch::default();
-    for (field, value) in fields {
-        patch.set(*field, value);
-    }
-    patch
-}
-
 fn strip(scope: StripScope) -> MetadataPatch {
     MetadataPatch {
         strip: Some(scope),
         ..Default::default()
     }
-}
-
-fn staged(source: &Path, patch: &MetadataPatch) -> Result<(JobStage, PathBuf), String> {
-    let stage = JobStage::beside(source).unwrap();
-    let staged = stage_edited(source, patch, native_image_writer(), &stage)?;
-    Ok((stage, staged))
-}
-
-fn read(path: &Path) -> std::collections::BTreeMap<EditField, String> {
-    read_editable(path, native_image_writer()).unwrap()
 }
 
 const CORE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>

@@ -279,6 +279,34 @@ struct Member {
     regular: bool,
     unsafe_path: bool,
 }
+/// One listing row: the label, and the member name when it can be opened.
+fn member_row(entry: &Member, unlocked: bool) -> (String, String) {
+    let status = if entry.unsafe_path {
+        "Unsafe path"
+    } else if entry.encrypted {
+        "Encrypted"
+    } else if !entry.regular {
+        "Folder/link"
+    } else if entry.size > MEMBER {
+        "Over 8 MiB"
+    } else {
+        &entry.method
+    };
+    let label = format!(
+        "{} · {} B · {status}",
+        entry.name.escape_debug(),
+        entry.size
+    );
+    (
+        label,
+        if entry.enabled_with(unlocked) {
+            entry.name.clone()
+        } else {
+            String::new()
+        },
+    )
+}
+
 impl Member {
     fn enabled(&self) -> bool {
         self.enabled_with(false)
@@ -437,17 +465,12 @@ fn zip_index(
             // Encrypted picks ride the session password (#416); ZipCrypto
             // validates through its check byte and the CRC, so a wrong
             // password errors instead of yielding garbage.
-            let data = if password.is_some() {
-                let entry = zip.by_index_decrypt(i, password.unwrap_or_default().as_bytes())?;
-                let mut bytes = Vec::new();
-                entry.take(size + 1).read_to_end(&mut bytes)?;
-                bytes
-            } else {
-                let entry = zip.by_index(i)?;
-                let mut bytes = Vec::new();
-                entry.take(size + 1).read_to_end(&mut bytes)?;
-                bytes
+            let entry = match password {
+                Some(password) => zip.by_index_decrypt(i, password.as_bytes())?,
+                None => zip.by_index(i)?,
             };
+            let mut data = Vec::new();
+            entry.take(size + 1).read_to_end(&mut data)?;
             index.select(Cursor::new(data), size)?;
         }
     }
@@ -1088,30 +1111,7 @@ pub(super) fn browse(
             {
                 continue;
             }
-            let status = if entry.unsafe_path {
-                "Unsafe path"
-            } else if entry.encrypted {
-                "Encrypted"
-            } else if !entry.regular {
-                "Folder/link"
-            } else if entry.size > MEMBER {
-                "Over 8 MiB"
-            } else {
-                &entry.method
-            };
-            let label = format!(
-                "{} · {} B · {status}",
-                entry.name.escape_debug(),
-                entry.size
-            );
-            entries.push((
-                label,
-                if entry.enabled_with(unlocked) {
-                    entry.name.clone()
-                } else {
-                    String::new()
-                },
-            ));
+            entries.push(member_row(&entry, unlocked));
         }
         view.summary = book.summary_line(index.entries.len());
         view.text = book.outline_text();
@@ -1137,32 +1137,7 @@ pub(super) fn browse(
             .entries
             .iter()
             .filter(|entry| entry.name.contains(&req.filter))
-            .map(|entry| {
-                let status = if entry.unsafe_path {
-                    "Unsafe path"
-                } else if entry.encrypted {
-                    "Encrypted"
-                } else if !entry.regular {
-                    "Folder/link"
-                } else if entry.size > MEMBER {
-                    "Over 8 MiB"
-                } else {
-                    &entry.method
-                };
-                let label = format!(
-                    "{} · {} B · {status}",
-                    entry.name.escape_debug(),
-                    entry.size
-                );
-                (
-                    label,
-                    if entry.enabled_with(unlocked) {
-                        entry.name.clone()
-                    } else {
-                        String::new()
-                    },
-                )
-            })
+            .map(|entry| member_row(&entry, unlocked))
             .collect::<Vec<_>>();
         view.summary = format!(
             "{format} · {} of {} entries · {} B expanded",

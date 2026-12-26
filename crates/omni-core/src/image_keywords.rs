@@ -399,6 +399,16 @@ impl Directory {
     }
 }
 
+/// The tag of a raw directory entry in the file's byte order.
+fn entry_tag(entry: &[u8], little: bool) -> u16 {
+    let raw = [entry[0], entry[1]];
+    if little {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    }
+}
+
 /// TIFF offsets are absolute, so the new values and a new first directory are
 /// appended and the header repointed; the pixel strips never move.
 fn write_tiff(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
@@ -439,14 +449,7 @@ fn write_tiff(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
         entry[8..].copy_from_slice(&directory.raw32(out.len() as u32));
         out.extend(value);
         let little = directory.little;
-        directory.entries.retain(|e| {
-            let raw = [e[0], e[1]];
-            tag != if little {
-                u16::from_le_bytes(raw)
-            } else {
-                u16::from_be_bytes(raw)
-            }
-        });
+        directory.entries.retain(|e| tag != entry_tag(e, little));
         directory.entries.push(entry);
     }
     if out.len() % 2 == 1 {
@@ -454,14 +457,7 @@ fn write_tiff(bytes: &[u8], keywords: &[String]) -> Result<Vec<u8>, String> {
     }
     let at = u32::try_from(out.len()).map_err(|_| "TIFF is too large to rewrite")?;
     let little = directory.little;
-    directory.entries.sort_by_key(|e| {
-        let raw = [e[0], e[1]];
-        if little {
-            u16::from_le_bytes(raw)
-        } else {
-            u16::from_be_bytes(raw)
-        }
-    });
+    directory.entries.sort_by_key(|e| entry_tag(e, little));
     out.extend(directory.raw16(directory.entries.len() as u16));
     out.extend(directory.entries.concat());
     out.extend(directory.raw32(directory.next));

@@ -2,6 +2,7 @@
 //! WebKit print seam (#595): chapters in reading order, the book's own styles
 //! and its pictures inlined, nothing scripted or remote.
 
+use crate::pager::epub::parent_dir;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -102,10 +103,6 @@ impl Book {
     }
 }
 
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
-}
-
 /// The book's own style sheets, minus anything that could close the element.
 fn styles(book: &mut Book) -> String {
     let names: Vec<String> = book
@@ -157,7 +154,7 @@ pub fn document(path: &Path) -> Result<String> {
         };
         body.push_str("<section class=\"omni-chapter\">");
         for child in content.children() {
-            book.element(child, parent(&chapter.path), 0, &mut body);
+            book.element(child, parent_dir(&chapter.path), 0, &mut body);
         }
         body.push_str("</section>");
         readable += 1;

@@ -99,19 +99,10 @@ fn gif_with_profile(mut gif: Vec<u8>, icc: &[u8]) -> Option<Vec<u8>> {
 /// `bytes` with the `jp2h` / `colr` box carrying `icc` as a restricted ICC
 /// profile.
 fn jp2_with_profile(bytes: Vec<u8>, icc: &[u8]) -> Option<Vec<u8>> {
-    let find = |name: &[u8], mut from: usize, to: usize| loop {
-        let header = bytes.get(from..from + 8)?;
-        let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
-        if length < 8 || from + length > to {
-            return None;
-        }
-        if &header[4..] == name {
-            return Some((from, from + length));
-        }
-        from += length;
-    };
-    let (header, header_end) = find(b"jp2h", 0, bytes.len())?;
-    let (colour, colour_end) = find(b"colr", header + 8, header_end)?;
+    use crate::image_export::encode::find_jp2_box;
+    let (header_data, header_end) = find_jp2_box(&bytes, b"jp2h", 0, bytes.len())?;
+    let (colour_data, colour_end) = find_jp2_box(&bytes, b"colr", header_data, header_end)?;
+    let (header, colour) = (header_data - 8, colour_data - 8);
     // Method 2 (restricted ICC), precedence and approximation 0.
     let mut new = u32::try_from(11 + icc.len()).ok()?.to_be_bytes().to_vec();
     new.extend(b"colr\x02\0\0");

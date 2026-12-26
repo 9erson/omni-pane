@@ -2,6 +2,7 @@
 //! engine runner. PDF and pictures go through one PDF, from which the chosen
 //! slides are kept, so a range means the same for every target.
 
+use super::error_text;
 use crate::convert::{FormatId, parse_page_range};
 use crate::jobs::JobStage;
 use crate::thumbnail::PdfPages;
@@ -87,32 +88,31 @@ pub fn execute(
     stage: &JobStage,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<PathBuf>, String> {
-    let text = |e: &dyn std::fmt::Display| e.to_string();
-    let out = JobStage::new_in(stage.path()).map_err(|e| text(&e))?;
+    let out = JobStage::new_in(stage.path()).map_err(|e| error_text(&e))?;
     let extension = target.extension();
     let stem = source.file_stem().ok_or("Missing file name")?;
     let stem = stem.to_string_lossy();
     let kept = stage.file(&format!("{stem}.{extension}"));
     if matches!(target, FormatId::Pptx | FormatId::Odp) {
         let made = render(tools, source, extension, extension, &out, cancelled)?;
-        std::fs::rename(made, &kept).map_err(|e| text(&e))?;
+        std::fs::rename(made, &kept).map_err(|e| error_text(&e))?;
         return Ok(vec![kept]);
     }
     let pdf = to_pdf(tools, source, &out, cancelled)?;
-    let mut document = lopdf::Document::load(&pdf).map_err(|e| text(&e))?;
+    let mut document = lopdf::Document::load(&pdf).map_err(|e| error_text(&e))?;
     let count = document.get_pages().len();
     let slides = chosen(range, count)?;
     match target {
         FormatId::Pdf => {
             if slides.len() == count {
-                std::fs::rename(pdf, &kept).map_err(|e| text(&e))?;
+                std::fs::rename(pdf, &kept).map_err(|e| error_text(&e))?;
             } else {
                 let dropped: Vec<u32> = (1..=count as u32)
                     .filter(|page| slides.binary_search(page).is_err())
                     .collect();
                 document.delete_pages(&dropped);
                 document.prune_objects();
-                document.save(&kept).map_err(|e| text(&e))?;
+                document.save(&kept).map_err(|e| error_text(&e))?;
             }
             Ok(vec![kept])
         }
@@ -126,12 +126,12 @@ pub fn execute(
                 let picture = pages.render(&pdf, slide - 1, PICTURE_PX)?;
                 let file = stage.file(&format!("{stem}-slide{slide}.{extension}"));
                 if target == FormatId::Png {
-                    picture.save(&file).map_err(|e| text(&e))?;
+                    picture.save(&file).map_err(|e| error_text(&e))?;
                 } else {
                     image::DynamicImage::ImageRgba8(picture)
                         .into_rgb8()
                         .save(&file)
-                        .map_err(|e| text(&e))?;
+                        .map_err(|e| error_text(&e))?;
                 }
                 files.push(file);
             }

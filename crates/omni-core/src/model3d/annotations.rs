@@ -113,14 +113,7 @@ pub fn parse_annotations(bytes: &[u8]) -> Result<Vec<Annotation>, String> {
 
 /// Where a reload reads saved annotations from: the plain sibling name.
 pub fn annotations_sidecar_path(source: &Path) -> PathBuf {
-    let file_name = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
+    let stem = super::stem_of(source);
     source
         .parent()
         .unwrap_or(Path::new(""))
@@ -130,14 +123,7 @@ pub fn annotations_sidecar_path(source: &Path) -> PathBuf {
 /// Never-overwrite save target for explicit Save Annotations Copy, rotating
 /// to `scene-annotations-1.json` and so on when names are occupied.
 pub fn annotations_export_path(source: &Path) -> PathBuf {
-    let file_name = source
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_name);
+    let stem = super::stem_of(source);
     let parent = source.parent().unwrap_or(Path::new(""));
     crate::media_transforms::avoid_collision(parent, format!("{stem}-annotations.json"), source)
 }
