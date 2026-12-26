@@ -715,48 +715,6 @@ impl Session {
         Some(next)
     }
 
-    /// Open a read-only JSON tree viewer for `path`, reactivating an existing
-    /// tree tab for the same path when one is already open. Returns
-    /// `(tab_id, reactivated, replaced_preview)`, or `Err(blocked_tab)` when
-    /// the preview replacement would remove a tab the shell protects (see
-    /// [`Session::try_append_to_active`]) — the session is untouched.
-    pub fn open_json_tree(
-        &mut self,
-        path: PathBuf,
-        dirty: &dyn Fn(Id) -> bool,
-    ) -> Result<(Id, bool, Option<(Id, CloseVerdict)>), Id> {
-        if let Some(id) = self.tabs.iter().find_map(|(&id, tab)| {
-            matches!(
-                &tab.resource,
-                Resource::Media {
-                    path: existing,
-                    state: MediaState::Json {},
-                } if existing == &path
-            )
-            .then_some(id)
-        }) {
-            self.clear_preview(id);
-            if let Some(pane) = self
-                .layout
-                .panes()
-                .into_iter()
-                .find(|p| p.tabs.contains(&id))
-            {
-                self.activate(pane.id, id);
-            }
-            return Ok((id, true, None));
-        }
-        let (id, replaced) = self.try_append_to_active(
-            Resource::Media {
-                path,
-                state: MediaState::Json {},
-            },
-            true,
-            dirty,
-        )?;
-        Ok((id, false, replaced))
-    }
-
     /// Build a closed-tab stack entry from a resource and optional editor
     /// document metadata and buffer (its text and saved baseline). Maps `Resource::Directory` to
     /// `ClosedTabDescriptor::Directory` (preserving directory reopen).
@@ -1845,19 +1803,6 @@ mod tests {
             Some(Resource::Editor(doc))
         );
 
-        // JSON tree open deduplicates by path and clears preview.
-        let json_path = PathBuf::from("/root/data.json");
-        let (tree_id, reactivated, _) = session
-            .open_json_tree(json_path.clone(), &|_| false)
-            .expect("no dirty protection requested");
-        assert!(!reactivated);
-        assert_eq!(session.current(), tree_id);
-        let (tree_again, reactivated_again, _) = session
-            .open_json_tree(json_path, &|_| false)
-            .expect("no dirty protection requested");
-        assert!(reactivated_again);
-        assert_eq!(tree_id, tree_again);
-        assert_eq!(session.current(), tree_id);
         // Non-Markdown media cannot be swapped to Editor.
         assert_eq!(session.swap_markdown_tab(img_tab, false), None);
 
@@ -2452,28 +2397,16 @@ mod tab_lifecycle_tests {
     }
 
     #[test]
-    fn json_tree_open_refuses_to_replace_a_dirty_preview_then_succeeds() {
+    fn a_dirty_preview_refuses_replacement_and_leaves_the_session_untouched() {
         let mut s = Session::default();
         let doc = s.create_document(PathBuf::from("/tmp/dirty.txt"));
         let (preview, _) = s.append_to_active(Resource::Editor(doc), true);
         let dirty = |id: Id| id == preview;
-        let blocked = s.open_json_tree(PathBuf::from("/root/data.json"), &dirty);
-        assert_eq!(blocked.err(), Some(preview), "the tree open is refused");
-        assert!(
-            !s.tabs.values().any(|t| matches!(
-                &t.resource,
-                Resource::Media {
-                    state: MediaState::Json {},
-                    ..
-                }
-            )),
-            "no tree tab was inserted by the refusal"
-        );
-        let (id, reactivated, _) = s
-            .open_json_tree(PathBuf::from("/root/data.json"), &|_| false)
-            .expect("retry without protection opens the tree");
-        assert!(!reactivated);
-        assert_eq!(s.layout.pane(s.active).active, id);
+        let tabs = s.tabs.len();
+        let blocked = s.try_append_to_active(Resource::Editor(12), true, &dirty);
+        assert_eq!(blocked.err(), Some(preview), "the replacement is refused");
+        assert_eq!(s.tabs.len(), tabs, "no tab was inserted by the refusal");
+        assert_eq!(s.layout.pane(s.active).active, preview);
     }
 
     #[test]

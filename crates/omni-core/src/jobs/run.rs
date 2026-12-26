@@ -1,9 +1,6 @@
 //! Executing one job on a background thread.
 
-use super::{
-    BudgetGuard, CancelToken, Collision, Job, JobId, JobItemOutcome, JobProgress,
-    publish_no_clobber,
-};
+use super::{CancelToken, Collision, Job, JobId, JobItemOutcome, JobProgress, publish_no_clobber};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -67,28 +64,20 @@ impl JobRun {
 
     /// Run every item. Never panics: a panicking item is reported as failed.
     pub fn run(self) -> JobReport {
-        let guard = BudgetGuard::start(self.job.budget);
-        self.run_with(guard)
-    }
-
-    pub(super) fn run_with(self, guard: BudgetGuard) -> JobReport {
-        // Multi-item batches with no time budget run their items concurrently
-        // on scoped threads. A time budget stays serial: its elapsed clock
-        // assumes items run one after another.
-        if self.job.items.len() > 1 && guard.budget().max_duration.is_none() {
-            return self.run_parallel(guard);
+        // Multi-item batches run their items concurrently on scoped threads.
+        if self.job.items.len() > 1 {
+            return self.run_parallel();
         }
-        self.run_serial(guard)
+        self.run_serial()
     }
 
-    fn run_serial(self, guard: BudgetGuard) -> JobReport {
+    fn run_serial(self) -> JobReport {
         let mut failed_items = Vec::new();
         let mut cancelled = false;
         let mut context = JobContext {
             source: PathBuf::new(),
             stamp: None,
             cancel: self.cancel,
-            guard: Arc::new(guard),
             progress: self.progress,
             log: Arc::default(),
             message_seq: Arc::default(),
@@ -101,11 +90,8 @@ impl JobRun {
             context.begin(source, self.stamps.get(index).copied());
             lock(&context.progress).completed = index;
             let before = lock(&context.log).outcomes.len();
-            let result = match context.guard.add_item() {
-                Ok(()) => catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
-                    .unwrap_or_else(|_| Err("Internal error".into())),
-                Err(exceeded) => Err(exceeded.to_string()),
-            };
+            let result = catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
+                .unwrap_or_else(|_| Err("Internal error".into()));
             if result.is_err() && context.is_cancelled() {
                 // Interrupted, not failed: the item has no outcome.
                 cancelled = true;
@@ -144,12 +130,11 @@ impl JobRun {
     /// each item logs into its own slot, merged after the join, so file
     /// naming, failure lists and history stay deterministic. A completion
     /// message takes the last one in item order, as the serial run would.
-    fn run_parallel(self, guard: BudgetGuard) -> JobReport {
+    fn run_parallel(self) -> JobReport {
         let items = self.job.items.len();
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(items);
-        let guard = Arc::new(guard);
         let logs: Vec<Arc<Mutex<Log>>> = (0..items).map(|_| Arc::default()).collect();
         let message_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let failed = Mutex::new(Vec::new());
@@ -172,20 +157,15 @@ impl JobRun {
                             source: source.clone(),
                             stamp: None,
                             cancel: self.cancel.clone(),
-                            guard: Arc::clone(&guard),
                             progress: Arc::clone(&self.progress),
                             log: Arc::clone(&logs[index]),
                             message_seq: Arc::clone(&message_seq),
                         };
                         context.begin(source, self.stamps.get(index).copied());
                         let before = lock(&context.log).outcomes.len();
-                        let result = match context.guard.add_item() {
-                            Ok(()) => {
-                                catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
-                                    .unwrap_or_else(|_| Err("Internal error".into()))
-                            }
-                            Err(exceeded) => Err(exceeded.to_string()),
-                        };
+                        let result =
+                            catch_unwind(AssertUnwindSafe(|| (self.job.work)(&context, source)))
+                                .unwrap_or_else(|_| Err("Internal error".into()));
                         if result.is_err() && context.is_cancelled() {
                             // Interrupted, not failed: the item has no outcome.
                             cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -243,7 +223,6 @@ pub struct JobContext {
     /// Outer `Some` when the job guards its sources.
     stamp: Option<Option<SourceStamp>>,
     cancel: CancelToken,
-    guard: Arc<BudgetGuard>,
     progress: SharedProgress,
     log: Arc<Mutex<Log>>,
     message_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -277,17 +256,12 @@ impl JobContext {
         &self.cancel
     }
 
-    pub fn budget(&self) -> &BudgetGuard {
-        &*self.guard
-    }
-
-    /// Call between steps and return its error: stops on cancellation or an
-    /// exhausted time budget.
+    /// Call between steps and return its error: stops on cancellation.
     pub fn check(&self) -> Result<(), String> {
         if self.is_cancelled() {
             return Err("Cancelled".into());
         }
-        self.guard.check_time().map_err(|e| e.to_string())
+        Ok(())
     }
 
     /// Replace the current step label, which starts as the item's file name.
@@ -303,8 +277,7 @@ impl JobContext {
     }
 
     /// Give a finished staged file its final name and record it as written.
-    /// Refuses after cancellation, over budget, or when a guarded source
-    /// changed. Returns the name it got.
+    /// Refuses after cancellation or when a guarded source changed. Returns the name it got.
     pub fn publish(
         &self,
         staged: &Path,
@@ -335,7 +308,6 @@ impl JobContext {
                 .map_err(|e| e.to_string())
                 .and_then(|meta| {
                     let bytes = meta.len();
-                    self.guard.add_bytes(bytes).map_err(|e| e.to_string())?;
                     let output = publish_no_clobber(staged, &requested, collision)
                         .map_err(|e| e.to_string())?;
                     Ok((output, bytes))
