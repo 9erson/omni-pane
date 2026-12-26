@@ -513,10 +513,10 @@ fn bar(id: &'static str) -> impl IntoElement + ParentElement {
     div()
         .id(id)
         .flex()
+        .flex_wrap()
         .items_center()
         .w_full()
         .flex_shrink_0()
-        .overflow_x_scroll()
         .gap_1()
         .px_1()
 }
