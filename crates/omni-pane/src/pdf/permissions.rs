@@ -445,24 +445,23 @@ impl PdfView {
             .when_some(dialog.error.clone(), |el, reason| {
                 el.child(LiveRegion::new("pdf-permissions-error", reason).assertive())
             })
+            // Spec #779: the dialog action row — Cancel first, Export Copy
+            // in the middle, Save PDF last, right-aligned.
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .justify_end()
                     .gap_2()
                     .child(
                         crate::ui::labeled_button(
-                            "pdf-permissions-save",
+                            "pdf-permissions-cancel",
                             gpui_component::Size::Small,
                         )
-                        .primary()
-                        .when(dialog.read_only, |b| {
-                            b.tooltip("Read-only PDF · export a copy instead")
-                        })
-                        .label(if busy { "Saving…" } else { "Save PDF" })
+                        .label("Cancel")
                         .on_press_unless(
-                            disabled || dialog.read_only,
-                            cx.listener(|this, _, _, cx| this.write_permissions(false, cx)),
+                            busy,
+                            cx.listener(|this, _, w, cx| this.close_permissions(w, cx)),
                         ),
                     )
                     .child(
@@ -478,13 +477,17 @@ impl PdfView {
                     )
                     .child(
                         crate::ui::labeled_button(
-                            "pdf-permissions-cancel",
+                            "pdf-permissions-save",
                             gpui_component::Size::Small,
                         )
-                        .label("Cancel")
+                        .primary()
+                        .when(dialog.read_only, |b| {
+                            b.tooltip("Read-only PDF · export a copy instead")
+                        })
+                        .label(if busy { "Saving…" } else { "Save PDF" })
                         .on_press_unless(
-                            busy,
-                            cx.listener(|this, _, w, cx| this.close_permissions(w, cx)),
+                            disabled || dialog.read_only,
+                            cx.listener(|this, _, _, cx| this.write_permissions(false, cx)),
                         ),
                     ),
             )

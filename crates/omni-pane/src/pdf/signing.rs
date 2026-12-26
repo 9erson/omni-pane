@@ -496,16 +496,18 @@ impl PdfView {
             .when_some(panel.error.clone(), |el, reason| {
                 el.child(LiveRegion::new("pdf-sign-error", reason).assertive())
             })
+            // Spec #779: the dialog action row — Cancel first, Sign a Copy
+            // in the middle, Sign and Save last, right-aligned.
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .justify_end()
                     .gap_2()
                     .child(
-                        crate::ui::labeled_button("pdf-sign-save", gpui_component::Size::Small)
-                            .primary()
-                            .label(if busy { "Signing…" } else { "Sign and Save" })
-                            .on_press_unless(busy || panel.read_only, cx.listener(|this, _, _, cx| this.sign_pdf(false, cx))),
+                        crate::ui::labeled_button("pdf-sign-cancel", gpui_component::Size::Small)
+                            .label("Cancel")
+                            .on_press_unless(busy, cx.listener(|this, _, w, cx| this.close_sign_panel(w, cx))),
                     )
                     .child(
                         crate::ui::labeled_button("pdf-sign-copy", gpui_component::Size::Small)
@@ -513,9 +515,10 @@ impl PdfView {
                             .on_press_unless(busy, cx.listener(|this, _, _, cx| this.sign_pdf(true, cx))),
                     )
                     .child(
-                        crate::ui::labeled_button("pdf-sign-cancel", gpui_component::Size::Small)
-                            .label("Cancel")
-                            .on_press_unless(busy, cx.listener(|this, _, w, cx| this.close_sign_panel(w, cx))),
+                        crate::ui::labeled_button("pdf-sign-save", gpui_component::Size::Small)
+                            .primary()
+                            .label(if busy { "Signing…" } else { "Sign and Save" })
+                            .on_press_unless(busy || panel.read_only, cx.listener(|this, _, _, cx| this.sign_pdf(false, cx))),
                     ),
             )
             .into_any_element()

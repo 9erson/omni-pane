@@ -235,20 +235,16 @@ impl PdfView {
         .when_some(panel.error.clone(), |el, reason| {
             el.child(failure(reason, cx))
         })
-        .child(
-            row()
-                .child(
-                    crate::ui::labeled_button("pdf-resize-run", gpui_component::Size::Small)
-                        .primary()
-                        .label("Apply")
-                        .on_press(cx.listener(|this, _, w, cx| this.submit_resize(w, cx))),
-                )
-                .child(
-                    crate::ui::labeled_button("pdf-resize-cancel", gpui_component::Size::Small)
-                        .label("Cancel")
-                        .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
-                ),
-        )
+        .child(actions_row(
+            crate::ui::labeled_button("pdf-resize-cancel", gpui_component::Size::Small)
+                .label("Cancel")
+                .on_press(cx.listener(|this, _, w, cx| this.close_organize(w, cx))),
+            vec![],
+            crate::ui::labeled_button("pdf-resize-run", gpui_component::Size::Small)
+                .primary()
+                .label("Apply")
+                .on_press(cx.listener(|this, _, w, cx| this.submit_resize(w, cx))),
+        ))
         .into_any_element()
     }
 }

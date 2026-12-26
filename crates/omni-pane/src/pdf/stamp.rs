@@ -417,11 +417,33 @@ impl PdfView {
                         .child(LiveRegion::new("pdf-stamp-error", reason).assertive()),
                 )
             })
+            // Spec #779: the dialog action row — Cancel first, any second
+            // action in the middle, the main action last, right-aligned.
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .justify_end()
                     .gap_2()
+                    .child(
+                        crate::ui::labeled_button("pdf-stamp-cancel", gpui_component::Size::Small)
+                            .label("Cancel")
+                            .on_press_unless(
+                                busy,
+                                cx.listener(|this, _, w, cx| this.close_stamp(w, cx)),
+                            ),
+                    )
+                    .child(
+                        crate::ui::labeled_button("pdf-stamp-export", gpui_component::Size::Small)
+                            .label(match &panel.batch {
+                                Some(paths) => format!("Number {} PDFs", paths.len()),
+                                None => "Export Copy".to_owned(),
+                            })
+                            .on_press_unless(
+                                busy,
+                                cx.listener(|this, _, w, cx| this.export_stamp(w, cx)),
+                            ),
+                    )
                     .when(panel.batch.is_none(), |el| {
                         el.child(
                             crate::ui::labeled_button(
@@ -435,26 +457,7 @@ impl PdfView {
                                 cx.listener(|this, _, w, cx| this.apply_stamp(w, cx)),
                             ),
                         )
-                    })
-                    .child(
-                        crate::ui::labeled_button("pdf-stamp-export", gpui_component::Size::Small)
-                            .label(match &panel.batch {
-                                Some(paths) => format!("Number {} PDFs", paths.len()),
-                                None => "Export Copy".to_owned(),
-                            })
-                            .on_press_unless(
-                                busy,
-                                cx.listener(|this, _, w, cx| this.export_stamp(w, cx)),
-                            ),
-                    )
-                    .child(
-                        crate::ui::labeled_button("pdf-stamp-cancel", gpui_component::Size::Small)
-                            .label("Cancel")
-                            .on_press_unless(
-                                busy,
-                                cx.listener(|this, _, w, cx| this.close_stamp(w, cx)),
-                            ),
-                    ),
+                    }),
             )
             .into_any_element()
     }
