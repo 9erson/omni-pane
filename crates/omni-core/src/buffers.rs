@@ -30,6 +30,27 @@ pub fn utf16_offset_to_byte(text: &str, utf16: usize) -> usize {
     text.len()
 }
 
+/// Where the caret belongs after `old` became `new`: the end of what changed.
+/// A byte offset in `new`.
+pub fn caret_after_change(old: &str, new: &str) -> usize {
+    let same_end: usize = {
+        let same_start: usize = old
+            .chars()
+            .zip(new.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum();
+        old[same_start..]
+            .chars()
+            .rev()
+            .zip(new[same_start..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.len_utf8())
+            .sum()
+    };
+    new.len() - same_end
+}
+
 /// In-memory text and undo/redo history for one open document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buffer {
@@ -298,6 +319,19 @@ impl DocumentBuffers {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_caret_lands_at_the_end_of_the_change() {
+        // Undoing typed text, then redoing it.
+        assert_eq!(caret_after_change("one two", "one"), 3);
+        assert_eq!(caret_after_change("one", "one two"), 7);
+        // A change in the middle, with repeated characters around it.
+        assert_eq!(caret_after_change("a xx b", "a x b"), 3);
+        assert_eq!(caret_after_change("a b", "a xy b"), 5);
+        assert_eq!(caret_after_change("né!", "nö!"), "nö".len());
+        assert_eq!(caret_after_change("same", "same"), 4);
+        assert_eq!(caret_after_change("gone", ""), 0);
+    }
 
     #[test]
     fn baseline_revision_only_advances_on_save_and_reload() {

@@ -264,6 +264,9 @@ impl Workspace {
             return;
         };
         let doc = *doc;
+        let Some(before) = self.buffers.text(doc).map(str::to_owned) else {
+            return;
+        };
         let next = if redo {
             self.buffers.redo(doc)
         } else {
@@ -274,6 +277,21 @@ impl Workspace {
         };
         let views = self.editor_views_of(doc);
         set_editor_values(views, &text, w, cx);
+        // The caret follows the change in the editor that asked; other views
+        // of the document stay where they were reading.
+        if let Some(input) = self.views.get(&tab).and_then(TabView::as_editor) {
+            let caret = omni_core::buffers::caret_after_change(&before, &text);
+            let focused = w.focused(cx);
+            input.update(cx, |input, cx| {
+                input.set_selected_range(caret..caret, cx);
+                // Also scrolls the caret into view, and takes focus.
+                let position = input.cursor_position();
+                input.set_cursor_position(position, w, cx);
+            });
+            if let Some(focused) = focused {
+                w.focus(&focused, cx);
+            }
+        }
         self.changed(cx);
     }
 

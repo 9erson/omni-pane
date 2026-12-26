@@ -243,3 +243,19 @@ fn command_z_undoes_a_file_operation_only_while_the_explorer_has_focus(cx: &mut 
     h.keys(cx, "cmd-z");
     assert!(original.exists() && !trashed.exists());
 }
+
+#[gpui::test]
+fn undo_and_redo_put_the_caret_where_the_text_changed(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let path = h.file("note.txt", "one\ntwo\n");
+    h.open(cx, &path);
+    h.keys(cx, "a b c");
+    assert_eq!(h.editor(cx), ("abcone\ntwo\n".into(), 3));
+    h.keys(cx, "cmd-z");
+    assert_eq!(h.editor(cx), ("abone\ntwo\n".into(), 2));
+    // The caret moved away; undo still returns to the change.
+    h.keys(cx, "down cmd-z");
+    assert_eq!(h.editor(cx), ("aone\ntwo\n".into(), 1));
+    h.keys(cx, "cmd-shift-z");
+    assert_eq!(h.editor(cx), ("abone\ntwo\n".into(), 2));
+}
