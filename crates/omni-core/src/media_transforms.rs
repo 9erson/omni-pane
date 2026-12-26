@@ -663,11 +663,12 @@ fn encode_rgba(
         // filters are lossless, so decoded pixels are identical either way;
         // Up avoids trying all five filters per row, which is roughly twice
         // the encode time in unoptimized builds for at most a fraction of a
-        // percent of file size. Compression level stays at the encoder
-        // default.
+        // percent of file size. Fast compression (also the encoder's own
+        // default in `save`/`write_to` paths): still lossless, so decoded
+        // pixels are identical; only the file bytes differ.
         let encoder = image::codecs::png::PngEncoder::new_with_quality(
             writer,
-            image::codecs::png::CompressionType::Default,
+            image::codecs::png::CompressionType::Fast,
             image::codecs::png::FilterType::Up,
         );
         return image::DynamicImage::ImageRgba8(rgba)
@@ -749,8 +750,11 @@ fn halve_rgba(src: &image::RgbaImage) -> image::RgbaImage {
 
 /// Resize an RGBA buffer to exactly `new_width` x `new_height`. Exact 2x and
 /// 4x integer downscales (the Resize50/Resize25 presets on evenly divisible
-/// sources) take the integer area-average fast path; every other scale keeps
-/// Lanczos3.
+/// sources) take the integer area-average fast path. Large downscales halve
+/// with the same integer area average until within 2x of the target, then
+/// resample with Lanczos3 — the same band limit, at a fraction of the cost of
+/// resampling megapixel sources directly, with visually equivalent output.
+/// Every other scale keeps direct Lanczos3.
 pub(crate) fn resize_rgba(
     rgba: image::RgbaImage,
     new_width: u32,
@@ -763,7 +767,21 @@ pub(crate) fn resize_rgba(
     if new_width.checked_mul(4) == Some(width) && new_height.checked_mul(4) == Some(height) {
         return halve_rgba(&halve_rgba(&rgba));
     }
-    image::DynamicImage::ImageRgba8(rgba)
+    // Halve only while both axes are still at least twice the target, so the
+    // final Lanczos step always samples a source at most 2x its size.
+    let mut current = rgba;
+    while current.width() >= new_width.saturating_mul(2).max(2)
+        && current.height() >= new_height.saturating_mul(2).max(2)
+    {
+        let halved = halve_rgba(&current);
+        // `halve_rgba` truncates odd trailing rows/columns; never halve past
+        // the target.
+        if halved.width() < new_width || halved.height() < new_height {
+            break;
+        }
+        current = halved;
+    }
+    image::DynamicImage::ImageRgba8(current)
         .resize_exact(new_width, new_height, RESIZE_FILTER)
         .to_rgba8()
 }

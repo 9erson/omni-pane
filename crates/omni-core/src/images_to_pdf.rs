@@ -244,7 +244,11 @@ fn passthrough(path: &Path) -> Option<Picture> {
 fn raster(pixels: image::RgbaImage, size: (f64, f64)) -> Result<Picture, String> {
     let (width, height) = pixels.dimensions();
     let flat = crate::image_export::flatten(pixels, [255, 255, 255]);
-    let rgb: Vec<u8> = flat.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let raw = flat.as_raw();
+    let mut rgb = Vec::with_capacity(raw.len() / 4 * 3);
+    for pixel in raw.chunks_exact(4) {
+        rgb.extend_from_slice(&pixel[..3]);
+    }
     let mut stream = Stream::new(image_dictionary(width, height, "DeviceRGB"), rgb);
     stream.compress().map_err(|e| e.to_string())?;
     Ok(Picture {
@@ -322,6 +326,49 @@ fn picture(path: &Path, slot: Option<ImageRepSlot>) -> Result<Picture, String> {
     raster(pixels, (width.into(), height.into()))
 }
 
+/// Every [`Picture`] of one source, with each source's errors named by its
+/// file name (the same messages the sequential path produced).
+fn read_pictures(path: &Path) -> Result<Vec<Picture>, String> {
+    let named = |e: String| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        format!("{name}: {e}")
+    };
+    if !is_supported(path) {
+        return Err(named("Not a supported image".into()));
+    }
+    slots(path)
+        .map_err(named)?
+        .into_iter()
+        .map(|slot| picture(path, slot).map_err(named))
+        .collect()
+}
+
+/// The pictures of every source, in order, decoded on parallel threads. Each
+/// worker owns a contiguous chunk of sources, so chunk results concatenate
+/// back into the selection order.
+fn read_all_pictures<P: AsRef<Path> + Sync>(sources: &[P]) -> Vec<Result<Vec<Picture>, String>> {
+    let workers = sources
+        .len()
+        .min(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+    if workers <= 1 {
+        return sources.iter().map(|s| read_pictures(s.as_ref())).collect();
+    }
+    let chunk = sources.len().div_ceil(workers);
+    let chunks: Vec<Vec<Result<Vec<Picture>, String>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(|s| read_pictures(s.as_ref())).collect())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("picture worker panicked"))
+            .collect()
+    });
+    chunks.into_iter().flatten().collect()
+}
+
 fn add_page(
     document: &mut Document,
     pages: ObjectId,
@@ -361,8 +408,11 @@ fn add_page(
     }))
 }
 
-/// One PDF of `sources` in order. `cancelled` is asked before every page.
-pub fn write<P: AsRef<Path>>(
+/// One PDF of `sources` in order. `cancelled` is asked before every page of
+/// the sequential assembly (decodes run on parallel threads ahead of it, so
+/// an in-flight batch finishes decoding before it stops). Page assembly stays
+/// in selection order, so object numbering and error order are unchanged.
+pub fn write<P: AsRef<Path> + Sync>(
     sources: &[P],
     layout: &Layout,
     cancelled: &dyn Fn() -> bool,
@@ -371,20 +421,11 @@ pub fn write<P: AsRef<Path>>(
     let pages = document.new_object_id();
     let mut kids: Vec<Object> = Vec::new();
     let mut held = 0;
-    for source in sources {
-        let path = source.as_ref();
-        let named = |e: String| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            format!("{name}: {e}")
-        };
-        if !is_supported(path) {
-            return Err(named("Not a supported image".into()));
-        }
-        for slot in slots(path).map_err(named)? {
+    for pictures in read_all_pictures(sources) {
+        for picture in pictures? {
             if cancelled() {
                 return Err("Cancelled".into());
             }
-            let picture = picture(path, slot).map_err(named)?;
             held += picture.stream.content.len();
             if held > MAX_PDF_BYTES {
                 return Err("The PDF would be over 512 MiB".into());

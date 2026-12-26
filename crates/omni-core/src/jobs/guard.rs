@@ -90,6 +90,12 @@ impl BudgetGuard {
         self.used.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The budget this guard enforces. Runners route on it: a time budget
+    /// keeps items serial (elapsed accounting assumes one item at a time).
+    pub fn budget(&self) -> Budget {
+        self.budget
+    }
+
     pub fn check_time(&self) -> Result<(), BudgetExceeded> {
         match self.budget.max_duration {
             Some(limit) if (self.elapsed)() > limit => Err(BudgetExceeded::Duration(limit)),

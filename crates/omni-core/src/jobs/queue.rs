@@ -558,11 +558,15 @@ mod tests {
 
     #[test]
     fn cancelling_mid_batch_keeps_finished_files_and_no_staging() {
+        // Batch items run concurrently, so the choreography pins the race:
+        // item a publishes and stays written; item b cancels the job once
+        // a's output exists, and its own publish refuses afterwards; item c
+        // waits until cancellation is observable and publishes nothing.
         let (dir, items) = copy_fixture(&["a", "b", "c"]);
         let mut queue = queue();
-        let stop_at = items[1].clone();
         let token = Arc::new(Mutex::new(None::<CancelToken>));
         let handle = token.clone();
+        let staged_items = items.clone();
         let id = queue.enqueue(
             Job::new(
                 JobKind::BatchConvert,
@@ -570,11 +574,33 @@ mod tests {
                 "Copy",
                 items,
                 move |ctx, source| {
-                    if source == stop_at {
+                    let stage = JobStage::beside(source).map_err(|e| e.to_string())?;
+                    let staged = stage.file("copy");
+                    let wanted = source.with_extension("out");
+                    if source == staged_items[1].as_path() {
+                        let a_out = staged_items[0].with_extension("out");
+                        for _ in 0..600 {
+                            if a_out.exists() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        assert!(a_out.exists(), "a must publish before b cancels");
                         // The user cancels while this item is staged.
                         handle.lock().unwrap().as_ref().unwrap().cancel();
                     }
-                    copy_work(ctx, source)
+                    fs::copy(source, &staged).map_err(|e| e.to_string())?;
+                    if source == staged_items[2].as_path() {
+                        for _ in 0..600 {
+                            if ctx.is_cancelled() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        assert!(ctx.is_cancelled(), "c must observe the cancellation");
+                    }
+                    ctx.publish(&staged, &wanted, Collision::NumberFrom(1))
+                        .map(drop)
                 },
             ),
             0,
