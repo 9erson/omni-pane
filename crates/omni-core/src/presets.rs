@@ -452,11 +452,7 @@ pub struct PresetLibrary {
 
 impl PresetLibrary {
     pub fn load(path: &Path) -> Self {
-        Self::from_read(PresetFile::read(path))
-    }
-
-    fn from_read(read: Result<PresetFile>) -> Self {
-        let (file, error) = match read {
+        let (file, error) = match PresetFile::read(path) {
             Ok(file) => (file, None),
             // TOML errors carry a multi-line excerpt; a toast takes one line.
             Err(error) => (
@@ -558,33 +554,24 @@ fn check_recipe(file: &PresetFile, recipe: &mut PipelineRecipe, except: &str) ->
     Ok(())
 }
 
-/// Save a new pipeline recipe, returning its id. An existing name is refused.
-pub fn add_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
-    edit(path, |file| {
-        check_recipe(file, &mut recipe, "")?;
-        recipe.id = file.fresh_id(&recipe.name);
-        recipe.builtin = false;
-        let id = recipe.id.clone();
-        file.pipelines.push(recipe);
-        Ok(id)
-    })
-}
-
-/// Replace the user recipe with `recipe`'s id, or add it as a new one.
+/// Replace the user recipe with `recipe`'s id, or add it as a new one
+/// (an existing name is then refused). Returns the recipe's id.
 pub fn save_recipe(path: &Path, mut recipe: PipelineRecipe) -> Result<String> {
-    let exists = PresetFile::read(path)?
-        .pipelines
-        .iter()
-        .any(|saved| saved.id == recipe.id);
-    if !exists {
-        return add_recipe(path, recipe);
-    }
     edit(path, |file| {
+        let exists = file.pipelines.iter().any(|saved| saved.id == recipe.id);
         let id = recipe.id.clone();
-        check_recipe(file, &mut recipe, &id)?;
+        let except = if exists { &id } else { "" };
+        check_recipe(file, &mut recipe, except)?;
         recipe.builtin = false;
-        if let Some(saved) = file.pipelines.iter_mut().find(|saved| saved.id == id) {
-            *saved = recipe;
+        if exists {
+            if let Some(saved) = file.pipelines.iter_mut().find(|saved| saved.id == id) {
+                *saved = recipe;
+            }
+        } else {
+            recipe.id = file.fresh_id(&recipe.name);
+            let id = recipe.id.clone();
+            file.pipelines.push(recipe);
+            return Ok(id);
         }
         Ok(id)
     })

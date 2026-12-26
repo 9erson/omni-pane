@@ -153,15 +153,6 @@ impl<T> MenuItem<T> {
     }
 }
 
-/// Shared disabled-entry presentation decision: a disabled entry stays
-/// visible in its fixed position but is greyed out and must not receive
-/// clicks or hover affordances. Both presenters (native `NSMenu` and the
-/// controlled popover) gate styling and pointer handling on this rule so
-/// the behavior cannot drift between platforms.
-pub fn entry_is_interactable(enabled: bool) -> bool {
-    enabled
-}
-
 /// A submenu header: one level of nested items opened beneath the row
 /// (#324). The header itself is not directly invokable — AppKit presents
 /// the nested menu on hover; the host dispatches only the child commands.

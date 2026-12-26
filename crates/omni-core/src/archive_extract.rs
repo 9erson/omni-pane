@@ -942,7 +942,7 @@ pub fn extract_with_progress(
     on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
     progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
-    run(
+    run_stamped(
         archive,
         destination,
         selection,
@@ -952,6 +952,7 @@ pub fn extract_with_progress(
         cancelled,
         on_conflict,
         progress,
+        None,
     )
 }
 
@@ -965,7 +966,7 @@ pub fn extract_whole(
     cancelled: &AtomicBool,
     progress: &mut dyn FnMut(usize),
 ) -> Result<Extraction> {
-    run(
+    run_stamped(
         archive,
         destination,
         &[],
@@ -975,6 +976,7 @@ pub fn extract_whole(
         cancelled,
         &mut |_| ConflictChoice::Skip,
         progress,
+        None,
     )
 }
 
@@ -1026,31 +1028,6 @@ fn restore(destination: &Path, stamps: &[(String, Stamp)], run: &Extraction) {
         }
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(file_mode(*mode)));
     }
-}
-
-fn run(
-    archive: &Path,
-    destination: &Path,
-    selection: &[String],
-    policy: ConflictPolicy,
-    password: Option<&str>,
-    budget: Budget,
-    cancelled: &AtomicBool,
-    on_conflict: &mut dyn FnMut(&str) -> ConflictChoice,
-    progress: &mut dyn FnMut(usize),
-) -> Result<Extraction> {
-    run_stamped(
-        archive,
-        destination,
-        selection,
-        policy,
-        password,
-        budget,
-        cancelled,
-        on_conflict,
-        progress,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,7 +1310,7 @@ mod tests {
         cancelled: &AtomicBool,
         progress: &mut dyn FnMut(usize),
     ) -> Result<Extraction> {
-        run(
+        run_stamped(
             archive,
             destination,
             selection,
@@ -1343,6 +1320,7 @@ mod tests {
             cancelled,
             &mut |_| ConflictChoice::Skip,
             progress,
+            None,
         )
     }
 

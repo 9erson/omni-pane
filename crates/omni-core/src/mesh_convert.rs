@@ -7,7 +7,7 @@ mod usdz;
 
 /// ModelIO's OBJ export of `source`, node transforms applied (viewport).
 pub(crate) fn export_obj_with_model_io(source: &Path, out: &Path) -> Result<(), String> {
-    usdz::export_obj(source, out)
+    usdz::model_io(source, out)
 }
 
 /// Test fixtures: ModelIO writes the container named by `out`'s extension.
@@ -134,7 +134,7 @@ pub fn convert(
         let folder = out.with_extension("usdz-read");
         std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
         let obj = folder.join("mesh.obj");
-        usdz::export_obj(source, &obj)?;
+        usdz::model_io(source, &obj)?;
         load(&obj)?
     } else {
         load(source)?

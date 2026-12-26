@@ -73,13 +73,6 @@ pub(crate) fn close_right_targets(
         .collect()
 }
 
-/// Tab-menu commands act on their baked-in target tab without changing
-/// pane or tab selection, so none of them may trigger the shared
-/// activation-before-dispatch rule used by pane-header menus.
-pub(crate) fn tab_menu_activates(_command: &Command) -> bool {
-    false
-}
-
 /// Build the per-tab context-menu descriptor for the clicked tab: dynamic
 /// Pin/Unpin label, Rename only for file-backed tabs, a separator, then the
 /// three close actions and Reopen Closed Tab, in display order. Shortcut hints are resolved by
@@ -99,7 +92,10 @@ pub(crate) fn build_tab_menu(
         resolve_shortcut(&Command::Pin),
         Command::PinTab(target),
     );
-    pin_item.activates_target = tab_menu_activates(&pin_item.command);
+    // Tab-menu commands act on their baked-in target tab without changing
+    // pane or tab selection, so none of them may trigger the shared
+    // activation-before-dispatch rule used by pane-header menus.
+    pin_item.activates_target = false;
     entries.push(MenuEntry::Item(pin_item));
     if file_backed {
         let mut rename_item = MenuItem::pane(
@@ -116,7 +112,7 @@ pub(crate) fn build_tab_menu(
             resolve_shortcut(&Command::DuplicateTab),
             Command::DuplicateTabAt(target),
         );
-        item.activates_target = tab_menu_activates(&item.command);
+        item.activates_target = false;
         entries.push(MenuEntry::Item(item));
     }
     entries.push(MenuEntry::Separator);
@@ -132,13 +128,13 @@ pub(crate) fn build_tab_menu(
             other => other,
         };
         let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&bound), command);
-        item.activates_target = tab_menu_activates(&item.command);
+        item.activates_target = false;
         entries.push(MenuEntry::Item(item));
     }
     if let Some(label) = crate::command_registry::palette_label(&Command::ReopenClosedTab) {
         let command = Command::ReopenClosedTab;
         let mut item = MenuItem::pane(label.to_owned(), resolve_shortcut(&command), command);
-        item.activates_target = tab_menu_activates(&item.command);
+        item.activates_target = false;
         entries.push(MenuEntry::Item(item));
     }
     MenuDescriptor::new(entries)
@@ -330,8 +326,10 @@ mod tests {
         }
         assert!(matches!(descriptor.entries[3], MenuEntry::Separator));
         // And the activation rule itself stays off for every payload command.
-        assert!(!tab_menu_activates(&Command::PinTab(id(5))));
-        assert!(!tab_menu_activates(&Command::CloseOthers(id(5))));
+        assert!(descriptor.entries.iter().all(|entry| match entry {
+            MenuEntry::Item(item) => !item.activates_target,
+            MenuEntry::Separator | MenuEntry::Submenu(_) => true,
+        }));
     }
 
     #[test]

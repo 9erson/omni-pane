@@ -26,7 +26,7 @@ pub fn save_verdict(doc: &RtfDocument) -> SaveVerdict {
 mod writer;
 pub use writer::write_rtf;
 mod save;
-pub use save::{is_dirty, save_rtf, save_rtf_guarded};
+pub use save::{is_dirty, save_rtf_guarded};
 #[cfg(test)]
 mod save_tests;
 

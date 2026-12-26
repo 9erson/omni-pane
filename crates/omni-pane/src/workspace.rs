@@ -909,14 +909,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Pure verdict mapping for `confirm`: index `0` is the confirm button;
-    /// any other index cancels.
-    pub(super) fn confirm_choice_proceeds(choice: usize) -> bool {
-        choice == 0
-    }
-
     /// Window-local native warning confirmation prompt: runs `on_confirm` only
-    /// when the user picks `confirm_label` (choice 0).
+    /// when the user picks `confirm_label` (choice 0); any other choice, or a
+    /// dismissed prompt, cancels.
     pub(super) fn confirm(
         &mut self,
         title: String,
@@ -931,7 +926,7 @@ impl Workspace {
         let answer = w.prompt(PromptLevel::Warning, &title, Some(&body), &options, cx);
         cx.spawn_in(w, async move |weak, cx| {
             let Ok(choice) = answer.await else { return };
-            if !Self::confirm_choice_proceeds(choice) {
+            if choice != 0 {
                 return;
             }
             let _ = weak.update_in(cx, |this, w, cx| {
@@ -2894,14 +2889,6 @@ impl Workspace {
     /// text kept as a draft only when the content was discarded dirty;
     /// every other kind by its resource descriptor. Pure and GPUI-free so
     /// the capture mapping is testable without a window.
-    fn build_closed_entry(
-        resource: &Resource,
-        editor_doc: Option<(Option<&Path>, u64)>,
-        buffer: Option<(&str, &str)>,
-        dirty: bool,
-    ) -> omni_core::ClosedTab {
-        Session::closed_entry_for(resource, editor_doc, buffer, dirty)
-    }
 
     fn capture_closed(&mut self, id: Id, cx: &App) {
         let Some(tab) = self.state.tab(id) else {
@@ -2924,7 +2911,7 @@ impl Workspace {
             Resource::Editor(doc) => self.buffers.get(*doc).map(|b| (b.text(), b.saved())),
             _ => None,
         };
-        let entry = Self::build_closed_entry(&resource, editor_doc, buffer, dirty);
+        let entry = Session::closed_entry_for(&resource, editor_doc, buffer, dirty);
         self.state.push_closed(entry);
     }
 
@@ -3204,7 +3191,7 @@ mod closed_entry_tests {
     #[test]
     fn clean_file_editor_captures_by_path_without_draft() {
         let resource = Resource::Editor(7);
-        let entry = Workspace::build_closed_entry(
+        let entry = omni_core::Session::closed_entry_for(
             &resource,
             Some((Some(Path::new("/tmp/one.py")), 0)),
             Some(("ignored", "ignored")),
@@ -3221,7 +3208,7 @@ mod closed_entry_tests {
     #[test]
     fn dirty_discarded_editor_captures_by_path_with_draft() {
         let resource = Resource::Editor(7);
-        let entry = Workspace::build_closed_entry(
+        let entry = omni_core::Session::closed_entry_for(
             &resource,
             Some((Some(Path::new("/tmp/one.py")), 0)),
             Some(("discarded text", "disk text")),
@@ -3238,7 +3225,7 @@ mod closed_entry_tests {
     #[test]
     fn dirty_scratch_captures_by_number_with_draft() {
         let resource = Resource::Editor(7);
-        let entry = Workspace::build_closed_entry(
+        let entry = omni_core::Session::closed_entry_for(
             &resource,
             Some((None, 3)),
             Some(("scratch text", "")),
@@ -3259,7 +3246,7 @@ mod closed_entry_tests {
                 frame: None,
             },
         };
-        let entry = Workspace::build_closed_entry(&media, None, None, true);
+        let entry = omni_core::Session::closed_entry_for(&media, None, None, true);
         assert_eq!(
             entry.descriptor,
             ClosedTabDescriptor::Media {
@@ -3287,7 +3274,7 @@ mod closed_entry_tests {
                 ClosedTabDescriptor::Terminal(PathBuf::from("/tmp")),
             ),
         ] {
-            let entry = Workspace::build_closed_entry(&resource, None, None, false);
+            let entry = omni_core::Session::closed_entry_for(&resource, None, None, false);
             assert_eq!(entry.descriptor, descriptor);
             assert_eq!(entry.draft, None);
         }
@@ -3296,7 +3283,7 @@ mod closed_entry_tests {
     #[test]
     fn oversized_draft_is_trimmed_by_the_model_cap() {
         let resource = Resource::Editor(7);
-        let entry = Workspace::build_closed_entry(
+        let entry = omni_core::Session::closed_entry_for(
             &resource,
             Some((Some(Path::new("/tmp/big.py")), 0)),
             Some((&"x".repeat(omni_core::ClosedTab::DRAFT_CAP + 1), "")),
@@ -3570,12 +3557,5 @@ mod closed_entry_tests {
             .expect("window update");
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn confirm_choice_proceeds_only_for_first_button() {
-        assert!(Workspace::confirm_choice_proceeds(0));
-        assert!(!Workspace::confirm_choice_proceeds(1));
-        assert!(!Workspace::confirm_choice_proceeds(2));
     }
 }

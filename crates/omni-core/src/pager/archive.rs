@@ -308,9 +308,6 @@ fn member_row(entry: &Member, unlocked: bool) -> (String, String) {
 }
 
 impl Member {
-    fn enabled(&self) -> bool {
-        self.enabled_with(false)
-    }
     /// Selectable / extractable slice. Without a password encrypted members
     /// stay out (#412); a verified session password makes them decodable, so
     /// they join it (#416). The status column keeps saying "Encrypted" —
@@ -512,7 +509,7 @@ pub(crate) fn rar_error(error: unrar::error::UnrarError) -> anyhow::Error {
 /// Whether `path` carries encrypted content or encrypted headers a listing
 /// cannot open without a password. Pure header scan; never decodes member
 /// data. A non-archive or unreadable file is simply not locked.
-pub(super) fn is_locked(path: &Path) -> bool {
+pub fn is_locked(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -535,7 +532,7 @@ pub(super) fn is_locked(path: &Path) -> bool {
 /// encrypted members), `Ok(false)` refuses it. `Err` is for archive-level
 /// failures the card should surface verbatim (not an archive, unsupported
 /// crypto).
-pub(super) fn verify_password(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
+pub fn verify_password(path: &Path, password: &str, cancelled: &AtomicBool) -> Result<bool> {
     let head = archive_head(File::open(path)?)?;
     if is_zip(&head) {
         zip_verify(path, password, cancelled)
@@ -946,7 +943,9 @@ pub(super) fn browse(
     // Bounded OFD page plan (#435); unrecognized packages keep the generic
     // archive listing.
     let ofd = if extension == "ofd" {
-        zip_archive.as_mut().and_then(|z| ofd_plan(z, cancelled))
+        zip_archive
+            .as_mut()
+            .and_then(|z| ofd_plan(z, cancelled).ok())
     } else {
         None
     };
@@ -1252,11 +1251,7 @@ struct OfdPlan {
     pages: Vec<String>,
 }
 
-fn ofd_plan(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Option<OfdPlan> {
-    ofd_plan_inner(zip, cancelled).ok()
-}
-
-fn ofd_plan_inner(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Result<OfdPlan> {
+fn ofd_plan(zip: &mut ZipArchive<File>, cancelled: &AtomicBool) -> Result<OfdPlan> {
     if !zip.file_names().any(|name| name == "OFD.xml") {
         bail!("No OFD.xml root");
     }
@@ -1357,7 +1352,7 @@ fn extracts_body_without_code() {
 /// so mimetype-classified EPUBs route to the dedicated reading surface even
 /// without one. Bounded: a 4-byte head read plus at most the first 64 bytes
 /// of the member.
-pub(super) fn is_epub_file(path: &Path) -> bool {
+pub fn is_epub_file(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
@@ -1407,7 +1402,7 @@ pub(crate) fn book_file(path: &Path) -> Result<File> {
 /// package metadata, spine and navigation resolved through the same bounded
 /// parser the pager uses. `Ok(None)` when the archive is recognized but is
 /// not an EPUB.
-pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<epub::EpubBook>> {
+pub fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<epub::EpubBook>> {
     let mut file = book_file(path)?;
     let mut head = vec![0u8; 512];
     let read = file.read(&mut head)?;
@@ -1427,7 +1422,7 @@ pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<ep
     let enabled: HashSet<&str> = index
         .entries
         .iter()
-        .filter(|e| e.enabled())
+        .filter(|e| e.enabled_with(false))
         .map(|e| e.name.as_str())
         .collect();
     if !epub::is_epub_archive(&extension, &mut zip, &enabled) {
@@ -1443,7 +1438,7 @@ pub(super) fn epub_book(path: &Path, cancelled: &AtomicBool) -> Result<Option<ep
 /// member resolves to [`epub::ChapterContent::Unavailable`]; a member the
 /// archive bounds refuse (encrypted, oversized, unsafe) errors and the
 /// reading surface degrades the same way.
-pub(super) fn epub_chapter_content(
+pub fn epub_chapter_content(
     path: &Path,
     member: &str,
     cancelled: &AtomicBool,

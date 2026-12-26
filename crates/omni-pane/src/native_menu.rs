@@ -163,7 +163,7 @@ pub fn show_native_menu_at<T>(
             menu_item.setKeyEquivalent(&NSString::from_str(&key));
             menu_item.setKeyEquivalentModifierMask(flags);
         }
-        menu_item.setEnabled(omni_core::pane_menu::entry_is_interactable(enabled));
+        menu_item.setEnabled(enabled);
         if menu_item.isEnabled() {
             unsafe {
                 menu_item.setAction(Some(sel!(omniPaneMenuItemSelected:)));

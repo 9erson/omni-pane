@@ -17,7 +17,10 @@ use crate::commands::Command;
 use omni_core::Tab;
 use omni_core::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
 
-/// The pane `⋯` overflow menu's fixed tab-lifecycle command order.
+/// The pane `⋯` overflow menu's fixed tab-lifecycle command order,
+/// unchanged across tab kinds. Split, arrangement, sidebar-toggle,
+/// new-terminal/browser and Markdown entries are all excluded (they remain
+/// reachable via `⌘K`, shortcuts, the title strip or the `+ ▾` dropdown).
 pub const PANE_MENU_ORDER: &[Command] = &[
     Command::Pin,
     Command::Close,
@@ -27,20 +30,6 @@ pub const PANE_MENU_ORDER: &[Command] = &[
 
 /// The `+ ▾` New Tab dropdown's fixed command order.
 pub const NEW_TAB_MENU_ORDER: &[Command] = &[Command::NewTab, Command::Terminal, Command::Browser];
-
-/// Ordered `⋯` overflow-menu commands for the pane's active tab: the fixed
-/// tab-lifecycle order, unchanged across tab kinds. Split, arrangement,
-/// sidebar-toggle, new-terminal/browser and Markdown entries are all
-/// excluded (they remain reachable via `⌘K`, shortcuts, the title strip or
-/// the `+ ▾` dropdown).
-pub fn pane_menu_commands(_tab: Option<&Tab>) -> Vec<Command> {
-    PANE_MENU_ORDER.to_vec()
-}
-
-/// Ordered New Tab dropdown commands.
-pub fn new_tab_menu_commands() -> Vec<Command> {
-    NEW_TAB_MENU_ORDER.to_vec()
-}
 
 /// Every pane-header menu command is pane-scoped, so presenting a menu
 /// activates the triggering pane's active tab before dispatch.
@@ -74,7 +63,7 @@ pub fn build_pane_menu(
     resolve_shortcut: &mut dyn FnMut(&Command, &str) -> Option<String>,
 ) -> MenuDescriptor<Command> {
     let mut entries = Vec::with_capacity(PANE_MENU_ORDER.len());
-    for command in pane_menu_commands(tab) {
+    for command in PANE_MENU_ORDER.iter().copied() {
         let Some(label) = lifecycle_label(&command, tab) else {
             continue;
         };
@@ -94,7 +83,7 @@ pub fn build_new_tab_menu(
     resolve_shortcut: &mut dyn FnMut(&Command, &str) -> Option<String>,
 ) -> MenuDescriptor<Command> {
     let mut entries = Vec::with_capacity(NEW_TAB_MENU_ORDER.len());
-    for command in new_tab_menu_commands() {
+    for command in NEW_TAB_MENU_ORDER.iter().copied() {
         // Menu-specific override: the palette keeps "New Tab", but the `+ ▾`
         // dropdown spells out "New Scratch Tab" per the spec.
         let label = if command == Command::NewTab {

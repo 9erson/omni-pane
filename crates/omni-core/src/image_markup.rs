@@ -68,14 +68,15 @@ pub enum MarkupItem {
 // never compares NaNs, like `CanvasShape` and `SignaturePlacement`.
 impl Eq for MarkupItem {}
 
-fn finite_rect(rect: (f64, f64, f64, f64)) -> bool {
-    rect.0.is_finite() && rect.1.is_finite() && rect.2.is_finite() && rect.3.is_finite()
-}
-
-/// Whether `rect` — `(x, y, w, h)` — covers at least [`MIN_BOX_EXTENT`]
-/// on both axes inside the page.
+/// Whether `rect` — `(x, y, w, h)` — is finite and covers at least
+/// [`MIN_BOX_EXTENT`] on both axes inside the page.
 fn box_is_valid(rect: (f64, f64, f64, f64)) -> bool {
-    finite_rect(rect) && rect.2 >= MIN_BOX_EXTENT && rect.3 >= MIN_BOX_EXTENT
+    rect.0.is_finite()
+        && rect.1.is_finite()
+        && rect.2.is_finite()
+        && rect.3.is_finite()
+        && rect.2 >= MIN_BOX_EXTENT
+        && rect.3 >= MIN_BOX_EXTENT
 }
 
 /// The `CanvasShape` rectangle whose corners are `rect`, so the box-shaped
@@ -92,12 +93,6 @@ fn rect_shape(rect: (f64, f64, f64, f64)) -> CanvasShape {
             to: (x + w, y + h),
         },
     }
-}
-
-/// The `(x, y, w, h)` box of a `CanvasShape` rectangle's corners.
-fn rect_of(shape: &CanvasShape) -> (f64, f64, f64, f64) {
-    let (x, y, w, h) = shape.bounds();
-    (x, y, w, h)
 }
 
 /// A box-shaped primitive over `rect`.
@@ -202,7 +197,7 @@ impl MarkupItem {
         match self {
             Self::Shape(shape) => Self::Shape(shape.moved(dx, dy)),
             Self::Signature { rect, .. } => {
-                self.with_rect(rect_of(&rect_shape(*rect).moved(dx, dy)))
+                self.with_rect(rect_shape(*rect).moved(dx, dy).bounds())
             }
         }
     }
@@ -224,7 +219,7 @@ impl MarkupItem {
                 (!boxy || box_is_valid(resized.bounds())).then_some(Self::Shape(resized))
             }
             Self::Signature { rect, .. } => {
-                let item = self.with_rect(rect_of(&rect_shape(*rect).resized(handle, point)));
+                let item = self.with_rect(rect_shape(*rect).resized(handle, point).bounds());
                 box_is_valid(item.bounds()).then_some(item)
             }
         }

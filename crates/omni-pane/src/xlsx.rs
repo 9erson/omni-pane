@@ -202,7 +202,7 @@ impl LoadedSheet {
                 .map(|cell| cell.text.chars().count())
                 .max();
             if let Some(width) = longest.map(text_width).filter(|w| *w > COL_WIDTH) {
-                widths.autofit(c, width);
+                widths.resize(c, width);
             }
         }
         widths
@@ -3279,7 +3279,7 @@ impl SheetView {
             .map(|r| self.display_value(sheet, r, j).chars().count())
             .max()
             .unwrap_or(0);
-        self.col_widths.autofit(j, text_width(longest));
+        self.col_widths.resize(j, text_width(longest));
         cx.notify();
     }
 

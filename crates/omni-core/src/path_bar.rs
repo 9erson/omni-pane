@@ -26,11 +26,6 @@ pub struct PathBarEdit {
 }
 
 impl PathBarEdit {
-    /// A fresh editing session with no draft and no error.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Record a keystroke: the draft changes and any inline error is
     /// immediately cleared while focus stays in the input.
     pub fn set_draft(&mut self, draft: impl Into<String>) {
@@ -202,7 +197,7 @@ mod tests {
 
     #[test]
     fn editing_clears_the_inline_error_but_keeps_focus_semantics() {
-        let mut edit = PathBarEdit::new();
+        let mut edit = PathBarEdit::default();
         edit.fail("No folder or file exists at “/x”");
         edit.set_draft("/Us");
         assert_eq!(edit.draft, "/Us");
@@ -263,7 +258,7 @@ mod tests {
 
     #[test]
     fn empty_submit_keeps_editing_with_unchanged_draft() {
-        let mut edit = PathBarEdit::new();
+        let mut edit = PathBarEdit::default();
         edit.set_draft("   ");
         let outcome = submit_path_bar(&edit.draft.clone(), &home(), &home(), probe(PathKind::Dir));
         match outcome {

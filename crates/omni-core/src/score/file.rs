@@ -50,7 +50,10 @@ pub fn detect(path: &Path) -> Option<ScoreFormat> {
     }
     file.take(HEAD_BYTES).read_to_end(&mut head).ok()?;
     if is_zip(&head) {
-        let packed = ext != "xml" && packed_head(path).is_some_and(|h| is_score(&h));
+        let packed = ext != "xml"
+            && packed(path, HEAD_BYTES)
+                .ok()
+                .is_some_and(|h| root_name(&decode(&h)).is_some_and(is_score_root));
         return packed.then_some(ScoreFormat::Mxl);
     }
     is_score_text(&ext, &decode(&head)).then_some(ScoreFormat::MusicXml)
@@ -95,10 +98,6 @@ pub fn extract_job(package: PathBuf) -> Job {
 
 fn is_score_root(name: &str) -> bool {
     matches!(name, "score-partwise" | "score-timewise")
-}
-
-fn is_score(head: &[u8]) -> bool {
-    root_name(&decode(head)).is_some_and(is_score_root)
 }
 
 /// The name of the first element, skipping what may come before it.
@@ -158,10 +157,6 @@ pub fn source_of(path: &Path) -> Result<String, String> {
         return Err(TOO_LARGE.into());
     }
     Ok(decode(&bytes))
-}
-
-fn packed_head(path: &Path) -> Option<Vec<u8>> {
-    packed(path, HEAD_BYTES).ok()
 }
 
 /// Up to one byte past `limit` of the score inside an `.mxl` package.

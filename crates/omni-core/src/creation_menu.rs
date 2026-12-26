@@ -6,9 +6,6 @@
 //! default, highlighted while the native popup is open, cleared on
 //! selection or dismissal, never persisted.
 
-use std::path::{Path, PathBuf};
-
-use crate::add_folder::resolve_add_folder_target;
 use crate::pane_menu::{MenuDescriptor, MenuEntry, MenuItem};
 
 /// One creation action dispatched from the `+` menu.
@@ -66,18 +63,6 @@ pub fn build_creation_menu() -> MenuDescriptor<CreationAction> {
     )
 }
 
-/// The contextual folder the creation menu's items target: the shared
-/// #273 resolver over the sidebar's selection, roots and home. New File
-/// and New Folder create inside it; Add Folder to Sidebar pre-fills the
-/// dedicated dialog with it.
-pub fn resolve_creation_target(
-    selected: Option<(&Path, bool)>,
-    roots: &[PathBuf],
-    home: &Path,
-) -> PathBuf {
-    resolve_add_folder_target(selected, roots, home)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,25 +104,5 @@ mod tests {
             assert!(item.shortcut.is_none());
             assert!(!item.activates_target);
         }
-    }
-
-    #[test]
-    fn target_resolution_follows_selection_roots_then_home() {
-        let home = Path::new("/home/u");
-        let root = PathBuf::from("/ws");
-        let dir = PathBuf::from("/ws/sub");
-        let file = dir.join("note.txt");
-        // Selected folder wins; a selected file resolves to its parent.
-        assert_eq!(
-            resolve_creation_target(Some((dir.as_path(), true)), &[root.clone()], home),
-            dir
-        );
-        assert_eq!(
-            resolve_creation_target(Some((file.as_path(), false)), &[root.clone()], home),
-            dir
-        );
-        // No selection: first root, else home.
-        assert_eq!(resolve_creation_target(None, &[root.clone()], home), root);
-        assert_eq!(resolve_creation_target(None, &[], home), home);
     }
 }

@@ -10,12 +10,6 @@ pub fn is_dirty(original: &RtfDocument, draft: &Document) -> bool {
     !preserves(&original.model, draft) || !preserves(draft, &original.model)
 }
 
-/// Replace an existing RTF document, keeping the original bytes for a
-/// semantically unchanged draft.
-pub fn save_rtf(path: &Path, model: &Document) -> Result<RtfDocument> {
-    save_rtf_guarded(path, model, &mut |_| Ok(()))
-}
-
 /// Run the caller's conflict check before reading and immediately before
 /// publishing the verified stage, as in the ODT save path.
 pub fn save_rtf_guarded(

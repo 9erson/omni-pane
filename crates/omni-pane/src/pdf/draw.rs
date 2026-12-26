@@ -211,7 +211,7 @@ impl PdfView {
     ) {
         let kind = shape.kind;
         let before = self.shape_list(page as usize).len();
-        self.apply_shape_op(
+        self.apply_baked_markup_op(
             PdfEditOp::AddShape {
                 page: page as usize,
                 shape,
@@ -346,7 +346,7 @@ impl PdfView {
         let Some(shape) = self.shape_list(page as usize).get(index).cloned() else {
             return;
         };
-        self.apply_shape_op(
+        self.apply_baked_markup_op(
             PdfEditOp::EditShape {
                 page: page as usize,
                 index,
@@ -585,7 +585,7 @@ impl PdfView {
             cx.notify();
             return;
         }
-        self.apply_shape_op(
+        self.apply_baked_markup_op(
             PdfEditOp::EditShape {
                 page: drag.page as usize,
                 index: drag.index,
@@ -617,7 +617,7 @@ impl PdfView {
         {
             self.selected_shape = Some((page, sel_index - 1));
         }
-        self.apply_shape_op(
+        self.apply_baked_markup_op(
             PdfEditOp::DeleteShape {
                 page: page as usize,
                 index,
@@ -638,7 +638,7 @@ impl PdfView {
         let Some(shape) = self.shape_list(page as usize).get(index).cloned() else {
             return;
         };
-        self.apply_shape_op(
+        self.apply_baked_markup_op(
             PdfEditOp::EditShape {
                 page: page as usize,
                 index,
@@ -650,23 +650,6 @@ impl PdfView {
             window,
             cx,
         );
-    }
-
-    /// Apply one canvas shape op (#443) through the shared page-edit
-    /// session: the pure `PdfEditOp` keeps the dirty flag and history
-    /// honest while the worker mutation carries the page's post-op shape
-    /// list plus the pre-op tail count, so one staged write redraws
-    /// exactly the baked region.
-    fn apply_shape_op(
-        &mut self,
-        op: omni_core::pdf_edit::PdfEditOp,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // #444: shapes and signatures share one baked tail region, so
-        // every shape op routes through the shared markup-op builder —
-        // the worker redraws both lists in one staged write.
-        self.apply_baked_markup_op(op, window, cx);
     }
 
     /// The live shape layer (#443) for one page card: session shapes,

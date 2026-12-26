@@ -65,44 +65,41 @@ pub(super) fn applies(chain: &ChainState) -> bool {
 }
 
 pub(super) fn render(chain: &ChainState, cx: &mut Context<Workspace>) -> AnyElement {
-    let add = |id, label: &'static str, new, tab, cx: &mut Context<Workspace>| {
-        add_button(id, label, new, tab, cx)
-    };
     let steps = div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_1()
         .child(div().w(px(130.)).child(Input::new(&chain.numbers).xsmall()))
-        .child(add(
+        .child(add_button(
             "chain-add-numbers",
             "+ Page Numbers / Bates",
             NewStep::PageNumbers,
             630,
             cx,
         ))
-        .child(add(
+        .child(add_button(
             "chain-add-flatten",
             "+ Flatten",
             NewStep::Flatten,
             631,
             cx,
         ))
-        .child(add(
+        .child(add_button(
             "chain-add-compress",
             "+ Compress",
             NewStep::Compress,
             632,
             cx,
         ))
-        .child(add(
+        .child(add_button(
             "chain-add-protect",
             "+ Protect",
             NewStep::Protect { read_only: false },
             633,
             cx,
         ))
-        .child(add(
+        .child(add_button(
             "chain-add-protect-read-only",
             "+ Protect (no copy or edit)",
             NewStep::Protect { read_only: true },
@@ -110,7 +107,13 @@ pub(super) fn render(chain: &ChainState, cx: &mut Context<Workspace>) -> AnyElem
             cx,
         ))
         .child(div().w(px(90.)).child(Input::new(&chain.split).xsmall()))
-        .child(add("chain-add-split", "+ Split", NewStep::Split, 635, cx));
+        .child(add_button(
+            "chain-add-split",
+            "+ Split",
+            NewStep::Split,
+            635,
+            cx,
+        ));
     let recipes: Vec<AnyElement> = library(cx)
         .map(|library| library.recipes.clone())
         .unwrap_or_default()

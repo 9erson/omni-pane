@@ -40,15 +40,7 @@ pub trait Signer {
 /// returns its DER reply.
 pub type Transport<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>, String> + 'a;
 
-/// The signing algorithm a certificate's public key calls for.
-pub fn key_algorithm(certificate: &[u8]) -> Result<KeyAlgorithm, String> {
-    cms::key_algorithm(certificate)
-}
-
-/// The certificate's common name, or its whole subject.
-pub fn common_name(certificate: &[u8]) -> Option<String> {
-    cms::common_name(certificate)
-}
+pub use cms::{common_name, key_algorithm};
 
 /// A signing identity from a PKCS#12 (`.p12`/`.pfx`) file.
 pub struct Pkcs12Signer {

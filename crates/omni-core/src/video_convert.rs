@@ -179,7 +179,14 @@ pub fn duration_ms(path: &Path) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     let format = crate::viewer::detect_video_format_from_bytes(path, None)?;
-    crate::pager::video::parse_reader(format, &mut file, size, &Default::default()).duration_ms
+    crate::pager::video::parse_reader_bounded(
+        format,
+        &mut file,
+        size,
+        crate::pager::video::MAX_META_BYTES,
+        &Default::default(),
+    )
+    .duration_ms
 }
 
 /// Run `target` over `source` into the not-yet-existing `staged` path.

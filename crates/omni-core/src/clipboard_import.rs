@@ -95,11 +95,6 @@ pub fn offered(flavors: &[&str]) -> Vec<MediaFlavor> {
         .collect()
 }
 
-/// A flavor's data read off the pasteboard, judged importable.
-pub fn importable(flavor: MediaFlavor, bytes: &[u8]) -> bool {
-    !bytes.is_empty() && flavor.accepts(bytes)
-}
-
 /// A staged clipboard import: the on-disk file a viewer tab opens over
 /// while the tab itself still counts as unsaved. The file lives until the
 /// tab is saved elsewhere (the destination then owns the bytes) or
@@ -227,22 +222,18 @@ pub fn stage(flavor: MediaFlavor, bytes: &[u8]) -> std::io::Result<StagedImport>
 /// Missing files are already gone — a successful cleanup either way.
 pub fn remove_staged(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
+        // A leftover staged file that would not delete is only worth an
+        // observability note (user data stays local; a stray temp file is
+        // not a user-facing failure).
         if error.kind() != std::io::ErrorKind::NotFound {
-            note_cleanup_failure(path, &error);
+            crate::observability::error(
+                "omni_core::clipboard_import",
+                "staged_import_cleanup_error",
+                format!("Failed to remove staged clipboard import: {error}"),
+                Some(serde_json::json!({ "path": path.display().to_string() })),
+            );
         }
     }
-}
-
-/// A leftover staged file that would not delete is only worth an
-/// observability note (user data stays local; a stray temp file is not a
-/// user-facing failure).
-fn note_cleanup_failure(path: &Path, error: &std::io::Error) {
-    crate::observability::error(
-        "omni_core::clipboard_import",
-        "staged_import_cleanup_error",
-        format!("Failed to remove staged clipboard import: {error}"),
-        Some(serde_json::json!({ "path": path.display().to_string() })),
-    );
 }
 
 #[cfg(test)]
@@ -341,10 +332,12 @@ mod tests {
 
     #[test]
     fn importable_refuses_empty_payloads() {
-        assert!(importable(MediaFlavor::Pdf, PDF_BYTES));
-        assert!(importable(MediaFlavor::Png, PNG_BYTES));
-        assert!(!importable(MediaFlavor::Pdf, &[]));
-        assert!(!importable(MediaFlavor::Png, &[]));
+        // The pane-side gate is `accepts` itself since the wrapper's
+        // removal; empty payloads stay refused.
+        assert!(MediaFlavor::Pdf.accepts(PDF_BYTES));
+        assert!(MediaFlavor::Png.accepts(PNG_BYTES));
+        assert!(!MediaFlavor::Pdf.accepts(&[]));
+        assert!(!MediaFlavor::Png.accepts(&[]));
     }
 
     /// The staging directory is shared (it is the app's real one), so the

@@ -142,7 +142,7 @@ fn convert_sheet_validates_live_and_dispatches_image_job_matching_preview(cx: &m
                 panic!("ConvertSheet did not open");
             };
             assert_eq!(sheet.operation, OperationKind::Convert);
-            assert_eq!(sheet.preview_name(), Some("photo-1.jpg"));
+            assert_eq!(sheet.preview_name.as_deref(), Some("photo-1.jpg"));
         })
         .unwrap();
 
@@ -266,7 +266,7 @@ fn optimize_command_opens_sheet_for_jpeg_and_escape_dismisses_cleanly(cx: &mut T
                 panic!("expected Optimize ConvertSheet");
             };
             assert_eq!(sheet.operation, OperationKind::Optimize);
-            assert_eq!(sheet.preview_name(), Some("pic-compressed.jpg"));
+            assert_eq!(sheet.preview_name.as_deref(), Some("pic-compressed.jpg"));
             // Fuzzy filter keeps JPEG visible.
             let filter = sheet.filter.clone();
             filter.update(cx, |input, cx| input.set_text("jp", window, cx));

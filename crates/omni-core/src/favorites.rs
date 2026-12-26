@@ -44,16 +44,13 @@ impl Favorites {
         &self.0
     }
 
-    /// Parse persisted favorites: `None` (absent file) or malformed JSON
-    /// seed the default locations; an explicit empty list stays empty.
-    pub fn parse(bytes: Option<&[u8]>) -> Self {
-        bytes
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .unwrap_or_default()
-    }
-
+    /// Load persisted favorites: an absent or malformed file yields an
+    /// empty list; an explicit empty list stays empty.
     pub fn load(path: &Path) -> Self {
-        Self::parse(std::fs::read(path).ok().as_deref())
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
 
     pub fn to_json(&self) -> serde_json::Result<Vec<u8>> {
@@ -249,11 +246,10 @@ mod tests {
 
     #[test]
     fn malformed_json_yields_an_empty_list() {
+        let file = temp_dir("malformed-store").join("favorites.json");
         for broken in ["not json at all", "{\"paths\": \"~/Doc", "[1, 2, true]"] {
-            assert_eq!(
-                Favorites::parse(Some(broken.as_bytes())),
-                Favorites::default()
-            );
+            fs::write(&file, broken).unwrap();
+            assert_eq!(Favorites::load(&file), Favorites::default());
         }
     }
 

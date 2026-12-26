@@ -116,12 +116,6 @@ impl NavGestureState {
         self.active = None;
     }
 
-    /// A secondary click (right button or Control-left) landed: cancels an
-    /// in-flight hold exactly like [`Self::cancel`].
-    pub fn secondary_click(&mut self) {
-        self.cancel();
-    }
-
     /// The host opened one arrow's history menu. Cancels any in-flight
     /// hold on the *opposite* arrow and clears a same-arrow expired hold
     /// so its late release is inert.

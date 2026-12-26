@@ -190,7 +190,7 @@ pub(crate) fn request_screen_capture_permission() -> ScreenCapturePermission {
 /// until the user finishes or cancels, so callers run this off the main
 /// thread. Under `cfg(test)` the fixture answers instead.
 pub(crate) fn capture_to_file(target: CaptureTarget, output: &std::path::Path) -> CaptureResult {
-    let arguments = omni_core::device_import::capture_arguments(target, output);
+    let arguments = target.arguments(output);
     // `screencapture` does not create folders, and nothing has made the
     // staging folder before a first import.
     if let Some(folder) = output.parent()
