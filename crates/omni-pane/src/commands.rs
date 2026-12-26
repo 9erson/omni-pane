@@ -823,6 +823,11 @@ pub(super) fn install(cx: &mut App) {
     // A hidden Explorer can leave focus on a node absent from the current frame.
     // GPUI then dispatches from the root and reaches only the global Run listener.
     cx.on_action(|action: &Run, cx| {
+        if action.command == Command::Quit {
+            // Quits with no window open too.
+            cx.defer(crate::quit::request);
+            return;
+        }
         let Some(window) = cx.active_window() else {
             cx.propagate();
             return;
@@ -1409,7 +1414,8 @@ impl Workspace {
             // Closing the window deletes clean sessions. Quit instead lets each
             // workspace persist its layout through its on_app_quit callback.
             // #620: guard against quitting silently while background jobs run.
-            Command::Quit => self.request_quit(w, cx),
+            // Every window has a say, and this one is borrowed here.
+            Command::Quit => cx.defer(crate::quit::request),
             Command::SaveAs => self.save(self.state.current(), true, false, w, cx),
             Command::FolderManifest(json) => {
                 let Some(files) = self

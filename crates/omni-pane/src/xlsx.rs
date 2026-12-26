@@ -2377,39 +2377,13 @@ impl SheetView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut session) = self.cell_edit.take() else {
+        if self.cell_edit.is_none() {
+            return;
+        }
+        let Some((r, c)) = self.write_cell_edit(cx) else {
+            window.focus(&self.shell.focus, cx);
             return;
         };
-        // The Change subscription keeps the session draft in sync; reading
-        // the input here is the final word at commit time.
-        session.set_draft(self.edit_input.read(cx).value().to_string());
-        let (_, r, c) = session.target();
-        // An untouched raw seed (#419): Enter on a session opened on a
-        // formula cell must not overwrite the cached result with the
-        // literal formula text, so the commit is a cancel-equivalent.
-        if self
-            .loaded
-            .as_ref()
-            .is_some_and(|sheet| session.unchanged_raw_commit(&sheet.grid[r][c].text))
-        {
-            self.discard_cell_edit(session, window, cx);
-            return;
-        }
-        let (_, _, _, value) = session.commit();
-        self.close_editor();
-        self.paste.clear();
-        if let Some(sheet) = &self.loaded
-            && self
-                .edits
-                .set_cell(self.sheet as usize, r, c, &sheet.grid[r][c].text, value)
-        {
-            self.save_status = Some("Unsaved changes".into());
-            // Predicates run over effective values: an edit can move the
-            // cell in or out of the visible set (#526).
-            if !self.filters.is_empty() {
-                self.recompute_order();
-            }
-        }
         // An edit that filtered its own row out already left the selection
         // on the row that took its place.
         if let Some(direction) = direction
@@ -2431,6 +2405,47 @@ impl SheetView {
         }
         window.focus(&self.shell.focus, cx);
         cx.notify();
+    }
+
+    /// Write the open cell edit, if any, and close its editor. The caller
+    /// settles focus. Returns the cell it was on.
+    fn write_cell_edit(&mut self, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let mut session = self.cell_edit.take()?;
+        // The Change subscription keeps the session draft in sync; reading
+        // the input here is the final word at commit time.
+        session.set_draft(self.edit_input.read(cx).value().to_string());
+        let (_, r, c) = session.target();
+        // An untouched raw seed (#419): Enter on a session opened on a
+        // formula cell must not overwrite the cached result with the
+        // literal formula text, so the commit is a cancel-equivalent.
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|sheet| session.unchanged_raw_commit(&sheet.grid[r][c].text))
+        {
+            let _ = session.cancel();
+            self.close_editor();
+            self.paste.clear();
+            cx.notify();
+            return None;
+        }
+        let (_, _, _, value) = session.commit();
+        self.close_editor();
+        self.paste.clear();
+        if let Some(sheet) = &self.loaded
+            && self
+                .edits
+                .set_cell(self.sheet as usize, r, c, &sheet.grid[r][c].text, value)
+        {
+            self.save_status = Some("Unsaved changes".into());
+            // Predicates run over effective values: an edit can move the
+            // cell in or out of the visible set (#526).
+            if !self.filters.is_empty() {
+                self.recompute_order();
+            }
+        }
+        cx.notify();
+        Some((r, c))
     }
 
     /// Cancel decision executed: the draft was never written, so restoring
@@ -2735,6 +2750,22 @@ impl SheetView {
         };
         if self.shell.flow.is_saving() {
             return refuse(self, "Save already in progress".into(), cx);
+        }
+        // A save includes the cell being typed; its field goes away, so the
+        // grid takes the keyboard back.
+        if self.cell_edit.is_some() {
+            let field = self.edit_input.read(cx).focus_handle(cx);
+            let grid = self.shell.focus.clone();
+            let _ = self.write_cell_edit(cx);
+            if let Some(window) = cx.active_window() {
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, w, cx| {
+                        if field.is_focused(w) {
+                            w.focus(&grid, cx);
+                        }
+                    });
+                });
+            }
         }
         if !self.edits.is_dirty() {
             return gpui::Task::ready(Ok(()));
@@ -3938,7 +3969,13 @@ impl ViewerVerbs for gpui::Entity<SheetView> {
 
 impl TabEdits for gpui::Entity<SheetView> {
     fn is_dirty(&self, cx: &gpui::App) -> bool {
-        self.read(cx).is_dirty()
+        let view = self.read(cx);
+        // A cell still being typed is as unsaved as a committed one.
+        view.is_dirty()
+            || view
+                .cell_edit
+                .as_ref()
+                .is_some_and(omni_core::sheet_edit::CellEditSession::is_changed)
     }
 
     fn save_edits(&self, cx: &mut gpui::App) -> gpui::Task<Result<(), String>> {

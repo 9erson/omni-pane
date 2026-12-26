@@ -229,6 +229,7 @@ mod presets_ui;
 mod print;
 #[cfg(test)]
 mod print_dispatch_test;
+mod quit;
 mod reading;
 #[cfg(test)]
 mod reveal_activation_test;
@@ -566,15 +567,14 @@ fn open_window(saved: Option<(i64, Session)>, paths: Vec<PathBuf>, cx: &mut App)
         let workspace = cx.new(|cx| Workspace::new(id, state, paths, window, cx));
         cx.new(|cx| Root::new(workspace, window, cx))
     });
-    cx.spawn(async move |_| {
-        if let Err(error) = opening.await {
-            omni_core::observability::error(
-                "omni_pane::main",
-                "window_open_error",
-                format!("Cannot open window: {error:#}"),
-                None,
-            );
-        }
+    cx.spawn(async move |_| match opening.await {
+        Ok(window) => quit::track_window(window.into()),
+        Err(error) => omni_core::observability::error(
+            "omni_pane::main",
+            "window_open_error",
+            format!("Cannot open window: {error:#}"),
+            None,
+        ),
     })
 }
 
@@ -640,6 +640,7 @@ fn main() {
     omni_core::epub_write::set_docx_reader(docx::read_text_model);
     let application =
         Application::with_platform(gpui_platform::current_platform(false)).with_assets(AppAssets);
+    quit::install_delegate_hook();
     let (tx, rx) = smol::channel::unbounded();
     application.on_open_urls(move |urls| {
         let _ = tx.try_send(
@@ -655,6 +656,7 @@ fn main() {
     });
     application.run(move |cx| {
         let app_launch = omni_core::workflow::span("app_launch");
+        quit::attach(cx);
         gpui_component::init(cx);
         Theme::sync_system_appearance(None, cx);
         // A settings failure resets to defaults; say so on stderr because

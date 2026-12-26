@@ -2920,85 +2920,20 @@ impl Workspace {
         }
     }
 
-    /// Request application quit (#620). When any background job is queued or
-    /// running, prompt before cancelling active tokens and waiting briefly for
-    /// staging cleanup. Coordinates cleanly with unsaved editor/viewer state.
-    pub(crate) fn request_quit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let active_count = self.jobs.read(cx).active_count();
-        if active_count == 0 {
-            cx.quit();
-            return;
-        }
-        if self.jobs.read(cx).quit_pending {
-            return;
-        }
-        self.jobs.update(cx, |jobs, _| jobs.quit_pending = true);
-        // Every window's tabs are at stake, not just the requesting one's.
-        // `self` is leased, so its own handle is skipped by the loop.
-        let (mut recovered, mut discarded) = self.unsaved_at_quit(cx);
-        let current = w.window_handle().window_id();
-        for handle in cx.windows() {
-            if handle.window_id() == current {
-                continue;
-            }
-            let _ = handle.update(cx, |_, w, cx| {
-                if let Ok(view) = gpui_component::Root::read(w, cx)
-                    .view()
-                    .clone()
-                    .downcast::<Workspace>()
-                {
-                    let other = view.read(cx).unsaved_at_quit(cx);
-                    recovered |= other.0;
-                    discarded |= other.1;
-                }
-            });
-        }
-        let (title, detail) = omni_core::jobs::quit_prompt_copy(active_count, recovered, discarded);
-        let response = w.prompt(
-            PromptLevel::Warning,
-            &title,
-            Some(&detail),
-            &["Wait", "Cancel Jobs & Quit"],
-            cx,
-        );
-        // App-scoped: closing the requesting window must not abandon the quit
-        // after jobs were cancelled. Each window persists in `on_app_quit`.
-        let jobs = self.jobs.clone();
-        let app: &mut App = cx;
-        app.spawn(async move |cx| {
-            if !matches!(response.await, Ok(1)) {
-                let _ = jobs.update(cx, |jobs, _| jobs.quit_pending = false);
-                return;
-            }
-            let _ = jobs.update(cx, |jobs, cx| jobs.cancel_all(cx));
-            const POLL_MS: u64 = 25;
-            const MAX_WAIT_MS: u64 = 1_500;
-            let mut waited = 0u64;
-            while waited < MAX_WAIT_MS && jobs.read_with(cx, |j, _| j.has_active()) {
-                cx.background_executor()
-                    .timer(Duration::from_millis(POLL_MS))
-                    .await;
-                waited += POLL_MS;
-            }
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-    }
-
-    /// What quitting does to this window's unsaved tabs: `.0` some come back
-    /// at next launch (text, imports), `.1` some edits are lost.
-    fn unsaved_at_quit(&self, cx: &App) -> (bool, bool) {
-        let mut recovered = false;
-        let mut discarded = false;
+    /// What closing this window costs: the one judgment behind the close
+    /// prompt and the app-wide quit prompt.
+    pub(crate) fn exit_risk(&self, cx: &App) -> omni_core::exit_risk::ExitRisk {
+        let mut risk = omni_core::exit_risk::ExitRisk::default();
         for (&id, tab) in self.state.tabs() {
             if matches!(tab.resource, Resource::Editor(_)) {
-                recovered |= self.dirty(id, cx);
+                risk.recovered |= self.dirty(id, cx);
             } else {
-                recovered |= self.is_import(id);
-                discarded |= self.views.get(&id).is_some_and(|v| v.is_dirty(cx));
+                risk.recovered |= self.is_import(id);
+                risk.discarded |= self.views.get(&id).is_some_and(|v| v.is_dirty(cx));
             }
         }
-        (recovered, discarded)
+        risk.running = self.views.values().any(|v| v.is_busy(cx));
+        risk
     }
 
     pub(super) fn close_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -3006,22 +2941,12 @@ impl Workspace {
         // path takes from here (prompt, immediate removal, quit).
         crate::speech::stop_speaking();
         self.persist(cx);
-        let busy = self.views.values().any(|v| v.is_busy(cx));
-        let dirty_viewer = self.state.tabs().keys().any(|&i| {
-            !matches!(self.state.tabs()[&i].resource, Resource::Editor(_))
-                && self.views.get(&i).is_some_and(|v| v.is_dirty(cx))
-        });
-        let dirty = self.state.tabs().keys().any(|&i| self.dirty(i, cx));
-        if dirty || busy {
-            let detail = if dirty_viewer {
-                "Unsaved text and imports will be recovered at next launch. Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded. Running terminals will stop."
-            } else {
-                "Unsaved text and imports will be recovered at next launch. Running terminals will stop."
-            };
+        let risk = self.exit_risk(cx);
+        if risk.any() {
             let response = w.prompt(
                 PromptLevel::Warning,
                 "Close this window?",
-                Some(detail),
+                Some(&risk.detail()),
                 &["Close", "Cancel"],
                 cx,
             );

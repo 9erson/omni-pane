@@ -294,6 +294,8 @@ The column header row, row-number gutter and first column stay pinned while pann
 
 ## Settings, privacy and sessions
 
+Quitting asks before it costs anything: unsaved text, unsaved viewer edits (which cannot be recovered), a running terminal or a background job in any window brings up one prompt. `⌘Q`, the menu, `⌘K`, Dock → Quit and logging out all ask the same question, and it names what closing the window would name. With nothing at stake the app quits at once.
+
 Settings and sessions stay local. Open Settings with `⌘,` to configure local preferences, including appearance (`System` following macOS, `Light`, or `Dark`) and light/dark theme presets. In `System`, Settings shows both light and dark theme rows; in `Light` or `Dark`, it shows only the matching preview row while remembering both selections. Appearance and theme changes apply live across open windows. Settings also holds a local PDF annotation author (default empty): newly created highlights and sticky notes carry that name, and nothing leaves the machine.
 
 Two viewer preferences (#462) apply live across open windows: Viewer Canvas Background (System default or a neutral White / Light gray / Dark gray / Black tone behind images and PDF pages) and 100% Scale Definition — 1 image pixel = 1 screen pixel, or size on screen equals size on printout, using the file's recorded DPI (EXIF/TIFF, PNG `pHYs` or JPEG JFIF) and the display's real physical size; pages without pixels keep one point per point under the pixel definition. No telemetry. Network access for a requested web page belongs to that page. Cloud sync, LSP and telemetry-adjacent network features are out of scope. Plugin and converter *frameworks* — extensibility surfaces for third-party tools — stay deferred.

@@ -37,6 +37,7 @@ pub mod epub_prefs;
 pub mod epub_rich;
 pub mod epub_selection;
 pub mod epub_write;
+pub mod exit_risk;
 pub mod explorer_keyboard;
 pub mod explorer_menu;
 pub mod explorer_row_style;

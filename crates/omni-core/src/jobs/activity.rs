@@ -1,6 +1,7 @@
 //! What the floating Activity Pill shows, derived from the queue.
 
 use super::{JobId, JobQueue, JobRecord, JobState};
+use crate::exit_risk::ExitRisk;
 use std::path::PathBuf;
 
 /// One pill. Active work and the latest finished job each get at most one.
@@ -152,11 +153,7 @@ pub fn format_elapsed(ms: u64) -> String {
 
 /// Title and detail text for the active-job quit confirmation prompt (#620).
 /// Coordinates cleanly with any unsaved editor or viewer edits.
-pub fn quit_prompt_copy(
-    active_count: usize,
-    has_dirty_editor: bool,
-    has_dirty_viewer: bool,
-) -> (String, String) {
+pub fn quit_prompt_copy(active_count: usize, risk: ExitRisk) -> (String, String) {
     let title = if active_count == 1 {
         "1 background job is still running".to_owned()
     } else {
@@ -167,13 +164,9 @@ pub fn quit_prompt_copy(
     } else {
         "Quitting now will cancel these jobs and clean up their temporary staging files.".to_owned()
     };
-    if has_dirty_editor {
-        detail.push_str(" Unsaved text and imports will be recovered at next launch.");
-    }
-    if has_dirty_viewer {
-        detail.push_str(
-            " Unsaved DOCX, spreadsheet, audio, image, PDF, or 3D edits will be discarded.",
-        );
+    if risk.any() {
+        detail.push(' ');
+        detail.push_str(&risk.detail());
     }
     (title, detail)
 }
@@ -339,17 +332,29 @@ mod tests {
 
     #[test]
     fn quit_prompt_copy_names_count_and_unsaved_context() {
-        let (title, detail) = quit_prompt_copy(1, false, false);
+        let (title, detail) = quit_prompt_copy(1, ExitRisk::default());
         assert_eq!(title, "1 background job is still running");
         assert!(detail.contains("cancel this job"));
         assert!(!detail.contains("Unsaved"));
 
-        let (title, detail) = quit_prompt_copy(3, true, false);
+        let (title, detail) = quit_prompt_copy(
+            3,
+            ExitRisk {
+                recovered: true,
+                ..Default::default()
+            },
+        );
         assert_eq!(title, "3 background jobs are still running");
         assert!(detail.contains("cancel these jobs"));
         assert!(detail.contains("recovered at next launch"));
 
-        let (_, detail) = quit_prompt_copy(2, false, true);
+        let (_, detail) = quit_prompt_copy(
+            2,
+            ExitRisk {
+                discarded: true,
+                ..Default::default()
+            },
+        );
         assert!(detail.contains("will be discarded"));
     }
 }

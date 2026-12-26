@@ -1440,6 +1440,11 @@ impl CellEditSession {
         }
     }
 
+    /// Whether committing now would change the cell.
+    pub fn is_changed(&self) -> bool {
+        self.draft != self.original
+    }
+
     /// The `(sheet, row, col)` the edit is bound to, for the host's
     /// per-target input bookkeeping.
     pub fn target(&self) -> (usize, usize, usize) {
