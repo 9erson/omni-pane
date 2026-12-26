@@ -270,6 +270,8 @@ mod sheet_save_close_test;
 mod sheet_sort_click_test;
 #[cfg(test)]
 mod sheet_structure_test;
+#[cfg(test)]
+mod sheet_test_support;
 mod shortcuts_sheet;
 #[cfg(test)]
 mod sidebar_keyboard_test;

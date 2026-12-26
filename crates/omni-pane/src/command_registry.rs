@@ -4994,8 +4994,34 @@ pub(crate) fn command_applies(query: &TabQuery<'_>, command: &Command) -> bool {
         })
 }
 
+/// Tabs and the tab-only gate query shared by the registry's test modules.
+#[cfg(test)]
+mod test_tabs {
+    use super::*;
+
+    pub(super) fn tab(resource: Resource) -> Tab {
+        Tab {
+            resource,
+            pinned: false,
+            preview: false,
+        }
+    }
+
+    pub(super) fn media(path: impl Into<std::path::PathBuf>, kind: ViewerKind) -> Tab {
+        tab(Resource::Media {
+            path: path.into(),
+            state: MediaState::for_kind(kind),
+        })
+    }
+
+    pub(super) fn applies(tab: Option<&Tab>, command: &Command) -> bool {
+        command_applies(&TabQuery::tab(tab), command)
+    }
+}
+
 #[cfg(test)]
 mod toggle_hidden_files_tests {
+    use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
     use std::collections::BTreeMap;
@@ -5010,20 +5036,11 @@ mod toggle_hidden_files_tests {
     #[test]
     fn export_rows_list_the_applicable_marked_image_rows_in_registry_order() {
         let labels = |path: &str, kind: ViewerKind| {
-            let tab = Tab {
-                resource: Resource::Media {
-                    path: path.into(),
-                    state: MediaState::for_kind(kind),
-                },
-                pinned: false,
-                preview: false,
-            };
-            export_rows(|command| {
-                command_applies(&crate::command_registry::TabQuery::tab(Some(&tab)), command)
-            })
-            .into_iter()
-            .map(|(label, _)| label)
-            .collect::<Vec<_>>()
+            let tab = media(path, kind);
+            export_rows(|command| applies(Some(&tab), command))
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
         };
         // Page and frame rows need a loaded view's answer on top of this
         // scope-only gate, which is what the windowed tests cover.
@@ -5078,10 +5095,7 @@ mod toggle_hidden_files_tests {
         assert_eq!(rows.len(), 1, "exactly one palette row");
         assert_eq!(rows[0].label, "Toggle Hidden Files");
         assert_eq!(rows[0].scope, CommandScope::Always);
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(None),
-            &Command::ToggleHiddenFiles
-        ));
+        assert!(applies(None, &Command::ToggleHiddenFiles));
 
         // Global shortcuts: exactly one binding, cmd-., standard precedence.
         let globals: Vec<_> = GLOBAL_SHORTCUTS
@@ -5151,6 +5165,7 @@ mod toggle_hidden_files_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::test_tabs::*;
     use super::*;
     use gpui::KeyContext;
     use std::collections::HashSet;
@@ -5367,18 +5382,8 @@ mod tests {
             "cmd-c inside a HUD edit input must not trigger CopySelection"
         );
         // Palette registration under the PDF viewer scope.
-        let pdf_tab = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/a.pdf").to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Pdf),
-            },
-            pinned: false,
-            preview: false,
-        };
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
-            &pdf(PdfCommand::CopySelection)
-        ));
+        let pdf_tab = media("/tmp/a.pdf", ViewerKind::Pdf);
+        assert!(applies(Some(&pdf_tab), &pdf(PdfCommand::CopySelection)));
         assert_eq!(
             palette_label(&pdf(PdfCommand::CopySelection)),
             Some("Copy Selection")
@@ -5387,19 +5392,8 @@ mod tests {
 
     #[test]
     fn run_python_script_scope_gates_on_file_backed_py_documents() {
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
-        let image = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/a.png").to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let editor = tab(Resource::Editor(1));
+        let image = media("/tmp/a.png", ViewerKind::Image);
         // File-backed .py editor: yes.
         assert!(command_applies(
             &crate::command_registry::TabQuery {
@@ -5419,19 +5413,10 @@ mod tests {
             &Command::RunPythonScript
         ));
         // Unsaved scratchpad (no path): no until Save As gives it a .py name.
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&editor)),
-            &Command::RunPythonScript
-        ));
+        assert!(!applies(Some(&editor), &Command::RunPythonScript));
         // Non-editor tabs and no tab at all: no.
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&image)),
-            &Command::RunPythonScript
-        ));
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(None),
-            &Command::RunPythonScript
-        ));
+        assert!(!applies(Some(&image), &Command::RunPythonScript));
+        assert!(!applies(None, &Command::RunPythonScript));
     }
 
     #[test]
@@ -5440,44 +5425,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("doc.docx");
         std::fs::write(&docx_path, b"stub").unwrap();
-        let doc_tab = Tab {
-            resource: Resource::Media {
-                path: docx_path,
-                state: MediaState::for_kind(ViewerKind::Doc),
-            },
-            pinned: false,
-            preview: false,
-        };
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
-        let image_tab = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/a.png").to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let doc_tab = media(docx_path, ViewerKind::Doc);
+        let editor = tab(Resource::Editor(1));
+        let image_tab = media("/tmp/a.png", ViewerKind::Image);
         for cmd in [doc(DocCommand::ToggleEdit), doc(DocCommand::SaveEdits)] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&doc_tab)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&editor)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&image_tab)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &cmd
-            ));
+            assert!(applies(Some(&doc_tab), &cmd));
+            assert!(!applies(Some(&editor), &cmd));
+            assert!(!applies(Some(&image_tab), &cmd));
+            assert!(!applies(None, &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -5494,62 +5449,36 @@ mod tests {
         std::fs::write(&docx_path, b"stub").unwrap();
         let odt_path = dir.join("notes.odt");
         std::fs::write(&odt_path, b"stub").unwrap();
-        let tab = |path: std::path::PathBuf| Tab {
-            resource: Resource::Media {
-                path,
-                state: MediaState::for_kind(ViewerKind::Doc),
-            },
-            pinned: false,
-            preview: false,
-        };
-        let docx_tab = tab(docx_path);
-        let odt_tab = tab(odt_path);
-        let applies = |tab: Option<&Tab>, cmd| {
-            command_applies(&crate::command_registry::TabQuery::tab(tab), &cmd)
-        };
+        let docx_tab = media(docx_path, ViewerKind::Doc);
+        let odt_tab = media(odt_path, ViewerKind::Doc);
         for cmd in [
             doc(DocCommand::ToggleEdit),
             doc(DocCommand::SaveEdits),
             doc(DocCommand::ZoomIn),
             doc(DocCommand::Review(crate::docx::DocPanel::Outline)),
         ] {
-            assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
-            assert!(applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
+            assert!(applies(Some(&docx_tab), &cmd), "{cmd:?} on docx");
+            assert!(applies(Some(&odt_tab), &cmd), "{cmd:?} on odt");
         }
         for cmd in [
             doc(DocCommand::Review(crate::docx::DocPanel::Comments)),
             doc(DocCommand::Export(crate::docx::DocExport::Media)),
         ] {
-            assert!(applies(Some(&docx_tab), cmd), "{cmd:?} on docx");
-            assert!(!applies(Some(&odt_tab), cmd), "{cmd:?} on odt");
-            assert!(!applies(None, cmd));
+            assert!(applies(Some(&docx_tab), &cmd), "{cmd:?} on docx");
+            assert!(!applies(Some(&odt_tab), &cmd), "{cmd:?} on odt");
+            assert!(!applies(None, &cmd));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn scope_gating_respects_viewer_kind_json_and_markdown() {
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
-        let image = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/a.png").to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
-        let md_preview = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/readme.md").to_path_buf(),
-                state: MediaState::Markdown {},
-            },
-            pinned: false,
-            preview: false,
-        };
+        let editor = tab(Resource::Editor(1));
+        let image = media("/tmp/a.png", ViewerKind::Image);
+        let md_preview = tab(Resource::Media {
+            path: "/tmp/readme.md".into(),
+            state: MediaState::Markdown {},
+        });
         assert!(command_applies(
             &crate::command_registry::TabQuery {
                 tab: Some(&editor),
@@ -5593,27 +5522,17 @@ mod tests {
             },
             &Command::ToggleMarkdownFollow
         ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&md_preview)),
-            &Command::EditMarkdownSource
-        ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&image)),
+        assert!(applies(Some(&md_preview), &Command::EditMarkdownSource));
+        assert!(applies(
+            Some(&image),
             &Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomFit))
         ));
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&image)),
+        assert!(!applies(
+            Some(&image),
             &Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage))
         ));
         // PDF page-export verbs are owned by the Pdf viewer kind alone.
-        let pdf = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/a.pdf").to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Pdf),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let pdf = media("/tmp/a.pdf", ViewerKind::Pdf);
         for cmd in [
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportCurrentPageAsPng)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportAllPagesAsPng)),
@@ -5657,23 +5576,11 @@ mod tests {
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::ExportNotes)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::RecognizeText)),
         ] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&pdf)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&image)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&editor)),
-                &cmd
-            ));
+            assert!(applies(Some(&pdf), &cmd));
+            assert!(!applies(Some(&image), &cmd));
+            assert!(!applies(Some(&editor), &cmd));
         }
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&image)),
-            &Command::Save
-        ));
+        assert!(!applies(Some(&image), &Command::Save));
         // ExplorerSelection gates DeleteFile strictly on explorer visibility + selection.
         assert!(command_applies(
             &crate::command_registry::TabQuery {
@@ -5683,18 +5590,11 @@ mod tests {
             },
             &Command::DeleteFile
         ));
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&image)),
-            &Command::DeleteFile
-        ));
-        let json_tree = Tab {
-            resource: Resource::Media {
-                path: Path::new("/tmp/tree.json").to_path_buf(),
-                state: MediaState::Json {},
-            },
-            pinned: false,
-            preview: false,
-        };
+        assert!(!applies(Some(&image), &Command::DeleteFile));
+        let json_tree = tab(Resource::Media {
+            path: "/tmp/tree.json".into(),
+            state: MediaState::Json {},
+        });
         for cmd in [
             Command::Viewer(ViewerCommand::Image(ImageViewCommand::ZoomIn)),
             Command::Viewer(ViewerCommand::Pdf(PdfCommand::NextPage)),
@@ -5702,18 +5602,9 @@ mod tests {
             Command::Viewer(ViewerCommand::Audio(AudioCommand::PlayPause)),
             Command::Viewer(ViewerCommand::Doc(DocCommand::ZoomIn)),
         ] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&md_preview)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&json_tree)),
-                &cmd
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &cmd
-            ));
+            assert!(!applies(Some(&md_preview), &cmd));
+            assert!(!applies(Some(&json_tree), &cmd));
+            assert!(!applies(None, &cmd));
         }
     }
     #[test]
@@ -5726,14 +5617,7 @@ mod tests {
             .save_with_format(&png, image::ImageFormat::Png)
             .unwrap();
 
-        let png_tab = Tab {
-            resource: Resource::Media {
-                path: png.clone(),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let png_tab = media(png.clone(), ViewerKind::Image);
         let convert = |target| {
             use crate::viewer_commands::ImageViewCommand as I;
             Command::Viewer(ViewerCommand::Image(match target {
@@ -5743,90 +5627,41 @@ mod tests {
             }))
         };
         // PNG tab: convert-to-PNG absent, other presets offered.
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &convert("png")
-        ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &convert("jpeg")
-        ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &convert("webp")
-        ));
+        assert!(!applies(Some(&png_tab), &convert("png")));
+        assert!(applies(Some(&png_tab), &convert("jpeg")));
+        assert!(applies(Some(&png_tab), &convert("webp")));
 
         // Other viewer kinds never see any convert command.
-        let pdf_tab = Tab {
-            resource: Resource::Media {
-                path: png.clone(),
-                state: MediaState::for_kind(ViewerKind::Pdf),
-            },
-            pinned: false,
-            preview: false,
-        };
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
+        let pdf_tab = media(png.clone(), ViewerKind::Pdf);
+        let editor = tab(Resource::Editor(1));
         for target in ["png", "jpeg", "webp"] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
-                &convert(target)
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&editor)),
-                &convert(target)
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &convert(target)
-            ));
+            assert!(!applies(Some(&pdf_tab), &convert(target)));
+            assert!(!applies(Some(&editor), &convert(target)));
+            assert!(!applies(None, &convert(target)));
         }
 
         // Non-raster media (SVG bytes) never offers converts, but does offer SVG source split.
         let svg = dir.join("shape.svg");
         std::fs::write(&svg, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
-        let svg_tab = Tab {
-            resource: Resource::Media {
-                path: svg,
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let svg_tab = media(svg, ViewerKind::Image);
         for target in ["png", "jpeg", "webp"] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&svg_tab)),
-                &convert(target)
-            ));
+            assert!(!applies(Some(&svg_tab), &convert(target)));
         }
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&svg_tab)),
+        assert!(applies(
+            Some(&svg_tab),
             &img(ImageViewCommand::ToggleSvgSource)
         ));
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
+        assert!(!applies(
+            Some(&png_tab),
             &img(ImageViewCommand::ToggleSvgSource)
         ));
 
         // HEIC/AVIF tabs offer cross-format exports only (no same-format rotate/crop/strip/compress).
         let heic = dir.join("phone.heic");
         std::fs::write(&heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1").unwrap();
-        let heic_tab = Tab {
-            resource: Resource::Media {
-                path: heic,
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let heic_tab = media(heic, ViewerKind::Image);
         for target in ["png", "jpeg", "webp"] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&heic_tab)),
-                &convert(target)
-            ));
+            assert!(applies(Some(&heic_tab), &convert(target)));
         }
         for cmd in [
             ImageViewCommand::Rotate90Cw,
@@ -5834,10 +5669,7 @@ mod tests {
             ImageViewCommand::StripMetadata,
             ImageViewCommand::Compress,
         ] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&heic_tab)),
-                &img(cmd)
-            ));
+            assert!(!applies(Some(&heic_tab), &img(cmd)));
         }
         // Static PNG offers rotate/crop/strip presets.
         for cmd in [
@@ -5847,10 +5679,7 @@ mod tests {
             ImageViewCommand::CropSquare,
             ImageViewCommand::StripMetadata,
         ] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-                &img(cmd)
-            ));
+            assert!(applies(Some(&png_tab), &img(cmd)));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5860,14 +5689,6 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("omni-pane-resize-gate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let tab_for = |path: &std::path::Path| Tab {
-            resource: Resource::Media {
-                path: path.to_path_buf(),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
         let resize_or_compress = |cmd| {
             Command::Viewer(ViewerCommand::Image(match cmd {
                 "r50" => ImageViewCommand::Resize50,
@@ -5881,31 +5702,19 @@ mod tests {
         image::RgbaImage::new(1, 1)
             .save_with_format(&png, image::ImageFormat::Png)
             .unwrap();
-        let png_tab = tab_for(&png);
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &resize_or_compress("r50")
-        ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &resize_or_compress("r25")
-        ));
-        assert!(command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&png_tab)),
-            &resize_or_compress("compress")
-        ));
+        let png_tab = media(&png, ViewerKind::Image);
+        assert!(applies(Some(&png_tab), &resize_or_compress("r50")));
+        assert!(applies(Some(&png_tab), &resize_or_compress("r25")));
+        assert!(applies(Some(&png_tab), &resize_or_compress("compress")));
 
         // JPEG: all three offered.
         let jpeg = dir.join("p.jpg");
         image::DynamicImage::new_rgb8(1, 1)
             .save_with_format(&jpeg, image::ImageFormat::Jpeg)
             .unwrap();
-        let jpeg_tab = tab_for(&jpeg);
+        let jpeg_tab = media(&jpeg, ViewerKind::Image);
         for cmd in ["r50", "r25", "compress"] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&jpeg_tab)),
-                &resize_or_compress(cmd)
-            ));
+            assert!(applies(Some(&jpeg_tab), &resize_or_compress(cmd)));
         }
 
         // BMP and TIFF: no Compress.
@@ -5917,44 +5726,18 @@ mod tests {
             image::RgbaImage::new(1, 1)
                 .save_with_format(&path, fmt)
                 .unwrap();
-            let tab = tab_for(&path);
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&tab)),
-                &resize_or_compress("compress")
-            ));
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&tab)),
-                &resize_or_compress("r50")
-            ));
+            let tab = media(&path, ViewerKind::Image);
+            assert!(!applies(Some(&tab), &resize_or_compress("compress")));
+            assert!(applies(Some(&tab), &resize_or_compress("r50")));
         }
 
         // Non-Image viewer kinds and non-media tabs never see the commands.
-        let pdf_tab = Tab {
-            resource: Resource::Media {
-                path: png.clone(),
-                state: MediaState::for_kind(ViewerKind::Pdf),
-            },
-            pinned: false,
-            preview: false,
-        };
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
+        let pdf_tab = media(png.clone(), ViewerKind::Pdf);
+        let editor = tab(Resource::Editor(1));
         for cmd in ["r50", "r25", "compress"] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&pdf_tab)),
-                &resize_or_compress(cmd)
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&editor)),
-                &resize_or_compress(cmd)
-            ));
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &resize_or_compress(cmd)
-            ));
+            assert!(!applies(Some(&pdf_tab), &resize_or_compress(cmd)));
+            assert!(!applies(Some(&editor), &resize_or_compress(cmd)));
+            assert!(!applies(None, &resize_or_compress(cmd)));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5962,6 +5745,7 @@ mod tests {
 
 #[cfg(test)]
 mod palette_parity_tests {
+    use super::test_tabs::*;
     use super::*;
 
     fn applies(command: &Command, files: FilesGate) -> bool {
@@ -6026,14 +5810,10 @@ mod palette_parity_tests {
 
     #[test]
     fn video_rows_gate_on_a_video_tab_and_only_play_pause_binds_space() {
-        let video_tab = Tab {
-            resource: Resource::Media {
-                path: "/a.mp4".into(),
-                state: MediaState::Video {},
-            },
-            pinned: false,
-            preview: false,
-        };
+        let video_tab = tab(Resource::Media {
+            path: "/a.mp4".into(),
+            state: MediaState::Video {},
+        });
         for (label, verb) in [
             ("Play/Pause Video", VideoCommand::PlayPause),
             ("Seek Backward", VideoCommand::SeekBackward),
@@ -6042,7 +5822,7 @@ mod palette_parity_tests {
         ] {
             let command = video(verb);
             assert_eq!(palette_label(&command), Some(label));
-            let on = |tab| command_applies(&crate::command_registry::TabQuery::tab(tab), &command);
+            let on = |tab| super::test_tabs::applies(tab, &command);
             assert!(on(Some(&video_tab)));
             assert!(!on(None));
             assert!(GLOBAL_SHORTCUTS.iter().all(|(_, c, _)| *c != command));
@@ -6121,18 +5901,11 @@ mod palette_parity_tests {
 
 #[cfg(test)]
 mod copy_path_tests {
+    use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
     use std::collections::HashSet;
     use std::path::PathBuf;
-
-    fn tab(resource: Resource) -> Tab {
-        Tab {
-            resource,
-            pinned: false,
-            preview: false,
-        }
-    }
 
     #[test]
     fn copy_path_shortcuts_are_registered_parse_and_are_unique() {
@@ -6188,10 +5961,7 @@ mod copy_path_tests {
         let terminal = tab(Resource::Terminal(PathBuf::from("/tmp")));
         for t in [scratch, browser, terminal] {
             for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-                assert!(!command_applies(
-                    &crate::command_registry::TabQuery::tab(Some(&t)),
-                    &cmd
-                ));
+                assert!(!applies(Some(&t), &cmd));
                 assert!(command_applies(
                     &crate::command_registry::TabQuery {
                         tab: Some(&t),
@@ -6204,28 +5974,18 @@ mod copy_path_tests {
         }
         // Media viewer with no path passed and no explorer selection: omitted.
         for cmd in [Command::CopyPath, Command::CopyPosixPath] {
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &cmd
-            ));
+            assert!(!applies(None, &cmd));
         }
     }
 }
 
 #[cfg(test)]
 mod file_target_tests {
+    use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
     use std::collections::HashSet;
     use std::path::PathBuf;
-
-    fn tab(resource: Resource) -> Tab {
-        Tab {
-            resource,
-            pinned: false,
-            preview: false,
-        }
-    }
 
     fn file_target(path: &str, folder: bool, exists: bool) -> crate::file_target::FileTarget {
         crate::file_target::FileTarget {
@@ -6315,10 +6075,7 @@ mod file_target_tests {
             &Command::ShowInFinder
         ));
         // No resolvable target: omitted everywhere.
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&directory)),
-            &Command::ShowInFinder
-        ));
+        assert!(!applies(Some(&directory), &Command::ShowInFinder));
     }
 
     #[test]
@@ -6370,15 +6127,13 @@ mod file_target_tests {
                 &Command::OpenWith
             ));
         }
-        assert!(!command_applies(
-            &crate::command_registry::TabQuery::tab(Some(&editor)),
-            &Command::OpenWith
-        ));
+        assert!(!applies(Some(&editor), &Command::OpenWith));
     }
 }
 
 #[cfg(test)]
 mod browser_nav_tests {
+    use super::test_tabs::*;
     use super::*;
     use crate::commands::Command;
     use gpui::KeyContext;
@@ -6386,11 +6141,7 @@ mod browser_nav_tests {
     use std::path::PathBuf;
 
     fn browser_tab() -> Tab {
-        Tab {
-            resource: Resource::Browser(String::new()),
-            pinned: false,
-            preview: false,
-        }
+        tab(Resource::Browser(String::new()))
     }
 
     fn nav(cmd: BrowserCommand) -> Command {
@@ -6402,44 +6153,20 @@ mod browser_nav_tests {
         // #218: every unified browser verb is scoped to browser tabs so the
         // palette and dispatcher can never route it to an editor, directory
         // tab or another viewer.
-        let editor = Tab {
-            resource: Resource::Editor(1),
-            pinned: false,
-            preview: false,
-        };
-        let directory = Tab {
-            resource: Resource::Directory(PathBuf::from("/tmp/src")),
-            pinned: false,
-            preview: false,
-        };
-        let image = Tab {
-            resource: Resource::Media {
-                path: PathBuf::from("/tmp/a.png"),
-                state: MediaState::for_kind(ViewerKind::Image),
-            },
-            pinned: false,
-            preview: false,
-        };
+        let editor = tab(Resource::Editor(1));
+        let directory = tab(Resource::Directory(PathBuf::from("/tmp/src")));
+        let image = media("/tmp/a.png", ViewerKind::Image);
         for cmd in [
             nav(BrowserCommand::Back),
             nav(BrowserCommand::Forward),
             nav(BrowserCommand::Reload),
             nav(BrowserCommand::FocusAddressBar),
         ] {
-            assert!(command_applies(
-                &crate::command_registry::TabQuery::tab(Some(&browser_tab())),
-                &cmd
-            ));
+            assert!(applies(Some(&browser_tab()), &cmd));
             for tab in [&editor, &directory, &image] {
-                assert!(!command_applies(
-                    &crate::command_registry::TabQuery::tab(Some(tab)),
-                    &cmd
-                ));
+                assert!(!applies(Some(tab), &cmd));
             }
-            assert!(!command_applies(
-                &crate::command_registry::TabQuery::tab(None),
-                &cmd
-            ));
+            assert!(!applies(None, &cmd));
             assert_eq!(palette_label(&cmd).is_some(), true);
             assert_eq!(label_context(&cmd), Some(KEY_CTX_BROWSER));
         }

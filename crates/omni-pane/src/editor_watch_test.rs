@@ -8,19 +8,13 @@
 //! wall-clock time; the tests poll with a deadline instead of counting
 //! ticks to stay robust on slower machines.
 
-use gpui::{AppContext, Entity, TestAppContext};
-use omni_core::{Id, Store};
+use gpui::{Entity, TestAppContext};
+use omni_core::Id;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::Workspace;
 use crate::commands::Command;
-use crate::{Database, Preferences, Workspace};
-
-type WorkspaceSlot = std::rc::Rc<std::cell::RefCell<Option<Entity<Workspace>>>>;
-
-fn take_workspace(slot: &WorkspaceSlot) -> Entity<Workspace> {
-    slot.borrow().clone().expect("workspace captured")
-}
 
 fn workspace_window(
     cx: &mut TestAppContext,
@@ -36,30 +30,7 @@ fn workspace_window(
     let path = dir.join(tag);
     write_file(&path);
     let path = path.canonicalize().unwrap();
-    cx.update(|cx| {
-        gpui_component::init(cx);
-        cx.set_global(Preferences(Default::default()));
-        let db = Store::open(std::path::Path::new(":memory:")).unwrap();
-        cx.set_global(Database(db));
-        crate::commands::install(cx);
-    });
-    let slot: WorkspaceSlot = Default::default();
-    let slot_for_window = slot.clone();
-    let window = cx.add_window(|window, cx| {
-        let workspace = cx.new(|cx| {
-            Workspace::new(
-                1,
-                omni_core::Session::default(),
-                vec![path.clone()],
-                window,
-                cx,
-            )
-        });
-        *slot_for_window.borrow_mut() = Some(workspace.clone());
-        gpui_component::Root::new(workspace, window, cx)
-    });
-    cx.run_until_parked();
-    let workspace = take_workspace(&slot);
+    let (window, workspace) = crate::accessibility_tree::open_workspace(vec![path.clone()], cx);
     (window, path, workspace)
 }
 
