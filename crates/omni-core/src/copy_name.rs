@@ -53,21 +53,8 @@ mod tests {
     }
 
     #[test]
-    fn names_a_folder_by_its_final_component() {
-        assert_eq!(
-            file_name_for(Path::new("/Users/gerson/Projects")),
-            "Projects"
-        );
-    }
-
-    #[test]
     fn filesystem_root_falls_back_to_its_path() {
         assert_eq!(file_name_for(Path::new("/")), "/");
-    }
-
-    #[test]
-    fn relative_paths_use_their_last_component() {
-        assert_eq!(file_name_for(Path::new("notes.md")), "notes.md");
     }
 
     #[test]

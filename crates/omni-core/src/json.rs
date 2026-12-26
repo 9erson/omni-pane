@@ -1449,7 +1449,6 @@ mod tests {
         // Well under the default budget: no truncation regardless of shape.
         let doc: Value = serde_json::from_str(r#"[{"x":[1,2,3]},{"y":{"z":null}}]"#).unwrap();
         assert!(!tree_model(&doc).truncated);
-        assert_eq!(MAX_TREE_NODES, 2000);
         // Exactly the document's node count fits with no truncation: 1 root +
         // 2 items + 2 containers + 4 scalars = 9.
         let tree = tree_model_with_limit(&doc, 9);

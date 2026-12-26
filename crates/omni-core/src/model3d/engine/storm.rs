@@ -171,11 +171,6 @@ impl Storm {
         })
     }
 
-    #[cfg(test)]
-    pub fn folder(&self) -> &Path {
-        self.folder.path()
-    }
-
     pub fn render(
         &self,
         camera: Camera,

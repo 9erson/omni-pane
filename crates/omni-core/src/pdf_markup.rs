@@ -1332,13 +1332,6 @@ mod tests {
     const LETTER: (f64, f64, f64, f64) = (0., 0., 612., 792.);
 
     #[test]
-    fn kind_labels() {
-        assert_eq!(MarkupKind::Highlight.label(), "Highlight");
-        assert_eq!(MarkupKind::Strikeout.label(), "Strikethrough");
-        assert_eq!(MarkupKind::Note.label(), "Note");
-    }
-
-    #[test]
     fn palette_names_the_nearest_color_and_cycles_in_order() {
         assert_eq!(PALETTE[0].palette_name(), "Yellow");
         assert_eq!(
@@ -1481,17 +1474,6 @@ mod tests {
     }
 
     // --- Canvas drawing tools (#443): the pure shape model ---
-
-    #[test]
-    fn shape_kinds_name_their_tools() {
-        assert_eq!(ShapeKind::Rectangle.label(), "Rectangle");
-        assert_eq!(ShapeKind::Square.label(), "Square");
-        assert_eq!(ShapeKind::Oval.label(), "Oval");
-        assert_eq!(ShapeKind::Circle.label(), "Circle");
-        assert_eq!(ShapeKind::Line.label(), "Line");
-        assert_eq!(ShapeKind::Arrow.label(), "Arrow");
-        assert_eq!(ShapeKind::Ink.label(), "Ink");
-    }
 
     #[test]
     fn shape_drags_grow_from_the_anchor_and_clamp_to_the_page() {

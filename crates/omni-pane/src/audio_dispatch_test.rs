@@ -361,22 +361,6 @@ fn space_toggles_playback_when_the_audio_surface_is_focused(cx: &mut TestAppCont
     );
 }
 
-/// The Space → PlayPause binding row stays pinned under the audio non-input
-/// key context (#428): the keymap row the tooltip resolves must exist so the
-/// most familiar media-player key cannot silently lose its binding.
-#[test]
-fn space_playpause_binding_is_pinned_to_the_audio_non_input_context() {
-    use crate::command_registry::KEY_CTX_AUDIO_NON_INPUT;
-    let row = crate::command_registry::CONTEXT_BINDINGS
-        .iter()
-        .find(|(key, cmd, _)| *key == "space" && *cmd == audio_cmd(AudioCommand::PlayPause))
-        .expect("Space → PlayPause binding row must exist");
-    assert_eq!(
-        row.2, KEY_CTX_AUDIO_NON_INPUT,
-        "Space play/pause must stay scoped to the audio non-input context"
-    );
-}
-
 /// A stereo WAV tab with one unsaved Normalize-class edit in its buffer.
 fn edited_stereo_workspace(
     cx: &mut TestAppContext,

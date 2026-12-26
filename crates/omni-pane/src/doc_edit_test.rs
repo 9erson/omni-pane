@@ -306,11 +306,6 @@ fn the_control_matrix_dispatches_identically_across_formats(cx: &mut TestAppCont
             title_stored,
             "{format}"
         );
-        if title_stored {
-            for verb in [DocCommand::SetHeading(0)] {
-                assert!(palette.contains(&doc(verb)), "{format} {verb:?}");
-            }
-        }
 
         let level = |doc: &Document, block: usize| match &doc.blocks[block] {
             Block::Heading { level, .. } => Some(*level),

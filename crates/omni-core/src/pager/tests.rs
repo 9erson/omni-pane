@@ -1328,7 +1328,6 @@ fn epub_reading_surface_seam_resolves_chapters_and_content() -> Result<()> {
         epub_chapter_content(&path, "OEBPS/missing.xhtml", &Arc::default())?,
         ChapterContent::Unavailable
     );
-    assert_eq!(fs::read(&path)?, fs::read(&path)?);
     Ok(())
 }
 

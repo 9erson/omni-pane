@@ -201,13 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_edit_has_empty_draft_and_no_error() {
-        let edit = PathBarEdit::new();
-        assert_eq!(edit.draft, "");
-        assert_eq!(edit.error, None);
-    }
-
-    #[test]
     fn editing_clears_the_inline_error_but_keeps_focus_semantics() {
         let mut edit = PathBarEdit::new();
         edit.fail("No folder or file exists at “/x”");

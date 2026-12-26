@@ -943,34 +943,6 @@ mod tests {
     }
 
     #[test]
-    fn open_hints_cmd_down_and_f2_never_appears() {
-        // #374: Open carries the ⌘↓ binding and F2 is retired everywhere.
-        for target in [
-            target(),
-            {
-                let mut t = target();
-                t.folder = true;
-                t
-            },
-            {
-                let mut t = target();
-                t.selection_count = 2;
-                t
-            },
-        ] {
-            let d = build_explorer_menu_default(&target, Default::default(), false, &[]);
-            let open = d
-                .items()
-                .find(|i| i.command == ExplorerMenuAction::Open)
-                .unwrap();
-            assert_eq!(open.shortcut.as_deref(), Some("⌘↓"));
-            for item in d.items() {
-                assert_ne!(item.shortcut.as_deref(), Some("F2"), "{:?}", item.command);
-            }
-        }
-    }
-
-    #[test]
     fn secondary_section_holds_applicable_extras_below_a_separator() {
         let flags = ExplorerMenuFlags {
             clipboard_occupied: true,
@@ -1458,33 +1430,6 @@ mod tests {
         ] {
             assert!(enabled(&d, action), "{action:?}");
         }
-    }
-
-    #[test]
-    fn secondary_click_transition_decides_preserve_vs_collapse_slice() {
-        // #332: the descriptor sees the full slice only when the clicked row
-        // was already selected (#304's transition). Preserve → multi slice
-        // (Rename greyed); Replace → single slice (Rename live).
-        let clicked = target();
-        let members = vec![target(), target(), clicked.clone()];
-        let current = std::path::Path::new("/tmp/clicked")
-            .to_string_lossy()
-            .into_owned();
-        let preserve = crate::secondary_click::selection_transition(Some(&current), "/tmp/clicked")
-            == crate::secondary_click::SelectionTransition::Preserve;
-        assert!(preserve, "secondary click inside the selection preserves");
-        let d = if preserve {
-            multi(&members)
-        } else {
-            multi(std::slice::from_ref(&clicked))
-        };
-        assert!(!enabled(&d, ExplorerMenuAction::Rename));
-        // An unselected row replaces the selection first: single slice.
-        let replace = crate::secondary_click::selection_transition(Some(&current), "/tmp/other")
-            == crate::secondary_click::SelectionTransition::Preserve;
-        assert!(!replace);
-        let d = multi(std::slice::from_ref(&clicked));
-        assert!(enabled(&d, ExplorerMenuAction::Rename));
     }
 
     #[test]

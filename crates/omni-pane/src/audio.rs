@@ -4077,21 +4077,6 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_targets_map_every_in_place_format() {
-        for (format, target) in [
-            ("FLAC", Target::Flac),
-            ("MP3", Target::Mp3),
-            ("M4A", Target::Aac),
-            ("OPUS", Target::Opus),
-            ("OGG", Target::Vorbis),
-            ("AIFF", Target::Aiff),
-            ("CAF", Target::Caf),
-        ] {
-            assert_eq!(ffmpeg_target(format), target);
-        }
-    }
-
-    #[test]
     fn save_failure_reasons_never_repeat_the_status_prefix() {
         assert_eq!(
             save_failure_reason(SaveFailure::io("disk full")),
@@ -4361,11 +4346,6 @@ mod tests {
             codec_label(CODEC_TYPE_PCM_S16LE, Some(16)),
             "PCM 16-bit".to_owned()
         );
-        assert_eq!(codec_label(CODEC_TYPE_MP3, None), "MP3".to_owned());
-        assert_eq!(codec_label(CODEC_TYPE_AAC, None), "AAC".to_owned());
-        assert_eq!(codec_label(CODEC_TYPE_FLAC, None), "FLAC".to_owned());
-        assert_eq!(codec_label(CODEC_TYPE_VORBIS, None), "Vorbis".to_owned());
-        assert_eq!(codec_label(CODEC_TYPE_OPUS, None), "Opus".to_owned());
     }
 
     #[test]

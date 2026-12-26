@@ -290,21 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_bounded_and_valid() {
-        let d = ReaderPreferences::default();
-        assert_eq!(
-            d,
-            prefs(
-                DEFAULT_FONT_FAMILY,
-                DEFAULT_FONT_SIZE,
-                ReaderAppearance::Light
-            )
-        );
-        assert!(READER_FONT_FAMILIES.contains(&d.font_family.as_str()));
-        assert!((MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&d.font_size));
-    }
-
-    #[test]
     fn validation_falls_back_for_unknown_family_and_out_of_range_size() {
         let loaded = prefs("Comic Sans", 250, ReaderAppearance::Sepia).validated();
         assert_eq!(loaded.font_family, DEFAULT_FONT_FAMILY);

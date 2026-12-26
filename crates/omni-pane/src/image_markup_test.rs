@@ -12,7 +12,6 @@ use gpui::{AppContext, Entity, TestAppContext};
 use gpui_component::Root;
 use omni_core::{
     Store,
-    image_edit::ImageEdits,
     image_markup::MarkupItem,
     pdf_markup::{DEFAULT_COLOR, PALETTE},
     pdf_signature::{SavedSignature, SignatureCapture, SignatureContent},
@@ -152,7 +151,6 @@ fn registry_rows_gate_on_a_saveable_raster_and_a_selection(cx: &mut TestAppConte
     assert!(!palette.iter().any(|row| row == "Delete Markup"));
     assert!(!palette.iter().any(|row| row == "Cancel Markup Tool"));
     // The picker-only verb never shows a palette row of its own.
-    let _ = &h.dir;
 }
 
 #[gpui::test]
@@ -281,8 +279,6 @@ fn a_save_composites_markup_into_the_file_at_full_resolution(cx: &mut TestAppCon
     h.view(cx).update(cx, |view, _| {
         assert!(!view.is_dirty(), "the explicit save baked the session");
         assert!(view.markup_test_items().is_empty());
-        let edits = ImageEdits::default();
-        assert!(edits.is_untouched(), "sanity");
     });
 }
 

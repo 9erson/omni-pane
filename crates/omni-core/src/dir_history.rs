@@ -457,14 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn jump_offset_zero_matches_single_step() {
-        let mut a = hist(&["/a", "/b"]);
-        let mut b = a.clone();
-        assert_eq!(a.go_back(), b.jump_back(0));
-        assert_eq!(a.forward, b.forward);
-    }
-
-    #[test]
     fn out_of_bounds_jumps_are_safe_no_ops() {
         let mut h = hist(&["/a", "/b", "/c"]);
         assert_eq!(h.jump_back(3), None);

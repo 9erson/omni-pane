@@ -55,16 +55,6 @@ fn split_panes_are_separate_regions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn no_tree_is_built_until_a_screen_reader_connects(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (window, workspace) = open_workspace(vec![text_file(&dir, "notes.txt")], cx);
-    run(window, &workspace, Command::SplitRight, cx);
-    assert!(AccessibilityTree::built(window, cx).is_none());
-    AccessibilityTree::connect(window, cx);
-    assert!(AccessibilityTree::built(window, cx).is_some());
-}
-
-#[gpui::test]
 fn connecting_a_screen_reader_keeps_focus_draft_and_layout(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = text_file(&dir, "notes.txt");

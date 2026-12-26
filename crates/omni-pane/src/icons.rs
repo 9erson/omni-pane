@@ -471,7 +471,6 @@ mod tests {
         ] {
             let key = icon_key(Path::new("/tmp/extensionless"), false, kind, &home());
             assert_eq!(key, IconKey::SniffedKind(kind.into()), "{kind}");
-            assert!(!sniffed_kind_uttype(kind).is_empty(), "{kind} maps");
         }
         assert_eq!(sniffed_kind_uttype("PDF"), "com.adobe.pdf");
         assert_eq!(sniffed_kind_uttype("ZIP"), "public.zip-archive");

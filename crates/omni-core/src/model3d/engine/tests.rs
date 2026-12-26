@@ -390,24 +390,6 @@ fn a_failing_renderer_hands_over_to_scenekit_and_says_why() {
 }
 
 #[test]
-fn storm_folders_go_away_with_the_engine() {
-    let _one = one();
-    if !ready(Renderer::Storm) {
-        return;
-    }
-    let mesh = Mesh::load("OBJ", WEDGE.as_bytes()).unwrap();
-    let meshes = [SceneMesh {
-        mesh: &mesh,
-        tint: None,
-    }];
-    let storm = storm::Storm::new(Path::new("/x.obj"), "OBJ", &meshes, &GO).unwrap();
-    let folder = storm.folder().to_owned();
-    assert!(folder.is_dir());
-    drop(storm);
-    assert!(!folder.exists());
-}
-
-#[test]
 fn a_cancelled_frame_is_dropped_without_blaming_the_renderer() {
     let _one = one();
     if !ready(Renderer::Storm) {

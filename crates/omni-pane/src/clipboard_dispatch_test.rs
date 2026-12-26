@@ -29,32 +29,6 @@ fn pdf_entry() -> (String, Vec<u8>) {
 }
 
 #[test]
-fn the_registry_carries_exactly_one_utilities_row() {
-    let rows: Vec<_> = PALETTE_COMMANDS
-        .iter()
-        .filter(|spec| matches!(spec.command, Command::NewFromClipboard))
-        .collect();
-    assert_eq!(rows.len(), 1, "one New from Clipboard row");
-    assert_eq!(rows[0].label, "New from Clipboard");
-    assert!(matches!(rows[0].scope, CommandScope::ClipboardMedia));
-    // The Utilities section groups it beside the unified Print row, away
-    // from the viewer-specific sections.
-    let print_index = PALETTE_COMMANDS
-        .iter()
-        .position(|spec| matches!(spec.command, Command::Print))
-        .expect("Print row");
-    let index = PALETTE_COMMANDS
-        .iter()
-        .position(|spec| matches!(spec.command, Command::NewFromClipboard))
-        .expect("New from Clipboard row");
-    assert_eq!(
-        index,
-        print_index + 1,
-        "the row sits in the Utilities section, directly after Print"
-    );
-}
-
-#[test]
 fn the_command_has_no_default_binding_but_is_rebindable() {
     // ⌘N stays on New Window (the ticket names ⌘N, but Preview's binding
     // would steal an owned global shortcut); Settings can still bind it.

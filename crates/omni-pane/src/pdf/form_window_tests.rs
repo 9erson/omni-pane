@@ -525,17 +525,3 @@ fn autofill_asks_first_and_only_fills_on_a_pick(cx: &mut TestAppContext) {
     h.settle_form();
     assert_eq!(h.text("FullName#0").as_deref(), Some("Ada Lovelace"));
 }
-
-#[gpui::test]
-fn the_first_edit_of_a_pdf_promotes_its_tab_without_reentry(cx: &mut TestAppContext) {
-    let Some(mut h) = Harness::open(cx, "probe", &build_form_test_pdf()) else {
-        return;
-    };
-    h.update(|view, window, cx| {
-        view.apply_pdf_command(
-            crate::viewer_commands::PdfCommand::RotatePagesRight,
-            window,
-            cx,
-        )
-    });
-}

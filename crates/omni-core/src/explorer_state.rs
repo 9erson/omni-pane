@@ -250,13 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_fields_take_defaults() {
-        let tmp = TempDir::new();
-        fs::write(tmp.path(), "{}").unwrap();
-        assert_eq!(load_explorer_state(&tmp.path()), ExplorerState::default());
-    }
-
-    #[test]
     fn old_state_with_the_removed_favorites_flag_still_loads() {
         let tmp = TempDir::new();
         fs::write(

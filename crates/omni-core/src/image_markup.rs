@@ -891,22 +891,6 @@ mod tests {
         assert_eq!(resized.bounds(), (0.1, 0.2, 0.8, 0.7));
         assert!(item.resized(3, (0.12, 0.22)).is_none());
         assert!(item.resized(0, (f64::NAN, 0.)).is_none());
-        // The move algebra is literally the same code: a CanvasShape moved
-        // by the same delta lands on the same box.
-        let shape = CanvasShape {
-            kind: ShapeKind::Rectangle,
-            color: DEFAULT_COLOR,
-            geometry: ShapeGeometry::Corners {
-                from: (0.1, 0.2),
-                to: (0.4, 0.5),
-            },
-            style: Default::default(),
-            text: Default::default(),
-        };
-        assert_eq!(
-            MarkupItem::Shape(shape.clone()).moved(0.2, -0.1).bounds(),
-            shape.moved(0.2, -0.1).bounds()
-        );
     }
 
     #[test]

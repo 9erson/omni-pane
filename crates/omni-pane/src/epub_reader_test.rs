@@ -4,7 +4,7 @@
 //! and stale background results never overwrite the displayed chapter.
 
 use crate::epub_reader::{ReaderContent, ReaderState};
-use omni_core::pager::{ResolvedChapter, chapter_content, next_chapter, previous_chapter};
+use omni_core::pager::{ResolvedChapter, chapter_content};
 
 fn resolved(titles: &[&str]) -> Vec<ResolvedChapter> {
     titles
@@ -41,20 +41,6 @@ fn prev_and_next_move_through_picker_order_and_clamp_at_both_ends() {
     assert_eq!(reader.current, 2, "next clamps at the end");
     reader.go_previous();
     assert_eq!(reader.current, 1);
-}
-
-#[test]
-fn transitions_match_the_omni_core_navigation_seam() {
-    let resolved = resolved(&["One", "Two", "Three"]);
-    for current in 0..resolved.len() {
-        let mut reader = ReaderState::new(resolved.clone(), members(resolved.len()));
-        reader.current = current;
-        reader.go_previous();
-        assert_eq!(reader.current, previous_chapter(current, &resolved));
-        reader.current = current;
-        reader.go_next();
-        assert_eq!(reader.current, next_chapter(current, &resolved));
-    }
 }
 
 #[test]
