@@ -522,6 +522,8 @@ pub struct Files {
     volumes_loaded: bool,
     /// Watches the volume source while the sidebar is on screen (#658).
     volume_poll: Option<Task<()>>,
+    /// The item shown in the window's active pane (sidebar only).
+    current_location: Option<PathBuf>,
     /// Unified navigation state for the directory tab (#278): the active
     /// directory plus the back/forward stacks every entry point shares.
     history: DirHistory,
@@ -835,6 +837,7 @@ impl Files {
             volumes: vec![],
             volumes_loaded: false,
             volume_poll: None,
+            current_location: None,
             selected_section: RowSection::Entry,
             selected_band: SidebarSection::Workspace,
             pending_trash_advance: None,
@@ -1341,6 +1344,14 @@ impl Files {
         }
         self.expanded.insert(path);
         self.refresh(cx)
+    }
+    /// The item shown in the window's active pane, whose sidebar rows are
+    /// marked. Only reads: nothing expands, scrolls, selects or takes focus.
+    pub(crate) fn set_current_location(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.current_location != path {
+            self.current_location = path;
+            cx.notify();
+        }
     }
     /// Poll the volume source while the sidebar is visible and refresh only
     /// when the listed volumes change. Hiding the sidebar stops the poll.
