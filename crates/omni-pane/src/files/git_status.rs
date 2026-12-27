@@ -343,6 +343,21 @@ mod tests {
         assert_eq!(badges[Path::new("/repo/fine.txt")], Badge::Untracked);
     }
 
+    /// Badges are looked up by the paths the Explorer lists, so the work tree
+    /// must be spelled its way: on Windows, not in the `\\?\` form.
+    #[test]
+    fn a_work_tree_is_spelled_like_the_folders_the_explorer_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let tree = work_tree_of(&root.join("sub")).unwrap();
+        assert_eq!(tree, root);
+        assert!(!tree.to_str().unwrap().starts_with(r"\\?\"));
+        let badges = parse_porcelain(b"?? sub/new.txt\0", &tree);
+        assert_eq!(badges[&root.join("sub").join("new.txt")], Badge::Untracked);
+    }
+
     /// Integration through the real subprocess surface, when git exists:
     /// a temp repository with tracked and untracked files queried from the
     /// work-tree root and from a subdirectory root, shared by two roots.
@@ -355,7 +370,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
         // git reports resolved paths (macOS /var → /private/var).
-        let dir = dir.canonicalize().unwrap();
+        let dir = canonical(&dir).unwrap();
         let run = |args: &[&str]| {
             Command::new("git")
                 .arg("-C")
@@ -445,8 +460,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let outside = outside.canonicalize().unwrap();
+        let dir = canonical(&dir).unwrap();
+        let outside = canonical(&outside).unwrap();
 
         let outside_file = outside.join("plain.txt");
         std::fs::write(&outside_file, "hello").unwrap();

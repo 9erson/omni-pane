@@ -406,6 +406,29 @@ mod tests {
         let _ = std::fs::remove_dir(&raw);
     }
 
+    /// The Explorer lists resolved paths, and the home folder may be known by
+    /// another spelling: through a link, or in other letters on Windows.
+    #[test]
+    fn folders_of_a_home_spelled_differently_are_special() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = omni_core::file_ops::canonical(dir.path())
+            .unwrap()
+            .join("home");
+        std::fs::create_dir_all(real.join("Documents")).unwrap();
+        #[cfg(windows)]
+        let known = real.with_file_name("HOME");
+        #[cfg(unix)]
+        let known = real.with_file_name("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &known).unwrap();
+        for folder in [real.clone(), real.join("Documents")] {
+            assert_eq!(
+                icon_key(&folder, true, "", &known),
+                IconKey::ExactPath(folder)
+            );
+        }
+    }
+
     #[test]
     fn regular_folders_classify_as_generic() {
         assert_eq!(
