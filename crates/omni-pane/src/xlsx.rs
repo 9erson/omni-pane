@@ -3885,12 +3885,7 @@ impl SheetView {
                     .flex()
                     .items_center()
                     .text_size(px(12.))
-                    .when(active, |el| {
-                        el.bg(cx.theme().background)
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .border_b_2()
-                            .border_color(cx.theme().border)
-                    })
+                    .map(|el| crate::viewer_shell::rail_item(el, active, cx))
                     .when(!active, |el| el.text_color(cx.theme().muted_foreground))
                     .child(name_label)
                     .on_press(cx.listener(move |this, _, window, cx| {
@@ -4408,7 +4403,8 @@ impl SheetView {
                 .whitespace_nowrap()
                 .text_size(px(12.))
         };
-        let mut surface = div().flex().flex_col().flex_shrink_0().w_full();
+        let mut surface =
+            crate::ui::chrome_surface(div().flex().flex_col().flex_shrink_0().w_full(), cx);
         if let Some(reason) = sheet.refusal(&self.path) {
             let mode = if self.editing {
                 "Editing values copy · export only"
@@ -4473,7 +4469,8 @@ impl SheetView {
                         .gap_1()
                         .px_1()
                         .rounded_sm()
-                        .bg(cx.theme().muted)
+                        .border_1()
+                        .map(|chip| crate::ui::selected_surface(chip, cx))
                         .text_size(px(11.))
                         .child(
                             button(

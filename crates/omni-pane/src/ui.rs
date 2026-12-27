@@ -74,6 +74,12 @@ pub(crate) fn selected_surface<E: gpui::Styled>(element: E, cx: &App) -> E {
         .border_color(cx.theme().border)
 }
 
+/// The chrome tier: the quiet surface of bars, rails and sidebars, with the
+/// boundary colour. The element chooses which side draws its 1 px line.
+pub(crate) fn chrome_surface<E: gpui::Styled>(element: E, cx: &App) -> E {
+    element.bg(cx.theme().muted).border_color(cx.theme().border)
+}
+
 /// A button on the chrome tier: transparent until hovered.
 pub(crate) fn chrome_button(id: impl Into<gpui::ElementId>, cx: &App) -> Button {
     let hover = hover_fill(cx);

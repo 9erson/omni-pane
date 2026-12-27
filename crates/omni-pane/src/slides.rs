@@ -252,9 +252,9 @@ impl SlidesView {
 
     fn render_rail(&self, deck: &Arc<Deck>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border, active) = (theme.muted_foreground, theme.border, theme.list_active);
+        let muted = theme.muted_foreground;
         let (deck, current, view) = (deck.clone(), self.current, cx.entity());
-        uniform_list("slide-rail", deck.slides.len(), move |range, _, _| {
+        uniform_list("slide-rail", deck.slides.len(), move |range, _, cx| {
             range
                 .map(|index| {
                     let slide = &deck.slides[index];
@@ -275,9 +275,7 @@ impl SlidesView {
                     .h(px(64.))
                     .px_2()
                     .py_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .when(index == current, |row| row.bg(active))
+                    .map(|row| crate::viewer_shell::rail_item(row, index == current, cx))
                     .cursor_pointer()
                     .on_press(move |_, _, cx| {
                         view.update(cx, |this, cx| this.select(index, cx));
@@ -302,7 +300,7 @@ impl SlidesView {
         .h_full()
         .flex_none()
         .border_r_1()
-        .border_color(border)
+        .map(|rail| crate::ui::chrome_surface(rail, cx))
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {

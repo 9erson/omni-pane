@@ -731,7 +731,8 @@ impl ModelView {
             .h_full()
             .flex()
             .flex_col()
-            .child(canvas)
+            .child(canvas);
+        let status_lines = crate::ui::chrome_surface(div().flex_none().border_t_1(), cx)
             .child(status_row("model3d-status", status, false, cx))
             .children(self.compare.as_ref().map(|c| {
                 status_row(
@@ -751,6 +752,7 @@ impl ModelView {
                     cx,
                 )
             }));
+        let canvas_column = canvas_column.child(status_lines);
         if self.annotations.is_empty() && !self.annotation_tool {
             return canvas_column.into_any_element();
         }
@@ -1100,7 +1102,7 @@ impl ModelView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .when(selected, |row| row.bg(theme.background))
+                .map(|row| crate::viewer_shell::rail_item(row, selected, cx))
                 .on_press({
                     let weak = cx.weak_entity();
                     move |_, w, cx| {

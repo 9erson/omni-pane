@@ -288,6 +288,23 @@ pub(crate) fn fill_popup_menu(
     menu
 }
 
+/// A sheet tab or rail row: the neutral hover fill, and for the chosen one the
+/// selected treatment with a heavier label, so colour is not the only cue.
+pub(crate) fn rail_item<E: gpui::Styled + gpui::InteractiveElement + gpui::IntoElement>(
+    item: E,
+    chosen: bool,
+    cx: &gpui::App,
+) -> E {
+    use gpui::prelude::FluentBuilder as _;
+    let hover = crate::ui::hover_fill(cx);
+    item.border_1()
+        .border_color(gpui::transparent_black())
+        .when(chosen, |item| {
+            crate::ui::selected_surface(item, cx).font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .when(!chosen, |item| item.hover(move |style| style.bg(hover)))
+}
+
 /// The shared load-failure card: document name, metadata lines, the
 /// failure reason in the theme's danger color, an optional viewer-built
 /// recovery element (the PDF's encrypted-password input), an optional

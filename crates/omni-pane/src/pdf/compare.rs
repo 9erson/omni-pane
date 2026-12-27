@@ -950,9 +950,13 @@ impl CompareView {
         mode: Mode,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        crate::ui::labeled_button(id, gpui_component::Size::XSmall)
+        crate::ui::chrome_button(id, cx)
+            .with_size(gpui_component::Size::XSmall)
+            .px(px(5.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(self.mode == mode, |b| crate::ui::selected_surface(b, cx))
             .label(label)
-            .when(self.mode == mode, |b| b.primary())
             .toggled(self.mode == mode)
             .on_press(cx.listener(move |this, _, _, cx| this.show(mode, cx)))
             .into_any_element()
