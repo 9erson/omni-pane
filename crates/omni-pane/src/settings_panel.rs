@@ -706,7 +706,7 @@ pub(crate) fn settings_row(
 
 /// The one switch-style control for on/off settings (spec #774): a pill
 /// with a knob that carries the row's checkbox role, name and state.
-fn settings_switch(
+pub(crate) fn settings_switch(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     on: bool,
@@ -1094,7 +1094,7 @@ pub(crate) fn render_overlay_settings(
         .children(settings_section(
             "settings-updates",
             "Updates",
-            &["update", "version", "check", "release"],
+            &["update", "version", "check", "release", "automatic"],
             &query,
             crate::update::settings_rows(cx),
         ))

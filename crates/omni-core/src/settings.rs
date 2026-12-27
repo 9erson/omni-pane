@@ -69,6 +69,9 @@ pub struct Settings {
     pub canvas_background: crate::presentation::CanvasBackground,
     /// What 100% zoom means (#462).
     pub actual_size: crate::presentation::ScaleDefinition,
+    /// Ask GitHub for a newer release once a day. When off, the app makes no
+    /// update request on its own.
+    pub check_for_updates: bool,
     pub shortcuts: BTreeMap<String, String>,
 }
 
@@ -130,6 +133,7 @@ impl Default for Settings {
             pdf_contacts_autofill: false,
             canvas_background: Default::default(),
             actual_size: Default::default(),
+            check_for_updates: true,
             shortcuts: BTreeMap::new(),
         }
     }

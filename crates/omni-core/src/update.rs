@@ -12,6 +12,15 @@ use serde::{Deserialize, Serialize};
 pub const RELEASE_URL: &str = "https://api.github.com/repos/9erson/omni-pane/releases/latest";
 /// The largest release response read.
 pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The least time between automatic checks.
+pub const CHECK_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether an automatic check is due. The last check is counted when it was
+/// made, not when it succeeded, so an offline Mac is asked once a day too.
+pub fn due(enabled: bool, last_check_ms: Option<u64>, now_ms: u64) -> bool {
+    enabled && last_check_ms.is_none_or(|last| last > now_ms || now_ms - last >= CHECK_INTERVAL_MS)
+}
+
 /// How much of the release notes is shown.
 pub const NOTES_CAP: usize = 4_000;
 
@@ -160,6 +169,7 @@ pub fn read_release(body: &[u8], current: &str) -> CheckResult {
 pub struct UpdateState {
     pub last_check_ms: Option<u64>,
     pub last_result: Option<CheckResult>,
+    pub last_notified: Option<String>,
 }
 
 impl UpdateState {
@@ -180,6 +190,19 @@ impl UpdateState {
             state.last_result = Some(CheckResult::UpToDate);
         }
         state
+    }
+
+    /// The version on offer that has not been announced yet, now counted as
+    /// announced.
+    pub fn announce(&mut self) -> Option<String> {
+        let Some(CheckResult::Available(release)) = &self.last_result else {
+            return None;
+        };
+        if self.last_notified.as_ref() == Some(&release.version) {
+            return None;
+        }
+        self.last_notified = Some(release.version.clone());
+        self.last_notified.clone()
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
