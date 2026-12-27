@@ -6,7 +6,7 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Added
 
-- Releases include Linux (x86_64) and Windows (x86_64) downloads with checksums beside the macOS one. Both have only passed an automated launch check and have not been tried on real hardware (#PR)
+- Releases include Linux (x86_64) and Windows (x86_64) downloads with checksums beside the macOS one. Both have only passed an automated launch check and have not been tried on real hardware (#828)
 
 ## 2026-12-27T13:06:47Z
 
