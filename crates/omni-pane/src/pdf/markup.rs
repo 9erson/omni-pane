@@ -82,13 +82,16 @@ pub(super) fn visible_box(page: &PdfPage<'_>) -> Result<(f64, f64, f64, f64), St
     Ok(box_points(&rect.bounds))
 }
 
+/// How many pages the notes list covers.
+const PAGE_CAP: usize = 512;
+
 /// The colours in the serialized document. One that needs a password stays
 /// locked in there, so its pages are read from a copy in memory.
 fn stored_colors(pdfium: &Pdfium, doc: &PdfDocument<'_>) -> Option<Colors> {
     if export::unprotected(doc) {
         return Colors::read(&doc.save_to_bytes().ok()?);
     }
-    let last = doc.pages().len().checked_sub(1)?;
+    let last = doc.pages().len().min(PAGE_CAP as u16).checked_sub(1)?;
     let mut copy = pdfium.create_new_pdf().ok()?;
     copy.pages_mut()
         .copy_page_range_from_document(doc, 0..=last, 0)
@@ -103,7 +106,6 @@ pub(super) fn extract_annotations_in_worker(
     pdfium: &Pdfium,
     doc: &PdfDocument<'_>,
 ) -> Vec<AnnotationInfo> {
-    const PAGE_CAP: usize = 512;
     const PER_PAGE_CAP: usize = 256;
     const TOTAL_CAP: usize = 1024;
     let mut out = Vec::new();
@@ -126,11 +128,13 @@ pub(super) fn extract_annotations_in_worker(
             // stream, even an empty one, its `stroke_color` passes PDFium the
             // annotation as if it were a page object, which reads foreign
             // memory and crashes on Linux. It cannot tell which ones have one.
-            let color = stored
-                .get_or_insert_with(|| stored_colors(pdfium, doc))
-                .as_ref()
-                .and_then(|colors| colors.get(i, index))
-                .unwrap_or(DEFAULT_COLOR);
+            let stored = stored.get_or_insert_with(|| stored_colors(pdfium, doc));
+            let color = match stored.as_ref().map(|colors| colors.get(i, index)) {
+                Some(Some(color)) => color,
+                // Without a colour, PDFium draws all but highlights black.
+                Some(None) if kind != MarkupKind::Highlight => MarkupColor { r: 0, g: 0, b: 0 },
+                _ => DEFAULT_COLOR,
+            };
             out.push(AnnotationInfo {
                 page: i as u32,
                 index: index as u32,

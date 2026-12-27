@@ -325,7 +325,7 @@ fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
     // forms may differ from the stored entry).
     let landed = cx.update(|cx| files.read(cx).directory());
     assert_eq!(
-        landed.unwrap().canonicalize().unwrap(),
+        omni_core::file_ops::canonical(&landed.unwrap()).unwrap(),
         omni_core::file_ops::canonical(&root).unwrap(),
         "enabled Back lands on the history's previous entry"
     );
@@ -344,8 +344,8 @@ fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
     // forward to `sub` through the shared history model.
     let forward_landed = cx.update(|cx| files.read(cx).directory());
     assert_eq!(
-        forward_landed.unwrap().canonicalize().unwrap(),
-        sub.canonicalize().unwrap(),
+        omni_core::file_ops::canonical(&forward_landed.unwrap()).unwrap(),
+        omni_core::file_ops::canonical(&sub).unwrap(),
         "enabled Forward navigates through the shared history model"
     );
 
@@ -360,8 +360,8 @@ fn disabled_navigation_commands_are_completely_inert(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let still = cx.update(|cx| files.read(cx).directory());
     assert_eq!(
-        still.unwrap().canonicalize().unwrap(),
-        sub.canonicalize().unwrap(),
+        omni_core::file_ops::canonical(&still.unwrap()).unwrap(),
+        omni_core::file_ops::canonical(&sub).unwrap(),
         "disabled Forward dispatch never navigates"
     );
     let _ = std::fs::remove_dir_all(&root);

@@ -10935,6 +10935,42 @@ mod tests {
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn markup_without_a_color_is_black_unless_it_highlights() {
+        use lopdf::{Object, dictionary};
+        use omni_core::pdf_markup::{DEFAULT_COLOR, MarkupColor};
+        let Ok(worker) = ensure_engine() else { return };
+        let mut doc =
+            lopdf::Document::load_mem(&build_searchable_test_pdf(&["alpha beta gamma"])).unwrap();
+        let mut list: Vec<Object> = Vec::new();
+        for kind in ["Highlight", "Underline", "StrikeOut", "Text"] {
+            for empty in [false, true] {
+                let mut annotation = dictionary! {
+                    "Type" => "Annot", "Subtype" => kind,
+                    "Rect" => [60, 600, 300, 640].map(Object::from).to_vec(),
+                };
+                if empty {
+                    annotation.set("C", Vec::<Object>::new());
+                }
+                list.push(doc.add_object(annotation).into());
+            }
+        }
+        let page = doc.get_pages()[&1];
+        doc.get_dictionary_mut(page).unwrap().set("Annots", list);
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("plain.pdf");
+        doc.save(&source).unwrap();
+        open_for_edit(&worker, 4450, source);
+        let found = extract_markup(&worker, 4450);
+        let black = MarkupColor { r: 0, g: 0, b: 0 };
+        let mut expected = [black; 8];
+        expected[..2].fill(DEFAULT_COLOR);
+        assert_eq!(
+            found.iter().map(|info| info.color).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     /// Showing a page gives its markup generated appearances, which a save
     /// then keeps; the colour stays the user's to change.
     #[::core::prelude::v1::test]
