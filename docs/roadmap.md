@@ -115,4 +115,5 @@ Media editing varies by format. HEIC/HEIF/AVIF family, Camera RAW, JPEG XL, JPEG
 
 - [x] Local source check passed with `scripts/package-macos.sh check` on 2026-12-19. Plist lint and ICNS round trip only.
 - [ ] Build both profiles, verify signatures and launch from Finder. Use Open With on a file and a folder. Check existing defaults remain unchanged.
+- [ ] A tagged release publishes the macOS zip, its checksum and notes to GitHub Releases. The version gate and notes script pass fixtures (`scripts/test-release-scripts.sh`) and the macOS asset built locally on 2026-12-27 passed `codesign --verify --strict` and launched; no tag has been pushed.
 - [ ] On a release build record hardware, macOS, display refresh rate and sample counts. Measure cold launch to editable scratch under 500 ms, warm tab switching within one display frame and idle CPU near zero over one minute with no active workloads.
