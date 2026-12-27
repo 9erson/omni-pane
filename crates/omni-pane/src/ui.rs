@@ -156,7 +156,7 @@ impl Workspace {
     /// Animated equalizer bars shown in a tab's label while its audio plays;
     /// the repeated animation proves liveness (a static glyph would not).
     fn render_playing_bars(cx: &App) -> AnyElement {
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         div()
             .debug_selector(|| "audio-playing-bars".into())
             .flex()
@@ -326,6 +326,8 @@ impl Workspace {
                     d.hover(move |d| d.bg(hover))
                 })
                 .when(active, |d| selected_surface(d, cx))
+                // Inactive tabs recede; their icon and close follow.
+                .when(!active, |d| d.text_color(cx.theme().muted_foreground))
                 // The focused pane's active tab: a shape, so it does not
                 // rest on colour alone.
                 .when(active && id == self.state.current(), |d| {
@@ -414,6 +416,9 @@ impl Workspace {
                             .aria_label("Rename")
                             .on_a11y_action(AccessibleAction::Click, on_press(cx, rename.clone()))
                             .px_1()
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
                             // Transparent, not hidden: a hidden element
                             // takes no press from assistive technology.
                             .opacity(0.)
@@ -421,7 +426,7 @@ impl Workspace {
                                 d.group_hover("tab", |d| d.opacity(1.))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child("✎")
+                            .child(Icon::new(gpui_kit_assets::IconName::Pencil).size(px(13.)))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(crate::tooltip::format_tooltip("Rename", None))
                                     .build(window, cx)
@@ -446,12 +451,21 @@ impl Workspace {
                         .on_a11y_action(AccessibleAction::Click, on_press(cx, pin))
                         .px_1()
                         .when(!pinned, |d| d.opacity(0.))
-                        .when(pinned, |d| d.text_color(cx.theme().accent))
                         .when(dragging_tab.is_none(), |d| {
                             d.group_hover("tab", |d| d.opacity(1.))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(svg().path("icons/pin.svg").size(px(12.)))
+                        // An svg paints only with a colour of its own.
+                        .child(
+                            svg()
+                                .path("icons/pin.svg")
+                                .size(px(12.))
+                                .text_color(if pinned {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        )
                         .tooltip(move |window, cx| {
                             Tooltip::new(crate::tooltip::format_tooltip(
                                 pin_label,
@@ -510,7 +524,7 @@ impl Workspace {
                                 .when(dragging_tab.is_none(), |d| {
                                     d.group_hover("tab", |d| d.visible())
                                 })
-                                .child("×"),
+                                .child(Icon::new(IconName::Close).size(px(12.))),
                         )
                         .tooltip(move |window, cx| {
                             Tooltip::new(crate::tooltip::format_tooltip(
@@ -845,7 +859,8 @@ impl Workspace {
                         chrome_button(("new-tab", pane.id), cx)
                             .with_size(gpui_component::Size::Large)
                             .px(px(17.))
-                            .label("+")
+                            .w(px(44.))
+                            .child(Icon::new(IconName::Plus).size(px(14.)))
                             .accessibility_label(commands::tooltip_text(
                                 "New Tab",
                                 Command::NewTab,
@@ -880,7 +895,8 @@ impl Workspace {
                                 chrome_button(("new-tab-menu", pane.id), cx)
                                     .with_size(gpui_component::Size::Large)
                                     .px(px(17.))
-                                    .label("▾")
+                                    .w(px(42.))
+                                    .child(Icon::new(IconName::ChevronDown).size(px(14.)))
                                     .accessibility_label("New Tab Menu")
                                     .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
                                     .on_click(show_new_tab_menu),
@@ -909,7 +925,8 @@ impl Workspace {
                                 chrome_button(("more", pane.id), cx)
                                     .with_size(gpui_component::Size::Large)
                                     .px(px(17.))
-                                    .label("⋯")
+                                    .w(px(50.))
+                                    .child(Icon::new(IconName::Ellipsis).size(px(14.)))
                                     .accessibility_label("Tab Actions")
                                     .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
                                     .on_click(show_overflow),
