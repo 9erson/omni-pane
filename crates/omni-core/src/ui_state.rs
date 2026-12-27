@@ -30,6 +30,8 @@ impl ZenSidebar {
 pub enum ToastAction {
     /// Undo the filesystem operation the payload id names.
     Undo(u64),
+    /// Show the update the toast announced.
+    ShowUpdate,
 }
 
 /// One floating toast pill: an id the UI dismisses by, its report text,

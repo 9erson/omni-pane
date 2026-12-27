@@ -129,6 +129,42 @@ fn the_request_carries_only_the_user_agent_and_ignores_curl_settings() {
 }
 
 #[test]
+fn automatic_checks_wait_a_day_and_stop_when_switched_off() {
+    let day = CHECK_INTERVAL_MS;
+    assert!(due(true, None, 1_000));
+    assert!(!due(true, Some(1_000), 1_000 + day - 1));
+    assert!(due(true, Some(1_000), 1_000 + day));
+    // The clock was set back: a check "in the future" must not block for good.
+    assert!(due(true, Some(day * 10), day));
+    assert!(!due(false, None, 1_000));
+}
+
+#[test]
+fn a_version_is_announced_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("update.json");
+    let mut state = UpdateState {
+        last_result: Some(read(&good(), "1.0.0")),
+        ..Default::default()
+    };
+    assert_eq!(state.announce().as_deref(), Some("1.3.0"));
+    state.save(&path).unwrap();
+    assert_eq!(UpdateState::load(&path, "1.0.0").announce(), None);
+    state.last_result = Some(CheckResult::UpToDate);
+    assert_eq!(state.announce(), None);
+}
+
+#[test]
+fn the_setting_defaults_on_and_round_trips() {
+    use crate::Settings;
+    assert!(Settings::parse("").unwrap().check_for_updates);
+    let mut settings = Settings::default();
+    settings.check_for_updates = false;
+    let text = toml::to_string(&settings).unwrap();
+    assert!(!Settings::parse(&text).unwrap().check_for_updates);
+}
+
+#[test]
 fn the_last_result_is_remembered_until_the_app_has_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app/update.json");
@@ -136,6 +172,7 @@ fn the_last_result_is_remembered_until_the_app_has_it() {
     let state = UpdateState {
         last_check_ms: Some(5),
         last_result: Some(read(&good(), "1.0.0")),
+        last_notified: None,
     };
     state.save(&path).unwrap();
     assert_eq!(UpdateState::load(&path, "1.0.0"), state);

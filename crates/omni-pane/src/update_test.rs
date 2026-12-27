@@ -112,3 +112,82 @@ fn an_available_update_shows_its_notes_and_opens_only_on_download(cx: &mut TestA
     settings.node(Role::Button, "Download");
     assert!(settings.text().contains("Omni Pane 9.0.0 is available"));
 }
+
+fn automatic(window: &Opened, cx: &mut TestAppContext) -> AccessibilityTree {
+    cx.update(crate::update::tick);
+    AccessibilityTree::read(window.1, cx)
+}
+
+fn toasts(window: &Opened, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        window
+            .2
+            .read(cx)
+            .toasts
+            .toasts()
+            .iter()
+            .map(|toast| toast.text.clone())
+            .collect()
+    })
+}
+
+/// A day later, as far as the gate can tell.
+fn next_day(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::update::status(cx).saved.last_check_ms = Some(0));
+}
+
+#[gpui::test]
+fn an_offline_automatic_check_is_silent_and_waits_a_day(cx: &mut TestAppContext) {
+    let asked = fetcher(cx, None);
+    let window = workspace(cx);
+    let tree = automatic(&window, cx);
+    assert!(tree.find(Role::Dialog, TITLE).is_none());
+    assert!(toasts(&window, cx).is_empty());
+    automatic(&window, cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    cx.update(|cx| {
+        assert_eq!(crate::update::status(cx).saved.last_result, None);
+    });
+}
+
+#[gpui::test]
+fn a_new_version_is_announced_once_and_the_toast_opens_it(cx: &mut TestAppContext) {
+    let asked = fetcher(cx, Some(newer_release()));
+    let window = workspace(cx);
+    let tree = automatic(&window, cx);
+    assert!(
+        tree.find(Role::Dialog, TITLE).is_none(),
+        "nothing is taken over"
+    );
+    assert_eq!(toasts(&window, cx), ["Omni Pane 9.0.0 is available"]);
+
+    let id = cx.update(|cx| window.2.read(cx).toasts.toasts()[0].id);
+    window
+        .1
+        .update(cx, |_, w, cx| {
+            window.2.update(cx, |ws, cx| ws.run_toast_action(id, w, cx))
+        })
+        .unwrap();
+    let tree = AccessibilityTree::read(window.1, cx);
+    assert!(says(&tree, "Omni Pane 9.0.0 is available"));
+
+    next_day(cx);
+    automatic(&window, cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(toasts(&window, cx).is_empty());
+}
+
+#[gpui::test]
+fn switched_off_the_app_asks_nothing_on_its_own(cx: &mut TestAppContext) {
+    let asked = fetcher(cx, Some(newer_release()));
+    let window = workspace(cx);
+    cx.update(|cx| {
+        cx.global_mut::<crate::Preferences>().0.check_for_updates = false;
+    });
+    automatic(&window, cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // A manual check still works.
+    let tree = run(&window, cx, Command::CheckForUpdates);
+    assert!(says(&tree, "Omni Pane 9.0.0 is available"));
+    tree.node(Role::Button, "Later");
+}

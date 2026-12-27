@@ -2205,7 +2205,12 @@ impl Workspace {
     /// A toast action button was clicked: dismiss the pill and run its
     /// action. Undo dispatches to every Explorer surface — the one holding
     /// the matching undo entry restores the item to its original location.
-    pub(super) fn run_toast_action(&mut self, toast_id: u64, cx: &mut Context<Self>) {
+    pub(super) fn run_toast_action(
+        &mut self,
+        toast_id: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let action = self
             .toasts
             .toasts()
@@ -2213,7 +2218,9 @@ impl Workspace {
             .find(|toast| toast.id == toast_id)
             .and_then(|toast| toast.action.clone());
         self.toasts.dismiss(toast_id);
-        if let Some(omni_core::ToastAction::Undo(undo_id)) = action {
+        if action == Some(omni_core::ToastAction::ShowUpdate) {
+            self.show_update_dialog(w, cx);
+        } else if let Some(omni_core::ToastAction::Undo(undo_id)) = action {
             self.explorer
                 .update(cx, |files, cx| files.undo_by_id(undo_id, cx));
             for view in self.views.values() {

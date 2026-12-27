@@ -2709,9 +2709,9 @@ impl Workspace {
                         .border_color(cx.theme().border)
                         .text_color(toast_action_color(cx.theme()))
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             cx.stop_propagation();
-                            this.run_toast_action(id, cx);
+                            this.run_toast_action(id, w, cx);
                         })),
                 )
             } else {

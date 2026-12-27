@@ -78,6 +78,8 @@ fn now_ms() -> u64 {
 pub(crate) struct Status {
     pub(crate) saved: UpdateState,
     pub(crate) checking: bool,
+    /// Someone asked for the running check, so its failure is told.
+    manual: bool,
 }
 impl Global for Status {}
 
@@ -86,7 +88,7 @@ pub(crate) fn status(cx: &mut App) -> &mut Status {
         let saved = UpdateState::load(&state_file(), CURRENT);
         cx.set_global(Status {
             saved,
-            checking: false,
+            ..Status::default()
         });
     }
     cx.global_mut::<Status>()
@@ -104,13 +106,46 @@ fn save(cx: &mut App) {
     }
 }
 
-/// Ask for the latest release in the background, unless a check is running.
+/// How often a long session looks whether a day has passed.
+const TICK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long the announcement stays.
+const TOAST_MS: u64 = 10_000;
+
+/// Start the daily automatic check, once the first window is up.
+pub(crate) fn schedule(cx: &mut gpui::AsyncApp) -> gpui::Task<()> {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.update(tick);
+            cx.background_executor().timer(TICK).await;
+        }
+    })
+}
+
+/// Check now if an automatic check is allowed and due.
+pub(crate) fn tick(cx: &mut App) {
+    let enabled = cx.global::<crate::Preferences>().0.check_for_updates;
+    let last = status(cx).saved.last_check_ms;
+    if omni_core::update::due(enabled, last, now_ms()) {
+        start(false, cx);
+    }
+}
+
+/// A check the user asked for.
 pub(crate) fn check(cx: &mut App) {
-    if status(cx).checking {
+    start(true, cx);
+}
+
+/// Ask for the latest release in the background, unless a check is running.
+fn start(manual: bool, cx: &mut App) {
+    let status = status(cx);
+    status.manual |= manual;
+    if status.checking {
+        cx.refresh_windows();
         return;
     }
-    status(cx).checking = true;
-    status(cx).saved.last_check_ms = Some(now_ms());
+    status.checking = true;
+    status.saved.last_check_ms = Some(now_ms());
     save(cx);
     cx.refresh_windows();
     let fetcher = fetcher(cx);
@@ -122,14 +157,58 @@ pub(crate) fn check(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         let result = work.await;
-        cx.update(|cx| {
-            status(cx).checking = false;
-            status(cx).saved.last_result = Some(result);
-            save(cx);
-            cx.refresh_windows();
-        });
+        cx.update(|cx| finish(result, cx));
     })
     .detach();
+}
+
+fn finish(result: CheckResult, cx: &mut App) {
+    let status = status(cx);
+    let manual = std::mem::take(&mut status.manual);
+    status.checking = false;
+    // A failed automatic check changes nothing anyone sees.
+    if manual || result != CheckResult::Failed {
+        status.saved.last_result = Some(result);
+    }
+    if manual {
+        // Shown to whoever asked, so not announced again.
+        status.saved.announce();
+    } else {
+        announce(cx);
+    }
+    save(cx);
+    cx.refresh_windows();
+}
+
+/// Say once, without taking the keyboard, that a new version exists.
+fn announce(cx: &mut App) {
+    if !cx.global::<crate::Preferences>().0.check_for_updates {
+        return;
+    }
+    let Some(window) = cx
+        .active_window()
+        .or_else(|| cx.windows().into_iter().next())
+    else {
+        return;
+    };
+    let _ = window.update(cx, |_, w, cx| {
+        let root = gpui_component::Root::read(w, cx).view().clone();
+        let Ok(workspace) = root.downcast::<Workspace>() else {
+            return;
+        };
+        let Some(version) = status(cx).saved.announce() else {
+            return;
+        };
+        workspace.update(cx, |this, cx| {
+            this.report_toast_action(
+                format!("Omni Pane {version} is available"),
+                "Details",
+                omni_core::ToastAction::ShowUpdate,
+                TOAST_MS,
+                cx,
+            )
+        });
+    });
 }
 
 /// The line that says how the last check went.
@@ -206,11 +285,28 @@ pub(crate) fn settings_rows(cx: &mut Context<Workspace>) -> Vec<AnyElement> {
     let line = summary(status);
     let release = available(status).is_some();
     let button = |id: &'static str| crate::ui::labeled_button(id, gpui_component::Size::Small);
-    let row = crate::settings_panel::settings_row;
+    use crate::settings_panel::settings_row as row;
     let check_now = button("settings-check-now")
         .label("Check Now")
         .on_press(cx.listener(|_, _, _, cx| check(cx)));
+    let automatic = cx.global::<crate::Preferences>().0.check_for_updates;
     let mut rows = vec![
+        row(
+            "settings-row-check-updates",
+            "Check for updates automatically",
+            crate::settings_panel::settings_switch(
+                "settings-check-updates",
+                "Check for updates automatically",
+                automatic,
+                cx,
+                |this, _, cx| {
+                    let mut settings = this.settings().clone();
+                    settings.check_for_updates = !settings.check_for_updates;
+                    this.update_preferences(settings, cx);
+                },
+            ),
+        )
+        .into_any_element(),
         row(
             "settings-row-version",
             "Current version",

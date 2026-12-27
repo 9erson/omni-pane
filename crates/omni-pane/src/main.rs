@@ -817,6 +817,7 @@ fn main() {
             }
             // Behind the restored windows, so nothing waits for it.
             cx.spawn(async |cx| crash_report::offer(cx).await).detach();
+            cx.update(|cx| update::schedule(&mut cx.to_async()).detach());
             // A crash on demand, to exercise the report by hand.
             #[cfg(debug_assertions)]
             if std::env::var_os("OMNI_PANE_DEBUG_PANIC").is_some() {
