@@ -16,6 +16,7 @@ contents="$stage/Omni Pane.app/Contents"
 mkdir -p "$icons" "$contents/MacOS" "$contents/Resources"
 cp packaging/Info.plist "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
+scripts/check-icon.sh
 for size in 16 32 128 256 512
 do
     name="$icons/icon_${size}x${size}"

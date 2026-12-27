@@ -10,6 +10,7 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/package-macos.sh"
+      - "scripts/check-icon.sh"
       - "scripts/fetch-verovio.sh"
       - "scripts/release-*"
       - "scripts/test-release-scripts.sh"
