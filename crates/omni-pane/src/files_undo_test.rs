@@ -31,7 +31,7 @@ fn temp_tree(tag: &str) -> PathBuf {
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("a.txt"), b"a").unwrap();
     std::fs::write(root.join("b.txt"), b"b").unwrap();
-    root.canonicalize().unwrap()
+    omni_core::file_ops::canonical(&root).unwrap()
 }
 
 struct Host {

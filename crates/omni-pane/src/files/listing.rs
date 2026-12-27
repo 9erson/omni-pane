@@ -2009,6 +2009,7 @@ mod favorites_listing_tests {
             places,
             [
                 row("Home", true, false),
+                #[cfg(not(windows))]
                 row("/", true, false),
                 row("Desktop", true, false),
                 row("Documents", false, true),

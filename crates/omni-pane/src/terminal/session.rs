@@ -292,6 +292,7 @@ mod tests {
 
     /// A loop's children come and go, and the shell holds the foreground
     /// between them.
+    #[cfg(unix)]
     #[test]
     fn a_shell_loop_is_busy_and_an_idle_prompt_is_not() {
         for shell in ["/bin/zsh", "/bin/bash"] {

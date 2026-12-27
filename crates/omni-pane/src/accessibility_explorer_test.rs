@@ -216,6 +216,7 @@ fn empty_folders_are_announced(cx: &mut TestAppContext) {
     assert_eq!(announcements(&tree), ["Empty Folder"]);
 }
 
+#[cfg(unix)]
 #[gpui::test]
 fn unreadable_folders_are_announced(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;

@@ -721,6 +721,7 @@ unsafe fn copied(text: *const c_char) -> String {
         .into_owned()
 }
 
-#[cfg(test)]
+// Its worker is watched with Unix signals.
+#[cfg(all(test, unix))]
 #[path = "score_engine_test.rs"]
 mod tests;
