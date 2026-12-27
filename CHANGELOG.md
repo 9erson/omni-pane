@@ -6,16 +6,16 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Changed
 
-- The window reads as two levels, content and one quiet chrome around it, with thin dividers, a bar on the focused pane's active tab and matching hover and selected states. Catppuccin Mocha and Tokyo Night borders are easier to see. (#PR)
-- Inactive tabs recede so the active one stands out, and the tab strip's controls are icons. (#PR)
-- Toolbar controls hover, focus and show switched-on the same way; switched-on tools no longer use a highlight colour. (#PR)
-- The find bar and the large-file controls sit with the rest of the chrome, and selected text is easier to see in Atom One Light and Catppuccin Mocha. (#PR)
-- Viewer bars, sheet tabs, readers and page rails share the chrome surface, and the chosen sheet, page or frame is shown the same way everywhere. (#PR)
-- The sidebar is easier to scan: heading-like section headers, medium workspace roots, a semibold selected row and a mark on the row for the item open in the active pane. (#PR)
+- The window reads as two levels, content and one quiet chrome around it, with thin dividers, a bar on the focused pane's active tab and matching hover and selected states. Catppuccin Mocha and Tokyo Night borders are easier to see. (#825)
+- Inactive tabs recede so the active one stands out, and the tab strip's controls are icons. (#825)
+- Toolbar controls hover, focus and show switched-on the same way; switched-on tools no longer use a highlight colour. (#825)
+- The find bar and the large-file controls sit with the rest of the chrome, and selected text is easier to see in Atom One Light and Catppuccin Mocha. (#825)
+- Viewer bars, sheet tabs, readers and page rails share the chrome surface, and the chosen sheet, page or frame is shown the same way everywhere. (#825)
+- The sidebar is easier to scan: heading-like section headers, medium workspace roots, a semibold selected row and a mark on the row for the item open in the active pane. (#825)
 
 ### Fixed
 
-- A pinned tab now shows its pin, which was never drawn. (#PR)
+- A pinned tab now shows its pin, which was never drawn. (#825)
 
 ## 2026-12-27T03:56:47Z
 

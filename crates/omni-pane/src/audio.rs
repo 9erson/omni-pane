@@ -2918,7 +2918,7 @@ impl AudioView {
         }
         let spectrum = self.spectrum;
         let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         let position = (self.position_ms.min(duration) as f32 / duration as f32).clamp(0., 1.);
         let (sel_start, sel_end, sel_active) = if self.selection.is_active() {
             (
@@ -3352,7 +3352,7 @@ impl AudioView {
             0.0
         };
         let playing = self.playing;
-        let accent = cx.theme().accent;
+        let accent = cx.theme().primary;
         let track_color = cx.theme().border;
         let playhead_color = cx.theme().foreground;
         let seek_bar_bounds = self.seek_bar_bounds.clone();

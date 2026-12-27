@@ -873,7 +873,7 @@ impl CompareView {
 
     fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (muted, border, selected) = (theme.muted_foreground, theme.border, theme.accent);
+        let (muted, border) = (theme.muted_foreground, theme.border);
         let changes: &[Change] = self.result.as_ref().map_or(&[], |r| &r.changes);
         let (added, removed, modified) = self.result.as_ref().map_or((0, 0, 0), |r| r.counts());
         let rows: Vec<AnyElement> = changes
@@ -897,7 +897,7 @@ impl CompareView {
                     .px_2()
                     .py_1()
                     .cursor_pointer()
-                    .when(self.current == Some(index), |el| el.bg(selected))
+                    .map(|el| crate::viewer_shell::rail_item(el, self.current == Some(index), cx))
                     .child(
                         div()
                             .flex()

@@ -2068,7 +2068,7 @@ impl Render for Workspace {
                                                         .bg(cx.theme().popover)
                                                         .text_size(px(11.))
                                                         .cursor_pointer()
-                                                        .hover(|s| s.bg(cx.theme().muted))
+                                                        .hover(|s| s.bg(hover_fill(cx)))
                                                         .child("Clear")
                                                         .on_press(cx.listener(|this, _, _, cx| {
                                                             this.clear_inspected(cx);
@@ -2095,15 +2095,18 @@ impl Render for Workspace {
                                                     .border_1()
                                                     .border_color(cx.theme().border)
                                                     .bg(if active {
-                                                        cx.theme().accent
+                                                        cx.theme().background
                                                     } else {
                                                         cx.theme().popover
+                                                    })
+                                                    .when(active, |d| {
+                                                        d.font_weight(gpui::FontWeight::SEMIBOLD)
                                                     })
                                                     .text_size(px(11.))
                                                     .max_w(px(120.))
                                                     .truncate()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(cx.theme().accent))
+                                                    .hover(|s| s.bg(hover_fill(cx)))
                                                     .child(label)
                                                     .on_press(cx.listener(move |this, _, _, cx| {
                                                         this.bind_inspected(path.clone(), cx);
@@ -2138,7 +2141,7 @@ impl Render for Workspace {
                                     if enabled {
                                         el = el
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(cx.theme().muted))
+                                            .hover(|s| s.bg(hover_fill(cx)))
                                             .on_press(cx.listener(move |this, _, w, cx| {
                                                 this.run_with_targets(
                                                     cmd,

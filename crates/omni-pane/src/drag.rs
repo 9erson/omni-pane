@@ -398,8 +398,20 @@ impl Workspace {
             // A 1 px line centred in the 4 px hit area.
             .relative()
             .flex_shrink_0()
-            .when(vertical, |d| d.w(px(4.)).h_full().cursor_col_resize())
-            .when(!vertical, |d| d.h(px(4.)).w_full().cursor_row_resize())
+            .when(vertical, |d| {
+                d.w(px(4.))
+                    .h_full()
+                    .ml(px(-1.5))
+                    .mr(px(-1.5))
+                    .cursor_col_resize()
+            })
+            .when(!vertical, |d| {
+                d.h(px(4.))
+                    .w_full()
+                    .mt(px(-1.5))
+                    .mb(px(-1.5))
+                    .cursor_row_resize()
+            })
             .child(boundary_line(vertical, cx))
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 down_start.set(event.position);
