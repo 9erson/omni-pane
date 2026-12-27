@@ -10,6 +10,7 @@ use gpui::{
 use gpui_component::Root;
 
 use crate::accessibility_tree::{AccessibilityTree, Node};
+use crate::commands::Command;
 use crate::files::{self, Files};
 
 struct Host(Entity<Files>);
@@ -260,4 +261,64 @@ fn the_add_folder_dialog_is_titled_and_takes_focus(cx: &mut TestAppContext) {
     let dialog = tree.within(Role::Dialog, "Add folder");
     assert!(tree.node(Role::Dialog, "Add folder").contains_focus());
     dialog.assert_actionable_nodes_are_named();
+}
+
+/// The sidebar rows assistive technology is told are open.
+fn open_rows(tree: &AccessibilityTree) -> Vec<String> {
+    tree.within(Role::Tree, "Files")
+        .all(Role::TreeItem)
+        .iter()
+        .filter(|row| {
+            row.property("description")
+                .as_str()
+                .is_some_and(|said| said.ends_with(", open"))
+        })
+        .map(|row| row.name().unwrap())
+        .collect()
+}
+
+#[gpui::test]
+fn the_sidebar_marks_the_item_the_active_tab_shows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("root");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    let (window, workspace) = crate::accessibility_tree::open_workspace(
+        vec![root.clone(), root.join("a.txt"), root.join("b.txt")],
+        cx,
+    );
+    let run = |cx: &mut TestAppContext, command| {
+        crate::accessibility_tree::run_in_window(&window, &workspace, cx, command);
+        cx.run_until_parked();
+        open_rows(&AccessibilityTree::read(window, cx))
+    };
+    let tree = AccessibilityTree::connect(window, cx);
+    assert_eq!(open_rows(&tree), ["b.txt, TXT"]);
+    assert_eq!(run(cx, Command::PreviousTab), ["a.txt, TXT"]);
+    // A tab with no path marks nothing.
+    assert!(run(cx, Command::NewTab).is_empty());
+    // A directory tab marks its folder, and its own listing marks nothing.
+    window
+        .update(cx, |_, w, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.add(
+                    omni_core::Resource::Directory(root.join("sub")),
+                    false,
+                    w,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let tree = AccessibilityTree::read(window, cx);
+    assert_eq!(open_rows(&tree), ["sub, Folder"]);
+    let listing = tree.within(Role::Table, "sub");
+    assert!(listing.all(Role::Row).iter().all(|row| {
+        row.property("description")
+            .as_str()
+            .is_none_or(|said| !said.contains("open"))
+    }));
 }

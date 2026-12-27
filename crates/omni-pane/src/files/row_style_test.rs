@@ -492,6 +492,8 @@ fn no_accent_edge_border_reaches_rendered_row_styles(cx: &mut TestAppContext) {
         fg: omni_core::explorer_row_style::Rgb::new(0.0, 0.0, 0.0),
         secondary_fg: omni_core::explorer_row_style::Rgb::new(0.0, 0.0, 0.0),
         star_fg: None,
+        weight: omni_core::explorer_row_style::LabelWeight::Regular,
+        said_open: false,
     };
     let f = setup("no-accent-edge", &[], cx);
     f.files

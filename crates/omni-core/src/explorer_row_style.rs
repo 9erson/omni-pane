@@ -103,6 +103,23 @@ pub struct ThemePaletteInput {
     pub list_hover: Rgb,
 }
 
+/// What a row is besides its selection state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowEmphasis {
+    /// The row shows the item in the window's active pane.
+    pub current: bool,
+    /// The row is a workspace root.
+    pub root: bool,
+}
+
+/// The weight of a row's label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelWeight {
+    Regular,
+    Medium,
+    Semibold,
+}
+
 /// The resolved visual style for one row state.
 #[derive(Clone, Copy, Debug)]
 pub struct ResolvedRowStyle {
@@ -116,6 +133,11 @@ pub struct ResolvedRowStyle {
     pub secondary_fg: Rgb,
     /// Fill color for a selected favorite star, if any.
     pub star_fg: Option<Rgb>,
+    /// Primary label weight.
+    pub weight: LabelWeight,
+    /// Whether assistive technology is told the row's item is open. A
+    /// selected row speaks for itself.
+    pub said_open: bool,
 }
 
 /// Resolves the theme-aware row style for a selection state.
@@ -124,8 +146,17 @@ pub struct ResolvedRowStyle {
 /// primary accent; there is no accent-edge marker or border.
 pub fn resolve_row_style(
     state: RowSelectionState,
+    emphasis: RowEmphasis,
     palette: &ThemePaletteInput,
 ) -> ResolvedRowStyle {
+    let said_open = emphasis.current && state == RowSelectionState::Unselected;
+    let weight = if state == RowSelectionState::Primary || said_open {
+        LabelWeight::Semibold
+    } else if emphasis.root {
+        LabelWeight::Medium
+    } else {
+        LabelWeight::Regular
+    };
     let white = Rgb::new(1.0, 1.0, 1.0);
     let (rest_t, hover_t) = match state {
         RowSelectionState::Unselected => {
@@ -135,6 +166,8 @@ pub fn resolve_row_style(
                 fg: palette.fg,
                 secondary_fg: palette.muted_fg,
                 star_fg: None,
+                weight,
+                said_open,
             };
         }
         RowSelectionState::Primary => {
@@ -165,6 +198,8 @@ pub fn resolve_row_style(
         fg: selected_fg,
         secondary_fg: row_bg.blend(selected_fg, 0.78),
         star_fg: Some(palette.primary),
+        weight,
+        said_open,
     }
 }
 
@@ -389,6 +424,11 @@ mod tests {
         (luminance(hi) + 0.05) / (luminance(lo) + 0.05)
     }
 
+    const PLAIN: RowEmphasis = RowEmphasis {
+        current: false,
+        root: false,
+    };
+
     struct PaletteCase {
         name: &'static str,
         palette: ThemePaletteInput,
@@ -468,9 +508,46 @@ mod tests {
     }
 
     #[test]
+    fn selection_and_current_location_decide_weight_and_open_mark() {
+        use LabelWeight::{Medium, Regular, Semibold};
+        use RowSelectionState::{MultiSecondary, Primary, Unselected};
+        // (state, current, root) -> (weight, said open)
+        let cases = [
+            (Unselected, false, false, Regular, false),
+            (Unselected, false, true, Medium, false),
+            (Unselected, true, false, Semibold, true),
+            (Unselected, true, true, Semibold, true),
+            (Primary, false, false, Semibold, false),
+            (Primary, false, true, Semibold, false),
+            (Primary, true, false, Semibold, false),
+            (Primary, true, true, Semibold, false),
+            (MultiSecondary, false, false, Regular, false),
+            (MultiSecondary, false, true, Medium, false),
+            (MultiSecondary, true, false, Regular, false),
+            (MultiSecondary, true, true, Medium, false),
+        ];
+        for case in palette_cases() {
+            for (state, current, root, weight, open) in cases {
+                let emphasis = RowEmphasis { current, root };
+                let style = resolve_row_style(state, emphasis, &case.palette);
+                let at = format!("{} {state:?} {emphasis:?}", case.name);
+                assert_eq!(style.weight, weight, "{at}");
+                assert_eq!(style.said_open, open, "{at}");
+                // Marking a row never fills it or recolours it.
+                let plain = resolve_row_style(state, RowEmphasis::default(), &case.palette);
+                assert_eq!((style.bg, style.fg), (plain.bg, plain.fg), "{at}");
+                // An unfilled row sits on the sidebar, whose colour the
+                // built-in palettes also use for list hover.
+                let fill = style.bg.unwrap_or(case.palette.list_hover);
+                assert!(contrast(style.fg, fill) >= 4.5, "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn unselected_state_matches_ambient_colors() {
         for case in palette_cases() {
-            let s = resolve_row_style(RowSelectionState::Unselected, &case.palette);
+            let s = resolve_row_style(RowSelectionState::Unselected, PLAIN, &case.palette);
             assert_eq!(s.bg, None, "{}", case.name);
             assert_eq!(s.hover_bg, case.palette.list_hover, "{}", case.name);
             assert_eq!(s.fg, case.palette.fg, "{}", case.name);
@@ -486,7 +563,7 @@ mod tests {
                 RowSelectionState::Primary,
                 RowSelectionState::MultiSecondary,
             ] {
-                let s = resolve_row_style(state, &case.palette);
+                let s = resolve_row_style(state, PLAIN, &case.palette);
                 let resting = s.bg.unwrap();
                 assert!(
                     contrast(s.fg, resting) >= 4.5,
@@ -513,7 +590,7 @@ mod tests {
                 RowSelectionState::Primary,
                 RowSelectionState::MultiSecondary,
             ] {
-                let s = resolve_row_style(state, &case.palette);
+                let s = resolve_row_style(state, PLAIN, &case.palette);
                 let resting = s.bg.unwrap();
                 assert!(
                     contrast(s.secondary_fg, resting) >= 3.0,
@@ -536,9 +613,10 @@ mod tests {
     #[test]
     fn all_six_fill_states_are_strictly_distinct_and_ordered() {
         for case in palette_cases() {
-            let unselected = resolve_row_style(RowSelectionState::Unselected, &case.palette);
-            let secondary = resolve_row_style(RowSelectionState::MultiSecondary, &case.palette);
-            let primary = resolve_row_style(RowSelectionState::Primary, &case.palette);
+            let unselected = resolve_row_style(RowSelectionState::Unselected, PLAIN, &case.palette);
+            let secondary =
+                resolve_row_style(RowSelectionState::MultiSecondary, PLAIN, &case.palette);
+            let primary = resolve_row_style(RowSelectionState::Primary, PLAIN, &case.palette);
             let fills = [
                 ("bg", case.palette.bg),
                 ("list_hover", unselected.hover_bg),
@@ -580,15 +658,15 @@ mod tests {
     fn star_fg_is_some_only_on_selected_rows() {
         for case in palette_cases() {
             assert_eq!(
-                resolve_row_style(RowSelectionState::Unselected, &case.palette).star_fg,
+                resolve_row_style(RowSelectionState::Unselected, PLAIN, &case.palette).star_fg,
                 None
             );
             assert_eq!(
-                resolve_row_style(RowSelectionState::Primary, &case.palette).star_fg,
+                resolve_row_style(RowSelectionState::Primary, PLAIN, &case.palette).star_fg,
                 Some(case.palette.primary)
             );
             assert_eq!(
-                resolve_row_style(RowSelectionState::MultiSecondary, &case.palette).star_fg,
+                resolve_row_style(RowSelectionState::MultiSecondary, PLAIN, &case.palette).star_fg,
                 Some(case.palette.primary)
             );
         }

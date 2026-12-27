@@ -35,8 +35,8 @@ use omni_core::explorer_menu::{
     build_explorer_menu_multi,
 };
 use omni_core::explorer_row_style::{
-    ResolvedRowStyle, Rgb, RowSelectionInput, RowSelectionState, ThemePaletteInput,
-    classify_row_selection, resolve_row_style,
+    LabelWeight, ResolvedRowStyle, Rgb, RowEmphasis, RowSelectionInput, RowSelectionState,
+    ThemePaletteInput, classify_row_selection, resolve_row_style,
 };
 use omni_core::explorer_row_style::{accessible_row_name, position_in_set};
 use omni_core::favorites::RowSection;
@@ -1154,6 +1154,20 @@ impl Files {
         classify_row_selection(&input)
     }
 
+    /// What the sidebar marks on a row besides selection. Directory tabs
+    /// mark nothing.
+    fn row_emphasis(&self, row: &Row) -> RowEmphasis {
+        if self.history.current().is_some() || row.placeholder {
+            return RowEmphasis::default();
+        }
+        RowEmphasis {
+            current: self.current_location.as_ref() == Some(&row.path),
+            root: row.band == SidebarSection::Workspace
+                && row.section == RowSection::Entry
+                && row.depth == 0,
+        }
+    }
+
     /// #358: the theme-aware visual style for one rendered row, resolved
     /// from the active GPUI theme tokens through the pure omni-core
     /// resolver. Global theme tokens are read, never mutated.
@@ -1165,7 +1179,11 @@ impl Files {
             let t = cx.theme();
             palette.list_hover = token_rgb(t.muted).blend(token_rgb(t.foreground), 0.08);
         }
-        resolve_row_style(self.row_selection_state(row), &palette)
+        resolve_row_style(
+            self.row_selection_state(row),
+            self.row_emphasis(row),
+            &palette,
+        )
     }
 
     /// #239 fix: section header rows are display-only — no selection,
@@ -1179,7 +1197,13 @@ impl Files {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed.contains(&section);
-        let chevron = if collapsed { "›" } else { "⌄" };
+        let chevron = Icon::new(if collapsed {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronDown
+        })
+        .size(px(12.))
+        .flex_shrink_0();
         let workspace = cx.weak_entity();
         div()
             .id(("header", i))
@@ -1204,6 +1228,8 @@ impl Files {
             .pr_2()
             .pl(px(7.))
             .text_color(cx.theme().muted_foreground)
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
             .child(chevron)
             .child(div().flex_1().min_w_0().truncate().child(section.title()))
@@ -1673,6 +1699,9 @@ impl Files {
                 if row.folder {
                     said.push(if expanded { "expanded" } else { "collapsed" }.to_owned());
                 }
+                if style.said_open {
+                    said.push("open".to_owned());
+                }
             } else {
                 line = line.aria_row_index(i + 1);
                 said.extend(self.hidden_cells(&row));
@@ -1737,6 +1766,13 @@ impl Files {
                 .min_w_0()
                 .truncate()
                 .text_color(name_fg)
+                .when(tree, |d| {
+                    d.font_weight(match style.weight {
+                        LabelWeight::Regular => FontWeight::NORMAL,
+                        LabelWeight::Medium => FontWeight::MEDIUM,
+                        LabelWeight::Semibold => FontWeight::SEMIBOLD,
+                    })
+                })
                 .child(full_name.clone())
                 .tooltip({
                     let full_name = full_name.clone();
