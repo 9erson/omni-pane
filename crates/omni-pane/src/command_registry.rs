@@ -109,6 +109,8 @@ pub(crate) const KEY_CTX_FILES_NON_INPUT: &str = "Files && !Input";
 pub(crate) enum CommandScope {
     ArchiveListing,
     Always,
+    /// A record of the last crash exists.
+    CrashReport,
     Directory,
     Terminal,
     Editor,
@@ -481,6 +483,11 @@ pub(crate) const PALETTE_COMMANDS: &[CommandSpec] = &[
     spec("Hide Other Apps", Command::HideOthers, CommandScope::Always),
     spec("Show All Apps", Command::ShowAllApps, CommandScope::Always),
     spec("About Omni Pane", Command::About, CommandScope::Always),
+    spec(
+        "Report Last Crash…",
+        Command::ReportLastCrash,
+        CommandScope::CrashReport,
+    ),
     spec("Pin Tab", Command::Pin, CommandScope::Always),
     spec(
         "Close Other Tabs",
@@ -4591,6 +4598,7 @@ pub(crate) fn scope_applies(
     match scope {
         CommandScope::ArchiveListing => files.archive_listing,
         CommandScope::Always => true,
+        CommandScope::CrashReport => crate::crash_report::store().last().is_some(),
         CommandScope::Directory => matches!(tab.map(|t| &t.resource), Some(Resource::Directory(_))),
         CommandScope::Terminal => matches!(tab.map(|t| &t.resource), Some(Resource::Terminal(_))),
         CommandScope::Editor => is_editor,

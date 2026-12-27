@@ -6,7 +6,7 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Added
 
-- After a crash, the next launch shows a redacted report you can dismiss, copy or open as a GitHub issue draft; nothing is sent unless you press a button (#PR)
+- After a crash, including a segfault or abort, the next launch shows a redacted report you can dismiss, copy or open as a GitHub issue draft, and Help > Report Last Crash… shows it again; nothing is sent unless you press a button (#PR)
 
 ## 2026-12-27T05:26:52Z
 

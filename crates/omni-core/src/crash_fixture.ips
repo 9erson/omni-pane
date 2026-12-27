@@ -1,0 +1,20 @@
+{"app_name":"omni-pane","timestamp":"2026-01-02 03:04:05.00 +0000","bug_type":"309","os_version":"macOS 15.1 (24B83)","name":"omni-pane"}
+{
+  "pid" : 4242,
+  "procName" : "omni-pane",
+  "procPath" : "/Users/alice/Applications/Omni Pane.app/Contents/MacOS/omni-pane",
+  "crashReporterKey" : "8F3A0000-secret",
+  "exception" : {"type":"EXC_BAD_ACCESS","signal":"SIGSEGV","subtype":"KERN_INVALID_ADDRESS at 0x10 /Users/alice"},
+  "asi" : {"libsystem_c.dylib":["opening /Users/alice/taxes.pdf"]},
+  "faultingThread" : 1,
+  "threads" : [
+    {"frames":[{"symbol":"mach_msg_trap","imageIndex":0}]},
+    {"triggered":true,"name":"alice","frames":[
+      {"symbol":"_platform_memmove","symbolLocation":8,"imageIndex":4},
+      {"imageOffset":26976,"imageIndex":5},
+      {"symbol":"omni_pane::files::Files::open","sourceFile":"/Users/alice/files.rs","imageIndex":0},
+      {"symbol":"-[NSApplication run]","imageIndex":6}
+    ]}
+  ],
+  "usedImages" : [{"path":"/Users/alice/Applications/Omni Pane.app","name":"omni-pane"}]
+}

@@ -8,6 +8,7 @@ use gpui::{KeyUpEvent, Keystroke, Role, TestAppContext, VisualTestContext};
 use omni_core::crash::{CrashKind, CrashReport};
 
 use crate::accessibility_tree::{AccessibilityTree, Opened, open_workspace};
+use crate::commands::Command;
 use crate::external::Opener;
 
 pub(crate) fn report() -> CrashReport {
@@ -19,6 +20,7 @@ pub(crate) fn report() -> CrashReport {
         arch: "aarch64".into(),
         message: Some("called `Option::unwrap()` on a `None` value".into()),
         location: Some("crates/omni-pane/src/a.rs:1:2".into()),
+        exception: None,
         symbols: vec!["omni_pane::a::b".into()],
         excerpt: vec!["1970-01-01T00:00:00.000Z info omni_pane::main startup".into()],
     }
@@ -125,6 +127,48 @@ fn the_switch_takes_the_excerpt_out_of_what_is_shared(cx: &mut TestAppContext) {
     assert!(!shown(&tree).contains("Log excerpt"));
     press(&window, cx, "Open GitHub Draft", "enter");
     assert_eq!(*opened_urls.borrow(), [report().draft(false).url]);
+}
+
+#[gpui::test]
+fn report_last_crash_reopens_the_dialog_while_a_record_exists(cx: &mut TestAppContext) {
+    let window = workspace(cx);
+    let run = |cx: &mut TestAppContext| {
+        window
+            .1
+            .update(cx, |_, w, cx| {
+                window
+                    .2
+                    .update(cx, |ws, cx| ws.run(Command::ReportLastCrash, w, cx))
+            })
+            .unwrap();
+        AccessibilityTree::read(window.1, cx)
+    };
+    let offered = |cx: &mut TestAppContext| {
+        window
+            .1
+            .update(cx, |_, w, cx| {
+                window
+                    .2
+                    .read(cx)
+                    .command_gate(w, cx)
+                    .allows(&Command::ReportLastCrash)
+            })
+            .unwrap()
+    };
+    assert!(!offered(cx));
+    assert!(run(cx).find(Role::Dialog, TITLE).is_none());
+
+    let store = crate::crash_report::store();
+    std::fs::create_dir_all(store.last_path().parent().unwrap()).unwrap();
+    std::fs::write(store.last_path(), serde_json::to_vec(&report()).unwrap()).unwrap();
+    assert!(offered(cx));
+    let tree = run(cx);
+    assert_eq!(
+        shown(&tree).lines().next().unwrap(),
+        format!("Title: {}", report().draft(true).title)
+    );
+    press(&window, cx, "Dismiss", "enter");
+    assert!(run(cx).find(Role::Dialog, TITLE).is_some());
 }
 
 #[gpui::test]

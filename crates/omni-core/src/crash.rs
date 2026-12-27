@@ -84,6 +84,83 @@ impl CrashKind {
     }
 }
 
+/// What is taken from a macOS diagnostic report: nothing else in it is read
+/// into a report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub pid: u32,
+    pub exception: String,
+    pub signal: String,
+    pub symbols: Vec<String>,
+}
+
+impl Diagnostic {
+    /// An `.ips` file: a header line of JSON, then the report as JSON.
+    pub fn parse(text: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Report {
+            pid: u32,
+            exception: Exception,
+            faulting_thread: usize,
+            threads: Vec<Thread>,
+        }
+        #[derive(Deserialize)]
+        struct Exception {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(default)]
+            signal: String,
+        }
+        #[derive(Deserialize)]
+        struct Thread {
+            #[serde(default)]
+            frames: Vec<Frame>,
+        }
+        #[derive(Deserialize)]
+        struct Frame {
+            symbol: Option<String>,
+        }
+        let report: Report = serde_json::from_str(text.split_once('\n')?.1).ok()?;
+        let frames = &report.threads.get(report.faulting_thread)?.frames;
+        Some(Self {
+            pid: report.pid,
+            exception: safe_word(&report.exception.kind),
+            signal: safe_word(&report.exception.signal),
+            symbols: frames
+                .iter()
+                .filter_map(|frame| frame.symbol.as_deref())
+                .take(SYMBOLS)
+                .map(redact_symbol)
+                .collect(),
+        })
+    }
+
+    /// The report macOS wrote in `dir` for this run.
+    fn find(dir: &Path, run: RunId) -> Option<Self> {
+        let mut reports: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("omni-pane") && name.ends_with(".ips")
+            })
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .collect();
+        reports.sort_by_key(|report| std::cmp::Reverse(report.0));
+        let started =
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(run.started_ms))?;
+        reports
+            .iter()
+            // A report older than the run belongs to an earlier process.
+            .take_while(|report| report.0 >= started)
+            .take(20)
+            .filter_map(|report| Self::parse(&read_bounded(&report.1)?))
+            .find(|report| report.pid == run.pid)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// The run is still going.
@@ -112,6 +189,9 @@ pub struct CrashReport {
     pub arch: String,
     pub message: Option<String>,
     pub location: Option<String>,
+    /// A native crash's exception type and signal.
+    #[serde(default)]
+    pub exception: Option<String>,
     pub symbols: Vec<String>,
     pub excerpt: Vec<String>,
 }
@@ -139,6 +219,14 @@ impl CrashReport {
         }
     }
 
+    pub fn native(marker: &Marker, diagnostic: &Diagnostic, excerpt: Vec<String>) -> Self {
+        Self {
+            exception: Some(format!("{} ({})", diagnostic.exception, diagnostic.signal)),
+            symbols: diagnostic.symbols.clone(),
+            ..Self::of(CrashKind::Native, marker, excerpt)
+        }
+    }
+
     fn of(kind: CrashKind, marker: &Marker, excerpt: Vec<String>) -> Self {
         Self {
             kind,
@@ -148,6 +236,7 @@ impl CrashReport {
             arch: safe_word(&marker.arch),
             message: None,
             location: None,
+            exception: None,
             symbols: Vec::new(),
             excerpt,
         }
@@ -180,6 +269,9 @@ impl CrashReport {
         );
         if let Some(message) = &self.message {
             body += &format!("- Message: {message}\n");
+        }
+        if let Some(exception) = &self.exception {
+            body += &format!("- Exception: {exception}\n");
         }
         if let Some(location) = &self.location {
             body += &format!("- Location: {location}\n");
@@ -543,11 +635,13 @@ impl CrashStore {
 
     /// Classify every marker left behind, keep the newest crash as the last
     /// report and return it. Each crash is returned once: its records are
-    /// removed. `log` is the crashed run's log files, read only if needed.
+    /// removed. `log` is the app's log files and `diagnostics` the folder
+    /// macOS writes crash reports to; both are read only if needed.
     pub fn take_crash(
         &self,
         alive: impl Fn(RunId) -> bool,
         log: &[PathBuf],
+        diagnostics: &Path,
     ) -> Option<CrashReport> {
         let mut markers = self.markers();
         markers.sort_by_key(|marker| std::cmp::Reverse(marker.started_ms));
@@ -556,12 +650,20 @@ impl CrashStore {
             let run = marker.run();
             let panic = read_bounded(&self.file(run, "panic"))
                 .and_then(|text| serde_json::from_str::<PanicRecord>(&text).ok());
-            match classify(alive(run), panic.is_some(), false) {
+            let alive = alive(run);
+            let diagnostic = (!alive && panic.is_none())
+                .then(|| Diagnostic::find(diagnostics, run))
+                .flatten();
+            match classify(alive, panic.is_some(), diagnostic.is_some()) {
                 Verdict::Leave => continue,
                 Verdict::Crash(_) if found.is_none() => {
                     let text: String = log.iter().filter_map(|path| read_bounded(path)).collect();
+                    let excerpt = excerpt(&text, run);
                     found = panic
-                        .map(|record| CrashReport::panic(&marker, &record, excerpt(&text, run)));
+                        .map(|record| CrashReport::panic(&marker, &record, excerpt.clone()))
+                        .or_else(|| {
+                            diagnostic.map(|report| CrashReport::native(&marker, &report, excerpt))
+                        });
                 }
                 _ => {}
             }

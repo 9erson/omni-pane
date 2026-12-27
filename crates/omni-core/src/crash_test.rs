@@ -228,12 +228,14 @@ fn a_crash_is_found_once_and_a_live_run_is_left_alone() {
     store.write_panic(marker(3, 300).run(), &record).unwrap();
 
     let alive = |run: RunId| run.pid == 3;
-    let found = store.take_crash(alive, std::slice::from_ref(&log)).unwrap();
+    let found = store
+        .take_crash(alive, std::slice::from_ref(&log), dir.path())
+        .unwrap();
     assert_eq!(found.excerpt.len(), 1);
     assert_eq!(store.last(), Some(found));
     // The live run's records stay; the dead ones are gone.
     assert_eq!(store.markers(), [marker(3, 300)]);
-    assert_eq!(store.take_crash(alive, &[]), None);
+    assert_eq!(store.take_crash(alive, &[], dir.path()), None);
     assert!(store.last().is_some(), "kept for reporting again");
 }
 
@@ -248,7 +250,56 @@ fn a_clean_quit_and_a_force_quit_report_nothing() {
     store.remove(marker(1, 100).run());
     // Force quit: a marker and nothing else.
     store.write_marker(&marker(2, 200)).unwrap();
-    assert_eq!(store.take_crash(|_| false, &[]), None);
+    assert_eq!(store.take_crash(|_| false, &[], dir.path()), None);
     assert_eq!(store.last(), None);
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+const DIAGNOSTIC: &str = include_str!("crash_fixture.ips");
+
+#[test]
+fn a_diagnostic_report_gives_only_the_exception_signal_and_symbols() {
+    assert_eq!(
+        Diagnostic::parse(DIAGNOSTIC),
+        Some(Diagnostic {
+            pid: 4242,
+            exception: "EXC_BAD_ACCESS".into(),
+            signal: "SIGSEGV".into(),
+            symbols: vec![
+                "_platform_memmove".into(),
+                "omni_pane::files::Files::open".into(),
+                "-[NSApplication run]".into(),
+            ],
+        })
+    );
+    assert_eq!(Diagnostic::parse("{}\nnot json"), None);
+    assert_eq!(Diagnostic::parse(""), None);
+}
+
+#[test]
+fn a_dead_run_with_a_matching_diagnostic_report_is_a_native_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CrashStore::new(dir.path().join("Crashes"));
+    let reports = dir.path().join("DiagnosticReports");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(reports.join("omni-pane-2026-01-02-030405.ips"), DIAGNOSTIC).unwrap();
+    std::fs::write(reports.join("Other-2026.ips"), DIAGNOSTIC).unwrap();
+
+    // Another process id, and a run that began after the report was written.
+    store.write_marker(&marker(9, 100)).unwrap();
+    store.write_marker(&marker(4242, u64::MAX)).unwrap();
+    assert_eq!(store.take_crash(|_| false, &[], &reports), None);
+
+    store.write_marker(&marker(4242, 100)).unwrap();
+    let report = store.take_crash(|_| false, &[], &reports).unwrap();
+    assert_eq!(report.kind, CrashKind::Native);
+    assert_eq!(
+        report.exception.as_deref(),
+        Some("EXC_BAD_ACCESS (SIGSEGV)")
+    );
+    let draft = report.draft(true);
+    assert!(draft.body.contains("Kind: native crash"));
+    assert!(draft.body.contains("omni_pane::files::Files::open"));
+    assert_clean(&draft.body);
+    assert!(!draft.body.contains("secret"));
 }
