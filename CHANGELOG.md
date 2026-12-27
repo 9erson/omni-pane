@@ -6,12 +6,12 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ### Added
 
-- Version tags publish a GitHub Release with a downloadable, unsigned macOS build and its checksum (#PR)
-- Finder offers Omni Pane under Open With for the file types it opens, without taking over any default (#PR)
+- Version tags publish a GitHub Release with a downloadable, unsigned macOS build and its checksum (#824)
+- Finder offers Omni Pane under Open With for the file types it opens, without taking over any default (#824)
 
 ### Changed
 
-- A new app icon showing split panes replaces the "OP" placeholder (#PR)
+- A new app icon showing split panes replaces the "OP" placeholder (#824)
 
 ## 2026-12-26T21:21:23Z
 
@@ -30,6 +30,10 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 ### Added
 
 - A per-tab word wrap toggle in the toolbar of text, scratch, SVG source and 3D source editors. (#785)
+
+### Removed
+
+- The global Wrap setting and its Settings row; tabs now wrap by default, including for people who had Wrap off. (#785)
 
 ## 2026-12-26T12:45:40Z
 

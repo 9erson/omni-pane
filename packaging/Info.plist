@@ -208,7 +208,7 @@
             <key>CFBundleTypeName</key><string>Data file</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
-            <key>LSItemContentTypes</key><array><string>com.apple.property-list</string><string>com.apple.pdf-printer-settings</string><string>public.ofd</string></array>
+            <key>LSItemContentTypes</key><array><string>com.apple.property-list</string><string>com.apple.pdf-printer-settings</string><string>com.9erson.omni-pane.ofd</string></array>
         </dict>
         <dict>
             <key>CFBundleTypeName</key><string>Data file</string>
@@ -352,7 +352,7 @@
             <dict><key>public.filename-extension</key><array><string>rar</string></array></dict>
         </dict>
         <dict>
-            <key>UTTypeIdentifier</key><string>public.ofd</string>
+            <key>UTTypeIdentifier</key><string>com.9erson.omni-pane.ofd</string>
             <key>UTTypeConformsTo</key><array><string>public.data</string></array>
             <key>UTTypeTagSpecification</key>
             <dict><key>public.filename-extension</key><array><string>ofd</string></array></dict>
