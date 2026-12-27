@@ -26,7 +26,10 @@ impl SourceStamp {
         let meta = fs::metadata(path).ok()?;
         #[cfg(unix)]
         let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-        #[cfg(not(unix))]
+        // A replacement file has its own creation time.
+        #[cfg(windows)]
+        let inode = std::os::windows::fs::MetadataExt::creation_time(&meta);
+        #[cfg(not(any(unix, windows)))]
         let inode = 0;
         Some(Self {
             len: meta.len(),

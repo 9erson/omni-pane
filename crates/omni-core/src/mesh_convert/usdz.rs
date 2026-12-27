@@ -57,6 +57,6 @@ pub(super) fn model_io(source: &Path, out: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn model_io(_: &Path, _: &Path) -> Result<(), String> {
+pub(super) fn model_io(_: &Path, _: &Path) -> Result<(), String> {
     Err(UNAVAILABLE.into())
 }

@@ -128,7 +128,7 @@ pub fn publish_no_clobber(
             "The staged output is not a regular file",
         ));
     }
-    fs::File::open(staged)?.sync_all()?;
+    crate::store::flush(staged)?;
     let numbers = match collision {
         Collision::Refuse => 0..0,
         Collision::NumberFrom(first) => first..first.saturating_add(MAX_NUMBERED),

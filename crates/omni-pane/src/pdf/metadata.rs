@@ -51,7 +51,7 @@ fn stage_outlines(
     // Copy first so permissions and extended attributes survive the write.
     fs::copy(source, &staged)
         .and_then(|_| fs::write(&staged, bytes))
-        .and_then(|()| fs::File::open(&staged)?.sync_all())
+        .and_then(|()| omni_core::store::flush(&staged))
         .map_err(|e| e.to_string())?;
     Ok(staged)
 }

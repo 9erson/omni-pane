@@ -1,4 +1,4 @@
 # target	status	asset ({version} is substituted)	reason when blocked (see docs/platforms.md)
 aarch64-apple-darwin	required	OmniPane-{version}-macos-arm64.zip	-
-x86_64-unknown-linux-gnu	blocked	OmniPane-{version}-linux-x86_64.tar.gz	the app and omni-core do not build on Linux yet
-x86_64-pc-windows-msvc	blocked	OmniPane-{version}-windows-x86_64.zip	the app and omni-core do not build on Windows yet
+x86_64-unknown-linux-gnu	blocked	OmniPane-{version}-linux-x86_64.tar.gz	the app does not build on Linux yet
+x86_64-pc-windows-msvc	blocked	OmniPane-{version}-windows-x86_64.zip	the app does not build on Windows yet

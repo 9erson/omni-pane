@@ -111,6 +111,7 @@ pub fn encode(sequence: Sequence, settings: ExportSettings, tag: &Tag) -> Result
 }
 
 /// The `(payload start, end)` of the first `name` box in `bytes[from..to]`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn find_jp2_box(
     bytes: &[u8],
     name: &[u8],

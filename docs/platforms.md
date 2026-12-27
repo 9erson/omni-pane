@@ -5,8 +5,8 @@ Which targets Omni Pane builds for. **Build support is not feature parity:** a t
 | Target | Status |
 | --- | --- |
 | `aarch64-apple-darwin` (macOS, Apple silicon) | Supported, required |
-| `x86_64-unknown-linux-gnu` | Blocked: the app and `omni-core` |
-| `x86_64-pc-windows-msvc` | Blocked: the app and `omni-core` |
+| `x86_64-unknown-linux-gnu` | Blocked: the app. `omni-core` builds, unverified in CI |
+| `x86_64-pc-windows-msvc` | Blocked: the app. `omni-core` unverified: only compiled for `x86_64-pc-windows-gnu` |
 | Everything else, including Intel macOS | Not declared |
 
 "Not declared" means no promise either way.
@@ -15,54 +15,37 @@ Which targets Omni Pane builds for. **Build support is not feature parity:** a t
 
 CI (`.github/workflows/ci.yml`) checks formatting, builds the locked workspace and checks the app bundle on `macos-26` for every pull request that changes more than docs or Markdown. It can also be started by hand. A pull request with a red macOS check must not be merged; branch protection does not enforce this, so it rests on this rule. CI does not run the test suite and does not run again on pushes to `main`.
 
+## CI for Linux and Windows
+
+`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core`. **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below.
+
 ## Blocked: Linux
 
-Compile attempt of 2026-12-27: Rust 1.100.1 in a `rust:1.100.1-bookworm` `linux/amd64` container.
+Attempt of 2026-12-27: Rust 1.100.1 in a `rust:1.100.1-bookworm` `linux/amd64` container.
 
-Prerequisites:
+`cargo build --locked -p omni-core` compiles. Of its tests, those that fail there need what the container lacks: Arial and Courier (PDF stamps, OCR text layers, PDF/A), a user other than root (two unwritable-file tests) and the ImageIO encoder (one animation pipeline).
 
-1. `omni-core` must gate its macOS-only code (ImageIO decoding, ColorSync and their callers). `cargo build --locked -p omni-core` stops with 16 errors:
+Formats that only ImageIO decodes (HEIC, AVIF, Camera RAW, JPEG XL, JPEG 2000, OpenEXR, Radiance HDR) report that they need macOS, and colour profiles are not applied.
 
-   ```text
-   error[E0432]: unresolved import `crate::image_decoder::ImageIODecoder`
-    --> crates/omni-core/src/animation.rs:7:5
-   error[E0432]: unresolved import `objc2_core_graphics`
-     --> crates/omni-core/src/image_colorsync.rs:28:5
-   error: could not compile `omni-core` (lib) due to 16 previous errors; 2 warnings emitted
-   ```
+Prerequisites for the app:
 
-2. `omni-pane` must stop depending on the Apple bindings and AppKit unconditionally:
+1. `omni-pane` must stop depending on the Apple bindings and AppKit unconditionally:
 
    ```text
    error: `objc2` only works on Apple platforms. Pass `--target aarch64-apple-darwin` or similar to compile for macOS.
    ```
 
-3. The build needs the development packages for GTK 3, ATK, Pango, WebKitGTK 4.1, libsoup 3 and ALSA:
-
-   ```text
-   The system library `javascriptcoregtk-4.1` required by crate `javascriptcore-rs-sys` was not found.
-   The system library `alsa` required by crate `alsa-sys` was not found.
-   ```
-
-4. The PDFium and Verovio fetch scripts cover macOS arm64 only. The libraries are loaded at run time, so this blocks features, not compiling.
+2. The build needs development packages, ALSA among them.
+3. The PDFium and Verovio fetch scripts cover macOS arm64 only. The libraries are loaded at run time, so this blocks features, not compiling.
 
 ## Blocked: Windows
 
-Compile attempt of 2026-12-27: `cargo check --target x86_64-pc-windows-gnu` with MinGW in a Linux container. This stands in for `x86_64-pc-windows-msvc`, which has **not** been compiled; errors in Windows-only code paths are the same, but toolchain errors may differ.
+Attempt of 2026-12-27: `cargo check --locked -p omni-core --target x86_64-pc-windows-gnu` with MinGW in a Linux container. It passes. This stands in for `x86_64-pc-windows-msvc`, which has **not** been compiled, and nothing has run on Windows. `unrar` needed links for the mixed-case names of Windows headers, which a Windows machine does not.
 
-Prerequisites:
+What differs in `omni-core` on Windows, so that saves and archives keep their guarantees:
 
-1. `omni-core` must gate or replace its Unix-only file APIs:
+- A save copies the file's access list to its replacement, and clears a read-only flag only once you agreed to overwrite. Alternate data streams are not carried over.
+- Archive creation opens a link itself instead of following it, and refuses it. Folders are told apart by their resolved path.
+- Extraction refuses names Windows would write elsewhere, such as `NUL` or a trailing dot. Unix permissions in archives are not restored.
 
-   ```text
-   error[E0433]: cannot find `unix` in `os`
-     --> crates/omni-core/src/archive_create.rs:11:14
-   error[E0433]: cannot find `unix` in `os`
-      --> crates/omni-core/src/odt.rs:929:18
-   ```
-
-   `archive_extract.rs` and `finder_metadata.rs` fail the same way.
-
-2. `omni-core` must gate its macOS-only code, as for Linux.
-3. `omni-pane` must stop depending on the Apple bindings unconditionally (the same `objc2` error as on Linux).
-4. The `unrar` C++ sources must build. Under MinGW they stop at `fatal error: PowrProf.h: No such file or directory`; MSVC is untested. The `omni-core` errors above come from a throwaway copy without `unrar`.
+The app has the same `objc2` prerequisite as on Linux.

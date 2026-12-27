@@ -373,6 +373,7 @@ pub fn jpeg_set_icc_profile(bytes: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `bytes` sniff as PNG or JPEG — the containers this build reads
 /// embedded profiles from through the `image`-crate decode path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn carries_profile_candidates(bytes: &[u8]) -> bool {
     bytes.starts_with(&PNG_SIGNATURE) || bytes.starts_with(&[0xFF, 0xD8])
 }

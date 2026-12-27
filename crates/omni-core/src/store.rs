@@ -454,7 +454,7 @@ pub fn save_text(
             },
         };
         if exists {
-            fs::rename(&temp, &target)?;
+            replace_file(&temp, &target)?;
         } else {
             publish_new(&temp, &target)?;
         }
@@ -483,11 +483,48 @@ fn is_read_only(path: &Path, meta: &fs::Metadata) -> bool {
             unsafe { libc::access(path.as_ptr(), libc::W_OK) != 0 }
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // Permission is decided by the access list, so ask for it.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false
     }
+}
+
+/// Force a finished file to disk. Windows flushes only through a handle that
+/// may write.
+pub fn flush(path: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
+/// Move the finished file `staged` over `target`. The user has agreed to
+/// overwrite a read-only target by now, which Windows would still refuse.
+pub fn replace_file(staged: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(meta) = fs::metadata(target)
+        && meta.permissions().readonly()
+    {
+        let locked = meta.permissions();
+        let mut open = locked.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        open.set_readonly(false);
+        fs::set_permissions(target, open)?;
+        return fs::rename(staged, target).inspect_err(|_| {
+            let _ = fs::set_permissions(target, locked);
+        });
+    }
+    fs::rename(staged, target)
 }
 
 /// Make `staged` ready to replace `target`: it takes over the permissions,
@@ -530,9 +567,138 @@ pub fn copy_extended_attributes(source: &Path, staged: &Path) -> std::io::Result
             return Err(std::io::Error::last_os_error());
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    linux::copy_attributes(source, staged)?;
+    #[cfg(windows)]
+    windows::copy_access_list(source, staged)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = (source, staged);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::{CStr, CString};
+    use std::io::{Error, Result};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    /// The user's own attributes and the POSIX access list. The rest belongs
+    /// to the system: a security label follows the folder, and a capability
+    /// must not survive a change of content.
+    pub(super) fn copy_attributes(source: &Path, staged: &Path) -> Result<()> {
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(staged.as_os_str().as_bytes())?;
+        // SAFETY (all three calls): valid NUL-terminated strings, and `filled`
+        // passes a null buffer with size 0 or one of the size it states.
+        let names = match filled(|buffer, size| unsafe {
+            libc::listxattr(from.as_ptr(), buffer.cast(), size)
+        }) {
+            // A file system without attributes has none to lose.
+            Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => return Ok(()),
+            names => names?,
+        };
+        for name in names.split_inclusive(|byte| *byte == 0) {
+            if !name.starts_with(b"user.") && name != b"system.posix_acl_access\0" {
+                continue;
+            }
+            let Ok(name) = CStr::from_bytes_with_nul(name) else {
+                continue;
+            };
+            let value = filled(|buffer, size| unsafe {
+                libc::getxattr(from.as_ptr(), name.as_ptr(), buffer.cast(), size)
+            })?;
+            let set = unsafe {
+                libc::setxattr(
+                    to.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            };
+            if set != 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask for the size, then for that many bytes.
+    fn filled(call: impl Fn(*mut u8, usize) -> isize) -> Result<Vec<u8>> {
+        let size = call(std::ptr::null_mut(), 0);
+        let mut bytes = vec![0; usize::try_from(size).map_err(|_| Error::last_os_error())?];
+        if !bytes.is_empty() {
+            let read = call(bytes.as_mut_ptr(), bytes.len());
+            bytes.truncate(usize::try_from(read).map_err(|_| Error::last_os_error())?);
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io::{Error, Result};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    /// The access list, including whether it ignores the folder's.
+    pub(super) fn copy_access_list(source: &Path, staged: &Path) -> Result<()> {
+        let wide =
+            |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() };
+        let (from, to) = (wide(source), wide(staged));
+        let check = |code: u32| match code {
+            ERROR_SUCCESS => Ok(()),
+            code => Err(Error::from_raw_os_error(code as i32)),
+        };
+        let mut list = std::ptr::null_mut();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: NUL-terminated paths and out-pointers to live locals.
+        check(unsafe {
+            GetNamedSecurityInfoW(
+                from.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut list,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        })?;
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: `descriptor` came from the call above, `list` points into
+        // it, and it is freed only after both uses.
+        let copied = unsafe {
+            GetSecurityDescriptorControl(descriptor, &mut control, &mut revision);
+            let inheritance = if control & SE_DACL_PROTECTED != 0 {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+            let code = SetNamedSecurityInfoW(
+                to.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | inheritance,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                list,
+                std::ptr::null(),
+            );
+            LocalFree(descriptor);
+            code
+        };
+        check(copied)
+    }
 }
 
 const PATH_TAKEN: &str = "Another file just appeared at this path";
@@ -984,5 +1150,43 @@ mod tests {
         assert_eq!(xattr(&["-p", "com.example.note"]).trim(), "keep me");
         assert_eq!(mode(&file), 0o640);
         assert_eq!(read_text(&file).unwrap(), "two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_keeps_user_attributes_and_mode() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let file = dir.path().join("tagged.txt");
+        fs::write(&file, "one").unwrap();
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        let name = c"user.example.note";
+        // SAFETY: NUL-terminated strings and a buffer of the stated size.
+        let set = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                b"keep me".as_ptr().cast(),
+                7,
+                0,
+            )
+        };
+        if set != 0 {
+            eprintln!("skipped: this file system has no user attributes");
+            return;
+        }
+        set_mode(&file, 0o640);
+        save_text(&file, Replace::Version(b"one"), false, "two").unwrap();
+        let mut held = [0u8; 16];
+        // SAFETY: as above.
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                held.as_mut_ptr().cast(),
+                held.len(),
+            )
+        };
+        assert_eq!(&held[..usize::try_from(size).unwrap()], b"keep me");
+        assert_eq!(mode(&file), 0o640);
     }
 }

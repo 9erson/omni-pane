@@ -86,6 +86,13 @@ pub fn read_finder_xattrs(path: &Path) -> (Vec<String>, Option<String>) {
     (tags, comment)
 }
 
+/// Finder writes these attributes on macOS only.
+#[cfg(not(target_os = "macos"))]
+fn read_xattr_bounded(_: &Path, _: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn read_xattr_bounded(path: &Path, attr_nul: &[u8]) -> Option<Vec<u8>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

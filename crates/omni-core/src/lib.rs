@@ -55,6 +55,7 @@ pub mod icon_bundle;
 pub mod image_adjust;
 pub mod image_carry;
 pub mod image_color;
+#[cfg_attr(not(target_os = "macos"), path = "image_colorsync_unavailable.rs")]
 pub mod image_colorsync;
 mod image_container;
 pub mod image_decoder;

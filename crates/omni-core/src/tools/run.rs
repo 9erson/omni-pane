@@ -201,6 +201,7 @@ impl ToolCommand {
     /// The program and full argument list, with `scratch` as private folder.
     fn invocation(&self, scratch: &Path) -> (PathBuf, Vec<OsString>) {
         let mut args = Vec::new();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut program = self.path.clone();
         #[cfg(target_os = "macos")]
         if Path::new(SANDBOX).is_file() {

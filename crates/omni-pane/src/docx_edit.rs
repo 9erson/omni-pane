@@ -177,7 +177,7 @@ pub fn save_docx_atomic(
             "Word verification failed"
         );
         guard()?;
-        fs::rename(temp, path)?;
+        omni_core::store::replace_file(temp, path)?;
         Ok((doc, revision))
     })
 }

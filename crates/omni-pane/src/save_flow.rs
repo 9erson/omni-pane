@@ -272,7 +272,7 @@ pub(crate) fn publish(
         if let Err(message) = check_save_conflict(path, expected) {
             return Err(SaveFailure::Conflict(message));
         }
-        std::fs::rename(&tmp, path).map_err(SaveFailure::io)?;
+        omni_core::store::replace_file(&tmp, path).map_err(SaveFailure::io)?;
         Ok(())
     })();
     if let Err(failure) = result {
