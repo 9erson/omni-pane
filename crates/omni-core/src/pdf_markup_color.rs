@@ -24,7 +24,8 @@ impl Colors {
         Some(Self { doc, pages })
     }
 
-    /// The colour stored for annotation `index` of the zero-based `page`.
+    /// The colour stored for annotation `index` of the zero-based `page`, if
+    /// it has one.
     pub fn get(&self, page: usize, index: usize) -> Option<MarkupColor> {
         let entry = annotations(&self.doc, *self.pages.get(page)?)?
             .1
@@ -50,6 +51,15 @@ impl Colors {
                 g: byte(1)?,
                 b: byte(2)?,
             }),
+            4 => {
+                let black = byte(3)?;
+                let light = |ink: u8| 255 - ink.saturating_add(black);
+                Some(MarkupColor {
+                    r: light(byte(0)?),
+                    g: light(byte(1)?),
+                    b: light(byte(2)?),
+                })
+            }
             _ => None,
         }
     }
@@ -187,6 +197,26 @@ mod tests {
             let (_, changed) = colors.doc.dereference(&list[1]).unwrap();
             assert!(!changed.as_dict().unwrap().has(b"AP"), "made again");
         }
+    }
+
+    #[test]
+    fn every_color_space_reads_as_rgb_and_no_color_as_none() {
+        let read = |values: Option<Vec<Object>>| {
+            let mut annotation = highlight();
+            annotation.remove(b"C");
+            if let Some(values) = values {
+                annotation.set("C", values);
+            }
+            let colors = Colors::read(&pdf(vec![annotation], false)).unwrap();
+            colors.get(0, 0).map(|c| (c.r, c.g, c.b))
+        };
+        let of = |values: &[i64]| read(Some(values.iter().map(|&v| v.into()).collect()));
+        assert_eq!(of(&[0, 1, 1, 0]), Some((255, 0, 0)));
+        assert_eq!(of(&[1, 0, 0, 1]), Some((0, 0, 0)));
+        assert_eq!(of(&[0, 0, 1]), Some((0, 0, 255)));
+        assert_eq!(of(&[1]), Some((255, 255, 255)));
+        assert_eq!(of(&[]), None);
+        assert_eq!(read(None), None);
     }
 
     #[test]
