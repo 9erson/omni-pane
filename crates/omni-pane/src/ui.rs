@@ -18,7 +18,7 @@ use gpui_base::A11yDisabledExt as _;
 use gpui_component::live_region::LiveRegion;
 use gpui_component::{
     ActiveTheme, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     tooltip::Tooltip,
 };
 use omni_core::pane_menu::{MenuDescriptor, TriggerRect};
@@ -58,6 +58,31 @@ pub(crate) fn native_window_view(window: &Window) -> Option<&objc2_app_kit::NSVi
         },
         _ => None,
     }
+}
+
+/// The one neutral hover fill of the chrome: a tint of the text colour, never
+/// the accent, so it differs from the selected treatment in every preset.
+pub(crate) fn hover_fill(cx: &App) -> gpui::Hsla {
+    cx.theme().foreground.opacity(0.08)
+}
+
+/// The one selected treatment: the content surface with a border. The element
+/// sets the border width.
+pub(crate) fn selected_surface<E: gpui::Styled>(element: E, cx: &App) -> E {
+    element
+        .bg(cx.theme().background)
+        .border_color(cx.theme().border)
+}
+
+/// A button on the chrome tier: transparent until hovered.
+pub(crate) fn chrome_button(id: impl Into<gpui::ElementId>, cx: &App) -> Button {
+    let hover = hover_fill(cx);
+    button(id).custom(
+        ButtonCustomVariant::new(cx)
+            .foreground(cx.theme().foreground)
+            .hover(hover)
+            .active(hover),
+    )
 }
 
 /// The state of a checkbox or radio button for assistive technology.
@@ -286,7 +311,8 @@ impl Workspace {
                 .aria_position_in_set(ix + 1)
                 .aria_size_of_set(pane.tabs.len())
                 .on_a11y_action(AccessibleAction::Click, on_press(cx, activate))
-                .h(px(30.))
+                .h(px(29.))
+                .relative()
                 .group("tab")
                 .px_2()
                 .flex()
@@ -295,15 +321,24 @@ impl Workspace {
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(cx.theme().border)
-                // Skip the hover tint on a playing audio tab: the accent
-                // background would hide its accent playing indicator.
-                .when(dragging_tab.is_none() && !audio_playing, |d| {
-                    d.hover(|d| d.bg(cx.theme().accent))
+                .when(!active && dragging_tab.is_none(), |d| {
+                    let hover = hover_fill(cx);
+                    d.hover(move |d| d.bg(hover))
                 })
-                .when(active, |d| {
-                    d.bg(cx.theme().background)
-                        .border_b_2()
-                        .border_color(cx.theme().border)
+                .when(active, |d| selected_surface(d, cx))
+                // The focused pane's active tab: a shape, so it does not
+                // rest on colour alone.
+                .when(active && id == self.state.current(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(move || format!("tab-focus-{id}"))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(cx.theme().primary),
+                    )
                 })
                 .when(is_source, |d| d.opacity(0.35))
                 // #288: paint-only overlay recording this tab's live bounds
@@ -802,20 +837,25 @@ impl Workspace {
                     .flex()
                     .h(px(30.))
                     .bg(cx.theme().muted)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .overflow_hidden()
                     .child(self.strip_with_viewport_probe(pane.id, probe_scroll, strip, cx))
                     .child(
-                        crate::ui::labeled_button(
-                            ("new-tab", pane.id),
-                            gpui_component::Size::Medium,
-                        )
-                        .label("+")
-                        .accessibility_label(commands::tooltip_text("New Tab", Command::NewTab, w))
-                        .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.activate(active_tab, w, cx);
-                            this.run(Command::NewTab, w, cx);
-                        })),
+                        chrome_button(("new-tab", pane.id), cx)
+                            .with_size(gpui_component::Size::Large)
+                            .px(px(17.))
+                            .label("+")
+                            .accessibility_label(commands::tooltip_text(
+                                "New Tab",
+                                Command::NewTab,
+                                w,
+                            ))
+                            .tooltip(commands::tooltip_text("New Tab", Command::NewTab, w))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.activate(active_tab, w, cx);
+                                this.run(Command::NewTab, w, cx);
+                            })),
                     )
                     .child(
                         div()
@@ -837,14 +877,13 @@ impl Workspace {
                                 .inset_0(),
                             )
                             .child(
-                                crate::ui::labeled_button(
-                                    ("new-tab-menu", pane.id),
-                                    gpui_component::Size::Medium,
-                                )
-                                .label("▾")
-                                .accessibility_label("New Tab Menu")
-                                .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
-                                .on_click(show_new_tab_menu),
+                                chrome_button(("new-tab-menu", pane.id), cx)
+                                    .with_size(gpui_component::Size::Large)
+                                    .px(px(17.))
+                                    .label("▾")
+                                    .accessibility_label("New Tab Menu")
+                                    .tooltip(crate::tooltip::format_tooltip("New Tab Menu", None))
+                                    .on_click(show_new_tab_menu),
                             ),
                     )
                     .child(
@@ -867,14 +906,13 @@ impl Workspace {
                                 .inset_0(),
                             )
                             .child(
-                                crate::ui::labeled_button(
-                                    ("more", pane.id),
-                                    gpui_component::Size::Medium,
-                                )
-                                .label("⋯")
-                                .accessibility_label("Tab Actions")
-                                .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
-                                .on_click(show_overflow),
+                                chrome_button(("more", pane.id), cx)
+                                    .with_size(gpui_component::Size::Large)
+                                    .px(px(17.))
+                                    .label("⋯")
+                                    .accessibility_label("Tab Actions")
+                                    .tooltip(crate::tooltip::format_tooltip("Tab Actions", None))
+                                    .on_click(show_overflow),
                             ),
                     ),
             );
@@ -1620,6 +1658,7 @@ impl Render for Workspace {
                                 .role(Role::Region)
                                 .aria_label("Explorer")
                                 .w(px(self.state.left()))
+                                .bg(cx.theme().muted)
                                 .child(self.explorer.clone()),
                         )
                         .child(self.sidebar_grip(true, cx))
@@ -2119,6 +2158,7 @@ impl Render for Workspace {
                                 .aria_label("Inspector")
                                 .h_full()
                                 .overflow_y_scroll()
+                                .bg(cx.theme().muted)
                                 .w(px(self.state.right()))
                                 .p_3()
                                 .child(
@@ -2176,7 +2216,7 @@ impl Render for Workspace {
                                                     .gap_1()
                                                     .text_size(px(12.))
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(cx.theme().muted))
+                                                    .hover(|s| s.bg(hover_fill(cx)))
                                                     .child(
                                                         div()
                                                             .flex_1()
@@ -2654,6 +2694,9 @@ impl Workspace {
             .flex_shrink_0()
             .flex()
             .items_center()
+            .bg(cx.theme().muted)
+            .border_b_1()
+            .border_color(cx.theme().border)
             .window_control_area(WindowControlArea::Drag)
             // 78px clears the macOS traffic lights (three 12px buttons plus
             // their spacing in the default title-bar inset).
@@ -2732,8 +2775,12 @@ impl Workspace {
         } else {
             "Toggle Inspector"
         };
-        crate::ui::button(id)
+        chrome_button(id, cx)
             .compact()
+            .h(px(26.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(open, |button| selected_surface(button, cx))
             .icon(Icon::new(icon).size(px(14.)))
             .tooltip(commands::tooltip_text(action, command, w))
             .on_click(cx.listener(move |this, _, w, cx| {

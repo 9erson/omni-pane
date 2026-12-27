@@ -174,3 +174,35 @@ fn back_and_forward_are_named_buttons(cx: &mut TestAppContext) {
             .offers(AccessibleAction::Click)
     );
 }
+
+/// Which tab's focus indicator is drawn: exactly the current tab's.
+fn assert_indicator_on_current(opened: &Opened, cx: &mut TestAppContext) {
+    let (tabs, current) = opened.2.update(cx, |ws, _| {
+        let tabs: Vec<_> = ws.state.tabs().keys().copied().collect();
+        (tabs, ws.state.current())
+    });
+    let mut window = gpui::VisualTestContext::from_window(opened.1.into(), cx);
+    let drawn: Vec<_> = tabs
+        .into_iter()
+        .filter(|tab| {
+            let selector = Box::leak(format!("tab-focus-{tab}").into_boxed_str());
+            window.debug_bounds(selector).is_some()
+        })
+        .collect();
+    assert_eq!(drawn, [current]);
+}
+
+#[gpui::test]
+fn only_the_focused_panes_active_tab_carries_the_indicator(cx: &mut TestAppContext) {
+    let opened = open(&["a.txt", "b.txt"], cx);
+    for command in [
+        Command::SplitRight,
+        Command::FocusPreviousPane,
+        Command::SplitDown,
+        Command::Close,
+        Command::Inspector,
+    ] {
+        update(&opened, cx, |ws, w, cx| ws.run(command, w, cx));
+        assert_indicator_on_current(&opened, cx);
+    }
+}

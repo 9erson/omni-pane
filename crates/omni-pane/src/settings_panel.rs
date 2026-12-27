@@ -122,7 +122,7 @@ const DARK_PALETTES: [Palette; 3] = [
         surface: 0x24283b,
         fg: 0xc0caf5,
         muted_fg: 0x565f89,
-        border: 0x292e42,
+        border: 0x3b4261,
         accent: 0x7aa2f7,
         accent_fg: 0x1a1b26,
         selection: 0x283457,
@@ -148,7 +148,7 @@ const DARK_PALETTES: [Palette; 3] = [
         surface: 0x313244,
         fg: 0xcdd6f4,
         muted_fg: 0x6c7086,
-        border: 0x313244,
+        border: 0x45475a,
         accent: 0x89b4fa,
         accent_fg: 0x1e1e2e,
         selection: 0x313244,
@@ -1188,4 +1188,35 @@ pub(crate) fn render_overlay_settings(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    fn contrast(a: u32, b: u32) -> f32 {
+        let luminance = |c: u32| {
+            let channel = |shift: u32| {
+                let v = ((c >> shift) & 0xff) as f32 / 255.;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_preset_border_shows_against_content_and_chrome() {
+        for p in LIGHT_PALETTES.iter().chain(&DARK_PALETTES) {
+            for (surface, color) in [("content", p.bg), ("chrome", p.surface)] {
+                let ratio = contrast(p.border, color);
+                assert!(ratio >= 1.1, "{} {surface}: {ratio}", p.name);
+            }
+        }
+    }
 }

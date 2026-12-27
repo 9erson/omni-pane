@@ -395,9 +395,12 @@ impl Workspace {
             } else {
                 Orientation::Horizontal
             })
-            .bg(cx.theme().border)
+            // A 1 px line centred in the 4 px hit area.
+            .relative()
+            .flex_shrink_0()
             .when(vertical, |d| d.w(px(4.)).h_full().cursor_col_resize())
             .when(!vertical, |d| d.h(px(4.)).w_full().cursor_row_resize())
+            .child(boundary_line(vertical, cx))
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 down_start.set(event.position);
                 // #216: double-click snaps only this divider to exact 50/50.
@@ -454,10 +457,13 @@ impl Workspace {
                 "Resize Inspector"
             })
             .aria_orientation(Orientation::Vertical)
+            .relative()
+            .flex_shrink_0()
             .w(px(4.))
             .h_full()
-            .bg(cx.theme().border)
+            .bg(cx.theme().muted)
             .cursor_col_resize()
+            .child(boundary_line(true, cx))
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 down_start.set(event.position);
                 // #216: double-click restores the sidebar's default width.
@@ -1229,6 +1235,16 @@ mod tests {
         assert!(tab_strip_auto_scroll(295., 0., 300., -50., 200.) < 0.);
         assert_eq!(tab_strip_auto_scroll(295., 0., 300., -200., 200.), 0.);
         assert_eq!(tab_strip_auto_scroll(150., 0., 300., -50., 200.), 0.);
+    }
+}
+
+/// The 1 px line a divider or grip draws in the middle of its hit area.
+fn boundary_line(vertical: bool, cx: &gpui::App) -> gpui::Div {
+    let line = gpui::div().absolute().bg(cx.theme().border);
+    if vertical {
+        line.top_0().bottom_0().left(px(1.5)).w(px(1.))
+    } else {
+        line.left_0().right_0().top(px(1.5)).h(px(1.))
     }
 }
 

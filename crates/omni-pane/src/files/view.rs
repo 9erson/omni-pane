@@ -1158,7 +1158,14 @@ impl Files {
     /// from the active GPUI theme tokens through the pure omni-core
     /// resolver. Global theme tokens are read, never mutated.
     pub(super) fn resolved_row_style(&self, row: &Row, cx: &App) -> ResolvedRowStyle {
-        resolve_row_style(self.row_selection_state(row), &theme_palette(cx))
+        let mut palette = theme_palette(cx);
+        // The sidebar sits on the chrome tier, where the list's own hover
+        // colour would not show; directory tabs stay on the content surface.
+        if self.history.current().is_none() {
+            let t = cx.theme();
+            palette.list_hover = token_rgb(t.muted).blend(token_rgb(t.foreground), 0.08);
+        }
+        resolve_row_style(self.row_selection_state(row), &palette)
     }
 
     /// #239 fix: section header rows are display-only — no selection,
@@ -2885,7 +2892,7 @@ impl Files {
                 );
             }
         });
-        let hover = cx.theme().list_hover;
+        let hover = crate::ui::hover_fill(cx);
         let accent = cx.theme().accent;
         let accent_fg = cx.theme().accent_foreground;
         div()
@@ -2943,7 +2950,7 @@ impl Files {
             .map(Path::to_path_buf)
             .or_else(|| self.roots.first().cloned())
             .unwrap_or_else(home);
-        let hover = cx.theme().list_hover;
+        let hover = crate::ui::hover_fill(cx);
         // Built before the `button` helper captures `cx` immutably via its
         // listeners; the creation button needs its own mutable listener.
         let creation = self.creation_button(cx);
@@ -3384,7 +3391,11 @@ impl Render for Files {
             .text_size(px(13.))
             .line_height(px(20.))
             .text_color(cx.theme().foreground)
-            .bg(cx.theme().background)
+            .bg(if self.history.current().is_none() {
+                cx.theme().muted
+            } else {
+                cx.theme().background
+            })
             .on_key_down(cx.listener(Self::key))
             // #227: clicking anywhere inside the Explorer surface — including
             // empty space beneath the rows — gives it keyboard focus, but
