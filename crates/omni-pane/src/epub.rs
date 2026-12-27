@@ -170,7 +170,7 @@ impl EpubView {
     /// This book's preference sidecar, keyed by canonical path.
     fn sidecar(&self) -> PathBuf {
         let path = self.shell.watch.path().to_owned();
-        let canonical = path.canonicalize().unwrap_or(path);
+        let canonical = omni_core::file_ops::canonical(&path).unwrap_or(path);
         omni_core::epub_prefs::sidecar_path(&crate::files::reader_prefs_dir(), &canonical)
     }
 

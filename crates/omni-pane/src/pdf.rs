@@ -337,6 +337,16 @@ fn bind_pdfium_from_candidates(
     Err(ENGINE_NOT_FOUND_REASON.to_owned())
 }
 
+/// Open the PDF at `path`. PDFium keeps an opened file to itself, and Windows
+/// would then refuse to save over it, so there it gets a copy in memory.
+fn open_document<'a>(pdfium: &'a Pdfium, path: &Path) -> Result<PdfDocument<'a>, PdfiumError> {
+    if cfg!(windows) {
+        let bytes = std::fs::read(path).map_err(PdfiumError::IoError)?;
+        return pdfium.load_pdf_from_byte_vec(bytes, None);
+    }
+    pdfium.load_pdf_from_file(path, None)
+}
+
 /// Whether tests that need the PDF engine can run here.
 #[cfg(test)]
 pub(crate) fn engine_available_for_test() -> bool {
@@ -947,9 +957,7 @@ fn with_thumbnail_doc<'a, T: Send>(
         _ => {}
     }
     if held.is_none() {
-        let doc = pdfium
-            .load_pdf_from_file(path, None)
-            .map_err(format_pdfium_open_error)?;
+        let doc = open_document(pdfium, path).map_err(format_pdfium_open_error)?;
         *held = Some((path.to_path_buf(), stamp, doc));
     }
     let Some((_, _, doc)) = held.as_ref() else {
@@ -1107,7 +1115,7 @@ fn run_pdfium_worker<'a>(pdfium: &'a Pdfium, rx: &mpsc::Receiver<WorkerReq>) {
                 let _ = reply.send(result);
             }
             WorkerReq::ProbeFile { path, reply } => {
-                let result = match pdfium.load_pdf_from_file(&path, None) {
+                let result = match open_document(pdfium, &path) {
                     Ok(doc) => {
                         if !export::unprotected(&doc) {
                             Err("The chosen PDF is locked · pages cannot be inserted from protected documents".to_owned())
@@ -1978,7 +1986,7 @@ fn open_document_in_worker<'a>(
             }
         }
     } else {
-        pdfium.load_pdf_from_file(path, None)
+        open_document(pdfium, path)
     };
     let doc = match loaded {
         Ok(doc) => doc,

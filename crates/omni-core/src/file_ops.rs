@@ -20,6 +20,35 @@ pub fn identity(meta: &Metadata) -> (u64, u64) {
     }
 }
 
+/// The path with links resolved. Windows answers in its `\\?\` form, which
+/// people do not write and shells refuse as a folder, so that is undone.
+pub fn canonical(path: &Path) -> io::Result<std::path::PathBuf> {
+    let path = fs::canonicalize(path)?;
+    if cfg!(windows)
+        && let Some(plain) = path.to_str().and_then(without_verbatim)
+    {
+        return Ok(plain.into());
+    }
+    Ok(path)
+}
+
+/// `\\\\?\\C:\\a` as `C:\\a` and `\\\\?\\UNC\\server\\a` as `\\\\server\\a`. `None` when
+/// only the long form names the file.
+fn without_verbatim(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let plain = match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => {
+            let drive = rest.as_bytes();
+            (drive.first()?.is_ascii_alphabetic() && drive.get(1..3)? == br":\")
+                .then(|| rest.to_owned())?
+        }
+    };
+    // Longer paths, and names Windows would change, need the prefix.
+    let rewritten = plain.split('\\').any(|name| name.ends_with(['.', ' ']));
+    (plain.len() < 260 && !rewritten).then_some(plain)
+}
+
 /// Rename `from` to the free name `to` in one step. Fails if `to` exists or
 /// is on another volume.
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
@@ -341,6 +370,21 @@ pub mod trash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_long_windows_form_is_undone_where_it_can_be() {
+        for (long, plain) in [
+            (r"\\?\C:\Users\a", Some(r"C:\Users\a")),
+            (r"\\?\UNC\server\share", Some(r"\\server\share")),
+            (r"C:\Users", None),
+            (r"\\?\Volume{0}\a", None),
+            (r"\\?\C:\a.", None),
+        ] {
+            assert_eq!(without_verbatim(long).as_deref(), plain, "{long}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(without_verbatim(&long), None);
+    }
 
     #[test]
     fn neither_a_rename_nor_a_copy_replaces_anything() {

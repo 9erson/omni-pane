@@ -4344,6 +4344,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn sniff_file_kind_wrapper_is_bounded_and_fails_closed() {
         let dir = std::env::temp_dir().join(format!("omni-sniff-{}", std::process::id()));

@@ -53,9 +53,7 @@ pub(super) fn validate_drop(
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/"))
+    crate::home()
 }
 
 #[derive(Clone, Debug)]
@@ -399,7 +397,7 @@ impl Operation {
                 if !from.is_symlink() && from.is_dir() {
                     let parent = to.parent().context("Missing destination")?.canonicalize()?;
                     ensure!(
-                        !parent.starts_with(from.canonicalize()?),
+                        !parent.starts_with(omni_core::file_ops::canonical(&from)?),
                         "Cannot copy a folder inside itself"
                     );
                 }

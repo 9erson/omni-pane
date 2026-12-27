@@ -113,6 +113,10 @@ objc2-core-audio-types = { version = "0.3", default-features = false, features =
 # Keychain signing identities (#598); already in the tree. MIT/Apache-2.0.
 security-framework = "3"
 
+[target.'cfg(windows)'.dependencies]
+# Processes and drives (#820); already in the lockfile. MIT/Apache-2.0.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 only: under Wayland the window then runs through XWayland, where every
 # desktop draws the system title bar (#819). GNOME draws none for a native one.

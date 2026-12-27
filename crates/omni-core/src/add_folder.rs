@@ -107,11 +107,10 @@ pub fn submit_add_folder(
     }
     match probe(&target) {
         Some(PathKind::Dir) => {
-            let canonical = target.canonicalize().unwrap_or(target);
-            if roots
-                .iter()
-                .any(|r| r.canonicalize().ok().as_deref() == Some(canonical.as_path()))
-            {
+            let canonical = crate::file_ops::canonical(&target).unwrap_or(target);
+            if roots.iter().any(|r| {
+                crate::file_ops::canonical(&r).ok().as_deref() == Some(canonical.as_path())
+            }) {
                 AddFolderSubmit::Duplicate(canonical)
             } else {
                 AddFolderSubmit::Added(canonical)
@@ -139,7 +138,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        crate::file_ops::canonical(&dir).unwrap()
     }
 
     fn probe(p: &Path) -> Option<PathKind> {

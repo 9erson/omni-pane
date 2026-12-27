@@ -44,7 +44,7 @@ pub(crate) mod tests {
     fn temp_dir(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("{label}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap_or(dir)
+        omni_core::file_ops::canonical(&dir).unwrap_or(dir)
     }
 
     fn read_model(path: &Path) -> SharedDocument {

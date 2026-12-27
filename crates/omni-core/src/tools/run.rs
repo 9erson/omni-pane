@@ -474,6 +474,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(15));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelling_kills_the_engine_and_its_children() {
         let dir = tempfile::tempdir().unwrap();

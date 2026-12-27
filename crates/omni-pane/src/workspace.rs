@@ -1497,7 +1497,10 @@ impl Workspace {
             if path.is_dir() && omni_core::bundles::resolve_lpdf_bundle(&path).is_none() {
                 self.state.set_explorer(true);
                 self.explorer.update(cx, |e, cx| {
-                    e.add_root(path.canonicalize().unwrap_or_else(|_| path.clone()), cx)
+                    e.add_root(
+                        omni_core::file_ops::canonical(&path).unwrap_or_else(|_| path.clone()),
+                        cx,
+                    )
                 });
             }
             self.open_path(path, false, w, cx);
@@ -1513,7 +1516,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = path.canonicalize().unwrap_or(path);
+        let path = omni_core::file_ops::canonical(&path).unwrap_or(path);
         if !path.is_dir() || omni_core::bundles::resolve_lpdf_bundle(&path).is_some() {
             self.open_path(path, false, w, cx);
             return;
@@ -1643,7 +1646,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let mut _t = omni_core::workflow::span("tab_open");
-        let path = path.canonicalize().unwrap_or(path);
+        let path = omni_core::file_ops::canonical(&path).unwrap_or(path);
         // Capture the span fields before classification moves the values.
         let open_ext = omni_core::workflow::path_ext(&path);
         let open_recovery = recovery.is_some();
@@ -2891,9 +2894,7 @@ impl Workspace {
         // A user-initiated save to a new path records, like an editor's
         // Save As (canonicalized so the entry matches walked paths).
         self.state.record_recent(
-            &destination
-                .canonicalize()
-                .unwrap_or_else(|_| destination.clone()),
+            &omni_core::file_ops::canonical(&destination).unwrap_or_else(|_| destination.clone()),
         );
         let mut resource = Resource::Media {
             path: destination.clone(),
@@ -2970,7 +2971,8 @@ impl Workspace {
                     // holds now: saving must refuse when they differ. With
                     // no record, assume the file moved.
                     let baseline = entry.baseline;
-                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let canonical =
+                        omni_core::file_ops::canonical(&path).unwrap_or_else(|_| path.clone());
                     // A viewer of the file has no draft of its own to lose.
                     let open = match draft {
                         Some(_) => self.state.editor_for_path(&canonical),

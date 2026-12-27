@@ -35,7 +35,7 @@ pub fn load_explorer_state(path: &Path) -> ExplorerState {
             Ok(state) => state,
             Err(error) => {
                 crate::observability::warn(
-                    "omni_core::explorer_state",
+                    "crate::explorer_state",
                     "explorer_state_load_error",
                     format!("Cannot parse explorer state; using defaults: {error}"),
                     Some(serde_json::json!({
@@ -50,7 +50,7 @@ pub fn load_explorer_state(path: &Path) -> ExplorerState {
         // blocks reading an existing file is worth surfacing.
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             crate::observability::warn(
-                "omni_core::explorer_state",
+                "crate::explorer_state",
                 "explorer_state_load_error",
                 format!("Cannot read explorer state; using defaults: {error}"),
                 Some(serde_json::json!({
@@ -110,7 +110,7 @@ pub fn resolve_fallback_folder(
 /// ignored, and an unchanged visit is a no-op. Returns whether the state
 /// changed and needs saving.
 pub fn record_visit(state: &mut ExplorerState, path: &Path) -> bool {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let canonical = crate::file_ops::canonical(&path).unwrap_or_else(|_| path.to_owned());
     if !canonical.is_dir() {
         return false;
     }
@@ -417,7 +417,7 @@ mod tests {
         let h = home();
         // record_visit canonicalizes, so compare against the canonical home
         // (macOS /var → /private/var symlink resolution).
-        let h = fs::canonicalize(&h).unwrap();
+        let h = crate::file_ops::canonical(&h).unwrap();
         fs::create_dir_all(h.join("visited")).unwrap();
         let mut state = ExplorerState::default();
         assert!(record_visit(&mut state, &h.join("visited")));
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn record_visit_canonicalizes_symlinked_directories() {
         let h = home();
-        let h = fs::canonicalize(&h).unwrap();
+        let h = crate::file_ops::canonical(&h).unwrap();
         let real = h.join("real-dir");
         fs::create_dir_all(&real).unwrap();
         #[cfg(unix)]
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn record_visit_ignores_files_missing_and_unchanged() {
         let h = home();
-        let h = fs::canonicalize(&h).unwrap();
+        let h = crate::file_ops::canonical(&h).unwrap();
         fs::write(h.join("afile"), "x").unwrap();
         let mut state = ExplorerState::default();
         // Regular file and missing path never enter the store.

@@ -639,20 +639,28 @@ fn unix_group_name(gid: u32) -> String {
 }
 
 pub(crate) fn local_time(time: std::time::SystemTime) -> Option<String> {
-    let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
+    let seconds = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let t = local_parts(i64::try_from(seconds).ok()?)?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min
+    ))
+}
+
+/// The local date and time of `seconds` since 1970.
+pub(crate) fn local_parts(seconds: i64) -> Option<libc::tm> {
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    let mut buf = [0u8; 64];
+    // SAFETY: both calls fill the caller's `tm` and report whether they did.
     unsafe {
-        if libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
-            return None;
-        }
-        let len = libc::strftime(
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            c"%Y-%m-%d %H:%M".as_ptr(),
-            tm.as_ptr(),
-        );
-        (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
+        #[cfg(unix)]
+        let filled = !libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null();
+        #[cfg(windows)]
+        let filled = libc::localtime_s(tm.as_mut_ptr(), &seconds) == 0;
+        filled.then(|| tm.assume_init())
     }
 }
 

@@ -249,6 +249,7 @@ mod tests {
         assert!(long.len() <= MAX_NAME_BYTES && long.ends_with(".jpeg"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn publishing_numbers_past_files_and_dangling_symlinks() {
         let root = tempfile::tempdir().unwrap();
@@ -258,7 +259,6 @@ mod tests {
         fs::write(&staged, b"new").unwrap();
         let wanted = dir.join("photo.png");
         fs::write(&wanted, b"mine").unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("photo-1.png")).unwrap();
 
         let published = publish_no_clobber(&staged, &wanted, Collision::NumberFrom(1)).unwrap();

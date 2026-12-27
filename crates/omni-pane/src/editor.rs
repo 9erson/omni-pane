@@ -462,9 +462,9 @@ impl Workspace {
                         // document knows. For any other, the panel asked.
                         let own = this.doc_path(doc).filter(|own| {
                             *own == path
-                                || own
-                                    .canonicalize()
-                                    .is_ok_and(|own| path.canonicalize().is_ok_and(|p| p == own))
+                                || omni_core::file_ops::canonical(&own).is_ok_and(|own| {
+                                    omni_core::file_ops::canonical(&path).is_ok_and(|p| p == own)
+                                })
                         });
                         let (path, agreed) = match own {
                             Some(own) => (own.to_owned(), Agreed::Baseline),
@@ -567,8 +567,9 @@ impl Workspace {
                     // Save As pointing the editor at a new path is a
                     // user-initiated open and records — canonicalized so the
                     // entry matches walked paths (macOS /tmp vs /private/tmp).
-                    self.state
-                        .record_recent(&path.canonicalize().unwrap_or_else(|_| path.clone()));
+                    self.state.record_recent(
+                        &omni_core::file_ops::canonical(&path).unwrap_or_else(|_| path.clone()),
+                    );
                 }
                 self.buffers.mark_saved(doc);
                 self.state.mark_doc_saved(doc, path);

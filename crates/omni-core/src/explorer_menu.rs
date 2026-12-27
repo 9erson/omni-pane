@@ -236,7 +236,7 @@ impl ExplorerTarget {
         workspace_root: bool,
         pinned: bool,
     ) -> ExplorerTarget {
-        let filesystem_root = path == Path::new("/");
+        let filesystem_root = path.has_root() && path.parent().is_none();
         let exists = path.exists();
         let parent_writable = if filesystem_root {
             true

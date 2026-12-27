@@ -269,6 +269,7 @@ mod tests {
             self.0.join("book.json")
         }
     }
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             // Restore write permission so cleanup cannot fail on the
@@ -424,6 +425,7 @@ mod tests {
         assert_eq!(clamp_restored_chapter(0, 0), 0, "empty book stays put");
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_atomic_save_keeps_the_previous_file_intact() {
         let tmp = TempDir::new();

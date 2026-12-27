@@ -792,16 +792,16 @@ impl Files {
         // with the resolved paths git status reports (macOS /tmp symlinks).
         let roots = roots
             .into_iter()
-            .map(|p| p.canonicalize().unwrap_or(p))
+            .map(|p| omni_core::file_ops::canonical(&p).unwrap_or(p))
             .collect::<Vec<_>>();
         let favorites = Favorites::from_paths(
             favorites
                 .paths()
                 .iter()
-                .map(|p| p.canonicalize().unwrap_or(p.clone()))
+                .map(|p| omni_core::file_ops::canonical(&p).unwrap_or(p.clone()))
                 .collect(),
         );
-        let directory = directory.map(|d| d.canonicalize().unwrap_or(d));
+        let directory = directory.map(|d| omni_core::file_ops::canonical(&d).unwrap_or(d));
         // Startup resolution (#313): the sidebar explorer derives its roots
         // through the shared resolver chain — accessible session roots in
         // order, else remembered last folder, else Downloads, else Home —
@@ -1339,7 +1339,7 @@ impl Files {
         if !self
             .roots
             .iter()
-            .any(|r| r.canonicalize().ok().as_deref() == Some(path.as_path()))
+            .any(|r| omni_core::file_ops::canonical(r).ok().as_deref() == Some(path.as_path()))
         {
             self.roots.push(path.clone());
             cx.emit(FileEvent::Changed)

@@ -128,12 +128,13 @@ pub fn is_staged(path: &Path) -> bool {
 pub fn publish_staged(staged: &Path, destination: &Path) -> std::io::Result<()> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     // Follow a link to the file it names rather than replacing the link.
-    let destination = destination
-        .canonicalize()
-        .unwrap_or_else(|_| destination.to_owned());
+    let destination =
+        crate::file_ops::canonical(&destination).unwrap_or_else(|_| destination.to_owned());
     let staging = staging_dir();
     let folder = destination.parent().unwrap_or(Path::new("/"));
-    if folder == staging || folder.canonicalize().ok() == staging.canonicalize().ok() {
+    if folder == staging
+        || crate::file_ops::canonical(&folder).ok() == crate::file_ops::canonical(&staging).ok()
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "choose a folder outside Omni Pane's own storage",
@@ -216,7 +217,7 @@ pub fn remove_staged(path: &Path) {
         // not a user-facing failure).
         if error.kind() != std::io::ErrorKind::NotFound {
             crate::observability::error(
-                "omni_core::clipboard_import",
+                "crate::clipboard_import",
                 "staged_import_cleanup_error",
                 format!("Failed to remove staged clipboard import: {error}"),
                 Some(serde_json::json!({ "path": path.display().to_string() })),

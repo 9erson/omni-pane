@@ -1016,11 +1016,13 @@ mod tests {
         result.unwrap_err().downcast().expect("a refusal")
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt as _;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -1097,6 +1099,7 @@ mod tests {
         assert_eq!(read_text(&target).unwrap(), "whole");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_file_needs_consent_and_stays_read_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1115,6 +1118,7 @@ mod tests {
         assert_eq!(mode(&file), 0o444);
     }
 
+    #[cfg(unix)]
     #[test]
     fn saving_through_a_link_writes_the_file_and_keeps_the_link() {
         let dir = tempfile::tempdir().unwrap();

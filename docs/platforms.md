@@ -6,7 +6,7 @@ Which targets Omni Pane builds for. **Build support is not feature parity:** a t
 | --- | --- |
 | `aarch64-apple-darwin` (macOS, Apple silicon) | Supported, required |
 | `x86_64-unknown-linux-gnu` | Unverified: builds and runs by hand, CI has not confirmed it |
-| `x86_64-pc-windows-msvc` | Blocked: the app. `omni-core` unverified: only compiled for `x86_64-pc-windows-gnu` |
+| `x86_64-pc-windows-msvc` | Unverified: only compiled for `x86_64-pc-windows-gnu`, never started |
 | Everything else, including Intel macOS | Not declared |
 
 "Not declared" means no promise either way.
@@ -17,7 +17,7 @@ CI (`.github/workflows/ci.yml`) checks formatting, builds the locked workspace a
 
 ## CI for Linux and Windows
 
-`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core`, and the app on Linux. **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below.
+`.github/workflows/ci.yml` has one job per target, named after its triple, that builds `omni-core` and the app. **Neither job has run yet:** GitHub Actions had no budget left when they were added. Until both have passed, what is known comes from the local attempts below.
 
 ## Unverified: Linux
 
@@ -34,14 +34,21 @@ What Linux lacks is listed under [Linux and Windows](product.md#linux-and-window
 
 The test suite has parts written for macOS keys and features. On Linux, 1232 tests outside PDF pass; the 191 that fail type `cmd-` shortcuts, expect withheld features, or need sound hardware, macOS image formats or the ImageIO writer. In the core crate five fail: two need a user other than root, one needs ImageIO, one a Chinese font, and one cancels a job that a fast machine has already finished.
 
-## Blocked: Windows
+## Unverified: Windows
 
-Attempt of 2026-12-27: `cargo check --locked -p omni-core --target x86_64-pc-windows-gnu` with MinGW in a Linux container. It passes. This stands in for `x86_64-pc-windows-msvc`, which has **not** been compiled, and nothing has run on Windows. `unrar` needed links for the mixed-case names of Windows headers, which a Windows machine does not.
+The app has **never been started on Windows, and never compiled with MSVC**: no Windows machine or CI run was available on 2026-12-27. What is known:
 
-What differs in `omni-core` on Windows, so that saves and archives keep their guarantees:
+- `cargo check --locked -p omni-pane --target x86_64-pc-windows-gnu` passes, with MinGW in a Linux container. Windows-only code paths are the same for `x86_64-pc-windows-msvc`; toolchain errors may differ.
+- The `omni-core` tests for saving, replacing, archives, jobs, ODT, RTF, settings, presets and the Explorer's state, built for `x86_64-pc-windows-gnu`, pass under Wine 8. Wine is not Windows: access lists, sharing violations and the Recycle Bin behave differently there.
 
-- A save copies the file's access list to its replacement, and clears a read-only flag only once you agreed to overwrite. Alternate data streams are not carried over.
-- Archive creation opens a link itself instead of following it, and refuses it. Folders are told apart by their resolved path.
-- Extraction refuses names Windows would write elsewhere, such as `NUL` or a trailing dot. Unix permissions in archives are not restored.
+MinGW needed links for the mixed-case names of Windows headers and two functions that `unrar` leaves out with it; neither concerns MSVC.
 
-The app has the same `objc2` prerequisite as on Linux.
+How Windows differs from Linux, apart from what [both lack](product.md#linux-and-windows):
+
+- A terminal starts PowerShell, or the command prompt without it. Closing one asks when the shell has started a program; a loop in the shell itself is not noticed, and the tab does not follow `cd`.
+- **Move to Trash is not offered**, nor undo for a file you create or copy. Windows can delete an item for good when the Recycle Bin cannot hold it, and that could not be tried out.
+- **Run Python Script is not offered:** the command line it types is a Unix shell's.
+- Optional tools such as FFmpeg and LibreOffice are not looked for.
+- A save copies the file's access list to its replacement. Alternate data streams are not carried over.
+- An open PDF is held in memory, as PDFium would otherwise keep the file from being saved.
+- Archive creation opens a link itself and refuses it. Extraction refuses names Windows would write elsewhere, such as `NUL` or a trailing dot, and does not restore Unix permissions.

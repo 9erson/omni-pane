@@ -36,13 +36,16 @@ pub struct Location {
 /// a folder exists is judged by the listing.
 pub fn locations(home: &Path) -> Vec<Location> {
     let at = |path: PathBuf, label| Location { path, label };
-    vec![
+    let mut all = vec![
         at(home.to_owned(), "Home"),
         at(PathBuf::from("/"), "/"),
         at(home.join("Desktop"), "Desktop"),
         at(home.join("Documents"), "Documents"),
         at(home.join("Downloads"), "Downloads"),
-    ]
+    ];
+    // Windows has no single root; its drives are listed as volumes.
+    all.retain(|place| !cfg!(windows) || place.label != "/");
+    all
 }
 
 /// A mounted volume as the system reports it.
