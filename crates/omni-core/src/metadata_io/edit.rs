@@ -312,8 +312,6 @@ pub fn stage_edited_with(
             EditTarget::Audio | EditTarget::Video(_) => unreachable!("handled above"),
         }
     }
-    std::fs::File::open(&staged)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| format!("Unable to write the file: {e}"))?;
+    crate::store::flush(&staged).map_err(|e| format!("Unable to write the file: {e}"))?;
     Ok(staged)
 }

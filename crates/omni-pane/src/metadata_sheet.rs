@@ -245,7 +245,7 @@ pub(crate) fn replace_checked(
     omni_core::store::prepare_replacement(source, &staged).map_err(|e| e.to_string())?;
     check()?;
     revision.check(source)?;
-    std::fs::rename(&staged, source).map_err(|e| format!("Save failed: {e}"))?;
+    omni_core::store::replace_file(&staged, source).map_err(|e| format!("Save failed: {e}"))?;
     Ok(bytes)
 }
 

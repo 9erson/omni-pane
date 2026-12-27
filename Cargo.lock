@@ -6117,6 +6117,7 @@ dependencies = [
  "usvg 0.45.1",
  "vtracer",
  "webp",
+ "windows-sys 0.61.2",
  "wuff",
  "x509-cert",
  "zip 4.2.0",

@@ -926,13 +926,12 @@ pub fn unique_temp_path(path: &Path, label: &str) -> PathBuf {
 /// Create a private sibling and remove only the file we created, even
 /// on validation failure or a collision with another save.
 fn staged<T>(path: &Path, write: impl FnOnce(File, &Path) -> Result<T>) -> Result<T> {
-    use std::os::unix::fs::OpenOptionsExt;
     let temp = unique_temp_path(path, "odt");
-    let file = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&temp)?;
     let outcome = write(file, &temp);
     let _ = fs::remove_file(temp);
     outcome
@@ -1054,7 +1053,7 @@ pub fn save_odt_guarded(
             "ODT verification failed; the original file is unchanged"
         );
         guard(Some(temp))?;
-        fs::rename(temp, path)?;
+        crate::store::replace_file(temp, path)?;
         Ok(verified)
     })
 }

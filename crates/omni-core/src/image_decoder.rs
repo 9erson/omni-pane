@@ -13,8 +13,10 @@
 /// decode-time downscale in one pass and bakes EXIF orientation into the
 /// thumbnail. Everything runs in-process against the file URL — no subprocess
 /// and no staging files (#430).
-#[cfg(target_os = "macos")]
 pub struct ImageIODecoder;
+
+#[cfg(not(target_os = "macos"))]
+mod unavailable;
 
 #[cfg(target_os = "macos")]
 mod imageio {

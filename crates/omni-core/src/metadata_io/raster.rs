@@ -132,6 +132,7 @@ fn is_text(kind: &[u8; 4]) -> bool {
 }
 
 /// The XMP packet of an uncompressed `XML:com.adobe.xmp` chunk.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn png_xmp(bytes: &[u8]) -> Option<&[u8]> {
     let (chunks, _) = png_chunks(bytes).ok()?;
     chunks.iter().find_map(|chunk| {

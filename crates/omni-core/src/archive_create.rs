@@ -8,7 +8,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,7 +152,7 @@ impl Entry {
             name,
             directory: meta.is_dir(),
             size: if meta.is_dir() { 0 } else { meta.len() },
-            mode: meta.mode() & 0o777,
+            mode: permission_bits(meta),
             modified: meta.modified().ok(),
         }
     }
@@ -241,13 +240,43 @@ pub fn plan(
     Ok(walk.plan)
 }
 
+/// The Unix permissions stored for a member. Where the file system has none, a
+/// folder and a file get the usual ones, without write access if read-only.
+fn permission_bits(meta: &Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::mode(meta) & 0o777;
+    #[cfg(not(unix))]
+    match (meta.is_dir(), meta.permissions().readonly()) {
+        (true, _) => 0o755,
+        (false, false) => 0o644,
+        (false, true) => 0o444,
+    }
+}
+
+/// What tells one folder from another, however it was reached.
+#[cfg(unix)]
+type FolderId = (u64, u64);
+#[cfg(not(unix))]
+type FolderId = PathBuf;
+
+#[cfg(unix)]
+fn folder_id(_: &Path, meta: &Metadata) -> io::Result<FolderId> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn folder_id(path: &Path, _: &Metadata) -> io::Result<FolderId> {
+    fs::canonicalize(path)
+}
+
 struct Walk<'a> {
     options: &'a CreateOptions,
     cancelled: &'a dyn Fn() -> bool,
     plan: Plan,
     bytes: u64,
-    /// `(device, inode)` of the folders being walked, to stop link cycles.
-    ancestors: Vec<(u64, u64)>,
+    /// The folders being walked, to stop link cycles.
+    ancestors: Vec<FolderId>,
 }
 
 impl Walk<'_> {
@@ -305,7 +334,13 @@ impl Walk<'_> {
             self.skip(&path, "Not a regular file");
             return Ok(());
         }
-        let id = (meta.dev(), meta.ino());
+        let id = match folder_id(&path, &meta) {
+            Ok(id) => id,
+            Err(e) => {
+                self.skip(&path, format!("Cannot be read: {e}"));
+                return Ok(());
+            }
+        };
         if self.ancestors.contains(&id) {
             self.skip(&path, "Link cycle");
             return Ok(());
@@ -390,14 +425,23 @@ impl Read for Member<'_> {
 }
 
 fn open(entry: &Entry, follow: bool) -> io::Result<File> {
-    let mut flags = libc::O_NONBLOCK;
-    if !follow {
-        flags |= libc::O_NOFOLLOW;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // Never wait on a pipe, and never follow a link put there since the walk.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let link = if follow { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(libc::O_NONBLOCK | link);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(&entry.source)?;
+    #[cfg(windows)]
+    if !follow {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // Opens a link itself, which the check below then refuses.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&entry.source)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a regular file"));
     }

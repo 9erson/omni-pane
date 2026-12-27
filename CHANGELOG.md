@@ -4,6 +4,8 @@ User-visible changes to Omni Pane, newest first. Headings are times a change rea
 
 ## Unreleased
 
+## 2026-12-27T06:10:15Z
+
 ### Added
 
 - Help > Check for Updates… and a Settings "Updates" section say whether a newer release exists, show its notes and open the download with install steps; Omni Pane also checks once a day and announces a new version once, which "Check for updates automatically" switches off (#826)

@@ -382,6 +382,27 @@ fn scan_tar<R: Read>(
     Ok(())
 }
 
+/// Whether Windows would write a name component somewhere else: it opens a
+/// device for names such as `NUL` or `com1.txt`, drops trailing dots and
+/// spaces, and refuses the rest.
+fn windows_rewrites(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().trim_end();
+    let numbered = |port: &str| {
+        stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(port))
+            && matches!(
+                stem.get(3..),
+                Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            )
+    };
+    part.ends_with(['.', ' ']) && !matches!(part, "." | "..")
+        || part.contains(['<', '>', '"', '|', '?', '*'])
+        || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .any(|device| stem.eq_ignore_ascii_case(device))
+        || numbered("COM")
+        || numbered("LPT")
+}
+
 /// Compose the destination path for one member from the listing's own
 /// archive-path guard (`pager::archive::safe`), joining sanitized
 /// components under the destination. `None` for names that must never
@@ -391,6 +412,9 @@ pub fn target_path(destination: &Path, name: &str) -> Option<PathBuf> {
     if !crate::pager::archive::safe(name)
         || name.trim_end_matches('/').rsplit('/').next() == Some(".")
     {
+        return None;
+    }
+    if cfg!(windows) && name.split('/').any(windows_rewrites) {
         return None;
     }
     let mut path = destination.to_path_buf();
@@ -406,7 +430,6 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Seek, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -447,6 +470,7 @@ struct Runner<'a> {
 
 /// Permission bits an extracted file gets: the archive's, never setuid,
 /// setgid or sticky, and always readable by its owner.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn file_mode(mode: Option<u32>) -> u32 {
     mode.map(|m| m & 0o777).filter(|m| *m != 0).unwrap_or(0o644) | 0o400
 }
@@ -588,8 +612,11 @@ impl<'a> Runner<'a> {
         }
         let mut temp = tempfile::NamedTempFile::new_in(self.destination)?;
         temp.write_all(data)?;
+        #[cfg(unix)]
         temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(file_mode(self.mode)))?;
+            .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(file_mode(
+                self.mode,
+            )))?;
         if self.policy == ConflictPolicy::Numbered {
             let stem = target.file_stem().unwrap().to_string_lossy();
             let ext = target
@@ -1023,10 +1050,21 @@ fn restore(destination: &Path, stamps: &[(String, Stamp)], run: &Extraction) {
         let Some(path) = target_path(destination, name) else {
             continue;
         };
-        if let (Some(time), Ok(file)) = (modified, fs::File::open(&path)) {
+        // Windows changes times only through a handle that may write.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&path);
+        if let (Some(time), Ok(file)) = (modified, file) {
             let _ = file.set_modified(*time);
         }
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(file_mode(*mode)));
+        #[cfg(unix)]
+        let _ = fs::set_permissions(
+            &path,
+            std::os::unix::fs::PermissionsExt::from_mode(file_mode(*mode)),
+        );
+        #[cfg(not(unix))]
+        let _ = mode;
     }
 }
 
@@ -1255,6 +1293,28 @@ mod tests {
     use std::{collections::BTreeMap, fs, io::Write, sync::Arc};
 
     use tempfile::tempdir;
+
+    #[test]
+    fn names_windows_would_write_elsewhere_are_recognized() {
+        for name in [
+            "NUL", "nul.txt", "Com1", "lpt9.log", "COM¹", "con .txt", "a.", "a ", "a?b", "a|b",
+        ] {
+            assert!(windows_rewrites(name), "{name}");
+        }
+        for name in [
+            "null",
+            "com",
+            "com10",
+            "console.txt",
+            "a.b",
+            ".env",
+            ".",
+            "",
+            "é",
+        ] {
+            assert!(!windows_rewrites(name), "{name}");
+        }
+    }
 
     #[test]
     fn zip_dates_read_back_as_utc_and_an_impossible_date_is_dropped() {
@@ -1506,8 +1566,10 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn extraction_keeps_file_modes_without_special_bits() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempdir()?;
         let archive = dir.path().join("modes.zip");
         let mut zip = zip::ZipWriter::new(fs::File::create(&archive)?);
