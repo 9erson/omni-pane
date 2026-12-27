@@ -93,11 +93,17 @@ pub(crate) fn cached_rows() -> Vec<SubmenuItem> {
 
 /// Whether the active tab can print (#459), as last rendered.
 static PRINTABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CRASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Returns `true` when File > Print changed state and the native menu bar
 /// must be re-installed.
 pub(crate) fn refresh_printable(printable: bool) -> bool {
     PRINTABLE.swap(printable, std::sync::atomic::Ordering::Relaxed) != printable
+}
+
+/// Help > Report Last Crash… follows whether a crash is on record.
+pub(crate) fn refresh_crash(recorded: bool) -> bool {
+    CRASH.swap(recorded, std::sync::atomic::Ordering::Relaxed) != recorded
 }
 
 /// Whether the active tab is a text editor, as last rendered.
@@ -114,6 +120,7 @@ pub(crate) fn refresh_findable(findable: bool) -> bool {
 pub(crate) fn enabled(command: &crate::commands::Command) -> bool {
     use crate::commands::Command;
     match command {
+        Command::ReportLastCrash => CRASH.load(std::sync::atomic::Ordering::Relaxed),
         Command::Print => PRINTABLE.load(std::sync::atomic::Ordering::Relaxed),
         Command::EditorFind(_) => FINDABLE.load(std::sync::atomic::Ordering::Relaxed),
         _ => true,

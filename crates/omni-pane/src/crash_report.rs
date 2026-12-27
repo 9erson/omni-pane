@@ -102,14 +102,22 @@ fn log_paths(support: PathBuf) -> Vec<PathBuf> {
 /// After the windows are restored: find a crashed run and offer its report.
 pub(crate) async fn offer(cx: &mut AsyncApp) {
     let (store, log) = cx.update(|_| (store(), log_paths(crate::support())));
-    let found = cx
+    let reports = crate::home().join("Library/Logs/DiagnosticReports");
+    let (found, has_last) = cx
         .background_executor()
-        .spawn(async move { store.take_crash(alive, &log) })
+        .spawn(async move {
+            let found = store.take_crash(alive, &log, &reports);
+            (found, store.last().is_some())
+        })
         .await;
-    let Some(report) = found else {
-        return;
-    };
-    cx.update(|cx| show_in_front(report, cx));
+    cx.update(|cx| {
+        if crate::menu_refresh::refresh_crash(has_last) {
+            crate::commands::refresh_native_menus(cx);
+        }
+        if let Some(report) = found {
+            show_in_front(report, cx);
+        }
+    });
 }
 
 fn show_in_front(report: CrashReport, cx: &mut App) {
@@ -141,6 +149,13 @@ fn preview_text(dialog: &CrashDialog) -> String {
 }
 
 impl Workspace {
+    /// Report Last Crash…: the dialog again, while its record exists.
+    pub(crate) fn report_last_crash(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(report) = store().last() {
+            self.show_crash_report(report, w, cx);
+        }
+    }
+
     pub(crate) fn show_crash_report(
         &mut self,
         report: CrashReport,

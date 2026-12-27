@@ -136,6 +136,7 @@ pub(super) enum Command {
     HideOthers,
     ShowAllApps,
     About,
+    ReportLastCrash,
     /// #215 tab-strip gesture: promote the baked-in preview tab to a
     /// permanent tab in place (double-click on a preview tab). A no-op on
     /// permanent and pinned tabs.
@@ -1725,6 +1726,7 @@ impl Workspace {
                 }
             }
             Command::CloseWindow => self.close_window(w, cx),
+            Command::ReportLastCrash => self.report_last_crash(w, cx),
             Command::Minimize => w.minimize_window(),
             Command::HideApp | Command::HideOthers | Command::ShowAllApps | Command::About => {
                 run_app_command(cmd, cx);

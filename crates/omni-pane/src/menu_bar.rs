@@ -237,6 +237,8 @@ pub(crate) static MENU_BAR: &[MenuBarMenu] = &[
         items: &[
             cmd("Search…", Command::Palette),
             cmd("Keyboard Shortcuts", Command::Shortcuts),
+            SEP,
+            cmd("Report Last Crash…", Command::ReportLastCrash),
         ],
     },
 ];
@@ -526,10 +528,14 @@ mod tests {
     #[test]
     fn help_menu_is_rightmost_and_opens_palette_and_cheatsheet() {
         let help = menus().last().expect("Help");
-        assert_eq!(labels(help), vec!["Search…", "Keyboard Shortcuts"]);
+        assert_eq!(
+            labels(help),
+            vec!["Search…", "Keyboard Shortcuts", "Report Last Crash…"]
+        );
         for (label, command) in [
             ("Search…", Command::Palette),
             ("Keyboard Shortcuts", Command::Shortcuts),
+            ("Report Last Crash…", Command::ReportLastCrash),
         ] {
             assert!(help.items.iter().any(
                 |e| matches!(e, MenuEntry::Item { command: c, .. } if *c == command)
